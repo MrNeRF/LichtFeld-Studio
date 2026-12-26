@@ -8,6 +8,8 @@ admitted here; this is deliberately not a general project importer.
 import hashlib
 import json
 import io
+import math
+import re
 import uuid
 import zlib
 import stat
@@ -403,6 +405,175 @@ def _validate_spz_extensions(stream, start, end):
     _check(remaining == 0)
 
 
+MAX_WEBP_DIMENSION = 16384
+MAX_ENCODED_WEBP_BYTES = 128 * 1024 * 1024
+MAX_DECODED_WEBP_BYTES = 2 * 1024 * 1024 * 1024
+SOG_V3_OPACITY_MAX = 1.5625
+SOG_BLIND_ENCODING_BYTES = {
+    'u8': 1,
+    'u16': 2,
+    'u24': 3,
+    'u32': 4,
+    'unorm8': 1,
+    'unorm16': 2,
+    'f16': 2,
+    'f32': 4,
+}
+
+
+def _finite_float(value, message):
+    _check(isinstance(value, (int, float)) and type(value) is not bool, message)
+    try:
+        number = float(value)
+    except OverflowError:
+        _check(False, message)
+    _check(math.isfinite(number), message)
+    return number
+
+
+def _webp_dimensions(archive, member_name):
+    info = archive.getinfo(member_name)
+    _check(0 < info.file_size <= MAX_ENCODED_WEBP_BYTES,
+           'Compressed splat texture exceeds encoded byte limit.')
+    with archive.open(info) as member:
+        header = member.read(32)
+    _check(len(header) >= 24 and header[:4] == b'RIFF' and header[8:12] == b'WEBP',
+           'Compressed splat texture is not a valid WebP image.')
+    riff_size = struct.unpack_from('<I', header, 4)[0]
+    _check(riff_size >= 4 and riff_size + 8 <= info.file_size,
+           'Compressed splat WebP header is truncated or invalid.')
+    chunk = header[12:16]
+    chunk_size = struct.unpack_from('<I', header, 16)[0]
+    _check(chunk_size <= info.file_size - 20,
+           'Compressed splat WebP chunk exceeds file size.')
+    if chunk == b'VP8L':
+        _check(len(header) >= 25 and chunk_size >= 5 and header[20] == 0x2F,
+               'Compressed splat lossless WebP header is invalid.')
+        bits = struct.unpack_from('<I', header, 21)[0]
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+    elif chunk == b'VP8 ':
+        _check(len(header) >= 30 and chunk_size >= 10 and header[23:26] == b'\x9d\x01\x2a',
+               'Compressed splat lossy WebP header is invalid.')
+        raw_w, raw_h = struct.unpack_from('<HH', header, 26)
+        width = raw_w & 0x3FFF
+        height = raw_h & 0x3FFF
+    elif chunk == b'VP8X':
+        _check(len(header) >= 30 and chunk_size >= 10,
+               'Compressed splat extended WebP header is invalid.')
+        width = int.from_bytes(header[24:27], 'little') + 1
+        height = int.from_bytes(header[27:30], 'little') + 1
+    else:
+        _check(False, 'Unsupported compressed splat WebP bitstream.')
+    _check(1 <= width <= MAX_WEBP_DIMENSION and 1 <= height <= MAX_WEBP_DIMENSION,
+           'Compressed splat WebP dimensions exceed format limits.')
+    _check(width * height * 4 <= MAX_DECODED_WEBP_BYTES,
+           'Compressed splat WebP decoded size exceeds memory limit.')
+    return width, height
+
+
+def _validate_shn_labels(archive, member_name, expected_width, expected_height, chunk_count, palette_size, labels_24bit):
+    info = archive.getinfo(member_name)
+    _check(0 < info.file_size <= MAX_ENCODED_WEBP_BYTES,
+           'Compressed lighting labels texture exceeds encoded byte limit.')
+    # Read in bounded chunks so large label textures stay within SliceReader's per-read limit.
+    chunks = []
+    total = 0
+    chunk_limit = max(1, min(codec.CHUNK_BYTES, codec.MAX_READ_BYTES))
+    with archive.open(info) as member:
+        while total <= info.file_size:
+            step = min(chunk_limit, info.file_size + 1 - total)
+            piece = member.read(step)
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+    _check(total == info.file_size, 'Compressed lighting labels texture size mismatch.')
+    raw = b''.join(chunks)
+
+    # Decode RGB channels boundedly via PIL, OpenCV, or ctypes libwebp (fail closed if unavailable).
+    rgb_array = None
+    rgb_bytes = None
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as img:
+            _check(img.size == (expected_width, expected_height),
+                   'Compressed lighting labels texture dimensions do not match header.')
+            rgb = img.convert('RGB')
+            try:
+                import numpy as np
+                rgb_array = np.asarray(rgb, dtype=np.uint8)
+            except ImportError:
+                rgb_bytes = rgb.tobytes()
+    except ImportError:
+        try:
+            import cv2
+            import numpy as np
+            buf = np.frombuffer(raw, dtype=np.uint8)
+            decoded = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+            _check(decoded is not None and decoded.ndim == 3
+                   and decoded.shape[0] == expected_height
+                   and decoded.shape[1] == expected_width
+                   and decoded.shape[2] in (3, 4),
+                   'Compressed lighting labels texture could not be decoded.')
+            # OpenCV decodes BGR/BGRA; reorder to RGB.
+            rgb_array = decoded[:, :, 2::-1]
+        except ImportError:
+            import ctypes
+            import ctypes.util
+            lib_name = ctypes.util.find_library('webp')
+            _check(lib_name is not None,
+                   'WebP decoder is unavailable to validate compressed lighting labels.')
+            libwebp = ctypes.CDLL(lib_name)
+            libwebp.WebPDecodeRGB.argtypes = [
+                ctypes.c_char_p, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ]
+            libwebp.WebPDecodeRGB.restype = ctypes.c_void_p
+            libwebp.WebPFree.argtypes = [ctypes.c_void_p]
+            libwebp.WebPFree.restype = None
+            w_out = ctypes.c_int(0)
+            h_out = ctypes.c_int(0)
+            ptr = libwebp.WebPDecodeRGB(raw, len(raw), ctypes.byref(w_out), ctypes.byref(h_out))
+            _check(ptr is not None and ptr != 0,
+                   'Compressed lighting labels texture could not be decoded.')
+            try:
+                _check(w_out.value == expected_width and h_out.value == expected_height,
+                       'Compressed lighting labels texture dimensions do not match header.')
+                rgb_bytes = ctypes.string_at(ptr, expected_width * expected_height * 3)
+            finally:
+                libwebp.WebPFree(ptr)
+    except ValueError:
+        raise
+    except Exception:
+        _check(False, 'Compressed lighting labels texture could not be decoded.')
+
+    if rgb_array is not None:
+        import numpy as np
+        flat = rgb_array.reshape(-1, 3)[:chunk_count]
+        labels = flat[:, 0].astype(np.uint32) | (flat[:, 1].astype(np.uint32) << 8)
+        if labels_24bit:
+            labels = labels | (flat[:, 2].astype(np.uint32) << 16)
+        _check(int(labels.max(initial=0)) < palette_size,
+               'Compressed lighting label index exceeds palette count.')
+    else:
+        _check(rgb_bytes is not None and len(rgb_bytes) >= chunk_count * 3,
+               'Compressed lighting labels texture is truncated.')
+        for i in range(chunk_count):
+            base = i * 3
+            label = rgb_bytes[base] | (rgb_bytes[base + 1] << 8)
+            if labels_24bit:
+                label |= (rgb_bytes[base + 2] << 16)
+            _check(label < palette_size,
+                   'Compressed lighting label index exceeds palette count.')
+
+
+def _blind_field_identifier(name):
+    _check(isinstance(name, str) and len(name) > 0, 'Invalid compressed blind field name.')
+    _check(re.search(r'[A-Za-z0-9_]', name) is not None, 'Invalid compressed blind field identifier.')
+    return re.sub(r'[^A-Za-z0-9_]', '_', name)
+
+
 def license_member(name):
     return name.lower() in ('license', 'license.txt', 'license.md')
 
@@ -445,21 +616,128 @@ def validate_compressed(stream, extension, count):
             _check(filename in names and filename.endswith('meta.json') and archive.getinfo(filename).file_size <= codec.MAX_MANIFEST_BYTES)
             meta = json.loads(archive.read(filename), object_pairs_hook=codec._object, parse_constant=codec._constant)
             _check(isinstance(meta, dict))
+            if 'version' in meta:
+                version = meta['version']
+                _check(type(version) is int and version in (1, 2, 3),
+                       'Unsupported compressed splat version.')
+            else:
+                version = None
+            chunk_count = meta.get('count')
+            if chunk_count is None:
+                chunk_count = count if extension == 'sog' else data['counts'][0]
+            _check(type(chunk_count) is int and chunk_count > 0, 'Invalid compressed splat count.')
+            if 'opacity' in meta:
+                _check(version == 3, 'Invalid compressed opacity metadata.')
+                op = meta['opacity']
+                _check(isinstance(op, dict) and 'max' in op, 'Invalid compressed opacity metadata.')
+                op_max = _finite_float(op['max'], 'Invalid compressed opacity maximum.')
+                _check(1.0 < op_max <= SOG_V3_OPACITY_MAX, 'Invalid compressed opacity maximum.')
+            prefix = filename[:-len('meta.json')]
+            has_any_texture = any(k in meta for k in ('means', 'quats', 'scales', 'sh0', 'shN', 'blind'))
+            require_base_sections = version in (2, 3) or has_any_texture
+            for key, expected_file_count in (('means', 2), ('quats', 1), ('scales', 1), ('sh0', 1)):
+                section = meta.get(key)
+                if section is None:
+                    _check(not require_base_sections,
+                           f'Missing required compressed splat section: {key}.')
+                    continue
+                _check(isinstance(section, dict))
+                sec_files = section.get('files')
+                _check(isinstance(sec_files, list) and len(sec_files) == expected_file_count,
+                       f'Compressed splat section {key} must list exactly {expected_file_count} texture(s).')
+                for texture in sec_files:
+                    _check(isinstance(texture, str) and '/' not in texture and '\\' not in texture
+                           and texture.endswith('.webp') and prefix + texture in names)
+                    member = prefix + texture
+                    w, h = _webp_dimensions(archive, member)
+                    _check(w * h >= chunk_count, 'Compressed splat texture is too small for splat count.')
+                    used.add(member)
             if 'shN' in meta:
                 sh = meta['shN']
                 _check(isinstance(sh, dict))
                 bands, coeffs = sh.get('bands', 0), sh.get('coeffs', 0)
                 _check(type(bands) is int and type(coeffs) is int)
-                bands = bands or {3: 1, 8: 2, 15: 3}.get(coeffs, 0)
-                _check(1 <= bands <= 3 and coeffs in (0, (bands + 1)**2 - 1),
+                max_bands = 4 if version == 3 else 3
+                bands = bands or {3: 1, 8: 2, 15: 3, 24: 4}.get(coeffs, 0)
+                expected_coeffs = (bands + 1) ** 2 - 1
+                _check(1 <= bands <= max_bands and coeffs in (0, expected_coeffs),
                        'Compressed lighting detail is invalid.')
-                degree = max(degree, bands)
-            prefix = filename[:-len('meta.json')]
-            for key in ('means', 'quats', 'scales', 'sh0', 'shN'):
-                for texture in meta.get(key, {}).get('files', []):
+                if version == 3:
+                    _check('count' in sh, 'Compressed lighting palette count is required for SOG v3.')
+                    palette_size = sh['count']
+                    _check(type(palette_size) is int and 1 <= palette_size <= 262144 and palette_size <= chunk_count,
+                           'Compressed lighting palette size is invalid.')
+                elif version == 2:
+                    palette_size = sh.get('count', sh.get('palette_size'))
+                    _check(palette_size is not None,
+                           'Compressed lighting palette count is required for SOG v2.')
+                    _check(type(palette_size) is int and 1 <= palette_size <= 65536 and palette_size <= chunk_count,
+                           'Compressed lighting palette size is invalid.')
+                else:
+                    palette_size = sh.get('count', sh.get('palette_size'))
+                    if palette_size is not None:
+                        _check(type(palette_size) is int and 1 <= palette_size <= 65536 and palette_size <= chunk_count,
+                               'Compressed lighting palette size is invalid.')
+                sh_files = sh.get('files')
+                _check(isinstance(sh_files, list) and len(sh_files) == 2,
+                       'Compressed lighting metadata must list centroids and labels textures.')
+                for texture in sh_files:
                     _check(isinstance(texture, str) and '/' not in texture and '\\' not in texture
                            and texture.endswith('.webp') and prefix + texture in names)
-
                     used.add(prefix + texture)
+                cw, ch = _webp_dimensions(archive, prefix + sh_files[0])
+                _check(cw == 64 * expected_coeffs,
+                       'Compressed lighting centroids texture width does not match SH bands.')
+                if palette_size is not None:
+                    _check(ch == math.ceil(palette_size / 64),
+                           'Compressed lighting centroids texture height does not match palette size.')
+                lw, lh = _webp_dimensions(archive, prefix + sh_files[1])
+                _check(lw * lh >= chunk_count,
+                       'Compressed lighting labels texture is too small for splat count.')
+                effective_palette = (
+                    palette_size if palette_size is not None
+                    else min(ch * 64, chunk_count, 65536)
+                )
+                _validate_shn_labels(
+                    archive, prefix + sh_files[1], lw, lh, chunk_count,
+                    effective_palette, version == 3)
+                degree = max(degree, min(bands, 3))
+            if 'blind' in meta:
+                blind = meta['blind']
+                _check(version == 3 and isinstance(blind, list), 'Invalid compressed blind metadata.')
+                seen_field_ids = set()
+                for entry in blind:
+                    _check(isinstance(entry, dict))
+                    files = entry.get('files')
+                    _check(isinstance(files, list) and len(files) == 1, 'Invalid compressed blind texture files.')
+                    texture = files[0]
+                    _check(isinstance(texture, str) and '/' not in texture and '\\' not in texture
+                           and texture.endswith('.webp') and prefix + texture in names)
+                    member = prefix + texture
+                    bw, bh = _webp_dimensions(archive, member)
+                    _check(bw * bh >= chunk_count, 'Compressed blind texture is too small for splat count.')
+                    used.add(member)
+                    fields = entry.get('fields')
+                    _check(isinstance(fields, list) and len(fields) >= 1, 'Invalid compressed blind fields.')
+                    total_bytes = 0
+                    for field in fields:
+                        _check(isinstance(field, dict))
+                        field_id = _blind_field_identifier(field.get('name'))
+                        _check(field_id not in seen_field_ids, 'Duplicate or colliding compressed blind field identifier.')
+                        seen_field_ids.add(field_id)
+                        encoding = field.get('type')
+                        _check(isinstance(encoding, str) and encoding in SOG_BLIND_ENCODING_BYTES,
+                               'Unsupported compressed blind field encoding.')
+                        total_bytes += SOG_BLIND_ENCODING_BYTES[encoding]
+                        if 'range' in field:
+                            _check(encoding in ('unorm8', 'unorm16'),
+                                   'Compressed blind range is only valid for unorm encodings.')
+                            field_range = field['range']
+                            _check(isinstance(field_range, list) and len(field_range) == 2,
+                                   'Invalid compressed blind field range.')
+                            rmin = _finite_float(field_range[0], 'Invalid compressed blind field range.')
+                            rmax = _finite_float(field_range[1], 'Invalid compressed blind field range.')
+                            _check(rmin < rmax, 'Invalid compressed blind field range.')
+                    _check(total_bytes <= 4, 'Compressed blind texture exceeds 4 bytes per texel.')
         _check(used | {name for name in names if license_member(name)} == names, 'Unreferenced files cannot be published inside compressed splats.')
         return degree

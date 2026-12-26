@@ -690,7 +690,20 @@ namespace lfs::training {
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
-        [[nodiscard]] bool has_skybox_segment_masks() const;
+        struct SkyboxMaskCoverageCache {
+            const void* dataset = nullptr;
+            size_t camera_count = 0;
+            lfs::core::param::MaskMode mask_mode = lfs::core::param::MaskMode::None;
+            bool use_alpha_as_mask = false;
+            std::uint64_t mask_revision = 0;
+            bool any_masked = false;
+            bool all_masked = false;
+        };
+        mutable std::optional<SkyboxMaskCoverageCache> skybox_mask_coverage_cache_;
+        [[nodiscard]] SkyboxMaskCoverageCache resolve_skybox_mask_coverage() const;
+        [[nodiscard]] bool any_skybox_segment_masks() const;
+        [[nodiscard]] bool all_skybox_segment_masks() const;
+        [[nodiscard]] bool has_skybox_segment_masks() const { return any_skybox_segment_masks(); }
         [[nodiscard]] bool eligible_for_sfm_support() const;
         [[nodiscard]] bool eligible_for_sfm_seed_rejection() const;
         void compute_sky_capture_volume();

@@ -2095,7 +2095,8 @@ namespace lfs::vis::gui {
 
         cmd::PrepareGalleryProject::when([this](const auto& command) {
             startGalleryProjectExport({command.source_path, command.destination,
-                                       command.payload_format, command.expected_commit_uuid});
+                                       command.payload_format, command.expected_commit_uuid,
+                                       command.sog_version});
         });
 
 #if defined(LFS_HAS_APPLE_REFRAME)
@@ -2404,6 +2405,7 @@ namespace lfs::vis::gui {
     static lfs::io::SsogSaveOptions ssog_export_options(const std::filesystem::path& path,
                                                         const SceneExportOptions& options) {
         return {.output_path = path,
+                .version = options.sog_version,
                 .lod_levels = options.lod_levels,
                 .lod_ratio = options.lod_ratio,
                 .chunk_count_k = options.chunk_count_k,
@@ -2465,7 +2467,7 @@ namespace lfs::vis::gui {
         }
 
         if (lfs::vis::gui::isGalleryPublicationFormat(format)) {
-            startGallerySceneExport(path, format);
+            startGallerySceneExport(path, format, options.sog_version);
             return {};
         }
 
@@ -2703,7 +2705,9 @@ namespace lfs::vis::gui {
             });
     }
 
-    void AsyncTaskManager::startGallerySceneExport(const std::filesystem::path& path, const ExportFormat format) {
+    void AsyncTaskManager::startGallerySceneExport(const std::filesystem::path& path,
+                                                   const ExportFormat format,
+                                                   const int sog_version) {
         auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr;
         if (!manager) {
             publishExportFailureState(format, path, "No scene is available to upload.");
@@ -2716,6 +2720,7 @@ namespace lfs::vis::gui {
         GalleryScenePublishRequest publication;
         publication.path = path;
         publication.format = format;
+        publication.sog_version = (sog_version == 2 || sog_version == 3) ? sog_version : 3;
         publication.shaders_omitted = viewer_->getShaderService() && !viewer_->getShaderService()->assets().empty();
         try {
             if (lfs::core::native_fs::exists(path) || lfs::core::native_fs::is_symlink(path))
@@ -2783,6 +2788,7 @@ namespace lfs::vis::gui {
         GalleryScenePublishRequest publication;
         publication.path = request.destination;
         publication.format = request.payload_format;
+        publication.sog_version = (request.sog_version == 2 || request.sog_version == 3) ? request.sog_version : 3;
         startGalleryPublicationExport(std::move(publication), request);
     }
 
@@ -3106,7 +3112,8 @@ namespace lfs::vis::gui {
                         case ExportFormat::SOG: {
                             const lfs::io::SogSaveOptions options{
                                 .output_path = path,
-                                .kmeans_iterations = 10,
+                                .version = export_options.sog_version,
+                                .kmeans_iterations = export_options.kmeans_iterations,
                                 .progress_callback = update_progress,
                                 .provenance = provenance};
                             if (auto result = lfs::io::save_sog(*splat_data, options); result) {

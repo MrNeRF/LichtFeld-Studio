@@ -10,6 +10,7 @@
 #include "video.hpp"
 
 #include <Eigen/Core>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -51,6 +52,33 @@ namespace lfs::slam {
         std::vector<ClipOverlapEdge> overlap_edges;
     };
 
+    struct TakeGroupClipInput {
+        double start_epoch_s = -1.0;
+        double duration_s = 0.0;
+        std::string label;
+    };
+
+    struct TakeGroupInfo {
+        int group_index = -1;
+        double start_epoch_s = 0.0;
+        double end_epoch_s = 0.0;
+        std::string start_label;
+        std::vector<size_t> clip_indices;
+    };
+
+    struct TakeGroupResult {
+        bool has_simultaneous_groups = false;
+        std::vector<TakeGroupInfo> groups;
+        std::vector<int> clip_group_index;
+    };
+
+    // Strict complete-linkage simultaneous take grouping (>= 50% overlap of shorter clip,
+    // without single-link chaining across adjacent takes) for UI display and camera coloring.
+    [[nodiscard]] TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips);
+
+    // Format UTC Unix epoch seconds as "HH:MM" (empty if epoch < 0).
+    [[nodiscard]] std::string formatEpochHourMinuteUtc(double epoch_s);
+
     // Fast multi-video pre-scan using timestamps, GPS proximity, and optional PlaceDB visual
     // signatures to auto-order overlapping clips and detect simultaneous multi-camera groups.
     [[nodiscard]] ClipPreScanResult preScanClips(const std::vector<ClipPreScanInput>& clips);
@@ -74,6 +102,9 @@ namespace lfs::slam {
         double overlap_lead_s = 0.0;
         double overlap_tail_s = 0.0;
         SourceFrameClock clock; // Capture-timeline frame numbers that masks are indexed by.
+        int take_group_index = -1;
+        std::string take_label;
+        std::string clip_label;
     };
 
     // Splits a long recording into `worker_count` (clamped to [2, 4]) overlapping time chunks.
@@ -103,15 +134,36 @@ namespace lfs::slam {
     };
 
     struct SubmapMergeReport {
+        size_t submaps_total = 0;
         size_t submaps_merged = 0;
         size_t submaps_disconnected = 0;
+        size_t submaps_empty = 0;
+        size_t submaps_failed = 0;
+        size_t submaps_cancelled = 0;
+        std::vector<uint32_t> disconnected_clip_ids;
+        std::vector<uint32_t> disconnected_submap_ids;
+        std::vector<uint32_t> empty_clip_ids;
+        std::vector<std::string> disconnected_chunk_labels;
+        std::vector<std::string> empty_chunk_labels;
+        std::vector<std::string> failed_chunk_labels;
         size_t seam_matches = 0;
         size_t landmarks_fused = 0;
         double initial_ba_cost = 0.0;
         double final_ba_cost = 0.0;
         bool ba_applied = false;
+        bool ba_budget_exhausted = false;
         double merge_seconds = 0.0;
     };
+
+    // Computes the per-submap EOF Global BA time budget (seconds) scaled to actual submap
+    // keyframe count while respecting zero (disabled) and tight user session budgets.
+    [[nodiscard]] double computeAdaptiveSubmapBaBudgetSeconds(size_t keyframe_count,
+                                                              double session_budget_seconds) noexcept;
+
+    // Computes the unified merged Global BA time budget (seconds) scaled for large multi-video
+    // keyframe graphs while preserving zero (disabled), normal-sized maps, and tight custom caps.
+    [[nodiscard]] double computeAdaptiveMergedBaBudgetSeconds(size_t total_keyframes,
+                                                              double requested_budget_seconds) noexcept;
 
     // Aligns and merges `submaps` into `target_map` / `target_camera` using PlaceDB retrieval,
     // batched GPU SIFT matching, RANSAC Sim(3)/SE(3) verification, duplicate landmark fusion,
@@ -129,6 +181,7 @@ namespace lfs::slam {
         SubmapMergeReport merge_report;
         engine::SlamEngine::GpsMetricReport gps_metric_report;
         size_t total_frames_processed = 0;
+        size_t total_sky_masked_keypoints = 0;
         size_t workers_used = 0;
         VideoCounterTotals video_counters;
         bool hardware_decode = false;
@@ -140,6 +193,64 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
     };
 
+    // Serializes asynchronous parallel-submap preview and status callbacks under the
+    // session publication lock so a stale worker frame can never overwrite a newer
+    // follow selection or completed-submap pin.
+    struct ParallelPreviewPublishGuard {
+        uint64_t max_follow_generation = 0;
+        uint64_t last_preview_seq = 0;
+        uint64_t last_status_seq = 0;
+
+        [[nodiscard]] bool acceptPreview(const uint64_t follow_generation, const uint64_t preview_seq) noexcept {
+            if (follow_generation < max_follow_generation || preview_seq <= last_preview_seq)
+                return false;
+            max_follow_generation = follow_generation;
+            last_preview_seq = preview_seq;
+            return true;
+        }
+
+        [[nodiscard]] bool acceptStatus(const uint64_t follow_generation, const uint64_t status_seq) noexcept {
+            if (follow_generation > max_follow_generation)
+                max_follow_generation = follow_generation;
+            if (status_seq <= last_status_seq)
+                return false;
+            last_status_seq = status_seq;
+            return true;
+        }
+    };
+
+    struct ParallelSubmapLiveCallbacks {
+        bool preview_enabled = true;
+        std::function<int()> get_followed_submap;
+        std::function<uint64_t()> get_follow_change_seq;
+        std::function<void(std::function<void(int)>)> set_completed_follow_handler;
+        std::function<void(const std::vector<SubmapWorkerStatus>& statuses,
+                           int displayed_chunk_index,
+                           int requested_chunk_index,
+                           const std::string& displayed_label,
+                           double overall_progress,
+                           const std::string& message,
+                           uint64_t follow_generation,
+                           uint64_t status_seq)>
+            on_status;
+        std::function<void(int chunk_index,
+                           int requested_chunk_index,
+                           const std::string& chunk_label,
+                           const Snapshot& live_snapshot,
+                           uint64_t follow_generation,
+                           uint64_t preview_seq)>
+            on_live_preview;
+        std::function<void(const SubmapMergeReport& report)> on_merge_report;
+    };
+
+    // Estimates the retained memory footprint (bytes) of a cached parallel preview snapshot.
+    [[nodiscard]] size_t estimatePreviewSnapshotBytes(const Snapshot& snap);
+
+    // Compacts a completed parallel submap preview snapshot (decimating sparse points,
+    // trajectory poses, and keyframes, and stripping non-preview blobs) to stay strictly
+    // within `max_bytes`.
+    void compactCompletedPreviewSnapshot(Snapshot& snap, size_t max_bytes = 48u * 1024u * 1024u);
+
     // Tracks multiple clips (or overlapping chunks of one long video) in parallel across
     // 2..4 worker threads sharing SlamGpuService, then merges all submaps into one map.
     [[nodiscard]] ParallelSubmapResult runParallelSubmapTracking(
@@ -148,7 +259,8 @@ namespace lfs::slam {
         int worker_count,
         std::stop_token stop = {},
         const std::function<void(size_t completed_chunks, size_t total_chunks, const std::string& msg)>& on_progress = {},
-        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors = nullptr);
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors = nullptr,
+        const ParallelSubmapLiveCallbacks* live = nullptr);
 
     // Exports a merged SlamMap + CameraModel into a Session Snapshot (cameras, sparse points,
     // trajectory, depth anchors, and provenance links) ready for viewport display, depth, and export.

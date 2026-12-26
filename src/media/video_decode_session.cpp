@@ -524,7 +524,9 @@ namespace lfs::media {
                 throw std::runtime_error("Cannot start software video decoder");
         }
 
-        if (d.codec->width <= 0 || d.codec->height <= 0 || d.codec->width > 16384 || d.codec->height > 16384)
+        if (d.codec->width <= 0 || d.codec->height <= 0 || d.codec->width > 16384 || d.codec->height > 16384 ||
+            static_cast<uint64_t>(d.codec->width) * static_cast<uint64_t>(d.codec->height) * 3ULL >
+                256ULL * 1024ULL * 1024ULL)
             throw std::runtime_error("Invalid video dimensions");
 
         info.using_hw_decode = d.using_hw_decode;
@@ -722,6 +724,12 @@ namespace lfs::media {
             throw std::runtime_error("Cannot transfer NVDEC frame to CPU");
         if (av_frame_copy_props(d.transfer_frame, d.frame) < 0)
             throw std::runtime_error("Cannot copy NVDEC frame color metadata");
+        if (d.transfer_frame->width <= 0 || d.transfer_frame->height <= 0 ||
+            d.transfer_frame->width != d.codec->width ||
+            d.transfer_frame->height != d.codec->height ||
+            !d.transfer_frame->data[0] || d.transfer_frame->linesize[0] == 0) {
+            throw std::runtime_error("Transferred NVDEC frame dimensions or layout invalid");
+        }
         return describeFrame(d.transfer_frame, d.codec, false);
     }
 

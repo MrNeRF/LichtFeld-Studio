@@ -98,6 +98,43 @@ namespace lfs::io {
         std::vector<uint8_t> data;
     };
 
+    struct RosRawImage {
+        uint64_t timestamp_ns = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t step = 0;
+        std::string encoding;
+        std::span<const uint8_t> data;
+    };
+
+    struct RosOdometrySample {
+        uint64_t timestamp_ns = 0;
+        std::string frame_id;
+        std::string child_frame_id;
+        std::array<double, 3> position{};
+        std::array<double, 4> quat_xyzw{0.0, 0.0, 0.0, 1.0};
+        std::array<double, 3> linear_vel{};
+        std::array<double, 3> angular_vel{};
+    };
+
+    struct RosCameraInfo {
+        uint64_t timestamp_ns = 0;
+        std::string frame_id;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::string distortion_model;
+        std::vector<double> D;
+        std::array<double, 9> K{};
+    };
+
+    struct RosTransformStamped {
+        uint64_t timestamp_ns = 0;
+        std::string parent_frame;
+        std::string child_frame;
+        std::array<double, 3> translation{};
+        std::array<double, 4> quat_xyzw{0.0, 0.0, 0.0, 1.0};
+    };
+
     // Fast non-throwing check for an MCAP v0 file magic header.
     [[nodiscard]] bool isMcapFile(const std::filesystem::path& path) noexcept;
 
@@ -166,10 +203,29 @@ namespace lfs::io {
         std::stop_token stop = {});
 
     // ROS 1 binary message decoders.
-    [[nodiscard]] bool decodeRos1Imu(std::span<const uint8_t> payload, Ros1ImuSample& out) noexcept;
+    [[nodiscard]] bool decodeRos1Imu(std::span<const uint8_t> payload, Ros1ImuSample& out,
+                                     std::string* frame_id_out = nullptr) noexcept;
     [[nodiscard]] bool decodeRos1LivoxCustomMsg(std::span<const uint8_t> payload, LivoxLidarScan& out);
     [[nodiscard]] bool decodeRos1CompressedImage(std::span<const uint8_t> payload, bool is_foxglove_schema,
                                                  Ros1CompressedImage& out);
+    [[nodiscard]] bool decodeRos1RawImage(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                          RosRawImage& out) noexcept;
     [[nodiscard]] bool decodeRos1String(std::span<const uint8_t> payload, std::string& out);
+    [[nodiscard]] bool decodeRos1Odometry(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                          RosOdometrySample& out);
+    [[nodiscard]] bool decodeRos1CameraInfo(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                            RosCameraInfo& out);
+    [[nodiscard]] bool decodeRos1TfMessage(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                           std::vector<RosTransformStamped>& out);
+
+    // ROS 2 CDR (little-endian) message decoders.
+    [[nodiscard]] bool decodeRos2RawImageCdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                             RosRawImage& out) noexcept;
+    [[nodiscard]] bool decodeRos2OdometryCdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                             RosOdometrySample& out);
+    [[nodiscard]] bool decodeRos2CameraInfoCdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                               RosCameraInfo& out);
+    [[nodiscard]] bool decodeRos2TfMessageCdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
+                                              std::vector<RosTransformStamped>& out);
 
 } // namespace lfs::io

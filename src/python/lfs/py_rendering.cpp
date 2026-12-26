@@ -1524,7 +1524,7 @@ namespace lfs::python {
                     throw std::invalid_argument("Using dof_supersampling or dof_samples requires active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
-                    LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
+                    LOG_DEBUG("transparent viewport export failed, retrying via direct transparent RGBA fallback: {}", direct.error());
                     return rendering_manager->renderTransparentExportFallback(scene_manager, request);
                 }
                 return from_legacy_expected(std::move(direct), LegacyErrorContext{

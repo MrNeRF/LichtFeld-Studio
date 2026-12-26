@@ -673,6 +673,7 @@ class PreferencesPanel(Panel):
             lf.get_new_project_align_grid(),
             lf.get_zoom_toward_cursor_enabled(),
             float(lf.ui.get_zoom_speed_preference()),
+            bool(lf.ui.get_zoom_to_cursor_preference()),
             float(lf.ui.get_navigation_speed_preference()),
             tuple(sorted(lf.ui.get_trackpad_preferences().items())),
             lf.ui.get_camera_browse_repeat(),
@@ -1143,6 +1144,10 @@ class PreferencesPanel(Panel):
 
     def _set_zoom_speed(self, value):
         lf.ui.set_zoom_speed_preference(float(value))
+        self._refresh_selection()
+
+    def _set_zoom_to_cursor(self, enabled):
+        lf.ui.set_zoom_to_cursor_preference(bool(enabled))
         self._refresh_selection()
 
     def _set_navigation_speed(self, value):
@@ -2184,6 +2189,7 @@ class PreferencesPanel(Panel):
                 return reset_error
             lf.set_new_project_navigation_defaults("legacy_y", True)
             lf.ui.set_zoom_speed_preference(11.0)
+            lf.ui.set_zoom_to_cursor_preference(False)
             lf.ui.set_navigation_speed_preference(10.0)
             lf.ui.set_trackpad_preferences("mouse", False, 50.0, 50.0)
             lf.ui.set_camera_browse_repeat(True)
@@ -2239,6 +2245,7 @@ class PreferencesPanel(Panel):
             self._handle.dirty("new_project_align_grid")
             self._handle.dirty("zoom_toward_cursor")
             self._handle.dirty("zoom_speed")
+            self._handle.dirty("zoom_to_cursor")
             self._handle.dirty("navigation_speed")
             self._handle.dirty("pointing_device")
             self._handle.dirty("trackpad_swipe_pans")

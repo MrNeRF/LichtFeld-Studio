@@ -1096,12 +1096,19 @@ namespace lfs::rendering {
                 const float* rgba = mesh_rgba.ptr<float>();
                 const float* view_depth = mesh_depth.ptr<float>();
                 for (size_t pixel = 0; pixel < pixel_count; ++pixel) {
-                    if (rgba[3u * pixel_count + pixel] > 0.0f &&
-                        view_depth[pixel] < depth[pixel]) {
-                        image[pixel] = rgba[pixel];
-                        image[pixel_count + pixel] = rgba[pixel_count + pixel];
-                        image[2u * pixel_count + pixel] = rgba[2u * pixel_count + pixel];
-                        depth[pixel] = view_depth[pixel];
+                    const float alpha = std::clamp(rgba[3u * pixel_count + pixel], 0.0f, 1.0f);
+                    if (alpha > 0.0f && view_depth[pixel] < depth[pixel]) {
+                        const float inv_alpha = 1.0f - alpha;
+                        // Offscreen mesh RGBA is rendered premultiplied over transparent black
+                        // (opaque pixels have alpha==1 and inv_alpha==0).
+                        image[pixel] = std::clamp(rgba[pixel] + image[pixel] * inv_alpha, 0.0f, 1.0f);
+                        image[pixel_count + pixel] =
+                            std::clamp(rgba[pixel_count + pixel] + image[pixel_count + pixel] * inv_alpha, 0.0f, 1.0f);
+                        image[2u * pixel_count + pixel] =
+                            std::clamp(rgba[2u * pixel_count + pixel] + image[2u * pixel_count + pixel] * inv_alpha, 0.0f, 1.0f);
+                        if (alpha >= 0.5f) {
+                            depth[pixel] = view_depth[pixel];
+                        }
                     }
                 }
                 return Tensor::from_vector(

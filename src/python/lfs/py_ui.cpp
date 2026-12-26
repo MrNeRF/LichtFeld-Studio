@@ -6545,6 +6545,17 @@ namespace lfs::python {
             "Get the default camera zoom speed");
 
         m.def(
+            "set_zoom_to_cursor_preference",
+            [](const bool enabled) { vis::saveZoomToCursorPreference(enabled); },
+            nb::arg("enabled"),
+            "Enable or disable cursor-centered 3D viewport zoom");
+
+        m.def(
+            "get_zoom_to_cursor_preference",
+            []() -> bool { return vis::loadZoomToCursorPreference(); },
+            "Get whether cursor-centered 3D viewport zoom is enabled");
+
+        m.def(
             "set_navigation_speed_preference",
             [](const float speed, const bool persist) {
                 vis::saveNavigationSpeedPreference(speed, persist);

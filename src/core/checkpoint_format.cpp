@@ -7,6 +7,7 @@
 #include "core/path_utils.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_serialization.hpp"
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -312,15 +313,22 @@ namespace lfs::core {
                     // v5 and original v6 files use the fixed trailer. New v6
                     // writers also record the actual cursor and training times.
                     if (const auto it = params_json.find("temporal_playback"); it != params_json.end()) {
-                        if (!it->at("motion_offset").is_number_unsigned())
-                            return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
+                        if (!it->is_object() ||
+                            !it->contains("motion_offset") || !it->at("motion_offset").is_number_unsigned() ||
+                            !it->contains("first_seconds") || !it->at("first_seconds").is_number() ||
+                            !it->contains("last_seconds") || !it->at("last_seconds").is_number())
+                            return std::unexpected("Invalid checkpoint: malformed temporal playback metadata");
                         const auto recorded_offset = it->at("motion_offset").get<uint64_t>();
                         if (recorded_offset < static_cast<uint64_t>(model_end) ||
                             recorded_offset > header->params_json_offset ||
                             header->params_json_offset - recorded_offset < 3 * block)
                             return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
                         motion_offset = recorded_offset;
-                        range = TemporalSplatTimeRange{it->at("first_seconds").get<double>(), it->at("last_seconds").get<double>()};
+                        const double first_sec = it->at("first_seconds").get<double>();
+                        const double last_sec = it->at("last_seconds").get<double>();
+                        if (!std::isfinite(first_sec) || !std::isfinite(last_sec))
+                            return std::unexpected("Invalid checkpoint: non-finite temporal capture range");
+                        range = TemporalSplatTimeRange{first_sec, last_sec};
                         if (!range->valid())
                             return std::unexpected("Invalid checkpoint: invalid temporal capture range");
                     }

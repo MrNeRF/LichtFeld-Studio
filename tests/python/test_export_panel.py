@@ -1008,3 +1008,38 @@ def test_temporal_asog_export_uses_recorded_frame_rate_when_available(export_pan
     data.has_temporal_frame_rate = True
     panel._rebuild_model_records(state.nodes)
     assert panel._temporal_options() == {"opacity_tolerance": 0.05}
+
+
+def test_sog_version_selector_defaults_resets_and_forwards(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+    state.nodes = [_make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)]
+    panel._selected_nodes = {"Tree"}
+
+    # Hidden for PLY, visible for SOG and SSOG.
+    panel._format = module.ExportFormat.PLY
+    assert getters["show_sog_version"]() is False
+    panel._format = module.ExportFormat.SOG
+    assert getters["show_sog_version"]() is True
+    assert panel._sog_version == 3
+    assert panel._reset_default("sog_version") == 3
+
+    calls = []
+    monkeypatch.setattr(module.lf, "export_scene", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    panel._set_sog_version("2")
+    assert panel._sog_version == 2
+    panel._do_export()
+    assert calls[-1][1]["sog_version"] == 2
+
+    panel._exporting = False
+    assert panel._apply_reset("sog_version", 3) is True
+    assert panel._sog_version == 3
+
+    panel._format = module.ExportFormat.SSOG
+    assert getters["show_sog_version"]() is True
+    monkeypatch.setattr(module.lf.ui, "save_ssog_file_dialog", lambda name: f"/tmp/{name}.ssog", raising=False)
+    panel._set_sog_version(2)
+    panel._do_export()
+    assert calls[-1][1]["sog_version"] == 2

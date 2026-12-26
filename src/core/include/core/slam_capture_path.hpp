@@ -123,7 +123,8 @@ namespace lfs::core {
                 const auto name = path_to_utf8(it->path().filename());
                 if (name.empty() || name[0] == '.')
                     continue;
-                if (to_lower_ascii(path_to_utf8(it->path().extension())) == ".mcap")
+                const auto ext = to_lower_ascii(path_to_utf8(it->path().extension()));
+                if (ext == ".mcap" || ext == ".bag")
                     return true;
             }
             return false;
@@ -277,7 +278,7 @@ namespace lfs::core {
 
     [[nodiscard]] inline bool is_slam_capture_file_extension(const std::string_view ext) {
         const auto lower = detail::to_lower_ascii(std::string(ext));
-        return lower == ".mcap" || detail::is_slam_video_extension(lower);
+        return lower == ".mcap" || lower == ".bag" || detail::is_slam_video_extension(lower);
     }
 
     // Discovers all SLAM video files in `path` in deterministic natural order.
@@ -546,7 +547,7 @@ namespace lfs::core {
             }
 
             const auto ext = detail::to_lower_ascii(path_to_utf8(p.extension()));
-            if (ext == ".mcap") {
+            if (ext == ".mcap" || ext == ".bag") {
                 out.mcap_paths.push_back(p);
                 all_mcaps.emplace_back(input_idx, p);
             } else if (detail::is_slam_video_extension(ext)) {

@@ -38,6 +38,7 @@ namespace lfs::slam {
         void setGpsOrigin(double lat_deg, double lon_deg, double alt_m);
         [[nodiscard]] std::optional<GpsOrigin> gpsOrigin() const { return gps_origin_; }
         [[nodiscard]] bool hasGpsTrack() const { return gps_track_ && gps_track_->samples.size() >= 2; }
+        [[nodiscard]] bool hasOdometryTrack() const { return odom_track_ && odom_track_->samples.size() >= 2; }
         engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
                                   const std::optional<glm::dvec3>& position_enu = {},
                                   bool attitude_is_gimbal = false,
@@ -54,6 +55,7 @@ namespace lfs::slam {
         bool requested_ = false, qualified_ = false, calibrated_vi_ = false, gpmf_imu_ = false;
         std::shared_ptr<const engine::ImuMeasurements> source_;
         std::shared_ptr<const engine::GpsTrack> gps_track_;
+        std::shared_ptr<const engine::GpsTrack> odom_track_;
         std::optional<GpsOrigin> gps_origin_;
         std::string source_status_;
         std::optional<engine::FrameMotion> anchor_;

@@ -155,7 +155,8 @@ namespace lfs::media {
                     continue;
                 if (packet->flags & AV_PKT_FLAG_DISCARD)
                     break;
-                if (packet->pts == AV_NOPTS_VALUE) {
+                if (packet->pts == AV_NOPTS_VALUE ||
+                    (options.max_packets > 0 && out_tracks[ti].pts.size() >= options.max_packets)) {
                     av_packet_unref(packet.get());
                     return false;
                 }
@@ -345,6 +346,22 @@ namespace lfs::media {
 
         ContainerRecordingProbe result;
         result.log_profile = io::video::detectLogProfile(raw, path);
+        if (raw->metadata) {
+            if (const AVDictionaryEntry* const tag = av_dict_get(raw->metadata, "creation_time", nullptr, 0);
+                tag && tag->value && tag->value[0] != '\0') {
+                result.creation_times.emplace_back(tag->value);
+            }
+        }
+        for (unsigned i = 0; i < raw->nb_streams; ++i) {
+            const auto* const stream = raw->streams[i];
+            if (!stream || !stream->metadata || !stream->codecpar ||
+                stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+                continue;
+            if (const AVDictionaryEntry* const tag = av_dict_get(stream->metadata, "creation_time", nullptr, 0);
+                tag && tag->value && tag->value[0] != '\0') {
+                result.creation_times.emplace_back(tag->value);
+            }
+        }
 
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* const stream = raw->streams[i];

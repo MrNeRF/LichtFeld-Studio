@@ -858,6 +858,7 @@ namespace lfs::core {
         copy._scaling = copied(_scaling, "splat.scaling");
         copy._rotation = copied(_rotation, "splat.rotation");
         copy._opacity = copied(_opacity, "splat.opacity");
+        copy._opacity_linear = copied(_opacity_linear, "splat.opacity_linear");
         copy._densification_info = copied(_densification_info, "splat.densification_info");
         copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
         copy._deleted = copied(_deleted, "splat.deleted_mask");
@@ -885,6 +886,7 @@ namespace lfs::core {
         view._means = std::move(means);
         view._rotation = std::move(rotations);
         view._opacity = std::move(logits);
+        view._opacity_linear = _opacity_linear;
         view._scaling = _scaling;
         view._sh0 = _sh0;
         view._shN = _shN;
@@ -956,6 +958,7 @@ namespace lfs::core {
         copy._scaling = clone_tensor(_scaling);
         copy._rotation = clone_tensor(_rotation);
         copy._opacity = clone_tensor(_opacity);
+        copy._opacity_linear = clone_tensor(_opacity_linear);
         copy._densification_info = clone_tensor(_densification_info);
         copy._max_screen_share = clone_tensor(_max_screen_share);
         copy._deleted = clone_tensor(_deleted);
@@ -986,6 +989,7 @@ namespace lfs::core {
           _scaling(std::move(other._scaling)),
           _rotation(std::move(other._rotation)),
           _opacity(std::move(other._opacity)),
+          _opacity_linear(std::move(other._opacity_linear)),
           _densification_info(std::move(other._densification_info)),
           _max_screen_share(std::move(other._max_screen_share)),
           _deleted(std::move(other._deleted)),
@@ -1027,6 +1031,7 @@ namespace lfs::core {
             _scaling = std::move(other._scaling);
             _rotation = std::move(other._rotation);
             _opacity = std::move(other._opacity);
+            _opacity_linear = std::move(other._opacity_linear);
             _densification_info = std::move(other._densification_info);
             _max_screen_share = std::move(other._max_screen_share);
             _deleted = std::move(other._deleted);
@@ -1122,6 +1127,7 @@ namespace lfs::core {
             &_scaling,
             &_rotation,
             &_opacity,
+            &_opacity_linear,
             &_deleted,
             &_densification_info,
             &_max_screen_share,
@@ -1782,6 +1788,7 @@ namespace lfs::core {
         Tensor saved_scaling = _scaling;
         Tensor saved_rotation = _rotation;
         Tensor saved_opacity = _opacity;
+        Tensor saved_opacity_linear = _opacity_linear;
         Tensor saved_shN = _shN;
         Tensor saved_bounds = _shN_value_bounds;
         Tensor saved_deleted = _deleted;
@@ -1795,6 +1802,7 @@ namespace lfs::core {
             _scaling = saved_scaling;
             _rotation = saved_rotation;
             _opacity = saved_opacity;
+            _opacity_linear = saved_opacity_linear;
             _shN = saved_shN;
             _shN_value_bounds = saved_bounds;
             _deleted = saved_deleted;
@@ -1818,6 +1826,13 @@ namespace lfs::core {
             Tensor gathered_scaling = gather_rows(_scaling);
             Tensor gathered_rotation = gather_rows(_rotation);
             Tensor gathered_opacity = gather_rows(_opacity);
+            Tensor gathered_opacity_linear;
+            if (has_linear_opacity()) {
+                Tensor linear_src = _opacity_linear.device() == kept_indices.device()
+                                        ? _opacity_linear
+                                        : _opacity_linear.to(kept_indices.device());
+                gathered_opacity_linear = gather_rows(linear_src);
+            }
 
             if (gathered_means.size(0) != new_size || gathered_sh0.size(0) != new_size ||
                 gathered_scaling.size(0) != new_size || gathered_rotation.size(0) != new_size ||
@@ -1867,6 +1882,7 @@ namespace lfs::core {
             _scaling = std::move(new_scaling);
             _rotation = std::move(new_rotation);
             _opacity = std::move(new_opacity);
+            _opacity_linear = std::move(gathered_opacity_linear);
 
             if (gathered_shN.is_valid()) {
                 _shN_value_bounds = Tensor{};

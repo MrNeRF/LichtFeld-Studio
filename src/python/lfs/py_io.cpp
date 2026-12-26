@@ -1401,9 +1401,10 @@ namespace lfs::python {
         m.def(
             "save_sog",
             [](const PySplatData& data, const LogicalPath& path, int kmeans_iterations, bool use_gpu,
-               nb::object progress, bool include_provenance) {
+               nb::object progress, bool include_provenance, int version) {
                 io::SogSaveOptions options;
                 options.output_path = path;
+                options.version = version;
                 options.kmeans_iterations = kmeans_iterations;
                 options.use_gpu = use_gpu;
                 options.provenance = include_provenance ? core::make_provenance_stamp()
@@ -1426,7 +1427,9 @@ namespace lfs::python {
             nb::arg("data"), nb::arg("path"), nb::arg("kmeans_iterations") = 10, nb::arg("use_gpu") = true,
             nb::arg("progress") = nb::none(),
             nb::arg("include_provenance") = true,
+            nb::arg("version") = 3,
             "Save splat data as SOG compressed file. "
+            "version selects SOG v3 (default) or v2 (legacy). "
             "kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. "
             "include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.");
 
@@ -1434,9 +1437,10 @@ namespace lfs::python {
             "save_ssog",
             [](const PySplatData& data, const LogicalPath& path, int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent,
                int chunk_min_k, int kmeans_iterations, bool use_gpu,
-               nb::object progress, bool include_provenance) {
+               nb::object progress, bool include_provenance, int version) {
                 io::SsogSaveOptions options;
                 options.output_path = path;
+                options.version = version;
                 options.lod_levels = lod_levels;
                 options.lod_ratio = lod_ratio;
                 options.chunk_count_k = chunk_count_k;
@@ -1465,7 +1469,9 @@ namespace lfs::python {
             nb::arg("chunk_count_k") = 512, nb::arg("chunk_extent") = 16.0f, nb::arg("chunk_min_k") = 8, nb::arg("kmeans_iterations") = 10, nb::arg("use_gpu") = true,
             nb::arg("progress") = nb::none(),
             nb::arg("include_provenance") = true,
+            nb::arg("version") = 3,
             "Save splat data as a PlayCanvas multi-LOD SSOG (.ssog, lod-meta.json). "
+            "version selects SOG unit format v3 (default) or v2 (legacy). "
             "kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. "
             "include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.");
 

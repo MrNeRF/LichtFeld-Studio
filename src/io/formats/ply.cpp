@@ -102,8 +102,11 @@ namespace lfs::io {
         constexpr size_t FILE_SIZE_THRESHOLD_MB = 50;
         constexpr size_t VALIDATION_CANCEL_INTERVAL = 65536;
         constexpr size_t MAX_HEADER_BYTES = 1024 * 1024;
+        constexpr size_t MAX_PLY_VERTICES = 200'000'000;
+        constexpr size_t MAX_PLY_STAGING_BYTES = size_t{12} << 30;
         constexpr float MIN_ROTATION_NORM_SQUARED = 1.0e-12f;
         constexpr float OPACITY_LOGIT_CLAMP = 20.0f;
+        constexpr float LINEAR_OPACITY_EPS = 1.0e-5f;
         // Load decode + save pack: cap below full HW concurrency to leave headroom
         // for GPU driver / other workers, but allow more than the old 6-thread limit.
         constexpr int MAX_DECODE_THREADS = 16;
@@ -121,6 +124,7 @@ namespace lfs::io {
         constexpr auto POS_Y = "y"sv;
         constexpr auto POS_Z = "z"sv;
         constexpr auto OPACITY = "opacity"sv;
+        constexpr auto OPACITY_LINEAR = "opacity_linear"sv;
         constexpr auto DC_PREFIX = "f_dc_"sv;
         constexpr auto REST_PREFIX = "f_rest_"sv;
         constexpr auto SCALE_PREFIX = "scale_"sv;
@@ -435,6 +439,7 @@ namespace lfs::io {
         // Pre-computed offsets for zero-copy access
         size_t pos_x_offset = SIZE_MAX, pos_y_offset = SIZE_MAX, pos_z_offset = SIZE_MAX;
         size_t opacity_offset = SIZE_MAX;
+        size_t opacity_linear_offset = SIZE_MAX;
         size_t scale_offsets[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
         size_t rot_offsets[4] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
         size_t dc_offsets[ply_constants::MAX_DC_COMPONENTS];
@@ -452,7 +457,13 @@ namespace lfs::io {
                    pos_y_offset != SIZE_MAX &&
                    pos_z_offset != SIZE_MAX;
         }
-        [[nodiscard]] bool has_opacity() const { return opacity_offset != SIZE_MAX; }
+        [[nodiscard]] bool has_opacity() const {
+            return opacity_linear_offset != SIZE_MAX || opacity_offset != SIZE_MAX;
+        }
+        [[nodiscard]] bool uses_linear_opacity() const { return opacity_linear_offset != SIZE_MAX; }
+        [[nodiscard]] size_t effective_opacity_offset() const {
+            return opacity_linear_offset != SIZE_MAX ? opacity_linear_offset : opacity_offset;
+        }
         [[nodiscard]] bool has_any_scaling() const {
             return scale_offsets[0] != SIZE_MAX ||
                    scale_offsets[1] != SIZE_MAX ||
@@ -760,6 +771,12 @@ namespace lfs::io {
                                         "(duplicate_line={}, text='{}')",
                                         lines_parsed, line));
                     }
+                    if (element_count > ply_constants::MAX_PLY_VERTICES) {
+                        throw_ply_error(
+                            lfs::ErrorCode::ResourceExhausted,
+                            std::format("PLY vertex count {} exceeds maximum supported limit {}",
+                                        element_count, ply_constants::MAX_PLY_VERTICES));
+                    }
                     layout.vertex_count = element_count;
                     layout.vertex_stride = 0;
                     has_vertex_element = true;
@@ -845,6 +862,7 @@ namespace lfs::io {
                     prop_name == ply_constants::POS_Y ||
                     prop_name == ply_constants::POS_Z ||
                     prop_name == ply_constants::OPACITY ||
+                    prop_name == ply_constants::OPACITY_LINEAR ||
                     prop_name.starts_with(ply_constants::DC_PREFIX) ||
                     prop_name.starts_with(ply_constants::REST_PREFIX) ||
                     prop_name.starts_with(ply_constants::SCALE_PREFIX) ||
@@ -869,6 +887,8 @@ namespace lfs::io {
                         }
                     } else if (prop_name == ply_constants::OPACITY) {
                         layout.opacity_offset = layout.vertex_stride;
+                    } else if (prop_name == ply_constants::OPACITY_LINEAR) {
+                        layout.opacity_linear_offset = layout.vertex_stride;
                     } else if (prop_name.starts_with(ply_constants::DC_PREFIX)) {
                         int idx = 0;
                         if (!parse_property_index(prop_name, ply_constants::DC_PREFIX,
@@ -976,6 +996,12 @@ namespace lfs::io {
             return std::copysign(ply_constants::OPACITY_LOGIT_CLAMP, value);
         }
         return value;
+    }
+
+    [[nodiscard]] float linear_opacity_to_logit(const float linear) {
+        const float clamped = std::clamp(
+            linear, ply_constants::LINEAR_OPACITY_EPS, 1.0f - ply_constants::LINEAR_OPACITY_EPS);
+        return std::log(clamped / (1.0f - clamped));
     }
 
     [[nodiscard]] tbb::task_arena& ply_decode_arena() {
@@ -1114,6 +1140,7 @@ namespace lfs::io {
         assert_offset(layout.pos_y_offset, "y");
         assert_offset(layout.pos_z_offset, "z");
         assert_offset(layout.opacity_offset, "opacity");
+        assert_offset(layout.opacity_linear_offset, "opacity_linear");
         for (const size_t offset : layout.scale_offsets)
             assert_offset(offset, "scale");
         for (const size_t offset : layout.rot_offsets)
@@ -1146,6 +1173,14 @@ namespace lfs::io {
         };
         const auto read_opacity = [&](const char* row, const size_t offset, bool& invalid) {
             const float value = read_unaligned_float32(row + offset);
+            if (layout.uses_linear_opacity()) {
+                if (!std::isfinite(value)) {
+                    invalid = true;
+                    ++validation.non_finite_value_count;
+                    return value;
+                }
+                return linear_opacity_to_logit(value);
+            }
             if (std::isnan(value)) {
                 invalid = true;
                 ++validation.non_finite_value_count;
@@ -1167,7 +1202,7 @@ namespace lfs::io {
             (void)read_field(row, layout.pos_z_offset, invalid);
 
             if (layout.has_opacity()) {
-                (void)read_opacity(row, layout.opacity_offset, invalid);
+                (void)read_opacity(row, layout.effective_opacity_offset(), invalid);
             }
 
             if (layout.has_scaling()) {
@@ -1485,14 +1520,22 @@ namespace lfs::io {
     void extract_opacity_to_host(const char* vertex_data,
                                  const FastPropertyLayout& layout,
                                  const std::span<const size_t> rows,
-                                 float* output) {
+                                 float* output,
+                                 float* linear_output = nullptr) {
         if (!layout.has_opacity())
             return;
 
         const size_t stride = layout.vertex_stride;
+        const size_t offset = layout.effective_opacity_offset();
+        const bool is_linear = layout.uses_linear_opacity();
         parallel_for_ply_rows(layout.vertex_count, rows, ply_constants::BLOCK_SIZE_LARGE, [&](const size_t output_row, const size_t source_row) {
-            const float value = read_unaligned_float32(vertex_data + source_row * stride + layout.opacity_offset);
-            output[output_row] = repair_infinite_opacity_logit(value, nullptr);
+            const float value = read_unaligned_float32(vertex_data + source_row * stride + offset);
+            if (is_linear && linear_output != nullptr) {
+                linear_output[output_row] = std::isfinite(value) ? std::max(0.0f, value) : 0.0f;
+            }
+            output[output_row] = is_linear
+                                     ? linear_opacity_to_logit(value)
+                                     : repair_infinite_opacity_logit(value, nullptr);
         });
     }
 
@@ -1632,12 +1675,14 @@ namespace lfs::io {
         HostBuffer sh0;
         HostBuffer shN_swizzled;
         HostBuffer opacity;
+        HostBuffer opacity_linear;
         HostBuffer scaling;
         HostBuffer rotation;
 
         [[nodiscard]] bool valid() const {
             return !means.alloc_failed && !sh0.alloc_failed && !shN_swizzled.alloc_failed &&
-                   !opacity.alloc_failed && !scaling.alloc_failed && !rotation.alloc_failed;
+                   !opacity.alloc_failed && !opacity_linear.alloc_failed &&
+                   !scaling.alloc_failed && !rotation.alloc_failed;
         }
 
         void reset() noexcept {
@@ -1709,7 +1754,21 @@ namespace lfs::io {
                         };
                         const auto read_opacity = [&] {
                             const float value =
-                                read_unaligned_float32(row + layout.opacity_offset);
+                                read_unaligned_float32(row + layout.effective_opacity_offset());
+                            if (layout.uses_linear_opacity()) {
+                                if (!std::isfinite(value)) {
+                                    invalid = true;
+                                    ++local_non_finite_values;
+                                    if (host.opacity_linear.ptr) {
+                                        host.opacity_linear.ptr[row_index] = 0.0f;
+                                    }
+                                    return value;
+                                }
+                                if (host.opacity_linear.ptr) {
+                                    host.opacity_linear.ptr[row_index] = std::max(0.0f, value);
+                                }
+                                return linear_opacity_to_logit(value);
+                            }
                             if (std::isnan(value)) {
                                 invalid = true;
                                 ++local_non_finite_values;
@@ -2059,21 +2118,47 @@ namespace lfs::io {
 
             const auto make_staging = [&](const size_t gaussian_count,
                                           const bool include_shN) {
+                const size_t means_f = checked_float_count(gaussian_count, 3, "SplatData.means");
+                const size_t sh0_f = checked_float_count(
+                    checked_float_count(gaussian_count,
+                                        static_cast<size_t>(sh0_dim1),
+                                        "SplatData.sh0"),
+                    static_cast<size_t>(sh0_dim2),
+                    "SplatData.sh0");
+                const size_t shN_f = include_shN ? shN_count_for(gaussian_count) : 0;
+                const size_t opacity_f = gaussian_count;
+                const size_t opacity_linear_f = layout.uses_linear_opacity() ? gaussian_count : 0;
+                const size_t scaling_f = checked_float_count(gaussian_count, 3, "SplatData.scaling");
+                const size_t rotation_f = checked_float_count(gaussian_count, 4, "SplatData.rotation");
+
+                size_t total_floats = 0;
+                for (const size_t part : {means_f, sh0_f, shN_f, opacity_f, opacity_linear_f, scaling_f, rotation_f}) {
+                    if (part > std::numeric_limits<size_t>::max() - total_floats) {
+                        throw_ply_error(lfs::ErrorCode::ResourceExhausted,
+                                        "PLY staging buffer size overflow");
+                    }
+                    total_floats += part;
+                }
+                size_t total_bytes = 0;
+                if (!checked_mul_size(total_floats, sizeof(float), total_bytes) ||
+                    total_bytes > ply_constants::MAX_PLY_STAGING_BYTES) {
+                    throw_ply_error(
+                        lfs::ErrorCode::ResourceExhausted,
+                        std::format("PLY staging buffer ({} bytes) exceeds maximum supported limit ({} bytes)",
+                                    total_bytes, ply_constants::MAX_PLY_STAGING_BYTES),
+                        lfs::SmallFields{}
+                            .add("gaussian_count", static_cast<std::int64_t>(gaussian_count))
+                            .add("requested_bytes", static_cast<std::int64_t>(total_bytes)));
+                }
+
                 return PlyHostStaging{
-                    .means = HostBuffer(checked_float_count(
-                        gaussian_count, 3, "SplatData.means")),
-                    .sh0 = HostBuffer(checked_float_count(
-                        checked_float_count(gaussian_count,
-                                            static_cast<size_t>(sh0_dim1),
-                                            "SplatData.sh0"),
-                        static_cast<size_t>(sh0_dim2),
-                        "SplatData.sh0")),
-                    .shN_swizzled = HostBuffer(include_shN ? shN_count_for(gaussian_count) : 0, true),
-                    .opacity = HostBuffer(gaussian_count),
-                    .scaling = HostBuffer(checked_float_count(
-                        gaussian_count, 3, "SplatData.scaling")),
-                    .rotation = HostBuffer(checked_float_count(
-                        gaussian_count, 4, "SplatData.rotation")),
+                    .means = HostBuffer(means_f),
+                    .sh0 = HostBuffer(sh0_f),
+                    .shN_swizzled = HostBuffer(shN_f, true),
+                    .opacity = HostBuffer(opacity_f),
+                    .opacity_linear = HostBuffer(opacity_linear_f),
+                    .scaling = HostBuffer(scaling_f),
+                    .rotation = HostBuffer(rotation_f),
                 };
             };
 
@@ -2089,6 +2174,7 @@ namespace lfs::io {
                 note(staging.sh0, "sh0");
                 note(staging.shN_swizzled, "shN");
                 note(staging.opacity, "opacity");
+                note(staging.opacity_linear, "opacity_linear");
                 note(staging.scaling, "scaling");
                 note(staging.rotation, "rotation");
                 return fields;
@@ -2177,7 +2263,8 @@ namespace lfs::io {
 
                 if (layout.has_opacity()) {
                     extract_opacity_to_host(vertex_data, layout, rows_to_load,
-                                            host.opacity.ptr);
+                                            host.opacity.ptr,
+                                            host.opacity_linear.ptr);
                 } else {
                     std::fill(host.opacity.ptr, host.opacity.ptr + host.opacity.count, 0.0f);
                 }
@@ -2287,6 +2374,11 @@ namespace lfs::io {
                 host_span(host.rotation), {N, 4}, options, "SplatData.rotation");
             Tensor opacity = allocate_float_tensor(
                 host_span(host.opacity), {N, 1}, options, "SplatData.opacity");
+            Tensor opacity_linear;
+            if (layout.uses_linear_opacity() && host.opacity_linear.count == N) {
+                opacity_linear = allocate_float_tensor(
+                    host_span(host.opacity_linear), {N, 1}, options, "SplatData.opacity_linear");
+            }
 
             {
                 TensorUploadBatch uploads;
@@ -2298,6 +2390,9 @@ namespace lfs::io {
                 uploads.enqueue(scaling, host_span(host.scaling), "SplatData.scaling");
                 uploads.enqueue(rotation, host_span(host.rotation), "SplatData.rotation");
                 uploads.enqueue(opacity, host_span(host.opacity), "SplatData.opacity");
+                if (opacity_linear.is_valid()) {
+                    uploads.enqueue(opacity_linear, host_span(host.opacity_linear), "SplatData.opacity_linear");
+                }
                 uploads.wait();
                 if (encode_shN_q16) {
                     if (host.shN_swizzled.count > 0) {
@@ -2329,6 +2424,9 @@ namespace lfs::io {
                 SplatData::ShNLayout::Swizzled);
             if (encode_shN_q16) {
                 splat_data.set_active_sh_degree(sh_degree, std::move(shN_bounds));
+            }
+            if (opacity_linear.is_valid()) {
+                splat_data.set_opacity_linear(std::move(opacity_linear));
             }
             splat_data.set_antialiased(layout.antialiased);
 
@@ -4374,7 +4472,7 @@ namespace lfs::io {
             if (name_start == std::string_view::npos)
                 return;
             const std::string_view name = property.substr(name_start + 1);
-            has_opacity |= name == ply_constants::OPACITY;
+            has_opacity |= (name == ply_constants::OPACITY || name == ply_constants::OPACITY_LINEAR);
             has_scale |= name == "scale_0";
             has_rotation |= name == "rot_0";
         });
@@ -4623,6 +4721,11 @@ namespace lfs::io {
                 return failure(lfs::ErrorCode::DataLoss, std::format(
                                                              "PLY point cloud must contain at least one vertex (vertex_count={})", N));
             }
+            if (N > ply_constants::MAX_PLY_VERTICES) {
+                return failure(lfs::ErrorCode::ResourceExhausted,
+                               std::format("PLY vertex count {} exceeds maximum supported limit {}",
+                                           N, ply_constants::MAX_PLY_VERTICES));
+            }
 
             const size_t remaining_bytes = file_size >= data_offset ? (file_size - data_offset) : 0;
             if (vertex_stride == 0 || N > remaining_bytes / vertex_stride) {
@@ -4861,6 +4964,47 @@ namespace lfs::io {
 
             tinyply::PlyFile ply;
             ply.parse_header(file);
+
+            // Pre-check tinyply header element counts against remaining file bytes and MAX_PLY_VERTICES
+            // before tinyply allocates element storage in ply.read(file).
+            {
+                const std::streampos header_end = file.tellg();
+                std::error_code fsz_ec;
+                const uint64_t file_bytes = lfs::core::native_fs::file_size(filepath, fsz_ec);
+                const uint64_t remaining_bytes =
+                    (!fsz_ec && header_end >= 0 && static_cast<uint64_t>(header_end) <= file_bytes)
+                        ? (file_bytes - static_cast<uint64_t>(header_end))
+                        : 0;
+                const bool is_binary = ply.is_binary_file();
+                for (const auto& elem : ply.get_elements()) {
+                    if (elem.size > ply_constants::MAX_PLY_VERTICES) {
+                        return std::unexpected(std::format(
+                            "PLY element '{}' count ({}) exceeds maximum supported limit ({})",
+                            elem.name, elem.size, ply_constants::MAX_PLY_VERTICES));
+                    }
+                    if (elem.size == 0)
+                        continue;
+                    uint64_t min_row_bytes = 0;
+                    if (is_binary) {
+                        for (const auto& prop : elem.properties) {
+                            if (prop.isList) {
+                                min_row_bytes += tinyply::PropertyTable.at(prop.listType).stride;
+                            } else {
+                                min_row_bytes += tinyply::PropertyTable.at(prop.propertyType).stride;
+                            }
+                        }
+                    } else {
+                        min_row_bytes = 2; // At least one character + newline per ASCII element row.
+                    }
+                    if (min_row_bytes > 0 && elem.size > remaining_bytes / min_row_bytes) {
+                        return std::unexpected(std::format(
+                            "PLY element '{}' declares {} entries requiring at least {} bytes, "
+                            "exceeding {} remaining bytes in file",
+                            elem.name, elem.size,
+                            static_cast<uint64_t>(elem.size) * min_row_bytes, remaining_bytes));
+                    }
+                }
+            }
 
             std::shared_ptr<tinyply::PlyData> vertices;
             try {

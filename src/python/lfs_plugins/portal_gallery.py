@@ -166,6 +166,7 @@ class PortalGalleryClient:
         self.change_sequence = None
         self.max_file_bytes = None
         self.storage_hosts = None
+        self.sog_versions = None
         self._logged_storage_hosts = set()
         self.processing_deadline = None
         self.user_agent = "LichtFeld-Studio/" + getattr(account, "_client_version", _default_client_version())
@@ -185,7 +186,18 @@ class PortalGalleryClient:
                 raise PortalProtocolError(UNSUPPORTED_PORTAL)
             self.max_file_bytes = result.get("maxFileBytes", DEFAULT_MAX_FILE_BYTES)
             self.storage_hosts = result.get("storageHosts")
+            if "sogVersions" in result:
+                raw_sog_versions = result.get("sogVersions")
+                self.sog_versions = [v for v in raw_sog_versions if type(v) is int] if isinstance(raw_sog_versions, list) else []
+            else:
+                self.sog_versions = None
         return result
+
+    def negotiated_sog_version(self):
+        if self.sog_versions is None:
+            return 2  # Legacy portal omitting sogVersions capability
+        supported = [v for v in self.sog_versions if v in (2, 3)]
+        return max(supported) if supported else None
 
     def _response(self, path, *, etag=None, max_bytes=4 * 1024 * 1024):
         return self.account.request_response_authenticated("GET", API + path,

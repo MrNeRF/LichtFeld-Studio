@@ -1330,7 +1330,7 @@ namespace lfs::python {
                        int spz_version,
                        bool include_provenance,
                        bool apply_modifiers,
-                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
+                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal, int sog_version) {
         if (!g_export_callback)
             return;
 
@@ -1344,7 +1344,7 @@ namespace lfs::python {
                           rad_flip_y,
                           rad_streamable,
                           spz_version,
-                          include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
+                          include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal, sog_version);
     }
 
     void cancel_active_operator() {

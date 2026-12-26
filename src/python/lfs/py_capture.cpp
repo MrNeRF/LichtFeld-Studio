@@ -530,6 +530,13 @@ namespace lfs::python {
                     d["log_profile"] = c.preview.log_profile;
                     d["projection"] = c.preview.projection;
                     d["projection_calibrated"] = bool(c.preview.calibration);
+                    d["creation_epoch_s"] = c.creation_epoch_s;
+                    d["take_group_index"] = c.take_group_index;
+                    d["take_start_label"] = c.take_start_label;
+                    d["eis_status"] = c.eis_status;
+                    d["has_attitude"] = c.has_attitude;
+                    d["has_gps"] = c.has_gps;
+                    d["tracking_calibration_kind"] = c.tracking_calibration_kind;
                     out.append(d);
                 }
                 return out; })

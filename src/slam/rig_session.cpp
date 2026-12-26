@@ -2947,7 +2947,13 @@ namespace lfs::slam {
         const auto& features = prepared.features;
         const auto tracking_begin = Clock::now();
         timing.tracking_started_ns = now_ns();
-        p.tracked = p.tracker->process(features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr);
+        const std::array<core::Tensor, 2> sky_lens_rgb{
+            p.frame.cameras[0].preview_rgb.is_valid() ? p.frame.cameras[0].preview_rgb : p.frame.cameras[0].rgb,
+            p.frame.cameras[1].preview_rgb.is_valid() ? p.frame.cameras[1].preview_rgb : p.frame.cameras[1].rgb,
+        };
+        p.tracked = p.tracker->process(
+            features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr,
+            &sky_lens_rgb);
         state.tracking_ms = elapsed(tracking_begin) * 1000;
         state.feature_ms = features.total_seconds * 1000 + timing.cross_lens_match_ms;
         ++state.frames;

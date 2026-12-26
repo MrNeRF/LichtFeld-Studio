@@ -5448,7 +5448,7 @@ namespace lfs::training {
                         train_dataset_->get_cameras(),
                         /*retain_mv_thumbs=*/!params_.optimization.use_lidar_priors,
                         sky_source_masks(params_.optimization));
-                    const bool sky_masks = has_skybox_segment_masks();
+                    const bool sky_masks = any_skybox_segment_masks();
                     bool switched_from_closed = false;
                     if (sky.is_closed_black() && !sky_masks) {
                         // Skysphere was explicitly selected: never lock to dead black.
@@ -6512,7 +6512,7 @@ namespace lfs::training {
                     if (skybox_)
                         skybox_->sky_votes() = {};
                     clear_skybox_snapshot();
-                } else if (lidar_scene_enclosed_ && !has_skybox_segment_masks()) {
+                } else if (lidar_scene_enclosed_ && !any_skybox_segment_masks()) {
                     lidar_enclosed_random_bg_.store(true, std::memory_order_release);
                     skybox_state_.store(SkyboxState::Off, std::memory_order_release);
                     skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
@@ -6531,7 +6531,7 @@ namespace lfs::training {
                             sky_source_masks(params.optimization));
                         skybox_disable_nullspace_reg_ = summary.narrow_sky;
                     }
-                    if (sky.is_closed_black() && !has_skybox_segment_masks()) {
+                    if (sky.is_closed_black() && !any_skybox_segment_masks()) {
                         sky.initialize_neutral_learnable();
                         skybox_disable_nullspace_reg_ = true;
                         skybox_notice_.store(SkyboxNotice::WeakDetectionNeutral, std::memory_order_release);
@@ -9165,10 +9165,11 @@ namespace lfs::training {
     }
 
     // SfM support comes from the original reconstruction only: never from LiDAR, random or explicitly supplied
-    // initial content, nor when segmentation masks decide the sky.
+    // initial content, nor when EVERY training view already has segmentation masks deciding the sky.
+    // Mixed datasets (some masked, some unmasked) keep SfM sky priors for the unmasked views.
     bool Trainer::eligible_for_sfm_support() const {
         return strategy_ && train_dataset_ && !params_.optimization.use_lidar_priors &&
-               !params_.optimization.random && !params_.init_path && !has_skybox_segment_masks();
+               !params_.optimization.random && !params_.init_path && !all_skybox_segment_masks();
     }
 
     // Fresh starts and resumes reject seeds under the same conditions, so both rebuild the same support.
@@ -9176,18 +9177,55 @@ namespace lfs::training {
         return eligible_for_sfm_support() && !strategy_->get_model().has_frozen_ranges();
     }
 
-    bool Trainer::has_skybox_segment_masks() const {
+    Trainer::SkyboxMaskCoverageCache Trainer::resolve_skybox_mask_coverage() const {
         using lfs::core::param::MaskMode;
         const auto& opt = params_.optimization;
-        if (opt.mask_mode != MaskMode::Segment && opt.mask_mode != MaskMode::SegmentAndIgnore)
-            return false;
-        if (!train_dataset_)
-            return false;
-        for (const auto& cam : train_dataset_->get_cameras()) {
-            if (cam && (cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha())))
-                return true;
+        const void* dataset_ptr = train_dataset_.get();
+        const size_t cam_count = train_dataset_ ? train_dataset_->get_cameras().size() : 0u;
+        const std::uint64_t mask_rev = lfs::core::Camera::global_mask_revision();
+        if (skybox_mask_coverage_cache_ &&
+            skybox_mask_coverage_cache_->dataset == dataset_ptr &&
+            skybox_mask_coverage_cache_->camera_count == cam_count &&
+            skybox_mask_coverage_cache_->mask_mode == opt.mask_mode &&
+            skybox_mask_coverage_cache_->use_alpha_as_mask == opt.use_alpha_as_mask &&
+            skybox_mask_coverage_cache_->mask_revision == mask_rev) {
+            return *skybox_mask_coverage_cache_;
         }
-        return false;
+        SkyboxMaskCoverageCache result{
+            .dataset = dataset_ptr,
+            .camera_count = cam_count,
+            .mask_mode = opt.mask_mode,
+            .use_alpha_as_mask = opt.use_alpha_as_mask,
+            .mask_revision = mask_rev,
+            .any_masked = false,
+            .all_masked = false,
+        };
+        if ((opt.mask_mode == MaskMode::Segment || opt.mask_mode == MaskMode::SegmentAndIgnore) &&
+            train_dataset_) {
+            bool saw_camera = false;
+            bool all = true;
+            for (const auto& cam : train_dataset_->get_cameras()) {
+                if (!cam)
+                    continue;
+                saw_camera = true;
+                const bool masked = cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha());
+                if (masked)
+                    result.any_masked = true;
+                else
+                    all = false;
+            }
+            result.all_masked = saw_camera && all;
+        }
+        skybox_mask_coverage_cache_ = result;
+        return result;
+    }
+
+    bool Trainer::any_skybox_segment_masks() const {
+        return resolve_skybox_mask_coverage().any_masked;
+    }
+
+    bool Trainer::all_skybox_segment_masks() const {
+        return resolve_skybox_mask_coverage().all_masked;
     }
 
     lfs::core::SkyboxShellOptions Trainer::export_shell_options() const {
@@ -9275,7 +9313,7 @@ namespace lfs::training {
             }
             return;
         }
-        if (lidar_scene_enclosed_ && !has_skybox_segment_masks()) {
+        if (lidar_scene_enclosed_ && !any_skybox_segment_masks()) {
             if (train_dataset_) {
                 auto& sky = ensure_skybox();
                 (void)sky.fit_parallax_prior(train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false,
@@ -9300,7 +9338,7 @@ namespace lfs::training {
                 train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks(params_.optimization));
             skybox_disable_nullspace_reg_ = summary.narrow_sky;
         }
-        if (sky.is_closed_black() && !has_skybox_segment_masks()) {
+        if (sky.is_closed_black() && !any_skybox_segment_masks()) {
             sky.initialize_neutral_learnable();
             skybox_disable_nullspace_reg_ = true;
             skybox_notice_.store(SkyboxNotice::WeakDetectionNeutral, std::memory_order_release);
@@ -9319,7 +9357,7 @@ namespace lfs::training {
     void Trainer::evaluate_lidar_enclosure_switch() {
         if (!lidar_priors_active_ || !lidar_priors_ || !train_dataset_ ||
             params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere ||
-            has_skybox_segment_masks()) {
+            any_skybox_segment_masks()) {
             return;
         }
         // Preserve a resumed checkpoint whose skysphere has already been trained.
@@ -9382,7 +9420,7 @@ namespace lfs::training {
                     train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks(params_.optimization));
                 bool disable_nullspace_reg = summary.narrow_sky;
                 SkyboxNotice notice = SkyboxNotice::None;
-                if (new_sky->is_closed_black() && !has_skybox_segment_masks()) {
+                if (new_sky->is_closed_black() && !any_skybox_segment_masks()) {
                     new_sky->initialize_neutral_learnable();
                     disable_nullspace_reg = true;
                     notice = SkyboxNotice::WeakDetectionNeutral;
@@ -10332,9 +10370,20 @@ namespace lfs::training {
                 // they are frozen for the controller distillation or sparsified, it would absorb their error instead.
                 auto* const learning_fit = update_gaussians_this_iter && !in_sparsification ? fit : nullptr;
                 // The sky follows the photos under the same rule (closed-black locks are invariant).
+                // Fail closed whenever an expected external segment mask failed to load OR when an
+                // unmasked view in a mixed dataset lacks a geometric (LiDAR/SfM) backward mask.
+                const bool expected_external_skybox_mask =
+                    step_skybox_active &&
+                    (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
+                     step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
+                    cam && (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
+                const bool skybox_mask_unprotected =
+                    step_skybox_active && !has_external_skybox_mask && !skybox_bwd_mask.has_value() &&
+                    (expected_external_skybox_mask || any_skybox_segment_masks());
                 const bool skybox_learns = update_gaussians_this_iter && !in_sparsification && !in_popspa &&
                                            step_skybox_active &&
-                                           !closed_black_skybox;
+                                           !closed_black_skybox &&
+                                           !skybox_mask_unprotected;
                 const bool run_fastgs_gaussian_backward =
                     fastgs_path &&
                     update_gaussians_this_iter;

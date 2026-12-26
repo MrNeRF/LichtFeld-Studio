@@ -24,6 +24,10 @@
 #include "core/tensor_export.hpp"
 #include "core/tensor_sh.hpp"
 #include "cuda/emeans.hpp"
+#if LFS_HAS_CUDA
+#include "core/tensor_cuda_interop.hpp"
+#include "cuda/sog_pack.hpp"
+#endif
 #include "formats/archive_member_names.hpp"
 #include "io/atomic_output.hpp"
 #include "io/error.hpp"
@@ -71,8 +75,10 @@ namespace lfs::io {
             return index;
         }
 
-        // SH coefficient counts per degree
-        constexpr int SH_COEFFS[] = {0, 3, 8, 15};
+        // SH coefficient counts per degree (degree 4 supported on v3 read via truncation to SH3)
+        constexpr int SH_COEFFS[] = {0, 3, 8, 15, 24};
+        constexpr int MAX_SH_PALETTE_V2 = 65'536;
+        constexpr int MAX_SH_PALETTE_V3 = 262'144; // 64 * 4096 (24-bit labels)
 
         // Bound allocations derived from untrusted SOG metadata.
         constexpr size_t MAX_SOG_SPLATS = 100'000'000;
@@ -190,29 +196,89 @@ namespace lfs::io {
                 int palette_size = 0;
                 int bands = 0;
                 int coeffs = 0;
+                int source_bands = 0;
+                int source_coeffs = 0;
                 std::vector<std::string> files;
             };
             std::optional<SHData> shN;
+            std::optional<float> opacity_max;
         };
+
+        bool parse_strict_int(
+            const nlohmann::json& j,
+            const std::string_view field_name,
+            int& out,
+            std::string& error_out) {
+            if (j.is_boolean() || !(j.is_number_integer() || j.is_number_unsigned())) {
+                error_out = std::format("SOG field '{}' must be an integer", field_name);
+                return false;
+            }
+            if (j.is_number_unsigned()) {
+                const uint64_t val = j.get<uint64_t>();
+                if (val > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    error_out = std::format("SOG field '{}' overflows int32", field_name);
+                    return false;
+                }
+                out = static_cast<int>(val);
+                return true;
+            }
+            const int64_t val = j.get<int64_t>();
+            if (val < std::numeric_limits<int>::min() || val > std::numeric_limits<int>::max()) {
+                error_out = std::format("SOG field '{}' overflows int32", field_name);
+                return false;
+            }
+            out = static_cast<int>(val);
+            return true;
+        }
+
+        bool parse_float_array(
+            const nlohmann::json& j,
+            const std::string_view field_name,
+            std::vector<float>& out,
+            std::string& error_out) {
+            if (!j.is_array()) {
+                error_out = std::format("SOG field '{}' must be an array", field_name);
+                return false;
+            }
+            out.clear();
+            out.reserve(j.size());
+            for (const auto& elem : j) {
+                if (elem.is_boolean() || !elem.is_number()) {
+                    error_out = std::format("SOG field '{}' must contain only numbers", field_name);
+                    return false;
+                }
+                const double val = elem.get<double>();
+                if (!std::isfinite(val) || std::abs(val) > static_cast<double>(std::numeric_limits<float>::max())) {
+                    error_out = std::format("SOG field '{}' contains a non-finite number", field_name);
+                    return false;
+                }
+                out.push_back(static_cast<float>(val));
+            }
+            return true;
+        }
 
         std::expected<SogMetadata, std::string> parse_metadata(
             const std::string& json_str) {
 
             try {
                 auto json = nlohmann::json::parse(json_str);
+                if (!json.is_object()) {
+                    return std::unexpected("SOG metadata root must be a JSON object");
+                }
                 SogMetadata meta;
+                std::string err;
 
-                // Basic fields
-                meta.version = json.at("version").get<int>();
-                meta.count = json.at("count").get<int>();
+                // Basic fields (strict exact integer parsing)
+                if (!parse_strict_int(json.at("version"), "version", meta.version, err))
+                    return std::unexpected(err);
+                if (!parse_strict_int(json.at("count"), "count", meta.count, err))
+                    return std::unexpected(err);
 
                 // Width and height might not be in meta.json (calculated from texture)
-                if (json.contains("width")) {
-                    meta.width = json["width"].get<int>();
-                }
-                if (json.contains("height")) {
-                    meta.height = json["height"].get<int>();
-                }
+                if (json.contains("width") && !parse_strict_int(json["width"], "width", meta.width, err))
+                    return std::unexpected(err);
+                if (json.contains("height") && !parse_strict_int(json["height"], "height", meta.height, err))
+                    return std::unexpected(err);
                 if (json.contains("model") && json["model"].is_string()) {
                     const std::string model = json["model"].get<std::string>();
                     std::string lower;
@@ -224,44 +290,74 @@ namespace lfs::io {
                 }
 
                 // Position bounds
-                auto means = json.at("means");
-                meta.means_mins = means.at("mins").get<std::vector<float>>();
-                meta.means_maxs = means.at("maxs").get<std::vector<float>>();
+                const auto& means = json.at("means");
+                if (!means.is_object())
+                    return std::unexpected("SOG 'means' must be an object");
+                if (!parse_float_array(means.at("mins"), "means.mins", meta.means_mins, err))
+                    return std::unexpected(err);
+                if (!parse_float_array(means.at("maxs"), "means.maxs", meta.means_maxs, err))
+                    return std::unexpected(err);
                 meta.means_files = means.at("files").get<std::vector<std::string>>();
 
                 // Scales
-                auto scales = json.at("scales");
-                meta.scales_codebook = scales.at("codebook").get<std::vector<float>>();
+                const auto& scales = json.at("scales");
+                if (!scales.is_object())
+                    return std::unexpected("SOG 'scales' must be an object");
+                if (!parse_float_array(scales.at("codebook"), "scales.codebook", meta.scales_codebook, err))
+                    return std::unexpected(err);
                 meta.scales_files = scales.at("files").get<std::vector<std::string>>();
 
                 // Quaternions
-                auto quats = json.at("quats");
+                const auto& quats = json.at("quats");
+                if (!quats.is_object())
+                    return std::unexpected("SOG 'quats' must be an object");
                 meta.quats_files = quats.at("files").get<std::vector<std::string>>();
 
                 // Colors
-                auto sh0 = json.at("sh0");
-                meta.sh0_codebook = sh0.at("codebook").get<std::vector<float>>();
+                const auto& sh0 = json.at("sh0");
+                if (!sh0.is_object())
+                    return std::unexpected("SOG 'sh0' must be an object");
+                if (!parse_float_array(sh0.at("codebook"), "sh0.codebook", meta.sh0_codebook, err))
+                    return std::unexpected(err);
                 meta.sh0_files = sh0.at("files").get<std::vector<std::string>>();
+
+                // Optional v3 opacity metadata (strictly validated)
+                if (json.contains("opacity")) {
+                    if (meta.version < 3 || !json["opacity"].is_object() ||
+                        !json["opacity"].contains("max") ||
+                        json["opacity"]["max"].is_boolean() ||
+                        !json["opacity"]["max"].is_number()) {
+                        return std::unexpected("SOG 'opacity' metadata is invalid");
+                    }
+                    const double op_max = json["opacity"]["max"].get<double>();
+                    if (!std::isfinite(op_max) || op_max <= 1.0 ||
+                        op_max > static_cast<double>(sog::OPACITY_MAX_V3) + 1e-6) {
+                        return std::unexpected("SOG 'opacity.max' must be in (1.0, 1.5625]");
+                    }
+                    meta.opacity_max = static_cast<float>(op_max);
+                }
 
                 // Optional spherical harmonics
                 if (json.contains("shN")) {
-                    auto shN = json.at("shN");
+                    const auto& shN = json.at("shN");
+                    if (!shN.is_object())
+                        return std::unexpected("SOG 'shN' must be an object");
                     SogMetadata::SHData sh_data;
-                    sh_data.codebook = shN.at("codebook").get<std::vector<float>>();
+                    if (!parse_float_array(shN.at("codebook"), "shN.codebook", sh_data.codebook, err))
+                        return std::unexpected(err);
                     sh_data.files = shN.at("files").get<std::vector<std::string>>();
 
-                    // Optional fields
                     if (shN.contains("count")) {
-                        sh_data.palette_size = shN["count"].get<int>();
-                    } else if (shN.contains("palette_size")) {
-                        sh_data.palette_size = shN["palette_size"].get<int>();
+                        if (!parse_strict_int(shN["count"], "shN.count", sh_data.palette_size, err))
+                            return std::unexpected(err);
+                    } else if (meta.version < 3 && shN.contains("palette_size")) {
+                        if (!parse_strict_int(shN["palette_size"], "shN.palette_size", sh_data.palette_size, err))
+                            return std::unexpected(err);
                     }
-                    if (shN.contains("bands")) {
-                        sh_data.bands = shN["bands"].get<int>();
-                    }
-                    if (shN.contains("coeffs")) {
-                        sh_data.coeffs = shN["coeffs"].get<int>();
-                    }
+                    if (shN.contains("bands") && !parse_strict_int(shN["bands"], "shN.bands", sh_data.bands, err))
+                        return std::unexpected(err);
+                    if (shN.contains("coeffs") && !parse_strict_int(shN["coeffs"], "shN.coeffs", sh_data.coeffs, err))
+                        return std::unexpected(err);
 
                     meta.shN = sh_data;
                 }
@@ -274,16 +370,20 @@ namespace lfs::io {
         }
 
         std::expected<int, std::string> resolve_sh_degree(
-            const SogMetadata::SHData& sh_data) {
+            const SogMetadata::SHData& sh_data,
+            const int sog_version) {
             int degree = sh_data.bands;
             if (degree == 0) {
                 degree = sh_data.coeffs == 3 ? 1 : sh_data.coeffs == 8 ? 2
                                                : sh_data.coeffs == 15  ? 3
+                                               : sh_data.coeffs == 24  ? 4
                                                                        : 0;
             }
-            if (degree < 1 || degree > 3) {
+            const int max_supported_bands = (sog_version >= 3) ? 4 : 3;
+            if (degree < 1 || degree > max_supported_bands) {
                 return std::unexpected(std::format(
-                    "Unsupported SOG SH degree {} (supported range is 1..3)", degree));
+                    "Unsupported SOG SH degree {} (supported range is 1..{})",
+                    degree, max_supported_bands));
             }
             if (sh_data.coeffs != 0 && sh_data.coeffs != SH_COEFFS[degree]) {
                 return std::unexpected(std::format(
@@ -332,6 +432,10 @@ namespace lfs::io {
         }
 
         std::expected<void, std::string> validate_metadata(SogMetadata& meta) {
+            if (meta.version != 2 && meta.version != 3) {
+                return std::unexpected(std::format(
+                    "Unsupported SOG version {} (supported versions are 2 and 3)", meta.version));
+            }
             if (meta.count <= 0 || static_cast<size_t>(meta.count) > MAX_SOG_SPLATS) {
                 return std::unexpected(std::format(
                     "SOG splat count must be in the range 1..{}", MAX_SOG_SPLATS));
@@ -412,12 +516,20 @@ namespace lfs::io {
 
             if (meta.shN) {
                 auto& sh_data = *meta.shN;
-                const auto degree = resolve_sh_degree(sh_data);
+                const auto degree = resolve_sh_degree(sh_data, meta.version);
                 if (!degree) {
                     return std::unexpected(degree.error());
                 }
-                sh_data.bands = *degree;
-                sh_data.coeffs = SH_COEFFS[*degree];
+                sh_data.source_bands = *degree;
+                sh_data.source_coeffs = SH_COEFFS[*degree];
+                if (*degree == 4) {
+                    LOG_WARN("SOG v3 SH degree 4 (24 coeffs) exceeds SH3; truncating higher band to degree 3");
+                    sh_data.bands = 3;
+                    sh_data.coeffs = SH_COEFFS[3];
+                } else {
+                    sh_data.bands = *degree;
+                    sh_data.coeffs = SH_COEFFS[*degree];
+                }
 
                 if (auto result = validate_files(
                         sh_data.files,
@@ -429,10 +541,12 @@ namespace lfs::io {
                 if (auto result = validate_codebook(sh_data.codebook, "shN"); !result) {
                     return result;
                 }
-                if (sh_data.palette_size <= 0 || sh_data.palette_size > 65'536 ||
+                const int max_palette = (meta.version >= 3) ? MAX_SH_PALETTE_V3 : MAX_SH_PALETTE_V2;
+                if (sh_data.palette_size <= 0 || sh_data.palette_size > max_palette ||
                     sh_data.palette_size > meta.count) {
-                    return std::unexpected(
-                        "SOG SH palette size must be positive, fit the 16-bit label, and not exceed the splat count");
+                    return std::unexpected(std::format(
+                        "SOG SH palette size must be in 1..{} and not exceed the splat count",
+                        max_palette));
                 }
             }
 
@@ -523,8 +637,8 @@ namespace lfs::io {
 
             if (meta.shN) {
                 const auto& sh_data = *meta.shN;
-                const int coefficients = SH_COEFFS[sh_data.bands];
-                const int centroid_width = 64 * coefficients;
+                const int src_coefficients = sh_data.source_coeffs > 0 ? sh_data.source_coeffs : SH_COEFFS[sh_data.bands];
+                const int centroid_width = 64 * src_coefficients;
                 const int centroid_height = (sh_data.palette_size + 63) / 64;
                 const auto centroids = require_image(
                     images, "shN_centroids.webp", centroid_width, centroid_height);
@@ -539,7 +653,7 @@ namespace lfs::io {
 
                 const auto& centroid_bytes = (*centroids)->rgba;
                 for (size_t pixel = 0;
-                     pixel < static_cast<size_t>(sh_data.palette_size) * coefficients;
+                     pixel < static_cast<size_t>(sh_data.palette_size) * src_coefficients;
                      ++pixel) {
                     for (size_t channel = 0; channel < 3; ++channel) {
                         if (centroid_bytes[pixel * 4 + channel] >= sh_data.codebook.size()) {
@@ -550,11 +664,13 @@ namespace lfs::io {
                 }
 
                 const auto& label_bytes = (*labels)->rgba;
+                const bool labels_24bit = meta.version >= 3;
                 for (size_t i = 0; i < static_cast<size_t>(meta.count); ++i) {
                     const size_t offset = i * 4;
-                    const uint16_t label = static_cast<uint16_t>(label_bytes[offset]) |
-                                           (static_cast<uint16_t>(label_bytes[offset + 1]) << 8);
-                    if (label >= sh_data.palette_size) {
+                    const uint32_t label = static_cast<uint32_t>(label_bytes[offset]) |
+                                           (static_cast<uint32_t>(label_bytes[offset + 1]) << 8) |
+                                           (labels_24bit ? (static_cast<uint32_t>(label_bytes[offset + 2]) << 16) : 0u);
+                    if (label >= static_cast<uint32_t>(sh_data.palette_size)) {
                         return std::unexpected("SOG SH label is outside the declared palette");
                     }
                 }
@@ -660,6 +776,7 @@ namespace lfs::io {
             Tensor host_scales;
             Tensor host_rotations;
             Tensor host_opacity;
+            Tensor host_opacity_linear;
             Tensor host_sh0;
             Tensor host_shN;
             int sh0_dim1 = 1;
@@ -677,6 +794,11 @@ namespace lfs::io {
                 host_scales = Tensor::empty_pageable_host({splat_count, 3}, DataType::Float32);
                 host_rotations = Tensor::empty_pageable_host({splat_count, 4}, DataType::Float32);
                 host_opacity = Tensor::empty_pageable_host({splat_count, 1}, DataType::Float32);
+                float* opacity_linear_ptr = nullptr;
+                if (meta.version >= 3) {
+                    host_opacity_linear = Tensor::empty_pageable_host({splat_count, 1}, DataType::Float32);
+                    opacity_linear_ptr = host_opacity_linear.ptr<float>();
+                }
 
                 if (meta.shN.has_value()) {
                     const auto& sh_meta = meta.shN.value();
@@ -741,18 +863,19 @@ namespace lfs::io {
                     }
 
                     const auto& quats = it->second.rgba;
+                    const bool expmap_quats = meta.version >= 3;
 
                     tbb::parallel_for(size_t{0}, splat_count, [&](const size_t index) {
                         const int i = static_cast<int>(index);
                         int ti = identity_layout(i, width) * 4;
 
-                        auto quat = unpack_quaternion(
-                            quats[ti + 0],
-                            quats[ti + 1],
-                            quats[ti + 2],
-                            quats[ti + 3]);
+                        const auto quat = expmap_quats
+                                              ? sog::decode_quat_expmap(
+                                                    quats[ti + 0], quats[ti + 1], quats[ti + 2])
+                                              : unpack_quaternion(
+                                                    quats[ti + 0], quats[ti + 1], quats[ti + 2], quats[ti + 3]);
 
-                        // unpack_quaternion returns [x, y, z, w]
+                        // Both decoders return [x, y, z, w]
                         // Store as [w, x, y, z] for SplatData format
                         rotations_ptr[i * 4 + 0] = quat[3]; // w
                         rotations_ptr[i * 4 + 1] = quat[0]; // x
@@ -809,10 +932,18 @@ namespace lfs::io {
                         sh0_ptr[i * sh0_dim1 * sh0_dim2 + 1] = meta.sh0_codebook[idx1];
                         sh0_ptr[i * sh0_dim1 * sh0_dim2 + 2] = meta.sh0_codebook[idx2];
 
-                        // Decode opacity (inverse sigmoid)
-                        // Alpha=1 encodes opacity=0 (prevents WebP discarding RGB)
+                        // Decode opacity (inverse sigmoid for training/rendering + true linear for v3 round-trip)
                         const uint8_t alpha = sh0_img[ti + 3];
-                        float opacity_norm = (alpha <= 1) ? 1e-5f : alpha / 255.0f;
+                        float opacity_norm = 0.0f;
+                        if (meta.version >= 3) {
+                            opacity_norm = sog::decode_opacity_v3(alpha);
+                            if (opacity_linear_ptr != nullptr) {
+                                opacity_linear_ptr[i] = opacity_norm;
+                            }
+                        } else {
+                            // Alpha=1 encodes opacity=0 in legacy v2 (prevents WebP discarding RGB)
+                            opacity_norm = (alpha <= 1) ? 1e-5f : alpha / 255.0f;
+                        }
                         opacity_norm = std::clamp(opacity_norm, 1e-5f, 1.0f - 1e-5f);
                         opacity_ptr[i] = std::log(opacity_norm / (1.0f - opacity_norm));
                     });
@@ -829,54 +960,53 @@ namespace lfs::io {
                         const auto& centroids_img = it_centroids->second.rgba;
                         const auto& labels_img = it_labels->second.rgba;
 
-                        // Determine SH configuration
-                        const int num_coeffs = SH_COEFFS[sh_meta.bands];
+                        // Determine SH configuration (source_coeffs may be 24 for v3 band-4 truncated to 15)
+                        const int dst_coeffs = SH_COEFFS[sh_meta.bands];
+                        const int src_coeffs = sh_meta.source_coeffs > 0 ? sh_meta.source_coeffs : dst_coeffs;
                         const int palette_size = sh_meta.palette_size;
+                        const bool labels_24bit = meta.version >= 3;
 
-                        LOG_DEBUG("Decoding SH: degree={}, coeffs={}, palette_size={}",
-                                  sh_meta.bands, num_coeffs, palette_size);
+                        LOG_DEBUG("Decoding SH: degree={}, dst_coeffs={}, src_coeffs={}, palette_size={}",
+                                  sh_meta.bands, dst_coeffs, src_coeffs, palette_size);
 
-                        // Decode centroids from texture
+                        // Decode centroids from texture (copy first dst_coeffs out of src_coeffs per palette entry)
                         auto centroids = std::make_unique_for_overwrite<float[]>(
-                            static_cast<size_t>(palette_size) * num_coeffs * 3);
+                            static_cast<size_t>(palette_size) * dst_coeffs * 3);
                         for (int i = 0; i < palette_size; ++i) {
-                            for (int j = 0; j < num_coeffs; ++j) {
-                                int pixel_idx = i * num_coeffs + j;
+                            for (int j = 0; j < dst_coeffs; ++j) {
+                                const size_t pixel_idx = static_cast<size_t>(i) * src_coeffs + j;
 
-                                // Decode from codebook
                                 for (int c = 0; c < 3; ++c) {
                                     uint8_t idx = centroids_img[pixel_idx * 4 + c];
 
-                                    // Validate index
                                     if (idx >= sh_meta.codebook.size()) {
                                         LOG_ERROR("SH codebook index out of bounds: {} (codebook size: {})",
                                                   idx, sh_meta.codebook.size());
                                         return std::unexpected("Invalid SH codebook index");
                                     }
 
-                                    // Band-major ordering
-                                    int coeff_idx = j + c * num_coeffs;
-                                    centroids[(static_cast<size_t>(i) * num_coeffs * 3) + coeff_idx] =
+                                    const int coeff_idx = j + c * dst_coeffs;
+                                    centroids[(static_cast<size_t>(i) * dst_coeffs * 3) + coeff_idx] =
                                         sh_meta.codebook[idx];
                                 }
                             }
                         }
 
-                        // Apply labels
+                        // Apply labels (24-bit in v3, 16-bit in v2)
                         tbb::parallel_for(size_t{0}, splat_count, [&](const size_t index) {
                             const int i = static_cast<int>(index);
                             int ti = identity_layout(i, width) * 4;
 
-                            // Reconstruct label from 16-bit value
-                            int label = labels_img[ti + 0] | (labels_img[ti + 1] << 8);
+                            const uint32_t label = static_cast<uint32_t>(labels_img[ti + 0]) |
+                                                   (static_cast<uint32_t>(labels_img[ti + 1]) << 8) |
+                                                   (labels_24bit ? (static_cast<uint32_t>(labels_img[ti + 2]) << 16) : 0u);
 
-                            if (label < palette_size) {
-                                // Unpack in band-major order
+                            if (label < static_cast<uint32_t>(palette_size)) {
                                 for (int c = 0; c < 3; ++c) {
-                                    for (int j = 0; j < num_coeffs; ++j) {
+                                    for (int j = 0; j < dst_coeffs; ++j) {
                                         shN_ptr[i * shN_dim1 * shN_dim2 + j * shN_dim2 + c] =
-                                            centroids[(static_cast<size_t>(label) * num_coeffs * 3) +
-                                                      j + c * num_coeffs];
+                                            centroids[(static_cast<size_t>(label) * dst_coeffs * 3) +
+                                                      j + c * dst_coeffs];
                                     }
                                 }
                             }
@@ -889,6 +1019,7 @@ namespace lfs::io {
             Tensor scales;
             Tensor rotations;
             Tensor opacity;
+            Tensor opacity_linear;
             Tensor sh0;
             Tensor shN;
 
@@ -898,6 +1029,9 @@ namespace lfs::io {
                 scales = host_scales.gpu();
                 rotations = host_rotations.gpu();
                 opacity = host_opacity.gpu();
+                if (host_opacity_linear.is_valid()) {
+                    opacity_linear = host_opacity_linear.gpu();
+                }
                 sh0 = host_sh0.gpu();
                 shN = host_shN.gpu();
             }
@@ -917,6 +1051,9 @@ namespace lfs::io {
                     std::move(rotations),
                     std::move(opacity),
                     1.0f); // scene_scale
+                if (opacity_linear.is_valid()) {
+                    splat_data->set_opacity_linear(std::move(opacity_linear));
+                }
                 splat_data->set_antialiased(meta.antialiased);
             }
 
@@ -1273,7 +1410,7 @@ namespace lfs::io {
     namespace {
 
         double log_transform(double value) {
-            return std::copysign(std::log(std::abs(value) + 1.0), value);
+            return std::copysign(std::log1p(std::abs(value)), value);
         }
 
         double sigmoid(double x) {
@@ -1285,6 +1422,51 @@ namespace lfs::io {
                 return tensor.is_contiguous() ? tensor : tensor.contiguous();
             }
             return tensor.gpu().contiguous();
+        }
+
+        Tensor as_gpu_float32_contiguous(const Tensor& tensor) {
+            Tensor result = tensor;
+            if (result.device() != Device::GPU)
+                result = result.gpu();
+            if (result.dtype() != DataType::Float32)
+                result = result.to(DataType::Float32);
+            return result.is_contiguous() ? result : result.contiguous();
+        }
+
+        int nearest_centroid_1d(const std::vector<float>& centroids, float value, int hint = -1) {
+            auto it = centroids.begin();
+            if (hint < 0 || !std::isfinite(value)) {
+                it = std::lower_bound(centroids.begin(), centroids.end(), value);
+            } else {
+                // Lloyd updates usually move a label only a few bins. Recover
+                // the same lower_bound (including duplicate-centroid ties)
+                // from its previous label instead of restarting binary search.
+                it += hint;
+                while (it != centroids.begin() && *(it - 1) >= value)
+                    --it;
+                while (it != centroids.end() && *it < value)
+                    ++it;
+            }
+            int best = static_cast<int>(std::distance(centroids.begin(), it));
+            if (best >= static_cast<int>(centroids.size())) {
+                best = static_cast<int>(centroids.size()) - 1;
+            }
+
+            float best_dist = std::abs(value - centroids[best]);
+            if (best > 0) {
+                const float prev_dist = std::abs(value - centroids[best - 1]);
+                if (prev_dist < best_dist) {
+                    best = best - 1;
+                    best_dist = prev_dist;
+                }
+            }
+            if (best + 1 < static_cast<int>(centroids.size())) {
+                const float next_dist = std::abs(value - centroids[best + 1]);
+                if (next_dist < best_dist) {
+                    best = best + 1;
+                }
+            }
+            return best;
         }
 
         class SogArchive final : public SogSink {
@@ -1420,6 +1602,135 @@ namespace lfs::io {
             }
         };
 
+        struct Cluster1dResult {
+            std::vector<float> centroids;
+            std::vector<uint8_t> labels;
+        };
+
+        Cluster1dResult cluster1d(const float* data, int num_rows, int num_columns, int iterations,
+                                  bool pooled = false, float importance_exponent = 0.0f) {
+            constexpr int K = 256;
+            const size_t total_points = static_cast<size_t>(num_rows) * static_cast<size_t>(num_columns);
+
+            float min_val = std::numeric_limits<float>::infinity();
+            float max_val = -std::numeric_limits<float>::infinity();
+            for (int col = 0; col < num_columns; ++col) {
+                for (int row = 0; row < num_rows; ++row) {
+                    const float value = data[row * num_columns + col];
+                    min_val = std::min(min_val, value);
+                    max_val = std::max(max_val, value);
+                }
+            }
+
+            std::vector<float> centroid_vals(K);
+            const float step = (K > 1) ? (max_val - min_val) / (K - 1) : 0.0f;
+            for (int i = 0; i < K; ++i) {
+                centroid_vals[i] = min_val + i * step;
+            }
+
+            Cluster1dResult result;
+            result.labels.assign(total_points, 0);
+
+            struct LocalAccum {
+                std::array<double, K> sums{};
+                std::array<double, K> weights{};
+            };
+
+            const unsigned int hw_threads = std::max(1u, std::thread::hardware_concurrency());
+            const size_t worker_count = std::max<size_t>(
+                1, std::min<size_t>(hw_threads, (total_points + 65535) / 65536));
+
+            bool use_hints = false;
+            auto accumulate_range = [&](size_t begin, size_t end, const bool write_labels, LocalAccum& accum) {
+                for (size_t linear = begin; linear < end; ++linear) {
+                    const int col = static_cast<int>(linear / static_cast<size_t>(num_rows));
+                    const int row = static_cast<int>(linear - static_cast<size_t>(col) * static_cast<size_t>(num_rows));
+                    const float value = data[row * num_columns + col];
+                    const int label = nearest_centroid_1d(centroid_vals, value,
+                                                          use_hints ? result.labels[linear] : -1);
+
+                    if (write_labels || pooled) {
+                        result.labels[linear] = static_cast<uint8_t>(label);
+                    }
+                    double w = 1.0;
+                    if (importance_exponent > 0.0f && std::isfinite(value)) {
+                        const double exponent = std::clamp(
+                            static_cast<double>(importance_exponent) * static_cast<double>(value - max_val),
+                            -20.0, 0.0);
+                        w = std::exp(exponent);
+                    }
+                    accum.sums[label] += w * static_cast<double>(value);
+                    accum.weights[label] += w;
+                }
+            };
+
+            const int effective_iterations = std::max(0, iterations);
+            for (int iter = 0; iter < effective_iterations; ++iter) {
+                std::vector<LocalAccum> accumulators(worker_count);
+                const bool write_labels = (iter == effective_iterations - 1);
+
+                if (worker_count == 1) {
+                    accumulate_range(0, total_points, write_labels, accumulators[0]);
+                } else if (pooled) {
+                    // Preserve the reference reduction ranges and order, while
+                    // sharing existing workers across simultaneous SSOG units.
+                    tbb::parallel_for(size_t{0}, worker_count, [&](size_t worker) {
+                        accumulate_range(total_points * worker / worker_count,
+                                         total_points * (worker + 1) / worker_count,
+                                         write_labels, accumulators[worker]);
+                    });
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(worker_count);
+                    for (size_t worker = 0; worker < worker_count; ++worker) {
+                        const size_t begin = total_points * worker / worker_count;
+                        const size_t end = total_points * (worker + 1) / worker_count;
+                        workers.emplace_back(accumulate_range, begin, end, write_labels, std::ref(accumulators[worker]));
+                    }
+                    for (auto& worker : workers) {
+                        worker.join();
+                    }
+                }
+
+                for (int c = 0; c < K; ++c) {
+                    double sum = 0.0;
+                    double weight = 0.0;
+                    for (const auto& accum : accumulators) {
+                        sum += accum.sums[c];
+                        weight += accum.weights[c];
+                    }
+                    if (weight > 0.0) {
+                        centroid_vals[c] = static_cast<float>(sum / weight);
+                    }
+                }
+                use_hints = pooled && std::is_sorted(centroid_vals.begin(), centroid_vals.end()) &&
+                            std::all_of(centroid_vals.begin(), centroid_vals.end(), [](float v) { return std::isfinite(v); });
+            }
+
+            std::vector<int> order(K);
+            for (int i = 0; i < K; ++i)
+                order[i] = i;
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return centroid_vals[a] < centroid_vals[b];
+            });
+
+            std::vector<float> ordered_centroids(K);
+            for (int i = 0; i < K; ++i) {
+                ordered_centroids[i] = centroid_vals[order[i]];
+            }
+
+            std::vector<int> inv_order(K);
+            for (int i = 0; i < K; ++i) {
+                inv_order[order[i]] = i;
+            }
+
+            result.centroids = ordered_centroids;
+            for (uint8_t& label : result.labels) {
+                label = static_cast<uint8_t>(inv_order[label]);
+            }
+
+            return result;
+        }
     } // anonymous namespace
 
     std::vector<float> sog::cluster_codebook(const float* values, size_t count) {
@@ -1457,6 +1768,12 @@ namespace lfs::io {
         }
 
         SogEncodeOptions options = options_in;
+        if (options.version != 2 && options.version != 3) {
+            return make_error(
+                ErrorCode::INVALID_DATASET,
+                std::format("Unsupported SOG export version {} (expected 2 or 3)", options.version),
+                options.output_path);
+        }
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
         }
@@ -1554,10 +1871,12 @@ namespace lfs::io {
                 sh_coeffs = SH_COEFFS_TABLE[sh_degree];
                 sh_dims = sh_coeffs * 3;
 
-                palette_size = std::min(
-                                   64, static_cast<int>(std::pow(2, std::floor(std::log2(num_rows / 1024.0))))) *
-                               1024;
-                palette_size = std::clamp(palette_size, 1, num_rows_int);
+                const double palette_scale = std::min(
+                    64.0,
+                    std::pow(2.0, std::floor(std::log2(static_cast<double>(num_rows) / 1024.0))));
+                palette_size = std::clamp(
+                    static_cast<int>(std::lround(palette_scale * 1024.0)),
+                    1, num_rows_int);
 
                 // e-means expects 1D float32 swizzled layout. Resident shN may be:
                 //  - Float32 swizzled
@@ -1652,7 +1971,7 @@ namespace lfs::io {
                 start_sh_kmeans();
 
             const auto morton_started = std::chrono::steady_clock::now();
-            auto means_gpu = as_gpu_contiguous(splat_data.means_raw());
+            auto means_gpu = as_gpu_float32_contiguous(splat_data.means_raw());
             auto sort_indices_tensor = options.presorted ? Tensor{} : core::morton_sort_indices(means_gpu);
             if (!options.presorted && !sort_indices_tensor.is_valid()) {
                 join_sh_kmeans_if_started();
@@ -1660,15 +1979,7 @@ namespace lfs::io {
                                   "Failed to compute Morton order for SOG export",
                                   options.output_path);
             }
-            auto sort_indices_cpu = options.presorted ? Tensor{} : sort_indices_tensor.to_pageable_host();
-            const auto* indices = options.presorted ? nullptr : sort_indices_cpu.ptr<int32_t>();
-
-            auto means_cpu = means_gpu.to_pageable_host();
-            const auto* means_ptr = means_cpu.ptr<float>();
             const auto morton_finished = std::chrono::steady_clock::now();
-            const auto source_index = [&](int64_t sorted_index) -> int64_t {
-                return options.presorted ? sorted_index : static_cast<int64_t>(indices[sorted_index]);
-            };
 
             if (auto result = archive.open(); !result) {
                 join_sh_kmeans_if_started();
@@ -1677,11 +1988,12 @@ namespace lfs::io {
 
             struct PendingWebp {
                 std::string filename;
-                const uint8_t* data;
+                std::shared_ptr<const std::vector<uint8_t>> buffer;
                 int width;
                 int height;
                 int method;
                 float quality;
+                bool preserve_transparent_rgb;
             };
             using EncodedWebp = std::vector<uint8_t>;
             struct EncodedWebpResult {
@@ -1697,22 +2009,46 @@ namespace lfs::io {
             webp_timings.reserve(sh_degree > 0 ? 7 : 5);
             std::vector<std::future<Result<EncodedWebpResult>>> webp_futures;
             webp_futures.reserve(sh_degree > 0 ? 7 : 5);
+            // RAII barrier guarantees all async tasks (WebP + SH k-means) are drained on any exit/exception.
+            struct AsyncTaskDrainGuard {
+                std::vector<std::future<Result<EncodedWebpResult>>>& webps;
+                std::future<ShKmeansResult>& kmeans;
+                std::optional<ShKmeansResult>& kmeans_result;
+                ~AsyncTaskDrainGuard() noexcept {
+                    for (auto& f : webps) {
+                        if (f.valid()) {
+                            try {
+                                f.wait();
+                            } catch (...) {
+                                // LFS-CENSUS-OK(empty-catch): noexcept destructor drains async tasks during stack unwinding
+                            }
+                        }
+                    }
+                    if (kmeans.valid() && !kmeans_result) {
+                        try {
+                            kmeans.wait();
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): noexcept destructor drains async tasks during stack unwinding
+                        }
+                    }
+                }
+            } async_drain_guard{webp_futures, sh_kmeans_future, sh_kmeans_result};
             auto webp_started = std::chrono::steady_clock::time_point::max();
 
             const auto encode_webp = [&options, milliseconds, export_started](PendingWebp image) -> Result<EncodedWebpResult> {
                 const auto encode_started = std::chrono::steady_clock::now();
 
                 WebPConfig config;
-                if (!WebPConfigInit(&config) || !WebPConfigLosslessPreset(&config, 1)) {
+                if (!WebPConfigInit(&config) || !WebPConfigLosslessPreset(&config, 0)) {
                     return make_error(ErrorCode::ENCODING_FAILED,
                                       std::format("Invalid WebP configuration for '{}'", image.filename),
                                       options.output_path);
                 }
-                // Streamed units favor decode-exact, low-effort compression.
-                // In lossless mode quality controls search effort, not pixels.
-                config.method = options.fast_webp ? 0 : image.method;
-                config.quality = options.fast_webp ? 0.0f : image.quality;
-                config.exact = 1;
+                // Fast lossless WebP: 100% bit-exact pixels at ~10x lower encode latency.
+                // exact=1 is only required on textures with varying/zero alpha (sh0.webp).
+                config.method = image.method;
+                config.quality = image.quality;
+                config.exact = image.preserve_transparent_rgb ? 1 : 0;
                 if (!WebPValidateConfig(&config)) {
                     return make_error(ErrorCode::ENCODING_FAILED,
                                       std::format("Invalid WebP configuration for '{}'", image.filename),
@@ -1730,7 +2066,7 @@ namespace lfs::io {
                 picture.width = image.width;
                 picture.height = image.height;
                 picture.use_argb = 1;
-                if (!WebPPictureImportRGBA(&picture, image.data, image.width * 4)) {
+                if (!image.buffer || !WebPPictureImportRGBA(&picture, image.buffer->data(), image.width * 4)) {
                     WebPPictureFree(&picture);
                     return make_error(ErrorCode::ENCODING_FAILED,
                                       std::format("WebP encoding failed for '{}' ({}x{} image)",
@@ -1762,10 +2098,13 @@ namespace lfs::io {
             };
             std::vector<PendingWebp> pending_webps;
             pending_webps.reserve(sh_degree > 0 ? 7 : 5);
-            const auto queue_webp = [&](const char* filename, const std::vector<uint8_t>& data,
+            const auto queue_webp = [&](const char* filename, std::vector<uint8_t>&& data,
                                         const int image_width, const int image_height,
-                                        const int method, const float quality) {
-                pending_webps.push_back({filename, data.data(), image_width, image_height, method, quality});
+                                        const int method, const float quality,
+                                        const bool preserve_transparent_rgb = false) {
+                auto owned_buf = std::make_shared<std::vector<uint8_t>>(std::move(data));
+                pending_webps.push_back({filename, owned_buf, image_width, image_height,
+                                         method, quality, preserve_transparent_rgb});
                 if (webp_started == std::chrono::steady_clock::time_point::max()) {
                     webp_started = std::chrono::steady_clock::now();
                 }
@@ -1783,18 +2122,6 @@ namespace lfs::io {
             const auto chunk_count = [num_rows]() {
                 return (static_cast<size_t>(num_rows) + PACK_CHUNK_SIZE - 1) / PACK_CHUNK_SIZE;
             };
-
-            auto rotations = splat_data.rotation_raw().to_pageable_host();
-            const auto* rot_ptr = rotations.ptr<float>();
-            auto scales = splat_data.scaling_raw().to_pageable_host();
-            const auto* scales_ptr = scales.ptr<float>();
-            auto sh0 = splat_data.sh0_raw().to_pageable_host();
-            const auto* sh0_ptr = sh0.ptr<float>();
-            auto opacity = splat_data.opacity_raw().to_pageable_host();
-            const auto* opacity_ptr = opacity.ptr<float>();
-            // Single-file host inputs precede palette submissions on the compute queue.
-            if (!options.presorted)
-                start_sh_kmeans();
 
             if (!report_progress(0.10f, "Positions")) {
                 join_sh_kmeans_if_started();
@@ -1870,189 +2197,342 @@ namespace lfs::io {
             std::array<std::array<double, 2>, 3> means_min_max = {{{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
                                                                    {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
                                                                    {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}}};
+            std::vector<float> scales_codebook;
+            std::vector<float> sh0_codebook;
+            std::vector<uint8_t> means_l;
+            std::vector<uint8_t> means_u;
+            std::vector<uint8_t> quats;
+            std::vector<uint8_t> scales_data;
+            std::vector<uint8_t> sh0_data;
+            uint8_t max_opacity_byte = 0;
 
-            using MeansBounds = std::array<std::array<double, 2>, 3>;
-            const auto initial_bounds = [] {
-                return MeansBounds{{{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
-                                    {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
-                                    {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}}};
-            };
-            const auto means_bounds_started = std::chrono::steady_clock::now();
-            std::vector<MeansBounds> chunk_bounds(chunk_count());
-            tbb::parallel_for(size_t{0}, chunk_bounds.size(), [&](const size_t chunk) {
-                auto& bounds = chunk_bounds[chunk];
-                bounds = initial_bounds();
-                const size_t begin = chunk * PACK_CHUNK_SIZE;
-                const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                for (size_t i = begin; i < end; ++i) {
-                    const int64_t idx = source_index(static_cast<int64_t>(i));
-                    for (int d = 0; d < 3; ++d) {
-                        const double v = log_transform(static_cast<double>(means_ptr[idx * 3 + d]));
-                        bounds[d][0] = std::min(bounds[d][0], v);
-                        bounds[d][1] = std::max(bounds[d][1], v);
-                    }
+            constexpr int FAST_WEBP_METHOD = 0;
+            constexpr float FAST_WEBP_QUALITY = 0.0f;
+            const bool has_linear_opacity = splat_data.has_linear_opacity();
+
+            bool gpu_packed_base = false;
+#if LFS_HAS_CUDA
+            const bool cuda_pack_available =
+                options.use_gpu && lfs::core::gpu_backend_of(means_gpu) == lfs::core::GpuBackend::CUDA;
+            if (cuda_pack_available) {
+                const auto gpu_pack_started = std::chrono::steady_clock::now();
+                const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+                auto rotations_cuda = as_gpu_float32_contiguous(splat_data.rotation_raw());
+                auto scales_cuda = as_gpu_float32_contiguous(splat_data.scaling_raw());
+                auto sh0_cuda = as_gpu_float32_contiguous(splat_data.sh0_raw());
+                auto opacity_cuda = as_gpu_float32_contiguous(splat_data.opacity_raw());
+                Tensor opacity_linear_cuda;
+                if (has_linear_opacity) {
+                    opacity_linear_cuda = as_gpu_float32_contiguous(splat_data.opacity_linear_raw());
                 }
-            });
-            for (const auto& bounds : chunk_bounds) {
-                for (int d = 0; d < 3; ++d) {
-                    means_min_max[d][0] = std::min(means_min_max[d][0], bounds[d][0]);
-                    means_min_max[d][1] = std::max(means_min_max[d][1], bounds[d][1]);
+
+                lfs::core::prepare_inputs_for_stream(
+                    {&means_gpu, &rotations_cuda, &scales_cuda, &sh0_cuda, &opacity_cuda},
+                    stream);
+                if (has_linear_opacity) {
+                    lfs::core::prepare_inputs_for_stream({&opacity_linear_cuda}, stream);
+                }
+                if (!options.presorted && sort_indices_tensor.is_valid()) {
+                    lfs::core::prepare_inputs_for_stream({&sort_indices_tensor}, stream);
+                }
+
+                SogGpuBasePackInput pack_in{
+                    .d_means = means_gpu.ptr<float>(),
+                    .d_rotations = rotations_cuda.ptr<float>(),
+                    .d_scales = scales_cuda.ptr<float>(),
+                    .d_sh0 = sh0_cuda.ptr<float>(),
+                    .d_opacity = opacity_cuda.ptr<float>(),
+                    .d_opacity_linear = has_linear_opacity ? opacity_linear_cuda.ptr<float>() : nullptr,
+                    .d_indices = options.presorted ? nullptr : sort_indices_tensor.ptr<int32_t>(),
+                    .num_rows = num_rows,
+                    .width = width,
+                    .height = height,
+                    .version = options.version,
+                    .kmeans_iterations = options.kmeans_iterations,
+                    .stream = stream,
+                };
+                SogGpuBasePackOutput pack_out;
+                if (pack_sog_base_textures_cuda(pack_in, pack_out)) {
+                    gpu_packed_base = true;
+                    means_min_max = pack_out.means_min_max;
+                    scales_codebook = std::move(pack_out.scales_codebook);
+                    sh0_codebook = std::move(pack_out.sh0_codebook);
+                    means_l = std::move(pack_out.means_l);
+                    means_u = std::move(pack_out.means_u);
+                    quats = std::move(pack_out.quats);
+                    scales_data = std::move(pack_out.scales);
+                    sh0_data = std::move(pack_out.sh0);
+                    max_opacity_byte = pack_out.max_opacity_byte;
+                    pack_ms += milliseconds(gpu_pack_started, std::chrono::steady_clock::now());
+
+                    // Launch all 5 lossless WebP encodes concurrently right away, transferring buffer ownership.
+                    queue_webp("means_l.webp", std::move(means_l), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
+                    queue_webp("means_u.webp", std::move(means_u), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
+                    queue_webp("quats.webp", std::move(quats), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
+                    queue_webp("scales.webp", std::move(scales_data), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
+                    queue_webp("sh0.webp", std::move(sh0_data), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, true);
+                    if (!options.presorted)
+                        start_sh_kmeans();
                 }
             }
-            pack_ms += milliseconds(means_bounds_started, std::chrono::steady_clock::now());
+#endif
 
-            std::vector<uint8_t> means_l(width * height * CHANNELS, 0);
-            std::vector<uint8_t> means_u(width * height * CHANNELS, 0);
+            Tensor sort_indices_cpu;
+            const int32_t* indices = nullptr;
+            const auto ensure_cpu_indices = [&]() {
+                if (!options.presorted && !indices) {
+                    sort_indices_cpu = sort_indices_tensor.to_pageable_host();
+                    indices = sort_indices_cpu.ptr<int32_t>();
+                }
+            };
+            const auto source_index = [&](int64_t sorted_index) -> int64_t {
+                return options.presorted ? sorted_index : static_cast<int64_t>(indices[sorted_index]);
+            };
 
-            const auto means_pack_started = std::chrono::steady_clock::now();
-            tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                const size_t begin = chunk * PACK_CHUNK_SIZE;
-                const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                for (size_t i = begin; i < end; ++i) {
-                    const int64_t idx = source_index(static_cast<int64_t>(i));
-                    const double x = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 0])) - means_min_max[0][0]) /
-                                     (means_min_max[0][1] - means_min_max[0][0]);
-                    const double y = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 1])) - means_min_max[1][0]) /
-                                     (means_min_max[1][1] - means_min_max[1][0]);
-                    const double z = 65535.0 * (log_transform(static_cast<double>(means_ptr[idx * 3 + 2])) - means_min_max[2][0]) /
-                                     (means_min_max[2][1] - means_min_max[2][0]);
+            if (!gpu_packed_base) {
+                ensure_cpu_indices();
+                auto means_cpu = means_gpu.to_pageable_host();
+                const auto* means_ptr = means_cpu.ptr<float>();
+                auto rotations = splat_data.rotation_raw().to(DataType::Float32).to_pageable_host();
+                const auto* rot_ptr = rotations.ptr<float>();
+                auto scales = splat_data.scaling_raw().to(DataType::Float32).to_pageable_host();
+                const auto* scales_ptr = scales.ptr<float>();
+                auto sh0 = splat_data.sh0_raw().to(DataType::Float32).to_pageable_host();
+                const auto* sh0_ptr = sh0.ptr<float>();
+                auto opacity = splat_data.opacity_raw().to(DataType::Float32).to_pageable_host();
+                const auto* opacity_ptr = opacity.ptr<float>();
+                Tensor opacity_linear_cpu;
+                const float* opacity_linear_ptr = nullptr;
+                if (has_linear_opacity) {
+                    opacity_linear_cpu = splat_data.opacity_linear_raw().to(DataType::Float32).to_pageable_host();
+                    opacity_linear_ptr = opacity_linear_cpu.ptr<float>();
+                }
+                // Single-file host inputs precede palette submissions on the compute queue.
+                if (!options.presorted)
+                    start_sh_kmeans();
 
-                    const auto x16 = static_cast<uint16_t>(std::clamp(x, 0.0, 65535.0));
-                    const auto y16 = static_cast<uint16_t>(std::clamp(y, 0.0, 65535.0));
-                    const auto z16 = static_cast<uint16_t>(std::clamp(z, 0.0, 65535.0));
+                // Unified non-finite policy with CUDA packing: skip non-finite samples during
+                // bounds reduction (fallback [0, 0] if all non-finite) and sanitize to 0 during pack.
+                using MeansBounds = std::array<std::array<double, 2>, 3>;
+                const auto initial_bounds = [] {
+                    return MeansBounds{{{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
+                                        {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()},
+                                        {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}}};
+                };
+                const auto means_bounds_started = std::chrono::steady_clock::now();
+                std::vector<MeansBounds> chunk_bounds(chunk_count());
+                tbb::parallel_for(size_t{0}, chunk_bounds.size(), [&](const size_t chunk) {
+                    auto& bounds = chunk_bounds[chunk];
+                    bounds = initial_bounds();
+                    const size_t begin = chunk * PACK_CHUNK_SIZE;
+                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                    for (size_t i = begin; i < end; ++i) {
+                        const int64_t idx = source_index(static_cast<int64_t>(i));
+                        for (int d = 0; d < 3; ++d) {
+                            const double raw = static_cast<double>(means_ptr[idx * 3 + d]);
+                            if (!std::isfinite(raw))
+                                continue;
+                            const double v = log_transform(raw);
+                            if (!std::isfinite(v))
+                                continue;
+                            bounds[d][0] = std::min(bounds[d][0], v);
+                            bounds[d][1] = std::max(bounds[d][1], v);
+                        }
+                    }
+                });
+                for (const auto& bounds : chunk_bounds) {
+                    for (int d = 0; d < 3; ++d) {
+                        means_min_max[d][0] = std::min(means_min_max[d][0], bounds[d][0]);
+                        means_min_max[d][1] = std::max(means_min_max[d][1], bounds[d][1]);
+                    }
+                }
+                for (int d = 0; d < 3; ++d) {
+                    if (!std::isfinite(means_min_max[d][0]) || !std::isfinite(means_min_max[d][1]) ||
+                        means_min_max[d][0] > means_min_max[d][1]) {
+                        means_min_max[d][0] = 0.0;
+                        means_min_max[d][1] = 0.0;
+                    }
+                }
+                pack_ms += milliseconds(means_bounds_started, std::chrono::steady_clock::now());
 
-                    means_l[i * 4 + 0] = x16 & 0xff;
-                    means_l[i * 4 + 1] = y16 & 0xff;
-                    means_l[i * 4 + 2] = z16 & 0xff;
+                const size_t total_px = static_cast<size_t>(width) * height;
+                means_l.assign(total_px * CHANNELS, 0);
+                means_u.assign(total_px * CHANNELS, 0);
+                for (size_t i = static_cast<size_t>(num_rows); i < total_px; ++i) {
                     means_l[i * 4 + 3] = 0xff;
-
-                    means_u[i * 4 + 0] = (x16 >> 8) & 0xff;
-                    means_u[i * 4 + 1] = (y16 >> 8) & 0xff;
-                    means_u[i * 4 + 2] = (z16 >> 8) & 0xff;
                     means_u[i * 4 + 3] = 0xff;
                 }
-            });
-            pack_ms += milliseconds(means_pack_started, std::chrono::steady_clock::now());
-            constexpr int MEANS_L_WEBP_METHOD = 2;
-            constexpr float MEANS_L_WEBP_QUALITY = 25.0f;
-            constexpr int MEANS_U_WEBP_METHOD = 2;
-            constexpr float MEANS_U_WEBP_QUALITY = 25.0f;
-            constexpr int QUATS_WEBP_METHOD = 4;
-            constexpr float QUATS_WEBP_QUALITY = 75.0f;
-            constexpr int SCALES_WEBP_METHOD = 5;
-            constexpr float SCALES_WEBP_QUALITY = 75.0f;
-            constexpr int SH0_WEBP_METHOD = 4;
-            constexpr float SH0_WEBP_QUALITY = 0.0f;
-            constexpr int CRITICAL_CENTROIDS_WEBP_METHOD = 4;
-            constexpr float CRITICAL_CENTROIDS_WEBP_QUALITY = 50.0f;
-            constexpr int CRITICAL_LABELS_WEBP_METHOD = 1;
-            constexpr float CRITICAL_LABELS_WEBP_QUALITY = 0.0f;
 
-            queue_webp("means_l.webp", means_l, width, height,
-                       MEANS_L_WEBP_METHOD, MEANS_L_WEBP_QUALITY);
-            queue_webp("means_u.webp", means_u, width, height,
-                       MEANS_U_WEBP_METHOD, MEANS_U_WEBP_QUALITY);
+                const auto means_pack_started = std::chrono::steady_clock::now();
+                const auto safe_scale = [](double lo, double hi) -> double {
+                    const double span = hi - lo;
+                    return (span > 1e-12) ? (65535.0 / span) : 0.0;
+                };
+                const double sx = safe_scale(means_min_max[0][0], means_min_max[0][1]);
+                const double sy = safe_scale(means_min_max[1][0], means_min_max[1][1]);
+                const double sz = safe_scale(means_min_max[2][0], means_min_max[2][1]);
+                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
+                    const size_t begin = chunk * PACK_CHUNK_SIZE;
+                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                    for (size_t i = begin; i < end; ++i) {
+                        const int64_t idx = source_index(static_cast<int64_t>(i));
+                        const auto safe_log = [](float v) -> double {
+                            return std::isfinite(v) ? log_transform(static_cast<double>(v)) : 0.0;
+                        };
+                        const double x = (safe_log(means_ptr[idx * 3 + 0]) - means_min_max[0][0]) * sx;
+                        const double y = (safe_log(means_ptr[idx * 3 + 1]) - means_min_max[1][0]) * sy;
+                        const double z = (safe_log(means_ptr[idx * 3 + 2]) - means_min_max[2][0]) * sz;
 
-            if (!report_progress(0.20f, "Rotations")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
-                return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
-            }
+                        const auto quant16 = [](double v) -> uint16_t {
+                            if (!std::isfinite(v))
+                                return 0u;
+                            return static_cast<uint16_t>(std::clamp(std::floor(v + 0.5), 0.0, 65535.0));
+                        };
+                        const uint16_t x16 = quant16(x);
+                        const uint16_t y16 = quant16(y);
+                        const uint16_t z16 = quant16(z);
 
-            std::vector<uint8_t> quats(width * height * CHANNELS, 0);
+                        means_l[i * 4 + 0] = x16 & 0xff;
+                        means_l[i * 4 + 1] = y16 & 0xff;
+                        means_l[i * 4 + 2] = z16 & 0xff;
+                        means_l[i * 4 + 3] = 0xff;
 
-            const auto quats_pack_started = std::chrono::steady_clock::now();
-            tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                const size_t begin = chunk * PACK_CHUNK_SIZE;
-                const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                for (size_t i = begin; i < end; ++i) {
-                    const int64_t idx = source_index(static_cast<int64_t>(i));
-                    float q[4] = {rot_ptr[idx * 4 + 0], rot_ptr[idx * 4 + 1], rot_ptr[idx * 4 + 2], rot_ptr[idx * 4 + 3]};
-
-                    const float len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-                    for (float& j : q)
-                        j /= len;
-
-                    int max_comp = 0;
-                    for (int j = 1; j < 4; ++j) {
-                        if (std::abs(q[j]) > std::abs(q[max_comp]))
-                            max_comp = j;
+                        means_u[i * 4 + 0] = (x16 >> 8) & 0xff;
+                        means_u[i * 4 + 1] = (y16 >> 8) & 0xff;
+                        means_u[i * 4 + 2] = (z16 >> 8) & 0xff;
+                        means_u[i * 4 + 3] = 0xff;
                     }
+                });
+                pack_ms += milliseconds(means_pack_started, std::chrono::steady_clock::now());
 
-                    if (q[max_comp] < 0) {
-                        for (float& j : q)
-                            j *= -1;
-                    }
+                queue_webp("means_l.webp", std::move(means_l), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
+                queue_webp("means_u.webp", std::move(means_u), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
 
-                    constexpr float SQRT2 = 1.41421356237f;
-                    for (float& j : q)
-                        j *= SQRT2;
-
-                    static const int IDX_TABLE[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
-                    const int* other_idx = IDX_TABLE[max_comp];
-
-                    quats[i * 4 + 0] = static_cast<uint8_t>(255.0f * (q[other_idx[0]] * 0.5f + 0.5f));
-                    quats[i * 4 + 1] = static_cast<uint8_t>(255.0f * (q[other_idx[1]] * 0.5f + 0.5f));
-                    quats[i * 4 + 2] = static_cast<uint8_t>(255.0f * (q[other_idx[2]] * 0.5f + 0.5f));
-                    quats[i * 4 + 3] = static_cast<uint8_t>(252 + max_comp);
+                if (!report_progress(0.20f, "Rotations")) {
+                    join_sh_kmeans_and_wait_for_webp_encodes();
+                    return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
                 }
-            });
-            pack_ms += milliseconds(quats_pack_started, std::chrono::steady_clock::now());
-            queue_webp("quats.webp", quats, width, height,
-                       QUATS_WEBP_METHOD, QUATS_WEBP_QUALITY);
 
-            if (!report_progress(0.30f, "Scales k-means")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
-                return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
-            }
+                quats.assign(total_px * CHANNELS, 0);
+                for (size_t i = static_cast<size_t>(num_rows); i < total_px; ++i) {
+                    quats[i * 4 + 0] = 128;
+                    quats[i * 4 + 1] = 128;
+                    quats[i * 4 + 2] = 128;
+                    quats[i * 4 + 3] = (options.version >= 3) ? 255 : 252;
+                }
 
-            const auto cluster_scales_started = std::chrono::steady_clock::now();
-            auto scale_result = lfs::core::cluster_scalar(scales_ptr, static_cast<int>(num_rows), 3, options.kmeans_iterations, options.fast_webp);
-            cluster_scales_ms = milliseconds(cluster_scales_started, std::chrono::steady_clock::now());
-            std::vector<uint8_t> scales_data(width * height * CHANNELS, 0);
-            const auto scales_pack_started = std::chrono::steady_clock::now();
-            tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                const size_t begin = chunk * PACK_CHUNK_SIZE;
-                const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                for (size_t i = begin; i < end; ++i) {
-                    const int64_t idx = source_index(static_cast<int64_t>(i));
+                const auto quats_pack_started = std::chrono::steady_clock::now();
+                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
+                    const size_t begin = chunk * PACK_CHUNK_SIZE;
+                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                    for (size_t i = begin; i < end; ++i) {
+                        const int64_t idx = source_index(static_cast<int64_t>(i));
+                        const auto packed = (options.version >= 3)
+                                                ? sog::encode_quat_expmap(
+                                                      rot_ptr[idx * 4 + 0], rot_ptr[idx * 4 + 1],
+                                                      rot_ptr[idx * 4 + 2], rot_ptr[idx * 4 + 3])
+                                                : sog::pack_quaternion_v2(
+                                                      rot_ptr[idx * 4 + 0], rot_ptr[idx * 4 + 1],
+                                                      rot_ptr[idx * 4 + 2], rot_ptr[idx * 4 + 3]);
+                        quats[i * 4 + 0] = packed[0];
+                        quats[i * 4 + 1] = packed[1];
+                        quats[i * 4 + 2] = packed[2];
+                        quats[i * 4 + 3] = packed[3];
+                    }
+                });
+                pack_ms += milliseconds(quats_pack_started, std::chrono::steady_clock::now());
+                queue_webp("quats.webp", std::move(quats), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
 
-                    scales_data[i * 4 + 0] = scale_result.labels[0 * num_rows + idx];
-                    scales_data[i * 4 + 1] = scale_result.labels[1 * num_rows + idx];
-                    scales_data[i * 4 + 2] = scale_result.labels[2 * num_rows + idx];
+                if (!report_progress(0.30f, "Scales k-means")) {
+                    join_sh_kmeans_and_wait_for_webp_encodes();
+                    return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
+                }
+
+                const auto cluster_scales_started = std::chrono::steady_clock::now();
+                const float scale_importance = (options.version >= 3) ? sog::SCALE_IMPORTANCE_V3 : 0.0f;
+                auto scale_result = cluster1d(scales_ptr, static_cast<int>(num_rows), 3,
+                                              options.kmeans_iterations, options.fast_webp, scale_importance);
+                cluster_scales_ms = milliseconds(cluster_scales_started, std::chrono::steady_clock::now());
+                scales_codebook = std::move(scale_result.centroids);
+                scales_data.assign(total_px * CHANNELS, 0);
+                for (size_t i = static_cast<size_t>(num_rows); i < total_px; ++i) {
                     scales_data[i * 4 + 3] = 0xff;
                 }
-            });
-            pack_ms += milliseconds(scales_pack_started, std::chrono::steady_clock::now());
-            queue_webp("scales.webp", scales_data, width, height,
-                       SCALES_WEBP_METHOD, SCALES_WEBP_QUALITY);
+                const auto scales_pack_started = std::chrono::steady_clock::now();
+                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
+                    const size_t begin = chunk * PACK_CHUNK_SIZE;
+                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                    for (size_t i = begin; i < end; ++i) {
+                        const int64_t idx = source_index(static_cast<int64_t>(i));
+                        scales_data[i * 4 + 0] = scale_result.labels[0 * num_rows + idx];
+                        scales_data[i * 4 + 1] = scale_result.labels[1 * num_rows + idx];
+                        scales_data[i * 4 + 2] = scale_result.labels[2 * num_rows + idx];
+                        scales_data[i * 4 + 3] = 0xff;
+                    }
+                });
+                pack_ms += milliseconds(scales_pack_started, std::chrono::steady_clock::now());
+                queue_webp("scales.webp", std::move(scales_data), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
 
-            if (!report_progress(0.45f, "Colors k-means")) {
-                join_sh_kmeans_and_wait_for_webp_encodes();
-                return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
-            }
-
-            const auto cluster_sh0_started = std::chrono::steady_clock::now();
-            auto color_result = lfs::core::cluster_scalar(sh0_ptr, static_cast<int>(num_rows), 3, options.kmeans_iterations, options.fast_webp);
-            cluster_sh0_ms = milliseconds(cluster_sh0_started, std::chrono::steady_clock::now());
-
-            std::vector<uint8_t> sh0_data(width * height * CHANNELS, 0);
-            const auto sh0_pack_started = std::chrono::steady_clock::now();
-            tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                const size_t begin = chunk * PACK_CHUNK_SIZE;
-                const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                for (size_t i = begin; i < end; ++i) {
-                    const int64_t idx = source_index(static_cast<int64_t>(i));
-
-                    sh0_data[i * 4 + 0] = color_result.labels[0 * num_rows + idx];
-                    sh0_data[i * 4 + 1] = color_result.labels[1 * num_rows + idx];
-                    sh0_data[i * 4 + 2] = color_result.labels[2 * num_rows + idx];
-                    sh0_data[i * 4 + 3] = static_cast<uint8_t>(
-                        std::max(0.0, std::min(255.0, sigmoid(static_cast<double>(opacity_ptr[idx])) * 255.0)));
+                if (!report_progress(0.45f, "Colors k-means")) {
+                    join_sh_kmeans_and_wait_for_webp_encodes();
+                    return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
                 }
-            });
-            pack_ms += milliseconds(sh0_pack_started, std::chrono::steady_clock::now());
-            queue_webp("sh0.webp", sh0_data, width, height,
-                       SH0_WEBP_METHOD, SH0_WEBP_QUALITY);
+
+                const auto cluster_sh0_started = std::chrono::steady_clock::now();
+                auto color_result = cluster1d(sh0_ptr, static_cast<int>(num_rows), 3,
+                                              options.kmeans_iterations, options.fast_webp);
+                cluster_sh0_ms = milliseconds(cluster_sh0_started, std::chrono::steady_clock::now());
+                sh0_codebook = std::move(color_result.centroids);
+
+                sh0_data.assign(total_px * CHANNELS, 0);
+                const auto sh0_pack_started = std::chrono::steady_clock::now();
+                std::atomic<uint8_t> max_op_atomic{0};
+                std::atomic<bool> clamped_over_unity{false};
+                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
+                    const size_t begin = chunk * PACK_CHUNK_SIZE;
+                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                    uint8_t local_max = 0;
+                    bool local_clamped = false;
+                    for (size_t i = begin; i < end; ++i) {
+                        const int64_t idx = source_index(static_cast<int64_t>(i));
+                        sh0_data[i * 4 + 0] = color_result.labels[0 * num_rows + idx];
+                        sh0_data[i * 4 + 1] = color_result.labels[1 * num_rows + idx];
+                        sh0_data[i * 4 + 2] = color_result.labels[2 * num_rows + idx];
+                        float alpha = 0.0f;
+                        if (opacity_linear_ptr != nullptr) {
+                            const float raw_lin = opacity_linear_ptr[idx];
+                            alpha = std::isfinite(raw_lin) ? std::max(0.0f, raw_lin) : 0.0f;
+                        } else {
+                            const float raw_logit = opacity_ptr[idx];
+                            alpha = std::isfinite(raw_logit)
+                                        ? static_cast<float>(sigmoid(static_cast<double>(raw_logit)))
+                                        : 0.0f;
+                        }
+                        if (options.version < 3 && alpha > 1.0f) {
+                            alpha = 1.0f;
+                            local_clamped = true;
+                        }
+                        const uint8_t op_byte = (options.version >= 3)
+                                                    ? sog::encode_opacity_v3(alpha)
+                                                    : static_cast<uint8_t>(std::clamp(
+                                                          std::floor(static_cast<double>(alpha) * 255.0 + 0.5),
+                                                          0.0, 255.0));
+                        sh0_data[i * 4 + 3] = op_byte;
+                        if (op_byte > local_max)
+                            local_max = op_byte;
+                    }
+                    if (local_clamped)
+                        clamped_over_unity.store(true, std::memory_order_relaxed);
+                    uint8_t cur = max_op_atomic.load(std::memory_order_relaxed);
+                    while (local_max > cur && !max_op_atomic.compare_exchange_weak(cur, local_max, std::memory_order_relaxed)) {}
+                });
+                if (clamped_over_unity.load(std::memory_order_relaxed)) {
+                    LOG_WARN("SOG v2 clamped over-unity linear opacity (> 1.0) to 1.0");
+                }
+                max_opacity_byte = max_op_atomic.load(std::memory_order_relaxed);
+                pack_ms += milliseconds(sh0_pack_started, std::chrono::steady_clock::now());
+                queue_webp("sh0.webp", std::move(sh0_data), width, height, FAST_WEBP_METHOD, FAST_WEBP_QUALITY, true);
+            }
 
             if (auto result = archive_ready_webps(); !result) {
                 return std::unexpected(result.error());
@@ -2096,8 +2576,6 @@ namespace lfs::io {
                 const auto* sh_centroids_ptr = static_cast<const float*>(sh_centroids_cpu.data_ptr());
                 const int actual_palette_size = static_cast<int>(sh_centroids.size(0));
 
-                // Keep the full SH tensor in source layout for e-means, then regroup only
-                // the much smaller centroid table into the SOG texture/codebook layout.
                 std::vector<float> sh_centroids_grouped(actual_palette_size * sh_dims);
                 for (int i = 0; i < actual_palette_size; ++i) {
                     for (int c = 0; c < 3; ++c) {
@@ -2109,14 +2587,18 @@ namespace lfs::io {
                 }
 
                 const auto codebook_started = std::chrono::steady_clock::now();
-                auto codebook_result = lfs::core::cluster_scalar(sh_centroids_grouped.data(), actual_palette_size, sh_dims, options.kmeans_iterations, options.fast_webp);
+                auto codebook_result = lfs::core::cluster_scalar(sh_centroids_grouped.data(), actual_palette_size, sh_dims,
+                                                                 options.kmeans_iterations, options.fast_webp);
                 kmeans_sh_ms = sh_kmeans_data.milliseconds +
                                milliseconds(codebook_started, std::chrono::steady_clock::now());
 
                 const int centroids_width = 64 * sh_coeffs;
                 const int centroids_height = (actual_palette_size + 63) / 64;
 
-                sh_centroids_buf.assign(centroids_width * centroids_height * CHANNELS, 0);
+                sh_centroids_buf.assign(static_cast<size_t>(centroids_width) * centroids_height * CHANNELS, 0);
+                for (size_t px = 0; px < static_cast<size_t>(centroids_width) * centroids_height; ++px) {
+                    sh_centroids_buf[px * 4 + 3] = 0xff;
+                }
 
                 for (int i = 0; i < actual_palette_size; ++i) {
                     for (int j = 0; j < sh_coeffs; ++j) {
@@ -2130,31 +2612,56 @@ namespace lfs::io {
                     }
                 }
 
-                queue_webp("shN_centroids.webp", sh_centroids_buf, centroids_width, centroids_height,
-                           CRITICAL_CENTROIDS_WEBP_METHOD, CRITICAL_CENTROIDS_WEBP_QUALITY);
+                queue_webp("shN_centroids.webp", std::move(sh_centroids_buf), centroids_width, centroids_height,
+                           FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
 
-                auto sh_labels_cpu = sh_labels.to_pageable_host();
-                const auto* sh_labels_ptr = static_cast<const int32_t*>(sh_labels_cpu.data_ptr());
-
-                sh_labels_buf.assign(width * height * CHANNELS, 0);
                 const auto sh_labels_pack_started = std::chrono::steady_clock::now();
-                tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
-                    const size_t begin = chunk * PACK_CHUNK_SIZE;
-                    const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
-                    for (size_t i = begin; i < end; ++i) {
-                        const int64_t idx = source_index(static_cast<int64_t>(i));
-                        const int32_t label = sh_labels_ptr[idx];
+                bool gpu_packed_labels = false;
+#if LFS_HAS_CUDA
+                if (options.use_gpu && sh_labels.device() == Device::GPU &&
+                    lfs::core::gpu_backend_of(sh_labels) == lfs::core::GpuBackend::CUDA) {
+                    const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+                    if (!options.presorted && sort_indices_tensor.is_valid()) {
+                        lfs::core::prepare_inputs_for_stream({&sh_labels, &sort_indices_tensor}, stream);
+                    } else {
+                        lfs::core::prepare_inputs_for_stream({&sh_labels}, stream);
+                    }
+                    gpu_packed_labels = pack_sog_sh_labels_cuda(
+                        sh_labels.ptr<int32_t>(),
+                        options.presorted ? nullptr : sort_indices_tensor.ptr<int32_t>(),
+                        num_rows, width, height, options.version, sh_labels_buf, stream);
+                }
+#endif
+                if (!gpu_packed_labels) {
+                    ensure_cpu_indices();
+                    auto sh_labels_cpu = sh_labels.to_pageable_host();
+                    const auto* sh_labels_ptr = static_cast<const int32_t*>(sh_labels_cpu.data_ptr());
 
-                        sh_labels_buf[i * 4 + 0] = label & 0xff;
-                        sh_labels_buf[i * 4 + 1] = (label >> 8) & 0xff;
-                        sh_labels_buf[i * 4 + 2] = 0;
+                    const size_t total_px = static_cast<size_t>(width) * height;
+                    sh_labels_buf.assign(total_px * CHANNELS, 0);
+                    for (size_t i = static_cast<size_t>(num_rows); i < total_px; ++i) {
                         sh_labels_buf[i * 4 + 3] = 0xff;
                     }
-                });
+                    tbb::parallel_for(size_t{0}, chunk_count(), [&](const size_t chunk) {
+                        const size_t begin = chunk * PACK_CHUNK_SIZE;
+                        const size_t end = std::min(begin + PACK_CHUNK_SIZE, static_cast<size_t>(num_rows));
+                        for (size_t i = begin; i < end; ++i) {
+                            const int64_t idx = source_index(static_cast<int64_t>(i));
+                            const uint32_t label = static_cast<uint32_t>(std::max<int32_t>(0, sh_labels_ptr[idx]));
+
+                            sh_labels_buf[i * 4 + 0] = static_cast<uint8_t>(label & 0xffu);
+                            sh_labels_buf[i * 4 + 1] = static_cast<uint8_t>((label >> 8) & 0xffu);
+                            sh_labels_buf[i * 4 + 2] = options.version >= 3
+                                                           ? static_cast<uint8_t>((label >> 16) & 0xffu)
+                                                           : 0u;
+                            sh_labels_buf[i * 4 + 3] = 0xff;
+                        }
+                    });
+                }
                 pack_ms += milliseconds(sh_labels_pack_started, std::chrono::steady_clock::now());
 
-                queue_webp("shN_labels.webp", sh_labels_buf, width, height,
-                           CRITICAL_LABELS_WEBP_METHOD, CRITICAL_LABELS_WEBP_QUALITY);
+                queue_webp("shN_labels.webp", std::move(sh_labels_buf), width, height,
+                           FAST_WEBP_METHOD, FAST_WEBP_QUALITY, false);
 
                 sh_n_meta["count"] = actual_palette_size;
                 sh_n_meta["bands"] = sh_degree;
@@ -2202,7 +2709,7 @@ namespace lfs::io {
             }
 
             nlohmann::json meta;
-            meta["version"] = 2;
+            meta["version"] = options.version;
             meta["asset"]["generator"] = "LichtFeld Studio";
             if (options.provenance) {
                 meta["asset"]["lichtfeld_provenance"] =
@@ -2217,13 +2724,20 @@ namespace lfs::io {
             meta["means"]["maxs"] = {means_min_max[0][1], means_min_max[1][1], means_min_max[2][1]};
             meta["means"]["files"] = {"means_l.webp", "means_u.webp"};
 
-            meta["scales"]["codebook"] = scale_result.centroids;
+            meta["scales"]["codebook"] = scales_codebook;
             meta["scales"]["files"] = {"scales.webp"};
 
             meta["quats"]["files"] = {"quats.webp"};
 
-            meta["sh0"]["codebook"] = color_result.centroids;
+            meta["sh0"]["codebook"] = sh0_codebook;
             meta["sh0"]["files"] = {"sh0.webp"};
+
+            if (options.version >= 3) {
+                const float opacity_max = sog::decode_opacity_v3(max_opacity_byte);
+                if (opacity_max > 1.0f) {
+                    meta["opacity"]["max"] = opacity_max;
+                }
+            }
 
             if (sh_degree > 0) {
                 meta["shN"] = sh_n_meta;

@@ -1767,14 +1767,24 @@ namespace lfs::vis::gui {
             if (total_segs > 0) {
                 size_t seg_idx = 0;
                 const float inv_total = 1.0f / static_cast<float>(std::max<size_t>(1, total_segs));
-                for (const auto& poly : overlay.trajectory_segments) {
+                for (size_t poly_idx = 0; poly_idx < overlay.trajectory_segments.size(); ++poly_idx) {
+                    const auto& poly = overlay.trajectory_segments[poly_idx];
+                    const std::optional<glm::vec3> override_rgb =
+                        (poly_idx < overlay.trajectory_segment_colors.size())
+                            ? overlay.trajectory_segment_colors[poly_idx]
+                            : std::nullopt;
                     for (size_t i = 1; i < poly.size(); ++i, ++seg_idx) {
-                        const float s = static_cast<float>(seg_idx + 1) * inv_total;
-                        const float tail = std::clamp((s - 0.85f) / 0.15f, 0.0f, 1.0f);
-                        const glm::vec3 rgb(
-                            std::clamp(0.05f + 0.15f * s + 0.80f * tail, 0.0f, 1.0f),
-                            std::clamp(0.68f + 0.28f * s - 0.18f * tail, 0.0f, 1.0f),
-                            std::clamp(0.95f + 0.05f * s - 0.72f * tail, 0.0f, 1.0f));
+                        glm::vec3 rgb;
+                        if (override_rgb.has_value()) {
+                            rgb = *override_rgb;
+                        } else {
+                            const float s = static_cast<float>(seg_idx + 1) * inv_total;
+                            const float tail = std::clamp((s - 0.85f) / 0.15f, 0.0f, 1.0f);
+                            rgb = glm::vec3(
+                                std::clamp(0.05f + 0.15f * s + 0.80f * tail, 0.0f, 1.0f),
+                                std::clamp(0.68f + 0.28f * s - 0.18f * tail, 0.0f, 1.0f),
+                                std::clamp(0.95f + 0.05f * s - 0.72f * tail, 0.0f, 1.0f));
+                        }
                         addProjectedOverlayLine(params, guide_view, settings, poly[i - 1], poly[i],
                                                 glm::vec4(rgb, 0.22f), 5.6f, true);
                         addProjectedOverlayLine(params, guide_view, settings, poly[i - 1], poly[i],

@@ -3177,6 +3177,12 @@ def set_zoom_speed_preference(speed: float, persist: bool = True) -> None:
 def get_zoom_speed_preference() -> float:
     """Get the default camera zoom speed"""
 
+def set_zoom_to_cursor_preference(enabled: bool) -> None:
+    """Enable or disable cursor-centered 3D viewport zoom"""
+
+def get_zoom_to_cursor_preference() -> bool:
+    """Get whether cursor-centered 3D viewport zoom is enabled"""
+
 def set_navigation_speed_preference(speed: float, persist: bool = True) -> None:
     """Set the default WASD navigation speed (1-100)"""
 

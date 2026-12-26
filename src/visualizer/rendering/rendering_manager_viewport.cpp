@@ -1651,47 +1651,57 @@ namespace lfs::vis {
 
     Result<core::Tensor> RenderingManager::renderTransparentExportFallback(
         SceneManager* const scene_manager, const ExportImageRequest& request) {
-        const auto pass = [&](const float background) {
-            return renderPreviewImageRgb8(scene_manager, request.rotation, request.translation,
-                                          request.focal_length_mm, request.width, request.height,
-                                          glm::vec3{background}, request.orthographic_override,
-                                          request.ortho_scale_override, request.reference_height);
-        };
-        const auto black_rgb = pass(0.0f);
-        const auto white_rgb = pass(1.0f);
-        if (!black_rgb || !white_rgb || !black_rgb->is_valid() || !white_rgb->is_valid() ||
-            black_rgb->shape() != white_rgb->shape() || black_rgb->ndim() != 3 || black_rgb->shape()[2] != 3) {
+        const auto settings = getSettings();
+        const float rasterization_scale = exportRasterizationScale(request.height, request.reference_height);
+        const auto ortho_scale = exportOrthoScale(request.ortho_scale_override, request.height, request.reference_height);
+        auto render_lock = acquireLiveModelRenderLock(scene_manager);
+        auto base_render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        applyTemporalPoseToSceneState(scene_manager, base_render_state);
+        const auto* const model = base_render_state.combined_model;
+        if (!hasRenderableGaussians(model)) {
             return make_error(ErrorInit{
                 .code = ErrorCode::FailedPrecondition,
                 .domain = ErrorDomain::Rendering,
-                .user_message = "transparent viewport export expected matching RGB images",
+                .user_message = "transparent viewport export has no renderable Gaussian model",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         }
-        auto rgba = core::Tensor::empty({black_rgb->shape()[0], black_rgb->shape()[1], std::size_t{4}},
-                                        core::Device::CPU, core::DataType::UInt8);
-        const auto* const black = black_rgb->ptr<uint8_t>();
-        const auto* const white = white_rgb->ptr<uint8_t>();
-        auto* const out = rgba.ptr<uint8_t>();
-        for (std::size_t i = 0; i < black_rgb->numel() / 3; ++i) {
-            const auto src = i * 3;
-            const auto dst = i * 4;
-            const float delta = (static_cast<float>(white[src]) - static_cast<float>(black[src]) +
-                                 static_cast<float>(white[src + 1]) - static_cast<float>(black[src + 1]) +
-                                 static_cast<float>(white[src + 2]) - static_cast<float>(black[src + 2])) /
-                                (3.0f * 255.0f);
-            const float alpha = std::clamp(1.0f - delta, 0.0f, 1.0f);
-            for (std::size_t channel = 0; channel < 3; ++channel) {
-                const float recovered = alpha > 1.0e-6f ? static_cast<float>(black[src + channel]) / alpha : 0.0f;
-                out[dst + channel] = static_cast<uint8_t>(std::lround(std::clamp(recovered, 0.0f, 255.0f)));
-            }
-            out[dst + 3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+        attachCustomEffect(base_render_state, *scene_manager, scene_time_);
+
+        // Use direct GPU straight-alpha transparent composition (vksplat_compose.comp
+        // transparent_background == 1u): computes exact GPU alpha = 1 - transmittance and
+        // applies display tonemapping to unclamped HDR straight RGB before RGBA8 quantization.
+        // Fail closed if direct RGBA capture fails rather than differencing clamped RGBA8 outputs.
+        const auto direct_rgba = renderPreviewImageWithState(
+            scene_manager,
+            *model,
+            base_render_state,
+            request.rotation,
+            request.translation,
+            request.focal_length_mm,
+            request.width,
+            request.height,
+            render_lock.has_value(),
+            std::nullopt,
+            request.orthographic_override,
+            ortho_scale,
+            std::nullopt,
+            PreviewImageReadback::UInt8Rgba,
+            rasterization_scale,
+            false,
+            &settings);
+        if (!direct_rgba || !direct_rgba->is_valid() || direct_rgba->ndim() != 3 ||
+            direct_rgba->shape()[2] != 4) {
+            return make_error(ErrorInit{
+                .code = ErrorCode::FailedPrecondition,
+                .domain = ErrorDomain::Rendering,
+                .user_message = "transparent viewport export direct RGBA render failed",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
         }
-        const auto settings = getSettings();
-        const glm::mat3 skybox_world_to_data =
-            scene_manager
-                ? scene_manager->buildRenderState({.metadata_only = true}).skybox_world_to_data
-                : lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+        core::Tensor rgba = direct_rgba->to(core::Device::CPU).to(core::DataType::UInt8).contiguous();
+        const glm::mat3 skybox_world_to_data = base_render_state.skybox_world_to_data;
+        render_lock.reset();
         const ExportPostProcessView view{
             .rotation = request.rotation,
             .focal_length_mm = request.focal_length_mm,

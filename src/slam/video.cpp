@@ -187,6 +187,7 @@ namespace lfs::slam {
         bool using_hw_decode = false;
         Motion motion;
         bool is_image_sequence = false;
+        std::unique_ptr<ViMcapMonoReader> vi_mono_reader;
         int source_width = 0;
         int source_height = 0;
         std::vector<std::filesystem::path> seq_images;
@@ -378,6 +379,43 @@ namespace lfs::slam {
         auto& d = *impl_;
         d.stop = stop;
         d.options = options;
+        if (isViMcapCapture(path)) {
+            const auto meta = readViMcapMetadata(path, CameraVendor::Auto, stop);
+            if (!meta.vi_mcap)
+                throw std::runtime_error("Cannot open visual-inertial container");
+            const size_t lens = (options.video_stream_index && *options.video_stream_index == 1 &&
+                                 meta.vi_mcap->camera_count == 2)
+                                    ? 1
+                                    : 0;
+            d.vi_mono_reader = std::make_unique<ViMcapMonoReader>(
+                meta.vi_mcap, lens, max_width, options.preview_max_width, options.retain_cpu_preview, stop);
+            d.stream = int(lens);
+            d.width = d.vi_mono_reader->width();
+            d.height = d.vi_mono_reader->height();
+            d.source_width = meta.vi_mcap->cameras[lens].width > 0
+                                 ? meta.vi_mcap->cameras[lens].width
+                                 : d.width;
+            d.source_height = meta.vi_mcap->cameras[lens].height > 0
+                                  ? meta.vi_mcap->cameras[lens].height
+                                  : d.height;
+            d.fps = d.vi_mono_reader->fps();
+            d.duration = d.vi_mono_reader->duration();
+            if (d.width <= 0 || d.height <= 0 || d.width > 16384 || d.height > 16384 ||
+                uint64_t(d.width) * uint64_t(d.height) * 3ULL > 256ULL * 1024ULL * 1024ULL) {
+                throw std::runtime_error("Invalid container video dimensions");
+            }
+            d.diagnostics.hardware_requested = false;
+            d.diagnostics.hardware_active = false;
+            d.diagnostics.cpu_fallback = false;
+            d.diagnostics.video_stream_index = int(lens);
+            d.diagnostics.video_time_base_num = 1;
+            d.diagnostics.video_time_base_den = 1000000000;
+            d.diagnostics.video_start_pts = 0;
+            d.diagnostics.video_start_offset = 0.0;
+            d.resolved_color = io::video::resolveVideoColor(io::video::VideoColorOptions::original(), io::HdrFormat::SDR);
+            d.diagnostics.resolved_color = d.resolved_color;
+            return;
+        }
         std::error_code dir_ec;
         if (core::native_fs::is_directory(path, dir_ec)) {
             const auto seq = discoverImageSequence(path);
@@ -389,6 +427,10 @@ namespace lfs::slam {
                 d.diagnostics.video_stream_explicit = true;
             }
             const auto& track = seq.tracks[static_cast<size_t>(selected)];
+            if (track.width <= 0 || track.height <= 0 || track.width > 16384 || track.height > 16384 ||
+                uint64_t(track.width) * uint64_t(track.height) * 3ULL > 256ULL * 1024ULL * 1024ULL) {
+                throw std::runtime_error("Invalid image-sequence frame dimensions");
+            }
             d.is_image_sequence = true;
             d.stream = selected;
             d.source_width = track.width;
@@ -503,10 +545,18 @@ namespace lfs::slam {
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
         }
-
-        d.width = std::min(info.codec_width, max_width > 0 ? max_width : info.codec_width);
+        if (info.codec_width <= 0 || info.codec_height <= 0 || info.codec_width > 16384 ||
+            info.codec_height > 16384 ||
+            uint64_t(info.codec_width) * uint64_t(info.codec_height) * 3ULL > 256ULL * 1024ULL * 1024ULL)
+            throw std::runtime_error("Invalid video dimensions");
+        d.source_width = info.codec_width;
+        d.source_height = info.codec_height;
+        d.width = std::min(d.source_width, max_width > 0 ? max_width : d.source_width);
         d.height = std::max(1, static_cast<int>(std::lround(
-                                   double(info.codec_height) * d.width / info.codec_width)));
+                                   double(d.source_height) * d.width / d.source_width)));
+        if (d.width <= 0 || d.height <= 0 || d.width > 16384 || d.height > 16384 ||
+            uint64_t(d.width) * uint64_t(d.height) * 3ULL > 256ULL * 1024ULL * 1024ULL)
+            throw std::runtime_error("Invalid video frame buffer dimensions");
         d.time_base = info.time_base;
         d.start = info.start_offset;
         d.diagnostics.video_time_base_num = info.time_base_num;
@@ -523,6 +573,10 @@ namespace lfs::slam {
         auto& d = *impl_;
         if (d.options.causal_replay)
             throw std::runtime_error("Video::seek is unavailable during causal replay");
+        if (d.vi_mono_reader) {
+            d.vi_mono_reader->seek(timestamp);
+            return;
+        }
         if (d.is_image_sequence) {
             const int64_t target_idx = std::max<int64_t>(0, static_cast<int64_t>(std::llround(timestamp * d.fps)));
             d.seq_index = std::min(d.seq_images.size(), static_cast<size_t>(target_idx));
@@ -549,8 +603,15 @@ namespace lfs::slam {
 
     bool Video::seekForTarget(const double current_timestamp, const double target_timestamp) {
         auto& d = *impl_;
-        if (d.options.causal_replay || d.is_image_sequence || d.stream < 0 || !(d.time_base > 0.0))
+        if (d.options.causal_replay || d.is_image_sequence || d.vi_mono_reader || d.stream < 0 ||
+            !(d.time_base > 0.0)) {
+            if (d.vi_mono_reader && !d.options.causal_replay && current_timestamp >= 0.0 &&
+                (current_timestamp > target_timestamp + 0.015 || target_timestamp - current_timestamp > 2.0)) {
+                d.vi_mono_reader->seek(target_timestamp);
+                return true;
+            }
             return false;
+        }
         double seek_ts = 0.0;
         if (!d.session.seekForTarget(current_timestamp, target_timestamp, seek_ts))
             return false;
@@ -568,6 +629,17 @@ namespace lfs::slam {
         const CudaScope cuda_scope;
         auto& d = *impl_;
         output = VideoFrame{};
+        if (d.vi_mono_reader) {
+            if (!d.vi_mono_reader->next(output, minimum_timestamp))
+                return false;
+            ++d.decoded;
+            ++d.diagnostics.decoded_frames;
+            ++d.diagnostics.converted_frames;
+            ++d.diagnostics.cpu_frames;
+            d.diagnostics.decode_seconds += output.decode_seconds;
+            output.counters = d.diagnostics;
+            return true;
+        }
         if (d.is_image_sequence) {
             while (!d.stop.stop_requested() && d.seq_index < d.seq_images.size()) {
                 const size_t idx = d.seq_index++;
@@ -673,7 +745,8 @@ namespace lfs::slam {
                             d.diagnostics.causal_max_early_access_ns, static_cast<int64_t>(early));
                     }
                 }
-                if (received.width != d.session.codecWidth() || received.height != d.session.codecHeight())
+                if (received.width <= 0 || received.height <= 0 ||
+                    received.width != d.source_width || received.height != d.source_height)
                     throw std::runtime_error("Video dimensions changed during tracking");
                 output.display_rotation = d.display_rotation;
                 output.source_stream_index = d.stream;
@@ -1054,8 +1127,18 @@ namespace lfs::slam {
 
     int Video::width() const { return impl_->width; }
     int Video::height() const { return impl_->height; }
-    int Video::sourceWidth() const { return impl_->is_image_sequence ? impl_->source_width : impl_->session.codecWidth(); }
-    int Video::sourceHeight() const { return impl_->is_image_sequence ? impl_->source_height : impl_->session.codecHeight(); }
+    int Video::sourceWidth() const {
+        if (impl_->source_width > 0)
+            return impl_->source_width;
+        const int codec_w = impl_->session.codecWidth();
+        return codec_w > 0 ? codec_w : impl_->width;
+    }
+    int Video::sourceHeight() const {
+        if (impl_->source_height > 0)
+            return impl_->source_height;
+        const int codec_h = impl_->session.codecHeight();
+        return codec_h > 0 ? codec_h : impl_->height;
+    }
     double Video::duration() const { return impl_->duration; }
     bool Video::isImageSequence() const { return impl_->is_image_sequence; }
     VideoDiagnostics Video::diagnostics() const { return impl_->diagnostics; }

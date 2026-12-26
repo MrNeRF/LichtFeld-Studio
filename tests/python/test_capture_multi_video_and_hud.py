@@ -89,6 +89,9 @@ def test_close_capture_cancels_native_source_open(capture_modules):
 @pytest.mark.parametrize(("indices", "full_range", "excluded", "missing"), [
     ([0, 0, 2], True, set(), ["b/take.mov"]),
     ([0, 1, 2], True, set(), []),
+    ([0, None, 2], True, set(), []),
+    ([0, -1, 2], True, set(), []),
+    ([0, 3, 2], True, set(), []),
     ([0, 2], False, set(), []),
     ([0, 2], True, {1}, []),
     ([], True, set(), []),
@@ -290,6 +293,31 @@ def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capt
     resolve.assert_not_called()
     ctrl.source._validate_packed_calibration.assert_called_once_with("packed.rig.json")
     assert ctrl.calibration_error == ""
+
+
+def test_submap_indicator_is_only_for_pre_start_multi_video_tracking(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    resolve = Mock(return_value=2)
+    monkeypatch.setattr(capture_modules.lf.slam, "_capture_submap_workers", resolve, raising=False)
+    workers = capture_modules.rail.CaptureRailPanel._submap_workers
+    ctrl.stage = 4
+    ctrl.source_kind = "video"
+    ctrl.video_paths = ["a.mov"]
+    assert workers() == 0
+    ctrl.video_paths.append("b.mov")
+    assert workers() == 2
+    resolve.assert_called_once_with(2, ctrl.duration, ctrl.capture_range)
+    ctrl.slam_phase = "running"
+    assert workers() == 0
+    ctrl.slam_phase = "stopped"
+    resolve.return_value = 1
+    assert workers() == 1
+    ctrl.calibration_info = {"cameras": [{}, {}]}
+    assert workers() == 0
+    ctrl.calibration_info = {}
+    ctrl.lens_count = 2
+    assert workers() == 0
 
 
 def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
@@ -5578,4 +5606,263 @@ def test_legacy_tracking_allows_blank_bound_project_and_marks_publisher_transien
     session.start.assert_called_once()
     assert len(created_publishers) == 1
     created_publishers[0].set_transient.assert_called_once_with(True)
+
+
+def test_multivideo_take_groups_calib_badges_and_mixed_warning(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [
+        {
+            "path": "/tmp/a1.mp4", "display_name": "a1.mp4", "duration": 45.0,
+            "take_group_index": 0, "take_start_label": "11:43",
+            "tracking_calibration_kind": "embedded_fisheye", "eis_status": 0, "has_attitude": True,
+        },
+        {
+            "path": "/tmp/b1.mp4", "display_name": "b1.mp4", "duration": 44.0,
+            "take_group_index": 0, "take_start_label": "11:43",
+            "tracking_calibration_kind": "auto_pinhole", "eis_status": 1, "has_attitude": False,
+        },
+        {
+            "path": "/tmp/a2.mp4", "display_name": "a2.mp4", "duration": 50.0,
+            "take_group_index": 1, "take_start_label": "11:48",
+            "tracking_calibration_kind": "embedded_fisheye", "eis_status": 0, "has_attitude": True,
+        },
+    ]
+
+    assert ctrl.has_simultaneous_take_groups() is True
+    style0, label0, _ = ctrl.clip_calib_badge(0)
+    style1, label1, _ = ctrl.clip_calib_badge(1)
+    assert style0 == "pill-ok" and label0
+    assert style1 == "pill-warn" and label1
+    assert ctrl.mixed_calibration_warning() != ""
+
+    # User-supplied calibration JSON silences the mixed fallback warning.
+    ctrl.calibration_path = "/tmp/custom_calib.json"
+    assert ctrl.mixed_calibration_warning() == ""
+
+
+def test_slam_execution_mode_and_ignore_sky_toggle(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.lens_count = 1
+    ctrl.duration = 90.0
+    ctrl.range_in = 0.0
+    ctrl.range_out = 90.0
+    ctrl.clips = [
+        {"path": "c1.mp4", "display_name": "c1.mp4", "start_time": 0.0, "duration": 30.0},
+        {"path": "c2.mp4", "display_name": "c2.mp4", "start_time": 30.0, "duration": 30.0},
+        {"path": "c3.mp4", "display_name": "c3.mp4", "start_time": 60.0, "duration": 30.0},
+    ]
+    ctrl.video_paths = ["c1.mp4", "c2.mp4", "c3.mp4"]
+    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: True)
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # 1. Missing/non-callable/non-int/raising _capture_submap_workers falls back cleanly.
+    for bad_resolver in (None, "not-callable", Mock(return_value=True), Mock(return_value=Mock()),
+                         Mock(return_value=0), Mock(side_effect=TypeError("stub range"))):
+        monkeypatch.setattr(lf.slam, "_capture_submap_workers", bad_resolver, raising=False)
+        mode = ctrl.slam_execution_mode()
+        assert mode == {"mode": "parallel", "clips": 3, "workers": 3, "reason_non_default_range": False}
+
+    # 2. Valid C++ _capture_submap_workers binding is honored directly and surfaced via unified pill.
+    resolve_ok = Mock(return_value=2)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_ok, raising=False)
+    mode = ctrl.slam_execution_mode()
+    assert mode == {"mode": "parallel", "clips": 3, "workers": 2, "reason_non_default_range": False}
+    resolve_ok.assert_called_once_with(3, 90.0, ctrl.capture_range)
+    assert "3" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert "2" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() == ""
+
+    resolve_seq = Mock(return_value=1)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_seq, raising=False)
+    seq_mode = ctrl.slam_execution_mode()
+    assert seq_mode == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_text() != ""
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() != ""
+
+    # Fallback sequential path when binding is absent and range is non-default.
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", None, raising=False)
+    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: False)
+    seq_fallback = ctrl.slam_execution_mode()
+    assert seq_fallback == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+
+    # Spherical panorama metadata disables parallel submap indicator.
+    ctrl.metadata = {"spherical_projection": "equirectangular"}
+    assert ctrl.slam_execution_mode() is None
+    ctrl.metadata = {}
+
+    # Ignore sky defaults to True and is passed cleanly to Session.start().
+    assert ctrl.slam_ignore_sky is True
+    ctrl.toggle_slam_ignore_sky()
+    assert ctrl.slam_ignore_sky is False
+
+    fake_session = Mock()
+    monkeypatch.setattr(lf.slam, "Session", lambda: fake_session, raising=False)
+    monkeypatch.setattr(lf.slam, "ScenePublisher", Mock, raising=False)
+    ctrl.build_mask_spec = Mock(return_value={})
+    ctrl._sync_timeline_dock = Mock()
+    ctrl.set_timeline_mode = Mock()
+    ctrl.sam = SimpleNamespace(close=Mock())
+    ctrl.start_slam()
+    fake_session.start.assert_called_once()
+    assert fake_session.start.call_args.kwargs["ignore_sky"] is False
+
+
+def test_parallel_submap_live_workers_follow_and_merge_summary(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.stage = 4
+    ctrl.slam_phase = "running"
+    ctrl.session = Mock()
+    ctrl.publisher = Mock()
+    ctrl.clips = [
+        {"path": "c1.mp4", "display_name": "c1.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        {"path": "c2.mp4", "display_name": "c2.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        {"path": "c3.mp4", "display_name": "c3.mp4", "take_group_index": 1, "take_start_label": "11:48"},
+    ]
+    ctrl.snap = {
+        "phase": "tracking",
+        "parallel_submap_active": True,
+        "followed_submap_index": 1,
+        "followed_submap_label": "Group 1 · c2.mp4",
+        "sky_masked_keypoints": 1240,
+        "sky_fraction": 0.34,
+        "submap_workers": [
+            {
+                "clip_index": 0, "clip_label": "c1.mp4", "take_group_index": 0, "take_label": "Group 1 · 11:43",
+                "state": "done", "progress": 1.0, "keyframes": 47, "median_reproj_px": 0.51,
+                "rot_priors": 120, "orphan_submaps": 0, "has_attitude": True, "warning_text": "",
+            },
+            {
+                "clip_index": 1, "clip_label": "c2.mp4", "take_group_index": 0, "take_label": "Group 1 · 11:43",
+                "state": "tracking", "progress": 0.64, "keyframes": 82, "median_reproj_px": 0.72,
+                "rot_priors": 0, "orphan_submaps": 1, "has_attitude": False, "warning_text": "1 orphan submap(s)",
+            },
+        ],
+        "submap_merge_summary": {
+            "valid": True, "submaps_total": 3, "submaps_merged": 2, "submaps_disconnected": 1,
+            "disconnected_clip_names": ["c3.mp4"], "fused_landmarks": 1480,
+            "global_ba_applied": True, "global_ba_budget_exhausted": True, "merge_seconds": 3.2,
+        },
+    }
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # Timeline LENS 1 preview badge and subtitle surface the followed submap cleanly.
+    tl = capture_modules.timeline.CaptureTimelinePanel
+    assert tl._match_badge(0) == "LENS 1 · Group 1 · c2.mp4"
+    assert "Group 1 · c2.mp4" in tl._match_phase_sub()
+
+    # Clicking a submap row calls Session.set_followed_submap(clip_index).
+    ctrl.set_followed_submap(0)
+    ctrl.session.set_followed_submap.assert_called_once_with(0)
+
+    # Step 5 merge summary surfaces disconnected clips and early BA stop warning,
+    # and suppresses duplicate #4740 clips_without_keyframes banner when already explained.
+    rp = capture_modules.rail.CaptureRailPanel
+    ctrl.snap["clips_without_keyframes"] = ["/tmp/c3.mp4"]
+    assert "2" in rp._merge_summary_line() and "3" in rp._merge_summary_line()
+    assert "c3.mp4" in rp._merge_disconnected_text()
+    assert rp._missing_clips() == ""
+    ba_hint = rp._merge_ba_budget_warning()
+    assert ba_hint != "" and "FPS" in ba_hint
+
+    # Verify Python stub and binding default final_sparse_ba_budget_seconds == 85.0.
+    repo_root = Path(__file__).resolve().parents[2]
+    assert "final_sparse_ba_budget_seconds: float = 85.0" in (
+        repo_root / "src/python/stubs/lichtfeld/slam.pyi"
+    ).read_text(encoding="utf-8")
+    assert 'nb::arg("final_sparse_ba_budget_seconds") = 85.0' in (
+        repo_root / "src/python/lfs/py_slam.cpp"
+    ).read_text(encoding="utf-8")
+
+    # Step 5 camera color mode cycles default -> clip -> group -> default and syncs publisher + legend.
+    monkeypatch.setattr(ctrl, "step5_cameras_visible", lambda: True)
+    ctrl.snap["source_video_paths"] = ["/tmp/c3.mp4", "/tmp/c1.mp4", "/tmp/c2.mp4"]
+    ctrl.snap["clip_take_group_indices"] = [1, 0, -1]
+    ctrl.snap["clip_take_labels"] = ["Group 2 · 11:48", "Group 1 · 11:43", ""]
+    assert ctrl.camera_color_mode == "default"
+    assert ctrl.camera_color_legend_items() == []
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "clip"
+    ctrl.publisher.set_camera_color_mode.assert_called_with("clip")
+    clip_legend = ctrl.camera_color_legend_items()
+    assert [name for _col, name in clip_legend] == ["c3.mp4", "c1.mp4", "c2.mp4"]
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "group"
+    ctrl.publisher.set_camera_color_mode.assert_called_with("group")
+    group_legend = ctrl.camera_color_legend_items()
+    assert len(group_legend) == 3
+    assert group_legend[-1][0] == capture_modules.controller.CAMERA_COLOR_UNGROUPED
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "default"
+
+    # EIS warnings take precedence on dual_fisheye and embedded_pinhole calibration badges too.
+    ctrl.clips = [
+        {"path": "/tmp/d.osv", "display_name": "d.osv", "tracking_calibration_kind": "dual_fisheye",
+         "eis_status": 1, "has_attitude": True},
+        {"path": "/tmp/p.mp4", "display_name": "p.mp4", "tracking_calibration_kind": "embedded_pinhole",
+         "eis_status": 1, "has_attitude": True},
+    ]
+    assert ctrl.clip_calib_badge(0)[0] == "pill-warn"
+    assert ctrl.clip_calib_badge(1)[0] == "pill-warn"
+
+
+def test_grouped_interleaved_clips_reorder_targets_visible_neighbor(capture_modules, monkeypatch):
+    # Interleaved source indices: [A(G0), B(G1), C(G0)] render visually as [0(A), 2(C), 1(B)].
+    reorder_calls = []
+    state = SimpleNamespace(
+        source=object(),
+        clips=[
+            {"path": "a.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+            {"path": "b.mp4", "take_group_index": 1, "take_start_label": "11:48"},
+            {"path": "c.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        ],
+        can_reorder_videos=lambda: True,
+        move_video=Mock(),
+        reorder_videos=lambda order, on_commit=None: reorder_calls.append(list(order)),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.rail.CaptureRailPanel()
+    panel._clip_render_order = [0, 2, 1]
+
+    # 1. Keyboard UP on C (src=2, visual pos=1) moves C directly above visible neighbor A (src=0).
+    up_ev = SimpleNamespace(get_parameter=lambda k, d="0": str(capture_modules.rail.KI_UP), stop_propagation=Mock())
+    panel._reorder_clip_with_key(up_ev, 2)
+    assert reorder_calls[-1] == [2, 0, 1]
+
+    # 2. Keyboard UP on B (src=1, visual pos=2, Group 2) steps cleanly above Group 1 ([0, 2]).
+    panel._reorder_clip_with_key(up_ev, 1)
+    assert reorder_calls[-1] == [1, 0, 2]
+
+    # 3. Dragging visual first clip A (src=0, top=100) onto visual second slot C (src=2, top=130)
+    #    clamps to visual endpoints [slot 0 top=100 .. slot 1 top=160] and swaps A and C in visual order.
+    container = Mock()
+    elements = {
+        "cs-clip-slots": container,
+        "cs-clip-slot-0": SimpleNamespace(absolute_top=100.0),
+        "cs-clip-0": Mock(absolute_top=100.0),
+        "cs-clip-idx-0": Mock(),
+        "cs-clip-slot-2": SimpleNamespace(absolute_top=130.0),
+        "cs-clip-2": Mock(absolute_top=130.0),
+        "cs-clip-idx-2": Mock(),
+        "cs-clip-slot-1": SimpleNamespace(absolute_top=160.0),
+        "cs-clip-1": Mock(absolute_top=160.0),
+        "cs-clip-idx-1": Mock(),
+    }
+    panel._doc = SimpleNamespace(get_element_by_id=elements.get)
+    panel._start_clip_drag(SimpleNamespace(get_parameter={"mouse_y": "105"}.get), 0)
+    panel._move_clip_drag(SimpleNamespace(get_parameter={"mouse_y": "200"}.get))
+    # Clamped to bottommost visual slot (slot-1, top=160) -> offset = 160 - 100 = 60px!
+    elements["cs-clip-0"].set_property.assert_called_with("top", "60px")
+    panel._preview_clip_drop(2)
+    # Clip 2 (visual neighbor) shifts up to slot-0 (100 - 130 = -30px), clip 1 stays untouched.
+    elements["cs-clip-2"].set_property.assert_called_with("top", "-30px")
+    elements["cs-clip-idx-2"].set_inner_rml.assert_called_with("1")
+    elements["cs-clip-idx-0"].set_inner_rml.assert_called_with("2")
+    elements["cs-clip-idx-1"].set_inner_rml.assert_called_with("3")
+    drop_ev = SimpleNamespace(stop_propagation=Mock())
+    panel._drop_clip(drop_ev)
+    assert reorder_calls[-1] == [2, 0, 1]
 

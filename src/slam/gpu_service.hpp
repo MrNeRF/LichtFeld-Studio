@@ -56,6 +56,7 @@ namespace lfs::slam {
         float cx = 0.0f;
         float cy = 0.0f;
         bool compute_normal = true;
+        bool allow_download = true;
         std::stop_token stop;
         std::function<void(std::string)> report_status;
     };
@@ -143,6 +144,7 @@ namespace lfs::slam {
             DepthModelLease& operator=(const DepthModelLease&) = delete;
             DepthModelLease(DepthModelLease&& other) noexcept;
             DepthModelLease& operator=(DepthModelLease&& other) noexcept;
+            explicit operator bool() const noexcept { return owner_ != nullptr; }
 
         private:
             friend class SlamGpuService;

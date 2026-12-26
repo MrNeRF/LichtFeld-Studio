@@ -2240,3 +2240,36 @@ def test_download_preparation_tracks_progress_and_keep_waiting(tmp_path, monkeyp
     assert not done["serverProcessing"] and not done["needsAttention"]
     assert transfer_phase(done) == "completed"
     assert len(attempts) == (2 if timeout_first else 1)
+
+
+@pytest.mark.parametrize(
+    "sog_versions,expected",
+    [
+        ([2, 3], 3),
+        ([3], 3),
+        ([2], 2),
+        ([], None),
+        ([4], None),
+        (None, 2),
+    ],
+)
+def test_sog_version_capability_negotiation(tmp_path, monkeypatch, sog_versions, expected):
+    class CapClient(Client):
+        def _request(self, *args):
+            payload = super()._request(*args)
+            if sog_versions is not None:
+                payload["sogVersions"] = sog_versions
+            return payload
+
+    monkeypatch.setattr(gallery_sync, "PortalGalleryClient", CapClient)
+    monkeypatch.setattr(gallery_sync, "_project_uuid", lambda _path: "project")
+    service = gallery_sync.GallerySync(Account(), tmp_path)
+    service.refresh()
+    finish(service)
+    snap = service.snapshot()
+    assert snap["negotiated_sog_version"] == expected
+    from lfs_plugins.gallery_sync_steps import _call_prepare_gallery, _negotiated_sog_version
+    assert _negotiated_sog_version(snap) == expected
+    if expected is None:
+        with pytest.raises(ValueError, match="compatible SOG format version"):
+            _call_prepare_gallery(lambda *_a, **_kw: None, sog_version=expected)

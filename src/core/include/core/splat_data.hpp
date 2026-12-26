@@ -277,6 +277,13 @@ namespace lfs::core {
         inline const Tensor& means_raw() const { return _means; }
         inline Tensor& opacity_raw() { return _opacity; }
         inline const Tensor& opacity_raw() const { return _opacity; }
+        inline Tensor& opacity_linear_raw() { return _opacity_linear; }
+        inline const Tensor& opacity_linear_raw() const { return _opacity_linear; }
+        [[nodiscard]] bool has_linear_opacity() const {
+            return _opacity_linear.is_valid() && _opacity_linear.numel() == static_cast<size_t>(size());
+        }
+        void set_opacity_linear(Tensor opacity_linear) { _opacity_linear = std::move(opacity_linear); }
+        void clear_opacity_linear() { _opacity_linear = Tensor{}; }
         inline Tensor& rotation_raw() { return _rotation; }
         inline const Tensor& rotation_raw() const { return _rotation; }
         inline Tensor& scaling_raw() { return _scaling; }
@@ -561,6 +568,9 @@ namespace lfs::core {
         Tensor _scaling;
         Tensor _rotation;
         Tensor _opacity;
+        // Optional true linear opacity [N, 1] preserved from SOG v3 / PLY opacity_linear
+        // (supports exact 0.0 and over-unity values up to 1.5625 without logit clamping).
+        Tensor _opacity_linear;
 
         // Soft deletion mask: bool tensor [N], true = hidden from rendering
         Tensor _deleted;

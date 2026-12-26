@@ -477,7 +477,8 @@ namespace lfs::slam {
             const auto [r, d] = display_axes(pose);
             if (glm::dot(vertical, d) < -0.1)
                 return {};
-            if (current.available && glm::dot(current.down_map, d) < 0.0)
+            // Within about half a degree of orthogonal, noise can flip the sign.
+            if (current.available && glm::dot(current.down_map, d) < -0.01)
                 ++inverted;
             const double tilt = glm::dot(vertical, r);
             errors.push_back(glm::degrees(std::asin(std::min(1.0, std::abs(tilt)))));

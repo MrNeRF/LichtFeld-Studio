@@ -824,3 +824,221 @@ TEST_F(MeshLoaderTest, LoadsBinaryLittleEndianPlyWithColorsAndRespectsCancellati
     ASSERT_FALSE(cancelled.has_value());
     EXPECT_TRUE(cancelled.error().is(lfs::io::ErrorCode::CANCELLED));
 }
+
+TEST_F(MeshLoaderTest, RejectsMalformedPlyInflatedCountsAndOversizedPolygon) {
+    // 1. Inflated binary vertex count far exceeding remaining file bytes.
+    const auto inflated_path = temp_dir_ / "inflated_vertices.ply";
+    {
+        std::ofstream out(inflated_path, std::ios::binary);
+        out << "ply\n"
+               "format binary_little_endian 1.0\n"
+               "element vertex 50000000\n"
+               "property float x\n"
+               "property float y\n"
+               "property float z\n"
+               "element face 1\n"
+               "property list uchar int vertex_indices\n"
+               "end_header\n";
+        const float one_vertex[3] = {0.0f, 0.0f, 0.0f};
+        out.write(reinterpret_cast<const char*>(one_vertex), sizeof(one_vertex));
+    }
+    EXPECT_FALSE(loader_.load(inflated_path).has_value());
+
+    // 2. Oversized polygon vertex count (> 65536) in binary PLY face list.
+    const auto poly_path = temp_dir_ / "huge_polygon.ply";
+    {
+        std::ofstream out(poly_path, std::ios::binary);
+        out << "ply\n"
+               "format binary_little_endian 1.0\n"
+               "element vertex 3\n"
+               "property float x\n"
+               "property float y\n"
+               "property float z\n"
+               "element face 1\n"
+               "property list uint int vertex_indices\n"
+               "end_header\n";
+        const float verts[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+        out.write(reinterpret_cast<const char*>(verts), sizeof(verts));
+        const uint32_t huge_nverts = 100000;
+        out.write(reinterpret_cast<const char*>(&huge_nverts), sizeof(huge_nverts));
+    }
+    EXPECT_FALSE(loader_.load(poly_path).has_value());
+}
+
+TEST_F(MeshLoaderTest, RejectsCyclicGlbNodeGraph) {
+    // Build a valid minimal GLB whose node 0 -> child 1 -> child 0 forms a cycle.
+    const std::string json_str = R"({
+        "asset":{"version":"2.0"},
+        "buffers":[{"byteLength":42}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":6}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "nodes":[{"mesh":0,"children":[1]},{"children":[0]}],
+        "scenes":[{"nodes":[0]}],
+        "scene":0
+    })";
+    std::string padded_json = json_str;
+    while (padded_json.size() % 4 != 0)
+        padded_json.push_back(' ');
+
+    std::vector<uint8_t> bin(44, 0);
+    const float pos[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const uint16_t idx[3] = {0, 1, 2};
+    std::memcpy(bin.data(), pos, sizeof(pos));
+    std::memcpy(bin.data() + 36, idx, sizeof(idx));
+
+    const uint32_t total_len = static_cast<uint32_t>(12 + 8 + padded_json.size() + 8 + bin.size());
+    const auto glb_path = temp_dir_ / "cyclic.glb";
+    {
+        std::ofstream out(glb_path, std::ios::binary);
+        const auto write32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+        write32(0x46546C67u); // "glTF"
+        write32(2u);
+        write32(total_len);
+        write32(static_cast<uint32_t>(padded_json.size()));
+        write32(0x4E4F534Au); // "JSON"
+        out.write(padded_json.data(), static_cast<std::streamsize>(padded_json.size()));
+        write32(static_cast<uint32_t>(bin.size()));
+        write32(0x004E4942u); // "BIN\0"
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+    const auto result = loader_.load(glb_path);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+}
+
+TEST_F(MeshLoaderTest, RejectsGlbDiamondDagWithTerminalCorruptedData) {
+    // Layered meshless diamond DAG: node 0 -> [1,2], 1 -> [3,4], 2 -> [3,4], ...
+    // Each layer shares children (illegal multiple parents in glTF 2.0) and would expand
+    // exponentially if not rejected before traversal without falling through to Assimp.
+    std::string nodes_json = "[";
+    constexpr int kLayers = 20;
+    for (int i = 0; i < kLayers; ++i) {
+        const int left = 2 * i + 1;
+        const int right = 2 * i + 2;
+        if (i == 0) {
+            nodes_json += "{\"children\":[1,2]},";
+        } else {
+            nodes_json += "{\"children\":[" + std::to_string(left) + "," + std::to_string(right) + "]},";
+            nodes_json += "{\"children\":[" + std::to_string(left) + "," + std::to_string(right) + "]},";
+        }
+    }
+    nodes_json += "{\"mesh\":0},{\"mesh\":0}]";
+
+    const std::string json_str = R"({
+        "asset":{"version":"2.0"},
+        "buffers":[{"byteLength":42}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":6}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "nodes":)" + nodes_json + R"(,
+        "scenes":[{"nodes":[0]}],
+        "scene":0
+    })";
+    std::string padded_json = json_str;
+    while (padded_json.size() % 4 != 0)
+        padded_json.push_back(' ');
+
+    std::vector<uint8_t> bin(44, 0);
+    const float pos[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const uint16_t idx[3] = {0, 1, 2};
+    std::memcpy(bin.data(), pos, sizeof(pos));
+    std::memcpy(bin.data() + 36, idx, sizeof(idx));
+
+    const uint32_t total_len = static_cast<uint32_t>(12 + 8 + padded_json.size() + 8 + bin.size());
+    const auto glb_path = temp_dir_ / "diamond_dag.glb";
+    {
+        std::ofstream out(glb_path, std::ios::binary);
+        const auto write32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+        write32(0x46546C67u);
+        write32(2u);
+        write32(total_len);
+        write32(static_cast<uint32_t>(padded_json.size()));
+        write32(0x4E4F534Au);
+        out.write(padded_json.data(), static_cast<std::streamsize>(padded_json.size()));
+        write32(static_cast<uint32_t>(bin.size()));
+        write32(0x004E4942u);
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+    const auto result = loader_.load(glb_path);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+    EXPECT_NE(result.error().message.find("DAG"), std::string::npos) << result.error().message;
+
+    // Adding an unsupported extension or normalTexture must NOT bypass GLB forest validation into Assimp.
+    const auto write_glb = [&](const std::filesystem::path& dst, std::string json_payload) {
+        while (json_payload.size() % 4 != 0)
+            json_payload.push_back(' ');
+        const uint32_t len = static_cast<uint32_t>(12 + 8 + json_payload.size() + 8 + bin.size());
+        std::ofstream out(dst, std::ios::binary);
+        const auto write32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+        write32(0x46546C67u);
+        write32(2u);
+        write32(len);
+        write32(static_cast<uint32_t>(json_payload.size()));
+        write32(0x4E4F534Au);
+        out.write(json_payload.data(), static_cast<std::streamsize>(json_payload.size()));
+        write32(static_cast<uint32_t>(bin.size()));
+        write32(0x004E4942u);
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    };
+
+    const auto ext_dag_path = temp_dir_ / "dag_with_ext_and_normal.glb";
+    write_glb(ext_dag_path, R"({
+        "asset":{"version":"2.0"},
+        "extensionsRequired":["KHR_materials_specular"],
+        "materials":[{"normalTexture":{"index":0}}],
+        "buffers":[{"byteLength":42}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":6}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],
+        "nodes":)" + nodes_json +
+                                R"(,
+        "scenes":[{"nodes":[0]}],
+        "scene":0
+    })");
+    const auto bypass_res = loader_.load(ext_dag_path);
+    ASSERT_FALSE(bypass_res.has_value());
+    EXPECT_EQ(bypass_res.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+    EXPECT_NE(bypass_res.error().message.find("DAG"), std::string::npos) << bypass_res.error().message;
+
+    // Child-before-parent chain exceeding kMaxSceneNodeDepth (node 0 = leaf, node i -> [i-1] for i=1..69)
+    // with normalTexture must still be rejected with CORRUPTED_DATA before Assimp fallback.
+    std::string deep_nodes = "[{\"mesh\":0}";
+    for (int i = 1; i <= 69; ++i) {
+        deep_nodes += ",{\"children\":[" + std::to_string(i - 1) + "]}";
+    }
+    deep_nodes += "]";
+    const auto child_first_deep_path = temp_dir_ / "child_first_deep.glb";
+    write_glb(child_first_deep_path, R"({
+        "asset":{"version":"2.0"},
+        "materials":[{"normalTexture":{"index":0}}],
+        "buffers":[{"byteLength":42}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":6}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],
+        "nodes":)" + deep_nodes + R"(,
+        "scenes":[{"nodes":[69]}],
+        "scene":0
+    })");
+    const auto deep_res = loader_.load(child_first_deep_path);
+    ASSERT_FALSE(deep_res.has_value());
+    EXPECT_EQ(deep_res.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+    EXPECT_NE(deep_res.error().message.find("depth"), std::string::npos) << deep_res.error().message;
+}

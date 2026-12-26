@@ -96,6 +96,19 @@
               </div>
             </div>
 
+            <!-- SOG version - shown for SOG and SSOG formats -->
+            <div class="ep-section" data-if="show_sog_version">
+              <div class="setting-row setting-row--aligned">
+                <span class="setting-row__label-col" data-reset-prop="sog_version">@tr:export_dialog.sog_version</span>
+                <div class="setting-row__control-col setting-row__control-col--fill">
+                  <select data-value="sog_version">
+                    <option value="3">@tr:export_dialog.sog_version_v3</option>
+                    <option value="2">@tr:export_dialog.sog_version_v2</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
             <!-- SPZ version - only shown for SPZ format -->
             <div class="ep-section" data-if="show_spz_version">
               <div class="setting-row setting-row--aligned">

@@ -120,10 +120,11 @@ namespace lfs::vis {
                                                  ? data + 3u * plane + static_cast<std::size_t>(y) * w
                                                  : nullptr;
                         for (int x = 0; x < w; ++x) {
-                            const float fr = std::clamp(row_r[x], 0.0f, 1.0f);
-                            const float fg = std::clamp(row_g[x], 0.0f, 1.0f);
-                            const float fb = std::clamp(row_b[x], 0.0f, 1.0f);
                             const float fa = row_a ? std::clamp(row_a[x], 0.0f, 1.0f) : 1.0f;
+                            const float scale = row_a ? fa : 1.0f;
+                            const float fr = std::clamp(row_r[x], 0.0f, 1.0f) * scale;
+                            const float fg = std::clamp(row_g[x], 0.0f, 1.0f) * scale;
+                            const float fb = std::clamp(row_b[x], 0.0f, 1.0f) * scale;
                             row_dst[x * 4 + 0] = static_cast<std::uint8_t>(fr * 255.0f + 0.5f);
                             row_dst[x * 4 + 1] = static_cast<std::uint8_t>(fg * 255.0f + 0.5f);
                             row_dst[x * 4 + 2] = static_cast<std::uint8_t>(fb * 255.0f + 0.5f);
@@ -534,7 +535,7 @@ namespace lfs::vis {
             VkResult r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &pipeline);
             if (r == VK_SUCCESS) {
                 blend_attachment.blendEnable = VK_TRUE;
-                blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
                 blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
                 blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;

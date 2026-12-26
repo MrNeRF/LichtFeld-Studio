@@ -46,6 +46,10 @@ namespace lfs::slam {
         std::condition_variable_any condition;
         std::jthread worker;
         std::atomic<bool> paused{false};
+        std::atomic<int> followed_submap_index{-1};
+        std::atomic<uint64_t> follow_change_seq{0};
+        std::mutex follow_handler_mutex;
+        std::function<void(int)> completed_follow_handler;
         std::shared_ptr<const Snapshot> latest = std::make_shared<Snapshot>();
         std::shared_ptr<const Snapshot> depth_result;
         std::vector<FrameTiming> timings;
@@ -133,6 +137,7 @@ namespace lfs::slam {
         void waitWhilePaused(std::stop_token stop);
 
         void mergeDepth(Snapshot& snapshot);
+        std::function<void()> publishNoNotify(Snapshot& snapshot, FrameTiming* timing = nullptr);
         void publish(Snapshot& snapshot, FrameTiming* timing = nullptr);
         void recordTiming(FrameTiming timing);
         // Publishes the end of a run, as stopped when it neither completed nor failed.

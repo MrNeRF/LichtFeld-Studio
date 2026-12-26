@@ -63,7 +63,7 @@
 .cs-chip { border-radius: @{radius.round}dp; border-color: @{border}; color: @{text_dim}; }
 .cs-chip:hover { border-color: @{primary}; }
 .cs-chip.is-on { color: @{text}; border-color: @{error}; background-color: @{alpha(error,0.16)}; }
-.cs-visuals .cs-chip.is-on { color: @{text}; border-color: @{primary}; background-color: @{alpha(primary,0.18)}; }
+.cs-visuals .cs-chip.is-on, #cs-slam-no-dense.is-on, #cs-slam-ignore-sky.is-on { color: @{text}; border-color: @{primary}; background-color: @{alpha(primary,0.18)}; }
 .cs-chip.is-fixed { border-color: @{border}; background-color: @{alpha(text_dim,0.12)}; }
 .cs-chip.is-disabled { color: @{alpha(text_dim,0.45)}; border-color: @{border}; background-color: transparent; }
 .cs-readout { color: @{text}; }
@@ -97,3 +97,24 @@
 
 .cs-clip-row.is-dragged { border-color: @{primary}; background-color: @{blend(surface,primary,0.22)}; }
 .cs-clip-grip:focus-visible, .cs-clip-grip.has-restored-focus:focus { background-color: @{alpha(primary,0.35)}; }
+
+.cs-take-group-title { color: @{info}; }
+.cs-warn-banner { border-color: @{warning}; border-radius: @{radius.control}dp; background-color: @{alpha(warning,0.09)}; }
+.cs-warn-banner-text { color: @{warning}; }
+.cs-submap-workers { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
+.cs-submap-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(surface,0.65)}; }
+.cs-submap-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-submap-row.is-followed { border-color: @{primary}; background-color: @{blend(surface,primary,0.20)}; }
+.cs-submap-name { color: @{text}; }
+.cs-submap-detail { color: @{text_dim}; }
+.cs-submap-dot { border-radius: @{radius.round}dp; border-color: @{border}; }
+.cs-submap-dot.state-queued { background-color: transparent; border-color: @{border}; }
+.cs-submap-dot.state-tracking { background-color: @{primary}; border-color: @{primary}; }
+.cs-submap-dot.state-done { background-color: @{success}; border-color: @{success}; }
+.cs-submap-dot.state-merging { background-color: @{info}; border-color: @{info}; }
+.cs-submap-dot.state-failed { background-color: @{error}; border-color: @{error}; }
+.cs-submap-dot.state-cancelled { background-color: @{text_dim}; border-color: @{text_dim}; }
+.cs-submap-footer { border-top-color: @{border}; }
+.cs-merge-summary { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
+.cs-legend-swatch { border-radius: @{radius.round}dp; }
+.cs-legend-label { color: @{text_dim}; }

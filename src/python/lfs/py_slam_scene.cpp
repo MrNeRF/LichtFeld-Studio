@@ -139,6 +139,19 @@ namespace lfs::python {
                      default: return std::string("auto");
                      } })
             .def("ceiling_cutaway_active", &vis::SlamScenePublisher::ceilingCutawayActive)
+            .def("set_camera_color_mode", [](vis::SlamScenePublisher& self, const std::string& mode) {
+                     if (mode == "clip")
+                         self.setCameraColorMode(vis::SlamCameraColorMode::ByClip);
+                     else if (mode == "group")
+                         self.setCameraColorMode(vis::SlamCameraColorMode::ByGroup);
+                     else
+                         self.setCameraColorMode(vis::SlamCameraColorMode::Default); }, nanobind::arg("mode"))
+            .def("camera_color_mode", [](const vis::SlamScenePublisher& self) {
+                     switch (self.cameraColorMode()) {
+                     case vis::SlamCameraColorMode::ByClip: return std::string("clip");
+                     case vis::SlamCameraColorMode::ByGroup: return std::string("group");
+                     default: return std::string("default");
+                     } })
             .def("visual_options", [](const vis::SlamScenePublisher& self) {
                      const auto o = self.visualOptions();
                      nanobind::dict d;

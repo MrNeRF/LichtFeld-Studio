@@ -249,6 +249,28 @@ TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
     }
 }
 
+TEST(Gravity, PreserveSurfaceWhenOnlyNoiseMakesCamerasLookInverted) {
+    struct Pose {
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    GravityAlignment surface;
+    surface.available = true;
+    surface.source = GravitySource::VisualNormals;
+    surface.down_map = glm::dvec3(1, 0, 0);
+    for (double pitch : {-0.2, 0.0, 0.2, 2.0}) {
+        std::vector<Pose> poses;
+        for (int i = 0; i < 72; ++i) {
+            const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
+            const auto tilt = glm::angleAxis(glm::radians(pitch), glm::dvec3(1, 0, 0));
+            poses.push_back({glm::mat3_cast(yaw * tilt)});
+        }
+        ASSERT_TRUE(estimateGravityFromLevelHorizons(poses, 0).available);
+        const auto g = estimateGravityFromLevelHorizons(poses, 0, surface);
+        EXPECT_EQ(g.available, pitch == 2.0);
+    }
+}
+
 TEST(Gravity, PartialPanRejectsConstantBankAndPreservesPlausibleSurface) {
     struct Pose {
         glm::dvec3 center{0.0};

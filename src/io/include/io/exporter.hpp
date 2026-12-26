@@ -80,6 +80,7 @@ namespace lfs::io {
 
     struct SogSaveOptions {
         std::filesystem::path output_path;
+        int version = 3; // SOG format version: 3 (default, exp-map quats + quadratic opacity + 24-bit SH labels) or 2 (legacy)
         int kmeans_iterations = 10;
         bool use_gpu = true;
         ExportProgressCallback progress_callback = nullptr;
@@ -88,6 +89,7 @@ namespace lfs::io {
 
     struct SsogSaveOptions {
         std::filesystem::path output_path;
+        int version = 3; // SOG unit format version: 3 (default) or 2 (legacy)
         int lod_levels = 4;
         float lod_ratio = 0.5f;
         int chunk_count_k = 512;
@@ -99,7 +101,8 @@ namespace lfs::io {
         std::optional<core::ProvenanceStamp> provenance{};
 
         [[nodiscard]] bool validate() const {
-            return lod_levels >= 1 && lod_levels <= 8 &&
+            return (version == 2 || version == 3) &&
+                   lod_levels >= 1 && lod_levels <= 8 &&
                    std::isfinite(lod_ratio) && lod_ratio > 0 && lod_ratio < 1 &&
                    chunk_count_k > 0 && chunk_min_k >= 0 &&
                    std::isfinite(chunk_extent) && chunk_extent > 0 && kmeans_iterations >= 1;
@@ -113,10 +116,15 @@ namespace lfs::io {
         std::vector<std::size_t> counts; // lod-meta.json counts, level 0 finest; empty when the file has none
         bool webp_stored = true;         // every .webp member is stored uncompressed
         bool empty_license = false;      // a license member beside lod-meta.json holds no bytes
+        std::optional<int> min_unit_sog_version;
+        std::optional<int> max_unit_sog_version;
     };
     using ByteRangeReader = std::function<bool(std::uint64_t offset, std::span<std::byte> destination)>;
     [[nodiscard]] LFS_IO_API Result<SsogArchiveSummary> summarize_ssog_archive(std::uint64_t size,
                                                                                const ByteRangeReader& read_at);
+    // Structurally parse meta.json from a single SOG ZIP archive and return its exact integer version (1, 2, or 3).
+    [[nodiscard]] LFS_IO_API Result<int> summarize_sog_archive_version(std::uint64_t size,
+                                                                       const ByteRangeReader& read_at);
 
     struct SsogLoadOptions {
         int lod_level = 0; // Negative levels count from the coarsest (-1).

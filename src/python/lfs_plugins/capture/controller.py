@@ -44,6 +44,19 @@ from .handoff import (
 
 STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_dataset_export")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
+CAMERA_COLOR_PALETTE = (
+    "#38BDF8",
+    "#F59E0B",
+    "#34D399",
+    "#F472B6",
+    "#A78BFA",
+    "#FB7185",
+    "#FACC15",
+    "#2DD4BF",
+    "#FB923C",
+    "#818CF8",
+)
+CAMERA_COLOR_UNGROUPED = "#949EAD"
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
 
@@ -263,6 +276,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.snap: dict[str, Any] = {}
         self.slam_fps: float = 30.0
         self.slam_no_dense: bool = False
+        self.slam_ignore_sky: bool = True
+        self.camera_color_mode: str = "default"
         self.slam_phase = "ready"
         self.slam_stop_future = None
         self.slam_work_directory_override = ""
@@ -532,6 +547,21 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if on_commit is not None:
             kwargs["on_commit"] = on_commit
         self.open(paths, **kwargs)
+
+    def reorder_videos(self, order: list[int], *, on_commit=None) -> None:
+        if not self.can_reorder_videos():
+            return
+        paths = self._ordered_clip_paths()
+        if len(order) != len(paths) or sorted(order) != list(range(len(paths))):
+            return
+        reordered = [paths[i] for i in order]
+        if reordered == paths:
+            return
+        kwargs = dict(calibration_path=self.calibration_path,
+                      mask_paths=self.dropped_mask_paths, video_paths_only=True)
+        if on_commit is not None:
+            kwargs["on_commit"] = on_commit
+        self.open(reordered, **kwargs)
 
     def remove_video(self, index: int) -> None:
         if not self.can_remove_video(index):
@@ -2660,6 +2690,274 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         self.slam_no_dense = not self.slam_no_dense
         self.touch(timeline=False)
+
+    def toggle_slam_ignore_sky(self) -> None:
+        if self.slam_phase not in ("ready", "stopped"):
+            return
+        self.slam_ignore_sky = not self.slam_ignore_sky
+        self.touch(timeline=False)
+
+    def set_followed_submap(self, clip_index: int) -> None:
+        if self.session is None or not hasattr(self.session, "set_followed_submap"):
+            return
+        try:
+            self.session.set_followed_submap(int(clip_index))
+        except Exception:
+            return
+        self.touch()
+
+    def has_simultaneous_take_groups(self) -> bool:
+        if any(int(c.get("take_group_index", -1)) >= 0 for c in (self.clips or ())):
+            return True
+        snap_groups = (self.snap or {}).get("clip_take_group_indices") or ()
+        return any(int(g) >= 0 for g in snap_groups)
+
+    def clip_calib_badge(self, index: int) -> tuple[str, str, str]:
+        if not 0 <= index < len(self.clips):
+            return ("", "", "")
+        clip = self.clips[index]
+        kind = str(clip.get("tracking_calibration_kind") or "")
+        if not kind or kind == "unknown":
+            return ("", "", "")
+        eis = int(clip.get("eis_status", -1))
+        has_att = bool(clip.get("has_attitude", False))
+        if kind == "dual_fisheye":
+            if eis > 0:
+                return (
+                    "pill-warn",
+                    _tr("capture.clip_badge_dual_fisheye_eis", "Dual Fisheye · EIS"),
+                    _tr(
+                        "capture.clip_badge_tip_eis",
+                        "Electronic image stabilization is active on this clip; camera crop/dewarp can reduce cross-clip alignment accuracy.",
+                    ),
+                )
+            label = (
+                _tr("capture.clip_badge_dual_fisheye_gyro", "Dual Fisheye + Gyro")
+                if has_att
+                else _tr("capture.clip_badge_dual_fisheye", "Dual Fisheye")
+            )
+            tip = _tr(
+                "capture.clip_badge_tip_embedded",
+                "Embedded camera lens calibration available for accurate tracking.",
+            )
+            return ("pill-ok", label, tip)
+        if kind == "embedded_fisheye":
+            if eis > 0:
+                return (
+                    "pill-warn",
+                    _tr("capture.clip_badge_fisheye_eis", "Fisheye · EIS"),
+                    _tr(
+                        "capture.clip_badge_tip_eis",
+                        "Electronic image stabilization is active on this clip; camera crop/dewarp can reduce cross-clip alignment accuracy.",
+                    ),
+                )
+            label = (
+                _tr("capture.clip_badge_fisheye_gyro", "Fisheye + Gyro")
+                if has_att
+                else _tr("capture.clip_badge_fisheye", "Fisheye")
+            )
+            tip = _tr(
+                "capture.clip_badge_tip_embedded",
+                "Embedded camera lens calibration available for accurate tracking.",
+            )
+            return ("pill-ok", label, tip)
+        if kind == "embedded_pinhole":
+            if eis > 0:
+                return (
+                    "pill-warn",
+                    _tr("capture.clip_badge_pinhole_eis", "Calibrated · EIS"),
+                    _tr(
+                        "capture.clip_badge_tip_eis",
+                        "Electronic image stabilization is active on this clip; camera crop/dewarp can reduce cross-clip alignment accuracy.",
+                    ),
+                )
+            label = (
+                _tr("capture.clip_badge_pinhole_gyro", "Calibrated + Gyro")
+                if has_att
+                else _tr("capture.clip_badge_pinhole", "Calibrated")
+            )
+            tip = _tr(
+                "capture.clip_badge_tip_embedded",
+                "Embedded camera lens calibration available for accurate tracking.",
+            )
+            return ("pill-ok", label, tip)
+        if kind == "auto_pinhole":
+            if eis > 0:
+                return (
+                    "pill-warn",
+                    _tr("capture.clip_badge_auto_eis", "Auto Pinhole · EIS"),
+                    _tr(
+                        "capture.clip_badge_tip_eis",
+                        "Electronic image stabilization is active on this clip; camera crop/dewarp can reduce cross-clip alignment accuracy.",
+                    ),
+                )
+            if not has_att:
+                return (
+                    "pill-warn",
+                    _tr("capture.clip_badge_auto_no_gyro", "Auto Pinhole · No Gyro"),
+                    _tr(
+                        "capture.clip_badge_tip_auto",
+                        "Using automatic pinhole intrinsics without embedded gyroscope priors; provide a calibration JSON for tighter accuracy.",
+                    ),
+                )
+            return (
+                "pill-dim",
+                _tr("capture.clip_badge_auto_gyro", "Auto Pinhole + Gyro"),
+                _tr(
+                    "capture.clip_badge_tip_auto",
+                    "Using automatic pinhole intrinsics; embedded gyroscope is available.",
+                ),
+            )
+        return ("", "", "")
+
+    def mixed_calibration_warning(self) -> str:
+        if len(self.clips) < 2 or self.calibration_path:
+            return ""
+        kinds = [str(c.get("tracking_calibration_kind") or "") for c in self.clips]
+        has_embedded = any(k in ("embedded_fisheye", "embedded_pinhole", "dual_fisheye") for k in kinds)
+        has_auto = any(k == "auto_pinhole" for k in kinds)
+        eis_vals = [int(c.get("eis_status", -1)) for c in self.clips]
+        has_eis_on = any(e > 0 for e in eis_vals)
+        has_eis_off = any(e == 0 for e in eis_vals)
+        if (has_embedded and has_auto) or (has_eis_on and has_eis_off):
+            return _tr(
+                "capture.mixed_calibration_warning",
+                "Mixed calibration or stabilization across clips — clips using EIS or automatic pinhole fallback may align less tightly than embedded-fisheye clips.",
+            )
+        return ""
+
+    def slam_execution_mode(self) -> dict[str, Any] | None:
+        n_clips = max(len(self.clips), len(self.video_paths))
+        if (
+            self.source_kind != "video"
+            or n_clips < 2
+            or self.lens_count != 1
+            or bool(self.calibration_info.get("cameras"))
+            or bool((self.metadata or {}).get("spherical_projection"))
+        ):
+            return None
+        workers: int | None = None
+        resolve_workers = getattr(getattr(lf, "slam", None), "_capture_submap_workers", None)
+        if callable(resolve_workers):
+            try:
+                raw = resolve_workers(n_clips, self.duration, self.capture_range)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                    workers = raw
+            except Exception:
+                workers = None
+        if workers is None:
+            is_default_range = not bool(self._excluded_clips)
+            if is_default_range:
+                rng = getattr(self, "capture_range", None)
+                if rng is not None and hasattr(rng, "is_default"):
+                    try:
+                        is_default_range = bool(rng.is_default(float(self.duration or 0.0)))
+                    except Exception:
+                        is_default_range = not (
+                            self.excluded
+                            or self.range_in > 0.0
+                            or (self.duration > 0.0 and self.range_out < self.duration - 1e-3)
+                        )
+                else:
+                    is_default_range = not (
+                        self.excluded
+                        or self.range_in > 0.0
+                        or (self.duration > 0.0 and self.range_out < self.duration - 1e-3)
+                    )
+            workers = min(4, n_clips) if is_default_range else 1
+        if workers >= 2:
+            return {
+                "mode": "parallel",
+                "clips": n_clips,
+                "workers": workers,
+                "reason_non_default_range": False,
+            }
+        return {
+            "mode": "sequential",
+            "clips": n_clips,
+            "workers": 1,
+            "reason_non_default_range": True,
+        }
+
+    def set_camera_color_mode(self, mode: str) -> None:
+        allowed = ("default", "clip", "group") if self.has_simultaneous_take_groups() else ("default", "clip")
+        if mode not in allowed:
+            mode = "default"
+        self.camera_color_mode = mode
+        if self.publisher is not None and hasattr(self.publisher, "set_camera_color_mode"):
+            try:
+                self.publisher.set_camera_color_mode(mode)
+            except Exception:
+                pass
+        self.touch(timeline=False)
+
+    def cycle_camera_color_mode(self) -> None:
+        order = ("default", "clip", "group") if self.has_simultaneous_take_groups() else ("default", "clip")
+        cur = getattr(self, "camera_color_mode", "default")
+        idx = (order.index(cur) + 1) % len(order) if cur in order else 0
+        self.set_camera_color_mode(order[idx])
+
+    def camera_color_legend_items(self) -> list[tuple[str, str]]:
+        mode = getattr(self, "camera_color_mode", "default")
+        if mode == "default" or not self.step5_cameras_visible():
+            return []
+        snap = self.snap or {}
+        if mode == "group" and self.has_simultaneous_take_groups():
+            seen: dict[int, str] = {}
+            has_ungrouped = False
+            snap_groups = snap.get("clip_take_group_indices") or ()
+            snap_labels = snap.get("clip_take_labels") or ()
+            if snap_groups:
+                for i, g in enumerate(snap_groups):
+                    gi = int(g)
+                    if gi < 0:
+                        has_ungrouped = True
+                    elif gi not in seen:
+                        lbl = str(snap_labels[i]) if i < len(snap_labels) and snap_labels[i] else ""
+                        seen[gi] = lbl or _tr("capture.take_group_short", "Group {index}").format(index=gi + 1)
+            else:
+                for c in self.clips or ():
+                    g = int(c.get("take_group_index", -1))
+                    if g < 0:
+                        has_ungrouped = True
+                    elif g not in seen:
+                        tlabel = str(c.get("take_start_label") or "")
+                        seen[g] = (
+                            _tr("capture.take_group_short_time", "Group {index} · {time}").format(
+                                index=g + 1, time=tlabel,
+                            )
+                            if tlabel
+                            else _tr("capture.take_group_short", "Group {index}").format(index=g + 1)
+                        )
+            items = [
+                (CAMERA_COLOR_PALETTE[g % len(CAMERA_COLOR_PALETTE)], label)
+                for g, label in sorted(seen.items())
+            ]
+            if has_ungrouped:
+                items.append((CAMERA_COLOR_UNGROUPED, _tr("capture.take_group_ungrouped", "Ungrouped")))
+            return items
+        # In ByClip mode, prefer snapshot source_video_paths order because backend auto-ordering
+        # defines the source_video_index used to color camera frustums and trajectory segments.
+        snap_paths = snap.get("source_video_paths") or ()
+        if snap_paths:
+            clip_display_by_path: dict[str, str] = {}
+            for c in self.clips or ():
+                cp = str(c.get("path") or "")
+                dn = str(c.get("display_name") or "")
+                if cp and dn:
+                    clip_display_by_path[cp] = dn
+            names = [clip_display_by_path.get(str(p), Path(str(p)).name) for p in snap_paths]
+        elif self.clips:
+            names = [str(c.get("display_name") or Path(str(c.get("path", ""))).name) for c in self.clips]
+        else:
+            vpaths = self.video_paths or ()
+            names = [Path(str(p)).name for p in vpaths]
+        if len(names) < 2:
+            return []
+        return [
+            (CAMERA_COLOR_PALETTE[i % len(CAMERA_COLOR_PALETTE)], name)
+            for i, name in enumerate(names)
+        ]
 
     def step5_cameras_visible(self) -> bool:
         settings = lf.get_render_settings()

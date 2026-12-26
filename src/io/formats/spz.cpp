@@ -376,30 +376,61 @@ namespace lfs::io {
                     return glb_error("truncated GLB chunk");
                 }
                 if (chunk[1] == GLB_CHUNK_JSON) {
-                    doc = nlohmann::json::parse(glb.begin() + offset, glb.begin() + offset + chunk[0]);
+                    doc = nlohmann::json::parse(glb.begin() + offset, glb.begin() + offset + chunk[0], nullptr, false);
+                    if (doc.is_discarded() || !doc.is_object()) {
+                        return glb_error("invalid GLB JSON chunk");
+                    }
                 } else if (chunk[1] == GLB_CHUNK_BIN && bin.empty()) {
                     bin = {glb.data() + offset, chunk[0]};
                 }
                 offset += chunk[0];
             }
 
+            if (!doc.is_object()) {
+                return glb_error("missing GLB JSON chunk");
+            }
+            const auto views_it = doc.find("bufferViews");
+            if (views_it == doc.end() || !views_it->is_array()) {
+                return glb_error("GLB missing bufferViews array");
+            }
             const nlohmann::json::json_pointer spz_pointer(GLB_SPZ_POINTER);
             const auto meshes = doc.value("meshes", nlohmann::json::array());
+            if (!meshes.is_array()) {
+                return glb_error("GLB meshes field must be an array");
+            }
             for (size_t mesh = 0; mesh < meshes.size(); ++mesh) {
+                if (!meshes[mesh].is_object())
+                    continue;
                 for (const auto& primitive : meshes[mesh].value("primitives", nlohmann::json::array())) {
-                    if (!primitive.contains(spz_pointer)) {
+                    if (!primitive.is_object() || !primitive.contains(spz_pointer)) {
                         continue;
                     }
-                    const auto& view = doc.at("bufferViews").at(primitive.at(spz_pointer).at("bufferView").get<size_t>());
-                    const auto view_offset = view.value("byteOffset", size_t{0});
-                    const auto view_length = view.at("byteLength").get<size_t>();
+                    const auto& spz_ext = primitive.at(spz_pointer);
+                    if (!spz_ext.is_object() || !spz_ext.contains("bufferView") ||
+                        !spz_ext.at("bufferView").is_number_unsigned()) {
+                        return glb_error("invalid SPZ bufferView reference");
+                    }
+                    const size_t view_idx = spz_ext.at("bufferView").get<size_t>();
+                    if (view_idx >= views_it->size() || !(*views_it)[view_idx].is_object()) {
+                        return glb_error("SPZ bufferView index out of range");
+                    }
+                    const auto& view = (*views_it)[view_idx];
+                    if (!view.contains("byteLength") || !view.at("byteLength").is_number_unsigned()) {
+                        return glb_error("SPZ bufferView missing unsigned byteLength");
+                    }
+                    if (view.contains("byteOffset") && !view.at("byteOffset").is_number_unsigned()) {
+                        return glb_error("SPZ bufferView has invalid byteOffset");
+                    }
+                    const uint64_t view_offset = view.value("byteOffset", uint64_t{0});
+                    const uint64_t view_length = view.at("byteLength").get<uint64_t>();
                     if (view.value("buffer", 0) != 0 || view_offset > bin.size() ||
                         view_length > bin.size() - view_offset) {
                         return glb_error("SPZ buffer view is outside the embedded GLB buffer");
                     }
 
                     GlbSpz result;
-                    result.spz.assign(bin.begin() + view_offset, bin.begin() + view_offset + view_length);
+                    result.spz.assign(bin.begin() + static_cast<std::ptrdiff_t>(view_offset),
+                                      bin.begin() + static_cast<std::ptrdiff_t>(view_offset + view_length));
                     result.linear_color = primitive.at(nlohmann::json::json_pointer("/extensions/KHR_gaussian_splatting"))
                                               .value("colorSpace", "") == "lin_rec709_display";
                     for (const auto& node : doc.value("nodes", nlohmann::json::array())) {
@@ -639,6 +670,14 @@ namespace lfs::io {
             const auto sh_coeffs = sh_degree > 0
                                        ? static_cast<size_t>(SH_COEFFS_FOR_DEGREE[sh_degree])
                                        : 0;
+            constexpr uint64_t kMaxSpzHostBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+            const uint64_t bytes_per_point =
+                (uint64_t{3} + 3 + 3 + 4 + 1 + static_cast<uint64_t>(sh_coeffs) * 3) * sizeof(float);
+            if (static_cast<uint64_t>(num_points) > kMaxSpzHostBytes / bytes_per_point) {
+                return std::unexpected(std::format(
+                    "Failed to load {} file '{}': unpacked host allocation exceeds 8 GiB safety limit",
+                    format_name, lfs::core::path_to_utf8(filepath)));
+            }
 
             Tensor means;
             Tensor sh0;

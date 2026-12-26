@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace lfs::io {
     namespace {
@@ -165,8 +167,20 @@ namespace lfs::io {
             if (compression == "zstd") {
                 if (uncomp_size > kMaxChunkBytes)
                     throw std::runtime_error("MCAP zstd chunk uncompressed_size exceeds safety cap");
-                if (ci.uncompressed_size > 0 && uncomp_size != ci.uncompressed_size)
+                if (uncomp_size != ci.uncompressed_size)
                     throw std::runtime_error("MCAP zstd chunk uncompressed_size disagrees with chunk index");
+                if (uncomp_size == 0) {
+                    if (recs_len > 0) {
+                        const unsigned long long fcs = ZSTD_getFrameContentSize(
+                            raw_chunk.data() + coff, static_cast<size_t>(recs_len));
+                        if (fcs != 0) {
+                            throw std::runtime_error("MCAP zstd chunk declares zero uncompressed_size with non-empty payload");
+                        }
+                    }
+                    out.records_ptr = nullptr;
+                    out.records_size = 0;
+                    return out;
+                }
                 out.storage.resize(static_cast<size_t>(uncomp_size));
                 const size_t res =
                     dctx ? ZSTD_decompressDCtx(dctx, out.storage.data(), out.storage.size(),
@@ -182,6 +196,8 @@ namespace lfs::io {
                 out.records_ptr = out.storage.data();
                 out.records_size = out.storage.size();
             } else if (compression.empty()) {
+                if (recs_len > kMaxChunkBytes || uncomp_size != recs_len || ci.uncompressed_size != recs_len)
+                    throw std::runtime_error("MCAP uncompressed chunk size disagrees with header or index");
                 if (raw_scratch) {
                     out.storage.assign(raw_chunk.begin() + static_cast<std::ptrdiff_t>(coff),
                                        raw_chunk.begin() + static_cast<std::ptrdiff_t>(coff + recs_len));
@@ -340,6 +356,8 @@ namespace lfs::io {
             throw std::runtime_error("Failed to read MCAP summary section");
 
         McapSummary summary;
+        std::unordered_set<uint64_t> seen_chunk_offsets;
+        constexpr size_t kMaxMcapChunks = 1'000'000u;
         size_t pos = 0;
         while (hasBytes(buf.size(), pos, 9)) {
             uint8_t op = 0;
@@ -393,6 +411,8 @@ namespace lfs::io {
                     }
                 }
             } else if (op == kOpChunkIndex) {
+                if (summary.chunks.size() >= kMaxMcapChunks)
+                    throw std::runtime_error("MCAP chunk index count exceeds safety cap");
                 McapChunkIndex ci;
                 if (readLe(rec, rec_len, roff, ci.start_time_ns) &&
                     readLe(rec, rec_len, roff, ci.end_time_ns) &&
@@ -403,6 +423,8 @@ namespace lfs::io {
                     readString(rec, rec_len, roff, ci.compression) &&
                     readLe(rec, rec_len, roff, ci.compressed_size) &&
                     readLe(rec, rec_len, roff, ci.uncompressed_size)) {
+                    if (!seen_chunk_offsets.insert(ci.chunk_start_offset).second)
+                        throw std::runtime_error("MCAP summary contains duplicate chunk_start_offset");
                     summary.chunks.push_back(std::move(ci));
                 }
             }
@@ -444,6 +466,8 @@ namespace lfs::io {
             }
         }
 
+        constexpr size_t kMaxChannelIndexEntries = 10'000'000u;
+        constexpr uint64_t kMaxFallbackDecodedBytes = 1024ULL * 1024ULL * 1024ULL;
         if (any_chunk_has_message_indices) {
             for (size_t cidx = 0; cidx < summary.chunks.size(); ++cidx) {
                 const auto& ci = summary.chunks[cidx];
@@ -451,7 +475,7 @@ namespace lfs::io {
                 if (it == ci.message_index_offsets.end())
                     continue;
                 const uint64_t off = it->second;
-                if (off + 9 > file_size)
+                if (off > file_size || file_size - off < 9)
                     continue;
                 input.seekg(static_cast<std::streamoff>(off), std::ios::beg);
                 std::array<uint8_t, 9> hdr{};
@@ -463,7 +487,8 @@ namespace lfs::io {
                 uint64_t rlen = 0;
                 readLe(hdr.data(), hdr.size(), hoff, op);
                 readLe(hdr.data(), hdr.size(), hoff, rlen);
-                if (op != kOpMessageIndex || rlen < 6 || rlen > kMaxMessageIndexBytes || off + 9 + rlen > file_size)
+                if (op != kOpMessageIndex || rlen < 6 || rlen > kMaxMessageIndexBytes ||
+                    rlen > file_size - off - 9)
                     continue;
                 std::vector<uint8_t> body(static_cast<size_t>(rlen));
                 input.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(rlen));
@@ -479,6 +504,8 @@ namespace lfs::io {
                     continue;
                 }
                 const size_t count = records_bytes / 16;
+                if (count > kMaxChannelIndexEntries - out.entries.size())
+                    throw std::runtime_error("MCAP channel index exceeds cumulative entry cap");
                 out.entries.reserve(out.entries.size() + count);
                 for (size_t i = 0; i < count; ++i) {
                     uint64_t log_ns = 0;
@@ -490,8 +517,12 @@ namespace lfs::io {
             }
         } else {
             // Fallback for MCAP files written without message index records: scan chunks once.
+            uint64_t cumulative_decoded = 0;
             for (size_t cidx = 0; cidx < summary.chunks.size(); ++cidx) {
                 const auto decoded = readAndDecodeChunk(input, file_size, summary.chunks[cidx]);
+                if (decoded.storage.size() > kMaxFallbackDecodedBytes - cumulative_decoded)
+                    throw std::runtime_error("MCAP fallback channel scan exceeds cumulative decoded byte cap");
+                cumulative_decoded += decoded.storage.size();
                 const uint8_t* ptr = decoded.records_ptr;
                 const size_t sz = decoded.records_size;
                 size_t p = 0;
@@ -511,8 +542,11 @@ namespace lfs::io {
                         readLe(ptr, sz, moff, cid);
                         readLe(ptr, sz, moff, seq);
                         readLe(ptr, sz, moff, log_ns);
-                        if (cid == channel_id)
+                        if (cid == channel_id) {
+                            if (out.entries.size() >= kMaxChannelIndexEntries)
+                                throw std::runtime_error("MCAP channel index exceeds cumulative entry cap");
                             out.entries.push_back({log_ns, cidx, static_cast<uint64_t>(record_start)});
+                        }
                     }
                     p += static_cast<size_t>(rlen);
                 }
@@ -531,7 +565,11 @@ namespace lfs::io {
         uint64_t file_size = 0;
         mutable std::mutex mutex;
         mutable std::ifstream input;
-        mutable std::unordered_map<size_t, uint64_t> uncompressed_records_base;
+        struct UncompressedRange {
+            uint64_t base = 0;
+            uint64_t size = 0;
+        };
+        mutable std::unordered_map<size_t, UncompressedRange> uncompressed_records_range;
         struct CachedChunk {
             size_t chunk_index = 0;
             DecodedChunk chunk;
@@ -548,16 +586,19 @@ namespace lfs::io {
             file_size = static_cast<uint64_t>(sz);
         }
 
-        std::optional<uint64_t> recordsBaseForUncompressed(const size_t chunk_index, const McapChunkIndex& ci) const {
-            if (const auto it = uncompressed_records_base.find(chunk_index); it != uncompressed_records_base.end())
+        std::optional<UncompressedRange> recordsRangeForUncompressed(
+            const size_t chunk_index, const McapChunkIndex& ci) const {
+            if (const auto it = uncompressed_records_range.find(chunk_index);
+                it != uncompressed_records_range.end()) {
                 return it->second;
+            }
             if (ci.chunk_length < 9 + 40 || ci.chunk_start_offset > file_size ||
                 ci.chunk_length > file_size - ci.chunk_start_offset) {
                 return std::nullopt;
             }
             input.clear();
             input.seekg(static_cast<std::streamoff>(ci.chunk_start_offset), std::ios::beg);
-            std::array<uint8_t, 9 + 32> head{};
+            std::array<uint8_t, 9 + 40> head{};
             input.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
             if (!input || input.gcount() != static_cast<std::streamsize>(head.size()))
                 return std::nullopt;
@@ -566,18 +607,33 @@ namespace lfs::io {
             uint64_t rlen = 0;
             readLe(head.data(), head.size(), off, op);
             readLe(head.data(), head.size(), off, rlen);
-            if (op != kOpChunk || rlen + 9 != ci.chunk_length)
+            if (op != kOpChunk || ci.chunk_length < 9 || rlen != ci.chunk_length - 9)
                 return std::nullopt;
+            // MCAP Chunk payload layout: msg_start(8), msg_end(8), uncompressed_size(8),
+            // uncompressed_crc(4), compression_len(4), compression(comp_len), records_len(8).
+            uint64_t uncompressed_size = 0;
             uint32_t comp_len = 0;
+            uint64_t records_len = 0;
+            size_t uoff = 9 + 16;
+            readLe(head.data(), head.size(), uoff, uncompressed_size);
             size_t coff = 9 + 28;
             readLe(head.data(), head.size(), coff, comp_len);
             if (comp_len != 0)
                 return std::nullopt;
-            const uint64_t base = ci.chunk_start_offset + 9 + 28 + 4 + comp_len + 8;
-            if (base > ci.chunk_start_offset + ci.chunk_length)
+            readLe(head.data(), head.size(), coff, records_len);
+            if (uncompressed_size > kMaxChunkBytes || records_len > kMaxChunkBytes)
                 return std::nullopt;
-            uncompressed_records_base.emplace(chunk_index, base);
-            return base;
+            if (records_len != uncompressed_size || ci.uncompressed_size != records_len)
+                return std::nullopt;
+            const uint64_t header_bytes = 9 + 28 + 4 + 8;
+            if (ci.chunk_length < header_bytes)
+                return std::nullopt;
+            const uint64_t available = ci.chunk_length - header_bytes;
+            if (records_len > available)
+                return std::nullopt;
+            const UncompressedRange range{ci.chunk_start_offset + header_bytes, records_len};
+            uncompressed_records_range.emplace(chunk_index, range);
+            return range;
         }
 
         const DecodedChunk* getDecodedChunk(const size_t chunk_index, const McapChunkIndex& ci) const {
@@ -615,15 +671,15 @@ namespace lfs::io {
         std::lock_guard lock(impl_->mutex);
 
         if (ci.compression.empty()) {
-            const auto base = impl_->recordsBaseForUncompressed(loc.chunk_index, ci);
-            if (!base)
+            const auto range = impl_->recordsRangeForUncompressed(loc.chunk_index, ci);
+            if (!range)
                 return false;
-            const uint64_t chunk_end = ci.chunk_start_offset + ci.chunk_length;
-            if (loc.offset_in_chunk_records > chunk_end - *base)
+            if (loc.offset_in_chunk_records > range->size ||
+                range->size - loc.offset_in_chunk_records < 9) {
                 return false;
-            const uint64_t msg_pos = *base + loc.offset_in_chunk_records;
-            if (msg_pos + 9 > chunk_end)
-                return false;
+            }
+            const uint64_t msg_pos = range->base + loc.offset_in_chunk_records;
+            const uint64_t remaining_after_hdr = range->size - loc.offset_in_chunk_records - 9;
 
             impl_->input.clear();
             impl_->input.seekg(static_cast<std::streamoff>(msg_pos), std::ios::beg);
@@ -636,7 +692,7 @@ namespace lfs::io {
             uint64_t rlen = 0;
             readLe(hdr.data(), hdr.size(), hoff, op);
             readLe(hdr.data(), hdr.size(), hoff, rlen);
-            if (op != kOpMessage || rlen < 22 || rlen > kMaxChunkBytes || msg_pos + 9 + rlen > chunk_end)
+            if (op != kOpMessage || rlen < 22 || rlen > kMaxChunkBytes || rlen > remaining_after_hdr)
                 return false;
 
             std::array<uint8_t, 22> mhdr{};
@@ -722,6 +778,12 @@ namespace lfs::io {
             std::vector<IndexedMessage> msgs;
         };
 
+        struct CarryoverChunk {
+            size_t index = 0;
+            DecodedChunk chunk;
+        };
+        std::optional<CarryoverChunk> carryover;
+
         auto decodeNextGroup = [&](std::ifstream& in,
                                    ZSTD_DCtx* const dctx,
                                    std::vector<uint8_t>& raw_scratch,
@@ -729,35 +791,43 @@ namespace lfs::io {
                                    const std::function<bool()>& should_stop) -> std::optional<DecodedGroup> {
             if (idx >= summary.chunks.size() || should_stop())
                 return std::nullopt;
-            size_t group_end = idx + 1;
-            uint64_t max_end_ns = summary.chunks[idx].end_time_ns;
-            uint64_t est_bytes = std::max(summary.chunks[idx].uncompressed_size, summary.chunks[idx].chunk_length);
-            while (group_end < summary.chunks.size() &&
-                   summary.chunks[group_end].start_time_ns <= max_end_ns) {
-                const uint64_t next_bytes =
-                    std::max(summary.chunks[group_end].uncompressed_size, summary.chunks[group_end].chunk_length);
-                if (est_bytes + next_bytes > kMaxOverlapBufferBytes)
-                    break;
-                est_bytes += next_bytes;
-                max_end_ns = std::max(max_end_ns, summary.chunks[group_end].end_time_ns);
-                ++group_end;
-            }
 
             DecodedGroup group;
-            group.chunks.reserve(group_end - idx);
-            for (size_t k = idx; k < group_end; ++k) {
+            uint64_t max_end_ns = summary.chunks[idx].end_time_ns;
+            uint64_t actual_bytes = 0;
+
+            for (size_t k = idx; k < summary.chunks.size(); ++k) {
+                if (k > idx && summary.chunks[k].start_time_ns > max_end_ns)
+                    break;
                 if (should_stop())
                     return std::nullopt;
-                auto decoded = readAndDecodeChunk(in, file_size, summary.chunks[k], dctx, &raw_scratch);
+
+                DecodedChunk decoded;
+                if (carryover && carryover->index == k) {
+                    decoded = std::move(carryover->chunk);
+                    carryover.reset();
+                } else {
+                    decoded = readAndDecodeChunk(in, file_size, summary.chunks[k], dctx, &raw_scratch);
+                }
+
+                const uint64_t chunk_mem = std::max<uint64_t>(decoded.storage.size(), decoded.records_size);
+                if (!group.chunks.empty() &&
+                    (chunk_mem > kMaxOverlapBufferBytes || actual_bytes > kMaxOverlapBufferBytes - chunk_mem)) {
+                    carryover = CarryoverChunk{k, std::move(decoded)};
+                    break;
+                }
+
+                actual_bytes += chunk_mem;
+                max_end_ns = std::max(max_end_ns, summary.chunks[k].end_time_ns);
                 const size_t slot = group.chunks.size();
                 group.chunks.push_back(std::move(decoded));
                 collectWantedMessages(group.chunks[slot], slot, channel_wanted, group.msgs);
+                idx = k + 1;
             }
 
             std::stable_sort(group.msgs.begin(), group.msgs.end(), [](const IndexedMessage& a, const IndexedMessage& b) {
                 return a.log_time_ns < b.log_time_ns;
             });
-            idx = group_end;
             return group;
         };
 
@@ -871,7 +941,8 @@ namespace lfs::io {
         }
     }
 
-    bool decodeRos1Imu(const std::span<const uint8_t> payload, Ros1ImuSample& out) noexcept {
+    bool decodeRos1Imu(const std::span<const uint8_t> payload, Ros1ImuSample& out,
+                       std::string* const frame_id_out) noexcept {
         size_t off = 0;
         const uint8_t* p = payload.data();
         const size_t n = payload.size();
@@ -879,8 +950,16 @@ namespace lfs::io {
         if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec))
             return false;
         (void)seq;
-        if (!skipString(p, n, off))
+        if (frame_id_out) {
+            uint32_t flen = 0;
+            if (!readLe(p, n, off, flen) || !hasBytes(n, off, flen))
+                return false;
+            if (frame_id_out->empty() && flen > 0)
+                frame_id_out->assign(reinterpret_cast<const char*>(p + off), flen);
+            off += flen;
+        } else if (!skipString(p, n, off)) {
             return false;
+        }
         // Skip orientation (4*double = 32) + orientation_covariance (9*double = 72)
         constexpr size_t kImuBodyBytes = 32 + 72 + 24 + 72 + 24;
         if (!hasBytes(n, off, kImuBodyBytes))
@@ -892,7 +971,8 @@ namespace lfs::io {
         for (int i = 0; i < 3; ++i)
             readLe(p, n, off, out.accel[i]);
         out.timestamp_ns = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
-        return true;
+        return std::isfinite(out.gyro[0]) && std::isfinite(out.gyro[1]) && std::isfinite(out.gyro[2]) &&
+               std::isfinite(out.accel[0]) && std::isfinite(out.accel[1]) && std::isfinite(out.accel[2]);
     }
 
     bool decodeRos1LivoxCustomMsg(const std::span<const uint8_t> payload, LivoxLidarScan& out) {
@@ -992,6 +1072,349 @@ namespace lfs::io {
     bool decodeRos1String(const std::span<const uint8_t> payload, std::string& out) {
         size_t off = 0;
         return readString(payload.data(), payload.size(), off, out);
+    }
+
+    namespace {
+        struct CdrLeReader {
+            std::span<const uint8_t> buf;
+            size_t pos = 4;
+
+            bool align(const size_t a) noexcept {
+                if (pos < 4)
+                    return false;
+                const size_t rem = (pos - 4) % a;
+                if (rem != 0)
+                    pos += (a - rem);
+                return pos <= buf.size();
+            }
+
+            template <typename T>
+            bool read(T& out) noexcept {
+                if (!align(sizeof(T)) || !hasBytes(buf.size(), pos, sizeof(T)))
+                    return false;
+                std::memcpy(&out, buf.data() + pos, sizeof(T));
+                pos += sizeof(T);
+                return true;
+            }
+
+            bool readString(std::string& out) {
+                uint32_t len = 0;
+                if (!read(len) || !hasBytes(buf.size(), pos, len))
+                    return false;
+                const size_t slen = (len > 0 && buf[pos + len - 1] == 0) ? (len - 1) : len;
+                out.assign(reinterpret_cast<const char*>(buf.data() + pos), slen);
+                pos += len;
+                return true;
+            }
+
+            bool skipString() noexcept {
+                uint32_t len = 0;
+                if (!read(len) || !hasBytes(buf.size(), pos, len))
+                    return false;
+                pos += len;
+                return true;
+            }
+        };
+
+        bool isFiniteVec3(const std::array<double, 3>& v) noexcept {
+            return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+        }
+
+        bool isFiniteQuat(const std::array<double, 4>& q) noexcept {
+            const double n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            return std::isfinite(n2) && n2 > 1e-12;
+        }
+    } // namespace
+
+    bool decodeRos1RawImage(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                            RosRawImage& out) noexcept {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t seq = 0, sec = 0, nsec = 0;
+        if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec) ||
+            !skipString(p, n, off)) {
+            return false;
+        }
+        (void)seq;
+        uint32_t height = 0, width = 0, enc_len = 0, step = 0, data_len = 0;
+        uint8_t is_bigendian = 0;
+        if (!readLe(p, n, off, height) || !readLe(p, n, off, width) || !readLe(p, n, off, enc_len) ||
+            !hasBytes(n, off, enc_len)) {
+            return false;
+        }
+        const size_t enc_off = off;
+        off += enc_len;
+        if (!readLe(p, n, off, is_bigendian) || !readLe(p, n, off, step) || !readLe(p, n, off, data_len) ||
+            !hasBytes(n, off, data_len)) {
+            return false;
+        }
+        (void)is_bigendian;
+        if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+            uint64_t(step) * uint64_t(height) > 256ULL * 1024ULL * 1024ULL ||
+            uint64_t(step) * uint64_t(height) > data_len) {
+            return false;
+        }
+        out.timestamp_ns = (sec > 0 || nsec > 0)
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        out.width = width;
+        out.height = height;
+        out.step = step;
+        out.encoding.assign(reinterpret_cast<const char*>(p + enc_off), enc_len);
+        out.data = payload.subspan(off, data_len);
+        return true;
+    }
+
+    bool decodeRos1Odometry(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                            RosOdometrySample& out) {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t seq = 0, sec = 0, nsec = 0;
+        if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec) ||
+            !readString(p, n, off, out.frame_id) || !readString(p, n, off, out.child_frame_id)) {
+            return false;
+        }
+        (void)seq;
+        // PoseWithCovariance: 3*f64 pos + 4*f64 quat + 36*f64 cov = 344 bytes
+        if (!hasBytes(n, off, (3 + 4 + 36) * 8))
+            return false;
+        for (int i = 0; i < 3; ++i)
+            readLe(p, n, off, out.position[i]);
+        for (int i = 0; i < 4; ++i)
+            readLe(p, n, off, out.quat_xyzw[i]);
+        off += 36 * 8;
+        // Optional TwistWithCovariance: 3*f64 lin + 3*f64 ang + 36*f64 cov
+        out.linear_vel = {0.0, 0.0, 0.0};
+        out.angular_vel = {0.0, 0.0, 0.0};
+        if (hasBytes(n, off, 6 * 8)) {
+            for (int i = 0; i < 3; ++i)
+                readLe(p, n, off, out.linear_vel[i]);
+            for (int i = 0; i < 3; ++i)
+                readLe(p, n, off, out.angular_vel[i]);
+            if (!isFiniteVec3(out.linear_vel))
+                out.linear_vel = {0.0, 0.0, 0.0};
+            if (!isFiniteVec3(out.angular_vel))
+                out.angular_vel = {0.0, 0.0, 0.0};
+        }
+        out.timestamp_ns = (sec > 0 || nsec > 0)
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        return isFiniteVec3(out.position) && isFiniteQuat(out.quat_xyzw);
+    }
+
+    bool decodeRos1CameraInfo(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                              RosCameraInfo& out) {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t seq = 0, sec = 0, nsec = 0;
+        if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec) ||
+            !readString(p, n, off, out.frame_id)) {
+            return false;
+        }
+        (void)seq;
+        if (!readLe(p, n, off, out.height) || !readLe(p, n, off, out.width) ||
+            !readString(p, n, off, out.distortion_model)) {
+            return false;
+        }
+        uint32_t d_len = 0;
+        if (!readLe(p, n, off, d_len) || d_len > 64 || !hasBytes(n, off, uint64_t(d_len) * 8 + 9 * 8))
+            return false;
+        out.D.resize(d_len);
+        for (uint32_t i = 0; i < d_len; ++i) {
+            readLe(p, n, off, out.D[i]);
+            if (!std::isfinite(out.D[i]))
+                return false;
+        }
+        for (size_t i = 0; i < 9; ++i) {
+            readLe(p, n, off, out.K[i]);
+            if (!std::isfinite(out.K[i]))
+                return false;
+        }
+        out.timestamp_ns = (sec > 0 || nsec > 0)
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        return out.width > 0 && out.height > 0 && out.width <= 16384 && out.height <= 16384 &&
+               out.K[0] > 0.0 && out.K[4] > 0.0;
+    }
+
+    bool decodeRos1TfMessage(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                             std::vector<RosTransformStamped>& out) {
+        size_t off = 0;
+        const uint8_t* p = payload.data();
+        const size_t n = payload.size();
+        uint32_t count = 0;
+        if (!readLe(p, n, off, count) || count == 0 || count > 4096)
+            return false;
+        out.clear();
+        out.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            RosTransformStamped tf;
+            uint32_t seq = 0, sec = 0, nsec = 0;
+            if (!readLe(p, n, off, seq) || !readLe(p, n, off, sec) || !readLe(p, n, off, nsec) ||
+                !readString(p, n, off, tf.parent_frame) || !readString(p, n, off, tf.child_frame) ||
+                !hasBytes(n, off, 7 * 8)) {
+                return false;
+            }
+            (void)seq;
+            for (int k = 0; k < 3; ++k)
+                readLe(p, n, off, tf.translation[k]);
+            for (int k = 0; k < 4; ++k)
+                readLe(p, n, off, tf.quat_xyzw[k]);
+            tf.timestamp_ns = (sec > 0 || nsec > 0)
+                                  ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                                  : fallback_log_ns;
+            if (!tf.parent_frame.empty() && !tf.child_frame.empty() &&
+                isFiniteVec3(tf.translation) && isFiniteQuat(tf.quat_xyzw)) {
+                out.push_back(std::move(tf));
+            }
+        }
+        return !out.empty();
+    }
+
+    bool decodeRos2RawImageCdr(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                               RosRawImage& out) noexcept {
+        if (payload.size() < 28 || payload[0] != 0x00 || payload[1] != 0x01)
+            return false;
+        CdrLeReader r{payload, 4};
+        int32_t sec = 0;
+        uint32_t nsec = 0, height = 0, width = 0, step = 0, data_len = 0;
+        uint8_t is_bigendian = 0;
+        if (!r.read(sec) || !r.read(nsec) || !r.skipString() ||
+            !r.read(height) || !r.read(width)) {
+            return false;
+        }
+        uint32_t enc_len = 0;
+        if (!r.read(enc_len) || !hasBytes(payload.size(), r.pos, enc_len))
+            return false;
+        const size_t enc_off = r.pos;
+        const size_t enc_slen = (enc_len > 0 && payload[enc_off + enc_len - 1] == 0) ? (enc_len - 1) : enc_len;
+        r.pos += enc_len;
+        if (!r.read(is_bigendian) || !r.read(step) || !r.read(data_len) ||
+            !hasBytes(payload.size(), r.pos, data_len)) {
+            return false;
+        }
+        (void)is_bigendian;
+        if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+            uint64_t(step) * uint64_t(height) > 256ULL * 1024ULL * 1024ULL ||
+            uint64_t(step) * uint64_t(height) > data_len) {
+            return false;
+        }
+        out.timestamp_ns = (sec > 0 || (sec == 0 && nsec > 0))
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        out.width = width;
+        out.height = height;
+        out.step = step;
+        out.encoding.assign(reinterpret_cast<const char*>(payload.data() + enc_off), enc_slen);
+        out.data = payload.subspan(r.pos, data_len);
+        return true;
+    }
+
+    bool decodeRos2OdometryCdr(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                               RosOdometrySample& out) {
+        if (payload.size() < 360 || payload[0] != 0x00 || payload[1] != 0x01)
+            return false;
+        CdrLeReader r{payload, 4};
+        int32_t sec = 0;
+        uint32_t nsec = 0;
+        if (!r.read(sec) || !r.read(nsec) || !r.readString(out.frame_id) ||
+            !r.readString(out.child_frame_id)) {
+            return false;
+        }
+        for (int i = 0; i < 3; ++i)
+            if (!r.read(out.position[i]))
+                return false;
+        for (int i = 0; i < 4; ++i)
+            if (!r.read(out.quat_xyzw[i]))
+                return false;
+        double skip = 0.0;
+        for (int i = 0; i < 36; ++i)
+            if (!r.read(skip))
+                return false;
+        out.linear_vel = {0.0, 0.0, 0.0};
+        out.angular_vel = {0.0, 0.0, 0.0};
+        if (r.align(8) && hasBytes(payload.size(), r.pos, 6 * 8)) {
+            for (int i = 0; i < 3; ++i)
+                r.read(out.linear_vel[i]);
+            for (int i = 0; i < 3; ++i)
+                r.read(out.angular_vel[i]);
+            if (!isFiniteVec3(out.linear_vel))
+                out.linear_vel = {0.0, 0.0, 0.0};
+            if (!isFiniteVec3(out.angular_vel))
+                out.angular_vel = {0.0, 0.0, 0.0};
+        }
+        out.timestamp_ns = (sec > 0 || (sec == 0 && nsec > 0))
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        return isFiniteVec3(out.position) && isFiniteQuat(out.quat_xyzw);
+    }
+
+    bool decodeRos2CameraInfoCdr(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                                 RosCameraInfo& out) {
+        if (payload.size() < 96 || payload[0] != 0x00 || payload[1] != 0x01)
+            return false;
+        CdrLeReader r{payload, 4};
+        int32_t sec = 0;
+        uint32_t nsec = 0;
+        if (!r.read(sec) || !r.read(nsec) || !r.readString(out.frame_id) ||
+            !r.read(out.height) || !r.read(out.width) || !r.readString(out.distortion_model)) {
+            return false;
+        }
+        uint32_t d_len = 0;
+        if (!r.read(d_len) || d_len > 64)
+            return false;
+        out.D.resize(d_len);
+        for (uint32_t i = 0; i < d_len; ++i) {
+            if (!r.read(out.D[i]) || !std::isfinite(out.D[i]))
+                return false;
+        }
+        for (size_t i = 0; i < 9; ++i) {
+            if (!r.read(out.K[i]) || !std::isfinite(out.K[i]))
+                return false;
+        }
+        out.timestamp_ns = (sec > 0 || (sec == 0 && nsec > 0))
+                               ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                               : fallback_log_ns;
+        return out.width > 0 && out.height > 0 && out.width <= 16384 && out.height <= 16384 &&
+               out.K[0] > 0.0 && out.K[4] > 0.0;
+    }
+
+    bool decodeRos2TfMessageCdr(const std::span<const uint8_t> payload, const uint64_t fallback_log_ns,
+                                std::vector<RosTransformStamped>& out) {
+        if (payload.size() < 16 || payload[0] != 0x00 || payload[1] != 0x01)
+            return false;
+        CdrLeReader r{payload, 4};
+        uint32_t count = 0;
+        if (!r.read(count) || count == 0 || count > 4096)
+            return false;
+        out.clear();
+        out.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            RosTransformStamped tf;
+            int32_t sec = 0;
+            uint32_t nsec = 0;
+            if (!r.read(sec) || !r.read(nsec) || !r.readString(tf.parent_frame) ||
+                !r.readString(tf.child_frame)) {
+                return false;
+            }
+            for (int k = 0; k < 3; ++k)
+                if (!r.read(tf.translation[k]))
+                    return false;
+            for (int k = 0; k < 4; ++k)
+                if (!r.read(tf.quat_xyzw[k]))
+                    return false;
+            tf.timestamp_ns = (sec > 0 || (sec == 0 && nsec > 0))
+                                  ? (uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec))
+                                  : fallback_log_ns;
+            if (!tf.parent_frame.empty() && !tf.child_frame.empty() &&
+                isFiniteVec3(tf.translation) && isFiniteQuat(tf.quat_xyzw)) {
+                out.push_back(std::move(tf));
+            }
+        }
+        return !out.empty();
     }
 
 } // namespace lfs::io

@@ -19,6 +19,7 @@
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -159,11 +160,16 @@ namespace lfs::io {
             const int nf = static_cast<int>(ai_mesh->mNumFaces);
             int tri_count = 0;
             for (int i = 0; i < nf; ++i) {
-                if (ai_mesh->mFaces[i].mNumIndices == 3)
+                const auto& face = ai_mesh->mFaces[i];
+                if (face.mNumIndices == 3 &&
+                    face.mIndices[0] < ai_mesh->mNumVertices &&
+                    face.mIndices[1] < ai_mesh->mNumVertices &&
+                    face.mIndices[2] < ai_mesh->mNumVertices) {
                     ++tri_count;
+                }
             }
             if (tri_count < nf) {
-                LOG_WARN("Mesh has {} non-triangle faces (skipped), {} triangles kept",
+                LOG_WARN("Mesh has {} non-triangle or out-of-bounds faces (skipped), {} triangles kept",
                          nf - tri_count, tri_count);
             }
 
@@ -172,7 +178,10 @@ namespace lfs::io {
             int ti = 0;
             for (int i = 0; i < nf; ++i) {
                 const auto& face = ai_mesh->mFaces[i];
-                if (face.mNumIndices != 3)
+                if (face.mNumIndices != 3 ||
+                    face.mIndices[0] >= ai_mesh->mNumVertices ||
+                    face.mIndices[1] >= ai_mesh->mNumVertices ||
+                    face.mIndices[2] >= ai_mesh->mNumVertices)
                     continue;
                 iacc(ti, 0) = static_cast<int32_t>(face.mIndices[0]);
                 iacc(ti, 1) = static_cast<int32_t>(face.mIndices[mirrored ? 2 : 1]);
@@ -223,7 +232,7 @@ namespace lfs::io {
                 }
             }
 
-            if (!geometry_only && ai_mesh->HasTangentsAndBitangents()) {
+            if (!geometry_only && ai_mesh->HasTangentsAndBitangents() && mesh.normals.is_valid()) {
                 mesh.tangents = Tensor::empty({static_cast<size_t>(nv), size_t{4}}, Device::CPU, DataType::Float32);
                 auto tacc = mesh.tangents.accessor<float, 2>();
                 const auto* normals = mesh.normals.ptr<float>();
@@ -288,6 +297,14 @@ namespace lfs::io {
             return mesh;
         }
 
+        constexpr size_t kMaxSceneNodeDepth = 64u;
+        constexpr size_t kMaxSceneVisitedNodes = 2'000'000u;
+        constexpr size_t kMaxSceneTraversedEdges = 2'000'000u;
+        constexpr size_t kMaxMeshInstances = 1'000'000u;
+        constexpr uint64_t kMaxTotalMeshVertices = 200'000'000ULL;
+        constexpr uint64_t kMaxTotalMeshFaces = 400'000'000ULL;
+        constexpr uint64_t kMaxPlyMeshTriangles = 150'000'000ULL;
+
         MeshData merge_meshes(std::vector<MeshData> meshes, const std::vector<unsigned int>& material_indices) {
             assert(!meshes.empty());
             assert(meshes.size() == material_indices.size());
@@ -299,16 +316,23 @@ namespace lfs::io {
                 return std::move(m);
             }
 
-            int total_verts = 0;
-            int total_faces = 0;
+            uint64_t total_verts = 0;
+            uint64_t total_faces = 0;
             bool any_normals = false;
             bool any_tangents = false;
             bool any_texcoords = false;
             bool any_colors = false;
 
             for (const auto& m : meshes) {
-                total_verts += static_cast<int>(m.vertex_count());
-                total_faces += static_cast<int>(m.face_count());
+                const uint64_t nv = static_cast<uint64_t>(m.vertex_count());
+                const uint64_t nf = static_cast<uint64_t>(m.face_count());
+                if (nv > kMaxTotalMeshVertices - total_verts ||
+                    nf > kMaxTotalMeshFaces - total_faces ||
+                    total_verts + nv > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                    throw std::runtime_error("Merged mesh geometry exceeds safety limits");
+                }
+                total_verts += nv;
+                total_faces += nf;
                 any_normals |= m.has_normals();
                 any_tangents |= m.has_tangents();
                 any_texcoords |= m.has_texcoords();
@@ -331,28 +355,24 @@ namespace lfs::io {
             auto vacc = vertices.accessor<float, 2>();
             auto iacc = indices.accessor<int32_t, 2>();
 
-            int v_offset = 0;
-            int f_offset = 0;
+            int64_t v_offset = 0;
+            int64_t f_offset = 0;
 
             MeshData result;
 
             for (auto& m : meshes) {
-                if (v_offset > std::numeric_limits<int32_t>::max()) {
-                    LOG_ERROR("Vertex offset {} exceeds Int32 range, truncating merge", v_offset);
-                    break;
-                }
-                const int nv = static_cast<int>(m.vertex_count());
-                const int nf = static_cast<int>(m.face_count());
+                const int64_t nv = m.vertex_count();
+                const int64_t nf = m.face_count();
 
                 auto src_vacc = m.vertices.accessor<float, 2>();
-                for (int i = 0; i < nv; ++i) {
+                for (int64_t i = 0; i < nv; ++i) {
                     vacc(v_offset + i, 0) = src_vacc(i, 0);
                     vacc(v_offset + i, 1) = src_vacc(i, 1);
                     vacc(v_offset + i, 2) = src_vacc(i, 2);
                 }
 
                 auto src_iacc = m.indices.accessor<int32_t, 2>();
-                for (int i = 0; i < nf; ++i) {
+                for (int64_t i = 0; i < nf; ++i) {
                     for (int j = 0; j < 3; ++j) {
                         assert(src_iacc(i, j) >= 0 && src_iacc(i, j) < nv);
                     }
@@ -364,7 +384,7 @@ namespace lfs::io {
                 if (any_normals && m.has_normals()) {
                     auto dst = normals.accessor<float, 2>();
                     auto src = m.normals.accessor<float, 2>();
-                    for (int i = 0; i < nv; ++i) {
+                    for (int64_t i = 0; i < nv; ++i) {
                         dst(v_offset + i, 0) = src(i, 0);
                         dst(v_offset + i, 1) = src(i, 1);
                         dst(v_offset + i, 2) = src(i, 2);
@@ -374,7 +394,7 @@ namespace lfs::io {
                 if (any_tangents && m.has_tangents()) {
                     auto dst = tangents.accessor<float, 2>();
                     auto src = m.tangents.accessor<float, 2>();
-                    for (int i = 0; i < nv; ++i) {
+                    for (int64_t i = 0; i < nv; ++i) {
                         dst(v_offset + i, 0) = src(i, 0);
                         dst(v_offset + i, 1) = src(i, 1);
                         dst(v_offset + i, 2) = src(i, 2);
@@ -385,7 +405,7 @@ namespace lfs::io {
                 if (any_texcoords && m.has_texcoords()) {
                     auto dst = texcoords.accessor<float, 2>();
                     auto src = m.texcoords.accessor<float, 2>();
-                    for (int i = 0; i < nv; ++i) {
+                    for (int64_t i = 0; i < nv; ++i) {
                         dst(v_offset + i, 0) = src(i, 0);
                         dst(v_offset + i, 1) = src(i, 1);
                     }
@@ -394,7 +414,7 @@ namespace lfs::io {
                 if (any_colors && m.has_colors()) {
                     auto dst = colors.accessor<float, 2>();
                     auto src = m.colors.accessor<float, 2>();
-                    for (int i = 0; i < nv; ++i) {
+                    for (int64_t i = 0; i < nv; ++i) {
                         dst(v_offset + i, 0) = src(i, 0);
                         dst(v_offset + i, 1) = src(i, 1);
                         dst(v_offset + i, 2) = src(i, 2);
@@ -519,6 +539,12 @@ namespace lfs::io {
             if (ext != ".glb")
                 return false;
 
+            std::error_code sz_ec;
+            const auto file_size_u = lfs::core::native_fs::file_size(path, sz_ec);
+            if (sz_ec || file_size_u < 20)
+                return false;
+            const uint64_t file_size = static_cast<uint64_t>(file_size_u);
+
             std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
             if (!file)
                 return false;
@@ -529,11 +555,14 @@ namespace lfs::io {
             constexpr uint32_t kGlbMagic = 0x46546C67u;  // "glTF"
             constexpr uint32_t kJsonChunk = 0x4E4F534Au; // "JSON"
             constexpr uint32_t kBinChunk = 0x004E4942u;  // "BIN\0"
+            constexpr uint32_t kMaxGlbJsonBytes = 128u * 1024u * 1024u;
             if (header[0] != kGlbMagic || header[1] != 2u)
                 return false;
 
             uint32_t json_hdr[2] = {};
-            if (!file.read(reinterpret_cast<char*>(json_hdr), sizeof(json_hdr)) || json_hdr[1] != kJsonChunk || json_hdr[0] == 0)
+            if (!file.read(reinterpret_cast<char*>(json_hdr), sizeof(json_hdr)) ||
+                json_hdr[1] != kJsonChunk || json_hdr[0] == 0 ||
+                json_hdr[0] > kMaxGlbJsonBytes || uint64_t(20) + json_hdr[0] > file_size)
                 return false;
 
             std::string json_text(json_hdr[0], '\0');
@@ -543,6 +572,126 @@ namespace lfs::io {
             const auto doc = nlohmann::json::parse(json_text, nullptr, false);
             if (doc.is_discarded() || !doc.is_object())
                 return false;
+
+            // Always validate the glTF 2.0 node hierarchy (strict forest, no cycles, depth/edge caps)
+            // BEFORE any early Assimp fallback (extensionsRequired, normalTexture, etc.) so
+            // structurally invalid GLBs fail terminally with CORRUPTED_DATA and never reach Assimp.
+            std::vector<uint8_t> parent_count;
+            if (const auto nodes_it = doc.find("nodes"); nodes_it != doc.end()) {
+                if (!nodes_it->is_array()) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                            "GLB 'nodes' must be an array", path);
+                    return true;
+                }
+                const auto& nodes = *nodes_it;
+                if (nodes.size() > kMaxSceneVisitedNodes) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                            "GLB node count exceeds safety limit", path);
+                    return true;
+                }
+                parent_count.assign(nodes.size(), 0);
+                size_t total_edges = 0;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    const auto& node = nodes[i];
+                    if (!node.is_object()) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                "GLB node entry is not an object", path);
+                        return true;
+                    }
+                    if (const auto ch_it = node.find("children"); ch_it != node.end()) {
+                        if (!ch_it->is_array()) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                    "GLB node children must be an array", path);
+                            return true;
+                        }
+                        for (const auto& child : *ch_it) {
+                            if (!child.is_number_unsigned()) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                        "GLB child node index is invalid", path);
+                                return true;
+                            }
+                            const size_t child_idx = child.get<size_t>();
+                            if (child_idx >= nodes.size() || child_idx == i) {
+                                out_result = make_error(
+                                    ErrorCode::CORRUPTED_DATA,
+                                    "GLB node hierarchy contains out-of-range or self-referencing child",
+                                    path);
+                                return true;
+                            }
+                            if (++total_edges > kMaxSceneTraversedEdges) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                        "GLB node hierarchy exceeds edge limit", path);
+                                return true;
+                            }
+                            if (++parent_count[child_idx] > 1) {
+                                out_result = make_error(
+                                    ErrorCode::CORRUPTED_DATA,
+                                    "GLB node hierarchy contains multiple parents (illegal DAG)",
+                                    path);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // Detect cycles (including disconnected pure cycles where every node has parent_count == 1)
+                // and enforce maximum nesting depth regardless of node array order (e.g. child-before-parent)
+                // via O(V+E) post-order memoized subtree height before any fallback path.
+                std::vector<uint8_t> color(nodes.size(), 0); // 0=unvisited, 1=visiting, 2=done
+                std::vector<size_t> subtree_height(nodes.size(), 0);
+                for (size_t start = 0; start < nodes.size(); ++start) {
+                    if (color[start] != 0)
+                        continue;
+                    std::vector<std::pair<size_t, size_t>> stack;
+                    stack.emplace_back(start, 0);
+                    color[start] = 1;
+                    while (!stack.empty()) {
+                        if (stack.size() > kMaxSceneNodeDepth + 1) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                    "GLB node hierarchy exceeds maximum nesting depth",
+                                                    path);
+                            return true;
+                        }
+                        auto& [u, next_child] = stack.back();
+                        const auto ch_it = nodes[u].find("children");
+                        if (ch_it == nodes[u].end() || next_child >= ch_it->size()) {
+                            const size_t finished_node = u;
+                            const size_t finished_h = subtree_height[finished_node];
+                            color[finished_node] = 2;
+                            stack.pop_back();
+                            if (!stack.empty()) {
+                                const size_t parent_node = stack.back().first;
+                                subtree_height[parent_node] =
+                                    std::max(subtree_height[parent_node], finished_h + 1);
+                                if ((stack.size() - 1) + subtree_height[parent_node] > kMaxSceneNodeDepth) {
+                                    out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                            "GLB node hierarchy exceeds maximum nesting depth",
+                                                            path);
+                                    return true;
+                                }
+                            }
+                            continue;
+                        }
+                        const size_t v = (*ch_it)[next_child++].get<size_t>();
+                        if (color[v] == 1) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                    "GLB node hierarchy contains a cycle", path);
+                            return true;
+                        }
+                        if (color[v] == 2) {
+                            subtree_height[u] = std::max(subtree_height[u], subtree_height[v] + 1);
+                            if ((stack.size() - 1) + subtree_height[u] > kMaxSceneNodeDepth) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                        "GLB node hierarchy exceeds maximum nesting depth",
+                                                        path);
+                                return true;
+                            }
+                        } else {
+                            color[v] = 1;
+                            stack.emplace_back(v, 0);
+                        }
+                    }
+                }
+            }
 
             if (const auto req_it = doc.find("extensionsRequired"); req_it != doc.end() && req_it->is_array()) {
                 for (const auto& req : *req_it) {
@@ -560,7 +709,7 @@ namespace lfs::io {
                     bin_byte_length = bin_hdr[0];
                 }
             }
-            if (bin_byte_length == 0)
+            if (bin_byte_length == 0 || bin_file_offset > file_size || bin_byte_length > file_size - bin_file_offset)
                 return false;
 
             const auto buffers_it = doc.find("buffers");
@@ -646,9 +795,17 @@ namespace lfs::io {
                 const uint32_t eff_stride = stride ? stride : elem_size;
                 if (eff_stride < elem_size)
                     return false;
-                const uint64_t needed = count == 0 ? 0 : (count - 1) * eff_stride + elem_size;
-                if (acc_offset + needed > bv_length || bv_offset + bv_length > bin_byte_length)
+                if (bv_offset > bin_byte_length || bv_length > bin_byte_length - bv_offset)
                     return false;
+                if (acc_offset > bv_length)
+                    return false;
+                const uint64_t max_avail = bv_length - acc_offset;
+                if (count > 0) {
+                    if (elem_size > max_avail)
+                        return false;
+                    if (count - 1 > (max_avail - elem_size) / eff_stride)
+                        return false;
+                }
 
                 out = AccessorInfo{
                     .file_offset = bin_file_offset + bv_offset + acc_offset,
@@ -760,11 +917,29 @@ namespace lfs::io {
                 }
             };
 
+            std::string structural_error;
             if (const auto nodes_it = doc.find("nodes"); nodes_it != doc.end() && nodes_it->is_array() && !nodes_it->empty()) {
                 const auto& nodes = *nodes_it;
-                const auto visit = [&](auto&& self, const size_t node_idx, const glm::mat4& parent) -> void {
-                    if (unsupported_primitive || node_idx >= nodes.size()) {
-                        unsupported_primitive = true;
+                size_t visited_nodes = 0;
+                size_t traversed_edges = 0;
+                const auto visit = [&](auto&& self, const size_t node_idx, const glm::mat4& parent,
+                                       const size_t depth) -> void {
+                    if (unsupported_primitive || !structural_error.empty())
+                        return;
+                    if (node_idx >= nodes.size()) {
+                        structural_error = "GLB node index out of range";
+                        return;
+                    }
+                    if (depth > kMaxSceneNodeDepth) {
+                        structural_error = "GLB node hierarchy exceeds maximum nesting depth";
+                        return;
+                    }
+                    if (++visited_nodes > kMaxSceneVisitedNodes) {
+                        structural_error = "GLB traversal exceeds maximum visited node budget";
+                        return;
+                    }
+                    if (instances.size() >= kMaxMeshInstances) {
+                        structural_error = "GLB traversal exceeds maximum mesh instance budget";
                         return;
                     }
                     const auto& node = nodes[node_idx];
@@ -774,33 +949,78 @@ namespace lfs::io {
                     }
                     const glm::mat4 world = parent * parse_gltf_node_transform(node);
                     if (node.contains("mesh")) {
+                        if (!node["mesh"].is_number_unsigned()) {
+                            structural_error = "GLB node mesh index is invalid";
+                            return;
+                        }
                         collect_mesh(node["mesh"].get<size_t>(), world);
+                        if (instances.size() > kMaxMeshInstances) {
+                            structural_error = "GLB traversal exceeds maximum mesh instance budget";
+                            return;
+                        }
                     }
-                    if (const auto ch_it = node.find("children"); ch_it != node.end() && ch_it->is_array()) {
-                        for (const auto& child : *ch_it) {
-                            self(self, child.get<size_t>(), world);
+                    if (!unsupported_primitive && structural_error.empty()) {
+                        if (const auto ch_it = node.find("children"); ch_it != node.end() && ch_it->is_array()) {
+                            for (const auto& child : *ch_it) {
+                                if (++traversed_edges > kMaxSceneTraversedEdges) {
+                                    structural_error = "GLB traversal exceeds maximum edge budget";
+                                    break;
+                                }
+                                self(self, child.get<size_t>(), world, depth + 1);
+                                if (unsupported_primitive || !structural_error.empty())
+                                    break;
+                            }
                         }
                     }
                 };
                 if (const auto scenes_it = doc.find("scenes"); scenes_it != doc.end() && scenes_it->is_array() && !scenes_it->empty()) {
                     const size_t scene_idx = doc.value("scene", size_t{0});
-                    if (scene_idx >= scenes_it->size())
-                        return false;
+                    if (scene_idx >= scenes_it->size()) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB active scene index out of range", path);
+                        return true;
+                    }
                     const auto& scene_j = (*scenes_it)[scene_idx];
                     if (const auto roots_it = scene_j.find("nodes"); roots_it != scene_j.end() && roots_it->is_array()) {
+                        std::vector<uint8_t> seen_root(nodes.size(), 0);
                         for (const auto& r : *roots_it) {
-                            visit(visit, r.get<size_t>(), glm::mat4(1.0f));
+                            if (!r.is_number_unsigned()) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB scene root node index is invalid", path);
+                                return true;
+                            }
+                            const size_t ridx = r.get<size_t>();
+                            if (ridx >= nodes.size() || parent_count[ridx] != 0 || seen_root[ridx] != 0) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                        "GLB scene contains invalid, duplicate, or non-root node reference", path);
+                                return true;
+                            }
+                            seen_root[ridx] = 1;
+                            visit(visit, ridx, glm::mat4(1.0f), 0);
+                            if (!structural_error.empty() || unsupported_primitive)
+                                break;
                         }
                     }
                 } else {
-                    for (size_t i = 0; i < nodes.size(); ++i)
-                        visit(visit, i, glm::mat4(1.0f));
+                    for (size_t i = 0; i < nodes.size(); ++i) {
+                        if (parent_count[i] == 0)
+                            visit(visit, i, glm::mat4(1.0f), 0);
+                        if (!structural_error.empty() || unsupported_primitive)
+                            break;
+                    }
                 }
             } else {
-                for (size_t i = 0; i < meshes_json.size(); ++i)
+                for (size_t i = 0; i < meshes_json.size(); ++i) {
                     collect_mesh(i, glm::mat4(1.0f));
+                    if (instances.size() > kMaxMeshInstances) {
+                        structural_error = "GLB exceeds maximum mesh instance budget";
+                        break;
+                    }
+                }
             }
 
+            if (!structural_error.empty()) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, structural_error, path);
+                return true;
+            }
             if (unsupported_primitive)
                 return false;
 
@@ -815,8 +1035,14 @@ namespace lfs::io {
             bool any_texcoords = false;
             bool any_colors = false;
             for (const auto& inst : instances) {
-                total_verts += inst.pos.count;
                 const uint64_t icount = inst.idx ? inst.idx->count : inst.pos.count;
+                if (inst.pos.count > kMaxTotalMeshVertices - total_verts ||
+                    icount / 3 > kMaxTotalMeshFaces - total_faces ||
+                    total_verts + inst.pos.count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB geometry exceeds safety limits", path);
+                    return true;
+                }
+                total_verts += inst.pos.count;
                 total_faces += icount / 3;
                 any_normals |= inst.nrm.has_value();
                 any_texcoords |= inst.uv.has_value();
@@ -931,16 +1157,43 @@ namespace lfs::io {
             if (any_colors)
                 colors = Tensor::ones({static_cast<size_t>(total_verts), size_t{4}}, Device::CPU, DataType::Float32);
 
+            auto checked_accessor_span = [&](const AccessorInfo& acc, const uint64_t count,
+                                             uint64_t& span_bytes_out) -> bool {
+                span_bytes_out = 0;
+                if (count == 0)
+                    return true;
+                if (acc.stride < acc.elem_size || acc.file_offset > file_size)
+                    return false;
+                const uint64_t remaining = file_size - acc.file_offset;
+                if (acc.elem_size > remaining || count - 1 > (remaining - acc.elem_size) / acc.stride)
+                    return false;
+                const uint64_t span_bytes = (count - 1) * acc.stride + acc.elem_size;
+                constexpr uint64_t kMaxGlbReadSpan = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+                if (span_bytes > kMaxGlbReadSpan)
+                    return false;
+                span_bytes_out = span_bytes;
+                return true;
+            };
+
             auto read_tight_or_strided = [&](const AccessorInfo& acc, char* dst, const size_t dst_stride) -> bool {
+                if (acc.count == 0)
+                    return true;
+                if (acc.elem_size > dst_stride)
+                    return false;
+                uint64_t span_bytes = 0;
+                if (!checked_accessor_span(acc, acc.count, span_bytes))
+                    return false;
                 file.seekg(static_cast<std::streamoff>(acc.file_offset), std::ios::beg);
                 if (!file)
                     return false;
                 if (acc.stride == dst_stride && acc.elem_size == dst_stride) {
-                    return static_cast<bool>(file.read(dst, static_cast<std::streamsize>(acc.count * dst_stride)));
+                    const uint64_t tight_bytes = acc.count * dst_stride;
+                    if (tight_bytes > file_size - acc.file_offset)
+                        return false;
+                    return static_cast<bool>(file.read(dst, static_cast<std::streamsize>(tight_bytes)));
                 }
-                const size_t total_bytes = static_cast<size_t>((acc.count - 1) * acc.stride + acc.elem_size);
-                std::vector<char> raw(total_bytes);
-                if (!file.read(raw.data(), static_cast<std::streamsize>(total_bytes)))
+                std::vector<char> raw(static_cast<size_t>(span_bytes));
+                if (!file.read(raw.data(), static_cast<std::streamsize>(span_bytes)))
                     return false;
                 for (uint64_t i = 0; i < acc.count; ++i) {
                     std::memcpy(dst + i * dst_stride, raw.data() + i * acc.stride, acc.elem_size);
@@ -1012,7 +1265,12 @@ namespace lfs::io {
                             dst_i[k] = static_cast<int32_t>(raw_idx + v_offset);
                         }
                     } else {
-                        std::vector<uint8_t> raw_idx(static_cast<size_t>((icount - 1) * idx_acc.stride + idx_acc.elem_size));
+                        uint64_t idx_span = 0;
+                        if (!checked_accessor_span(idx_acc, icount, idx_span)) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB index buffer span exceeds bounds", path);
+                            return true;
+                        }
+                        std::vector<uint8_t> raw_idx(static_cast<size_t>(idx_span));
                         file.seekg(static_cast<std::streamoff>(idx_acc.file_offset), std::ios::beg);
                         if (!file.read(reinterpret_cast<char*>(raw_idx.data()), static_cast<std::streamsize>(raw_idx.size()))) {
                             out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB index buffer", path);
@@ -1088,7 +1346,12 @@ namespace lfs::io {
                             return true;
                         }
                     } else {
-                        std::vector<uint8_t> raw_c(static_cast<size_t>((nv - 1) * col_acc.stride + col_acc.elem_size));
+                        uint64_t col_span = 0;
+                        if (!checked_accessor_span(col_acc, nv, col_span)) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB color buffer span exceeds bounds", path);
+                            return true;
+                        }
+                        std::vector<uint8_t> raw_c(static_cast<size_t>(col_span));
                         file.seekg(static_cast<std::streamoff>(col_acc.file_offset), std::ios::beg);
                         if (!file.read(reinterpret_cast<char*>(raw_c.data()), static_cast<std::streamsize>(raw_c.size()))) {
                             out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB color buffer", path);
@@ -1144,7 +1407,9 @@ namespace lfs::io {
                     const auto& bv = buffer_views[bv_idx];
                     const uint64_t bv_off = bv.value("byteOffset", uint64_t{0});
                     const uint64_t bv_len = bv.value("byteLength", uint64_t{0});
-                    if (bv_len == 0 || bv_off + bv_len > bin_byte_length)
+                    constexpr uint64_t kMaxEmbeddedTexBytes = 256ULL * 1024ULL * 1024ULL;
+                    if (bv_len == 0 || bv_len > kMaxEmbeddedTexBytes ||
+                        bv_off > bin_byte_length || bv_len > bin_byte_length - bv_off)
                         return 0;
                     std::vector<uint8_t> blob(static_cast<size_t>(bv_len));
                     file.seekg(static_cast<std::streamoff>(bin_file_offset + bv_off), std::ios::beg);
@@ -1382,8 +1647,31 @@ namespace lfs::io {
 
             if (!binary_le || !saw_vertex || !saw_face ||
                 vertex_count == 0 || vertex_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
-                face_count == 0 || x_off < 0 || y_off < 0 || z_off < 0 || face_prop_count != 1) {
+                face_count == 0 || x_off < 0 || y_off < 0 || z_off < 0 || face_prop_count != 1 ||
+                vertex_stride == 0) {
                 return false;
+            }
+            const auto header_end_pos = file.tellg();
+            std::error_code ply_sz_ec;
+            const auto ply_file_size = lfs::core::native_fs::file_size(path, ply_sz_ec);
+            if (ply_sz_ec || header_end_pos < 0 || static_cast<uint64_t>(header_end_pos) > ply_file_size)
+                return false;
+            const uint64_t remaining_bytes = static_cast<uint64_t>(ply_file_size) - static_cast<uint64_t>(header_end_pos);
+            if (vertex_count > remaining_bytes / vertex_stride) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY vertex count exceeds file payload size", path);
+                return true;
+            }
+            const uint64_t vertex_bytes = vertex_count * vertex_stride;
+            const uint64_t min_face_bytes = static_cast<uint64_t>(face_cnt_size);
+            if (face_count > (remaining_bytes - vertex_bytes) / min_face_bytes) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY face count exceeds remaining file payload size", path);
+                return true;
+            }
+            constexpr uint64_t kMaxPlyFastVerts = 200'000'000ULL;
+            constexpr uint64_t kMaxPlyFastFaces = 400'000'000ULL;
+            if (vertex_count > kMaxPlyFastVerts || face_count > kMaxPlyFastFaces) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY mesh dimensions exceed safety limits", path);
+                return true;
             }
             const bool has_normals = !options.mesh_geometry_only && nx_off >= 0 && ny_off >= 0 && nz_off >= 0;
             const bool has_colors = !options.mesh_geometry_only && r_off >= 0 && g_off >= 0 && b_off >= 0 &&
@@ -1535,6 +1823,11 @@ namespace lfs::io {
                 }
                 fpos += static_cast<size_t>(face_cnt_size);
 
+                constexpr uint32_t kMaxPlyPolygonVerts = 65536u;
+                if (nverts > kMaxPlyPolygonVerts) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY face polygon vertex count exceeds limit", path);
+                    return true;
+                }
                 const size_t idx_bytes = static_cast<size_t>(nverts) * static_cast<size_t>(face_idx_size);
                 if (!ensure_bytes(idx_bytes)) {
                     out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated PLY face indices", path);
@@ -1564,6 +1857,12 @@ namespace lfs::io {
                 };
 
                 if (nverts == 3) {
+                    const uint64_t current_tris = static_cast<uint64_t>(tri_indices.size() / 3);
+                    if (current_tris >= kMaxPlyMeshTriangles) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                "PLY mesh exceeds maximum triangulated face budget", path);
+                        return true;
+                    }
                     const int64_t i0 = read_index(0);
                     const int64_t i1 = read_index(1);
                     const int64_t i2 = read_index(2);
@@ -1578,6 +1877,13 @@ namespace lfs::io {
                     tri_indices.push_back(static_cast<int32_t>(i1));
                     tri_indices.push_back(static_cast<int32_t>(i2));
                 } else if (nverts > 3) {
+                    const uint64_t current_tris = static_cast<uint64_t>(tri_indices.size() / 3);
+                    const uint64_t added_tris = static_cast<uint64_t>(nverts - 2);
+                    if (added_tris > kMaxPlyMeshTriangles - current_tris) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA,
+                                                "PLY mesh exceeds maximum triangulated face budget", path);
+                        return true;
+                    }
                     poly_scratch.resize(nverts);
                     for (uint32_t k = 0; k < nverts; ++k) {
                         const int64_t v = read_index(k);
@@ -1683,7 +1989,6 @@ namespace lfs::io {
         constexpr unsigned int GEOMETRY_IMPORT_FLAGS =
             aiProcess_Triangulate |
             aiProcess_JoinIdenticalVertices |
-            aiProcess_PreTransformVertices |
             aiProcess_SortByPType;
 
         Assimp::Importer importer;
@@ -1699,6 +2004,64 @@ namespace lfs::io {
         if (!scene || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !scene->mRootNode) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Assimp failed: {}", importer.GetErrorString()), path);
+        }
+
+        // Pre-validate Assimp node hierarchy and aggregate geometry budgets BEFORE allocating
+        // materials, sub-meshes, or transformed vertex buffers.
+        {
+            std::string precheck_error;
+            size_t pre_nodes = 0;
+            size_t pre_edges = 0;
+            size_t pre_instances = 0;
+            uint64_t pre_verts = 0;
+            uint64_t pre_faces = 0;
+            const auto precheck = [&](auto&& self, const aiNode* node, const size_t depth) -> void {
+                if (!node || !precheck_error.empty())
+                    return;
+                if (depth > kMaxSceneNodeDepth) {
+                    precheck_error = "Mesh node hierarchy exceeds maximum nesting depth";
+                    return;
+                }
+                if (++pre_nodes > kMaxSceneVisitedNodes) {
+                    precheck_error = "Mesh node hierarchy exceeds maximum visited node budget";
+                    return;
+                }
+                for (unsigned int i = 0; i < node->mNumMeshes; ++i) {
+                    const unsigned int midx = node->mMeshes[i];
+                    if (midx >= scene->mNumMeshes || !scene->mMeshes[midx]) {
+                        precheck_error = "Assimp scene references invalid mesh index";
+                        return;
+                    }
+                    const aiMesh* am = scene->mMeshes[midx];
+                    if (am->mNumVertices == 0)
+                        continue;
+                    if (++pre_instances > kMaxMeshInstances) {
+                        precheck_error = "Mesh exceeds maximum instance count limit";
+                        return;
+                    }
+                    if (am->mNumVertices > kMaxTotalMeshVertices - pre_verts ||
+                        am->mNumFaces > kMaxTotalMeshFaces - pre_faces ||
+                        pre_verts + am->mNumVertices > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                        precheck_error = "Mesh aggregate geometry exceeds safety limits";
+                        return;
+                    }
+                    pre_verts += am->mNumVertices;
+                    pre_faces += am->mNumFaces;
+                }
+                for (unsigned int i = 0; i < node->mNumChildren; ++i) {
+                    if (++pre_edges > kMaxSceneTraversedEdges) {
+                        precheck_error = "Mesh node hierarchy exceeds maximum edge budget";
+                        return;
+                    }
+                    self(self, node->mChildren[i], depth + 1);
+                    if (!precheck_error.empty())
+                        return;
+                }
+            };
+            precheck(precheck, scene->mRootNode, 0);
+            if (!precheck_error.empty()) {
+                return make_error(ErrorCode::CORRUPTED_DATA, precheck_error, path);
+            }
         }
 
         if (options.progress) {
@@ -1719,36 +2082,75 @@ namespace lfs::io {
 
         std::vector<MeshData> sub_meshes;
         std::vector<unsigned int> mesh_material_indices;
-        sub_meshes.reserve(scene->mNumMeshes);
-        mesh_material_indices.reserve(scene->mNumMeshes);
+        sub_meshes.reserve(std::min<size_t>(scene->mNumMeshes, kMaxMeshInstances));
+        mesh_material_indices.reserve(std::min<size_t>(scene->mNumMeshes, kMaxMeshInstances));
         const bool srgb_colors = vertex_colors_are_srgb(path);
-        const auto append_mesh = [&](const unsigned int i, const aiMatrix4x4& transform) {
-            if (scene->mMeshes[i]->mNumVertices == 0)
-                return;
-            sub_meshes.push_back(convert_ai_mesh(scene->mMeshes[i], options.mesh_geometry_only, srgb_colors, transform));
-            mesh_material_indices.push_back(scene->mMeshes[i]->mMaterialIndex);
-            LOG_DEBUG("  mesh[{}]: {} verts, {} faces, material_index={}",
-                      i, scene->mMeshes[i]->mNumVertices, scene->mMeshes[i]->mNumFaces,
-                      scene->mMeshes[i]->mMaterialIndex);
-        };
-        if (options.mesh_geometry_only) {
-            // This path already uses Assimp's pre-transformed geometry.
-            for (unsigned int i = 0; i < scene->mNumMeshes; ++i) {
-                append_mesh(i, aiMatrix4x4());
+        std::string assimp_limit_error;
+        uint64_t assimp_total_verts = 0;
+        uint64_t assimp_total_faces = 0;
+        const auto append_mesh = [&](const unsigned int i, const aiMatrix4x4& transform) -> bool {
+            if (i >= scene->mNumMeshes || !scene->mMeshes[i]) {
+                assimp_limit_error = "Assimp scene references invalid mesh index";
+                return false;
             }
-        } else {
-            // Mesh definitions may be referenced by several nodes. Bake every
-            // instance's accumulated placement into the merged mesh.
-            const auto visit = [&](auto&& self, const aiNode* node, const aiMatrix4x4& parent) -> void {
+            const aiMesh* am = scene->mMeshes[i];
+            if (am->mNumVertices == 0)
+                return true;
+            if (sub_meshes.size() >= kMaxMeshInstances) {
+                assimp_limit_error = "Mesh exceeds maximum instance count limit";
+                return false;
+            }
+            if (am->mNumVertices > kMaxTotalMeshVertices - assimp_total_verts ||
+                am->mNumFaces > kMaxTotalMeshFaces - assimp_total_faces ||
+                assimp_total_verts + am->mNumVertices > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                assimp_limit_error = "Mesh aggregate geometry exceeds safety limits";
+                return false;
+            }
+            assimp_total_verts += am->mNumVertices;
+            assimp_total_faces += am->mNumFaces;
+            sub_meshes.push_back(convert_ai_mesh(am, options.mesh_geometry_only, srgb_colors, transform));
+            mesh_material_indices.push_back(am->mMaterialIndex);
+            LOG_DEBUG("  mesh[{}]: {} verts, {} faces, material_index={}",
+                      i, am->mNumVertices, am->mNumFaces, am->mMaterialIndex);
+            return true;
+        };
+        // Traverse the validated node hierarchy and bake each instance's world placement
+        // into the merged mesh in both full and geometry-only modes (never letting Assimp's
+        // PreTransformVertices expand unbounded DAGs prior to validation).
+        {
+            size_t visited_nodes = 0;
+            size_t traversed_edges = 0;
+            const auto visit = [&](auto&& self, const aiNode* node, const aiMatrix4x4& parent,
+                                   const size_t depth) -> void {
+                if (!node || !assimp_limit_error.empty())
+                    return;
+                if (depth > kMaxSceneNodeDepth) {
+                    assimp_limit_error = "Mesh node hierarchy exceeds maximum nesting depth";
+                    return;
+                }
+                if (++visited_nodes > kMaxSceneVisitedNodes) {
+                    assimp_limit_error = "Mesh node hierarchy exceeds maximum visited node budget";
+                    return;
+                }
                 const aiMatrix4x4 world = parent * node->mTransformation;
                 for (unsigned int i = 0; i < node->mNumMeshes; ++i) {
-                    append_mesh(node->mMeshes[i], world);
+                    if (!append_mesh(node->mMeshes[i], world))
+                        return;
                 }
                 for (unsigned int i = 0; i < node->mNumChildren; ++i) {
-                    self(self, node->mChildren[i], world);
+                    if (++traversed_edges > kMaxSceneTraversedEdges) {
+                        assimp_limit_error = "Mesh node hierarchy exceeds maximum edge budget";
+                        return;
+                    }
+                    self(self, node->mChildren[i], world, depth + 1);
+                    if (!assimp_limit_error.empty())
+                        return;
                 }
             };
-            visit(visit, scene->mRootNode, aiMatrix4x4());
+            visit(visit, scene->mRootNode, aiMatrix4x4(), 0);
+        }
+        if (!assimp_limit_error.empty()) {
+            return make_error(ErrorCode::CORRUPTED_DATA, assimp_limit_error, path);
         }
 
         if (std::none_of(sub_meshes.begin(), sub_meshes.end(),
@@ -1789,9 +2191,19 @@ namespace lfs::io {
                 return 0;
 
             if (tex_path[0] == '*') {
-                const unsigned int embed_idx = std::stoul(tex_path.substr(1));
+                unsigned int embed_idx = 0;
+                const char* begin = tex_path.data() + 1;
+                const char* end = tex_path.data() + tex_path.size();
+                const auto parsed = std::from_chars(begin, end, embed_idx);
+                if (parsed.ec != std::errc{} || parsed.ptr != end)
+                    return 0;
                 if (embed_idx < scene->mNumTextures) {
                     const auto* ai_tex = scene->mTextures[embed_idx];
+                    constexpr unsigned int kMaxEmbeddedTexBytes = 256u * 1024u * 1024u;
+                    if (!ai_tex || !ai_tex->pcData || ai_tex->mHeight != 0 ||
+                        ai_tex->mWidth == 0 || ai_tex->mWidth > kMaxEmbeddedTexBytes) {
+                        return 0;
+                    }
                     auto td = tex_loader.load_from_memory(
                         reinterpret_cast<const uint8_t*>(ai_tex->pcData), ai_tex->mWidth);
                     if (!td.pixels.empty()) {

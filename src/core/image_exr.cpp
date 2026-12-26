@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "image_exr.hpp"
+#include "color_profile.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
@@ -391,6 +392,19 @@ namespace lfs::core::image_codecs {
         if (header.grayscale) {
             for (size_t i = 0; i < image.data.size() / sizeof(float); i += 4)
                 pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = pixels[i];
+        } else {
+            exr_attr_chromaticities_t chrom{};
+            if (exr_attr_get_chromaticities(context.value, 0, "chromaticities", &chrom) == EXR_ERR_SUCCESS) {
+                if (const auto color_xform = color_profile::ColorTransform::fromChromaticities(
+                        chrom.red_x, chrom.red_y,
+                        chrom.green_x, chrom.green_y,
+                        chrom.blue_x, chrom.blue_y,
+                        chrom.white_x, chrom.white_y,
+                        1.0, /*source_is_linear=*/true)) {
+                    color_xform->convertFloat(
+                        pixels, static_cast<std::size_t>(header.width) * header.height, 4);
+                }
+            }
         }
         result = std::move(image);
         return true;

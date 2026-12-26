@@ -24,6 +24,7 @@ namespace lfs::media {
         bool probe_stream_info = false;
         bool use_header_start_pts = false;
         bool reject_attached_pic = false;
+        size_t max_packets = 0;
     };
 
     struct ContainerTrackPts {
@@ -64,6 +65,7 @@ namespace lfs::media {
         std::string spherical_projection;
         bool spherical_stereo = false;
         bool spherical_cropped = false;
+        std::vector<std::string> creation_times;
         std::vector<ContainerVideoStreamInfo> video_streams;
         std::vector<int> dji_tracks;
         bool has_gpmd_track = false;

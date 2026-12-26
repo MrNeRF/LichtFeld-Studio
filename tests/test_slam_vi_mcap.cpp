@@ -1,17 +1,22 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "capture_motion.hpp"
+#include "companion_telemetry.hpp"
 #include "engine/optimizer.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
 #include "vi_mcap.hpp"
 #include "vi_metric_align.hpp"
+#include "video.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
+#include <bzlib.h>
 #include <core/native_fs.hpp>
 #include <gtest/gtest.h>
+#include <io/rosbag_reader.hpp>
+#include <io/video/split_insv.hpp>
 #include <stb_image_write.h>
 
 #include <cmath>
@@ -1654,6 +1659,1067 @@ namespace lfs::slam {
         EXPECT_FALSE(meta_no_tf.vi_mcap->cameras[0].has_extrinsics);
         EXPECT_THROW((void)loadRecordingRigConfiguration(meta_no_tf, {}, 0), std::invalid_argument);
         std::filesystem::remove(tmp_no_tf, ec);
+    }
+
+    namespace {
+
+        void pushLe32(std::vector<uint8_t>& out, uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        }
+
+        void pushLe64(std::vector<uint8_t>& out, uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        }
+
+        void pushF64(std::vector<uint8_t>& out, double v) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            pushLe64(out, bits);
+        }
+
+        void pushRos1String(std::vector<uint8_t>& out, const std::string& s) {
+            pushLe32(out, static_cast<uint32_t>(s.size()));
+            out.insert(out.end(), s.begin(), s.end());
+        }
+
+        void pushRos1Header(std::vector<uint8_t>& out, uint32_t seq, uint64_t ts_ns, const std::string& frame_id) {
+            pushLe32(out, seq);
+            pushLe32(out, static_cast<uint32_t>(ts_ns / 1'000'000'000ULL));
+            pushLe32(out, static_cast<uint32_t>(ts_ns % 1'000'000'000ULL));
+            pushRos1String(out, frame_id);
+        }
+
+        void pushBagField(std::vector<uint8_t>& hdr, const std::string& name, std::span<const uint8_t> val) {
+            const uint32_t len = static_cast<uint32_t>(name.size() + 1 + val.size());
+            pushLe32(hdr, len);
+            hdr.insert(hdr.end(), name.begin(), name.end());
+            hdr.push_back('=');
+            hdr.insert(hdr.end(), val.begin(), val.end());
+        }
+
+        void pushBagFieldStr(std::vector<uint8_t>& hdr, const std::string& name, const std::string& val) {
+            pushBagField(hdr, name,
+                         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(val.data()), val.size()));
+        }
+
+        void pushBagFieldU8(std::vector<uint8_t>& hdr, const std::string& name, uint8_t v) {
+            pushBagField(hdr, name, std::span<const uint8_t>(&v, 1));
+        }
+
+        void pushBagFieldU32(std::vector<uint8_t>& hdr, const std::string& name, uint32_t v) {
+            uint8_t b[4];
+            for (int i = 0; i < 4; ++i)
+                b[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+            pushBagField(hdr, name, b);
+        }
+
+        void pushBagFieldU64(std::vector<uint8_t>& hdr, const std::string& name, uint64_t v) {
+            uint8_t b[8];
+            for (int i = 0; i < 8; ++i)
+                b[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+            pushBagField(hdr, name, b);
+        }
+
+        void pushBagFieldTime(std::vector<uint8_t>& hdr, const std::string& name, uint64_t ts_ns) {
+            uint8_t b[8];
+            const uint32_t sec = static_cast<uint32_t>(ts_ns / 1'000'000'000ULL);
+            const uint32_t nsec = static_cast<uint32_t>(ts_ns % 1'000'000'000ULL);
+            std::memcpy(b, &sec, 4);
+            std::memcpy(b + 4, &nsec, 4);
+            pushBagField(hdr, name, b);
+        }
+
+        void pushBagRecord(std::vector<uint8_t>& out, const std::vector<uint8_t>& hdr, const std::vector<uint8_t>& data) {
+            pushLe32(out, static_cast<uint32_t>(hdr.size()));
+            out.insert(out.end(), hdr.begin(), hdr.end());
+            pushLe32(out, static_cast<uint32_t>(data.size()));
+            out.insert(out.end(), data.begin(), data.end());
+        }
+
+        std::vector<uint8_t> makeTinyJpeg(int w, int h, uint8_t gray) {
+            std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3, gray);
+            std::vector<uint8_t> jpg;
+            stbi_write_jpg_to_func(
+                [](void* ctx, void* data, int size) {
+                    auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+                    const auto* p = static_cast<const uint8_t*>(data);
+                    out->insert(out->end(), p, p + size);
+                },
+                &jpg, w, h, 3, rgb.data(), 85);
+            return jpg;
+        }
+
+        // Write a minimal valid ROS1 .bag v2.0 with monocular compressed images, IMU, Odometry, CameraInfo, and TF.
+        std::vector<uint8_t> buildSyntheticMonoRosbag(const std::string& compression) {
+            std::vector<uint8_t> bag;
+            const std::string magic = "#ROSBAG V2.0\n";
+            bag.insert(bag.end(), magic.begin(), magic.end());
+
+            // Placeholder BagHeader record (padded to 4096 data bytes).
+            const size_t bag_header_pos = bag.size();
+            auto build_bag_header = [](uint64_t index_pos, uint32_t conn_count, uint32_t chunk_count) {
+                std::vector<uint8_t> h;
+                pushBagFieldU8(h, "op", 0x03);
+                pushBagFieldU64(h, "index_pos", index_pos);
+                pushBagFieldU32(h, "conn_count", conn_count);
+                pushBagFieldU32(h, "chunk_count", chunk_count);
+                std::vector<uint8_t> pad(4096, 0x20);
+                std::vector<uint8_t> rec;
+                pushBagRecord(rec, h, pad);
+                return rec;
+            };
+            const auto initial_hdr = build_bag_header(0, 5, 1);
+            bag.insert(bag.end(), initial_hdr.begin(), initial_hdr.end());
+
+            struct ConnDef {
+                uint32_t id;
+                std::string topic;
+                std::string type;
+            };
+            const std::vector<ConnDef> conns = {
+                {0, "/cam0/image_raw/compressed", "sensor_msgs/CompressedImage"},
+                {1, "/imu/data", "sensor_msgs/Imu"},
+                {2, "/odom", "nav_msgs/Odometry"},
+                {3, "/cam0/camera_info", "sensor_msgs/CameraInfo"},
+                {4, "/tf", "tf2_msgs/TFMessage"},
+            };
+
+            // Build uncompressed chunk payload containing connections + messages.
+            std::vector<uint8_t> chunk_raw;
+            struct MsgIndexEntry {
+                uint32_t conn_id;
+                uint64_t ts_ns;
+                uint32_t offset;
+            };
+            std::vector<MsgIndexEntry> index_entries;
+
+            auto make_conn_record = [](const ConnDef& c) {
+                std::vector<uint8_t> h, d;
+                pushBagFieldU8(h, "op", 0x07);
+                pushBagFieldU32(h, "conn", c.id);
+                pushBagFieldStr(h, "topic", c.topic);
+                pushBagFieldStr(d, "topic", c.topic);
+                pushBagFieldStr(d, "type", c.type);
+                pushBagFieldStr(d, "md5sum", "00000000000000000000000000000000");
+                std::vector<uint8_t> rec;
+                pushBagRecord(rec, h, d);
+                return rec;
+            };
+
+            for (const auto& c : conns) {
+                const auto rec = make_conn_record(c);
+                chunk_raw.insert(chunk_raw.end(), rec.begin(), rec.end());
+            }
+
+            auto append_msg = [&](uint32_t conn_id, uint64_t ts_ns, const std::vector<uint8_t>& payload) {
+                const uint32_t off = static_cast<uint32_t>(chunk_raw.size());
+                index_entries.push_back({conn_id, ts_ns, off});
+                std::vector<uint8_t> h;
+                pushBagFieldU8(h, "op", 0x02);
+                pushBagFieldU32(h, "conn", conn_id);
+                pushBagFieldTime(h, "time", ts_ns);
+                pushBagRecord(chunk_raw, h, payload);
+            };
+
+            const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+            // 3 compressed JPEG frames (0.0s, 0.1s, 0.2s).
+            for (int i = 0; i < 3; ++i) {
+                const uint64_t ts = t0 + static_cast<uint64_t>(i) * 100'000'000ULL;
+                const auto jpg = makeTinyJpeg(32, 24, static_cast<uint8_t>(60 + i * 40));
+                std::vector<uint8_t> payload;
+                pushRos1Header(payload, static_cast<uint32_t>(i), ts, "cam0");
+                pushRos1String(payload, "jpeg");
+                pushLe32(payload, static_cast<uint32_t>(jpg.size()));
+                payload.insert(payload.end(), jpg.begin(), jpg.end());
+                append_msg(0, ts, payload);
+            }
+            // 10 IMU samples at 50 Hz.
+            for (int i = 0; i < 10; ++i) {
+                const uint64_t ts = t0 + static_cast<uint64_t>(i) * 20'000'000ULL;
+                std::vector<uint8_t> payload;
+                pushRos1Header(payload, static_cast<uint32_t>(i), ts, "imu_link");
+                // orientation (4 doubles) + cov (9 doubles)
+                for (int k = 0; k < 13; ++k)
+                    pushF64(payload, k == 3 ? 1.0 : 0.0);
+                // angular velocity (3 doubles) + cov (9 doubles)
+                pushF64(payload, 0.01);
+                pushF64(payload, -0.02);
+                pushF64(payload, 0.03);
+                for (int k = 0; k < 9; ++k)
+                    pushF64(payload, 0.0);
+                // linear acceleration (3 doubles) + cov (9 doubles)
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 9.81);
+                for (int k = 0; k < 9; ++k)
+                    pushF64(payload, 0.0);
+                append_msg(1, ts, payload);
+            }
+            // 3 Odometry messages moving along +X.
+            for (int i = 0; i < 3; ++i) {
+                const uint64_t ts = t0 + static_cast<uint64_t>(i) * 100'000'000ULL;
+                std::vector<uint8_t> payload;
+                pushRos1Header(payload, static_cast<uint32_t>(i), ts, "odom");
+                pushRos1String(payload, "base_link");
+                pushF64(payload, 0.5 * i);
+                pushF64(payload, 0.1 * i);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 1.0);
+                for (int k = 0; k < 36; ++k)
+                    pushF64(payload, 0.0);
+                pushF64(payload, 5.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                for (int k = 0; k < 36; ++k)
+                    pushF64(payload, 0.0);
+                append_msg(2, ts, payload);
+            }
+            // 1 CameraInfo (plumb_bob, 32x24).
+            {
+                std::vector<uint8_t> payload;
+                pushRos1Header(payload, 0, t0, "cam0");
+                pushLe32(payload, 24);
+                pushLe32(payload, 32);
+                pushRos1String(payload, "plumb_bob");
+                pushLe32(payload, 4);
+                for (double d : {-0.05, 0.01, 0.0, 0.0})
+                    pushF64(payload, d);
+                for (double k : {28.0, 0.0, 16.0, 0.0, 28.0, 12.0, 0.0, 0.0, 1.0})
+                    pushF64(payload, k);
+                for (double r : {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0})
+                    pushF64(payload, r);
+                for (double p : {28.0, 0.0, 16.0, 0.0, 0.0, 28.0, 12.0, 0.0, 0.0, 0.0, 1.0, 0.0})
+                    pushF64(payload, p);
+                pushLe32(payload, 0);
+                pushLe32(payload, 0);
+                pushLe32(payload, 0);
+                pushLe32(payload, 0);
+                pushLe32(payload, 0);
+                pushLe32(payload, 0);
+                payload.push_back(0);
+                append_msg(3, t0, payload);
+            }
+            // 1 TFMessage: imu_link -> cam0.
+            {
+                std::vector<uint8_t> payload;
+                pushLe32(payload, 1); // 1 transform
+                pushRos1Header(payload, 0, t0, "imu_link");
+                pushRos1String(payload, "cam0");
+                pushF64(payload, 0.02);
+                pushF64(payload, -0.01);
+                pushF64(payload, 0.03);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 0.0);
+                pushF64(payload, 1.0);
+                append_msg(4, t0, payload);
+            }
+
+            std::vector<uint8_t> chunk_body = chunk_raw;
+            if (compression == "bz2") {
+                unsigned int dest_len = static_cast<unsigned int>(chunk_raw.size() + chunk_raw.size() / 10 + 1024);
+                chunk_body.resize(dest_len);
+                const int rc = BZ2_bzBuffToBuffCompress(
+                    reinterpret_cast<char*>(chunk_body.data()), &dest_len,
+                    reinterpret_cast<char*>(chunk_raw.data()), static_cast<unsigned int>(chunk_raw.size()),
+                    1, 0, 0);
+                EXPECT_EQ(rc, BZ_OK);
+                chunk_body.resize(dest_len);
+            }
+
+            const uint64_t chunk_pos = bag.size();
+            {
+                std::vector<uint8_t> ch;
+                pushBagFieldU8(ch, "op", 0x05);
+                pushBagFieldStr(ch, "compression", compression);
+                pushBagFieldU32(ch, "size", static_cast<uint32_t>(chunk_raw.size()));
+                pushBagRecord(bag, ch, chunk_body);
+            }
+
+            // Write IndexData records (op=0x04) per connection after the chunk.
+            std::map<uint32_t, std::vector<MsgIndexEntry>> by_conn;
+            for (const auto& e : index_entries)
+                by_conn[e.conn_id].push_back(e);
+            for (const auto& [cid, list] : by_conn) {
+                std::vector<uint8_t> ih, id;
+                pushBagFieldU8(ih, "op", 0x04);
+                pushBagFieldU32(ih, "ver", 1);
+                pushBagFieldU32(ih, "conn", cid);
+                pushBagFieldU32(ih, "count", static_cast<uint32_t>(list.size()));
+                for (const auto& e : list) {
+                    pushLe32(id, static_cast<uint32_t>(e.ts_ns / 1'000'000'000ULL));
+                    pushLe32(id, static_cast<uint32_t>(e.ts_ns % 1'000'000'000ULL));
+                    pushLe32(id, e.offset);
+                }
+                pushBagRecord(bag, ih, id);
+            }
+
+            // Index section starts here: Connection records + ChunkInfo record.
+            const uint64_t index_pos = bag.size();
+            for (const auto& c : conns) {
+                const auto rec = make_conn_record(c);
+                bag.insert(bag.end(), rec.begin(), rec.end());
+            }
+            {
+                std::vector<uint8_t> cih, cid_data;
+                pushBagFieldU8(cih, "op", 0x06);
+                pushBagFieldU32(cih, "ver", 1);
+                pushBagFieldU64(cih, "chunk_pos", chunk_pos);
+                pushBagFieldTime(cih, "start_time", t0);
+                pushBagFieldTime(cih, "end_time", t0 + 200'000'000ULL);
+                pushBagFieldU32(cih, "count", static_cast<uint32_t>(by_conn.size()));
+                for (const auto& [cid, list] : by_conn) {
+                    pushLe32(cid_data, cid);
+                    pushLe32(cid_data, static_cast<uint32_t>(list.size()));
+                }
+                pushBagRecord(bag, cih, cid_data);
+            }
+
+            // Patch BagHeader with actual index_pos.
+            const auto patched = build_bag_header(index_pos, static_cast<uint32_t>(conns.size()), 1);
+            EXPECT_EQ(patched.size(), initial_hdr.size());
+            std::memcpy(bag.data() + bag_header_pos, patched.data(), patched.size());
+            return bag;
+        }
+
+    } // namespace
+
+    TEST(SlamViMcapTest, RosbagV2NoneAndBz2MonocularWithOdometryAndCameraInfo) {
+        for (const std::string compression : {"none", "bz2"}) {
+            SCOPED_TRACE(compression);
+            const auto bag_path = std::filesystem::temp_directory_path() / ("test_mono_" + compression + ".bag");
+            const auto bytes = buildSyntheticMonoRosbag(compression);
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+                ASSERT_TRUE(bool(out));
+                out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+
+            EXPECT_TRUE(io::isRosbagFile(bag_path));
+            EXPECT_TRUE(isViMcapCapture(bag_path));
+
+            const auto summary = io::readRosbagSummary(bag_path);
+            EXPECT_EQ(summary.connections.size(), 5u);
+            EXPECT_EQ(summary.chunks.size(), 1u);
+
+            const auto meta = readViMcapMetadata(bag_path);
+            ASSERT_NE(meta.vi_mcap, nullptr);
+            EXPECT_TRUE(meta.vi_mcap->isRosbag());
+            EXPECT_TRUE(meta.vi_mcap->isMonocular());
+            EXPECT_EQ(meta.vi_mcap->pairs.size(), 3u);
+            EXPECT_EQ(meta.vi_mcap->imu.size(), 10u);
+            EXPECT_EQ(meta.vi_mcap->odometry.size(), 3u);
+            EXPECT_NEAR(meta.vi_mcap->odometry[2].position[0], 1.0, 1e-6);
+            EXPECT_TRUE(meta.vi_mcap->cameras[0].has_intrinsics);
+            EXPECT_FALSE(meta.vi_mcap->cameras[0].is_fisheye);
+            EXPECT_NEAR(meta.vi_mcap->cameras[0].fx, 28.0, 1e-6);
+            EXPECT_TRUE(meta.vi_mcap->cameras[0].has_extrinsics);
+
+            ViMcapMonoReader reader(meta.vi_mcap, 0, 0, 0, false, std::stop_token{});
+            VideoFrame f0, f1;
+            ASSERT_TRUE(reader.next(f0));
+            EXPECT_NEAR(f0.timestamp, 0.0, 1e-6);
+            EXPECT_EQ(f0.rgb.size(0), 24);
+            EXPECT_EQ(f0.rgb.size(1), 32);
+            ASSERT_TRUE(reader.next(f1));
+            EXPECT_NEAR(f1.timestamp, 0.1, 1e-4);
+
+            std::error_code ec;
+            std::filesystem::remove(bag_path, ec);
+        }
+    }
+
+    TEST(SlamViMcapTest, CompanionTelemetryOpenCameraVideoImuAndGenericSrt) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_companion_telemetry_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+
+        // 1. OpenCamera Sensors companion CSVs (nanosecond timestamps, frame[0] anchor).
+        {
+            const auto video = dir / "VID_20260401_120000.mp4";
+            std::ofstream(video) << "stub";
+            {
+                std::ofstream f(dir / "VID_20260401_120000_timestamps.csv");
+                f << "100000000000\n100033333333\n100066666667\n";
+            }
+            {
+                std::ofstream f(dir / "VID_20260401_120000_gyro.csv");
+                for (int i = 0; i < 20; ++i)
+                    f << "0.1,-0.2,0.3," << (100000000000LL + i * 5000000LL) << "\n";
+            }
+            {
+                std::ofstream f(dir / "VID_20260401_120000_accel.csv");
+                for (int i = 0; i < 20; ++i)
+                    f << "0.0,9.81,0.0," << (100000000000LL + i * 5000000LL) << "\n";
+            }
+            {
+                std::ofstream f(dir / "VID_20260401_120000_gps.csv");
+                f << "48.1351,11.5820,519.0,100000000000\n48.1352,11.5821,519.5,100050000000\n";
+            }
+            const auto res = readCompanionTelemetry(video, 90, 1920, 1080, 30.0, 0.1);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->format, "opencamera_sensors");
+            EXPECT_EQ(res->gpmf.gyroscope.size(), 20u);
+            EXPECT_EQ(res->gpmf.accelerometer.size(), 20u);
+            EXPECT_EQ(res->gpmf.gps.size(), 2u);
+            EXPECT_NEAR(res->gpmf.gyroscope.front().time_s, 0.0, 1e-6);
+            EXPECT_NEAR(res->gpmf.gyroscope.back().time_s, 0.095, 1e-4);
+            EXPECT_TRUE(res->gpmf.recognized);
+            EXPECT_TRUE(res->gpmf.usableImu());
+        }
+
+        // 2. Generic companion CSV (microseconds, combined IMU + GPS).
+        {
+            const auto video = dir / "clip_generic.mp4";
+            std::ofstream(video) << "stub";
+            {
+                std::ofstream f(dir / "clip_generic.csv");
+                f << "timestamp_us,gx,gy,gz,ax,ay,az,lat,lon,alt\n";
+                for (int i = 0; i < 25; ++i)
+                    f << (5000000LL + i * 10000LL) << ",0.01,0.02,0.03,0.0,0.0,9.81,37.7749,-122.4194,15.2\n";
+            }
+            const auto res = readCompanionTelemetry(video, 0, 1920, 1080, 30.0, 0.5);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->format, "companion_csv");
+            EXPECT_EQ(res->gpmf.gyroscope.size(), 25u);
+            EXPECT_EQ(res->gpmf.accelerometer.size(), 25u);
+            EXPECT_EQ(res->gpmf.gps.size(), 25u);
+            EXPECT_NEAR(res->gpmf.gyroscope.back().time_s, 0.24, 1e-4);
+            EXPECT_NEAR(res->gpmf.gps[0].lat_deg, 37.7749, 1e-4);
+        }
+
+        // 2b. Companion SRT containing IMU + GPS entries.
+        {
+            const auto video = dir / "clip_srt.mp4";
+            std::ofstream(video) << "stub";
+            {
+                std::ofstream f(dir / "clip_srt.srt");
+                for (int i = 0; i < 25; ++i) {
+                    const int ms = i * 40;
+                    const int s = ms / 1000;
+                    const int r = ms % 1000;
+                    f << (i + 1) << "\n"
+                      << "00:00:" << (s < 10 ? "0" : "") << s << ","
+                      << (r < 10 ? "00" : (r < 100 ? "0" : "")) << r
+                      << " --> 00:00:" << (s < 10 ? "0" : "") << s << ","
+                      << (r + 30 < 10 ? "00" : (r + 30 < 100 ? "0" : "")) << (r + 30) << "\n"
+                      << "[gx: 0.02] [gy: -0.01] [gz: 0.03] [ax: 0.0] [ay: 0.0] [az: 9.81] "
+                      << "[latitude: 48.1351] [longitude: 11.5820] [altitude: 519.0]\n\n";
+                }
+            }
+            const auto res = readCompanionTelemetry(video, 0, 1920, 1080, 30.0, 1.0);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->format, "companion_srt");
+            EXPECT_EQ(res->gpmf.gyroscope.size(), 25u);
+            EXPECT_EQ(res->gpmf.accelerometer.size(), 25u);
+            EXPECT_EQ(res->gpmf.gps.size(), 25u);
+        }
+
+        // 3. Android sensor -> upright OpenCV rotation matrix is always a proper rotation (det == +1).
+        for (const int rot : {0, 90, 180, 270}) {
+            const Eigen::Matrix3d R = androidSensorToUprightOpenCV(rot, 1920, 1080);
+            EXPECT_NEAR(R.determinant(), 1.0, 1e-9) << "rot=" << rot;
+            EXPECT_NEAR((R * R.transpose() - Eigen::Matrix3d::Identity()).norm(), 0.0, 1e-9) << "rot=" << rot;
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    TEST(SlamViMcapTest, SplitInsvPairedPathSupportsCaseInsensitiveVidAndProVid) {
+        using lfs::io::video::splitInsvPairedPath;
+        EXPECT_EQ(splitInsvPairedPath("/tmp/VID_20260401_120000_00_001.insv", "_00_", "_10_"),
+                  std::filesystem::path("/tmp/VID_20260401_120000_10_001.insv"));
+        EXPECT_EQ(splitInsvPairedPath("/tmp/PRO_VID_20260401_120000_00_001.INSV", "_00_", "_10_"),
+                  std::filesystem::path("/tmp/PRO_VID_20260401_120000_10_001.INSV"));
+        EXPECT_EQ(splitInsvPairedPath("/tmp/pro_vid_20260401_120000_10_001.insv", "_10_", "_00_"),
+                  std::filesystem::path("/tmp/pro_vid_20260401_120000_00_001.insv"));
+        // Anchored to the field before the final stem segment (never rewrites non-lens _00_ tokens).
+        EXPECT_TRUE(splitInsvPairedPath("/tmp/VID_00_20260401_120000_99_001.insv", "_00_", "_10_").empty());
+        EXPECT_TRUE(splitInsvPairedPath("/tmp/LRV_20260401_120000_00_001.lrv", "_00_", "_10_").empty());
+        EXPECT_TRUE(splitInsvPairedPath("/tmp/VID_20260401_120000_00_001.mp4", "_00_", "_10_").empty());
+    }
+
+    TEST(SlamViMcapTest, RosbagRejectsDuplicateChunkPosAndMalformedBz2) {
+        // 1. Duplicate chunk_pos in ChunkInfo must throw on readRosbagSummary.
+        {
+            const auto bag_path = std::filesystem::temp_directory_path() / "test_dup_chunk_pos.bag";
+            std::vector<uint8_t> bag = buildSyntheticMonoRosbag("none");
+            // Duplicate the final ChunkInfo record at the end of the file (same chunk_pos).
+            const auto summary_ok = [&] {
+                std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+                return io::readRosbagSummary(bag_path);
+            }();
+            ASSERT_EQ(summary_ok.chunks.size(), 1u);
+            std::vector<uint8_t> cih, cid_data;
+            pushBagFieldU8(cih, "op", 0x06);
+            pushBagFieldU32(cih, "ver", 1);
+            pushBagFieldU64(cih, "chunk_pos", summary_ok.chunks[0].chunk_pos);
+            pushBagFieldTime(cih, "start_time", summary_ok.chunks[0].start_time_ns);
+            pushBagFieldTime(cih, "end_time", summary_ok.chunks[0].end_time_ns);
+            pushBagFieldU32(cih, "count", 0);
+            pushBagRecord(bag, cih, cid_data);
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+            }
+            EXPECT_THROW((void)io::readRosbagSummary(bag_path), std::runtime_error);
+            std::error_code ec;
+            std::filesystem::remove(bag_path, ec);
+        }
+
+        // 2. Bzip2 chunk with trailing garbage bytes or mismatched declared size must throw.
+        {
+            const auto bag_path = std::filesystem::temp_directory_path() / "test_trailing_bz2.bag";
+            std::vector<uint8_t> bag;
+            const std::string magic = "#ROSBAG V2.0\n";
+            bag.insert(bag.end(), magic.begin(), magic.end());
+            std::vector<uint8_t> bh;
+            pushBagFieldU8(bh, "op", 0x03);
+            pushBagFieldU64(bh, "index_pos", 0);
+            pushBagFieldU32(bh, "conn_count", 0);
+            pushBagFieldU32(bh, "chunk_count", 1);
+            pushBagRecord(bag, bh, {});
+
+            const std::vector<uint8_t> raw_chunk(64, 0x2A);
+            unsigned int comp_len = 512;
+            std::vector<uint8_t> comp(comp_len);
+            ASSERT_EQ(BZ2_bzBuffToBuffCompress(
+                          reinterpret_cast<char*>(comp.data()), &comp_len,
+                          reinterpret_cast<char*>(const_cast<uint8_t*>(raw_chunk.data())),
+                          static_cast<unsigned int>(raw_chunk.size()), 1, 0, 0),
+                      BZ_OK);
+            comp.resize(comp_len);
+            comp.push_back(0xDE); // trailing byte after BZ_STREAM_END!
+            std::vector<uint8_t> ch;
+            pushBagFieldU8(ch, "op", 0x05);
+            pushBagFieldStr(ch, "compression", "bz2");
+            pushBagFieldU32(ch, "size", static_cast<uint32_t>(raw_chunk.size()));
+            pushBagRecord(bag, ch, comp);
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+            }
+            const auto summary = io::readRosbagSummary(bag_path);
+            EXPECT_THROW(io::streamRosbagMessages(bag_path, summary, {}, [](const auto&) { return true; }),
+                         std::runtime_error);
+            std::error_code ec;
+            std::filesystem::remove(bag_path, ec);
+        }
+    }
+
+    TEST(SlamViMcapTest, CompanionTelemetryMixedUnitsAndProtobufVarintOverflow) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_companion_mixed_unit_test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+
+        // 1. Nanosecond gyro + millisecond accel at matching real-time epoch: each stream normalizes independently!
+        {
+            const auto video = dir / "VID_mixed.mp4";
+            std::ofstream(video) << "stub";
+            {
+                std::ofstream f(dir / "VID_mixed_gyro.csv");
+                f << "timestamp_ns,x,y,z\n";
+                for (int i = 0; i < 20; ++i)
+                    f << (1'000'000'000'000LL + i * 10'000'000LL) << ",0.1,0.2,0.3\n"; // 1000.00s .. 1000.19s
+            }
+            {
+                std::ofstream f(dir / "VID_mixed_accel.csv");
+                f << "timestamp_ms,x,y,z\n";
+                for (int i = 0; i < 20; ++i)
+                    f << (1'000'000LL + i * 10LL) << ",0.0,9.81,0.0\n"; // 1000.00s .. 1000.19s in ms!
+            }
+            const auto res = readCompanionTelemetry(video, 0, 1920, 1080, 30.0, 0.2);
+            ASSERT_TRUE(res.has_value());
+            ASSERT_EQ(res->gpmf.gyroscope.size(), 20u);
+            ASSERT_EQ(res->gpmf.accelerometer.size(), 20u);
+            EXPECT_NEAR(res->gpmf.accelerometer.front().time_s, 0.0, 1e-4);
+            EXPECT_NEAR(res->gpmf.accelerometer.back().time_s, 0.19, 1e-4);
+        }
+
+        // 2. Incompatible accel time domain (offset by 1000s) is safely discarded instead of corrupting timeline.
+        {
+            const auto video = dir / "VID_incompat.mp4";
+            std::ofstream(video) << "stub";
+            {
+                std::ofstream f(dir / "VID_incompat_gyro.csv");
+                f << "timestamp_ns,x,y,z\n";
+                for (int i = 0; i < 20; ++i)
+                    f << (1'000'000'000'000LL + i * 10'000'000LL) << ",0.1,0.2,0.3\n";
+            }
+            {
+                std::ofstream f(dir / "VID_incompat_accel.csv");
+                f << "timestamp_s,x,y,z\n";
+                for (int i = 0; i < 20; ++i)
+                    f << (5000.0 + i * 0.01) << ",0.0,9.81,0.0\n";
+            }
+            const auto res = readCompanionTelemetry(video, 0, 1920, 1080, 30.0, 0.2);
+            ASSERT_TRUE(res.has_value());
+            EXPECT_EQ(res->gpmf.gyroscope.size(), 20u);
+            EXPECT_TRUE(res->gpmf.accelerometer.empty());
+        }
+
+        // 3. Malformed protobuf with overflowing 10th varint byte (0x02 at shift 63) must cleanly reject.
+        {
+            const auto video = dir / "VID_badpb.mp4";
+            std::ofstream(video) << "stub";
+            std::vector<uint8_t> bad_pb = {0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02};
+            std::ofstream f(dir / "VID_badpb.pb", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(bad_pb.data()), static_cast<std::streamsize>(bad_pb.size()));
+            EXPECT_FALSE(readCompanionTelemetry(video, 0, 1920, 1080, 30.0, 1.0).has_value());
+        }
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    TEST(SlamViMcapTest, RosbagMonocularRawAndCompressedGroupToSingleCameraAndConsistentSeekClock) {
+        // A monocular ROS1 bag exposing BOTH /cam0/image_raw AND /cam0/image_raw/compressed
+        // must be discovered as 1 monocular camera (never false stereo), and seek/next must use
+        // the exact same resolved header timestamp clock even under variable transport lag.
+        const auto bag_path = std::filesystem::temp_directory_path() / "test_mono_raw_plus_comp.bag";
+        std::vector<uint8_t> bag;
+        const std::string magic = "#ROSBAG V2.0\n";
+        bag.insert(bag.end(), magic.begin(), magic.end());
+        auto build_bag_header = [](uint64_t idx_pos, uint32_t conn_cnt, uint32_t chunk_cnt) {
+            std::vector<uint8_t> h;
+            pushBagFieldU8(h, "op", 0x03);
+            pushBagFieldU64(h, "index_pos", idx_pos);
+            pushBagFieldU32(h, "conn_count", conn_cnt);
+            pushBagFieldU32(h, "chunk_count", chunk_cnt);
+            std::vector<uint8_t> r;
+            pushBagRecord(r, h, {});
+            return r;
+        };
+        const size_t bh_pos = bag.size();
+        const auto bh0 = build_bag_header(0, 2, 1);
+        bag.insert(bag.end(), bh0.begin(), bh0.end());
+
+        auto make_conn = [](uint32_t id, const std::string& topic, const std::string& type) {
+            std::vector<uint8_t> h, d;
+            pushBagFieldU8(h, "op", 0x07);
+            pushBagFieldU32(h, "conn", id);
+            pushBagFieldStr(h, "topic", topic);
+            pushBagFieldStr(d, "topic", topic);
+            pushBagFieldStr(d, "type", type);
+            pushBagFieldStr(d, "md5sum", "00000000000000000000000000000000");
+            std::vector<uint8_t> r;
+            pushBagRecord(r, h, d);
+            return r;
+        };
+        std::vector<uint8_t> chunk_raw;
+        for (const auto& rec : {make_conn(0, "/cam0/image_raw", "sensor_msgs/Image"),
+                                make_conn(1, "/cam0/image_raw/compressed", "sensor_msgs/CompressedImage")}) {
+            chunk_raw.insert(chunk_raw.end(), rec.begin(), rec.end());
+        }
+        // Create 3 PNG-encoded compressed frames with distinct intensities (40, 120, 220)
+        // whose header timestamps lead log_time by variable latency!
+        auto make_png = [](uint8_t intensity) {
+            std::vector<uint8_t> out;
+            std::vector<uint8_t> rgb(16 * 12 * 3, intensity);
+            stbi_write_png_to_func(
+                [](void* ctx, void* data, int size) {
+                    auto* dst = static_cast<std::vector<uint8_t>*>(ctx);
+                    const auto* p = static_cast<const uint8_t*>(data);
+                    dst->insert(dst->end(), p, p + size);
+                },
+                &out, 16, 12, 3, rgb.data(), 16 * 3);
+            return out;
+        };
+        const std::array<uint8_t, 3> intensities = {40, 120, 220};
+        const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+        // Frame 0: hdr=0.0s, log=0.05s; Frame 1: hdr=0.10s, log=0.35s; Frame 2: hdr=0.20s, log=0.40s
+        const std::array<uint64_t, 3> hdr_ts = {t0, t0 + 100'000'000ULL, t0 + 200'000'000ULL};
+        const std::array<uint64_t, 3> log_ts = {t0 + 50'000'000ULL, t0 + 350'000'000ULL, t0 + 400'000'000ULL};
+        for (int i = 0; i < 3; ++i) {
+            const auto png_bytes = make_png(intensities[i]);
+            std::vector<uint8_t> comp_payload;
+            pushRos1Header(comp_payload, static_cast<uint32_t>(i), hdr_ts[i], "cam0");
+            pushRos1String(comp_payload, "png");
+            pushLe32(comp_payload, static_cast<uint32_t>(png_bytes.size()));
+            comp_payload.insert(comp_payload.end(), png_bytes.begin(), png_bytes.end());
+            std::vector<uint8_t> mh;
+            pushBagFieldU8(mh, "op", 0x02);
+            pushBagFieldU32(mh, "conn", 1);
+            pushBagFieldTime(mh, "time", log_ts[i]);
+            pushBagRecord(chunk_raw, mh, comp_payload);
+        }
+        const uint64_t chunk_pos = bag.size();
+        {
+            std::vector<uint8_t> ch;
+            pushBagFieldU8(ch, "op", 0x05);
+            pushBagFieldStr(ch, "compression", "none");
+            pushBagFieldU32(ch, "size", static_cast<uint32_t>(chunk_raw.size()));
+            pushBagRecord(bag, ch, chunk_raw);
+        }
+        const uint64_t idx_pos = bag.size();
+        for (const auto& rec : {make_conn(0, "/cam0/image_raw", "sensor_msgs/Image"),
+                                make_conn(1, "/cam0/image_raw/compressed", "sensor_msgs/CompressedImage")}) {
+            bag.insert(bag.end(), rec.begin(), rec.end());
+        }
+        {
+            std::vector<uint8_t> cih, cid_data;
+            pushBagFieldU8(cih, "op", 0x06);
+            pushBagFieldU32(cih, "ver", 1);
+            pushBagFieldU64(cih, "chunk_pos", chunk_pos);
+            pushBagFieldTime(cih, "start_time", log_ts[0]);
+            pushBagFieldTime(cih, "end_time", log_ts[2]);
+            pushBagFieldU32(cih, "count", 1);
+            pushLe32(cid_data, 1);
+            pushLe32(cid_data, 3);
+            pushBagRecord(bag, cih, cid_data);
+        }
+        const auto bh_patched = build_bag_header(idx_pos, 2, 1);
+        std::memcpy(bag.data() + bh_pos, bh_patched.data(), bh_patched.size());
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+        }
+
+        const auto meta = readViMcapMetadata(bag_path);
+        ASSERT_NE(meta.vi_mcap, nullptr);
+        EXPECT_TRUE(meta.vi_mcap->isMonocular()); // grouped raw+compressed -> 1 camera!
+        ASSERT_EQ(meta.vi_mcap->pairs.size(), 3u);
+        EXPECT_NEAR(meta.vi_mcap->pairs[0].timestamp_s, 0.0, 1e-6);
+        EXPECT_NEAR(meta.vi_mcap->pairs[1].timestamp_s, 0.10, 1e-6);
+        EXPECT_NEAR(meta.vi_mcap->pairs[2].timestamp_s, 0.20, 1e-6);
+
+        // Verify Video wrapper over VI ROS1 bag does NOT null-deref codec in sourceWidth/sourceHeight.
+        {
+            Video v(bag_path, 0, std::stop_token{});
+            EXPECT_EQ(v.width(), 16);
+            EXPECT_EQ(v.height(), 12);
+            EXPECT_EQ(v.sourceWidth(), 16);
+            EXPECT_EQ(v.sourceHeight(), 12);
+        }
+
+        ViMcapMonoReader reader(meta.vi_mcap, 0, 0, 0, false, std::stop_token{});
+        reader.seek(0.15);
+        VideoFrame f;
+        ASSERT_TRUE(reader.next(f, 0.15));
+        EXPECT_NEAR(f.timestamp, 0.20, 1e-6);
+
+        // Verify extractNativeViMcapFrames matches exact frame 1 & frame 2 by resolved header PTS
+        // even though header timestamps lead log timestamps by 200-250ms.
+        std::map<uint64_t, uint8_t> extracted_intensities;
+        extractNativeViMcapFrames(
+            bag_path, 0,
+            {
+                NativeFrameRequest{.user_id = 1, .timestamp = 0.10, .source_pts = static_cast<int64_t>(hdr_ts[1])},
+                NativeFrameRequest{.user_id = 2, .timestamp = 0.20, .source_pts = static_cast<int64_t>(hdr_ts[2])},
+            },
+            [&](uint64_t uid, const core::Tensor& rgb) {
+                ASSERT_TRUE(rgb.is_valid());
+                extracted_intensities[uid] = rgb.ptr<uint8_t>()[0];
+            });
+        EXPECT_EQ(extracted_intensities[1], intensities[1]);
+        EXPECT_EQ(extracted_intensities[2], intensities[2]);
+
+        std::error_code ec;
+        std::filesystem::remove(bag_path, ec);
+    }
+
+    TEST(RosbagReaderTest, RejectsZeroDeclaredBz2NonemptyOutputAndMcapUncompressedMismatch) {
+        // 1. ROS1 bag bz2 chunk declaring size == 0 with nonempty bzip2 stream must throw.
+        const auto bz_bag_path = std::filesystem::temp_directory_path() / "test_rosbag_bz2_zero_declared.bag";
+        {
+            std::vector<uint8_t> bag;
+            const std::string_view magic = "#ROSBAG V2.0\n";
+            bag.insert(bag.end(), magic.begin(), magic.end());
+            auto build_bh = [](uint64_t ipos, uint32_t ccnt, uint32_t chcnt) {
+                std::vector<uint8_t> h;
+                pushBagFieldU8(h, "op", 0x03);
+                pushBagFieldU64(h, "index_pos", ipos);
+                pushBagFieldU32(h, "conn_count", ccnt);
+                pushBagFieldU32(h, "chunk_count", chcnt);
+                std::vector<uint8_t> pad(64, 0x20);
+                std::vector<uint8_t> r;
+                pushBagRecord(r, h, pad);
+                return r;
+            };
+            const size_t bh_pos = bag.size();
+            const auto bh0 = build_bh(0, 0, 1);
+            bag.insert(bag.end(), bh0.begin(), bh0.end());
+
+            // Compress a nonempty 32-byte payload with bzip2, then claim size=0 in chunk header.
+            std::vector<uint8_t> plain(32, 0xAB);
+            unsigned int clen = 256;
+            std::vector<uint8_t> comp(clen);
+            ASSERT_EQ(BZ2_bzBuffToBuffCompress(
+                          reinterpret_cast<char*>(comp.data()), &clen,
+                          reinterpret_cast<char*>(plain.data()), static_cast<unsigned int>(plain.size()),
+                          1, 0, 0),
+                      BZ_OK);
+            comp.resize(clen);
+
+            const uint64_t chunk_pos = bag.size();
+            {
+                std::vector<uint8_t> ch;
+                pushBagFieldU8(ch, "op", 0x05);
+                pushBagFieldStr(ch, "compression", "bz2");
+                pushBagFieldU32(ch, "size", 0u); // illegally declares 0 uncompressed bytes
+                pushBagRecord(bag, ch, comp);
+            }
+            const uint64_t idx_pos = bag.size();
+            {
+                std::vector<uint8_t> cih;
+                pushBagFieldU8(cih, "op", 0x06);
+                pushBagFieldU32(cih, "ver", 1);
+                pushBagFieldU64(cih, "chunk_pos", chunk_pos);
+                pushBagFieldTime(cih, "start_time", 1'700'000'000'000'000'000ULL);
+                pushBagFieldTime(cih, "end_time", 1'700'000'000'000'000'000ULL);
+                pushBagFieldU32(cih, "count", 0);
+                pushBagRecord(bag, cih, {});
+            }
+            const auto bh1 = build_bh(idx_pos, 0, 1);
+            std::memcpy(bag.data() + bh_pos, bh1.data(), bh1.size());
+            std::ofstream out(lfs::core::native_fs::native_path(bz_bag_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+        }
+        const auto sum = io::readRosbagSummary(bz_bag_path);
+        EXPECT_THROW((void)io::buildRosbagChannelIndex(bz_bag_path, sum, 0), std::runtime_error);
+        std::error_code ec;
+        std::filesystem::remove(bz_bag_path, ec);
+
+        // 2. MCAP uncompressed random access must reject mismatched uncompressed_size != records_len.
+        const auto bad_mcap = std::filesystem::temp_directory_path() / "test_mcap_uncomp_mismatch.mcap";
+        {
+            std::vector<uint8_t> inner;
+            // Minimal valid MCAP message record (op=0x05, len=26, 22-byte header + 4-byte payload).
+            inner.push_back(0x05);
+            uint64_t mlen = 26;
+            const auto* ml = reinterpret_cast<const uint8_t*>(&mlen);
+            inner.insert(inner.end(), ml, ml + 8);
+            inner.resize(inner.size() + 26, 0);
+
+            std::vector<uint8_t> chunk_body;
+            auto app64 = [&](uint64_t v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                chunk_body.insert(chunk_body.end(), p, p + 8);
+            };
+            auto app32 = [&](uint32_t v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                chunk_body.insert(chunk_body.end(), p, p + 4);
+            };
+            app64(100);                                      // message_start_time
+            app64(100);                                      // message_end_time
+            app64(static_cast<uint64_t>(inner.size()) + 10); // mismatched uncompressed_size!
+            app32(0);                                        // uncompressed_crc
+            app32(0);                                        // compression string len == 0 (uncompressed)
+            app64(static_cast<uint64_t>(inner.size()));      // records_len
+            chunk_body.insert(chunk_body.end(), inner.begin(), inner.end());
+
+            std::vector<uint8_t> raw;
+            const std::array<uint8_t, 8> magic = {0x89, 'M', 'C', 'A', 'P', 0x30, '\r', '\n'};
+            raw.insert(raw.end(), magic.begin(), magic.end());
+            const uint64_t chunk_off = raw.size();
+            raw.push_back(0x06); // kOpChunk
+            const uint64_t clen64 = chunk_body.size();
+            const auto* cp = reinterpret_cast<const uint8_t*>(&clen64);
+            raw.insert(raw.end(), cp, cp + 8);
+            raw.insert(raw.end(), chunk_body.begin(), chunk_body.end());
+
+            std::ofstream out(lfs::core::native_fs::native_path(bad_mcap), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+
+            io::McapSummary msum;
+            io::McapChunkIndex ci;
+            ci.chunk_start_offset = chunk_off;
+            ci.chunk_length = 9 + chunk_body.size();
+            ci.compression = "";
+            ci.uncompressed_size = inner.size();
+            msum.chunks.push_back(ci);
+
+            io::McapRandomReader rdr(bad_mcap, msum);
+            std::vector<uint8_t> payload_out;
+            EXPECT_FALSE(rdr.readMessagePayload({100, 0, 0}, payload_out));
+
+            // 2b. Random access must ALSO reject zero indexed uncompressed_size for nonempty records
+            //     even when the chunk header's own uncompressed_size == records_len.
+            const auto zero_idx_mcap = std::filesystem::temp_directory_path() / "test_mcap_zero_idx_uncomp.mcap";
+            std::vector<uint8_t> valid_chunk_body;
+            auto app64v = [&](uint64_t v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                valid_chunk_body.insert(valid_chunk_body.end(), p, p + 8);
+            };
+            auto app32v = [&](uint32_t v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                valid_chunk_body.insert(valid_chunk_body.end(), p, p + 4);
+            };
+            app64v(100);
+            app64v(100);
+            app64v(static_cast<uint64_t>(inner.size())); // header matches records_len
+            app32v(0);
+            app32v(0);
+            app64v(static_cast<uint64_t>(inner.size()));
+            valid_chunk_body.insert(valid_chunk_body.end(), inner.begin(), inner.end());
+
+            std::vector<uint8_t> raw2;
+            raw2.insert(raw2.end(), magic.begin(), magic.end());
+            const uint64_t chunk_off2 = raw2.size();
+            raw2.push_back(0x06);
+            const uint64_t clen64_2 = valid_chunk_body.size();
+            const auto* cp2 = reinterpret_cast<const uint8_t*>(&clen64_2);
+            raw2.insert(raw2.end(), cp2, cp2 + 8);
+            raw2.insert(raw2.end(), valid_chunk_body.begin(), valid_chunk_body.end());
+            {
+                std::ofstream out2(lfs::core::native_fs::native_path(zero_idx_mcap),
+                                   std::ios::binary | std::ios::trunc);
+                out2.write(reinterpret_cast<const char*>(raw2.data()), static_cast<std::streamsize>(raw2.size()));
+            }
+            io::McapSummary msum_zero_idx;
+            io::McapChunkIndex ci_zero;
+            ci_zero.chunk_start_offset = chunk_off2;
+            ci_zero.chunk_length = 9 + valid_chunk_body.size();
+            ci_zero.compression = "";
+            ci_zero.uncompressed_size = 0; // illegally claims 0 uncompressed bytes for nonempty records!
+            msum_zero_idx.chunks.push_back(ci_zero);
+            io::McapRandomReader rdr_zero(zero_idx_mcap, msum_zero_idx);
+            EXPECT_FALSE(rdr_zero.readMessagePayload({100, 0, 0}, payload_out));
+            std::filesystem::remove(zero_idx_mcap, ec);
+        }
+        std::filesystem::remove(bad_mcap, ec);
+    }
+
+    TEST(RosbagReaderTest, StereoPairingPreservesSynchronizedPairsWhenHeaderTimestampsReorder) {
+        const auto bag_path = std::filesystem::temp_directory_path() / "test_rosbag_reordered_stereo.bag";
+        std::vector<uint8_t> bag;
+        const std::string_view magic = "#ROSBAG V2.0\n";
+        bag.insert(bag.end(), magic.begin(), magic.end());
+
+        auto build_bag_header = [](uint64_t index_pos, uint32_t conn_count, uint32_t chunk_count) {
+            std::vector<uint8_t> h;
+            pushBagFieldU8(h, "op", 0x03);
+            pushBagFieldU64(h, "index_pos", index_pos);
+            pushBagFieldU32(h, "conn_count", conn_count);
+            pushBagFieldU32(h, "chunk_count", chunk_count);
+            std::vector<uint8_t> pad(64, 0x20);
+            std::vector<uint8_t> r;
+            pushBagRecord(r, h, pad);
+            return r;
+        };
+        const size_t bh_pos = bag.size();
+        const auto bh0 = build_bag_header(0, 2, 1);
+        bag.insert(bag.end(), bh0.begin(), bh0.end());
+
+        auto make_conn = [](uint32_t id, const std::string& topic, const std::string& type) {
+            std::vector<uint8_t> h, d;
+            pushBagFieldU8(h, "op", 0x07);
+            pushBagFieldU32(h, "conn", id);
+            pushBagFieldStr(h, "topic", topic);
+            pushBagFieldStr(d, "topic", topic);
+            pushBagFieldStr(d, "type", type);
+            pushBagFieldStr(d, "md5sum", "00000000000000000000000000000000");
+            std::vector<uint8_t> r;
+            pushBagRecord(r, h, d);
+            return r;
+        };
+        auto make_png = [](uint8_t intensity) {
+            std::vector<uint8_t> out;
+            std::vector<uint8_t> rgb(16 * 12 * 3, intensity);
+            stbi_write_png_to_func(
+                [](void* ctx, void* data, int size) {
+                    auto* dst = static_cast<std::vector<uint8_t>*>(ctx);
+                    const auto* p = static_cast<const uint8_t*>(data);
+                    dst->insert(dst->end(), p, p + size);
+                },
+                &out, 16, 12, 3, rgb.data(), 16 * 3);
+            return out;
+        };
+
+        std::vector<uint8_t> chunk_raw;
+        for (const auto& rec : {make_conn(0, "/cam0/image_raw/compressed", "sensor_msgs/CompressedImage"),
+                                make_conn(1, "/cam1/image_raw/compressed", "sensor_msgs/CompressedImage")}) {
+            chunk_raw.insert(chunk_raw.end(), rec.begin(), rec.end());
+        }
+
+        // cam0 arrives with REORDERED header timestamps: entry 0 has t+100ms, entry 1 has t+0ms, entry 2 has t+200ms.
+        // cam1 arrives in chronological order:          entry 0 has t+0ms,   entry 1 has t+100ms, entry 2 has t+200ms.
+        const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+        const std::array<uint64_t, 3> cam0_hdr = {t0 + 100'000'000ULL, t0, t0 + 200'000'000ULL};
+        const std::array<uint64_t, 3> cam1_hdr = {t0, t0 + 100'000'000ULL, t0 + 200'000'000ULL};
+        const std::array<uint64_t, 3> log_ts = {t0 + 50'000'000ULL, t0 + 150'000'000ULL, t0 + 250'000'000ULL};
+        const std::array<uint8_t, 3> cam0_val = {110, 40, 210};
+        const std::array<uint8_t, 3> cam1_val = {40, 110, 210};
+        for (int i = 0; i < 3; ++i) {
+            for (int cam = 0; cam < 2; ++cam) {
+                const auto png = make_png(cam == 0 ? cam0_val[i] : cam1_val[i]);
+                std::vector<uint8_t> payload;
+                pushRos1Header(payload, static_cast<uint32_t>(i),
+                               cam == 0 ? cam0_hdr[i] : cam1_hdr[i],
+                               cam == 0 ? "cam0" : "cam1");
+                pushRos1String(payload, "png");
+                pushLe32(payload, static_cast<uint32_t>(png.size()));
+                payload.insert(payload.end(), png.begin(), png.end());
+                std::vector<uint8_t> mh;
+                pushBagFieldU8(mh, "op", 0x02);
+                pushBagFieldU32(mh, "conn", static_cast<uint32_t>(cam));
+                pushBagFieldTime(mh, "time", log_ts[i] + static_cast<uint64_t>(cam));
+                pushBagRecord(chunk_raw, mh, payload);
+            }
+        }
+        const uint64_t chunk_pos = bag.size();
+        {
+            std::vector<uint8_t> ch;
+            pushBagFieldU8(ch, "op", 0x05);
+            pushBagFieldStr(ch, "compression", "none");
+            pushBagFieldU32(ch, "size", static_cast<uint32_t>(chunk_raw.size()));
+            pushBagRecord(bag, ch, chunk_raw);
+        }
+        const uint64_t idx_pos = bag.size();
+        for (const auto& rec : {make_conn(0, "/cam0/image_raw/compressed", "sensor_msgs/CompressedImage"),
+                                make_conn(1, "/cam1/image_raw/compressed", "sensor_msgs/CompressedImage")}) {
+            bag.insert(bag.end(), rec.begin(), rec.end());
+        }
+        {
+            std::vector<uint8_t> cih, cid_data;
+            pushBagFieldU8(cih, "op", 0x06);
+            pushBagFieldU32(cih, "ver", 1);
+            pushBagFieldU64(cih, "chunk_pos", chunk_pos);
+            pushBagFieldTime(cih, "start_time", log_ts[0]);
+            pushBagFieldTime(cih, "end_time", log_ts[2] + 1);
+            pushBagFieldU32(cih, "count", 2);
+            pushLe32(cid_data, 0);
+            pushLe32(cid_data, 3);
+            pushLe32(cid_data, 1);
+            pushLe32(cid_data, 3);
+            pushBagRecord(bag, cih, cid_data);
+        }
+        const auto bh_patched = build_bag_header(idx_pos, 2, 1);
+        std::memcpy(bag.data() + bh_pos, bh_patched.data(), bh_patched.size());
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(bag_path), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bag.data()), static_cast<std::streamsize>(bag.size()));
+        }
+
+        const auto meta = readViMcapMetadata(bag_path);
+        ASSERT_NE(meta.vi_mcap, nullptr);
+        ASSERT_TRUE(meta.vi_mcap->isDualCamera());
+        ASSERT_EQ(meta.vi_mcap->pairs.size(), 3u);
+        // Pair 0 (t+0ms): cam0 entry 1 <-> cam1 entry 0
+        EXPECT_EQ(meta.vi_mcap->pairs[0].cam0_entry_idx, 1u);
+        EXPECT_EQ(meta.vi_mcap->pairs[0].cam1_entry_idx, 0u);
+        EXPECT_NEAR(meta.vi_mcap->pairs[0].timestamp_s, 0.0, 1e-6);
+        // Pair 1 (t+100ms): cam0 entry 0 <-> cam1 entry 1
+        EXPECT_EQ(meta.vi_mcap->pairs[1].cam0_entry_idx, 0u);
+        EXPECT_EQ(meta.vi_mcap->pairs[1].cam1_entry_idx, 1u);
+        EXPECT_NEAR(meta.vi_mcap->pairs[1].timestamp_s, 0.10, 1e-6);
+        // Pair 2 (t+200ms): cam0 entry 2 <-> cam1 entry 2
+        EXPECT_EQ(meta.vi_mcap->pairs[2].cam0_entry_idx, 2u);
+        EXPECT_EQ(meta.vi_mcap->pairs[2].cam1_entry_idx, 2u);
+        EXPECT_NEAR(meta.vi_mcap->pairs[2].timestamp_s, 0.20, 1e-6);
+
+        std::error_code ec;
+        std::filesystem::remove(bag_path, ec);
     }
 
 } // namespace lfs::slam

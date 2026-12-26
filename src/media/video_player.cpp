@@ -45,6 +45,14 @@ namespace lfs::io {
         constexpr size_t FRAME_QUEUE_SIZE = 16;
         constexpr int MAX_PREVIEW_HEIGHT = 720;
         constexpr int MAX_SW_DECODE_THREADS = 8;
+        constexpr int MAX_VIDEO_DIMENSION = 16384;
+        constexpr uint64_t MAX_FRAME_BUFFER_BYTES = 256ULL * 1024ULL * 1024ULL;
+
+        [[nodiscard]] bool validVideoDimensions(const int w, const int h, const size_t channels = 4) noexcept {
+            if (w <= 0 || h <= 0 || w > MAX_VIDEO_DIMENSION || h > MAX_VIDEO_DIMENSION)
+                return false;
+            return uint64_t(w) * uint64_t(h) * uint64_t(channels) <= MAX_FRAME_BUFFER_BYTES;
+        }
 
         [[nodiscard]] double monotonicSeconds() {
             return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -288,8 +296,15 @@ namespace lfs::io {
                 return false;
             }
 
-            src_width_ = codec_ctx_->width;
-            src_height_ = codec_ctx_->height;
+            const int init_src_w = codec_ctx_->width;
+            const int init_src_h = codec_ctx_->height;
+            src_width_.store(init_src_w, std::memory_order_release);
+            src_height_.store(init_src_h, std::memory_order_release);
+            if (!validVideoDimensions(init_src_w, init_src_h, 4)) {
+                setError("Invalid video dimensions: out of safe bounds");
+                close();
+                return false;
+            }
             fps_ = metadata.fps;
             time_base_ = av_q2d(stream->time_base);
             if (!std::isfinite(time_base_) || time_base_ <= 0.0)
@@ -300,15 +315,21 @@ namespace lfs::io {
                 1, static_cast<int64_t>(std::llround(1.0 / (fps_ * time_base_))));
             next_fallback_timestamp_ = stream_start_timestamp_;
 
-            if (src_height_ > MAX_PREVIEW_HEIGHT) {
-                const float scale = static_cast<float>(MAX_PREVIEW_HEIGHT) / src_height_;
-                width_ = static_cast<int>(src_width_ * scale) & ~1;
-                height_ = MAX_PREVIEW_HEIGHT;
-            } else {
-                width_ = src_width_;
-                height_ = src_height_;
+            int init_w = init_src_w;
+            int init_h = init_src_h;
+            if (init_src_h > MAX_PREVIEW_HEIGHT) {
+                const float scale = static_cast<float>(MAX_PREVIEW_HEIGHT) / init_src_h;
+                init_w = std::max(2, static_cast<int>(init_src_w * scale) & ~1);
+                init_h = MAX_PREVIEW_HEIGHT;
             }
-            frame_size_ = static_cast<size_t>(width_) * height_ * 3;
+            if (!validVideoDimensions(init_w, init_h, 4)) {
+                setError("Invalid preview frame dimensions: out of safe bounds");
+                close();
+                return false;
+            }
+            width_.store(init_w, std::memory_order_release);
+            height_.store(init_h, std::memory_order_release);
+            frame_size_ = static_cast<size_t>(init_w) * init_h * 3;
 
             total_frames_.store(metadata.total_frames);
             duration_.store(metadata.duration);
@@ -484,8 +505,13 @@ namespace lfs::io {
 
         void pauseAndRestorePreview() {
             pause();
-            if (current_raw_timestamp_ != AV_NOPTS_VALUE && display_width_ * display_height_ < width_ * height_)
+            const int target_w = width_.load(std::memory_order_acquire);
+            const int target_h = height_.load(std::memory_order_acquire);
+            if (current_raw_timestamp_ != AV_NOPTS_VALUE &&
+                static_cast<int64_t>(display_width_) * display_height_ <
+                    static_cast<int64_t>(target_w) * target_h) {
                 seekTimestamp(current_raw_timestamp_, true);
+            }
         }
 
         void togglePlayPause() {
@@ -602,7 +628,10 @@ namespace lfs::io {
             pending_step_ = PreviewStep::None;
             auto frame = std::move(frame_queue_.front());
             frame_queue_.pop();
-            if (frame.width * frame.height < width_ * height_) {
+            const int target_w = width_.load(std::memory_order_acquire);
+            const int target_h = height_.load(std::memory_order_acquire);
+            if (static_cast<int64_t>(frame.width) * frame.height <
+                static_cast<int64_t>(target_w) * target_h) {
                 lock.unlock();
                 seekTimestamp(frame.raw_timestamp, true);
                 return false;
@@ -704,8 +733,8 @@ namespace lfs::io {
 
         [[nodiscard]] int width() const { return display_width_; }
         [[nodiscard]] int height() const { return display_height_; }
-        [[nodiscard]] int sourceWidth() const { return src_width_; }
-        [[nodiscard]] int sourceHeight() const { return src_height_; }
+        [[nodiscard]] int sourceWidth() const { return src_width_.load(std::memory_order_acquire); }
+        [[nodiscard]] int sourceHeight() const { return src_height_.load(std::memory_order_acquire); }
         [[nodiscard]] int rotation() const { return rotation_; }
         [[nodiscard]] bool isHdr() const { return is_hdr_; }
         [[nodiscard]] bool isHdrConversionSupported() {
@@ -1050,10 +1079,15 @@ namespace lfs::io {
             if (skip_video_conversion_) {
                 decoded_frame_.data.clear();
                 decoded_frame_.channels = 3;
-                decoded_frame_.width = width_;
-                decoded_frame_.height = height_;
+                decoded_frame_.width = width_.load(std::memory_order_acquire);
+                decoded_frame_.height = height_.load(std::memory_order_acquire);
                 decoded_frame_.gpu_rotation = false;
                 return true;
+            }
+
+            if (!src_frame || !validVideoDimensions(src_frame->width, src_frame->height, 4)) {
+                setError("Decoded video frame dimensions exceed safe bounds");
+                return false;
             }
 
             if (using_hw_decode_ && frame_->format == AV_PIX_FMT_CUDA) {
@@ -1070,6 +1104,41 @@ namespace lfs::io {
                     return false;
                 }
                 src_frame = sw_frame_;
+                if (!validVideoDimensions(src_frame->width, src_frame->height, 4)) {
+                    setError("Transferred hardware video frame dimensions exceed safe bounds");
+                    return false;
+                }
+            }
+
+            if (src_frame->format == AV_PIX_FMT_NONE || !src_frame->data[0] || src_frame->linesize[0] == 0) {
+                setError("Decoded video frame has invalid pixel format or plane layout");
+                return false;
+            }
+
+            const int frame_w = src_frame->width;
+            const int frame_h = src_frame->height;
+            int cur_w = width_.load(std::memory_order_acquire);
+            int cur_h = height_.load(std::memory_order_acquire);
+            if (frame_w != src_width_.load(std::memory_order_acquire) ||
+                frame_h != src_height_.load(std::memory_order_acquire)) {
+                int next_w = frame_w;
+                int next_h = frame_h;
+                if (frame_h > MAX_PREVIEW_HEIGHT) {
+                    const float preview_scale = static_cast<float>(MAX_PREVIEW_HEIGHT) / frame_h;
+                    next_w = std::max(2, static_cast<int>(frame_w * preview_scale) & ~1);
+                    next_h = MAX_PREVIEW_HEIGHT;
+                }
+                if (!validVideoDimensions(next_w, next_h, 4)) {
+                    setError("Updated preview frame dimensions exceed safe bounds");
+                    return false;
+                }
+                src_width_.store(frame_w, std::memory_order_release);
+                src_height_.store(frame_h, std::memory_order_release);
+                width_.store(next_w, std::memory_order_release);
+                height_.store(next_h, std::memory_order_release);
+                cur_w = next_w;
+                cur_h = next_h;
+                frame_size_ = static_cast<size_t>(cur_w) * cur_h * 3;
             }
 
             // Decode from the original in both modes. During transport, limit
@@ -1077,12 +1146,12 @@ namespace lfs::io {
             // on an exact seek or pause.
             const int transport_long_edge = interactive_preview ? 640 : 960;
             const bool reduced = interactive_preview || (!preserve_timing && is_playing_);
-            const int longest = std::max(width_, height_);
+            const int longest = std::max(cur_w, cur_h);
             const double scale = reduced && longest > transport_long_edge
                                      ? static_cast<double>(transport_long_edge) / longest
                                      : 1.0;
-            const int output_width = std::max(1, static_cast<int>(width_ * scale));
-            const int output_height = std::max(1, static_cast<int>(height_ * scale));
+            const int output_width = std::max(1, static_cast<int>(cur_w * scale));
+            const int output_height = std::max(1, static_cast<int>(cur_h * scale));
             const auto [lut, default_full_range] = [this] {
                 std::lock_guard lock(lut_mutex_);
                 return std::pair(lut_, lut_full_range_);
@@ -1141,11 +1210,11 @@ namespace lfs::io {
                 }
             } else {
                 // Preserve conversion precision at native size without slowing capped previews.
-                const int sws_flags = src_width_ == output_width && src_height_ == output_height
+                const int sws_flags = frame_w == output_width && frame_h == output_height
                                           ? SWS_BILINEAR
                                           : SWS_FAST_BILINEAR;
                 sws_ctx_ = sws_getCachedContext(
-                    sws_ctx_, src_width_, src_height_,
+                    sws_ctx_, frame_w, frame_h,
                     static_cast<AVPixelFormat>(src_frame->format), output_width, output_height,
                     AV_PIX_FMT_RGB24, sws_flags, nullptr, nullptr, nullptr);
                 if (!sws_ctx_) {
@@ -1158,7 +1227,7 @@ namespace lfs::io {
                     return false;
                 }
                 decoded_frame_.data.resize(static_cast<size_t>(output_width) * output_height * 3);
-                if (scaleToPackedRgb24(sws_ctx_, src_frame->data, src_frame->linesize, src_height_,
+                if (scaleToPackedRgb24(sws_ctx_, src_frame->data, src_frame->linesize, frame_h,
                                        decoded_frame_.data.data(), output_width, output_height, rgb_scratch_) <= 0) {
                     setError("Video color conversion failed");
                     decoded_frame_.data.clear();
@@ -1186,10 +1255,10 @@ namespace lfs::io {
         bool using_hw_decode_ = false;
 
         int video_stream_idx_ = -1;
-        int src_width_ = 0;
-        int src_height_ = 0;
-        int width_ = 0;
-        int height_ = 0;
+        std::atomic<int> src_width_{0};
+        std::atomic<int> src_height_{0};
+        std::atomic<int> width_{0};
+        std::atomic<int> height_{0};
         double fps_ = 0;
         double time_base_ = 0;
         mutable std::atomic<double> duration_{0.0};

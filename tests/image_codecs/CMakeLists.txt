@@ -55,6 +55,7 @@ add_executable(lichtfeld_image_codec_tests
     ../test_heif_codecs.cpp
     ../test_exr_codecs.cpp
     ../test_exr_memory.cpp
+    ../test_color_profile.cpp
     ../test_image_codec_dependencies.cpp
     ../test_png_memory.cpp
     ../test_tiff_memory.cpp

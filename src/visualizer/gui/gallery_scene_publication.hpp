@@ -61,6 +61,7 @@ namespace lfs::vis::gui {
         bool created_directory = false;
         bool materialized_payload = false;
         bool shaders_omitted = false;
+        int sog_version = 3;
     };
 
     struct GalleryProjectExportRequest {
@@ -68,6 +69,7 @@ namespace lfs::vis::gui {
         std::filesystem::path destination;
         core::ExportFormat payload_format = core::ExportFormat::GALLERY_SOG;
         std::string expected_commit_uuid;
+        int sog_version = 3;
     };
 
     // Worker-only: owns a read-only document independently of the editor.

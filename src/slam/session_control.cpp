@@ -201,7 +201,7 @@ namespace lfs::slam {
             snapshot.depth_error = depth_failure;
     }
 
-    void SessionRunner::publish(Snapshot& snapshot, FrameTiming* timing) {
+    std::function<void()> SessionRunner::publishNoNotify(Snapshot& snapshot, FrameTiming* timing) {
         const auto began = Clock::now();
         std::unique_lock lock(mutex);
         snapshot.gravity_leveling = last_options.gravity_leveling;
@@ -233,10 +233,15 @@ namespace lfs::slam {
         }
         auto previous = std::move(latest);
         latest = std::move(next);
+        auto notify = on_update;
         lock.unlock();
         previous.reset();
-        if (on_update)
-            on_update();
+        return notify;
+    }
+
+    void SessionRunner::publish(Snapshot& snapshot, FrameTiming* timing) {
+        if (auto notify = publishNoNotify(snapshot, timing))
+            notify();
     }
 
     void SessionRunner::recordTiming(FrameTiming timing) {
@@ -417,8 +422,8 @@ namespace lfs::slam {
             throw std::invalid_argument("Unknown color matrix");
         io::video::validateVideoColorOptions(options.color);
         if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0 ||
-            options.final_sparse_ba_budget_seconds > 120)
-            throw std::invalid_argument("Final sparse BA budget must be 0-120 seconds");
+            options.final_sparse_ba_budget_seconds > 600)
+            throw std::invalid_argument("Final sparse BA budget must be 0-600 seconds");
         if (!std::isfinite(options.sparse_publish_interval) || options.sparse_publish_interval < 0)
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
@@ -468,6 +473,8 @@ namespace lfs::slam {
             impl_->consumed_surface_ns = 0;
             impl_->source_epoch_ns = 0;
             impl_->paused = false;
+            impl_->followed_submap_index.store(-1, std::memory_order_relaxed);
+            impl_->follow_change_seq.store(0, std::memory_order_relaxed);
             impl_->pause_started_ns = 0;
             impl_->source_pause_total_ns = 0;
             impl_->on_update = options.on_update;
@@ -514,6 +521,21 @@ namespace lfs::slam {
         impl_->condition.notify_all();
         if (on_update)
             on_update();
+    }
+    void Session::setFollowedSubmap(const int chunk_index) {
+        const int normalized = chunk_index < 0 ? -1 : chunk_index;
+        impl_->followed_submap_index.store(normalized, std::memory_order_relaxed);
+        impl_->follow_change_seq.fetch_add(1, std::memory_order_relaxed);
+        std::function<void(int)> handler;
+        {
+            std::lock_guard lock(impl_->follow_handler_mutex);
+            handler = impl_->completed_follow_handler;
+        }
+        if (handler)
+            handler(normalized);
+    }
+    int Session::followedSubmap() const noexcept {
+        return impl_->followed_submap_index.load(std::memory_order_relaxed);
     }
     void Session::stop() {
         if (impl_->worker.joinable()) {

@@ -1468,7 +1468,8 @@ namespace lfs::vis {
                                           VkPipeline& pipeline,
                                           VkDescriptorSetLayout extra_descriptor_layout = VK_NULL_HANDLE,
                                           bool depth_test = false,
-                                          bool has_depth_attachment = true) {
+                                          bool has_depth_attachment = true,
+                                          bool premultiplied_blend = false) {
             if (push_constant) {
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
@@ -1614,7 +1615,8 @@ namespace lfs::vis {
                 VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
             blend_attachment.blendEnable = enable_blend ? VK_TRUE : VK_FALSE;
-            blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            blend_attachment.srcColorBlendFactor =
+                premultiplied_blend ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
             blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
             blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1742,7 +1744,8 @@ namespace lfs::vis {
             scene_push.size = sizeof(ScenePush);
             return createPipeline(kScreenQuadVertSpv, kSceneFragSpv, "scene",
                                   scene_descriptor_layout, &scene_push, true, PipelineVertexLayout::ScreenQuad,
-                                  scene_pipeline_layout, scene_pipeline) &&
+                                  scene_pipeline_layout, scene_pipeline, VK_NULL_HANDLE, false, true,
+                                  /*premultiplied_blend=*/true) &&
                    createPipeline(kGridVertSpv, kGridFragSpv, "grid",
                                   grid_descriptor_layout, &grid_push, true, PipelineVertexLayout::PositionOnly,
                                   grid_pipeline_layout, grid_pipeline, VK_NULL_HANDLE, /*depth_test=*/true) &&
@@ -1786,7 +1789,11 @@ namespace lfs::vis {
                                true,
                                PipelineVertexLayout::ScreenQuad,
                                scene_spatial_pipeline_layout,
-                               scene_spatial_pipeline)) {
+                               scene_spatial_pipeline,
+                               VK_NULL_HANDLE,
+                               false,
+                               true,
+                               /*premultiplied_blend=*/true)) {
                 return true;
             }
             if (scene_spatial_pipeline != VK_NULL_HANDLE) {

@@ -6464,10 +6464,15 @@ namespace lfs::vis {
                                          0,
                                          static_cast<std::uint32_t>(writes.size()),
                                          writes.data());
+        // Internal Vulkan viewport/split-view compositing uses premultiplied alpha (mode 2) so
+        // bilinear filtering and spatial sharpening never mix empty backdrop pixels into edges;
+        // external PNG/video readback (OutputSlot::Preview) keeps straight alpha (mode 1).
+        const std::uint32_t transparent_mode =
+            !transparent_background ? 0u : (output_slot == OutputSlot::Preview ? 1u : 2u);
         ComposePushConstants push{
             .width = uniforms.image_width,
             .height = uniforms.image_height,
-            .transparent_background = transparent_background ? 1u : 0u,
+            .transparent_background = transparent_mode,
             .depth_view = depth_view ? 1u : 0u,
             .background = glm::vec4(background, 1.0f),
             .depth_min = depth_min,

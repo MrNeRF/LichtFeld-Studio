@@ -2659,7 +2659,8 @@ namespace lfs::vis {
     void InputController::zoomViewport(Viewport& target_viewport, const float delta,
                                        std::optional<glm::dvec2> cursor) {
         const auto view = views_.viewId(target_viewport);
-        if (!zoom_toward_cursor_enabled_ || !zoomTowardCursorApplies(view))
+        if (!(zoom_toward_cursor_enabled_ || UserPreferences::instance().zoomToCursor()) ||
+            !zoomTowardCursorApplies(view))
             cursor.reset();
         if (scaleOrthographicView(target_viewport, target_viewport.camera.zoomOrthographic(delta, 1.0f), cursor))
             return;
@@ -2678,7 +2679,8 @@ namespace lfs::vis {
     void InputController::zoomViewportBy(Viewport& target_viewport, const float factor,
                                          std::optional<glm::dvec2> cursor) {
         const auto view = views_.viewId(target_viewport);
-        if (!zoom_toward_cursor_enabled_ || !zoomTowardCursorApplies(view))
+        if (!(zoom_toward_cursor_enabled_ || UserPreferences::instance().zoomToCursor()) ||
+            !zoomTowardCursorApplies(view))
             cursor.reset();
         if (scaleOrthographicView(target_viewport, factor, cursor))
             return;

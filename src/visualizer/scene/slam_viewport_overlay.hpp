@@ -9,6 +9,7 @@
 #include "core/uuid.hpp"
 
 #include <glm/glm.hpp>
+#include <optional>
 #include <vector>
 
 namespace lfs::core {
@@ -58,6 +59,8 @@ namespace lfs::vis {
 
         // Stored in map coordinates, resolved to visualizer world coordinates when read.
         std::vector<std::vector<glm::vec3>> trajectory_segments;
+        // Optional per-segment RGB override (aligned with trajectory_segments) for clip/group coloring.
+        std::vector<std::optional<glm::vec3>> trajectory_segment_colors;
 
         // Landmark positions and ray targets are stored in map coordinates.
         std::vector<glm::vec3> active_landmarks;

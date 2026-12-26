@@ -190,6 +190,7 @@ add_library(lfs_io STATIC
         # Format implementations (load + save)
         capture_range.cpp
         formats/mcap_reader.cpp
+        formats/rosbag_reader.cpp
         formats/pcd.cpp
         formats/tersus_capture_io.cpp
         formats/ply.hpp
@@ -317,6 +318,8 @@ if(LFS_HAS_CUDA)
         video/cube_lut.cu
         nvcodec_image_loader.hpp
         nvcodec_image_loader.cpp
+        cuda/sog_pack.hpp
+        cuda/sog_pack.cu
         cuda/masked_image_fill.cu
         cuda/image_sharpen.cu
         pipelined_image_loader_cuda.cpp)
@@ -378,6 +381,8 @@ else()
     set(ARCHIVE_LIB ${ARCHIVE_LIBRARY})
 endif()
 
+find_package(BZip2 REQUIRED)
+
 # Link dependencies
 target_link_libraries(lfs_io
         PUBLIC
@@ -391,6 +396,7 @@ target_link_libraries(lfs_io
         ${WEBP_DECODE_LIB}     # WebP for SOG decompression
         ${WEBP_ENCODE_LIB}     # WebP for SOG/HTML export
         ${ARCHIVE_LIB}         # LibArchive for SOG bundle support
+        BZip2::BZip2           # bzip2 chunk decompression for ROS1 .bag
         ZLIB::ZLIB             # gzip/msgpack payloads inside NuRec USDZ, deflated SSOG members
         $<IF:$<TARGET_EXISTS:libdeflate::libdeflate_shared>,libdeflate::libdeflate_shared,libdeflate::libdeflate_static> # fast DEFLATE for RAD
         zstd::libzstd          # .licht project container chunk compression

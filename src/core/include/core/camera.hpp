@@ -308,6 +308,9 @@ namespace lfs::core {
         bool has_in_memory_mask() const;
         Tensor raw_mask_tensor() const;
         std::uint64_t mask_revision() const;
+        static std::uint64_t global_mask_revision() noexcept {
+            return _global_mask_revision.load(std::memory_order_acquire);
+        }
         bool has_mask() const;
         bool has_depth() const;
         bool has_normal() const;
@@ -457,6 +460,7 @@ namespace lfs::core {
         // takes precedence over _mask_path when set. Processed on first use.
         Tensor _in_memory_mask_raw;
         std::uint64_t _mask_revision = 0;
+        static inline std::atomic<std::uint64_t> _global_mask_revision{0};
         std::optional<Uuid> _mask_asset_uuid;
         std::shared_ptr<const void> _mask_asset_owner;
 

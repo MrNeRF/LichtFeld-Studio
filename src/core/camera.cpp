@@ -849,6 +849,7 @@ namespace lfs::core {
             }
             if (mask_changed) {
                 ++_mask_revision;
+                _global_mask_revision.fetch_add(1, std::memory_order_release);
                 _cached_mask = Tensor();
                 _mask_loaded = false;
                 _cached_primary_mask_stamp.reset();
@@ -977,6 +978,7 @@ namespace lfs::core {
         if (asset_uuid)
             _in_memory_mask_raw = Tensor();
         ++_mask_revision;
+        _global_mask_revision.fetch_add(1, std::memory_order_release);
         _cached_mask = Tensor();
         _mask_loaded = false;
         _cached_primary_mask_stamp.reset();
@@ -987,6 +989,7 @@ namespace lfs::core {
         const std::lock_guard lock(_mask_mutex);
         _extra_mask_paths = std::move(paths);
         ++_mask_revision;
+        _global_mask_revision.fetch_add(1, std::memory_order_release);
         _cached_mask = Tensor();
         _mask_loaded = false;
         _cached_primary_mask_stamp.reset();
@@ -1087,6 +1090,7 @@ namespace lfs::core {
         const std::lock_guard lock(_mask_mutex);
         _in_memory_mask_raw = std::move(mask);
         ++_mask_revision;
+        _global_mask_revision.fetch_add(1, std::memory_order_release);
         // Force reprocessing on the next load_and_get_mask call.
         _cached_mask = Tensor();
         _mask_loaded = false;

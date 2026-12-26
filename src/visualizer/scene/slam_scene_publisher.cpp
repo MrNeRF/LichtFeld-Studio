@@ -636,6 +636,25 @@ namespace lfs::vis {
             };
         }
 
+        glm::vec3 clipGroupPaletteColor(const size_t index) {
+            static constexpr std::array<glm::vec3, 10> kPalette{{
+                {0.220f, 0.741f, 0.973f}, // #38BDF8
+                {0.961f, 0.620f, 0.043f}, // #F59E0B
+                {0.204f, 0.827f, 0.600f}, // #34D399
+                {0.957f, 0.447f, 0.714f}, // #F472B6
+                {0.655f, 0.545f, 0.980f}, // #A78BFA
+                {0.984f, 0.443f, 0.522f}, // #FB7185
+                {0.980f, 0.800f, 0.082f}, // #FACC15
+                {0.176f, 0.831f, 0.749f}, // #2DD4BF
+                {0.984f, 0.573f, 0.235f}, // #FB923C
+                {0.506f, 0.549f, 0.973f}, // #818CF8
+            }};
+            return kPalette[index % kPalette.size()];
+        }
+
+        // Dedicated neutral slate color for ungrouped clips in ByGroup mode (never collides with Group 0..9).
+        constexpr glm::vec3 kUngroupedClipColor{0.580f, 0.620f, 0.678f}; // #949EAD
+
         void appendPosePositions(const std::vector<slam::CameraSample>& poses,
                                  size_t begin, std::vector<float>& positions,
                                  std::vector<float>& colors) {
@@ -811,6 +830,7 @@ namespace lfs::vis {
 
         SlamColorMode color_mode_ = SlamColorMode::LiveRgb;
         SlamCutawayMode cutaway_mode_ = SlamCutawayMode::Auto;
+        SlamCameraColorMode camera_color_mode_ = SlamCameraColorMode::Default;
         SlamVisualOptions visual_options_{};
         bool transient_ = false;
         bool display_visuals_applied_ = false;
@@ -917,6 +937,7 @@ namespace lfs::vis {
         std::vector<Publication> publications_;
         std::map<uint32_t, core::Uuid> camera_nodes_;
         std::map<uint32_t, core::Uuid> proposed_camera_nodes_;
+        std::map<uint32_t, uint32_t> proposed_camera_clip_indices_;
         uint64_t proposed_cameras_snapshot_rev_ = UINT64_MAX;
         bool started_ = false;
         bool finalized_ = false;
@@ -1229,6 +1250,49 @@ namespace lfs::vis {
             }
         }
 
+        // Returns -1 for Default (no override), -2 for reserved Ungrouped color in ByGroup mode,
+        // or >= 0 for a palette index.
+        [[nodiscard]] int colorBucketForClip(const uint32_t clip_index, const slam::Snapshot* latest) const {
+            if (camera_color_mode_ == SlamCameraColorMode::Default)
+                return -1;
+            if (camera_color_mode_ == SlamCameraColorMode::ByGroup) {
+                if (latest && clip_index < latest->clip_take_group_indices.size() &&
+                    latest->clip_take_group_indices[clip_index] >= 0) {
+                    return latest->clip_take_group_indices[clip_index];
+                }
+                return -2;
+            }
+            return static_cast<int>(clip_index);
+        }
+
+        [[nodiscard]] static std::optional<glm::vec3> colorForBucket(const int bucket) {
+            if (bucket == -1)
+                return std::nullopt;
+            if (bucket == -2)
+                return kUngroupedClipColor;
+            return clipGroupPaletteColor(static_cast<size_t>(bucket));
+        }
+
+        void applyProposedCameraStyles(core::Scene* scene, const slam::Snapshot* latest) {
+            if (!scene || proposed_camera_nodes_.empty())
+                return;
+            for (const auto& [cam_id, cam_uuid] : proposed_camera_nodes_) {
+                auto* cam_node = scene->getNodeByUuid(cam_uuid);
+                if (!cam_node || !cam_node->camera)
+                    continue;
+                const auto cit = proposed_camera_clip_indices_.find(cam_id);
+                const uint32_t clip_idx = cit != proposed_camera_clip_indices_.end() ? cit->second : 0u;
+                const auto col = colorForBucket(colorBucketForClip(clip_idx, latest));
+                if (col) {
+                    setCameraFrustumStyle(
+                        cam_node->camera,
+                        {.scale = 1.0f, .color = glm::vec4(*col, 1.0f), .always_visible = false});
+                } else {
+                    setCameraFrustumStyle(cam_node->camera, {});
+                }
+            }
+        }
+
         void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
             const auto* root = started_ && scene && scene == scene_ ? scene->getNodeByUuid(root_) : nullptr;
             if (!root || !visual_options_.show_overlays) {
@@ -1263,13 +1327,15 @@ namespace lfs::vis {
             };
             std::array<bool, 2> lens_visible{};
             const auto push_live_frustum = [&](const uint32_t cam_id, const unsigned lens_index) {
+                const auto* sample = find_live_sample(cam_id);
+                if (!sample)
+                    return;
                 auto it = camera_nodes_.find(cam_id);
                 if (it == camera_nodes_.end())
                     return;
                 SlamLiveOverlayData::LiveFrustum fr;
                 fr.camera_uuid = it->second;
                 lens_visible[lens_index] = resolveSlamFrustumPose(*scene, fr);
-                const auto* sample = find_live_sample(cam_id);
                 const auto resolved = resolveSlamSampleLens(sample, latest);
                 fr.lens_index = lens_index;
                 fr.model_type = resolved.model_type;
@@ -1294,26 +1360,33 @@ namespace lfs::vis {
                 const size_t total = trajectory_poses_.size();
                 const size_t step = std::max<size_t>(1, total / 900);
                 std::vector<glm::vec3> seg;
-                for (size_t i = 0; i < total; ++i) {
-                    const bool is_break = (i > 0 && trajectory_poses_[i].starts_segment);
-                    const bool keep = is_break || (i % step == 0) || (i + 1 == total);
-                    if (is_break && seg.size() >= 2) {
+                int seg_bucket = -1;
+                auto flush_seg = [&]() {
+                    if (seg.size() >= 2) {
                         overlay.trajectory_segments.push_back(std::move(seg));
-                        seg.clear();
-                    } else if (is_break) {
-                        seg.clear();
+                        overlay.trajectory_segment_colors.push_back(colorForBucket(seg_bucket));
                     }
+                    seg.clear();
+                };
+                for (size_t i = 0; i < total; ++i) {
+                    const int cur_bucket = colorBucketForClip(trajectory_poses_[i].source_video_index, latest);
+                    const bool color_changed = (i > 0 && cur_bucket != seg_bucket);
+                    const bool is_break = (i > 0 && trajectory_poses_[i].starts_segment) || color_changed;
+                    const bool keep = is_break || (i % step == 0) || (i + 1 == total);
+                    if (is_break)
+                        flush_seg();
                     if (!keep)
                         continue;
                     const auto& c = trajectory_poses_[i].center;
                     if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z))
                         continue;
                     const glm::vec3 v(c);
+                    if (seg.empty())
+                        seg_bucket = cur_bucket;
                     if (seg.empty() || glm::length(v - seg.back()) > 1e-4f)
                         seg.push_back(v);
                 }
-                if (seg.size() >= 2)
-                    overlay.trajectory_segments.push_back(std::move(seg));
+                flush_seg();
             }
 
             // 3. Active tracked 3D sparse SLAM landmarks visible across all live lenses + sighting rays.
@@ -1674,8 +1747,53 @@ namespace lfs::vis {
                 dense_attempt_revision_ = latest->revision;
 
             const auto s = latest;
-            if (!latest->points.is_valid() || latest->map_points == 0)
+            if (!latest->points.is_valid() || latest->map_points == 0) {
+                // If geometry was already published (e.g. a followed parallel submap) and an empty
+                // replacement snapshot arrives (fallback / reset), clear stale clouds & overlays.
+                if (started_ && scene == scene_) {
+                    std::optional<core::Scene::Transaction> clear_tx;
+                    if (transient_)
+                        clear_tx.emplace(*scene, true);
+                    if (auto* pts_node = scene->getNodeByUuid(points_); pts_node && pts_node->point_cloud) {
+                        pts_node->point_cloud->means = core::Tensor::empty({0, 3}, core::Device::CUDA);
+                        pts_node->point_cloud->colors = core::Tensor::empty({0, 3}, core::Device::CUDA);
+                        ++pts_node->point_cloud->render_cache_revision;
+                        pts_node->payload_diverged = true;
+                    }
+                    if (auto* traj_node = scene->getNodeByUuid(trajectory_); traj_node && traj_node->point_cloud) {
+                        traj_node->point_cloud->means = core::Tensor::empty({0, 3}, core::Device::CUDA);
+                        traj_node->point_cloud->colors = core::Tensor::empty({0, 3}, core::Device::CUDA);
+                        ++traj_node->point_cloud->render_cache_revision;
+                        traj_node->payload_diverged = true;
+                    }
+                    for (const auto& [cid, cuuid] : camera_nodes_) {
+                        (void)cid;
+                        if (const auto* cn = scene->getNodeByUuid(cuuid))
+                            scene->removeNodeById(cn->id);
+                    }
+                    camera_nodes_.clear();
+                    for (const auto& [cid, cuuid] : proposed_camera_nodes_) {
+                        (void)cid;
+                        if (const auto* cn = scene->getNodeByUuid(cuuid))
+                            scene->removeNodeById(cn->id);
+                    }
+                    proposed_camera_nodes_.clear();
+                    proposed_camera_clip_indices_.clear();
+                    cached_sparse_map_pts_.clear();
+                    cached_sparse_source_ = core::Tensor{};
+                    point_source_ = core::Tensor{};
+                    point_colors_source_ = core::Tensor{};
+                    trajectory_poses_.clear();
+                    trajectory_points_ = 0;
+                    trajectory_vertices_ = 0;
+                    displayed_bulk_.reset();
+                    clearSlamLiveOverlayData(this);
+                    scene->setPointCloudModified(true);
+                    scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
+                    return true;
+                }
                 return false;
+            }
 
             std::optional<core::Scene::Transaction> transient_tx;
             if (transient_)
@@ -2366,10 +2484,28 @@ namespace lfs::vis {
             const auto surface_finished_ns = steadyClockNs();
 
             std::vector<const slam::CameraSample*> poses;
+            std::unordered_set<uint32_t> active_live_ids;
             for (const auto& pose : latest->cameras) {
-                if (is_live(pose.id))
+                if (is_live(pose.id)) {
                     poses.push_back(&pose);
+                    active_live_ids.insert(pose.id);
+                }
             }
+            // Remove obsolete live camera nodes when a snapshot no longer carries a live pose
+            // (for example transitioning from a followed local submap to the unified merged map).
+            for (auto it = camera_nodes_.begin(); it != camera_nodes_.end();) {
+                if (!active_live_ids.contains(it->first)) {
+                    if (const auto* stale_node = scene->getNodeByUuid(it->second)) {
+                        scene->removeNodeById(stale_node->id);
+                        geometry_changed = true;
+                    }
+                    it = camera_nodes_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (active_live_ids.empty())
+                has_live_cam_map_ = false;
             for (const auto* sample : poses) {
                 const auto& pose = *sample;
                 core::SceneNode* camera_node = nullptr;
@@ -2597,6 +2733,7 @@ namespace lfs::vis {
                             scene->removeNode(stale->name);
                             geometry_changed = true;
                         }
+                        proposed_camera_clip_indices_.erase(it->first);
                         it = proposed_camera_nodes_.erase(it);
                     } else {
                         ++it;
@@ -2672,9 +2809,13 @@ namespace lfs::vis {
                         if (transient_)
                             cam_node->transient = true;
                         proposed_camera_nodes_[pose.id] = cam_node->uuid;
+                        proposed_camera_clip_indices_[pose.id] = pose.source_video_index;
                         geometry_changed = true;
-                    } else if (cam_node->camera && cam_node->camera->image_path() != img_path) {
-                        scene->setCameraImageSource(cam_node->id, img_path);
+                    } else {
+                        proposed_camera_clip_indices_[pose.id] = pose.source_video_index;
+                        if (cam_node->camera && cam_node->camera->image_path() != img_path) {
+                            scene->setCameraImageSource(cam_node->id, img_path);
+                        }
                     }
                     glm::mat4 world(1.0f);
                     for (int j = 0; j < 3; ++j) {
@@ -2684,6 +2825,7 @@ namespace lfs::vis {
                     }
                     scene->setNodeTransform(cam_node->id, world);
                 }
+                applyProposedCameraStyles(scene, latest.get());
                 proposed_cameras_snapshot_rev_ = latest->revision;
             }
 
@@ -2834,6 +2976,23 @@ namespace lfs::vis {
     bool SlamScenePublisher::ceilingCutawayActive() const { return impl_->ceiling_cut_active_; }
 
     SlamVisualOptions SlamScenePublisher::visualOptions() const { return impl_->visual_options_; }
+
+    SlamCameraColorMode SlamScenePublisher::cameraColorMode() const { return impl_->camera_color_mode_; }
+
+    void SlamScenePublisher::setCameraColorMode(SlamCameraColorMode mode) {
+        if (impl_->camera_color_mode_ == mode)
+            return;
+        impl_->camera_color_mode_ = mode;
+        auto* app_scene = python::get_application_scene();
+        auto* scene = app_scene ? app_scene : impl_->scene_;
+        if (impl_->started_ && scene && scene == impl_->scene_) {
+            impl_->applyProposedCameraStyles(scene, impl_->displayed_bulk_.get());
+            impl_->publishOverlaySnapshot(scene, impl_->displayed_bulk_.get());
+            scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
+            if (app_scene)
+                python::request_redraw();
+        }
+    }
 
     void SlamScenePublisher::setVisualOptions(const SlamVisualOptions& options) {
         const auto prev = impl_->visual_options_;
