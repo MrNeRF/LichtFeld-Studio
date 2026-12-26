@@ -5668,12 +5668,20 @@ TEST(SharedGpuService, ConcurrentWorkersShareOnePopSiftWithoutDuplication) {
     for (auto& t : threads)
         t.join();
 
-    const auto after = service.stats();
+    // The SIFT worker fulfills the result promises before accounting for the batch.
+    constexpr size_t expected_requests = kWorkers * 3;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto after = service.stats();
+    while (after.sift_requests_served - before.sift_requests_served < expected_requests &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        after = service.stats();
+    }
     EXPECT_GT(total_kps.load(), 100u);
     EXPECT_FALSE(any_float_retained.load());
     // All 4 concurrent workers + 12 extractions must allocate at most 1 PopSIFT context.
     EXPECT_LE(after.sift_instances_allocated - before.sift_instances_allocated, 1u);
-    EXPECT_GE(after.sift_requests_served - before.sift_requests_served, kWorkers * 3);
+    EXPECT_GE(after.sift_requests_served - before.sift_requests_served, expected_requests);
     EXPECT_LT(after.sift_batches_served - before.sift_batches_served,
               after.sift_requests_served - before.sift_requests_served);
 
