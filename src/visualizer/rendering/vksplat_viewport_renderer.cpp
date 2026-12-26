@@ -1731,6 +1731,38 @@ namespace lfs::vis {
         }
     };
 
+    struct VksplatViewportRenderer::SharedScratchGroupState {
+        static constexpr std::size_t kMaxSubmissions = 8;
+        std::size_t depth = 0;
+#if LFS_BUILD_TRAINER && LFS_HAS_CUDA
+        std::optional<RasterizerArenaRenderGuard> guard;
+#endif
+        std::uint64_t last_submitted_value = 0;
+        std::uint64_t arena_generation = 0;
+        std::uint64_t turn_id = 0;
+        bool backing_abandoned = false;
+        std::array<std::pair<VkSemaphore, std::uint64_t>, kMaxSubmissions> submitted_timings{};
+        std::size_t submitted_count = 0;
+
+        void recordTimingSubmission(const VkSemaphore semaphore,
+                                    const std::uint64_t value) noexcept {
+            if (semaphore == VK_NULL_HANDLE || value == 0) {
+                return;
+            }
+            if (submitted_count < kMaxSubmissions) {
+                submitted_timings[submitted_count++] = {semaphore, value};
+            } else {
+                submitted_timings[kMaxSubmissions - 1u] = {semaphore, value};
+            }
+        }
+
+        void recordSubmission(const VkSemaphore render_semaphore,
+                              const std::uint64_t completion_value) noexcept {
+            last_submitted_value = completion_value;
+            recordTimingSubmission(render_semaphore, completion_value);
+        }
+    };
+
     VksplatViewportRenderer::VksplatViewportRenderer() = default;
 
     bool VksplatViewportRenderer::hasLiveTrainerReleaseFence() const {
@@ -1788,38 +1820,6 @@ namespace lfs::vis {
 #endif
         return {};
     }
-
-    struct VksplatViewportRenderer::SharedScratchGroupState {
-        static constexpr std::size_t kMaxSubmissions = 8;
-        std::size_t depth = 0;
-#if LFS_BUILD_TRAINER && LFS_HAS_CUDA
-        std::optional<RasterizerArenaRenderGuard> guard;
-#endif
-        std::uint64_t last_submitted_value = 0;
-        std::uint64_t arena_generation = 0;
-        std::uint64_t turn_id = 0;
-        bool backing_abandoned = false;
-        std::array<std::pair<VkSemaphore, std::uint64_t>, kMaxSubmissions> submitted_timings{};
-        std::size_t submitted_count = 0;
-
-        void recordTimingSubmission(const VkSemaphore semaphore,
-                                    const std::uint64_t value) noexcept {
-            if (semaphore == VK_NULL_HANDLE || value == 0) {
-                return;
-            }
-            if (submitted_count < kMaxSubmissions) {
-                submitted_timings[submitted_count++] = {semaphore, value};
-            } else {
-                submitted_timings[kMaxSubmissions - 1u] = {semaphore, value};
-            }
-        }
-
-        void recordSubmission(const VkSemaphore render_semaphore,
-                              const std::uint64_t completion_value) noexcept {
-            last_submitted_value = completion_value;
-            recordTimingSubmission(render_semaphore, completion_value);
-        }
-    };
 
     VksplatViewportRenderer::ScopedSharedScratchGroup::ScopedSharedScratchGroup(
         VksplatViewportRenderer* const owner) noexcept
