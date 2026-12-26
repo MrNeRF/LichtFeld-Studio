@@ -10427,14 +10427,6 @@ namespace lfs::vis {
         };
     }
 
-    bool VksplatViewportRenderer::publishesFullExactDepth(
-        const lfs::rendering::ViewportRenderRequest& request,
-        const bool depth_capture_mode) {
-        return (depth_capture_mode || request.depth_view || request.normal_view ||
-                request.require_exact_depth) &&
-               request.exact_depth_sample_mask.empty();
-    }
-
     bool VksplatViewportRenderer::requiresTransformIndices(
         const lfs::rendering::GaussianSceneState& scene) {
         return selectionRequiresTransformIndices(scene);
