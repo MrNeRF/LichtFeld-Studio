@@ -332,13 +332,15 @@ class CaptureRailPanel(Panel):
         b("result_range", self._result_range)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
         b("fs_spatial", lambda: bool(st().frame_sel_spatial))
+        b("fs_overlap_only", lambda: bool(st().frame_sel_spatial and st().frame_sel_overlap_only))
         model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
                    lambda v: st().set_frame_sel_min_sharpness_pct(float(v)))
         b("fs_min_sharp_text", lambda: f"{int(round(st().frame_sel_min_sharpness_pct))} %")
         model.bind("fs_max_overlap_pct", lambda: st().frame_sel_max_overlap_pct,
                    lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
         b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
-        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5)
+        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5 and not (
+            st().frame_sel_spatial and st().frame_sel_overlap_only))
         model.bind("fs_export_fps_idx", lambda: float(st().frame_sel_export_fps_index()),
                    lambda v: st().set_frame_sel_export_fps_index(float(v)))
         b("fs_export_fps_text", self._export_fps_text)
@@ -438,6 +440,7 @@ class CaptureRailPanel(Panel):
             "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
+            "toggle_fs_overlap_only": lambda: st().toggle_frame_sel_overlap_only(),
             "train": lambda: st().train(choose_destination=True),
             "export_dataset": lambda: st().export_dataset(),
             "open_training_tab": lambda: st().open_training_tab(),

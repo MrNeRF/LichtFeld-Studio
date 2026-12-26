@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Sélection d'images du jeu",
     "fs_sharp_only": "Nettes uniquement",
     "fs_spatial": "Répartition spatiale",
+    "fs_overlap_only": "Chevauchement seul",
     "fs_min_sharpness": "Netteté",
     "fs_max_overlap": "Chevauchement max.",
     "fs_max_frames": "Images max.",

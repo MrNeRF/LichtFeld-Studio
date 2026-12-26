@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Wybór klatek zbioru",
     "fs_sharp_only": "Tylko ostre",
     "fs_spatial": "Rozkład przestrzenny",
+    "fs_overlap_only": "Tylko nakładanie",
     "fs_min_sharpness": "Ostrość",
     "fs_max_overlap": "Maks. nakładanie",
     "fs_max_frames": "Maks. klatek",

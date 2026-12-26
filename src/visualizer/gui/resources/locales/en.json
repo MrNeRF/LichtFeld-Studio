@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Dataset frame selection",
     "fs_sharp_only": "Sharp only",
     "fs_spatial": "Spatial spread",
+    "fs_overlap_only": "Overlap only",
     "fs_min_sharpness": "Sharpness",
     "fs_max_overlap": "Max overlap",
     "fs_max_frames": "Max frames",

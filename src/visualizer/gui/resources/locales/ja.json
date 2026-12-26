@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "データセットフレーム選択",
     "fs_sharp_only": "鮮明のみ",
     "fs_spatial": "空間分散",
+    "fs_overlap_only": "重複のみ",
     "fs_min_sharpness": "鮮明度",
     "fs_max_overlap": "最大重複",
     "fs_max_frames": "最大フレーム数",

@@ -6460,3 +6460,209 @@ TEST(SlamColmapExport, ReopenedExportFindsItsCameraMasks) {
         EXPECT_TRUE(lfs::io::discover_colmap_camera_masks(out).empty());
     }
 }
+
+TEST(SlamColmapExport, SpatialOverlapDoesNotTerminatePrematurelyOnSharperRedundantFrames) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory temporary("lfs-overlap-premature");
+    const auto fake_video = temporary.path / "synthetic_overlap_test.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(fake_video), std::ios::binary) << "x";
+    // Exercise both the dense scan path (<= 1024 frames) and the spatial-grid lazy heap path (> 1024 frames).
+    for (const size_t total_frames : {size_t(64), size_t(1200)}) {
+        Snapshot snap;
+        snap.lens_count = 1;
+        snap.image_width = 640;
+        snap.image_height = 480;
+        snap.fx = 500.0;
+        snap.fy = 500.0;
+        snap.cx = 320.0;
+        snap.cy = 240.0;
+        snap.source_video_path = fake_video;
+
+        // First half: very sharp cluster of redundant frames near x = 0 (high base_bonus ~6.0).
+        // Second half: slightly softer (still above min_sharpness_ratio) well-separated frames along x = 1..20m.
+        const size_t cluster_n = total_frames / 2;
+        const size_t path_n = total_frames - cluster_n;
+        const auto dummy_img = lfs::core::Tensor::full({8, 8, 3}, uint8_t(128), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        for (size_t i = 0; i < total_frames; ++i) {
+            CameraSample s;
+            s.id = static_cast<uint32_t>(i + 1);
+            s.timestamp = double(i) / 10.0;
+            s.is_slam_keyframe = true;
+            s.image_width = 640;
+            s.image_height = 480;
+            s.fx = 500.0;
+            s.fy = 500.0;
+            s.cx = 320.0;
+            s.cy = 240.0;
+            s.image_rgb = dummy_img;
+            s.rotation = glm::dmat3(1.0);
+            if (i < cluster_n) {
+                s.center = glm::dvec3(0.02 * (double(i % 5) / 5.0), 0.0, 0.0);
+                s.sharpness = 120.0f;
+            } else {
+                const size_t k = i - cluster_n;
+                s.center = glm::dvec3(1.0 + 19.0 * double(k) / double(std::max<size_t>(1, path_n - 1)), 0.0, 0.0);
+                s.sharpness = 92.0f;
+            }
+            snap.cameras.push_back(std::move(s));
+        }
+
+        DatasetFrameSelectionOptions opts;
+        opts.enabled = true;
+        opts.sharp_only = false;
+        opts.spatial_select = true;
+        opts.max_overlap_pct = 55.0f;
+        opts.target_max_frames = 0;
+        opts.target_export_fps = 2.0f;
+
+        const auto prop = proposeDatasetKeyframes(snap, opts);
+        // Must NOT prematurely break on the redundant sharper cluster; must cover the distant path!
+        EXPECT_GE(prop.proposed_keyframes, 8u) << "total_frames=" << total_frames;
+        double max_selected_x = 0.0;
+        for (const uint32_t id : prop.selected_camera_ids)
+            max_selected_x = std::max(max_selected_x, snap.cameras[id - 1].center.x);
+        EXPECT_GT(max_selected_x, 15.0) << "total_frames=" << total_frames;
+    }
+}
+
+TEST(SlamColmapExport, DualFisheye360InPlaceRotationScoresFullOverlap) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory temporary("lfs-overlap-360");
+    const auto fake_video = temporary.path / "synthetic_360_spin.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(fake_video), std::ios::binary) << "x";
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.fisheye = true;
+    snap.image_width = 640;
+    snap.image_height = 640;
+    snap.source_video_path = fake_video;
+    const auto dummy_img = lfs::core::Tensor::full({8, 8, 3}, uint8_t(128), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    // 20 exposure pairs standing at the exact same position while spinning 360 degrees in place,
+    // followed by 10 exposure pairs walking forward 20 meters.
+    uint32_t next_id = 1;
+    for (size_t p = 0; p < 30; ++p) {
+        const double yaw = (p < 20) ? (double(p) * std::numbers::pi / 10.0) : 0.0;
+        const double x = (p < 20) ? 0.0 : (2.0 * double(p - 19));
+        const double c = std::cos(yaw);
+        const double s = std::sin(yaw);
+        // Back-to-back lenses: lens 0 faces (+sin(yaw), 0, +cos(yaw)), lens 1 faces opposite (-sin, 0, -cos).
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const double sign = lens == 0 ? 1.0 : -1.0;
+            CameraSample cam;
+            cam.id = next_id++;
+            cam.pair_index = p;
+            cam.lens_index = lens;
+            cam.timestamp = double(p) * 0.5;
+            cam.is_slam_keyframe = true;
+            cam.image_width = 640;
+            cam.image_height = 640;
+            cam.colmap_model_id = 5; // OPENCV_FISHEYE
+            cam.colmap_width = 640;
+            cam.colmap_height = 640;
+            cam.colmap_params = {200.0, 200.0, 320.0, 320.0, 0.0, 0.0, 0.0, 0.0};
+            cam.image_rgb = dummy_img;
+            cam.sharpness = 100.0f;
+            cam.rotation = glm::dmat3(
+                glm::dvec3(sign * c, 0.0, -sign * s),
+                glm::dvec3(0.0, 1.0, 0.0),
+                glm::dvec3(sign * s, 0.0, sign * c));
+            cam.center = glm::dvec3(x + sign * 0.02 * s, 0.0, sign * 0.02 * c);
+            snap.cameras.push_back(std::move(cam));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = false;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 75.0f;
+    opts.target_max_frames = 0;
+    opts.target_export_fps = -1.0f; // Pure overlap-only mode
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    size_t stationary_selected_pairs = 0;
+    size_t moving_selected_pairs = 0;
+    std::unordered_set<uint64_t> seen_pairs;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        const auto& cam = snap.cameras[id - 1];
+        if (!seen_pairs.insert(cam.pair_index).second)
+            continue;
+        if (cam.pair_index < 20)
+            ++stationary_selected_pairs;
+        else
+            ++moving_selected_pairs;
+    }
+    // In-place 360 spin must collapse to a single pair (full spherical overlap), while forward motion is retained!
+    EXPECT_EQ(stationary_selected_pairs, 1u);
+    EXPECT_GE(moving_selected_pairs, 3u);
+}
+
+TEST(SlamColmapExport, OverlapOnlyModeScalesMonotonicallyWithoutFpsCap) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory temporary("lfs-overlap-only");
+    const auto fake_video = temporary.path / "synthetic_overlap_only.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(fake_video), std::ios::binary) << "x";
+    Snapshot snap;
+    snap.lens_count = 1;
+    snap.image_width = 640;
+    snap.image_height = 480;
+    snap.fx = 500.0;
+    snap.fy = 500.0;
+    snap.cx = 320.0;
+    snap.cy = 240.0;
+    snap.source_video_path = fake_video;
+    const auto dummy_img = lfs::core::Tensor::full({8, 8, 3}, uint8_t(128), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    // 4-second fast flyover (at 2 fps cap this would be capped at 8 frames!) moving 24 meters at 4m depth.
+    constexpr size_t kN = 120;
+    for (size_t i = 0; i < kN; ++i) {
+        CameraSample s;
+        s.id = static_cast<uint32_t>(i + 1);
+        s.timestamp = double(i) / 30.0;
+        s.is_slam_keyframe = true;
+        s.image_width = 640;
+        s.image_height = 480;
+        s.fx = 500.0;
+        s.fy = 500.0;
+        s.cx = 320.0;
+        s.cy = 240.0;
+        s.image_rgb = dummy_img;
+        s.sharpness = 100.0f;
+        s.rotation = glm::dmat3(1.0);
+        s.center = glm::dvec3(24.0 * double(i) / double(kN - 1), 0.0, 0.0);
+        snap.cameras.push_back(std::move(s));
+    }
+    // Populate 3D map points at depth z = 4.0m along the entire 24m wall.
+    std::vector<float> pts;
+    pts.reserve(200 * 3);
+    for (int i = 0; i < 200; ++i) {
+        pts.push_back(24.0f * float(i) / 199.0f);
+        pts.push_back(0.0f);
+        pts.push_back(4.0f);
+    }
+    snap.points = lfs::core::Tensor::from_vector(pts, {200, 3}, lfs::core::Device::CPU);
+
+    auto run_overlap_only = [&](float pct) {
+        DatasetFrameSelectionOptions opts;
+        opts.enabled = true;
+        opts.sharp_only = false;
+        opts.spatial_select = true;
+        opts.max_overlap_pct = pct;
+        opts.target_max_frames = 0;
+        opts.target_export_fps = -1.0f;
+        return proposeDatasetKeyframes(snap, opts);
+    };
+    const auto p30 = run_overlap_only(30.0f);
+    const auto p50 = run_overlap_only(50.0f);
+    const auto p70 = run_overlap_only(70.0f);
+    const auto p90 = run_overlap_only(90.0f);
+
+    EXPECT_EQ(p70.auto_target_frames, 0u);
+    EXPECT_LT(p30.proposed_keyframes, p50.proposed_keyframes);
+    EXPECT_LT(p50.proposed_keyframes, p70.proposed_keyframes);
+    EXPECT_LT(p70.proposed_keyframes, p90.proposed_keyframes);
+    // At 70% overlap (~1.3m spacing over 24m), overlap-only must exceed the 8-frame 2fps video cap!
+    EXPECT_GT(p70.proposed_keyframes, 12u);
+    EXPECT_GE(p90.proposed_keyframes, 20u);
+}

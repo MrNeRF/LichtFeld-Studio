@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "数据集帧选择",
     "fs_sharp_only": "仅清晰帧",
     "fs_spatial": "空间分布",
+    "fs_overlap_only": "仅按重叠",
     "fs_min_sharpness": "清晰度",
     "fs_max_overlap": "最大重叠",
     "fs_max_frames": "最大帧数",

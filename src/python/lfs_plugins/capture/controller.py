@@ -353,6 +353,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_sel_sharp_only: bool = True
         self.frame_sel_min_sharpness_pct: float = 80.0
         self.frame_sel_spatial: bool = True
+        self.frame_sel_overlap_only: bool = False
         self.frame_sel_max_overlap_pct: float = 70.0
         self.frame_sel_max_frames: int = 0
         self.frame_sel_export_fps: float = 2.0
@@ -2578,6 +2579,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             or self.frame_sel_max_frames > 0
             or self.frame_sel_export_fps > 0.0
         )
+        overlap_only = bool(self.frame_sel_spatial and self.frame_sel_overlap_only and self.frame_sel_max_frames == 0)
         return {
             "enabled": enabled,
             "sharp_only": bool(self.frame_sel_sharp_only),
@@ -2585,7 +2587,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "spatial_select": bool(self.frame_sel_spatial),
             "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
             "target_max_frames": int(max(0, self.frame_sel_max_frames)),
-            "target_export_fps": float(max(0.0, self.frame_sel_export_fps)),
+            "target_export_fps": -1.0 if overlap_only else float(max(0.0, self.frame_sel_export_fps)),
         }
 
     def frame_sel_export_fps_index(self) -> int:
@@ -2640,6 +2642,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def toggle_frame_sel_spatial(self) -> None:
         self.frame_sel_spatial = not self.frame_sel_spatial
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def toggle_frame_sel_overlap_only(self) -> None:
+        self.frame_sel_overlap_only = not self.frame_sel_overlap_only
+        if self.frame_sel_overlap_only:
+            self.frame_sel_spatial = True
+            self.frame_sel_max_frames = 0
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 

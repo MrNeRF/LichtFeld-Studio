@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Datensatz-Bildauswahl",
     "fs_sharp_only": "Nur scharf",
     "fs_spatial": "Räumliche Verteilung",
+    "fs_overlap_only": "Nur Überlappung",
     "fs_min_sharpness": "Schärfe",
     "fs_max_overlap": "Max. Überlappung",
     "fs_max_frames": "Max. Bilder",

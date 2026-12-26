@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Selezione fotogrammi dataset",
     "fs_sharp_only": "Solo nitidi",
     "fs_spatial": "Distribuzione spaziale",
+    "fs_overlap_only": "Solo sovrapposizione",
     "fs_min_sharpness": "Nitidezza",
     "fs_max_overlap": "Sovrapposizione max",
     "fs_max_frames": "Fotogrammi max",

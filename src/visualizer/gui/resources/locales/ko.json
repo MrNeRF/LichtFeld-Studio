@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "데이터셋 프레임 선택",
     "fs_sharp_only": "선명한 프레임만",
     "fs_spatial": "공간 분포",
+    "fs_overlap_only": "중첩 전용",
     "fs_min_sharpness": "선명도",
     "fs_max_overlap": "최대 중첩",
     "fs_max_frames": "최대 프레임",

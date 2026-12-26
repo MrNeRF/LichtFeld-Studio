@@ -1435,9 +1435,56 @@ namespace lfs::slam {
             }
         }
 
+        float estimateMedianSceneDepth(const core::Tensor& points,
+                                       const std::vector<SpatialCameraSnapshot>& cameras) {
+            if (!points.is_valid() || points.device() != core::Device::CPU ||
+                points.dtype() != core::DataType::Float32 || points.ndim() != 2 ||
+                points.shape()[1] != 3 || points.shape()[0] < 16) {
+                return 0.0f;
+            }
+            std::vector<glm::vec3> cam_centers;
+            cam_centers.reserve(64);
+            const size_t n_cams = cameras.size();
+            const size_t cam_stride = std::max<size_t>(1, n_cams / 64);
+            for (size_t i = 0; i < n_cams && cam_centers.size() < 64; i += cam_stride) {
+                if (cameras[i].pose_valid)
+                    cam_centers.push_back(cameras[i].center);
+            }
+            if (cam_centers.empty())
+                return 0.0f;
+
+            const auto* pts = points.ptr<float>();
+            const size_t n_pts = points.shape()[0];
+            const size_t pt_stride = std::max<size_t>(1, n_pts / 512);
+            std::vector<float> nearest_dists;
+            nearest_dists.reserve(512);
+            for (size_t i = 0; i < n_pts && nearest_dists.size() < 512; i += pt_stride) {
+                const glm::vec3 p(pts[i * 3 + 0], pts[i * 3 + 1], pts[i * 3 + 2]);
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    continue;
+                float best_d2 = std::numeric_limits<float>::infinity();
+                for (const auto& c : cam_centers) {
+                    const glm::vec3 d = p - c;
+                    const float d2 = glm::dot(d, d);
+                    if (d2 < best_d2)
+                        best_d2 = d2;
+                }
+                if (std::isfinite(best_d2) && best_d2 > 1e-8f)
+                    nearest_dists.push_back(std::sqrt(best_d2));
+            }
+            if (nearest_dists.size() < 8)
+                return 0.0f;
+            const size_t mid = nearest_dists.size() / 2;
+            std::nth_element(nearest_dists.begin(), nearest_dists.begin() + static_cast<std::ptrdiff_t>(mid),
+                             nearest_dists.end());
+            return nearest_dists[mid];
+        }
+
         float estimateSampleFovRad(const Snapshot& state, const CameraSample& sample) {
-            if (state.lens_count >= 2 && !sample.depth_rectified)
-                return 2.2f;
+            if (sample.colmap_model_id == static_cast<int>(core::CameraModelType::EQUIRECTANGULAR))
+                return std::numbers::pi_v<float>;
+            if (state.lens_count >= 2 && !sample.depth_rectified && state.fisheye)
+                return std::numbers::pi_v<float>;
             const int w = sample.image_width > 0 ? sample.image_width
                                                  : (sample.colmap_width > 0 ? sample.colmap_width : state.image_width);
             double fx = sample.fx > 0.0 ? sample.fx : state.fx;
@@ -1448,6 +1495,8 @@ namespace lfs::slam {
                 if (std::isfinite(fov))
                     return static_cast<float>(std::clamp(fov, 0.45, 2.4));
             }
+            if (state.lens_count >= 2 && !sample.depth_rectified)
+                return 2.2f;
             return 1.1f;
         }
 
@@ -1776,8 +1825,7 @@ namespace lfs::slam {
             const float jump_cap = 5.0f * std::max(*mid, 1e-5f);
 
             struct Visit {
-                glm::vec3 center;
-                glm::vec3 forward;
+                SpatialCameraSnapshot snap;
                 double arc;
             };
             using GridCell = core::camera_selection::CameraSelectionGridCell;
@@ -1798,8 +1846,9 @@ namespace lfs::slam {
                                 continue;
                             for (const auto& visit : it->second) {
                                 if (arc - visit.arc >= min_arc_separation &&
-                                    glm::distance(visit.center, camera.center) < radius &&
-                                    glm::dot(visit.forward, camera.forward) >= kSimilarDirectionCos)
+                                    glm::distance(visit.snap.center, camera.center) < radius &&
+                                    core::camera_selection::camera_selection_direction_cos(visit.snap, camera) >=
+                                        kSimilarDirectionCos)
                                     return true;
                             }
                         }
@@ -1809,7 +1858,7 @@ namespace lfs::slam {
             double arc = 0.0;
             double covered = 0.0;
             double last_visit_arc = -std::numeric_limits<double>::infinity();
-            glm::vec3 last_visit_forward(0.0f);
+            SpatialCameraSnapshot last_snap{true, glm::vec3(0.0f), glm::vec3(0.0f), 0.0f};
             for (size_t i = 0; i < cameras.size(); ++i) {
                 if (!cameras[i].pose_valid)
                     continue;
@@ -1821,10 +1870,10 @@ namespace lfs::slam {
                     covered += double(step);
                 // Thin the record so long pauses do not pile up in one cell.
                 if (arc - last_visit_arc >= 0.25 * double(radius) ||
-                    glm::dot(last_visit_forward, cameras[i].forward) < 0.97f) {
-                    grid[cell_for(cameras[i].center)].push_back({cameras[i].center, cameras[i].forward, arc});
+                    core::camera_selection::camera_selection_direction_cos(last_snap, cameras[i]) < 0.97f) {
+                    grid[cell_for(cameras[i].center)].push_back({cameras[i], arc});
                     last_visit_arc = arc;
-                    last_visit_forward = cameras[i].forward;
+                    last_snap = cameras[i];
                 }
             }
             return covered > 0.0 ? std::min(path_length, static_cast<float>(covered)) : path_length;
@@ -1985,12 +2034,16 @@ namespace lfs::slam {
         }
         const bool has_video_source = !state.source_video_path.empty() || !state.source_video_paths.empty();
         const bool is_video_capture = has_video_source && tracked_duration_sec > 0.5;
+        const bool overlap_only_requested =
+            options.spatial_select && options.target_max_frames == 0 &&
+            (options.target_export_fps < 0.0f ||
+             (options.target_export_fps == 0.0f && options.default_export_fps <= 0.0f));
         const bool explicit_fps = std::isfinite(options.target_export_fps) && options.target_export_fps > 0.0f;
         const float export_fps = explicit_fps
                                      ? std::clamp(options.target_export_fps, 0.1f, 30.0f)
                                      : std::clamp(options.default_export_fps, 0.1f, 30.0f);
         size_t auto_target = 0;
-        if (is_video_capture && units.size() > 2) {
+        if (!overlap_only_requested && is_video_capture && units.size() > 2) {
             const double raw_count = std::max(2.0, std::round(tracked_duration_sec * double(export_fps)));
             auto_target = std::clamp<size_t>(
                 static_cast<size_t>(raw_count),
@@ -2183,12 +2236,42 @@ namespace lfs::slam {
             }
             if (matrixFinite(rep->rotation) && vectorFinite(rep->center)) {
                 u.spatial.pose_valid = true;
-                u.spatial.center = glm::vec3(rep->center);
+                // Use the rig centroid across valid lenses so rotating a multi-lens rig in place
+                // does not create spurious lens-offset translation.
+                glm::dvec3 center_sum(0.0);
+                size_t valid_centers = 0;
+                std::vector<glm::dvec3> lens_fwds;
+                lens_fwds.reserve(u.samples.size());
+                for (const auto* s : u.samples) {
+                    if (matrixFinite(s->rotation) && vectorFinite(s->center)) {
+                        center_sum += s->center;
+                        ++valid_centers;
+                        const glm::dvec3 f = s->rotation[2];
+                        const double fl = glm::length(f);
+                        if (std::isfinite(fl) && fl > 1e-9)
+                            lens_fwds.push_back(f / fl);
+                    }
+                }
+                u.spatial.center = valid_centers > 0
+                                       ? glm::vec3(center_sum / double(valid_centers))
+                                       : glm::vec3(rep->center);
                 glm::dvec3 fwd = rep->rotation[2]; // +Z optical forward in world coordinates
                 const double flen = glm::length(fwd);
                 u.spatial.forward =
                     (std::isfinite(flen) && flen > 1e-9) ? glm::vec3(fwd / flen) : glm::vec3(0.0f, 0.0f, 1.0f);
-                u.spatial.fov = estimateSampleFovRad(state, *rep);
+                // Detect full-sphere 360 rigs (back-to-back dual-fisheye, 6-face cubemap rigs, etc.)
+                // via opposing lens viewing directions so in-place yaw scores full angular overlap.
+                bool omnidirectional_rig = false;
+                for (size_t a = 0; a < lens_fwds.size() && !omnidirectional_rig; ++a) {
+                    for (size_t b = a + 1; b < lens_fwds.size(); ++b) {
+                        if (glm::dot(lens_fwds[a], lens_fwds[b]) < -0.5) {
+                            omnidirectional_rig = true;
+                            break;
+                        }
+                    }
+                }
+                u.spatial.fov = omnidirectional_rig ? std::numbers::pi_v<float>
+                                                    : estimateSampleFovRad(state, *rep);
             }
         }
 
@@ -2427,9 +2510,14 @@ namespace lfs::slam {
         std::vector<size_t> selected_unit_indices;
         const size_t sharp_count = sharp_unit_indices.size();
         const bool explicit_target = options.target_max_frames > 0;
-        const size_t desired_budget = explicit_target
-                                          ? std::clamp<size_t>(options.target_max_frames, std::min<size_t>(sharp_count, 2), sharp_count)
-                                          : (auto_target > 0 ? std::clamp<size_t>(auto_target, std::min<size_t>(sharp_count, 2), sharp_count) : 0);
+        const bool overlap_only_mode = overlap_only_requested && sharp_count > 2;
+        const size_t desired_budget =
+            explicit_target
+                ? std::clamp<size_t>(options.target_max_frames, std::min<size_t>(sharp_count, 2), sharp_count)
+                : (overlap_only_mode
+                       ? sharp_count
+                       : (auto_target > 0 ? std::clamp<size_t>(auto_target, std::min<size_t>(sharp_count, 2), sharp_count)
+                                          : 0));
 
         if (desired_budget > 0 && sharp_count > 2) {
             if (options.spatial_select) {
@@ -2443,20 +2531,41 @@ namespace lfs::slam {
                 }
                 float scene_radius = 1.0f;
                 const float path_len = computeTrajectoryPathLength(all_spatial, all_starts, scene_radius);
-                // Scale ref_spacing by 0.55 so target spacing lands comfortably below the 70% Auto overlap
-                // cutoff (~40%) while stationary pauses (~100%) still terminate immediately. Space the
-                // budget over ground covered, not distance travelled: spreading it over N laps of the same
-                // route would make every lap after the first look redundant and leave the budget unfilled.
-                const float budget = std::max<float>(float(desired_budget), 1.0f);
-                const float covered_len = computeCoveredPathLength(
-                    all_spatial, all_starts, path_len, 1.5f * 0.55f * path_len / budget);
-                const float min_spacing_ratio = std::min(0.004f, 0.5f / budget);
-                const float ref_spacing = std::max({
-                    0.55f * covered_len / budget,
-                    scene_radius * min_spacing_ratio,
-                    1e-5f,
-                });
-                const float cutoff_dist = 6.0f * ref_spacing;
+                const float auto_stop_overlap = std::clamp(options.max_overlap_pct, 1.0f, 100.0f);
+                float ref_spacing = 1e-5f;
+                if (overlap_only_mode) {
+                    // Pure geometric overlap-driven mode (FPS-invariant, no FPS cap): derive baseline
+                    // scale from median camera-to-scene depth so 1.5 * ref_spacing ≈ 0.5 * depth
+                    // (80% overlap -> ~0.25*D, 70% -> ~0.33*D, 50% -> ~0.50*D, 30% -> ~0.76*D).
+                    const float median_depth = estimateMedianSceneDepth(state.points, all_spatial);
+                    if (median_depth > 1e-4f) {
+                        ref_spacing = std::max(median_depth / 3.0f, 1e-4f);
+                    } else {
+                        const float covered_len =
+                            computeCoveredPathLength(all_spatial, all_starts, path_len, std::max(0.05f * scene_radius, 1e-4f));
+                        ref_spacing = std::max({0.18f * scene_radius, 0.02f * covered_len, 1e-5f});
+                    }
+                } else {
+                    // Scale ref_spacing by 0.55 so target spacing lands comfortably below the 70% Auto overlap
+                    // cutoff (~40%) while stationary pauses (~100%) still terminate immediately. Space the
+                    // budget over ground covered, not distance travelled: spreading it over N laps of the same
+                    // route would make every lap after the first look redundant and leave the budget unfilled.
+                    const float budget = std::max<float>(float(desired_budget), 1.0f);
+                    const float covered_len = computeCoveredPathLength(
+                        all_spatial, all_starts, path_len, 1.5f * 0.55f * path_len / budget);
+                    const float min_spacing_ratio = std::min(0.004f, 0.5f / budget);
+                    ref_spacing = std::max({
+                        0.55f * covered_len / budget,
+                        scene_radius * min_spacing_ratio,
+                        1e-5f,
+                    });
+                }
+                const float overlap_reach =
+                    auto_stop_overlap < 99.9f
+                        ? 1.5f * ref_spacing *
+                              std::sqrt(std::max(0.0f, 100.0f / std::max(auto_stop_overlap, 1.0f) - 1.0f)) * 1.05f
+                        : 0.0f;
+                const float cutoff_dist = std::max(6.0f * ref_spacing, overlap_reach);
                 const float cutoff_dist_sq = cutoff_dist * cutoff_dist;
 
                 std::vector<SpatialCameraSnapshot> cams;
@@ -2483,7 +2592,6 @@ namespace lfs::slam {
                 std::vector<float> max_ov(sharp_count, 0.0f);
                 std::vector<size_t> budgeted;
                 budgeted.reserve(desired_budget);
-                const float auto_stop_overlap = std::clamp(options.max_overlap_pct, 1.0f, 100.0f);
 
                 if (sharp_count > 1024) {
                     // Spatial hash grid + lazy min-heap keeps live scrubbing < 15 ms on 20k+ frame captures.
@@ -2553,8 +2661,15 @@ namespace lfs::slam {
                         const float cur_cost = max_ov[j] - base_bonus[j];
                         if (top.cost + 1e-5f < cur_cost)
                             continue;
-                        if (!explicit_target && budgeted.size() >= 2 && max_ov[j] >= auto_stop_overlap)
-                            break;
+                        if (!explicit_target && budgeted.size() >= 2) {
+                            // Since base_bonus >= 0, top.cost >= auto_stop_overlap guarantees every
+                            // remaining entry also has max_ov >= auto_stop_overlap. Otherwise skip
+                            // ineligible sharper frames so valid lower-overlap candidates are still visited.
+                            if (top.cost >= auto_stop_overlap)
+                                break;
+                            if (max_ov[j] >= auto_stop_overlap)
+                                continue;
+                        }
                         add_choice_fast(j);
                     }
                 } else {
@@ -2585,8 +2700,11 @@ namespace lfs::slam {
                     while (budgeted.size() < desired_budget) {
                         size_t best_j = sharp_count;
                         float best_cost = std::numeric_limits<float>::infinity();
+                        const bool enforce_overlap = !explicit_target && budgeted.size() >= 2;
                         for (size_t j = 0; j < sharp_count; ++j) {
                             if (chosen[j])
+                                continue;
+                            if (enforce_overlap && max_ov[j] >= auto_stop_overlap)
                                 continue;
                             const float cost = max_ov[j] - base_bonus[j];
                             if (cost < best_cost) {
@@ -2595,10 +2713,6 @@ namespace lfs::slam {
                             }
                         }
                         if (best_j == sharp_count)
-                            break;
-                        // In Auto or explicit-FPS mode (no explicit hard count), stop adding redundant frames once every
-                        // remaining view already exceeds the user's max_overlap_pct threshold.
-                        if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
                             break;
                         add_choice(best_j);
                     }

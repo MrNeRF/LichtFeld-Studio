@@ -300,6 +300,7 @@
           <div class="cs-chips">
             <span id="cs-fs-sharp" class="cs-chip" data-class-is-on="fs_sharp_only" data-event-click="toggle_fs_sharp">@tr:capture.fs_sharp_only</span>
             <span id="cs-fs-spatial" class="cs-chip" data-class-is-on="fs_spatial" data-event-click="toggle_fs_spatial">@tr:capture.fs_spatial</span>
+            <span id="cs-fs-overlap-only" class="cs-chip" data-if="fs_spatial" data-class-is-on="fs_overlap_only" data-event-click="toggle_fs_overlap_only">@tr:capture.fs_overlap_only</span>
           </div>
           <div class="cs-stage-slider" data-if="fs_sharp_only">
             <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-min-sharp">@tr:capture.fs_min_sharpness</label><span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span></div>

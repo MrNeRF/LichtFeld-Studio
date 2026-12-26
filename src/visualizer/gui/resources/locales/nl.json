@@ -4766,6 +4766,7 @@
     "dataset_frames_label": "Dataset-frameselectie",
     "fs_sharp_only": "Alleen scherp",
     "fs_spatial": "Ruimtelijke spreiding",
+    "fs_overlap_only": "Alleen overlap",
     "fs_min_sharpness": "Scherpte",
     "fs_max_overlap": "Max. overlap",
     "fs_max_frames": "Max. frames",
