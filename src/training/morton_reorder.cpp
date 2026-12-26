@@ -38,7 +38,7 @@ namespace lfs::training::morton {
         [[nodiscard]] Tensor scratch_elements(const IdleArenaScratch& scratch, const std::size_t count, const DataType dtype) {
             const std::size_t size = core::dtype_size(dtype);
             const Tensor bytes = scratch.view(count * size);
-            return size == 1 ? bytes.view_as(dtype) : bytes.reshape({count, size}).view_as(dtype);
+            return size == 1 ? bytes.view_as(dtype) : bytes.reshape(core::TensorShape({count, size})).view_as(dtype);
         }
 
         // The start of the scratch viewed with the shape and type of `like`. A permute through it ends on the scratch
