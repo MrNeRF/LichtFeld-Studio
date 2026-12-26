@@ -301,7 +301,7 @@ namespace lfs::slam {
         const std::filesystem::path scan_dir = parent.empty() ? std::filesystem::path(".") : parent;
         if (!core::native_fs::is_directory(scan_dir, ec))
             return std::nullopt;
-        for (const auto& entry : std::filesystem::directory_iterator(core::native_fs::native_path(scan_dir), ec)) {
+        for (const auto& entry : lfs::core::native_fs::directory_iterator(scan_dir, ec)) {
             if (ec)
                 break;
             std::error_code file_ec;
@@ -450,7 +450,7 @@ namespace lfs::slam {
         const auto sz = core::native_fs::file_size(*srt_path, ec);
         if (ec || sz == 0 || sz > kMaxSrtFileBytes)
             return std::nullopt;
-        std::ifstream ifs(core::native_fs::native_path(*srt_path), std::ios::binary);
+        std::ifstream ifs(lfs::core::native_fs::native_path(*srt_path), std::ios::binary);
         if (!ifs)
             return std::nullopt;
         std::string content(static_cast<size_t>(sz), '\0');
