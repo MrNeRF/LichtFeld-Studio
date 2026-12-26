@@ -373,7 +373,11 @@ namespace lfs::vis::tools {
                                          pointPickShortcut(input::Action::CANCEL_POLYGON))
                             : operation->canUndoPointEdit()
                                 ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
-                                : std::string{};
+                                : std::string(LOC("align.auto_help"));
+                if (const auto running = operation->autoAlignProgress()) {
+                    hint = LOCF("align.auto_running", static_cast<int>(100.0f * *running));
+                    help = LOC("align.auto_running_help");
+                }
                 const auto side = splitViewPanelIndex(hint_panel);
                 if (std::ranges::count_if(operation->pairs(), [side](const auto& pair) { return !pair.endpoints[side]; }) > 1) {
                     const auto previous = pointPickShortcut(input::Action::ALIGN_PREVIOUS_PAIR);
@@ -398,7 +402,7 @@ namespace lfs::vis::tools {
                 }
                 projection.info.height -= role_label_space;
                 drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
-                                 progress,
+                                 operation->hasAutoFit() ? std::string(LOC("align.auto_found")) : progress,
                                  &operation->feedback().summary);
             }
             return;
