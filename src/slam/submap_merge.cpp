@@ -3350,7 +3350,6 @@ namespace lfs::slam {
                 }
                 std::unordered_set<unsigned> rejected_intr_cams;
                 const bool ba_budget_enabled = total_budget > 0.25;
-                bool any_ba_solver_ran = false;
 
                 struct BaFallbackResult {
                     engine::BaStats stats;
@@ -3363,7 +3362,7 @@ namespace lfs::slam {
                     if (stop.stop_requested())
                         return res;
                     if (!(pass_budget > 0.2)) {
-                        res.outcome.skipped_for_budget = any_ba_solver_ran;
+                        res.outcome.skipped_for_budget = ba_budget_enabled;
                         return res;
                     }
                     std::vector<unsigned> filtered;
@@ -3379,7 +3378,6 @@ namespace lfs::slam {
                         target_map, target_camera, options, kf_to_submap,
                         pass_budget, max_iters, second_iters, filtered, stop, &rejected, &solver_ran);
                     if (solver_ran) {
-                        any_ba_solver_ran = true;
                         ba_solver_elapsed_s +=
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
                     }
@@ -3400,7 +3398,6 @@ namespace lfs::slam {
                                 target_map, target_camera, options, kf_to_submap,
                                 retry_budget, max_iters, second_iters, retry_cams, stop, &retry_rejected, &retry_solver_ran);
                             if (retry_solver_ran) {
-                                any_ba_solver_ran = true;
                                 ba_solver_elapsed_s +=
                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - retry_t0).count();
                             }
