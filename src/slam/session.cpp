@@ -3372,7 +3372,23 @@ namespace lfs::slam {
                     state.frames = 0;
                     state.timestamp = 0.0;
                     state.active_video_index = 0;
+                    state.phase = SlamPhase::Opening;
+                    state.state = "Opening";
+                    state.startup_progress = 0.0;
                     state.message.clear();
+                    // Discard the followed worker's metrics and intrinsics before opening the first clip.
+                    state.features = state.inliers = 0;
+                    state.sky_masked_keypoints = 0;
+                    state.sky_fraction = 0.0f;
+                    state.rmse = state.image_rmse = state.reprojection_median_px = 0.0;
+                    state.lens_features = state.lens_inliers = {0, 0};
+                    state.image_width = state.image_height = 0;
+                    state.fx = state.fy = state.cx = state.cy = 0.0;
+                    state.fisheye = state.centered_principal_point = false;
+                    state.radial_distortion = {};
+                    state.tangential_distortion = {};
+                    state.preview_source_frame_left = 0;
+                    state.preview_source_lens_left = 0;
                     parallel_submap_entered = false;
                     publish(state);
                     LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");

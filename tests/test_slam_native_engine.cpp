@@ -50,6 +50,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -5912,8 +5913,20 @@ TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
     opts.decoder = "software";
     opts.no_dense = true;
     opts.operator_mask = false;
+    opts.parallel_submap_workers = 2;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0.0;
 
+    std::atomic<bool> parallel{false};
+    std::shared_ptr<const Snapshot> fallback;
     Session session;
+    opts.on_update = [&] {
+        const auto update = session.snapshot();
+        if (update->parallel_submap_active)
+            parallel = true;
+        else if (parallel.exchange(false))
+            fallback = update;
+    };
     session.start(opts);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     auto state = session.snapshot();
@@ -5922,9 +5935,26 @@ TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
         state = session.snapshot();
     }
     session.stop();
+    ASSERT_FALSE(state->running) << "Timed out waiting for sequential fallback after 20 seconds";
     ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+    ASSERT_TRUE(fallback) << "Expected a transition out of parallel tracking";
+    EXPECT_EQ(fallback->phase, SlamPhase::Opening);
+    EXPECT_EQ(fallback->state, "Opening");
+    EXPECT_EQ(fallback->startup_progress, 0.0);
+    EXPECT_EQ(fallback->frames, 0u);
+    EXPECT_EQ(fallback->timestamp, 0.0);
+    EXPECT_EQ(fallback->image_width, 0);
+    EXPECT_EQ(fallback->fx, 0.0);
+    EXPECT_EQ(fallback->features, 0u);
+    EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
+    EXPECT_EQ(fallback->source_video_paths, opts.videos);
+    EXPECT_GT(fallback->map_version, 0u);
     EXPECT_FALSE(state->parallel_submap_active);
     EXPECT_EQ(state->frames, 10u);
+    const auto timings = session.frameTimings();
+    ASSERT_EQ(timings.size(), 10u);
+    for (size_t i = 0; i < timings.size(); ++i)
+        EXPECT_EQ(timings[i].frame, i + 1);
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
