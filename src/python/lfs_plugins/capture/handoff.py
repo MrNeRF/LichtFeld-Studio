@@ -620,7 +620,7 @@ class SlamHandoffMixin:
                     and self.capture_range.is_default(self.duration)):
                 # Auto-ordering can change the indices relative to the original clip list.
                 covered = {sample.get("source_video_index") for sample in self.samples}
-                if None not in covered:
+                if all(idx is not None and 0 <= idx < len(paths) for idx in covered):
                     state["clips_without_keyframes"] = [
                         path for i, path in enumerate(paths) if i not in covered
                     ]
