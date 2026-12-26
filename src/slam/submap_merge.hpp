@@ -181,6 +181,7 @@ namespace lfs::slam {
         SubmapMergeReport merge_report;
         engine::SlamEngine::GpsMetricReport gps_metric_report;
         size_t total_frames_processed = 0;
+        size_t total_lost_frames = 0;
         size_t total_sky_masked_keypoints = 0;
         size_t workers_used = 0;
         VideoCounterTotals video_counters;

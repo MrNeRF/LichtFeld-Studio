@@ -3515,6 +3515,7 @@ namespace lfs::slam {
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
         std::atomic<size_t> total_frames{0};
+        std::atomic<size_t> total_lost{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4079,6 +4080,7 @@ namespace lfs::slam {
                     const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
                     size_t local_tracked = 0;
+                    size_t local_lost = 0;
                     size_t local_keyframes = 0;
                     size_t local_rot_priors = 0;
                     bool local_has_attitude = false;
@@ -4334,6 +4336,8 @@ namespace lfs::slam {
                             tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
                         if (tm.status == engine::TrackingStatus::Tracking)
                             ++local_tracked;
+                        else if (tm.status == engine::TrackingStatus::Lost)
+                            ++local_lost;
                         if (tm.pose_valid) {
                             has_last_valid_pose = true;
                             last_valid_pose_cw = tm.pose_cw;
@@ -4472,6 +4476,7 @@ namespace lfs::slam {
                         }
                     }
                     total_frames.fetch_add(local_frames, std::memory_order_relaxed);
+                    total_lost.fetch_add(local_lost, std::memory_order_relaxed);
 
                     // Polish each submap (loop closure, bounded Global BA, GPS metric alignment)
                     // before moving map data out into multi-video submap merge.
@@ -4750,6 +4755,7 @@ namespace lfs::slam {
         }
 
         out.total_frames_processed = total_frames.load(std::memory_order_relaxed);
+        out.total_lost_frames = total_lost.load(std::memory_order_relaxed);
         out.total_sky_masked_keypoints = total_sky_rejected.load(std::memory_order_relaxed);
         out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
@@ -4831,6 +4837,7 @@ namespace lfs::slam {
         ++state.preview_ref_revision_left;
         state.trajectory_history.reset();
         state.frames = result.total_frames_processed;
+        state.lost_frames = result.total_lost_frames;
         state.sky_masked_keypoints = result.total_sky_masked_keypoints;
         state.submap_merge_summary.valid = true;
         state.submap_merge_summary.submaps_total = result.merge_report.submaps_total;

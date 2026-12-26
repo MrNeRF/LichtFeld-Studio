@@ -6696,10 +6696,12 @@ TEST(SubmapMerge, NonRootSeamReRootsSpanningTreeAndPopulatesOutwardNormalsAndDis
     par.merged_camera = merged_cam;
     par.merge_report = report;
     par.total_frames_processed = 11;
+    par.total_lost_frames = 2;
     Snapshot snap;
     populateSnapshotFromMergedMap(par, snap);
     EXPECT_EQ(snap.lens_count, 1u);
     EXPECT_EQ(snap.tracked_frames, snap.trajectory.size());
+    EXPECT_EQ(snap.lost_frames, 2u);
     EXPECT_NEAR(snap.radial_distortion[0], -0.08, 1e-6);
     EXPECT_NEAR(snap.tangential_distortion[0], 0.001, 1e-6);
     ASSERT_TRUE(snap.point_normals.is_valid());
