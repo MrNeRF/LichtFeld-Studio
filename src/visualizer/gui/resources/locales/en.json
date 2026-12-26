@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "Clips with 0 keyframes: {clips}",
     "merge_failed_clips": "Failed clips: {clips}",
     "merge_cancelled_count": "{count} cancelled",
-    "submap_state_cancelled": "Cancelled"
+    "submap_state_cancelled": "Cancelled",
+    "recenter_camera": "Re-center",
+    "recenter_camera_hint": "Return camera to following the live reconstruction",
+    "vis_cutaway_auto": "Cutaway: Auto",
+    "vis_cutaway_on": "Cutaway: On",
+    "hud_tracking_lost": "Tracking lost — hold steady or revisit mapped area",
+    "hud_following": "Following: {label}",
+    "loop_arc_hover": "Loop {start} ↔ {end}"
   }
 }

@@ -582,6 +582,14 @@ namespace lfs::slam {
         std::string warning_text;
     };
 
+    struct ActiveLandmarkSample {
+        uint32_t id = 0;
+        std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+        uint8_t lens_index = 0;
+        uint16_t track_length = 0;
+        float parallax_deg = 0.0f;
+    };
+
     struct SubmapMergeSummary {
         bool valid = false;
         size_t submaps_total = 0;
@@ -733,6 +741,13 @@ namespace lfs::slam {
         int followed_submap_index = -1;
         int requested_submap_index = -1;
         std::string followed_submap_label;
+        std::string followed_submap_state;
+        size_t followed_submap_loop_closures = 0;
+        std::vector<std::pair<double, double>> followed_submap_loop_arcs;
+        double followed_submap_timestamp = 0.0;
+        double followed_submap_duration = 0.0;
+        bool live_camera_is_ghost = false;
+        std::vector<ActiveLandmarkSample> active_tracked_landmarks;
         std::vector<SubmapWorkerStatus> submap_workers;
         SubmapMergeSummary submap_merge_summary;
         std::vector<int> clip_take_group_indices;

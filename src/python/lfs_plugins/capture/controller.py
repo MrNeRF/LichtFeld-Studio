@@ -299,6 +299,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.loop_marks: list[float] = []
         self.loop_arcs: list[tuple[float, float]] = []
         self.fit_trace: list[tuple[float, float, float]] = []
+        self._worker_histories: dict[int, dict[str, Any]] = {}
+        self._active_worker_key: int | None = None
+        self._chase_coord_frame: tuple[bool, int] | None = None
+        self._hovered_legend_bucket: int | None = None
+        self._timeline_hover_time: float | None = None
+        self._hovered_loop_arc: tuple[float, float] | None = None
+        if hasattr(self.camera, "reset_state"):
+            self.camera.reset_state()
         self.fit_unit = "cm"
         self.last_loops = 0
         self.slam_t0 = 0.0
@@ -325,7 +333,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "sparse_gap_fill": True,
             "show_slam_mask": True,
         }
-        self.cutaway_mode = "off"
+        self.cutaway_mode = "auto"
 
         # Stage 5 Handoff (switches straight into regular Training tab)
         self.handoff_phase = "locked"
@@ -1743,7 +1751,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def frame_bounds(self, bounds, azimuth: float = 215.0, elevation: float = 35.0,
                      fill: float = 0.9, duration: float = 1.8,
-                     orbit: bool = False, deg_per_s: float = 2.2) -> None:
+                     orbit: bool = False, deg_per_s: float = 2.2,
+                     *, force: bool = False) -> None:
+        if hasattr(self.camera, "check_user_override"):
+            self.camera.check_user_override()
+        if not force and getattr(self.camera, "user_override", False):
+            return
         lo, hi = bounds
         corners = [
             dataset_to_view((x, y, z))
@@ -1824,6 +1837,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         prev = self.stage
         if n != prev:
             self.cancel_people()
+            if prev in (4, 5):
+                self.set_hovered_legend_bucket(None)
+                self.set_timeline_hover_time(None)
+                self.set_hovered_loop_arc(None)
             if prev == 2:
                 self._range_draft.clear()
                 self._range_selection = None
@@ -2885,6 +2902,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if mode not in allowed:
             mode = "default"
         self.camera_color_mode = mode
+        self._hovered_legend_bucket = None
         if self.publisher is not None and hasattr(self.publisher, "set_camera_color_mode"):
             try:
                 self.publisher.set_camera_color_mode(mode)
@@ -2898,7 +2916,43 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         idx = (order.index(cur) + 1) % len(order) if cur in order else 0
         self.set_camera_color_mode(order[idx])
 
-    def camera_color_legend_items(self) -> list[tuple[str, str]]:
+    def set_timeline_hover_time(self, timestamp: float | None) -> None:
+        val = float(timestamp) if timestamp is not None else None
+        if val == getattr(self, "_timeline_hover_time", None):
+            return
+        self._timeline_hover_time = val
+        setter = getattr(self.publisher, "set_timeline_hover_time", None) if self.publisher is not None else None
+        if callable(setter):
+            try:
+                setter(val)
+            except Exception:
+                pass
+
+    def set_hovered_loop_arc(self, arc: tuple[float, float] | None) -> None:
+        val = (float(arc[0]), float(arc[1])) if arc is not None else None
+        if val == getattr(self, "_hovered_loop_arc", None):
+            return
+        self._hovered_loop_arc = val
+        setter = getattr(self.publisher, "set_hovered_loop_arc", None) if self.publisher is not None else None
+        if callable(setter):
+            try:
+                setter(val)
+            except Exception:
+                pass
+
+    def set_hovered_legend_bucket(self, bucket: int | None) -> None:
+        val = int(bucket) if bucket is not None else None
+        if val == getattr(self, "_hovered_legend_bucket", None):
+            return
+        self._hovered_legend_bucket = val
+        setter = getattr(self.publisher, "set_hovered_legend_bucket", None) if self.publisher is not None else None
+        if callable(setter):
+            try:
+                setter(val)
+            except Exception:
+                pass
+
+    def camera_color_legend_entries(self) -> list[tuple[int, str, str]]:
         mode = getattr(self, "camera_color_mode", "default")
         if mode == "default" or not self.step5_cameras_visible():
             return []
@@ -2931,11 +2985,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                             else _tr("capture.take_group_short", "Group {index}").format(index=g + 1)
                         )
             items = [
-                (CAMERA_COLOR_PALETTE[g % len(CAMERA_COLOR_PALETTE)], label)
+                (g, CAMERA_COLOR_PALETTE[g % len(CAMERA_COLOR_PALETTE)], label)
                 for g, label in sorted(seen.items())
             ]
             if has_ungrouped:
-                items.append((CAMERA_COLOR_UNGROUPED, _tr("capture.take_group_ungrouped", "Ungrouped")))
+                items.append((-2, CAMERA_COLOR_UNGROUPED, _tr("capture.take_group_ungrouped", "Ungrouped")))
             return items
         # In ByClip mode, prefer snapshot source_video_paths order because backend auto-ordering
         # defines the source_video_index used to color camera frustums and trajectory segments.
@@ -2956,9 +3010,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if len(names) < 2:
             return []
         return [
-            (CAMERA_COLOR_PALETTE[i % len(CAMERA_COLOR_PALETTE)], name)
+            (i, CAMERA_COLOR_PALETTE[i % len(CAMERA_COLOR_PALETTE)], name)
             for i, name in enumerate(names)
         ]
+
+    def camera_color_legend_items(self) -> list[tuple[str, str]]:
+        return [(hex_col, label) for _bucket, hex_col, label in self.camera_color_legend_entries()]
 
     def step5_cameras_visible(self) -> bool:
         settings = lf.get_render_settings()
@@ -5866,6 +5923,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._update_collapse()
         changed |= self._poll_frame_proposal()
         self._poll_handoff()
+        if hasattr(self.camera, "check_user_override"):
+            self.camera.check_user_override()
         if self.camera.update():
             changed = True
         if changed:

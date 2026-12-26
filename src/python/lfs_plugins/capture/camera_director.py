@@ -104,6 +104,47 @@ def _capture_dataset_location(capture_path: str) -> tuple[Path, str]:
     return target_parent, dataset_name
 
 
+def _clamp_vec3_len(v: tuple[float, float, float], max_len: float) -> tuple[float, float, float]:
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n <= max_len or n < 1e-9 or not math.isfinite(n):
+        return v
+    scale = max_len / n
+    return (v[0] * scale, v[1] * scale, v[2] * scale)
+
+
+def _hermite_vec3(
+    p0: tuple[float, float, float],
+    m0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    m1: tuple[float, float, float],
+    u: float,
+) -> tuple[float, float, float]:
+    u = max(0.0, min(1.0, u))
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    return tuple(h00 * p0[i] + h10 * m0[i] + h01 * p1[i] + h11 * m1[i] for i in range(3))
+
+
+def _request_overlay_sync() -> None:
+    ui = getattr(lf, "ui", None)
+    sync = getattr(ui, "request_viewport_overlay_sync", None) if ui is not None else None
+    if callable(sync):
+        try:
+            sync()
+        except Exception:
+            pass
+    redraw = getattr(ui, "request_redraw", None) if ui is not None else None
+    if callable(redraw):
+        try:
+            redraw()
+        except Exception:
+            pass
+
+
 class CameraDirector:
     """Eased viewport moves and gentle orbits in visualizer (Y-up) coordinates."""
 
@@ -112,10 +153,54 @@ class CameraDirector:
         self.tween = None
         self.orbit = None
         self.commanded = None
+        self.user_override = False
+        self._last_set_t: float | None = None
+        self._last_set_pose: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+        self._vel_eye: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._vel_target: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def reset_state(self) -> None:
+        was_override = self.user_override
+        self.mode = "idle"
+        self.tween = None
+        self.orbit = None
+        self.commanded = None
+        self.user_override = False
+        self._last_set_t = None
+        self._last_set_pose = None
+        self._vel_eye = (0.0, 0.0, 0.0)
+        self._vel_target = (0.0, 0.0, 0.0)
+        if was_override:
+            _request_overlay_sync()
+
+    def mark_user_override(self) -> None:
+        changed = not self.user_override
+        self.user_override = True
+        self.mode = "idle"
+        self.tween = None
+        self.orbit = None
+        self.commanded = None
+        self._last_set_t = None
+        self._last_set_pose = None
+        self._vel_eye = (0.0, 0.0, 0.0)
+        self._vel_target = (0.0, 0.0, 0.0)
+        if changed:
+            _request_overlay_sync()
+
+    def clear_user_override(self) -> None:
+        if self.user_override:
+            self.user_override = False
+            self.commanded = None
+            self._last_set_t = None
+            self._last_set_pose = None
+            self._vel_eye = (0.0, 0.0, 0.0)
+            self._vel_target = (0.0, 0.0, 0.0)
+            _request_overlay_sync()
 
     @staticmethod
     def _current():
-        cam = lf.get_camera()
+        getter = getattr(lf, "get_camera", None)
+        cam = getter() if callable(getter) else None
         if cam is None:
             return None
         return tuple(map(float, cam.eye)), tuple(map(float, cam.target))
@@ -131,11 +216,56 @@ class CameraDirector:
         eps = max(0.02, 0.004 * math.dist(ce, ct))
         return math.dist(eye, ce) > eps or math.dist(tgt, ct) > eps
 
-    def tween_to(self, eye, target, duration: float = 1.6, then_orbit=None) -> None:
+    def check_user_override(self) -> bool:
+        if self.user_override:
+            return True
+        if self.commanded is not None and self.user_moved():
+            self.mark_user_override()
+            return True
+        return False
+
+    def tween_to(
+        self,
+        eye,
+        target,
+        duration: float = 1.6,
+        then_orbit=None,
+        *,
+        preserve_velocity: bool = True,
+    ) -> None:
         cur = self._current()
         if cur is None:
             return
-        self.tween = (time.monotonic(), duration, cur[0], cur[1], tuple(eye), tuple(target), then_orbit)
+        now = time.monotonic()
+        dur = max(1e-3, float(duration))
+        e0, g0 = cur[0], cur[1]
+        e1, g1 = tuple(map(float, eye)), tuple(map(float, target))
+        eye_span = math.dist(e0, e1)
+        tgt_span = math.dist(g0, g1)
+
+        if preserve_velocity and self._last_set_t is not None and (now - self._last_set_t) <= 0.25:
+            m0_eye = _clamp_vec3_len(tuple(v * dur for v in self._vel_eye), 0.75 * eye_span)
+            m0_tgt = _clamp_vec3_len(tuple(v * dur for v in self._vel_target), 0.75 * tgt_span)
+        else:
+            m0_eye = (0.0, 0.0, 0.0)
+            m0_tgt = (0.0, 0.0, 0.0)
+
+        if then_orbit:
+            rad = float(then_orbit["radius"])
+            elev = math.radians(float(then_orbit["elevation_deg"]))
+            az = math.radians(float(then_orbit["azimuth_deg"]))
+            w = math.radians(float(then_orbit["deg_per_s"]))
+            v1_eye = (
+                rad * math.cos(elev) * math.cos(az) * w,
+                0.0,
+                -rad * math.cos(elev) * math.sin(az) * w,
+            )
+            m1_eye = _clamp_vec3_len(tuple(v * dur for v in v1_eye), 0.75 * eye_span)
+        else:
+            m1_eye = (0.0, 0.0, 0.0)
+        m1_tgt = (0.0, 0.0, 0.0)
+
+        self.tween = (now, dur, e0, g0, e1, g1, m0_eye, m0_tgt, m1_eye, m1_tgt, then_orbit)
         self.mode = "tween"
         self.commanded = None
 
@@ -161,18 +291,16 @@ class CameraDirector:
         return eye, center
 
     def update(self) -> bool:
-        if self.mode in ("idle", "chase"):
+        if self.check_user_override():
             return False
-        if self.commanded is not None and self.user_moved():
-            self.mode = "idle"
-            self.commanded = None
+        if self.mode in ("idle", "chase"):
             return False
         now = time.monotonic()
         if self.mode == "tween":
-            t0, dur, e0, g0, e1, g1, then_orbit = self.tween
-            u = _smooth((now - t0) / max(1e-3, dur))
-            eye = tuple(e0[i] + (e1[i] - e0[i]) * u for i in range(3))
-            tgt = tuple(g0[i] + (g1[i] - g0[i]) * u for i in range(3))
+            t0, dur, e0, g0, e1, g1, m0_eye, m0_tgt, m1_eye, m1_tgt, then_orbit = self.tween
+            u = max(0.0, min(1.0, (now - t0) / max(1e-3, dur)))
+            eye = _hermite_vec3(e0, m0_eye, e1, m1_eye, u)
+            tgt = _hermite_vec3(g0, m0_tgt, g1, m1_tgt, u)
             self._set(eye, tgt)
             if u >= 1.0:
                 if then_orbit:
@@ -189,6 +317,20 @@ class CameraDirector:
         return False
 
     def _set(self, eye, tgt) -> None:
-        lf.set_camera(eye, tgt, (0.0, 1.0, 0.0))
+        now = time.monotonic()
+        eye_t = tuple(map(float, eye))
+        tgt_t = tuple(map(float, tgt))
+        if self._last_set_t is not None and self._last_set_pose is not None:
+            dt = now - self._last_set_t
+            if 0.004 <= dt <= 0.25:
+                pe, pt = self._last_set_pose
+                raw_ve = tuple((eye_t[i] - pe[i]) / dt for i in range(3))
+                raw_vt = tuple((tgt_t[i] - pt[i]) / dt for i in range(3))
+                a = 0.45
+                self._vel_eye = tuple((1.0 - a) * self._vel_eye[i] + a * raw_ve[i] for i in range(3))
+                self._vel_target = tuple((1.0 - a) * self._vel_target[i] + a * raw_vt[i] for i in range(3))
+        self._last_set_t = now
+        self._last_set_pose = (eye_t, tgt_t)
+        lf.set_camera(eye_t, tgt_t, (0.0, 1.0, 0.0))
         cur = self._current()
-        self.commanded = cur if cur is not None else (eye, tgt)
+        self.commanded = cur if cur is not None else (eye_t, tgt_t)

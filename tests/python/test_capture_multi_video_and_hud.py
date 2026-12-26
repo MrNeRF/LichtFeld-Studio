@@ -2101,19 +2101,25 @@ def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_mod
 
     line1, line2 = hud._lines(s)
     assert "Video 3/5" in line1
-    assert "KF 147" in line2
-    assert "Loops 4" in line2
-    assert "18 ms/frame" in line2
+    assert "KF 147" not in line2
+    assert "Loops 4" not in line2
+    assert "18 ms/frame" not in line2
     assert "ms/scan" not in line2
+    assert line2 == ""
 
-    # Advance counters in snap and verify HUD reflects them immediately with zero timeline involvement.
+    # Advance active video in snap and verify HUD reflects it immediately with zero timeline involvement.
     s.snap["keyframes"] = 212
     s.snap["loop_closures"] = 9
     s.snap["active_video_index"] = 4
     line1, line2 = hud._lines(s)
     assert "Video 5/5" in line1
-    assert "KF 212" in line2
-    assert "Loops 9" in line2
+    assert line2 == ""
+
+    # Exceptional tracking loss surfaces a clear warning on line 2.
+    s.snap["state"] = "Lost"
+    _, line2_lost = hud._lines(s)
+    assert line2_lost != ""
+    s.snap["state"] = "Tracking"
 
     # Finishing video SLAM says "global BA", never "visual-LiDAR BA".
     s.slam_phase = "finishing"
@@ -2121,13 +2127,13 @@ def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_mod
     assert "global BA" in line2
     assert "visual-LiDAR BA" not in line2
 
-    # LiDAR SLAM keeps "visual-LiDAR BA" and "ms/scan".
+    # LiDAR SLAM keeps "visual-LiDAR BA" on finishing and stays calm without ms/scan while running.
     s.source_kind = "tersus_mcap"
     _, line2_lidar_fin = hud._lines(s)
     assert "visual-LiDAR BA" in line2_lidar_fin
     s.slam_phase = "running"
     _, line2_lidar_run = hud._lines(s)
-    assert "ms/scan" in line2_lidar_run
+    assert "ms/scan" not in line2_lidar_run
 
     # Ready stage shows multi-video count.
     s.slam_phase = "ready"
@@ -2544,7 +2550,7 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.color_mode == "live_rgb"
     st = ctrl.state()
     assert st["slam_color_mode"] == "live_rgb"
-    assert st["slam_cutaway_mode"] == "off"
+    assert st["slam_cutaway_mode"] == "auto"
     assert isinstance(st["slam_visual_opts"], dict)
     assert st["slam_visual_opts"]["show_trajectory_ribbon"] is True
 
@@ -2589,13 +2595,16 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.visual_opts["show_camera_frustum"] is init_frustum
     assert settings.show_camera_frustums is init_frustum
 
-    # Toggling cutaway switches off -> on -> off and forwards to publisher
+    # Toggling cutaway cycles auto -> on -> off -> auto and forwards to publisher
     ctrl.toggle_visual_option("cutaway")
     assert ctrl.cutaway_mode == "on"
     assert ("cutaway", "on") in calls
     ctrl.toggle_visual_option("cutaway")
     assert ctrl.cutaway_mode == "off"
     assert ("cutaway", "off") in calls
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "auto"
+    assert ("cutaway", "auto") in calls
 
     # Toggling show_overlays must also hide/restore scene camera frustums cleanly
     assert settings.show_camera_frustums is True
@@ -5865,4 +5874,225 @@ def test_grouped_interleaved_clips_reorder_targets_visible_neighbor(capture_modu
     drop_ev = SimpleNamespace(stop_propagation=Mock())
     panel._drop_clip(drop_ev)
     assert reorder_calls[-1] == [2, 0, 1]
+
+
+def test_unified_camera_ownership_recenter_and_continuous_azimuth(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = "/tmp/walk.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.handoff_phase = "locked"
+    ctrl.publisher = SimpleNamespace(
+        name="Camera Tracking",
+        viewport_state=lambda: {
+            "center": (2.0, 0.0, 0.0),
+            "forward": (0.0, 0.0, 1.0),
+            "scene_scale_unit": 1.0,
+            "camera_span": 5.0,
+            "ceiling_cutaway_active": False,
+        },
+    )
+
+    cam_state = {"eye": (0.0, 3.0, -5.0), "target": (0.0, 0.0, 0.0), "fov": 50.0}
+    set_calls = []
+
+    def fake_set_camera(eye, target, up):
+        cam_state["eye"] = tuple(eye)
+        cam_state["target"] = tuple(target)
+        set_calls.append((tuple(eye), tuple(target)))
+
+    monkeypatch.setattr(lf, "get_camera", lambda: SimpleNamespace(**cam_state), raising=False)
+    monkeypatch.setattr(lf, "set_camera", fake_set_camera, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    sync_mock = Mock()
+    monkeypatch.setattr(lf.ui, "request_viewport_overlay_sync", sync_mock, raising=False)
+
+    # 1. Untouched chase moves the camera and keeps the Re-center pill hidden.
+    ctrl.camera.mode = "chase"
+    ctrl._update_slam_camera()
+    assert len(set_calls) == 1
+    assert not ctrl.camera.user_override
+    assert not ctrl.should_show_recenter_pill()
+
+    # 2. User manually orbits camera -> camera ownership flips to user, Re-center pill appears,
+    #    and ALL subsequent automatic moves (chase, collapse overview, training handoff reframe) stay suspended!
+    cam_state["eye"] = (12.0, 7.0, 9.0)
+    ctrl._update_slam_camera()
+    assert ctrl.camera.user_override is True
+    assert ctrl.camera.mode == "idle"
+    assert ctrl.should_show_recenter_pill() is True
+    assert sync_mock.called
+
+    before_auto = len(set_calls)
+    ctrl.frame_bounds(((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)))
+    ctrl._frame_overview(((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)))
+    assert ctrl.camera.mode == "idle"
+    assert len(set_calls) == before_auto
+
+    # 3. Clicking Re-center seeds chase from the user's current eye/target and eases smoothly back!
+    ctrl.recenter_camera()
+    assert ctrl.camera.user_override is False
+    assert ctrl.camera.mode == "chase"
+    assert not ctrl.should_show_recenter_pill()
+    assert ctrl.chase["eye"] == (12.0, 7.0, 9.0)
+    assert ctrl.chase["target"] == cam_state["target"]
+
+    # 4. For untouched sessions, _frame_overview preserves the current viewing azimuth (never hardcoded 220 deg).
+    cam_state["eye"] = (0.0, 4.0, 10.0)  # azimuth == 0 deg
+    cam_state["target"] = (0.0, 0.0, 0.0)
+    ctrl.camera.reset_state()
+    framed_args = []
+    monkeypatch.setattr(ctrl, "frame_bounds", lambda bounds, **kw: framed_args.append(kw))
+    ctrl._frame_overview(((-2.0, -1.0, -2.0), (2.0, 1.0, 2.0)))
+    assert len(framed_args) == 1
+    assert abs(framed_args[0]["azimuth"]) < 1.0
+    assert 26.0 <= framed_args[0]["elevation"] <= 44.0
+
+
+def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = "/tmp/a.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.duration = 120.0
+    ctrl.publisher = SimpleNamespace(name="Camera Tracking", publish=lambda *_: False, tick_visuals=lambda: False, viewport_state=lambda: None)
+    monkeypatch.setattr(ctrl, "_apply_slam_render_settings", Mock())
+
+    snaps = [
+        {
+            "revision": 1, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 30.0, "duration": 120.0, "keyframes": 5, "reprojection_median_px": 0.9,
+            "parallel_submap_active": True, "followed_submap_index": 0,
+            "followed_submap_label": "clip_a.mp4", "followed_submap_state": "Tracking",
+            "followed_submap_timestamp": 4.0, "followed_submap_duration": 20.0,
+            "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
+        },
+        {
+            "revision": 2, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 60.0, "duration": 120.0, "keyframes": 3, "reprojection_median_px": 2.8,
+            "parallel_submap_active": True, "followed_submap_index": 1,
+            "followed_submap_label": "clip_b.mp4", "followed_submap_state": "Lost",
+            "followed_submap_timestamp": 2.0, "followed_submap_duration": 15.0,
+            "followed_submap_loop_closures": 0, "followed_submap_loop_arcs": [],
+        },
+        {
+            "revision": 3, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 65.0, "duration": 120.0, "keyframes": 6, "reprojection_median_px": 1.1,
+            "parallel_submap_active": True, "followed_submap_index": 0,
+            "followed_submap_label": "clip_a.mp4", "followed_submap_state": "Tracking",
+            "followed_submap_timestamp": 5.0, "followed_submap_duration": 20.0,
+            "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
+        },
+    ]
+    it = iter(snaps)
+    ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(it, None))
+
+    # Worker 0 receives its own local timestamp & loop arc.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (4.0, 20.0)
+    assert len(ctrl.fit_trace) == 1 and ctrl.fit_trace[0][0] == 4.0
+    assert ctrl.loop_arcs == [(1.0, 3.5)]
+
+    # Switching to Worker 1 MUST isolate fit_trace & loop_arcs instead of splicing Worker 0's points.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (2.0, 15.0)
+    assert len(ctrl.fit_trace) == 1 and ctrl.fit_trace[0][0] == 2.0 and ctrl.fit_trace[0][1] == pytest.approx(2.8)
+    assert ctrl.loop_arcs == []
+
+    # Switching back to Worker 0 restores Worker 0's history seamlessly and appends t=5.0.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (5.0, 20.0)
+    assert [pt[0] for pt in ctrl.fit_trace] == [4.0, 5.0]
+    assert ctrl.loop_arcs == [(1.0, 3.5)]
+
+
+def test_quiet_hud_declutter_and_exceptional_warnings(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    hud_cls = capture_modules.hud.CaptureHudOverlay
+    ctrl.capture_path = "/tmp/scene.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.duration = 60.0
+
+    # Healthy single-clip live tracking: zero ms/frame, zero redundant KF/Loops/Cloud clutter!
+    ctrl.snap = {
+        "state": "Tracking", "timestamp": 12.0, "duration": 60.0,
+        "keyframes": 42, "loop_closures": 2, "map_points": 120000,
+        "reprojection_median_px": 0.85, "processing_ms": 14.0,
+    }
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "Tracking" in l1
+    assert l2 == ""
+    assert "ms/frame" not in (l1 + l2)
+    assert "KF" not in (l1 + l2)
+    assert "Cloud" not in (l1 + l2)
+
+    # Followed parallel submap shows identity calmly; tracking loss expands warning line!
+    ctrl.snap.update({
+        "parallel_submap_active": True,
+        "followed_submap_label": "clip_02.mp4",
+        "followed_submap_state": "Lost",
+        "live_camera_is_ghost": True,
+    })
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "clip_02.mp4" in l1
+    assert l2 != ""
+    assert hud_cls._line2_alert_level(ctrl) == "error"
+
+    # High fit error expands fit warning line in warning level.
+    ctrl.snap.update({"followed_submap_state": "Tracking", "live_camera_is_ghost": False, "reprojection_median_px": 3.4})
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "3.40 px" in l2
+    assert hud_cls._line2_alert_level(ctrl) == "warning"
+
+
+def test_cutaway_auto_cycle_legend_hover_timeline_hover_and_chip_budget(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.publisher = Mock()
+
+    # 1. Cutaway defaults to "auto" and cycles cleanly auto -> on -> off -> auto without adding any chip!
+    assert ctrl.cutaway_mode == "auto"
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "on"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("on")
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "off"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("off")
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "auto"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("auto")
+
+    # Verify capture_rail.rml keeps <= 11 visualization chips in #cs-slam-visuals!
+    rail_rml = (ROOT / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "capture_rail.rml").read_text(encoding="utf-8")
+    vis_start = rail_rml.index('id="cs-slam-visuals"')
+    vis_end = rail_rml.index("</div>\n        </div>", vis_start)
+    chip_count = rail_rml[vis_start:vis_end].count('class="cs-chip"')
+    assert chip_count <= 11
+
+    # 2. Legend hover forwards bucket ID cleanly to publisher and clears on reset.
+    ctrl.set_hovered_legend_bucket(1)
+    ctrl.publisher.set_hovered_legend_bucket.assert_called_with(1)
+    ctrl.set_hovered_legend_bucket(None)
+    ctrl.publisher.set_hovered_legend_bucket.assert_called_with(None)
+
+    # 3. Timeline hover forwards timestamp & hit-tests loop arcs for 3D replay, clearing on mouseout.
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    ctrl.duration = 20.0
+    ctrl.timeline_mode = "match"
+    ctrl.loop_arcs = [(2.0, 10.0)]
+    hit_el = SimpleNamespace(absolute_left=0.0, absolute_width=200.0)
+    loops_el = SimpleNamespace(absolute_top=10.0, absolute_height=60.0)
+    line_el = Mock()
+    chip_el = Mock()
+    elems = {"cs-hit": hit_el, "cs-tex-slam_loops": loops_el, "cs-hover-line": line_el, "cs-hover-chip": chip_el}
+    panel._doc = SimpleNamespace(get_element_by_id=elems.get)
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # Mouse near endpoint t=2.0 (px=20.0) on the loops rail (y_local = 60 - 1 - 6.67 ≈ 52.3 -> my = 62.3)
+    ev = SimpleNamespace(get_parameter=lambda k, d="0": {"mouse_x": "20.0", "mouse_y": "62.0"}.get(k, d))
+    panel._update_match_hover(ctrl, ev)
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(pytest.approx(2.0))
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with((2.0, 10.0))
+
+    panel._hide_match_hover()
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(None)
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with(None)
 

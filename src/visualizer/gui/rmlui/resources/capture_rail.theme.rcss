@@ -105,6 +105,7 @@
 .cs-submap-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(surface,0.65)}; }
 .cs-submap-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
 .cs-submap-row.is-followed { border-color: @{primary}; background-color: @{blend(surface,primary,0.20)}; }
+.cs-submap-row.is-pending { border-color: @{alpha(primary,0.65)}; background-color: @{blend(surface,primary,0.08)}; }
 .cs-submap-name { color: @{text}; }
 .cs-submap-detail { color: @{text_dim}; }
 .cs-submap-dot { border-radius: @{radius.round}dp; border-color: @{border}; }
@@ -116,5 +117,8 @@
 .cs-submap-dot.state-cancelled { background-color: @{text_dim}; border-color: @{text_dim}; }
 .cs-submap-footer { border-top-color: @{border}; }
 .cs-merge-summary { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
+.cs-legend-item { border-color: transparent; border-radius: @{radius.round}dp; }
+.cs-legend-item:hover { border-color: @{alpha(primary,0.75)}; background-color: @{alpha(primary,0.12)}; }
+.cs-legend-item:hover .cs-legend-label { color: @{text}; }
 .cs-legend-swatch { border-radius: @{radius.round}dp; }
 .cs-legend-label { color: @{text_dim}; }

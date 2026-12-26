@@ -794,6 +794,17 @@ namespace lfs::python {
                     result["followed_submap_index"] = s->followed_submap_index;
                     result["requested_submap_index"] = s->requested_submap_index;
                     result["followed_submap_label"] = s->followed_submap_label;
+                    result["followed_submap_state"] = s->followed_submap_state;
+                    result["followed_submap_loop_closures"] = s->followed_submap_loop_closures;
+                    {
+                        nb::list followed_arcs;
+                        for (const auto& [t_from, t_to] : s->followed_submap_loop_arcs)
+                            followed_arcs.append(nb::make_tuple(t_from, t_to));
+                        result["followed_submap_loop_arcs"] = std::move(followed_arcs);
+                    }
+                    result["followed_submap_timestamp"] = s->followed_submap_timestamp;
+                    result["followed_submap_duration"] = s->followed_submap_duration;
+                    result["live_camera_is_ghost"] = s->live_camera_is_ghost;
                     {
                         nb::list workers;
                         for (const auto& w : s->submap_workers) {

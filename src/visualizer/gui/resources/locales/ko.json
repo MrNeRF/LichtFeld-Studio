@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "키프레임이 0개인 클립: {clips}",
     "merge_failed_clips": "실패한 클립: {clips}",
     "merge_cancelled_count": "{count}개 취소됨",
-    "submap_state_cancelled": "취소됨"
+    "submap_state_cancelled": "취소됨",
+    "recenter_camera": "다시 중앙 맞춤",
+    "recenter_camera_hint": "카메라를 실시간 재구성 추적으로 되돌리기",
+    "vis_cutaway_auto": "단면: 자동",
+    "vis_cutaway_on": "단면: 켜짐",
+    "hud_tracking_lost": "추적 손실 — 카메라를 안정시키거나 매핑된 영역으로 돌아가세요",
+    "hud_following": "추적 중: {label}",
+    "loop_arc_hover": "루프 {start} ↔ {end}"
   }
 }

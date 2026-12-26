@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "キーフレーム 0 のクリップ: {clips}",
     "merge_failed_clips": "失敗したクリップ: {clips}",
     "merge_cancelled_count": "{count} 件キャンセル",
-    "submap_state_cancelled": "キャンセル済み"
+    "submap_state_cancelled": "キャンセル済み",
+    "recenter_camera": "再中央揃え",
+    "recenter_camera_hint": "カメラをライブ再構成の追従に戻す",
+    "vis_cutaway_auto": "カットアウェイ: 自動",
+    "vis_cutaway_on": "カットアウェイ: オン",
+    "hud_tracking_lost": "トラッキングを見失いました — 静止するか既知の領域へ戻ってください",
+    "hud_following": "追従中: {label}",
+    "loop_arc_hover": "ループ {start} ↔ {end}"
   }
 }

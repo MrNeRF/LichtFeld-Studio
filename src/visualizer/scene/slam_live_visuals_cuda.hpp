@@ -32,6 +32,8 @@ namespace lfs::vis {
         std::array<float, 3> light_dir{0.35f, -0.85f, 0.40f};
         float now_sec = 0.0f;
         float wave_duration_sec = 2.6f;
+        float wave_peak_intensity = 0.38f;
+        float surface_dim = 0.0f;
         bool scan_wave_enabled = true;
         bool ceiling_cut_enabled = false;
         float ceiling_cut_dh = 0.45f;

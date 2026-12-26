@@ -17,6 +17,8 @@ namespace lfs::vis {
             float l_x, l_y, l_z;
             float now_sec;
             float wave_duration_sec;
+            float wave_peak_intensity;
+            float surface_dim;
             int scan_wave_enabled;
             int ceiling_cut_enabled;
             float ceiling_cut_dh;
@@ -158,21 +160,37 @@ namespace lfs::vis {
 
                 if (p.scan_wave_enabled && birth_times != nullptr) {
                     const float age = p.now_sec - birth_times[idx];
-                    if (age >= -0.30f && age < p.wave_duration_sec) {
+                    // Tight, smooth physical leading-edge rise right around scheduled birth time
+                    // (no premature clamping of future points up to -300 ms).
+                    constexpr float kRiseLeadSec = 0.055f;
+                    constexpr float kRiseSpanSec = 0.080f;
+                    if (age >= -kRiseLeadSec && age < p.wave_duration_sec) {
+                        const float rise_u = clamp01((age + kRiseLeadSec) / kRiseSpanSec);
+                        const float rise = rise_u * rise_u * (3.0f - 2.0f * rise_u);
                         const float eff_age = fmaxf(0.0f, age);
-                        const float w_fast = expf(-eff_age * 4.8f);
-                        const float w_trail = expf(-eff_age * 2.2f);
-                        const float scan = fminf(1.0f, 0.85f * w_fast + 0.28f * w_trail);
-                        const float cy_r = 0.08f + 0.68f * w_fast;
+                        const float w_fast = expf(-eff_age * 5.2f);
+                        const float w_trail = expf(-eff_age * 2.3f);
+                        const float scan = rise * fminf(1.0f, 0.78f * w_fast + 0.24f * w_trail);
+                        const float cy_r = 0.14f + 0.44f * w_fast;
                         const float cy_g = 0.88f + 0.10f * w_fast;
                         const float cy_b = 1.00f;
-                        const float blend = scan * 0.70f;
+                        const float blend = scan * clamp01(p.wave_peak_intensity);
                         r = r + (cy_r - r) * blend;
                         g = g + (cy_g - g) * blend;
                         b = b + (cy_b - b) * blend;
                     }
                 }
                 out_col = make_float3(clamp01(r), clamp01(g), clamp01(b));
+            }
+
+            if (p.surface_dim > 1e-4f) {
+                const float dim = clamp01(p.surface_dim);
+                const float gray = 0.299f * out_col.x + 0.587f * out_col.y + 0.114f * out_col.z;
+                const float desat = clamp01(dim * 1.35f);
+                const float dark = 1.0f - 0.34f * dim;
+                out_col.x = clamp01((out_col.x + (gray - out_col.x) * desat) * dark);
+                out_col.y = clamp01((out_col.y + (gray - out_col.y) * desat) * dark);
+                out_col.z = clamp01((out_col.z + (gray - out_col.z) * desat) * dark);
             }
 
             dst_colors[base + 0] = out_col.x;
@@ -204,13 +222,14 @@ namespace lfs::vis {
             if (only_forward_cone) {
                 const float fwd_proj = dx * fx + dy * fy + dz * fz;
                 if (fwd_proj > 0.05f && dist > 1e-4f && (fwd_proj / dist) > 0.45f && norm_d < 0.95f) {
-                    birth_times[idx] = now_sec - 0.15f + norm_d * max_ripple_delay_sec;
+                    birth_times[idx] = now_sec - 0.03f + norm_d * max_ripple_delay_sec;
                 } else {
                     birth_times[idx] = -1000.0f;
                 }
             } else {
-                // Subtle spatial sweep outward from the live camera frustum + tiny per-index shimmer.
-                const float jitter = static_cast<float>(idx & 31u) * (0.08f / 31.0f);
+                // Outward spatial sweep from the live camera frustum + subtle low-discrepancy index shimmer.
+                const uint32_t hashed = (static_cast<uint32_t>(idx) * 2654435761u) >> 27;
+                const float jitter = static_cast<float>(hashed) * (0.035f / 31.0f);
                 birth_times[idx] = now_sec + norm_d * max_ripple_delay_sec + jitter;
             }
         }
@@ -240,6 +259,8 @@ namespace lfs::vis {
         dev.l_z = params.light_dir[2];
         dev.now_sec = params.now_sec;
         dev.wave_duration_sec = params.wave_duration_sec;
+        dev.wave_peak_intensity = params.wave_peak_intensity;
+        dev.surface_dim = params.surface_dim;
         dev.scan_wave_enabled = params.scan_wave_enabled ? 1 : 0;
         dev.ceiling_cut_enabled = params.ceiling_cut_enabled ? 1 : 0;
         dev.ceiling_cut_dh = params.ceiling_cut_dh;

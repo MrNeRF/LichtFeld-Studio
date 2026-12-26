@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "0 个关键帧的片段: {clips}",
     "merge_failed_clips": "失败的片段: {clips}",
     "merge_cancelled_count": "已取消 {count} 个",
-    "submap_state_cancelled": "已取消"
+    "submap_state_cancelled": "已取消",
+    "recenter_camera": "重新居中",
+    "recenter_camera_hint": "使相机恢复跟随实时重建",
+    "vis_cutaway_auto": "剖切：自动",
+    "vis_cutaway_on": "剖切：开启",
+    "hud_tracking_lost": "跟踪丢失 — 请保持稳定或返回已建图区域",
+    "hud_following": "正在跟随：{label}",
+    "loop_arc_hover": "闭环 {start} ↔ {end}"
   }
 }

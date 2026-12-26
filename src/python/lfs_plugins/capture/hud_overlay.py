@@ -52,6 +52,7 @@ class CaptureHudOverlay(lf.ui.Panel):
         x0, y0 = ui.get_viewport_pos()
         vw, vh = ui.get_viewport_size()
         line1, line2 = self._lines(s)
+        line2_alert = self._line2_alert_level(s)
         badge = self._badge(s)
         pad = 10.0
         X, Y = x0 + 62.0, y0 + 12.0
@@ -59,10 +60,15 @@ class CaptureHudOverlay(lf.ui.Panel):
         _, line_height = ui.calc_text_size(badge)
         if available > 0.0 and line_height > 0.0:
             live = s.slam_phase in ("starting", "running", "finishing", "done")
+            line2_col = (
+                _rgba(pal["error"])
+                if line2_alert == "error"
+                else (_rgba(pal["warning"]) if line2_alert == "warning" else _rgba(pal["text_dim"]))
+            )
             rows = [
                 (badge, _rgba(pal["primary"])),
                 (line1, _rgba(pal["text"], 1.0 if live else 0.86)),
-                (line2, _rgba(pal["text_dim"])),
+                (line2, line2_col),
             ]
             rows = [(_fit_text(ui, content, available), color) for content, color in rows if content]
             rows = [(content, color) for content, color in rows if content]
@@ -115,8 +121,49 @@ class CaptureHudOverlay(lf.ui.Panel):
         return "Capture"
 
     @staticmethod
-    def _lines(s) -> tuple[str, str]:
-        snap = s.snap
+    def _tr(key: str, default: str) -> str:
+        try:
+            val = lf.ui.tr(key)
+            if val and val != key:
+                return val
+        except Exception:
+            pass
+        return default
+
+    @staticmethod
+    def _effective_tracking_lost(s) -> bool:
+        snap = s.snap or {}
+        if snap.get("live_camera_is_ghost"):
+            return True
+        if snap.get("parallel_submap_active"):
+            return str(snap.get("followed_submap_state") or "") == "Lost"
+        return str(snap.get("state") or "") == "Lost"
+
+    @staticmethod
+    def _has_high_fit_error(s) -> bool:
+        snap = s.snap or {}
+        lidar_m = float(snap.get("lidar_rmse_m", 0.0) or 0.0)
+        if lidar_m > 0.15:
+            return True
+        if lidar_m <= 0.0:
+            reproj = float(snap.get("reprojection_median_px", 0.0) or snap.get("rmse", 0.0) or 0.0)
+            if reproj > 2.0:
+                return True
+        return False
+
+    @classmethod
+    def _line2_alert_level(cls, s) -> str:
+        if s.slam_phase not in ("starting", "running"):
+            return "normal"
+        if cls._effective_tracking_lost(s):
+            return "error"
+        if cls._has_high_fit_error(s):
+            return "warning"
+        return "normal"
+
+    @classmethod
+    def _lines(cls, s) -> tuple[str, str]:
+        snap = s.snap or {}
         if s.slam_phase == "ready":
             if s.preview_cloud:
                 path = f"  |  {s.odometry['path_length_m']:.0f} m path" if s.odometry else ""
@@ -134,31 +181,41 @@ class CaptureHudOverlay(lf.ui.Panel):
             return f"{stage}{clip_tag}  |  {kept_label} {kept} / {s.frame_count}", s.mask_summary()
 
         state = "Tracking done" if s.slam_phase == "done" else str(snap.get("state") or "Starting")
-        dur = float(snap.get("duration", s.duration) or s.duration)
-        ts = float(snap.get("timestamp", 0.0) or 0.0)
-        clock = f"{controller_mod.fmt_clock(ts, False)} / {controller_mod.fmt_clock(dur, False)}"
         video_count = max(int(snap.get("video_count", 0) or 0), len(getattr(s, "video_paths", ()) or ()))
         vid_idx = int(snap.get("active_video_index", 0) or 0)
-        vid_tag = f"  |  Video {min(vid_idx + 1, video_count)}/{video_count}" if video_count > 1 else ""
-        label, value = s.fit_chip()
-        pts = int(snap.get("map_points", 0) or 0)
-        s.peak["cloud"] = pts = max(pts, int(s.peak.get("cloud", 0)))
-        cloud = f"{pts / 1e6:.2f} M" if pts >= 1e6 else f"{pts / 1e3:.0f}k"
-        kf = int(snap.get("keyframes", 0) or 0)
-        loops = int(snap.get("loop_closures", 0) or 0)
+        parallel = bool(snap.get("parallel_submap_active", False))
+        followed_label = str(snap.get("followed_submap_label") or "").strip()
         is_lidar = s.source_kind in ("lidar_rig_mcap", "tersus_mcap") or float(snap.get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+
         if s.slam_phase == "done":
-            kept = s.kept_count() if s.frame_count else kf
-            return (
-                f"{state}{vid_tag}   {clock}",
-                f"{kept} kept  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}",
-            )
+            kept = s.kept_count() if s.frame_count else int(snap.get("keyframes", 0) or 0)
+            warn = ""
+            if cls._has_high_fit_error(s):
+                label, value = s.fit_chip()
+                warn = f"  |  {label} {value}"
+            return state, f"{kept} kept{warn}"
+
         if s.slam_phase == "finishing" or state.lower() in ("draining depth", "adding depth"):
             dm = str(snap.get("depth_message") or "").strip()
             if state.lower() in ("draining depth", "adding depth") and dm:
-                return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  Loops {loops}  |  {dm}"
+                return state, dm
             ba_label = "visual-LiDAR BA" if is_lidar else "global BA"
-            return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  Loops {loops}  |  Cloud {cloud}  |  {ba_label}"
-        ms = float(snap.get("processing_ms", 0.0) or 0.0)
-        unit = "ms/scan" if is_lidar else "ms/frame"
-        return f"{state}{vid_tag}   {clock}", f"KF {kf}  |  {label} {value}  |  Loops {loops}  |  Cloud {cloud}  |  {ms:.0f} {unit}"
+            return state, ba_label
+
+        # Live tracking: stay calm and uncluttered — show active capture/followed submap identity,
+        # and expand line 2 ONLY for exceptional conditions (tracking loss or high fit error).
+        if parallel and followed_label:
+            line1 = cls._tr("capture.hud_following", "Following: {label}").format(label=followed_label)
+        else:
+            vid_tag = f"  |  Video {min(vid_idx + 1, video_count)}/{video_count}" if video_count > 1 else ""
+            line1 = f"{state}{vid_tag}"
+
+        if cls._effective_tracking_lost(s):
+            return line1, cls._tr(
+                "capture.hud_tracking_lost",
+                "Tracking lost — hold steady or revisit mapped area",
+            )
+        if cls._has_high_fit_error(s):
+            label, value = s.fit_chip()
+            return line1, f"{label} {value}"
+        return line1, ""

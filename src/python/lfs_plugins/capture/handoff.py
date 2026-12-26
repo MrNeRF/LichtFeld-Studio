@@ -19,7 +19,7 @@ from typing import Any
 import lichtfeld as lf
 
 from . import preferences as capture_prefs
-from .camera_director import _capture_dataset_location, _work_root
+from .camera_director import _capture_dataset_location, _request_overlay_sync, _work_root
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -249,6 +249,12 @@ class SlamHandoffMixin:
         self.kf_marks, self.loop_marks, self.last_loops = [], [], 0
         self.loop_arcs = []
         self.fit_trace = []
+        self._worker_histories = {}
+        self._active_worker_key = None
+        self._chase_coord_frame = None
+        self._hovered_legend_bucket = None
+        self._timeline_hover_time = None
+        self._hovered_loop_arc = None
         self.fit_unit = "cm" if self.source_kind in ("lidar_rig_mcap", "tersus_mcap") else "px"
         self.match_images = [None, None]
         self.match_ref_images = [None, None]
@@ -265,6 +271,11 @@ class SlamHandoffMixin:
         self.voxel_unit = None
         self._last_auto_voxel_size = None
         self.chase = None
+        if hasattr(self.camera, "reset_state"):
+            self.camera.reset_state()
+        else:
+            self.camera.user_override = False
+            self.camera.commanded = None
         self.camera.mode = "chase"
         self.stage = 4
         for step in (2, 3):
@@ -321,7 +332,9 @@ class SlamHandoffMixin:
 
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
-            self.cutaway_mode = "off" if self.cutaway_mode == "on" else "on"
+            self.cutaway_mode = {"auto": "on", "on": "off", "off": "auto"}.get(
+                getattr(self, "cutaway_mode", "auto"), "auto"
+            )
             if self.publisher is not None:
                 try:
                     self.publisher.set_cutaway_mode(self.cutaway_mode)
@@ -400,6 +413,108 @@ class SlamHandoffMixin:
                     settings.voxel_size = auto_voxel
                     self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
+
+    def slam_timeline_clock(self) -> tuple[float, float]:
+        snap = self.snap or {}
+        if snap.get("parallel_submap_active") and int(snap.get("followed_submap_index", -1)) >= 0:
+            dur = float(snap.get("followed_submap_duration", 0.0) or 0.0)
+            ts = float(snap.get("followed_submap_timestamp", 0.0) or 0.0)
+            if dur > 0.0:
+                return ts, dur
+        ts = float(snap.get("timestamp", 0.0) or 0.0) if self.session is not None else 0.0
+        dur = float(snap.get("duration", self.duration) or self.duration or 0.0)
+        return ts, dur
+
+    def should_show_recenter_pill(self) -> bool:
+        return (
+            bool(self.capture_path)
+            and self.handoff_phase not in ("loading", "settling", "handed_off")
+            and self.slam_phase in ("starting", "running", "finishing", "done")
+            and self.publisher is not None
+            and bool(getattr(self.publisher, "name", ""))
+            and bool(getattr(self.camera, "user_override", False))
+        )
+
+    def recenter_camera(self) -> None:
+        if not self.capture_path or self.publisher is None or not getattr(self.publisher, "name", ""):
+            return
+        if hasattr(self.camera, "clear_user_override"):
+            self.camera.clear_user_override()
+        else:
+            self.camera.user_override = False
+            self.camera.commanded = None
+        if self.slam_phase in ("starting", "running", "finishing"):
+            cur = self.camera._current() if hasattr(self.camera, "_current") else None
+            pose = self.publisher.viewport_state() if hasattr(self.publisher, "viewport_state") else None
+            now = time.monotonic()
+            center = tuple(float(v) for v in pose["center"]) if pose and "center" in pose else None
+            raw_fwd = tuple(float(v) for v in pose["forward"]) if pose and "forward" in pose else None
+            horiz_fwd = None
+            if raw_fwd is not None:
+                n = math.hypot(raw_fwd[0], raw_fwd[2])
+                horiz_fwd = (raw_fwd[0] / n, 0.0, raw_fwd[2] / n) if n > 1e-6 else (0.0, 0.0, 1.0)
+            self.chase = dict(
+                eye=cur[0] if cur is not None else None,
+                target=cur[1] if cur is not None else None,
+                center=center,
+                fwd=horiz_fwd,
+                last=now,
+                t0=now,
+                sway_scale=0.0,
+            )
+            self.camera.mode = "chase"
+            self.camera.commanded = None
+            snap = self.snap or {}
+            self._chase_coord_frame = (
+                bool(snap.get("parallel_submap_active", False)),
+                int(snap.get("followed_submap_index", -1)),
+            )
+        elif self.slam_phase == "done":
+            b = self.final_bounds if self.final_bounds is not None else self.slam_bounds()
+            if b is not None:
+                self.frame_bounds(
+                    b,
+                    azimuth=self._current_azimuth(),
+                    elevation=46.0,
+                    fill=0.82,
+                    duration=1.4,
+                    orbit=True,
+                    deg_per_s=2.5,
+                    force=True,
+                )
+        self.touch()
+
+    def _switch_worker_history(self, new_key: int | None) -> None:
+        if not hasattr(self, "_worker_histories"):
+            self._worker_histories = {}
+        if not hasattr(self, "_active_worker_key"):
+            self._active_worker_key = None
+        if new_key == self._active_worker_key:
+            return
+        if self._active_worker_key is not None:
+            self._worker_histories[self._active_worker_key] = {
+                "kf_marks": list(self.kf_marks),
+                "loop_marks": list(self.loop_marks),
+                "loop_arcs": list(self.loop_arcs),
+                "fit_trace": list(self.fit_trace),
+                "last_loops": int(self.last_loops),
+            }
+        saved = self._worker_histories.get(new_key) if new_key is not None else None
+        if saved is not None:
+            self.kf_marks = list(saved["kf_marks"])
+            self.loop_marks = list(saved["loop_marks"])
+            self.loop_arcs = list(saved["loop_arcs"])
+            self.fit_trace = list(saved["fit_trace"])
+            self.last_loops = int(saved["last_loops"])
+        else:
+            self.kf_marks = []
+            self.loop_marks = []
+            self.loop_arcs = []
+            self.fit_trace = []
+            self.last_loops = 0
+        self._active_worker_key = new_key
+        self.range_rev += 1
+        self.lanes_rev += 1
 
     def _poll_slam(self) -> bool:
         if self.session is None:
@@ -482,6 +597,11 @@ class SlamHandoffMixin:
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
                 self.slam_phase = "running"
+            parallel = bool(state.get("parallel_submap_active", False))
+            worker_idx = int(state.get("followed_submap_index", -1)) if parallel else None
+            worker_key = worker_idx if (parallel and worker_idx is not None and worker_idx >= 0) else None
+            self._switch_worker_history(worker_key)
+
             lens_in = state.get("lens_inliers") or ()
             lens_fe = state.get("lens_features") or ()
             for l_idx in range(2):
@@ -489,11 +609,16 @@ class SlamHandoffMixin:
                 fea = int(lens_fe[l_idx]) if l_idx < len(lens_fe) else 0
                 if inl > 0 or fea > 0:
                     self.match_counts[l_idx] = (inl, fea)
-            ts = float(state.get("timestamp", 0.0) or 0.0)
+            ts = (
+                float(state.get("followed_submap_timestamp", 0.0) or 0.0)
+                if worker_key is not None
+                else float(state.get("timestamp", 0.0) or 0.0)
+            )
             kf = int(state.get("keyframes", 0) or 0)
             if phase_str == "tracking" and (not self.kf_marks or kf != self.kf_marks[-1][1]):
-                self.kf_marks.append((ts, kf))
-                self.range_rev += 1
+                if not self.kf_marks or ts >= self.kf_marks[-1][0] - 1e-3:
+                    self.kf_marks.append((ts, kf))
+                    self.range_rev += 1
             lidar_m = float(state.get("lidar_rmse_m", 0.0) or 0.0)
             reproj_px = float(state.get("reprojection_median_px", 0.0) or state.get("rmse", 0.0) or 0.0)
             proc_ms = float(state.get("processing_ms", 0.0) or 0.0)
@@ -504,15 +629,23 @@ class SlamHandoffMixin:
                 elif reproj_px > 0.0:
                     self.fit_unit = "px"
                     self.fit_trace.append((ts, reproj_px, proc_ms))
-            raw_arcs = state.get("loop_arcs")
-            if raw_arcs is not None and len(raw_arcs) != len(self.loop_arcs):
-                self.loop_arcs = [(float(a), float(b)) for a, b in raw_arcs]
-                self.range_rev += 1
-            loops = int(state.get("loop_closures", 0) or 0)
+            raw_arcs = state.get("followed_submap_loop_arcs") if worker_key is not None else state.get("loop_arcs")
+            if raw_arcs is not None:
+                parsed_arcs = [(float(a), float(b)) for a, b in raw_arcs]
+                if parsed_arcs != self.loop_arcs:
+                    self.loop_arcs = parsed_arcs
+                    self.range_rev += 1
+            loops = (
+                int(state.get("followed_submap_loop_closures", 0) or 0)
+                if worker_key is not None
+                else int(state.get("loop_closures", 0) or 0)
+            )
             if loops > self.last_loops and phase_str in ("tracking", "loop_closure"):
                 self.loop_marks.extend([ts] * (loops - self.last_loops))
                 self.last_loops = loops
                 self.range_rev += 1
+            elif loops < self.last_loops:
+                self.last_loops = loops
             if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase in ("starting", "running"):
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
@@ -645,6 +778,7 @@ class SlamHandoffMixin:
             self.slam_phase = "error"
             self.status[4] = "error"
             self.error = str(state.get("error") or state.get("message") or "")
+        _request_overlay_sync()
         self.touch()
 
     def _update_slam_camera(self) -> None:
@@ -655,20 +789,97 @@ class SlamHandoffMixin:
             return
         if "scene_scale_unit" in pose:
             self._apply_slam_render_settings(pose["scene_scale_unit"])
+        if hasattr(self.camera, "check_user_override") and self.camera.check_user_override():
+            return
+        if getattr(self.camera, "user_override", False):
+            return
         if self.camera.mode != "chase":
             return
         if self.camera.commanded is not None and self.camera.user_moved():
-            self.camera.mode = "idle"
+            if hasattr(self.camera, "mark_user_override"):
+                self.camera.mark_user_override()
+            else:
+                self.camera.mode = "idle"
             return
+
         from .. import slam_panel as sp
+
         now = time.monotonic()
+        snap = self.snap or {}
+        coord_frame = (
+            bool(snap.get("parallel_submap_active", False)),
+            int(snap.get("followed_submap_index", -1)),
+        )
+        prev_frame = getattr(self, "_chase_coord_frame", None)
+        frame_changed = prev_frame is not None and coord_frame != prev_frame
+        self._chase_coord_frame = coord_frame
+
+        center = tuple(float(v) for v in pose["center"])
+        raw_fwd = tuple(float(v) for v in pose["forward"])
+        horiz_fwd = sp._normalize_vec3((raw_fwd[0], 0.0, raw_fwd[2]), fallback=(0.0, 0.0, 1.0))
+        unit = max(0.25, float(pose.get("scene_scale_unit", 1.0)))
+
+        if frame_changed and self.chase is not None:
+            # Independent local submaps have unrelated coordinate origins; reset chase smoothing
+            # immediately while preserving the user's relative viewing angle (no wild fly-throughs).
+            cur_az = math.radians(self._current_azimuth())
+            cur_elev = math.radians(self._current_elevation())
+            dist = unit * (7.2 if pose.get("ceiling_cutaway_active", False) else 4.6)
+            target = (center[0] + horiz_fwd[0] * unit * 1.4, center[1] - 0.20 * unit, center[2] + horiz_fwd[2] * unit * 1.4)
+            eye = (
+                target[0] + dist * math.cos(cur_elev) * math.sin(cur_az),
+                target[1] + dist * math.sin(cur_elev),
+                target[2] + dist * math.cos(cur_elev) * math.cos(cur_az),
+            )
+            self.chase = dict(eye=eye, target=target, center=center, fwd=horiz_fwd, last=now, t0=now, sway_scale=0.0)
+            self.camera._set(eye, target)
+            return
+
         if self.chase is None:
-            self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now)
+            self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now, sway_scale=0.0)
         c = self.chase
         dt = 0.016 if c["last"] is None else max(0.001, min(0.25, now - c["last"]))
         c["last"] = now
+
+        # Smoothly attenuate procedural lateral sway on sharp turns, tracking instability, or stationary segments.
+        eff_state = (
+            str(snap.get("followed_submap_state") or "")
+            if snap.get("parallel_submap_active")
+            else str(snap.get("state") or "")
+        )
+        lidar_m = float(snap.get("lidar_rmse_m", 0.0) or 0.0)
+        reproj_px = float(snap.get("reprojection_median_px", 0.0) or snap.get("rmse", 0.0) or 0.0)
+        unstable = (
+            eff_state == "Lost"
+            or bool(snap.get("live_camera_is_ghost", False))
+            or lidar_m > 0.15
+            or (lidar_m <= 0.0 and reproj_px > 2.0)
+        )
+        if unstable or c["center"] is None:
+            target_sway = 0.0
+        else:
+            step_dist = math.dist(center, c["center"])
+            move_rate = step_dist / max(unit * max(dt, 0.04), 1e-3)
+            move_gate = min(1.0, max(0.0, move_rate / 0.16))
+            if c["fwd"] is not None:
+                turn_cos = max(-1.0, min(1.0, horiz_fwd[0] * c["fwd"][0] + horiz_fwd[2] * c["fwd"][2]))
+                turn_gate = min(1.0, max(0.0, (turn_cos - 0.82) / 0.16))
+            else:
+                turn_gate = 1.0
+            target_sway = move_gate * turn_gate
+        sway_alpha = 1.0 - math.exp(-dt / 0.65)
+        c["sway_scale"] = (1.0 - sway_alpha) * float(c.get("sway_scale", 0.0)) + sway_alpha * target_sway
+
         eye, target, _up, c["center"], c["fwd"] = sp._chase_34_view(
-            c["eye"], c["target"], c["center"], c["fwd"], pose, dt, now - c["t0"]
+            c["eye"],
+            c["target"],
+            c["center"],
+            c["fwd"],
+            pose,
+            dt,
+            now - c["t0"],
+            tracking_unstable=unstable,
+            sway_scale=c["sway_scale"],
         )
         c["eye"], c["target"] = eye, target
         self.camera._set(eye, target)
@@ -711,7 +922,9 @@ class SlamHandoffMixin:
         self._sync_timeline_dock(force=True)
         b = self.slam_bounds()
         self.final_bounds = b
-        if b is not None:
+        if hasattr(self.camera, "check_user_override"):
+            self.camera.check_user_override()
+        if b is not None and not getattr(self.camera, "user_override", False):
             self.frame_bounds(
                 b,
                 azimuth=self._current_azimuth(),
@@ -724,11 +937,24 @@ class SlamHandoffMixin:
         self.touch()
 
     def _current_azimuth(self) -> float:
-        cam = lf.get_camera()
+        getter = getattr(lf, "get_camera", None)
+        cam = getter() if callable(getter) else None
         if cam is None:
             return 215.0
         e, t = cam.eye, cam.target
         return math.degrees(math.atan2(e[0] - t[0], e[2] - t[2]))
+
+    def _current_elevation(self) -> float:
+        getter = getattr(lf, "get_camera", None)
+        cam = getter() if callable(getter) else None
+        if cam is None:
+            return 34.0
+        e, t = cam.eye, cam.target
+        horiz = math.hypot(e[0] - t[0], e[2] - t[2])
+        if horiz < 1e-5:
+            return 34.0
+        elev = math.degrees(math.atan2(e[1] - t[1], horiz))
+        return max(26.0, min(44.0, elev))
 
     def timeline_is_visible(self) -> bool:
         if not self.timeline_visible:
@@ -1669,6 +1895,7 @@ class SlamHandoffMixin:
         self.handoff_counts["disabled"] = 0
         self.handoff_phase = "settling"
         self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
+        _request_overlay_sync()
         self.touch()
 
     @staticmethod
@@ -1711,9 +1938,12 @@ class SlamHandoffMixin:
                 settings.background_color = (0.038, 0.056, 0.088)
             self._configure_lens_params_for_handoff()
             self._set_iteration_budget()
+            if hasattr(self.camera, "check_user_override"):
+                self.camera.check_user_override()
             lb = self.loaded_bounds()
             b = lb if lb is not None else self.final_bounds
-            if b is not None:
+            st["framed_bounds"] = b
+            if b is not None and not getattr(self.camera, "user_override", False):
                 self._frame_overview(b)
             self.open_training_tab()
             st["framed_at"] = now
@@ -1722,14 +1952,25 @@ class SlamHandoffMixin:
             self.touch()
         elif not st["rechecked"] and now - st["framed_at"] > 2.5:
             st["rechecked"] = True
-            if self.camera.mode == "idle":
+            if hasattr(self.camera, "check_user_override"):
+                self.camera.check_user_override()
+            if self.camera.mode == "idle" and not getattr(self.camera, "user_override", False):
                 lb = self.loaded_bounds()
                 b = lb if lb is not None else self.final_bounds
-                if b is not None:
+                if b is not None and b != st.get("framed_bounds"):
                     self._frame_overview(b)
 
     def _frame_overview(self, bounds) -> None:
-        self.frame_bounds(bounds, azimuth=220.0, elevation=28.0, fill=1.3, duration=1.8, orbit=False)
+        if getattr(self.camera, "user_override", False):
+            return
+        self.frame_bounds(
+            bounds,
+            azimuth=self._current_azimuth(),
+            elevation=self._current_elevation(),
+            fill=1.3,
+            duration=1.8,
+            orbit=False,
+        )
 
     def _set_iteration_budget(self) -> None:
         params = lf.optimization_params()

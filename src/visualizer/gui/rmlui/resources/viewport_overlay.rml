@@ -31,6 +31,11 @@
     </div>
     <div id="comparison-name-left" class="comparison-name hidden"></div>
     <div id="comparison-name-right" class="comparison-name hidden"></div>
+    <button id="capture-recenter-pill"
+            class="capture-recenter-pill hidden"
+            data-class-hidden="!show_capture_recenter"
+            data-event-click="overlay_action('capture_recenter')"
+            data-attr-title="capture_recenter_hint">{{ capture_recenter_label }}</button>
     <div id="split-divider-overlay" class="viewport-split-divider hidden"></div>
     <div id="empty-state-hint" class="empty-state-hint hidden" data-class-hidden="!show_empty_state">
         <div class="empty-state-body">

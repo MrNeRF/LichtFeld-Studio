@@ -608,17 +608,29 @@ class LaneRenderer:
                 if 0 <= xx < w and dx * dx + dy * dy <= r2:
                     self._set_px(buf, w, xx, yy, rgb, alpha)
 
-    def slam_loops_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
-        d = max(1e-6, float(studio.duration or 0.0))
+    @staticmethod
+    def _slam_clock(studio) -> tuple[float, float]:
+        clock_fn = getattr(studio, "slam_timeline_clock", None)
+        if callable(clock_fn):
+            try:
+                ts, dur = clock_fn()
+                return float(ts or 0.0), float(dur or 0.0)
+            except Exception:
+                pass
         ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        return ts, float(studio.duration or 0.0)
+
+    def slam_loops_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
+        ts, raw_dur = self._slam_clock(studio)
+        d = max(1e-6, raw_dur)
         native = getattr(getattr(lf, "capture", None), "render_slam_loops_lane", None)
         if callable(native):
             kf_times = [float(t) for t, _kf in getattr(studio, "kf_marks", ())]
             arcs = [(float(a), float(b)) for a, b in (getattr(studio, "loop_arcs", ()) or ())]
             marks = sorted(set(round(float(t), 1) for t in (getattr(studio, "loop_marks", ()) or ())))
-            return native(int(w), int(h), float(studio.duration or 0.0), ts, kf_times, arcs, marks, float(dp_scale))
+            return native(int(w), int(h), raw_dur, ts, kf_times, arcs, marks, float(dp_scale))
         buf, x_now = self._match_canvas(w, h, ts, d)
-        if studio.duration <= 0.0 or h < 12:
+        if raw_dur <= 0.0 or h < 12:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
         rail_h = min(8, max(4, h // 9))
@@ -785,17 +797,17 @@ class LaneRenderer:
         return max(top_pad, min(max(top_pad, h - 2), int(round(y_base - frac * usable_h))))
 
     def slam_fit_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
-        d = max(1e-6, float(studio.duration or 0.0))
-        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        ts, raw_dur = self._slam_clock(studio)
+        d = max(1e-6, raw_dur)
         ymax, thresh, _unit = self.fit_scale_and_threshold(studio)
         native = getattr(getattr(lf, "capture", None), "render_slam_fit_lane", None)
         if callable(native):
             trace = getattr(studio, "fit_trace", ()) or ()
             xs_tr = [float(pt[0]) for pt in trace]
             ys_tr = [float(pt[1]) for pt in trace]
-            return native(int(w), int(h), float(studio.duration or 0.0), ts, xs_tr, ys_tr, float(ymax), float(thresh), float(dp_scale))
+            return native(int(w), int(h), raw_dur, ts, xs_tr, ys_tr, float(ymax), float(thresh), float(dp_scale))
         buf, x_now = self._match_canvas(w, h, ts, d)
-        if studio.duration <= 0.0 or h < 8:
+        if raw_dur <= 0.0 or h < 8:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
         top_pad = max(6, int(round(7.0 * max(0.75, min(3.0, float(dp_scale))))))

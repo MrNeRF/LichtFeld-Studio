@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "Klipy z 0 klatkami kluczowymi: {clips}",
     "merge_failed_clips": "Nieudane klipy: {clips}",
     "merge_cancelled_count": "{count} anulowanych",
-    "submap_state_cancelled": "Anulowano"
+    "submap_state_cancelled": "Anulowano",
+    "recenter_camera": "Wyśrodkuj",
+    "recenter_camera_hint": "Przywróć kamerę do śledzenia rekonstrukcji na żywo",
+    "vis_cutaway_auto": "Przekrój: Auto",
+    "vis_cutaway_on": "Przekrój: Wł.",
+    "hud_tracking_lost": "Utracono śledzenie — utrzymaj stabilność lub wróć do zmapowanego obszaru",
+    "hud_following": "Śledzenie: {label}",
+    "loop_arc_hover": "Pętla {start} ↔ {end}"
   }
 }

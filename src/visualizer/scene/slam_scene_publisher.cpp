@@ -28,12 +28,15 @@
 #include <cmath>
 #include <deque>
 #include <format>
+#include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <slam/session.hpp>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace lfs::vis {
@@ -620,12 +623,116 @@ namespace lfs::vis {
 
         std::array<float, 3> trajectoryGradientColor(float s) {
             s = std::clamp(s, 0.0f, 1.0f);
-            const float tail = std::clamp((s - 0.85f) / 0.15f, 0.0f, 1.0f);
             return {
-                std::clamp(0.05f + 0.15f * s + 0.80f * tail, 0.0f, 1.0f),
-                std::clamp(0.68f + 0.28f * s - 0.18f * tail, 0.0f, 1.0f),
-                std::clamp(0.95f + 0.05f * s - 0.72f * tail, 0.0f, 1.0f),
+                std::clamp(0.10f + 0.14f * s, 0.0f, 1.0f),
+                std::clamp(0.68f + 0.22f * s, 0.0f, 1.0f),
+                std::clamp(0.88f + 0.10f * s, 0.0f, 1.0f),
             };
+        }
+
+        uint64_t poseKey(const uint32_t video_index, const uint32_t pose_id) noexcept {
+            return (static_cast<uint64_t>(video_index) << 32) | static_cast<uint64_t>(pose_id);
+        }
+
+        uint64_t quantizeSpatialKey(const glm::vec3& p, const float cell_size) noexcept {
+            const float inv = 1.0f / std::max(cell_size, 1e-3f);
+            const auto qx = static_cast<int64_t>(std::floor(p.x * inv));
+            const auto qy = static_cast<int64_t>(std::floor(p.y * inv));
+            const auto qz = static_cast<int64_t>(std::floor(p.z * inv));
+            return packDenseCellKey(qx, qy, qz);
+        }
+
+        float computePointVectorSpan(const std::vector<glm::vec3>& pts) noexcept {
+            if (pts.size() < 2)
+                return 0.0f;
+            glm::vec3 lo(std::numeric_limits<float>::infinity());
+            glm::vec3 hi(-std::numeric_limits<float>::infinity());
+            const size_t step = std::max<size_t>(1, pts.size() / 512);
+            bool any = false;
+            for (size_t i = 0; i < pts.size(); i += step) {
+                const auto& pt = pts[i];
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    continue;
+                lo = glm::min(lo, pt);
+                hi = glm::max(hi, pt);
+                any = true;
+            }
+            return any ? glm::length(hi - lo) : 0.0f;
+        }
+
+        std::optional<glm::vec3> resolveTrajectoryPointAtTime(
+            const std::vector<slam::CameraSample>& poses,
+            const std::vector<glm::vec3>* override_positions,
+            const std::vector<slam::CameraSample>* fallback_cameras,
+            const double target_time) {
+            if (!std::isfinite(target_time))
+                return std::nullopt;
+            constexpr double kMaxTimeToleranceSec = 2.5;
+            const auto pos_at = [&](const size_t i) -> glm::vec3 {
+                if (override_positions && i < override_positions->size())
+                    return (*override_positions)[i];
+                return glm::vec3(poses[i].center);
+            };
+            const auto finite_pos = [](const glm::vec3& v) {
+                return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+            };
+
+            // 1. Prefer exact bracketing interval inside a single contiguous segment.
+            double best_bracket_span = std::numeric_limits<double>::infinity();
+            std::optional<glm::vec3> bracket_pos;
+            for (size_t i = 1; i < poses.size(); ++i) {
+                if (poses[i].starts_segment || poses[i].source_video_index != poses[i - 1].source_video_index)
+                    continue;
+                const double t0 = poses[i - 1].timestamp;
+                const double t1 = poses[i].timestamp;
+                const double lo = std::min(t0, t1);
+                const double hi = std::max(t0, t1);
+                if (target_time >= lo - 1e-6 && target_time <= hi + 1e-6) {
+                    const double span = hi - lo;
+                    if (span <= kMaxTimeToleranceSec * 2.0 && span < best_bracket_span) {
+                        const glm::vec3 p0 = pos_at(i - 1);
+                        const glm::vec3 p1 = pos_at(i);
+                        if (finite_pos(p0) && finite_pos(p1)) {
+                            const float u = span > 1e-6 ? static_cast<float>(std::clamp((target_time - t0) / (t1 - t0), 0.0, 1.0)) : 0.0f;
+                            bracket_pos = glm::mix(p0, p1, u);
+                            best_bracket_span = span;
+                        }
+                    }
+                }
+            }
+            if (bracket_pos)
+                return bracket_pos;
+
+            // 2. Fall back to nearest pose sample within tolerance.
+            double best_dt = kMaxTimeToleranceSec;
+            std::optional<glm::vec3> nearest_pos;
+            for (size_t i = 0; i < poses.size(); ++i) {
+                const double dt = std::abs(poses[i].timestamp - target_time);
+                if (dt <= best_dt) {
+                    const glm::vec3 p = pos_at(i);
+                    if (finite_pos(p)) {
+                        best_dt = dt;
+                        nearest_pos = p;
+                    }
+                }
+            }
+            if (nearest_pos)
+                return nearest_pos;
+
+            // 3. Fall back to snapshot cameras when trajectory history is unavailable.
+            if (fallback_cameras) {
+                for (const auto& cam : *fallback_cameras) {
+                    const double dt = std::abs(cam.timestamp - target_time);
+                    if (dt <= best_dt) {
+                        const glm::vec3 p(cam.center);
+                        if (finite_pos(p)) {
+                            best_dt = dt;
+                            nearest_pos = p;
+                        }
+                    }
+                }
+            }
+            return nearest_pos;
         }
 
         glm::vec3 clipGroupPaletteColor(const size_t index) {
@@ -679,6 +786,106 @@ namespace lfs::vis {
         }
 
     } // namespace
+
+    float slamLandmarkSupportScore(const int32_t track_length, const float parallax_deg) noexcept {
+        const float track_u = std::clamp((static_cast<float>(track_length) - 2.0f) / 5.0f, 0.0f, 1.0f);
+        const float para_u = std::isfinite(parallax_deg)
+                                 ? std::clamp((parallax_deg - 1.0f) / 6.0f, 0.0f, 1.0f)
+                                 : 0.5f;
+        return std::clamp(0.60f * track_u + 0.40f * para_u, 0.0f, 1.0f);
+    }
+
+    float slamSparseSupportFactor(const int32_t track_length, const float parallax_deg) noexcept {
+        return 0.42f + 0.58f * slamLandmarkSupportScore(track_length, parallax_deg);
+    }
+
+    std::vector<size_t> decimateSlamTrajectoryIndices(
+        const std::vector<glm::vec3>& points,
+        const std::vector<uint8_t>& forced_keep,
+        const size_t budget) {
+        const size_t n = points.size();
+        if (n == 0 || budget == 0)
+            return {};
+        if (n <= budget) {
+            std::vector<size_t> all(n);
+            std::iota(all.begin(), all.end(), 0);
+            return all;
+        }
+        if (budget == 1)
+            return {0};
+
+        std::vector<uint8_t> keep(n, 0);
+        keep[0] = 1;
+        keep[n - 1] = 1;
+        for (size_t i = 0; i < std::min(n, forced_keep.size()); ++i) {
+            if (forced_keep[i] != 0)
+                keep[i] = 1;
+        }
+
+        std::vector<size_t> forced_indices;
+        forced_indices.reserve(std::min(n, budget));
+        for (size_t i = 0; i < n; ++i) {
+            if (keep[i])
+                forced_indices.push_back(i);
+        }
+        if (forced_indices.size() >= budget) {
+            std::vector<size_t> out;
+            out.reserve(budget);
+            for (size_t k = 0; k < budget; ++k) {
+                const size_t pos = (k * (forced_indices.size() - 1)) / (budget - 1);
+                out.push_back(forced_indices[pos]);
+            }
+            return out;
+        }
+
+        const size_t rem = budget - forced_indices.size();
+        const size_t anchor_stride = std::max<size_t>(2, n / std::max<size_t>(1, budget / 4));
+        struct Candidate {
+            float score = 0.0f;
+            size_t index = 0;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(n - forced_indices.size());
+        for (size_t i = 1; i + 1 < n; ++i) {
+            if (keep[i])
+                continue;
+            const glm::vec3 d0 = points[i] - points[i - 1];
+            const glm::vec3 d1 = points[i + 1] - points[i];
+            const glm::vec3 chord = points[i + 1] - points[i - 1];
+            const float l0 = glm::length(d0);
+            const float l1 = glm::length(d1);
+            const float lc = glm::length(chord);
+            float turn = 0.0f;
+            if (l0 > 1e-6f && l1 > 1e-6f) {
+                const float cos_t = std::clamp(glm::dot(d0, d1) / (l0 * l1), -1.0f, 1.0f);
+                turn = 1.0f - cos_t;
+            }
+            const float perp = lc > 1e-6f ? (glm::length(glm::cross(d0, d1)) / lc) : 0.0f;
+            float score = turn * (0.25f + 0.75f * std::min(l0, l1)) + perp * 2.0f;
+            if (i % anchor_stride == 0)
+                score += 1e-4f;
+            candidates.push_back({score, i});
+        }
+
+        if (candidates.size() > rem) {
+            auto nth = candidates.begin() + static_cast<std::ptrdiff_t>(rem);
+            std::nth_element(candidates.begin(), nth, candidates.end(),
+                             [](const Candidate& a, const Candidate& b) {
+                                 return a.score != b.score ? a.score > b.score : a.index < b.index;
+                             });
+            candidates.resize(rem);
+        }
+        for (const auto& cand : candidates)
+            keep[cand.index] = 1;
+
+        std::vector<size_t> out;
+        out.reserve(budget);
+        for (size_t i = 0; i < n; ++i) {
+            if (keep[i])
+                out.push_back(i);
+        }
+        return out;
+    }
 
     std::array<std::array<float, 3>, 2> slamPointBounds(const core::Tensor& tensor) {
         if (!tensor.is_valid() || tensor.dtype() != core::DataType::Float32 ||
@@ -849,7 +1056,13 @@ namespace lfs::vis {
         double last_wave_tick_sec_ = -10.0;
         size_t wave_active_begin_ = 0;
         bool wave_needs_settle_pass_ = false;
+        float wave_peak_intensity_ = 0.38f;
         std::deque<std::pair<size_t, double>> wave_cohorts_;
+
+        // One-shot calm desaturated dim state during active loop-closure map warp.
+        bool depth_loop_dimmed_ = false;
+        uint64_t depth_loop_dimmed_epoch_ = UINT64_MAX;
+        float displayed_depth_span_ = 0.0f;
 
         void advanceSettledWaveCohorts(const double now_s, const size_t total_points) noexcept {
             while (!wave_cohorts_.empty() && now_s > wave_cohorts_.front().second) {
@@ -862,14 +1075,49 @@ namespace lfs::vis {
             }
         }
 
-        // Live loop-closure pulse rings & live camera pose state.
+        // Loop-closure endpoint cues, trajectory heal glide, trouble memory, and interactive hover state.
         size_t last_loop_closures_ = 0;
-        std::vector<SlamLiveOverlayData::LoopRing> loop_rings_;
+        size_t last_loop_arc_count_ = 0;
+        std::vector<SlamLiveOverlayData::LoopClosureCue> loop_cues_;
+        std::vector<glm::vec3> trajectory_glide_from_;
+        double trajectory_glide_start_sec_ = -10.0;
+        double trajectory_glide_dur_sec_ = 0.65;
+        bool trajectory_glide_active_ = false;
+        std::unordered_map<uint64_t, uint8_t> pose_trouble_flags_;
+        std::optional<double> timeline_hover_time_;
+        std::optional<std::pair<double, double>> hovered_loop_arc_;
+        std::optional<int> hovered_legend_bucket_;
+
+        // Parallel submap frame tracking, camera pose easing, transition fade, and merge reveal.
+        bool has_published_frame_id_ = false;
+        bool last_parallel_submap_active_ = false;
+        int last_published_frame_id_ = -1;
+        double submap_transition_start_sec_ = -10.0;
+        double submap_transition_dur_sec_ = 0.20;
+        double merge_reveal_start_sec_ = -10.0;
+        double merge_reveal_dur_sec_ = 2.4;
+        struct LivePoseEase {
+            glm::vec3 from_pos{0.0f};
+            glm::quat from_rot{1.0f, 0.0f, 0.0f, 0.0f};
+            glm::vec3 to_pos{0.0f};
+            glm::quat to_rot{1.0f, 0.0f, 0.0f, 0.0f};
+            double start_sec = 0.0;
+            double duration_sec = 0.34;
+            double last_update_sec = 0.0;
+            bool initialized = false;
+        };
+        std::map<uint32_t, LivePoseEase> live_pose_ease_;
+
         glm::vec3 live_cam_pos_map_{0.0f};
         glm::vec3 live_cam_fwd_map_{0.0f, 0.0f, 1.0f};
         bool has_live_cam_map_ = false;
         std::vector<glm::vec3> cached_sparse_map_pts_;
+        std::vector<float> cached_sparse_support_;
         core::Tensor cached_sparse_source_;
+        core::Tensor cached_sparse_tracks_source_;
+        core::Tensor cached_sparse_parallax_source_;
+        std::unordered_set<uint64_t> prev_selected_landmark_keys_;
+        std::unordered_set<uint64_t> prev_selected_ray_keys_;
 
         // Immutable snapshot sources matching currently published dense surface.
         core::Tensor depth_source_;
@@ -1031,11 +1279,12 @@ namespace lfs::vis {
         }
 
         bool usesProcessedDisplayBuffer() const {
-            return color_mode_ != SlamColorMode::RawRgb || ceiling_cut_active_;
+            return color_mode_ != SlamColorMode::RawRgb || ceiling_cut_active_ || depth_loop_dimmed_;
         }
 
         SlamSurfaceDisplayParams makeDisplayParams(size_t begin, size_t end, float now_sec,
-                                                   bool allow_scan_wave = true) const {
+                                                   bool allow_scan_wave = true,
+                                                   float surface_dim = 0.0f) const {
             const glm::vec3 up = gravityUpInMap(published_alignment_);
             const glm::vec3 light = keyLightDirInMap(published_alignment_);
             SlamSurfaceDisplayParams params{};
@@ -1045,8 +1294,11 @@ namespace lfs::vis {
             params.light_dir = {light.x, light.y, light.z};
             params.now_sec = now_sec;
             params.wave_duration_sec = 1.55f;
+            params.wave_peak_intensity = wave_peak_intensity_;
+            params.surface_dim = surface_dim;
             params.scan_wave_enabled =
-                allow_scan_wave && (color_mode_ == SlamColorMode::LiveRgb) && visual_options_.scan_wavefront;
+                allow_scan_wave && surface_dim <= 1e-4f &&
+                (color_mode_ == SlamColorMode::LiveRgb) && visual_options_.scan_wavefront;
             params.ceiling_cut_enabled = ceiling_cut_active_;
             params.ceiling_cut_dh = ceiling_cut_dh_;
             params.ceiling_soft_dh = ceiling_soft_dh_;
@@ -1063,7 +1315,8 @@ namespace lfs::vis {
                                      const core::Tensor& src_cols_gpu,
                                      const core::Tensor& src_nrms_gpu,
                                      size_t begin, size_t end, float now_sec,
-                                     bool allow_scan_wave = true) {
+                                     bool allow_scan_wave = true,
+                                     float surface_dim = 0.0f) {
             if (end <= begin)
                 return;
             const auto pts_c = src_pts_gpu.contiguous();
@@ -1072,11 +1325,11 @@ namespace lfs::vis {
                                     src_nrms_gpu.shape()[1] == 3 && src_nrms_gpu.shape()[0] >= end;
             const auto nrms_c = valid_nrms ? src_nrms_gpu.contiguous() : core::Tensor{};
             const float* birth_ptr =
-                (allow_scan_wave && depth_birth_times_storage_.is_valid() &&
+                (allow_scan_wave && surface_dim <= 1e-4f && depth_birth_times_storage_.is_valid() &&
                  depth_birth_times_storage_.shape()[0] >= end)
                     ? depth_birth_times_storage_.ptr<float>()
                     : nullptr;
-            const auto params = makeDisplayParams(begin, end, now_sec, allow_scan_wave);
+            const auto params = makeDisplayParams(begin, end, now_sec, allow_scan_wave, surface_dim);
             const cudaStream_t stream = pts_c.stream();
             launchSlamLiveSurfaceDisplay(
                 pts_c.ptr<float>(),
@@ -1168,7 +1421,9 @@ namespace lfs::vis {
                         wave_active_until_sec_ = 0.0;
                         wave_needs_settle_pass_ = false;
                     }
-                    runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(), !finalized_);
+                    runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(),
+                                            !finalized_ && !depth_loop_dimmed_,
+                                            depth_loop_dimmed_ ? 0.55f : 0.0f);
                     depth_node->point_cloud->means =
                         residentPrefix(depth_display_points_storage_, n, "slam.display_points");
                     depth_node->point_cloud->colors =
@@ -1263,15 +1518,65 @@ namespace lfs::vis {
                     continue;
                 const auto cit = proposed_camera_clip_indices_.find(cam_id);
                 const uint32_t clip_idx = cit != proposed_camera_clip_indices_.end() ? cit->second : 0u;
-                const auto col = colorForBucket(colorBucketForClip(clip_idx, latest));
+                const int bucket = colorBucketForClip(clip_idx, latest);
+                const auto col = colorForBucket(bucket);
                 if (col) {
+                    float scale = 1.0f;
+                    float alpha = 1.0f;
+                    if (hovered_legend_bucket_.has_value()) {
+                        if (bucket == *hovered_legend_bucket_) {
+                            scale = 1.25f;
+                            alpha = 1.0f;
+                        } else {
+                            scale = 0.85f;
+                            alpha = 0.22f;
+                        }
+                    }
                     setCameraFrustumStyle(
                         cam_node->camera,
-                        {.scale = 1.0f, .color = glm::vec4(*col, 1.0f), .always_visible = false});
+                        {.scale = scale, .color = glm::vec4(*col, alpha), .always_visible = false});
                 } else {
                     setCameraFrustumStyle(cam_node->camera, {});
                 }
             }
+        }
+
+        void computeCurrentTrajectoryPositions(const double now_s, std::vector<glm::vec3>& out) const {
+            out.resize(trajectory_poses_.size());
+            float ease = 1.0f;
+            const bool gliding = trajectory_glide_active_ &&
+                                 trajectory_glide_from_.size() == trajectory_poses_.size() &&
+                                 trajectory_glide_dur_sec_ > 1e-4;
+            if (gliding) {
+                const float u = static_cast<float>(
+                    std::clamp((now_s - trajectory_glide_start_sec_) / trajectory_glide_dur_sec_, 0.0, 1.0));
+                ease = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+            }
+            for (size_t i = 0; i < trajectory_poses_.size(); ++i) {
+                const glm::vec3 dst(trajectory_poses_[i].center);
+                out[i] = gliding ? glm::mix(trajectory_glide_from_[i], dst, ease) : dst;
+            }
+        }
+
+        static glm::mat4 poseMat4FromPosQuat(const glm::vec3& pos, const glm::quat& rot) {
+            glm::mat4 world(glm::mat3_cast(glm::normalize(rot)));
+            world[3] = glm::vec4(pos, 1.0f);
+            return world;
+        }
+
+        void evaluatePoseEase(const LivePoseEase& ease, const double now_s, glm::vec3& out_pos, glm::quat& out_rot) const {
+            if (!ease.initialized || ease.duration_sec <= 1e-4) {
+                out_pos = ease.to_pos;
+                out_rot = ease.to_rot;
+                return;
+            }
+            const float u = static_cast<float>(std::clamp((now_s - ease.start_sec) / ease.duration_sec, 0.0, 1.0));
+            const float t = 1.0f - (1.0f - u) * (1.0f - u);
+            out_pos = glm::mix(ease.from_pos, ease.to_pos, t);
+            glm::quat target = ease.to_rot;
+            if (glm::dot(ease.from_rot, target) < 0.0f)
+                target = -target;
+            out_rot = glm::normalize(glm::slerp(ease.from_rot, target, t));
         }
 
         void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
@@ -1281,6 +1586,7 @@ namespace lfs::vis {
                 return;
             }
 
+            const double now_s = steadyClockSec();
             const auto root_world = rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
             const float world_scale = slamOverlayWorldScale(root_world);
 
@@ -1288,11 +1594,24 @@ namespace lfs::vis {
             overlay.active = true;
             overlay.running = latest ? latest->running : false;
             overlay.has_lidar = latest && latest->calibration_source.find("LiDAR") != std::string::npos;
-            overlay.tracking_lost = latest && latest->state == "Lost";
+            const bool effective_lost =
+                latest && (latest->parallel_submap_active
+                               ? (latest->followed_submap_state == "Lost" || latest->live_camera_is_ghost)
+                               : (latest->state == "Lost" || latest->live_camera_is_ghost));
+            overlay.tracking_lost = effective_lost;
+            overlay.live_camera_ghost = latest && latest->live_camera_is_ghost;
+            if (submap_transition_dur_sec_ > 1e-4 && now_s < submap_transition_start_sec_ + submap_transition_dur_sec_) {
+                const float u = static_cast<float>(
+                    std::clamp((now_s - submap_transition_start_sec_) / submap_transition_dur_sec_, 0.0, 1.0));
+                overlay.transition_alpha = u * u * (3.0f - 2.0f * u);
+            } else {
+                overlay.transition_alpha = 1.0f;
+            }
             overlay.root_uuid = root_;
             overlay.map_scale_unit = scene_h_cam_;
             overlay.scale_unit = std::max(0.15f, scene_h_cam_ * world_scale);
             overlay.options = visual_options_;
+            overlay.hovered_legend_bucket = hovered_legend_bucket_;
 
             // 1. Live camera representations in visualizer world space (lens-accurate per lens).
             const bool need_frustums = visual_options_.show_camera_frustum || visual_options_.show_scan_beam ||
@@ -1336,129 +1655,385 @@ namespace lfs::vis {
                 push_live_frustum(UINT32_MAX - 1, 1);
             }
 
-            // 2. Smooth connected trajectory ribbons (subsampled cleanly to <= ~1000 points total).
-            if (visual_options_.show_trajectory_ribbon && trajectory_poses_.size() >= 2) {
-                const size_t total = trajectory_poses_.size();
-                const size_t step = std::max<size_t>(1, total / 900);
-                std::vector<glm::vec3> seg;
-                int seg_bucket = -1;
-                auto flush_seg = [&]() {
-                    if (seg.size() >= 2) {
-                        overlay.trajectory_segments.push_back(std::move(seg));
-                        overlay.trajectory_segment_colors.push_back(colorForBucket(seg_bucket));
-                    }
-                    seg.clear();
-                };
-                for (size_t i = 0; i < total; ++i) {
-                    const int cur_bucket = colorBucketForClip(trajectory_poses_[i].source_video_index, latest);
-                    const bool color_changed = (i > 0 && cur_bucket != seg_bucket);
-                    const bool is_break = (i > 0 && trajectory_poses_[i].starts_segment) || color_changed;
-                    const bool keep = is_break || (i % step == 0) || (i + 1 == total);
-                    if (is_break)
-                        flush_seg();
-                    if (!keep)
-                        continue;
-                    const auto& c = trajectory_poses_[i].center;
-                    if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z))
-                        continue;
-                    const glm::vec3 v(c);
-                    if (seg.empty())
-                        seg_bucket = cur_bucket;
-                    if (seg.empty() || glm::length(v - seg.back()) > 1e-4f)
-                        seg.push_back(v);
+            std::vector<glm::vec3> current_traj_positions;
+            if (!trajectory_poses_.empty())
+                computeCurrentTrajectoryPositions(now_s, current_traj_positions);
+
+            // 2. Endpoint- and corner-preserving trajectory ribbons (strictly <= 900 vertices),
+            //    with trouble memory, tracking-gap dotted bridges, and smooth merge color reveal.
+            float merge_color_blend = 0.0f;
+            if (camera_color_mode_ == SlamCameraColorMode::Default && merge_reveal_dur_sec_ > 1e-4 &&
+                now_s >= merge_reveal_start_sec_ && now_s < merge_reveal_start_sec_ + merge_reveal_dur_sec_) {
+                const double elapsed = now_s - merge_reveal_start_sec_;
+                const double hold_s = 0.9;
+                if (elapsed <= hold_s) {
+                    merge_color_blend = 1.0f;
+                } else {
+                    const float u = static_cast<float>(
+                        std::clamp((elapsed - hold_s) / std::max(0.1, merge_reveal_dur_sec_ - hold_s), 0.0, 1.0));
+                    merge_color_blend = 1.0f - (u * u * (3.0f - 2.0f * u));
                 }
-                flush_seg();
             }
 
-            // 3. Active tracked 3D sparse SLAM landmarks visible across all live lenses + sighting rays.
-            if ((visual_options_.show_active_landmarks || visual_options_.show_sighting_rays) &&
-                overlay.running && !overlay.live_frustums.empty() && !cached_sparse_map_pts_.empty()) {
-                const float max_d = std::clamp(overlay.scale_unit * 8.5f, 2.5f, 45.0f);
-                const float min_d = std::max(0.08f, overlay.scale_unit * 0.14f);
-                const float max_d2 = max_d * max_d;
-                const float min_d2 = min_d * min_d;
+            if (visual_options_.show_trajectory_ribbon && trajectory_poses_.size() >= 2) {
+                const size_t total = trajectory_poses_.size();
+                std::vector<glm::vec3> valid_pts;
+                std::vector<size_t> valid_orig;
+                std::vector<int> valid_buckets;
+                std::vector<uint8_t> valid_trouble;
+                valid_pts.reserve(total);
+                valid_orig.reserve(total);
+                valid_buckets.reserve(total);
+                valid_trouble.reserve(total);
 
-                struct VisibleLandmark {
-                    glm::vec3 point;
-                    unsigned lens_index;
-                };
-                std::vector<VisibleLandmark> visible;
-                visible.reserve(256);
-                const size_t n_sp = cached_sparse_map_pts_.size();
-                const size_t stride = std::max<size_t>(1, n_sp / 6000);
-                for (size_t i = 0; i < n_sp; i += stride) {
-                    const glm::vec3 pw = glm::vec3(root_world * glm::vec4(cached_sparse_map_pts_[i], 1.0f));
-                    for (const auto& fr : overlay.live_frustums) {
-                        if (!lens_visible[fr.lens_index])
-                            continue;
-                        const glm::vec3 d = pw - fr.center;
-                        const float d2 = glm::dot(d, d);
-                        if (d2 < min_d2 || d2 > max_d2)
-                            continue;
-                        bool in_fov = false;
-                        const auto shape = core::cameraLensShapeForModel(fr.model_type);
-                        if (shape == core::CameraLensShape::Equirectangular) {
-                            in_fov = true;
-                        } else if (shape == core::CameraLensShape::Fisheye) {
-                            const float inv_len = 1.0f / std::sqrt(d2);
-                            const float z = glm::dot(d, fr.forward) * inv_len;
-                            const float x = glm::dot(d, fr.right) * inv_len;
-                            const float y = -glm::dot(d, fr.down) * inv_len;
-                            const float theta = std::acos(std::clamp(z, -1.0f, 1.0f));
-                            const float phi = std::atan2(y, x);
-                            const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
-                            const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
-                            const float limit = std::min(core::fisheyeRimTheta(phi, tx, ty) * 1.15f,
-                                                         core::kFisheyeMaxHalfAngleRad);
-                            in_fov = theta <= limit;
-                        } else {
-                            const float z = glm::dot(d, fr.forward);
-                            if (z >= min_d) {
-                                const float x = glm::dot(d, fr.right);
-                                const float y = glm::dot(d, fr.down);
-                                in_fov = std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
-                                         std::abs(y) <= z * (fr.half_h_ratio * 1.35f);
+                for (size_t i = 0; i < total; ++i) {
+                    const glm::vec3& v = current_traj_positions[i];
+                    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+                        continue;
+                    valid_pts.push_back(v);
+                    valid_orig.push_back(i);
+                    const int b = (merge_color_blend > 1e-3f)
+                                      ? static_cast<int>(trajectory_poses_[i].source_video_index)
+                                      : colorBucketForClip(trajectory_poses_[i].source_video_index, latest);
+                    valid_buckets.push_back(b);
+                    const auto tit = pose_trouble_flags_.find(
+                        poseKey(trajectory_poses_[i].source_video_index, trajectory_poses_[i].id));
+                    valid_trouble.push_back(tit != pose_trouble_flags_.end() ? tit->second : uint8_t{0});
+                }
+
+                if (valid_pts.size() >= 2) {
+                    const size_t vn = valid_pts.size();
+                    std::vector<uint8_t> forced_keep(vn, 0);
+                    forced_keep[0] = 1;
+                    forced_keep[vn - 1] = 1;
+                    for (size_t i = 1; i < vn; ++i) {
+                        const auto& cur_pose = trajectory_poses_[valid_orig[i]];
+                        const auto& prev_pose = trajectory_poses_[valid_orig[i - 1]];
+                        const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
+                        const bool bucket_changed = valid_buckets[i] != valid_buckets[i - 1];
+                        const bool trouble_changed = valid_trouble[i] != valid_trouble[i - 1];
+                        if (cur_pose.starts_segment || clip_changed || bucket_changed || trouble_changed) {
+                            forced_keep[i - 1] = 1;
+                            forced_keep[i] = 1;
+                        }
+                    }
+
+                    const auto kept = decimateSlamTrajectoryIndices(valid_pts, forced_keep, 900);
+                    std::vector<glm::vec3> seg;
+                    std::vector<uint8_t> seg_trouble;
+                    int seg_bucket = -1;
+                    auto flush_seg = [&]() {
+                        if (seg.size() >= 2) {
+                            const auto col = colorForBucket(seg_bucket);
+                            const float blend = (merge_color_blend > 1e-3f) ? merge_color_blend : 1.0f;
+                            overlay.trajectory_segments.push_back(std::move(seg));
+                            overlay.trajectory_segment_colors.push_back(col);
+                            overlay.trajectory_segment_meta.push_back({
+                                .color = col,
+                                .color_bucket = seg_bucket,
+                                .color_blend = blend,
+                                .is_gap_bridge = false,
+                            });
+                            overlay.trajectory_vertex_trouble.push_back(std::move(seg_trouble));
+                        }
+                        seg.clear();
+                        seg_trouble.clear();
+                    };
+
+                    for (size_t k = 0; k < kept.size(); ++k) {
+                        const size_t vi = kept[k];
+                        const auto& cur_pose = trajectory_poses_[valid_orig[vi]];
+                        const int cur_bucket = valid_buckets[vi];
+                        bool is_tracking_gap = false;
+                        bool is_break = false;
+                        glm::vec3 gap_prev_pt{0.0f};
+                        if (k > 0) {
+                            const size_t prev_vi = kept[k - 1];
+                            const auto& prev_pose = trajectory_poses_[valid_orig[prev_vi]];
+                            const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
+                            const bool color_changed = cur_bucket != seg_bucket;
+                            is_tracking_gap = cur_pose.starts_segment && !clip_changed;
+                            is_break = cur_pose.starts_segment || clip_changed || color_changed;
+                            gap_prev_pt = valid_pts[prev_vi];
+                        }
+                        if (is_break) {
+                            flush_seg();
+                            if (is_tracking_gap && glm::length(valid_pts[vi] - gap_prev_pt) > 1e-4f) {
+                                const auto col = colorForBucket(cur_bucket);
+                                overlay.trajectory_segments.push_back({gap_prev_pt, valid_pts[vi]});
+                                overlay.trajectory_segment_colors.push_back(col);
+                                overlay.trajectory_segment_meta.push_back({
+                                    .color = col,
+                                    .color_bucket = cur_bucket,
+                                    .color_blend = (merge_color_blend > 1e-3f) ? merge_color_blend : 1.0f,
+                                    .is_gap_bridge = true,
+                                });
+                                overlay.trajectory_vertex_trouble.push_back({0u, 0u});
                             }
                         }
-                        if (in_fov) {
-                            visible.push_back({cached_sparse_map_pts_[i], fr.lens_index});
-                            break;
+                        const glm::vec3& v = valid_pts[vi];
+                        if (seg.empty())
+                            seg_bucket = cur_bucket;
+                        if (seg.empty() || glm::length(v - seg.back()) > 1e-4f) {
+                            seg.push_back(v);
+                            seg_trouble.push_back(valid_trouble[vi]);
+                        }
+                    }
+                    flush_seg();
+                }
+            }
+
+            // Timeline hover 3D marker ring along the active trajectory.
+            if (timeline_hover_time_.has_value()) {
+                overlay.timeline_hover_point = resolveTrajectoryPointAtTime(
+                    trajectory_poses_,
+                    current_traj_positions.empty() ? nullptr : &current_traj_positions,
+                    latest ? &latest->cameras : nullptr,
+                    *timeline_hover_time_);
+            }
+
+            // 3. Truthful evidence-driven 3D landmarks + 8-12 spatially distributed, temporally stable sighting rays.
+            if ((visual_options_.show_active_landmarks || visual_options_.show_sighting_rays) &&
+                overlay.running && !overlay.live_frustums.empty()) {
+                constexpr size_t kMaxActiveLandmarks = 120;
+                constexpr size_t kMaxSightingRays = 10;
+                constexpr int kSectorCount = 12;
+
+                struct CandidateLandmark {
+                    glm::vec3 point{0.0f};
+                    unsigned lens_index = 0;
+                    float support = 0.75f;
+                    uint64_t stable_key = 0;
+                    int sector = 0;
+                    bool tracked_association = false;
+                    float score = 0.0f;
+                };
+                std::vector<CandidateLandmark> candidates;
+
+                const auto find_frustum = [&](const unsigned lens_index) -> const SlamLiveOverlayData::LiveFrustum* {
+                    for (const auto& fr : overlay.live_frustums) {
+                        if (fr.lens_index == lens_index && lens_index < lens_visible.size() && lens_visible[lens_index])
+                            return &fr;
+                    }
+                    return nullptr;
+                };
+
+                const auto sector_for_point = [&](const glm::vec3& pw, const SlamLiveOverlayData::LiveFrustum& fr) -> int {
+                    const glm::vec3 d = pw - fr.center;
+                    const float x = glm::dot(d, fr.right);
+                    const float y = -glm::dot(d, fr.down);
+                    const float ang = std::atan2(y, x); // [-pi, pi]
+                    const int sec = static_cast<int>(std::floor(((ang + glm::pi<float>()) / (2.0f * glm::pi<float>())) * kSectorCount));
+                    return std::clamp(sec, 0, kSectorCount - 1);
+                };
+
+                if (latest && !latest->active_tracked_landmarks.empty()) {
+                    candidates.reserve(latest->active_tracked_landmarks.size());
+                    for (const auto& lm : latest->active_tracked_landmarks) {
+                        const auto* fr = find_frustum(lm.lens_index);
+                        if (!fr)
+                            continue;
+                        const glm::vec3 pt(lm.position[0], lm.position[1], lm.position[2]);
+                        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                            continue;
+                        const glm::vec3 pw = glm::vec3(root_world * glm::vec4(pt, 1.0f));
+                        const float sup = slamLandmarkSupportScore(lm.track_length, lm.parallax_deg);
+                        const uint64_t key = (uint64_t{1} << 63) | static_cast<uint64_t>(lm.id);
+                        const float stick = prev_selected_landmark_keys_.contains(key) ? 0.35f : 0.0f;
+                        candidates.push_back({
+                            .point = pt,
+                            .lens_index = lm.lens_index,
+                            .support = sup,
+                            .stable_key = key,
+                            .sector = sector_for_point(pw, *fr),
+                            .tracked_association = true,
+                            .score = sup + stick,
+                        });
+                    }
+                } else if (!cached_sparse_map_pts_.empty()) {
+                    const float max_d = std::clamp(overlay.scale_unit * 8.5f, 2.5f, 45.0f);
+                    const float min_d = std::max(0.08f, overlay.scale_unit * 0.14f);
+                    const float max_d2 = max_d * max_d;
+                    const float min_d2 = min_d * min_d;
+                    const float quant_cell = std::max(0.05f, scene_h_cam_ * 0.18f);
+
+                    candidates.reserve(256);
+                    const size_t n_sp = cached_sparse_map_pts_.size();
+                    const size_t stride = std::max<size_t>(1, n_sp / 6000);
+                    for (size_t i = 0; i < n_sp; i += stride) {
+                        const glm::vec3& pm = cached_sparse_map_pts_[i];
+                        const glm::vec3 pw = glm::vec3(root_world * glm::vec4(pm, 1.0f));
+                        for (const auto& fr : overlay.live_frustums) {
+                            if (fr.lens_index >= lens_visible.size() || !lens_visible[fr.lens_index])
+                                continue;
+                            const glm::vec3 d = pw - fr.center;
+                            const float d2 = glm::dot(d, d);
+                            if (d2 < min_d2 || d2 > max_d2)
+                                continue;
+                            bool in_fov = false;
+                            const auto shape = core::cameraLensShapeForModel(fr.model_type);
+                            if (shape == core::CameraLensShape::Equirectangular) {
+                                in_fov = true;
+                            } else if (shape == core::CameraLensShape::Fisheye) {
+                                const float inv_len = 1.0f / std::sqrt(d2);
+                                const float z = glm::dot(d, fr.forward) * inv_len;
+                                const float x = glm::dot(d, fr.right) * inv_len;
+                                const float y = -glm::dot(d, fr.down) * inv_len;
+                                const float theta = std::acos(std::clamp(z, -1.0f, 1.0f));
+                                const float phi = std::atan2(y, x);
+                                const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
+                                const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
+                                const float limit = std::min(core::fisheyeRimTheta(phi, tx, ty) * 1.15f,
+                                                             core::kFisheyeMaxHalfAngleRad);
+                                in_fov = theta <= limit;
+                            } else {
+                                const float z = glm::dot(d, fr.forward);
+                                if (z >= min_d) {
+                                    const float x = glm::dot(d, fr.right);
+                                    const float y = glm::dot(d, fr.down);
+                                    in_fov = std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
+                                             std::abs(y) <= z * (fr.half_h_ratio * 1.35f);
+                                }
+                            }
+                            if (in_fov) {
+                                const float sup = i < cached_sparse_support_.size() ? cached_sparse_support_[i] : 0.75f;
+                                const uint64_t key = quantizeSpatialKey(pm, quant_cell);
+                                const float stick = prev_selected_landmark_keys_.contains(key) ? 0.30f : 0.0f;
+                                candidates.push_back({
+                                    .point = pm,
+                                    .lens_index = fr.lens_index,
+                                    .support = sup,
+                                    .stable_key = key,
+                                    .sector = sector_for_point(pw, fr),
+                                    .tracked_association = false,
+                                    .score = sup + stick,
+                                });
+                                break;
+                            }
                         }
                     }
                 }
-                constexpr size_t kMaxActiveLandmarks = 120;
-                std::vector<VisibleLandmark> selected;
-                if (visible.size() > kMaxActiveLandmarks) {
-                    selected.reserve(kMaxActiveLandmarks);
-                    for (size_t k = 0; k < kMaxActiveLandmarks; ++k) {
-                        const size_t idx = (k * (visible.size() - 1)) / (kMaxActiveLandmarks - 1);
-                        selected.push_back(visible[idx]);
-                    }
-                } else {
-                    selected = std::move(visible);
-                }
-                overlay.active_landmarks.reserve(selected.size());
-                for (const auto& item : selected)
-                    overlay.active_landmarks.push_back(item.point);
 
-                constexpr size_t kMaxSightingRays = 26;
-                if (visual_options_.show_sighting_rays && !selected.empty()) {
-                    const size_t n_rays = std::min(kMaxSightingRays, selected.size());
-                    overlay.sighting_rays.reserve(n_rays);
-                    for (size_t k = 0; k < n_rays; ++k) {
-                        const size_t idx = n_rays == 1 ? 0 : (k * (selected.size() - 1)) / (n_rays - 1);
-                        overlay.sighting_rays.push_back({selected[idx].point, selected[idx].lens_index});
+                // Spatially distributed round-robin selection across (lens, angular sector),
+                // ranking by support + temporal hysteresis so landmarks stay calm and evenly spread.
+                constexpr int kNumBuckets = 2 * kSectorCount;
+                std::array<std::vector<size_t>, kNumBuckets> buckets;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    const int b = static_cast<int>(candidates[i].lens_index % 2u) * kSectorCount + candidates[i].sector;
+                    buckets[b].push_back(i);
+                }
+                for (auto& bucket : buckets) {
+                    std::sort(bucket.begin(), bucket.end(), [&](const size_t a, const size_t b) {
+                        if (candidates[a].score != candidates[b].score)
+                            return candidates[a].score > candidates[b].score;
+                        return candidates[a].stable_key < candidates[b].stable_key;
+                    });
+                }
+
+                std::vector<const CandidateLandmark*> selected;
+                selected.reserve(std::min(candidates.size(), kMaxActiveLandmarks));
+                std::array<size_t, kNumBuckets> cursors{};
+                bool progressed = true;
+                while (selected.size() < kMaxActiveLandmarks && progressed) {
+                    progressed = false;
+                    for (int b = 0; b < kNumBuckets && selected.size() < kMaxActiveLandmarks; ++b) {
+                        if (cursors[b] < buckets[b].size()) {
+                            selected.push_back(&candidates[buckets[b][cursors[b]++]]);
+                            progressed = true;
+                        }
                     }
                 }
+
+                prev_selected_landmark_keys_.clear();
+                overlay.active_landmarks.reserve(selected.size());
+                for (const auto* item : selected) {
+                    prev_selected_landmark_keys_.insert(item->stable_key);
+                    overlay.active_landmarks.push_back({item->point, item->support});
+                }
+
+                if (visual_options_.show_sighting_rays && !selected.empty()) {
+                    std::array<std::vector<const CandidateLandmark*>, kNumBuckets> ray_buckets;
+                    for (const auto* item : selected) {
+                        const int b = static_cast<int>(item->lens_index % 2u) * kSectorCount + item->sector;
+                        ray_buckets[b].push_back(item);
+                    }
+                    for (auto& rb : ray_buckets) {
+                        std::sort(rb.begin(), rb.end(), [&](const CandidateLandmark* a, const CandidateLandmark* b) {
+                            const float sa = a->support + (prev_selected_ray_keys_.contains(a->stable_key) ? 0.45f : 0.0f);
+                            const float sb = b->support + (prev_selected_ray_keys_.contains(b->stable_key) ? 0.45f : 0.0f);
+                            if (sa != sb)
+                                return sa > sb;
+                            return a->stable_key < b->stable_key;
+                        });
+                    }
+                    std::unordered_set<uint64_t> next_ray_keys;
+                    std::array<size_t, kNumBuckets> rcur{};
+                    bool rprog = true;
+                    while (overlay.sighting_rays.size() < kMaxSightingRays && rprog) {
+                        rprog = false;
+                        for (int b = 0; b < kNumBuckets && overlay.sighting_rays.size() < kMaxSightingRays; ++b) {
+                            if (rcur[b] < ray_buckets[b].size()) {
+                                const auto* item = ray_buckets[b][rcur[b]++];
+                                next_ray_keys.insert(item->stable_key);
+                                overlay.sighting_rays.push_back({
+                                    .target = item->point,
+                                    .lens_index = item->lens_index,
+                                    .origin = glm::vec3(0.0f),
+                                    .support = item->support,
+                                    .tracked_association = item->tracked_association,
+                                });
+                                rprog = true;
+                            }
+                        }
+                    }
+                    prev_selected_ray_keys_ = std::move(next_ray_keys);
+                } else {
+                    prev_selected_ray_keys_.clear();
+                }
+
                 if (!visual_options_.show_active_landmarks)
                     overlay.active_landmarks.clear();
             }
 
-            // 4. Active expanding emerald loop-closure pulse rings.
-            const double now_s = steadyClockSec();
-            std::erase_if(loop_rings_, [&](const auto& ring) { return (now_s - ring.start_sec) > 5.5; });
-            if (visual_options_.show_loop_rings)
-                overlay.loop_rings = loop_rings_;
+            // 4. Paired emerald loop-closure endpoint cues (live + timeline hover replay).
+            std::erase_if(loop_cues_, [&](const auto& cue) {
+                return !cue.persistent_hover && (now_s - cue.start_sec) > static_cast<double>(cue.duration_sec);
+            });
+            if (visual_options_.show_loop_rings) {
+                overlay.loop_cues = loop_cues_;
+                if (hovered_loop_arc_.has_value()) {
+                    const double t0 = std::min(hovered_loop_arc_->first, hovered_loop_arc_->second);
+                    const double t1 = std::max(hovered_loop_arc_->first, hovered_loop_arc_->second);
+                    const auto p0 = resolveTrajectoryPointAtTime(
+                        trajectory_poses_,
+                        current_traj_positions.empty() ? nullptr : &current_traj_positions,
+                        latest ? &latest->cameras : nullptr, t0);
+                    const auto p1 = resolveTrajectoryPointAtTime(
+                        trajectory_poses_,
+                        current_traj_positions.empty() ? nullptr : &current_traj_positions,
+                        latest ? &latest->cameras : nullptr, t1);
+                    if (p0 && p1) {
+                        overlay.loop_cues.push_back({
+                            .earlier_pos = *p0,
+                            .current_pos = *p1,
+                            .has_paired_endpoints = true,
+                            .start_sec = now_s,
+                            .duration_sec = 1.05f,
+                            .persistent_hover = true,
+                        });
+                    } else if (p1 || p0) {
+                        const glm::vec3 pt = p1 ? *p1 : *p0;
+                        overlay.loop_cues.push_back({
+                            .earlier_pos = pt,
+                            .current_pos = pt,
+                            .has_paired_endpoints = false,
+                            .start_sec = now_s,
+                            .duration_sec = 1.05f,
+                            .persistent_hover = true,
+                        });
+                    }
+                }
+            }
 
             setSlamLiveOverlayData(this, std::move(overlay));
         }
@@ -1472,13 +2047,55 @@ namespace lfs::vis {
             const double now_s = steadyClockSec();
             bool active = false;
 
-            // Prune expired loop rings; keep redrawing while any ring is expanding.
-            std::erase_if(loop_rings_, [&](const auto& ring) { return (now_s - ring.start_sec) > 5.5; });
-            if (visual_options_.show_overlays && visual_options_.show_loop_rings && !loop_rings_.empty())
+            // 1. Prune expired loop-closure cues.
+            std::erase_if(loop_cues_, [&](const auto& cue) {
+                return !cue.persistent_hover && (now_s - cue.start_sec) > static_cast<double>(cue.duration_sec);
+            });
+            if (visual_options_.show_overlays && visual_options_.show_loop_rings && !loop_cues_.empty())
                 active = true;
 
-            // Smoothly fade the electric-cyan scan wavefront into photorealistic normal-lit RGB.
+            // 2. Trajectory pose glide after loop-closure / BA optimization.
+            if (trajectory_glide_active_) {
+                if (now_s >= trajectory_glide_start_sec_ + trajectory_glide_dur_sec_) {
+                    trajectory_glide_active_ = false;
+                    trajectory_glide_from_.clear();
+                }
+                active = true;
+            }
+
+            // 3. Brief submap switch fade-in & merge clip-color settle.
+            if (now_s < submap_transition_start_sec_ + submap_transition_dur_sec_)
+                active = true;
+            if (camera_color_mode_ == SlamCameraColorMode::Default &&
+                now_s >= merge_reveal_start_sec_ && now_s < merge_reveal_start_sec_ + merge_reveal_dur_sec_) {
+                active = true;
+            }
+
+            // 4. Smooth live camera pose easing between parallel submap preview updates.
+            bool camera_eased = false;
+            for (const auto& [cam_id, ease] : live_pose_ease_) {
+                if (!ease.initialized)
+                    continue;
+                if (now_s <= ease.start_sec + ease.duration_sec + 0.02) {
+                    if (const auto cit = camera_nodes_.find(cam_id); cit != camera_nodes_.end()) {
+                        if (const auto* cam_node = scene->getNodeByUuid(cit->second)) {
+                            glm::vec3 pos{};
+                            glm::quat rot{};
+                            evaluatePoseEase(ease, now_s, pos, rot);
+                            scene->setNodeTransform(cam_node->id, poseMat4FromPosQuat(pos, rot));
+                            camera_eased = true;
+                            if (now_s < ease.start_sec + ease.duration_sec)
+                                active = true;
+                        }
+                    }
+                }
+            }
+            if (camera_eased)
+                scene->notifyMutation(core::Scene::MutationType::TRANSFORM_CHANGED, true);
+
+            // 5. Smoothly fade the electric-cyan scan wavefront into photorealistic normal-lit RGB.
             const bool wave_animating =
+                !depth_loop_dimmed_ &&
                 visual_options_.scan_wavefront &&
                 (color_mode_ == SlamColorMode::LiveRgb) &&
                 (now_s <= wave_active_until_sec_ || wave_needs_settle_pass_);
@@ -1522,7 +2139,7 @@ namespace lfs::vis {
                     active = true;
             }
 
-            if (active) {
+            if (active || camera_eased) {
                 publishOverlaySnapshot(scene, displayed_bulk_.get());
                 if (app_scene)
                     python::request_redraw();
@@ -1539,7 +2156,8 @@ namespace lfs::vis {
             glm::dvec3 path_max{0.0};
         };
 
-        TrajectorySyncState updateTrajectoryState(const slam::Snapshot& snapshot, core::Scene* scene) {
+        TrajectorySyncState updateTrajectoryState(const slam::Snapshot& snapshot, core::Scene* scene,
+                                                  const bool allow_pose_glide = true) {
             TrajectorySyncState sync{};
             const auto poses = snapshot.trajectorySamples();
             bool same = poses.size() == trajectory_poses_.size();
@@ -1549,12 +2167,77 @@ namespace lfs::vis {
             for (size_t i = 0; append && i < trajectory_poses_.size(); ++i)
                 append = exactPoseEqual(poses[i], trajectory_poses_[i]);
             if (!same && !append) {
+                if (allow_pose_glide && snapshot.running && trajectory_poses_.size() >= 2 && poses.size() >= 2) {
+                    const double now_s = steadyClockSec();
+                    std::vector<glm::vec3> prev_displayed;
+                    computeCurrentTrajectoryPositions(now_s, prev_displayed);
+                    std::unordered_map<uint64_t, glm::vec3> prev_by_key;
+                    prev_by_key.reserve(trajectory_poses_.size());
+                    for (size_t i = 0; i < trajectory_poses_.size(); ++i) {
+                        const glm::vec3& p = prev_displayed[i];
+                        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
+                            prev_by_key[poseKey(trajectory_poses_[i].source_video_index, trajectory_poses_[i].id)] = p;
+                    }
+                    std::vector<glm::vec3> from_pts(poses.size());
+                    size_t matched = 0;
+                    float max_disp = 0.0f;
+                    glm::vec3 old_lo(std::numeric_limits<float>::infinity()), old_hi(-std::numeric_limits<float>::infinity());
+                    glm::vec3 new_lo(std::numeric_limits<float>::infinity()), new_hi(-std::numeric_limits<float>::infinity());
+                    for (size_t i = 0; i < poses.size(); ++i) {
+                        const glm::vec3 dst(poses[i].center);
+                        const auto it = prev_by_key.find(poseKey(poses[i].source_video_index, poses[i].id));
+                        if (it != prev_by_key.end() && std::isfinite(dst.x) && std::isfinite(dst.y) && std::isfinite(dst.z)) {
+                            from_pts[i] = it->second;
+                            ++matched;
+                            max_disp = std::max(max_disp, glm::length(dst - it->second));
+                            old_lo = glm::min(old_lo, it->second);
+                            old_hi = glm::max(old_hi, it->second);
+                            new_lo = glm::min(new_lo, dst);
+                            new_hi = glm::max(new_hi, dst);
+                        } else {
+                            from_pts[i] = dst;
+                        }
+                    }
+                    const float old_span = matched >= 2 ? glm::length(old_hi - old_lo) : 0.0f;
+                    const float new_span = matched >= 2 ? glm::length(new_hi - new_lo) : 0.0f;
+                    const bool scale_ok = (old_span < 1e-3f || new_span < 1e-3f) ||
+                                          (new_span / old_span >= 0.45f && new_span / old_span <= 2.2f);
+                    if (matched >= 2 && max_disp > 1e-3f && scale_ok) {
+                        trajectory_glide_from_ = std::move(from_pts);
+                        trajectory_glide_start_sec_ = now_s;
+                        trajectory_glide_dur_sec_ = 0.65;
+                        trajectory_glide_active_ = true;
+                    } else {
+                        trajectory_glide_active_ = false;
+                        trajectory_glide_from_.clear();
+                    }
+                } else {
+                    trajectory_glide_active_ = false;
+                    trajectory_glide_from_.clear();
+                }
                 ++trajectory_publication_.generation;
                 ++trajectory_reset_publications_;
             } else if (same) {
                 trajectory_update_points_ = 0;
                 trajectory_upload_bytes_ = 0;
                 return sync;
+            }
+
+            // Record fit-error trouble memory for newly observed poses using existing 2 px / 15 cm thresholds.
+            const bool effective_lost =
+                snapshot.parallel_submap_active
+                    ? (snapshot.followed_submap_state == "Lost" || snapshot.live_camera_is_ghost)
+                    : (snapshot.state == "Lost" || snapshot.live_camera_is_ghost);
+            const bool current_stretch_trouble =
+                (snapshot.lidar_rmse_m > 0.15) ||
+                (snapshot.lidar_rmse_m <= 0.0 &&
+                 ((snapshot.reprojection_median_px > 2.0) ||
+                  (snapshot.reprojection_median_px <= 0.0 && snapshot.rmse > 2.0))) ||
+                effective_lost;
+            for (const auto& pose : poses) {
+                const uint64_t key = poseKey(pose.source_video_index, pose.id);
+                if (!pose_trouble_flags_.contains(key))
+                    pose_trouble_flags_[key] = (snapshot.running && current_stretch_trouble) ? uint8_t{1} : uint8_t{0};
             }
 
             const size_t begin_pose = append ? trajectory_poses_.size() : 0;
@@ -1761,7 +2444,16 @@ namespace lfs::vis {
                     proposed_camera_nodes_.clear();
                     proposed_camera_clip_indices_.clear();
                     cached_sparse_map_pts_.clear();
+                    cached_sparse_support_.clear();
                     cached_sparse_source_ = core::Tensor{};
+                    cached_sparse_tracks_source_ = core::Tensor{};
+                    cached_sparse_parallax_source_ = core::Tensor{};
+                    prev_selected_landmark_keys_.clear();
+                    prev_selected_ray_keys_.clear();
+                    live_pose_ease_.clear();
+                    trajectory_glide_active_ = false;
+                    trajectory_glide_from_.clear();
+                    loop_cues_.clear();
                     point_source_ = core::Tensor{};
                     point_colors_source_ = core::Tensor{};
                     trajectory_poses_.clear();
@@ -1895,9 +2587,37 @@ namespace lfs::vis {
                 }
             }
 
+            const double publish_now_s = steadyClockSec();
+            const int cur_frame_id = latest->parallel_submap_active ? latest->followed_submap_index : -1;
+            const bool frame_switched =
+                has_published_frame_id_ &&
+                (cur_frame_id != last_published_frame_id_ ||
+                 latest->parallel_submap_active != last_parallel_submap_active_);
+            const bool merged_global_arrived =
+                has_published_frame_id_ && last_parallel_submap_active_ && !latest->parallel_submap_active;
+            if (frame_switched) {
+                live_pose_ease_.clear();
+                trajectory_glide_active_ = false;
+                trajectory_glide_from_.clear();
+                loop_cues_.clear();
+                prev_selected_landmark_keys_.clear();
+                prev_selected_ray_keys_.clear();
+                pose_trouble_flags_.clear();
+                last_loop_closures_ = latest->parallel_submap_active ? latest->followed_submap_loop_closures
+                                                                     : latest->loop_closures;
+                last_loop_arc_count_ = latest->parallel_submap_active ? latest->followed_submap_loop_arcs.size()
+                                                                      : latest->loop_arcs.size();
+                submap_transition_start_sec_ = publish_now_s;
+                if (merged_global_arrived)
+                    merge_reveal_start_sec_ = publish_now_s;
+            }
+            has_published_frame_id_ = true;
+            last_parallel_submap_active_ = latest->parallel_submap_active;
+            last_published_frame_id_ = cur_frame_id;
+
             // Update trajectory state BEFORE dense surface so ceiling anchors & local camera height are fresh;
             // sync the hidden Trajectory scene node AFTER Depth so Depth sits ahead of Trajectory in merge order.
-            const auto trajectory_sync = updateTrajectoryState(*latest, scene);
+            const auto trajectory_sync = updateTrajectoryState(*latest, scene, /*allow_pose_glide=*/!frame_switched);
 
             // Capture current live camera pose in map coordinates for spatial wavefront ripple.
             for (const auto& pose : latest->cameras) {
@@ -1913,22 +2633,58 @@ namespace lfs::vis {
                 }
             }
 
-            // Cache CPU sparse map coordinates when snapshot points change (for live active sighting rays).
-            if (!sameBuffer(cached_sparse_source_, s->points) &&
+            // Cache CPU sparse map coordinates & landmark support when snapshot points change.
+            if ((!sameBuffer(cached_sparse_source_, s->points) ||
+                 !sameBuffer(cached_sparse_tracks_source_, s->point_track_lengths) ||
+                 !sameBuffer(cached_sparse_parallax_source_, s->point_parallax_deg)) &&
                 s->points.is_valid() && s->points.ndim() == 2 && s->points.shape()[1] == 3) {
                 const auto pts_cpu = (s->points.device() == core::Device::CPU && s->points.is_contiguous())
                                          ? s->points
                                          : s->points.cpu().contiguous();
                 const size_t n_sp = pts_cpu.shape()[0];
+                const bool have_tracks = s->point_track_lengths.is_valid() &&
+                                         s->point_track_lengths.ndim() == 1 &&
+                                         s->point_track_lengths.shape()[0] == n_sp &&
+                                         s->point_track_lengths.dtype() == core::DataType::Int32;
+                const bool have_parallax = s->point_parallax_deg.is_valid() &&
+                                           s->point_parallax_deg.ndim() == 1 &&
+                                           s->point_parallax_deg.shape()[0] == n_sp &&
+                                           s->point_parallax_deg.dtype() == core::DataType::Float32;
+                const core::Tensor trk_cpu = have_tracks
+                                                 ? ((s->point_track_lengths.device() == core::Device::CPU &&
+                                                     s->point_track_lengths.is_contiguous())
+                                                        ? s->point_track_lengths
+                                                        : s->point_track_lengths.cpu().contiguous())
+                                                 : core::Tensor{};
+                const core::Tensor par_cpu = have_parallax
+                                                 ? ((s->point_parallax_deg.device() == core::Device::CPU &&
+                                                     s->point_parallax_deg.is_contiguous())
+                                                        ? s->point_parallax_deg
+                                                        : s->point_parallax_deg.cpu().contiguous())
+                                                 : core::Tensor{};
+                const int32_t* trk_ptr = have_tracks ? trk_cpu.ptr<int32_t>() : nullptr;
+                const float* par_ptr = have_parallax ? par_cpu.ptr<float>() : nullptr;
                 const float* p = pts_cpu.ptr<float>();
                 cached_sparse_map_pts_.clear();
+                cached_sparse_support_.clear();
                 cached_sparse_map_pts_.reserve(n_sp);
+                cached_sparse_support_.reserve(n_sp);
                 for (size_t i = 0; i < n_sp; ++i) {
                     const float x = p[3 * i + 0], y = p[3 * i + 1], z = p[3 * i + 2];
-                    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+                    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
                         cached_sparse_map_pts_.emplace_back(x, y, z);
+                        if (trk_ptr || par_ptr) {
+                            const int32_t trk = trk_ptr ? trk_ptr[i] : 4;
+                            const float par = par_ptr ? par_ptr[i] : std::numeric_limits<float>::quiet_NaN();
+                            cached_sparse_support_.push_back(slamLandmarkSupportScore(trk, par));
+                        } else {
+                            cached_sparse_support_.push_back(0.75f);
+                        }
+                    }
                 }
                 cached_sparse_source_ = s->points;
+                cached_sparse_tracks_source_ = s->point_track_lengths;
+                cached_sparse_parallax_source_ = s->point_parallax_deg;
             }
 
             bool visibility_changed = false;
@@ -1984,6 +2740,7 @@ namespace lfs::vis {
                     any_finite = true;
                 }
                 const float span = any_finite ? glm::length(hi - lo) : 0.0f;
+                displayed_depth_span_ = span;
                 dense_cells_.clear();
                 if (!(span > 1e-4f) || !std::isfinite(span)) {
                     dense_cell_inv_ = 0.0f;
@@ -2046,6 +2803,36 @@ namespace lfs::vis {
                     return;
                 }
                 const auto* p = pts_cpu.ptr<float>();
+                const bool have_tracks = s->point_track_lengths.is_valid() &&
+                                         s->point_track_lengths.ndim() == 1 &&
+                                         s->point_track_lengths.shape()[0] == point_count &&
+                                         s->point_track_lengths.dtype() == core::DataType::Int32;
+                const bool have_parallax = s->point_parallax_deg.is_valid() &&
+                                           s->point_parallax_deg.ndim() == 1 &&
+                                           s->point_parallax_deg.shape()[0] == point_count &&
+                                           s->point_parallax_deg.dtype() == core::DataType::Float32;
+                const core::Tensor trk_cpu = have_tracks
+                                                 ? ((s->point_track_lengths.device() == core::Device::CPU &&
+                                                     s->point_track_lengths.is_contiguous())
+                                                        ? s->point_track_lengths
+                                                        : s->point_track_lengths.cpu().contiguous())
+                                                 : core::Tensor{};
+                const core::Tensor par_cpu = have_parallax
+                                                 ? ((s->point_parallax_deg.device() == core::Device::CPU &&
+                                                     s->point_parallax_deg.is_contiguous())
+                                                        ? s->point_parallax_deg
+                                                        : s->point_parallax_deg.cpu().contiguous())
+                                                 : core::Tensor{};
+                const int32_t* trk_ptr = have_tracks ? trk_cpu.ptr<int32_t>() : nullptr;
+                const float* par_ptr = have_parallax ? par_cpu.ptr<float>() : nullptr;
+                const auto support_factor_at = [&](const size_t idx) -> float {
+                    if (!trk_ptr && !par_ptr)
+                        return 1.0f;
+                    const int32_t trk = trk_ptr ? trk_ptr[idx] : 4;
+                    const float par = par_ptr ? par_ptr[idx] : std::numeric_limits<float>::quiet_NaN();
+                    return slamSparseSupportFactor(trk, par);
+                };
+
                 glm::dvec3 centroid(0.0);
                 for (size_t i = 0; i < point_count; ++i)
                     centroid += glm::dvec3(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
@@ -2122,12 +2909,13 @@ namespace lfs::vis {
                         }
                         if (filter_dense && denseCellCovered(dense_cells_, dense_cell_inv_, x, y, z))
                             continue;
+                        const float sf = support_factor_at(i);
                         filtered_pts.push_back(x);
                         filtered_pts.push_back(y);
                         filtered_pts.push_back(z);
-                        filtered_cols.push_back(c[3 * i]);
-                        filtered_cols.push_back(c[3 * i + 1]);
-                        filtered_cols.push_back(c[3 * i + 2]);
+                        filtered_cols.push_back(std::clamp(c[3 * i] * sf, 0.0f, 1.0f));
+                        filtered_cols.push_back(std::clamp(c[3 * i + 1] * sf, 0.0f, 1.0f));
+                        filtered_cols.push_back(std::clamp(c[3 * i + 2] * sf, 0.0f, 1.0f));
                     }
                     kept_count = filtered_pts.size() / 3;
                     if (kept_count == 0) {
@@ -2146,7 +2934,19 @@ namespace lfs::vis {
                 } else {
                     upload_pts = (pts_cpu.shape()[0] == point_count ? s->points : pts_cpu.slice(0, 0, point_count))
                                      .to(core::Device::CUDA);
-                    upload_rgb_cpu = cols_cpu.shape()[0] == point_count ? s->colors : cols_cpu.slice(0, 0, point_count);
+                    if (trk_ptr || par_ptr) {
+                        const auto* c = cols_cpu.ptr<float>();
+                        std::vector<float> modulated_cols(point_count * 3);
+                        for (size_t i = 0; i < point_count; ++i) {
+                            const float sf = support_factor_at(i);
+                            modulated_cols[3 * i + 0] = std::clamp(c[3 * i + 0] * sf, 0.0f, 1.0f);
+                            modulated_cols[3 * i + 1] = std::clamp(c[3 * i + 1] * sf, 0.0f, 1.0f);
+                            modulated_cols[3 * i + 2] = std::clamp(c[3 * i + 2] * sf, 0.0f, 1.0f);
+                        }
+                        upload_rgb_cpu = core::Tensor::from_vector(modulated_cols, {point_count, 3}, core::Device::CPU);
+                    } else {
+                        upload_rgb_cpu = cols_cpu.shape()[0] == point_count ? s->colors : cols_cpu.slice(0, 0, point_count);
+                    }
                 }
                 if (sparse_auto_hidden_) {
                     sparse_auto_hidden_ = false;
@@ -2186,16 +2986,65 @@ namespace lfs::vis {
                 (have_displayed_surface && snapshot_depth_count == 0 &&
                  displayed_surface_warp_epoch_ != s->map_warp_epoch);
             if (displayed_depth_mismatched) {
-                if (auto* depth_node = scene->getNodeByUuid(depth_); depth_node && depth_node->visible) {
-                    scene->setNodeVisibility(depth_node->name, false);
-                    depth_auto_hidden_ = true;
-                    visibility_changed = true;
-                }
-                if (!dense_cells_.empty() || dense_cell_inv_ > 0.0f) {
-                    dense_cells_.clear();
-                    dense_cell_inv_ = 0.0f;
-                    dense_grid_point_count_ = 0;
-                    ++dense_cells_revision_;
+                const float sparse_span = computePointVectorSpan(cached_sparse_map_pts_);
+                const bool scale_compatible =
+                    !(displayed_depth_span_ > 1e-3f && sparse_span > 1e-3f) ||
+                    (sparse_span / displayed_depth_span_ >= 0.45f && sparse_span / displayed_depth_span_ <= 2.2f);
+                const bool dim_instead_of_hide =
+                    s->running && !frame_switched && have_displayed_surface && snapshot_depth_count > 0 &&
+                    s->map_warp_epoch != s->depth_warp_epoch && scale_compatible &&
+                    depth_source_.is_valid() && depth_source_.shape()[0] > 0 &&
+                    depth_colors_source_.is_valid() && depth_colors_source_.shape()[0] == depth_source_.shape()[0];
+                if (dim_instead_of_hide) {
+                    // Loop-closure map warp while running: keep dense cloud anchored and apply ONE single
+                    // desaturated dim pass per warp epoch instead of hiding the map like a dropout.
+                    if (!depth_loop_dimmed_ || depth_loop_dimmed_epoch_ != s->map_warp_epoch) {
+                        depth_loop_dimmed_ = true;
+                        depth_loop_dimmed_epoch_ = s->map_warp_epoch;
+                        wave_cohorts_.clear();
+                        wave_active_until_sec_ = 0.0;
+                        wave_needs_settle_pass_ = false;
+                        if (auto* depth_node = scene->getNodeByUuid(depth_); depth_node && depth_node->point_cloud) {
+                            const size_t n = depth_source_.shape()[0];
+                            const auto& src_pts_gpu = cachedGpuTensor(
+                                depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
+                            const auto& src_cols_gpu = cachedGpuTensor(
+                                depth_colors_source_, depth_colors_gpu_cache_, depth_colors_gpu_key_, depth_colors_gpu_count_);
+                            const core::Tensor src_nrms_gpu =
+                                depth_normals_source_.is_valid() && depth_normals_source_.shape()[0] == n
+                                    ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
+                                                      depth_normals_gpu_key_, depth_normals_gpu_count_)
+                                    : core::Tensor{};
+                            const cudaStream_t stream = src_pts_gpu.stream();
+                            ensureVec3Capacity(depth_display_points_storage_, n, 0, stream);
+                            ensureVec3Capacity(depth_display_colors_storage_, n, 0, stream);
+                            runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(),
+                                                    /*allow_scan_wave=*/false, /*surface_dim=*/0.55f);
+                            depth_node->point_cloud->means =
+                                residentPrefix(depth_display_points_storage_, n, "slam.display_points");
+                            depth_node->point_cloud->colors =
+                                residentPrefix(depth_display_colors_storage_, n, "slam.display_colors");
+                            depth_node->point_cloud->recordRenderDirtyRange(
+                                depth_node->point_cloud->render_cache_revision + 1, 0);
+                            depth_node->payload_diverged = true;
+                            scene->setPointCloudModified(true);
+                            geometry_changed = true;
+                        }
+                    }
+                } else {
+                    depth_loop_dimmed_ = false;
+                    depth_loop_dimmed_epoch_ = UINT64_MAX;
+                    if (auto* depth_node = scene->getNodeByUuid(depth_); depth_node && depth_node->visible) {
+                        scene->setNodeVisibility(depth_node->name, false);
+                        depth_auto_hidden_ = true;
+                        visibility_changed = true;
+                    }
+                    if (!dense_cells_.empty() || dense_cell_inv_ > 0.0f) {
+                        dense_cells_.clear();
+                        dense_cell_inv_ = 0.0f;
+                        dense_grid_point_count_ = 0;
+                        ++dense_cells_revision_;
+                    }
                 }
             }
             upload_sparse(false);
@@ -2205,12 +3054,16 @@ namespace lfs::vis {
                 !have_displayed_surface || s->depth_revision != displayed_surface_revision_ ||
                 (s->depth_points.device() == core::Device::CUDA && s->depth_updates != depth_sequence_);
             const bool need_restore_hidden_depth =
-                !snapshot_depth_mismatched && depth_auto_hidden_ && have_displayed_surface && snapshot_depth_count > 0;
+                !snapshot_depth_mismatched && (depth_auto_hidden_ || depth_loop_dimmed_) &&
+                have_displayed_surface && snapshot_depth_count > 0;
             if (publish_dense && !snapshot_depth_mismatched && s->depth_points.is_valid() && snapshot_depth_count > 0 &&
                 (!s->depth_surface_stale || newer_depth_surface) &&
                 (!sameBuffer(depth_source_, s->depth_points) ||
                  (s->depth_points.device() == core::Device::CUDA && s->depth_updates != depth_sequence_) ||
                  alignment_changed || !display_visuals_applied_ || need_restore_hidden_depth)) {
+                const bool was_loop_dimmed = depth_loop_dimmed_;
+                depth_loop_dimmed_ = false;
+                depth_loop_dimmed_epoch_ = UINT64_MAX;
                 const bool native = s->depth_points.external_storage_kind() == "slam.native_dense";
                 const size_t prev_count = depth_source_.is_valid() ? depth_source_.shape()[0] : 0;
                 const auto src_pts_gpu = s->depth_points.device() == core::Device::CUDA
@@ -2282,7 +3135,7 @@ namespace lfs::vis {
 
                 const bool processed = usesProcessedDisplayBuffer();
                 const bool can_append =
-                    native && depth_source_.is_valid() && depth_generation_ == s->depth_revision &&
+                    native && !was_loop_dimmed && depth_source_.is_valid() && depth_generation_ == s->depth_revision &&
                     depth_sequence_ < s->depth_updates && prev_count <= snapshot_depth_count &&
                     !alignment_changed && display_visuals_applied_ && !ceiling_params_changed &&
                     !lidar_bounds_shifted &&
@@ -2293,6 +3146,11 @@ namespace lfs::vis {
                     (color_mode_ != SlamColorMode::LidarHeight || lidar_bounds_valid_);
 
                 depth_update_points_ = snapshot_depth_count - (can_append ? prev_count : 0);
+                // Automatically attenuate wavefront peak tint on very large publication batches so
+                // true photographic RGB stays clean without washing out the room.
+                const float batch_u = std::clamp(
+                    (static_cast<float>(depth_update_points_) - 25000.0f) / 125000.0f, 0.0f, 1.0f);
+                wave_peak_intensity_ = 0.38f - 0.12f * batch_u;
                 depth_upload_bytes_ =
                     s->depth_points.device() == core::Device::CUDA ? 0 : snapshot_depth_count * 6 * sizeof(float);
                 if (can_append)
@@ -2357,9 +3215,9 @@ namespace lfs::vis {
                             launchSlamInitBirthTimes(src_pts_gpu.contiguous().ptr<float>(),
                                                      depth_birth_times_storage_.ptr<float>(),
                                                      wave, depth_stream);
-                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.88);
                             wave_active_begin_ = std::min(wave_active_begin_, prev_count);
-                            wave_active_until_sec_ = now_s + 1.85;
+                            wave_active_until_sec_ = now_s + 1.88;
                             wave_needs_settle_pass_ = true;
                         } else if (!can_append) {
                             wave.begin = 0;
@@ -2371,9 +3229,9 @@ namespace lfs::vis {
                                                      depth_birth_times_storage_.ptr<float>(),
                                                      wave, depth_stream);
                             wave_cohorts_.clear();
-                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.88);
                             wave_active_begin_ = 0;
-                            wave_active_until_sec_ = now_s + 1.85;
+                            wave_active_until_sec_ = now_s + 1.88;
                             wave_needs_settle_pass_ = true;
                         }
                     }
@@ -2556,6 +3414,7 @@ namespace lfs::vis {
                         world[i][j] = static_cast<float>(pose.rotation[i][j]);
                 }
                 if (pose.id == UINT32_MAX && !live_updates.empty()) {
+                    live_pose_ease_.erase(pose.id);
                     for (const auto& update : live_updates) {
                         glm::mat4 live_world(1.0f);
                         for (int j = 0; j < 3; ++j) {
@@ -2569,7 +3428,36 @@ namespace lfs::vis {
                                                                sparse_finished_ns, surface_finished_ns);
                         }
                     }
+                } else if (latest->parallel_submap_active && latest->running) {
+                    const glm::vec3 target_pos(world[3]);
+                    const glm::quat target_rot = glm::normalize(glm::quat_cast(glm::mat3(world)));
+                    auto& ease = live_pose_ease_[pose.id];
+                    if (frame_switched || !ease.initialized) {
+                        ease.from_pos = target_pos;
+                        ease.from_rot = target_rot;
+                        ease.to_pos = target_pos;
+                        ease.to_rot = target_rot;
+                        ease.start_sec = publish_now_s;
+                        ease.duration_sec = 0.0;
+                        ease.last_update_sec = publish_now_s;
+                        ease.initialized = true;
+                        scene->setNodeTransform(camera_node->id, world);
+                    } else {
+                        glm::vec3 cur_pos{};
+                        glm::quat cur_rot{};
+                        evaluatePoseEase(ease, publish_now_s, cur_pos, cur_rot);
+                        const double dt_interval = publish_now_s - ease.last_update_sec;
+                        ease.from_pos = cur_pos;
+                        ease.from_rot = cur_rot;
+                        ease.to_pos = target_pos;
+                        ease.to_rot = target_rot;
+                        ease.start_sec = publish_now_s;
+                        ease.duration_sec = std::clamp(dt_interval > 0.02 ? dt_interval * 0.92 : 0.34, 0.18, 0.48);
+                        ease.last_update_sec = publish_now_s;
+                        scene->setNodeTransform(camera_node->id, poseMat4FromPosQuat(cur_pos, cur_rot));
+                    }
                 } else {
+                    live_pose_ease_.erase(pose.id);
                     scene->setNodeTransform(camera_node->id, world);
                 }
             }
@@ -2577,27 +3465,83 @@ namespace lfs::vis {
             if (group && proposed_camera_nodes_.empty())
                 group->gaussian_count = camera_nodes_.size();
 
-            // Trigger expanding emerald loop-closure pulse rings whenever loop_closures increments!
-            if (latest->loop_closures > last_loop_closures_) {
-                last_loop_closures_ = latest->loop_closures;
-                if (const auto it = camera_nodes_.find(UINT32_MAX); it != camera_nodes_.end()) {
-                    if (const auto* cam_node = scene->getNodeByUuid(it->second)) {
-                        const glm::mat4 cam_vis =
-                            rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(cam_node->id));
-                        const auto* root_node = scene->getNodeByUuid(root_);
-                        const glm::mat4 root_vis = rendering::dataWorldTransformToVisualizerWorld(
-                            root_node ? scene->getWorldTransform(root_node->id) : glm::mat4(1.0f));
-                        const float det = glm::determinant(glm::mat3(root_vis));
-                        if (std::isfinite(det) && det != 0.0f) {
-                            const double now_s = steadyClockSec();
-                            const glm::vec3 center(glm::inverse(root_vis) * cam_vis[3]);
-                            loop_rings_.push_back({center, now_s, 2.8f});
-                            loop_rings_.push_back({center, now_s + 0.35, 2.2f});
-                        }
+            // Trigger paired emerald endpoint loop-closure cues from verified loop arcs (coalescing bursts).
+            const size_t effective_loops =
+                latest->parallel_submap_active ? latest->followed_submap_loop_closures : latest->loop_closures;
+            const auto& effective_arcs =
+                latest->parallel_submap_active ? latest->followed_submap_loop_arcs : latest->loop_arcs;
+
+            auto push_coalesced_cue = [&](const SlamLiveOverlayData::LoopClosureCue& cue) {
+                constexpr size_t kMaxActiveLoopCues = 3;
+                const float merge_dist = std::max(0.25f, scene_h_cam_ * 0.55f);
+                for (auto& existing : loop_cues_) {
+                    if (existing.persistent_hover)
+                        continue;
+                    if (std::abs(cue.start_sec - existing.start_sec) <= 0.35 &&
+                        glm::length(cue.current_pos - existing.current_pos) <= merge_dist) {
+                        existing = cue;
+                        return;
                     }
                 }
-            } else if (latest->loop_closures < last_loop_closures_) {
-                last_loop_closures_ = latest->loop_closures;
+                if (loop_cues_.size() >= kMaxActiveLoopCues)
+                    loop_cues_.erase(loop_cues_.begin());
+                loop_cues_.push_back(cue);
+            };
+
+            if (!frame_switched) {
+                bool emitted_from_arcs = false;
+                if (effective_arcs.size() > last_loop_arc_count_) {
+                    for (size_t ai = last_loop_arc_count_; ai < effective_arcs.size(); ++ai) {
+                        const double t0 = std::min(effective_arcs[ai].first, effective_arcs[ai].second);
+                        const double t1 = std::max(effective_arcs[ai].first, effective_arcs[ai].second);
+                        const auto p0 = resolveTrajectoryPointAtTime(trajectory_poses_, nullptr, &latest->cameras, t0);
+                        const auto p1 = resolveTrajectoryPointAtTime(trajectory_poses_, nullptr, &latest->cameras, t1);
+                        if (p0 && p1) {
+                            push_coalesced_cue({
+                                .earlier_pos = *p0,
+                                .current_pos = *p1,
+                                .has_paired_endpoints = true,
+                                .start_sec = publish_now_s,
+                                .duration_sec = 1.05f,
+                                .persistent_hover = false,
+                            });
+                            emitted_from_arcs = true;
+                        } else if (p1 || p0) {
+                            const glm::vec3 pt = p1 ? *p1 : *p0;
+                            push_coalesced_cue({
+                                .earlier_pos = pt,
+                                .current_pos = pt,
+                                .has_paired_endpoints = false,
+                                .start_sec = publish_now_s,
+                                .duration_sec = 1.0f,
+                                .persistent_hover = false,
+                            });
+                            emitted_from_arcs = true;
+                        }
+                    }
+                    last_loop_arc_count_ = effective_arcs.size();
+                } else if (effective_arcs.size() < last_loop_arc_count_) {
+                    last_loop_arc_count_ = effective_arcs.size();
+                }
+
+                if (effective_loops > last_loop_closures_) {
+                    last_loop_closures_ = effective_loops;
+                    if (!emitted_from_arcs) {
+                        // Safe fallback when loop count incremented without resolvable arc endpoints.
+                        if (has_live_cam_map_) {
+                            push_coalesced_cue({
+                                .earlier_pos = live_cam_pos_map_,
+                                .current_pos = live_cam_pos_map_,
+                                .has_paired_endpoints = false,
+                                .start_sec = publish_now_s,
+                                .duration_sec = 1.0f,
+                                .persistent_hover = false,
+                            });
+                        }
+                    }
+                } else if (effective_loops < last_loop_closures_) {
+                    last_loop_closures_ = effective_loops;
+                }
             }
 
             bulk_revision_ = s->bulk_revision;
@@ -2630,10 +3574,16 @@ namespace lfs::vis {
             if (!latest->running && !finalized_) {
                 finalized_ = true;
                 const bool settle_cutaway = ceiling_cut_active_ && cutaway_mode_ != SlamCutawayMode::On;
-                const bool had_live_effects = settle_cutaway || wave_needs_settle_pass_ ||
+                const bool settle_dim = depth_loop_dimmed_;
+                const bool had_live_effects = settle_cutaway || settle_dim || wave_needs_settle_pass_ ||
                                               steadyClockSec() <= wave_active_until_sec_;
                 if (settle_cutaway)
                     ceiling_cut_active_ = false;
+                depth_loop_dimmed_ = false;
+                depth_loop_dimmed_epoch_ = UINT64_MAX;
+                live_pose_ease_.clear();
+                trajectory_glide_active_ = false;
+                trajectory_glide_from_.clear();
                 wave_cohorts_.clear();
                 wave_needs_settle_pass_ = false;
                 wave_active_until_sec_ = 0.0;
@@ -2970,6 +3920,48 @@ namespace lfs::vis {
         if (impl_->camera_color_mode_ == mode)
             return;
         impl_->camera_color_mode_ = mode;
+        impl_->hovered_legend_bucket_.reset();
+        auto* app_scene = python::get_application_scene();
+        auto* scene = app_scene ? app_scene : impl_->scene_;
+        if (impl_->started_ && scene && scene == impl_->scene_) {
+            impl_->applyProposedCameraStyles(scene, impl_->displayed_bulk_.get());
+            impl_->publishOverlaySnapshot(scene, impl_->displayed_bulk_.get());
+            scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
+            if (app_scene)
+                python::request_redraw();
+        }
+    }
+
+    void SlamScenePublisher::setTimelineHoverTime(const std::optional<double> timestamp) {
+        if (impl_->timeline_hover_time_ == timestamp)
+            return;
+        impl_->timeline_hover_time_ = timestamp;
+        auto* app_scene = python::get_application_scene();
+        auto* scene = app_scene ? app_scene : impl_->scene_;
+        if (impl_->started_ && scene && scene == impl_->scene_) {
+            impl_->publishOverlaySnapshot(scene, impl_->displayed_bulk_.get());
+            if (app_scene)
+                python::request_redraw();
+        }
+    }
+
+    void SlamScenePublisher::setHoveredLoopArc(const std::optional<std::pair<double, double>> arc) {
+        if (impl_->hovered_loop_arc_ == arc)
+            return;
+        impl_->hovered_loop_arc_ = arc;
+        auto* app_scene = python::get_application_scene();
+        auto* scene = app_scene ? app_scene : impl_->scene_;
+        if (impl_->started_ && scene && scene == impl_->scene_) {
+            impl_->publishOverlaySnapshot(scene, impl_->displayed_bulk_.get());
+            if (app_scene)
+                python::request_redraw();
+        }
+    }
+
+    void SlamScenePublisher::setHoveredLegendBucket(const std::optional<int> bucket) {
+        if (impl_->hovered_legend_bucket_ == bucket)
+            return;
+        impl_->hovered_legend_bucket_ = bucket;
         auto* app_scene = python::get_application_scene();
         auto* scene = app_scene ? app_scene : impl_->scene_;
         if (impl_->started_ && scene && scene == impl_->scene_) {

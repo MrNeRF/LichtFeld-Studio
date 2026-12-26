@@ -2444,6 +2444,24 @@ body {
 #viewport-content.has-right-dock-corner .viewport-transfer-queue { bottom: 28dp; }
 .gamepad-navigation-indicator.hidden { display: none; }
 
+.capture-recenter-pill {
+    position: absolute;
+    top: 12dp;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 4dp 13dp;
+    border-width: 1dp;
+    font-size: 11.5dp;
+    font-weight: 500;
+    line-height: 15dp;
+    white-space: nowrap;
+    cursor: pointer;
+    z-index: 14;
+    pointer-events: auto;
+    transition: border-color 0.14s quadratic-out, background-color 0.14s quadratic-out;
+}
+.capture-recenter-pill.hidden { display: none; }
+
 .viewport-render-mode-select { min-width: 86dp; }
 
 #depth-view-block .viewport-depth-header { flex-wrap: wrap; gap: 6dp; }

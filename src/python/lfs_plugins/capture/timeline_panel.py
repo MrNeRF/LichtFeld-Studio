@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import bisect
+import math
 import time
 from collections import OrderedDict
 from threading import Event
@@ -1527,6 +1528,13 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _view(cls, s):
+        if s.timeline_mode == "match":
+            clock_fn = getattr(s, "slam_timeline_clock", None)
+            if callable(clock_fn):
+                _ts, dur = clock_fn()
+                if dur > 0.0:
+                    return 0.0, float(dur)
+            return 0.0, s.duration
         if s.timeline_mode == "mask":
             span = s.mask_review_span()
             return (s.frame_times[span[0]], s.frame_times[span[1] - 1]) if span else (0.0, 0.0)
@@ -1736,6 +1744,11 @@ class CaptureTimelinePanel(Panel):
         self._hide_match_hover()
 
     def _hide_match_hover(self):
+        s = controller_mod.get()
+        if hasattr(s, "set_timeline_hover_time"):
+            s.set_timeline_hover_time(None)
+        if hasattr(s, "set_hovered_loop_arc"):
+            s.set_hovered_loop_arc(None)
         if not self._hover_active or self._doc is None:
             return
         self._hover_active = False
@@ -1744,15 +1757,67 @@ class CaptureTimelinePanel(Panel):
             if el is not None:
                 el.set_property("display", "none")
 
+    @staticmethod
+    def _hit_test_loop_arc(arcs, px: float, y_local: float, width: float, height: float, duration: float):
+        if not arcs or duration <= 0.0 or width <= 1.0 or height < 12.0:
+            return None
+        rail_h = min(8.0, max(4.0, height / 9.0))
+        rail_y0 = max(1.0, (height - 1.0) - rail_h)
+        max_ry = max(8.0, rail_y0 - 5.0)
+        best_arc = None
+        best_dist = 10.0
+        for a, b in arcs:
+            t0, t1 = (float(a), float(b)) if a <= b else (float(b), float(a))
+            x0 = (t0 / duration) * width
+            x1 = (t1 / duration) * width
+            d = min(math.hypot(px - x0, y_local - rail_y0), math.hypot(px - x1, y_local - rail_y0))
+            span = x1 - x0
+            if span >= 3.0 and (x0 - 8.0) <= px <= (x1 + 8.0):
+                cx = 0.5 * (x0 + x1)
+                rx = 0.5 * span
+                ry = max(8.0, min(max_ry, math.sqrt(span / max(1.0, width)) * max_ry * 1.18))
+                u = max(-1.0, min(1.0, (px - cx) / max(1e-3, rx)))
+                arc_y = rail_y0 - ry * math.sqrt(max(0.0, 1.0 - u * u))
+                d = min(d, abs(y_local - arc_y))
+            if d < best_dist:
+                best_dist = d
+                best_arc = (t0, t1)
+        return best_arc
+
     def _update_match_hover(self, s, event):
-        if self._doc is None or s.duration <= 0.0:
+        if self._doc is None:
             return
-        t, _y, width = self._lane_time(event)
-        frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
+        _cur_ts, active_dur = s.slam_timeline_clock() if hasattr(s, "slam_timeline_clock") else (0.0, float(s.duration or 0.0))
+        if active_dur <= 0.0:
+            return
+        t, my, width = self._lane_time(event)
+        frac = max(0.0, min(1.0, t / max(1e-6, active_dur)))
         px = frac * width
+        if hasattr(s, "set_timeline_hover_time"):
+            s.set_timeline_hover_time(t)
+
+        hovered_arc = None
+        loops_el = self._doc.get_element_by_id("cs-tex-slam_loops")
+        if loops_el is not None:
+            ly0 = float(loops_el.absolute_top)
+            lh = float(loops_el.absolute_height)
+            if lh > 0.0 and ly0 <= my <= ly0 + lh:
+                hovered_arc = self._hit_test_loop_arc(
+                    getattr(s, "loop_arcs", ()) or (), px, my - ly0, width, lh, active_dur,
+                )
+        if hasattr(s, "set_hovered_loop_arc"):
+            s.set_hovered_loop_arc(hovered_arc)
+
         parts = [controller_mod.fmt_clock(t, False)]
+        if hovered_arc is not None:
+            parts.append(
+                self._tr("capture.loop_arc_hover", "Loop {start} ↔ {end}").format(
+                    start=controller_mod.fmt_clock(hovered_arc[0], False),
+                    end=controller_mod.fmt_clock(hovered_arc[1], False),
+                )
+            )
         odo = getattr(s, "odometry", None)
-        if odo and odo.get("times_s"):
+        if odo and odo.get("times_s") and not (getattr(s, "snap", None) or {}).get("parallel_submap_active"):
             sp = lanes_mod._interp1d(odo["times_s"], odo["speeds_mps"], t)
             parts.append(f"{sp:.2f} m/s")
         trace = getattr(s, "fit_trace", ()) or ()
@@ -2552,8 +2617,12 @@ class CaptureTimelinePanel(Panel):
     @staticmethod
     def _match_clock() -> str:
         s = controller_mod.get()
-        t = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
-        return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
+        if hasattr(s, "slam_timeline_clock"):
+            t, dur = s.slam_timeline_clock()
+        else:
+            t = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
+            dur = float(s.duration or 0.0)
+        return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(dur, False)}"
 
     @classmethod
     def _match_phase_sub(cls) -> str:

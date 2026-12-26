@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "Clips mit 0 Schlüsselbildern: {clips}",
     "merge_failed_clips": "Fehlgeschlagene Clips: {clips}",
     "merge_cancelled_count": "{count} abgebrochen",
-    "submap_state_cancelled": "Abgebrochen"
+    "submap_state_cancelled": "Abgebrochen",
+    "recenter_camera": "Zentrieren",
+    "recenter_camera_hint": "Kamera wieder der Live-Rekonstruktion folgen lassen",
+    "vis_cutaway_auto": "Schnitt: Auto",
+    "vis_cutaway_on": "Schnitt: Ein",
+    "hud_tracking_lost": "Tracking verloren — ruhig halten oder kartierten Bereich erneut anfahren",
+    "hud_following": "Folgt: {label}",
+    "loop_arc_hover": "Schleife {start} ↔ {end}"
   }
 }

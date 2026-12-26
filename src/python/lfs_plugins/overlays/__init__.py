@@ -123,6 +123,27 @@ def _cancel_slam_session():
         pass
 
 
+def _should_show_capture_recenter():
+    try:
+        from ..capture import controller as capture_controller
+        ctrl = getattr(capture_controller, "_CONTROLLER", None)
+        if ctrl is not None and hasattr(ctrl, "should_show_recenter_pill"):
+            return bool(ctrl.should_show_recenter_pill())
+    except Exception:
+        pass
+    return False
+
+
+def _recenter_capture_camera():
+    try:
+        from ..capture import controller as capture_controller
+        ctrl = getattr(capture_controller, "_CONTROLLER", None)
+        if ctrl is not None and hasattr(ctrl, "recenter_camera"):
+            ctrl.recenter_camera()
+    except Exception:
+        pass
+
+
 class _OverlayDocumentController:
     def __init__(self):
         self.gallery_transfers = GalleryTransferOverlay()
@@ -137,6 +158,7 @@ class _OverlayDocumentController:
         self._last_video_signature = None
         self._last_slam_signature = None
         self._empty_state_signature = None
+        self._capture_recenter_signature = None
         self.gallery_transfers.reset()
         viewport_toolbar.reset_overlay_state()
 
@@ -239,6 +261,15 @@ class _OverlayDocumentController:
             dirty_sources.append("empty_state")
             status_dirty = True
 
+        capture_recenter_signature = (
+            RuntimeState.language_generation.value,
+            _should_show_capture_recenter(),
+        )
+        if capture_recenter_signature != self._capture_recenter_signature:
+            self._capture_recenter_signature = capture_recenter_signature
+            dirty_sources.append("capture_recenter")
+            status_dirty = True
+
         toolbar_sources = viewport_toolbar.update_overlay(doc) or []
         dirty_sources.extend(f"toolbar.{source}" for source in toolbar_sources)
         if self.gallery_transfers.update():
@@ -312,6 +343,11 @@ class _OverlayDocumentController:
         model.bind_func("empty_state_title", lambda: lf.ui.tr("startup.drop_files_title"))
         model.bind_func("empty_state_subtitle", lambda: lf.ui.tr("startup.drop_files_subtitle"))
         model.bind_func("empty_state_import_hint", _empty_state_import_hint)
+
+        model.bind_func("show_capture_recenter",
+                        lambda: self._capture_recenter_signature is not None and self._capture_recenter_signature[1])
+        model.bind_func("capture_recenter_label", lambda: lf.ui.tr("capture.recenter_camera"))
+        model.bind_func("capture_recenter_hint", lambda: lf.ui.tr("capture.recenter_camera_hint"))
 
         viewport_toolbar.bind_overlay_model(model)
         self.gallery_transfers.bind_model(model)
@@ -426,6 +462,8 @@ class _OverlayDocumentController:
             lf.ui.cancel_video_export()
         elif action == "cancel_slam":
             _cancel_slam_session()
+        elif action == "capture_recenter":
+            _recenter_capture_camera()
 
 
 def _draw_drag_drop_overlay(layout):

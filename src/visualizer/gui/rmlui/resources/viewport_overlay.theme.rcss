@@ -161,6 +161,18 @@
     color: @{alpha(overlay.text,0.82)};
 }
 
+.capture-recenter-pill {
+    border-radius: 12dp;
+    background-color: @{alpha(surface,0.86)};
+    border-color: @{alpha(primary,0.72)};
+    color: @{text};
+}
+
+.capture-recenter-pill:hover {
+    background-color: @{blend(surface,primary,0.22)};
+    border-color: @{primary};
+}
+
 .gamepad-indicator-dot {
     border-radius: 3dp;
 }

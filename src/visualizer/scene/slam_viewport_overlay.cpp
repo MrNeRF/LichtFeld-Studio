@@ -82,7 +82,9 @@ namespace lfs::vis {
                 point = to_world(point);
         }
         for (auto& landmark : overlay.active_landmarks)
-            landmark = to_world(landmark);
+            landmark.position = to_world(landmark.position);
+        if (overlay.timeline_hover_point)
+            overlay.timeline_hover_point = to_world(*overlay.timeline_hover_point);
         for (auto it = overlay.live_frustums.begin(); it != overlay.live_frustums.end();) {
             if (resolveSlamFrustumPose(scene, *it))
                 ++it;
@@ -102,10 +104,9 @@ namespace lfs::vis {
             }
         }
 
-        const float pulse_unit = std::max(0.25f, scaled_unit);
-        for (auto& ring : overlay.loop_rings) {
-            ring.center = to_world(ring.center) - glm::vec3(0.0f, 0.25f * pulse_unit, 0.0f);
-            ring.max_radius *= pulse_unit;
+        for (auto& cue : overlay.loop_cues) {
+            cue.earlier_pos = to_world(cue.earlier_pos);
+            cue.current_pos = to_world(cue.current_pos);
         }
         return overlay;
     }

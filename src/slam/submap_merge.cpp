@@ -1818,11 +1818,15 @@ namespace lfs::slam {
             const size_t sky_rejected,
             const float sky_fraction,
             size_t& out_keyframes,
-            size_t& out_orphan_submaps) {
+            size_t& out_orphan_submaps,
+            const double chunk_duration_s = 0.0,
+            const bool has_last_valid_pose = false,
+            const engine::SE3& last_valid_pose_cw = {}) {
             Snapshot snap;
             const auto& map = eng.map();
             const auto& cam = eng.camera();
             const Calibration cal0 = cam.monoCalibration(0);
+            const double chunk_time_origin_s = chunk.global_offset_s + chunk.local_start_s;
             snap.image_width = cal0.width;
             snap.image_height = cal0.height;
             snap.fx = cal0.fx;
@@ -1837,7 +1841,8 @@ namespace lfs::slam {
             snap.display_rotation = fmeta.display_rotation;
             snap.source_video_path = chunk.path;
             snap.active_video_index = static_cast<uint32_t>(chunk.clip_index);
-            snap.timestamp = fmeta.timestamp;
+            snap.timestamp = std::max(0.0, fmeta.timestamp - chunk_time_origin_s);
+            snap.duration = std::max(0.0, chunk_duration_s);
             snap.frames = local_frames;
             snap.tracked_frames = local_tracked;
             snap.features = fmeta.feature_count;
@@ -1847,6 +1852,15 @@ namespace lfs::slam {
             snap.image_rmse = tm.rmse_px;
             snap.sky_masked_keypoints = sky_rejected;
             snap.sky_fraction = sky_fraction;
+            snap.loop_detection_enabled = true;
+            snap.loop_closures = eng.loopClosures();
+            for (const auto& r : eng.loopReceipts()) {
+                if (r.applied) {
+                    const double t0 = std::max(0.0, std::min(r.candidate_timestamp, r.current_timestamp) - chunk_time_origin_s);
+                    const double t1 = std::max(0.0, std::max(r.candidate_timestamp, r.current_timestamp) - chunk_time_origin_s);
+                    snap.loop_arcs.emplace_back(t0, t1);
+                }
+            }
             snap.state = tm.status == engine::TrackingStatus::Tracking ? "Tracking"
                          : tm.status == engine::TrackingStatus::Lost   ? "Lost"
                                                                        : "Initializing";
@@ -1916,20 +1930,55 @@ namespace lfs::slam {
                         continue;
                     }
                     auto c = makeCameraSampleFromSE3(
-                        resolved_poses[ti], rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
+                        resolved_poses[ti], std::max(0.0, rec.timestamp - chunk_time_origin_s),
+                        uint32_t(rec.frame_id & 0xFFFFFFFFULL));
                     c.source_video_index = static_cast<uint32_t>(chunk.clip_index);
                     c.source_display_rotation = rec.display_rotation;
                     c.starts_segment = pending_break || rec.starts_segment;
                     pending_break = false;
                     snap.trajectory.push_back(std::move(c));
                 }
+
+                const auto& curr_frame = eng.currentFrame();
+                if (tm.pose_valid && !curr_frame.landmark_ids.empty()) {
+                    constexpr size_t kMaxActiveTracked = 128;
+                    const size_t n_obs = curr_frame.landmark_ids.size();
+                    const size_t obs_stride = std::max<size_t>(1, n_obs / (kMaxActiveTracked * 2));
+                    snap.active_tracked_landmarks.reserve(std::min(n_obs, kMaxActiveTracked));
+                    for (size_t i = 0; i < n_obs && snap.active_tracked_landmarks.size() < kMaxActiveTracked;
+                         i += obs_stride) {
+                        const uint32_t lm_id = curr_frame.landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        const auto lm = map.getLandmark(lm_id);
+                        if (!lm || lm->erased || !lm->position.allFinite())
+                            continue;
+                        snap.active_tracked_landmarks.push_back({
+                            .id = lm_id,
+                            .position = {static_cast<float>(lm->position.x()),
+                                         static_cast<float>(lm->position.y()),
+                                         static_cast<float>(lm->position.z())},
+                            .lens_index = 0u,
+                            .track_length = static_cast<uint16_t>(
+                                std::min<size_t>(lm->observations.size(), size_t(UINT16_MAX))),
+                            .parallax_deg = lm->max_parallax_deg,
+                        });
+                    }
+                }
             }
 
             if (tm.pose_valid) {
-                auto live_cam = makeCameraSampleFromSE3(tm.pose_cw, fmeta.timestamp, UINT32_MAX);
+                auto live_cam = makeCameraSampleFromSE3(tm.pose_cw, snap.timestamp, UINT32_MAX);
                 live_cam.source_video_index = static_cast<uint32_t>(chunk.clip_index);
                 live_cam.source_display_rotation = fmeta.display_rotation;
                 snap.cameras.push_back(std::move(live_cam));
+                snap.live_camera_is_ghost = false;
+            } else if (has_last_valid_pose) {
+                auto ghost_cam = makeCameraSampleFromSE3(last_valid_pose_cw, snap.timestamp, UINT32_MAX);
+                ghost_cam.source_video_index = static_cast<uint32_t>(chunk.clip_index);
+                ghost_cam.source_display_rotation = fmeta.display_rotation;
+                snap.cameras.push_back(std::move(ghost_cam));
+                snap.live_camera_is_ghost = true;
             }
             snap.keyframes = out_keyframes;
             snap.map_points = pts.size() / 3;
@@ -2019,6 +2068,7 @@ namespace lfs::slam {
         for (const auto& c : snap.trajectory)
             add_sample_blobs(c);
         bytes += snap.observation_links.size() * sizeof(ObservationLink);
+        bytes += snap.active_tracked_landmarks.size() * sizeof(ActiveLandmarkSample);
         return bytes;
     }
 
@@ -2036,6 +2086,8 @@ namespace lfs::slam {
         snap.preview_ref_right = {};
         snap.observation_links.clear();
         snap.observation_links.shrink_to_fit();
+        snap.active_tracked_landmarks.clear();
+        snap.active_tracked_landmarks.shrink_to_fit();
         snap.trajectory_history.reset();
         snap.keyframe_samples.reset();
         snap.covisibility.reset();
@@ -4038,6 +4090,8 @@ namespace lfs::slam {
                     core::Tensor last_thumb_rgb;
                     LivePreviewFrameMeta last_preview_meta;
                     engine::TrackingMetrics last_tm;
+                    bool has_last_valid_pose = false;
+                    engine::SE3 last_valid_pose_cw;
                     AutoDynamicMasker auto_masker;
                     CaptureMotion clip_motion(options.use_orientation);
                     if (options.use_orientation) {
@@ -4279,6 +4333,10 @@ namespace lfs::slam {
                             tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
                         if (tm.status == engine::TrackingStatus::Tracking)
                             ++local_tracked;
+                        if (tm.pose_valid) {
+                            has_last_valid_pose = true;
+                            last_valid_pose_cw = tm.pose_cw;
+                        }
                         if (tm.imu_prior_used)
                             ++local_rot_priors;
                         if (tm.pose_valid && std::isfinite(tm.rmse_px) && tm.rmse_px > 0.0) {
@@ -4371,7 +4429,8 @@ namespace lfs::slam {
                                         eng, chunk, thumb_rgb, fmeta, tm, local_ref_thumbs, options,
                                         local_frames, local_tracked,
                                         total_sky_rejected.load(std::memory_order_relaxed),
-                                        sky_tracker.lastSkyFraction(), exact_kfs, orphans);
+                                        sky_tracker.lastSkyFraction(), exact_kfs, orphans,
+                                        chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
                                     bool still_followed = false;
                                     int req_idx = -1;
                                     std::string disp_label;
@@ -4441,7 +4500,8 @@ namespace lfs::slam {
                             eng, chunk, last_thumb_rgb, last_preview_meta, last_tm, local_ref_thumbs, options,
                             local_frames, local_tracked,
                             total_sky_rejected.load(std::memory_order_relaxed),
-                            sky_tracker.lastSkyFraction(), final_kfs, final_orphans);
+                            sky_tracker.lastSkyFraction(), final_kfs, final_orphans,
+                            chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
                     } else {
                         std::lock_guard lock(eng.map().mutex);
                         final_kfs = eng.map().numKeyframes();
@@ -4753,6 +4813,13 @@ namespace lfs::slam {
         state.followed_submap_index = -1;
         state.requested_submap_index = -1;
         state.followed_submap_label.clear();
+        state.followed_submap_state.clear();
+        state.followed_submap_loop_closures = 0;
+        state.followed_submap_loop_arcs.clear();
+        state.followed_submap_timestamp = 0.0;
+        state.followed_submap_duration = 0.0;
+        state.live_camera_is_ghost = false;
+        state.active_tracked_landmarks.clear();
         state.preview = {};
         state.preview_right = {};
         state.preview_ref = {};

@@ -751,6 +751,7 @@ namespace lfs::slam {
             std::vector<uint64_t> removed_points;
             std::vector<TrajSnap> traj;
             std::vector<MonoProvSnap> prov;
+            std::vector<ActiveLandmarkSample> tracked_landmarks;
             uint64_t geom_ver = 0;
             uint64_t warp_ep = 0;
             bool complete = false;
@@ -760,6 +761,32 @@ namespace lfs::slam {
                 std::lock_guard lock(map.mutex);
                 geom_ver = map.geometry_version;
                 warp_ep = map.warp_epoch;
+                if (curr.pose_valid && !curr.landmark_ids.empty()) {
+                    constexpr size_t kMaxActiveTracked = 128;
+                    const size_t n_obs = curr.landmark_ids.size();
+                    const size_t obs_stride = std::max<size_t>(1, n_obs / (kMaxActiveTracked * 2));
+                    tracked_landmarks.reserve(std::min(n_obs, kMaxActiveTracked));
+                    for (size_t i = 0; i < n_obs && tracked_landmarks.size() < kMaxActiveTracked; i += obs_stride) {
+                        const uint32_t lm_id = curr.landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        const auto lm = map.getLandmark(lm_id);
+                        if (!lm || lm->erased || !lm->position.allFinite())
+                            continue;
+                        const uint8_t lens_idx =
+                            i < curr.observations.size() ? static_cast<uint8_t>(curr.observations[i].sensor % 2u) : 0u;
+                        tracked_landmarks.push_back({
+                            .id = lm_id,
+                            .position = {static_cast<float>(lm->position.x()),
+                                         static_cast<float>(lm->position.y()),
+                                         static_cast<float>(lm->position.z())},
+                            .lens_index = lens_idx,
+                            .track_length = static_cast<uint16_t>(
+                                std::min<size_t>(lm->observations.size(), size_t(UINT16_MAX))),
+                            .parallax_deg = lm->max_parallax_deg,
+                        });
+                    }
+                }
                 prev_traj_size = mono_published_trajectory_size;
                 complete = force_bulk || !mono_published_initialized || map.publication_reset ||
                            map.warp_epoch != mono_published_warp_epoch ||
@@ -892,6 +919,7 @@ namespace lfs::slam {
                                            &state.point_track_lengths, &state.point_parallax_deg);
             }
             state.map_points = mono_sparse_points.points().size();
+            state.active_tracked_landmarks = std::move(tracked_landmarks);
 
             // Update cached CameraSamples incrementally (only dirty keyframes rebuild anchors/metadata).
             const uint64_t snap_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(

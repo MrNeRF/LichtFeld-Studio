@@ -4879,6 +4879,13 @@
     "merge_empty_clips": "Clips met 0 keyframes: {clips}",
     "merge_failed_clips": "Mislukte clips: {clips}",
     "merge_cancelled_count": "{count} geannuleerd",
-    "submap_state_cancelled": "Geannuleerd"
+    "submap_state_cancelled": "Geannuleerd",
+    "recenter_camera": "Opnieuw centreren",
+    "recenter_camera_hint": "Laat de camera de live reconstructie weer volgen",
+    "vis_cutaway_auto": "Doorsnede: Auto",
+    "vis_cutaway_on": "Doorsnede: Aan",
+    "hud_tracking_lost": "Tracking verloren — houd stil of keer terug naar een in kaart gebracht gebied",
+    "hud_following": "Volgend: {label}",
+    "loop_arc_hover": "Lus {start} ↔ {end}"
   }
 }

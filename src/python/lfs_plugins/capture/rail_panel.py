@@ -349,7 +349,8 @@ class CaptureRailPanel(Panel):
         b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
         b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
         b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
-        b("vis_cutaway", lambda: st().cutaway_mode == "on")
+        b("vis_cutaway", lambda: st().cutaway_mode != "off")
+        b("vis_cutaway_label", self._vis_cutaway_label)
         b("vis_slam_mask", lambda: bool(st().visual_opts.get("show_slam_mask", True)))
         b("vis_overlay_child_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)))
         b("vis_wavefront_inactive", lambda: st().color_mode != "live_rgb" or not st().slam_in_progress())
@@ -961,14 +962,25 @@ class CaptureRailPanel(Panel):
                 detail = _tr("capture.submap_state_failed", "Failed")
 
             is_followed = parallel_active and chunk_idx == followed_idx
+            is_pending = (
+                parallel_active
+                and requested_idx >= 0
+                and chunk_idx == requested_idx
+                and requested_idx != followed_idx
+            )
             warn_html = (
                 f'<span class="cs-pill cs-clip-pill pill-warn" title="{html_lib.escape(warn, quote=True)}">'
                 f'{html_lib.escape(warn)}</span>'
                 if warn
                 else ""
             )
+            row_cls = "cs-submap-row"
+            if is_followed:
+                row_cls += " is-followed"
+            elif is_pending:
+                row_cls += " is-pending"
             rows_html.append(
-                f'<div class="cs-submap-row{" is-followed" if is_followed else ""}"'
+                f'<div class="{row_cls}"'
                 f' id="cs-submap-row-{i}" title="{click_hint}">'
                 f'<span class="cs-submap-dot state-{html_lib.escape(state)}"></span>'
                 f'<div class="cs-submap-text">'
@@ -1007,24 +1019,52 @@ class CaptureRailPanel(Panel):
 
     def _update_camera_color_legend(self, doc, s) -> None:
         el = doc.get_element_by_id("cs-camera-color-legend")
-        items = s.camera_color_legend_items() if s.stage == 5 else []
-        if el is None or not items:
+        entries = (
+            s.camera_color_legend_entries()
+            if (s.stage == 5 and hasattr(s, "camera_color_legend_entries"))
+            else [(idx, col, lbl) for idx, (col, lbl) in enumerate(s.camera_color_legend_items())]
+            if s.stage == 5
+            else []
+        )
+        if el is None or not entries:
             if el is not None and self._color_legend_sig is not None:
                 el.set_inner_rml("")
+                if hasattr(s, "set_hovered_legend_bucket"):
+                    s.set_hovered_legend_bucket(None)
             self._color_legend_sig = None
             return
-        sig = tuple(items)
+        sig = tuple(entries)
         if sig == self._color_legend_sig:
             return
         self._color_legend_sig = sig
         chips = [
-            f'<span class="cs-legend-item" title="{html_lib.escape(label, quote=True)}">'
+            f'<span class="cs-legend-item" id="cs-legend-item-{idx}" title="{html_lib.escape(label, quote=True)}">'
             f'<span class="cs-legend-swatch" style="background-color: {hex_col};"></span>'
             f'<span class="cs-legend-label">{html_lib.escape(label)}</span>'
             f'</span>'
-            for hex_col, label in items
+            for idx, (_bucket, hex_col, label) in enumerate(entries)
         ]
         el.set_inner_rml("".join(chips))
+        for idx, (bucket, _hex_col, _label) in enumerate(entries):
+            item = doc.get_element_by_id(f"cs-legend-item-{idx}")
+            if item is not None:
+                item.add_event_listener(
+                    "mouseover",
+                    lambda _e, b=bucket: controller_mod.get().set_hovered_legend_bucket(b),
+                )
+                item.add_event_listener(
+                    "mouseout",
+                    lambda _e: controller_mod.get().set_hovered_legend_bucket(None),
+                )
+
+    @staticmethod
+    def _vis_cutaway_label() -> str:
+        mode = getattr(controller_mod.get(), "cutaway_mode", "auto")
+        if mode == "auto":
+            return _tr("capture.vis_cutaway_auto", "Cutaway: Auto")
+        if mode == "on":
+            return _tr("capture.vis_cutaway_on", "Cutaway: On")
+        return _tr("capture.vis_cutaway", "Cutaway")
 
     @staticmethod
     def _exec_mode_text() -> str:
