@@ -249,6 +249,32 @@ TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
     }
 }
 
+TEST(Gravity, PartialPanRejectsConstantBankAndPreservesPlausibleSurface) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    for (double bank : {0.0, 10.0}) {
+        std::vector<Pose> poses;
+        for (int heading = -100; heading <= 100; ++heading) {
+            const auto yaw = glm::angleAxis(glm::radians(double(heading)), glm::dvec3(0, 1, 0));
+            const auto pitch = glm::angleAxis(glm::radians(50.0), glm::dvec3(1, 0, 0));
+            const auto roll = glm::angleAxis(glm::radians(bank), glm::dvec3(0, 0, 1));
+            poses.push_back({{}, glm::mat3_cast(yaw * pitch * roll)});
+        }
+        ASSERT_FALSE(estimateVisualGravityFromPoses(poses).available);
+        const auto g = estimateGravityFromLevelHorizons(poses, 0);
+        EXPECT_EQ(g.available, bank == 0.0);
+        GravityAlignment surface;
+        surface.available = true;
+        surface.source = GravitySource::VisualNormals;
+        surface.down_map = glm::dvec3(0, 0, 1);
+        // Only the ends of the sweep disagree with this surface.
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0, surface).available);
+    }
+}
+
 TEST(Gravity, TwoBankedHeadingsCannotEstablishLevelHorizons) {
     struct Pose {
         glm::dvec3 center{0.0};

@@ -456,7 +456,9 @@ namespace lfs::slam {
         // Two distinct headings always fit a plane, even with bank. Subtract the
         // mean's squared length to lower-bound the second centered eigenvalue.
         const double spread = values[1] / count - glm::dot(right_sum, right_sum) / (count * count);
-        if (spread < 0.1 || values[0] > 0.005 * count)
+        // A banked partial pan can mimic a tilted horizon. Require the RMS
+        // out-of-plane component to be below 10% of the supported spread.
+        if (spread < 0.1 || values[0] >= 0.01 * spread * count)
             return {};
         glm::dvec3 vertical(axes[0][0], axes[1][0], axes[2][0]);
         if (glm::dot(vertical, down_sum) < 0)
