@@ -1855,6 +1855,9 @@ namespace lfs::vis::gui {
                         continue;
                     }
 
+                    const bool has_edge_trouble =
+                        poly_idx < overlay.trajectory_edge_trouble.size() &&
+                        overlay.trajectory_edge_trouble[poly_idx].size() + 1 == poly.size();
                     const bool has_trouble_flags =
                         poly_idx < overlay.trajectory_vertex_trouble.size() &&
                         overlay.trajectory_vertex_trouble[poly_idx].size() == poly.size();
@@ -1877,9 +1880,11 @@ namespace lfs::vis::gui {
                         }
 
                         const bool is_trouble =
-                            has_trouble_flags &&
-                            (overlay.trajectory_vertex_trouble[poly_idx][i] != 0 ||
-                             overlay.trajectory_vertex_trouble[poly_idx][i - 1] != 0);
+                            has_edge_trouble
+                                ? (overlay.trajectory_edge_trouble[poly_idx][i - 1] != 0)
+                                : (has_trouble_flags &&
+                                   (overlay.trajectory_vertex_trouble[poly_idx][i] != 0 ||
+                                    overlay.trajectory_vertex_trouble[poly_idx][i - 1] != 0));
 
                         if (is_trouble) {
                             const glm::vec3 trouble_rgb =

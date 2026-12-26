@@ -73,6 +73,9 @@ namespace lfs::vis {
         std::vector<TrajectorySegmentMeta> trajectory_segment_meta;
         // Per-vertex trouble flags (aligned with trajectory_segments): 1 = high fit error / weak stretch.
         std::vector<std::vector<uint8_t>> trajectory_vertex_trouble;
+        // Per-edge trouble flags (aligned with trajectory_segments, size = segment.size() - 1):
+        // 1 iff any original pose in the edge's index interval [prev_kept, cur_kept] was troubled.
+        std::vector<std::vector<uint8_t>> trajectory_edge_trouble;
         std::optional<int> hovered_legend_bucket;
         std::optional<glm::vec3> timeline_hover_point;
 

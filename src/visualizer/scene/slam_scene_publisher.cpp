@@ -888,50 +888,220 @@ namespace lfs::vis {
             return out;
         }
 
-        const size_t rem = budget - forced_indices.size();
-        const size_t anchor_stride = std::max<size_t>(2, n / std::max<size_t>(1, budget / 4));
-        struct Candidate {
-            float score = 0.0f;
-            size_t index = 0;
+        const auto is_finite_pt = [](const glm::vec3& p) noexcept -> bool {
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
         };
-        std::vector<Candidate> candidates;
-        candidates.reserve(n - forced_indices.size());
+
+        // Stage 1: Reserve up to 25% of remaining budget as spatial coverage anchors.
+        // Stepping by net displacement >= eps filters small stationary jitter clusters
+        // while helping preserve baseline coverage along smooth arcs.
+        const size_t rem = budget - forced_indices.size();
+        const size_t anchor_budget = rem / 4;
+        if (anchor_budget > 0) {
+            glm::dvec3 bmin(std::numeric_limits<double>::infinity());
+            glm::dvec3 bmax(-std::numeric_limits<double>::infinity());
+            bool has_finite = false;
+            for (const glm::vec3& p : points) {
+                if (!is_finite_pt(p))
+                    continue;
+                const glm::dvec3 dp(p);
+                bmin = glm::min(bmin, dp);
+                bmax = glm::max(bmax, dp);
+                has_finite = true;
+            }
+            const double bbox_diag = has_finite ? glm::length(bmax - bmin) : 0.0;
+            if (std::isfinite(bbox_diag) && bbox_diag > 1e-6) {
+                const double eps = bbox_diag * 0.004;
+                const double eps_sq = eps * eps;
+                std::vector<size_t> spatial_steps;
+                spatial_steps.reserve(std::min(n, anchor_budget * 8));
+                for (size_t s = 0; s + 1 < forced_indices.size(); ++s) {
+                    const size_t lo = forced_indices[s];
+                    const size_t hi = forced_indices[s + 1];
+                    if (hi <= lo + 1)
+                        continue;
+                    bool has_ref = is_finite_pt(points[lo]);
+                    glm::dvec3 ref_pt = has_ref ? glm::dvec3(points[lo]) : glm::dvec3(0.0);
+                    for (size_t i = lo + 1; i < hi; ++i) {
+                        if (keep[i] || !is_finite_pt(points[i]))
+                            continue;
+                        const glm::dvec3 cur(points[i]);
+                        if (!has_ref) {
+                            ref_pt = cur;
+                            has_ref = true;
+                            continue;
+                        }
+                        const glm::dvec3 delta = cur - ref_pt;
+                        if (glm::dot(delta, delta) >= eps_sq) {
+                            spatial_steps.push_back(i);
+                            ref_pt = cur;
+                        }
+                    }
+                }
+                if (!spatial_steps.empty()) {
+                    if (spatial_steps.size() <= anchor_budget) {
+                        for (const size_t idx : spatial_steps)
+                            keep[idx] = 1;
+                    } else {
+                        for (size_t k = 0; k < anchor_budget; ++k) {
+                            const size_t pos = ((2 * k + 1) * spatial_steps.size()) / (2 * anchor_budget);
+                            keep[spatial_steps[pos]] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: O(N log N) Visvalingam-Whyatt polyline simplification on remaining collapsible vertices
+        // using an in-place indexed binary min-heap (strict O(N) storage, zero stale duplicates).
+        // Uses finite-segment distance h and quadratic metric h * (chord + h) whose ranking is scale-invariant
+        // in exact arithmetic:
+        // - Equally spaced smooth arcs grow as O(dtheta^3) per halving, resisting starvation into chords.
+        // - 180-degree out-and-back turnarounds (chord ~ 0) retain h^2 rather than collapsing to zero area.
+        // - Small stationary jitter has small h and chord, so jitter vertices collapse early.
+        const auto point_to_segment_dist = [](const glm::dvec3& p,
+                                              const glm::dvec3& a,
+                                              const glm::dvec3& b) noexcept -> double {
+            const glm::dvec3 ab = b - a;
+            const glm::dvec3 ap = p - a;
+            const double ab2 = glm::dot(ab, ab);
+            double t = 0.0;
+            if (ab2 > 1e-18)
+                t = std::clamp(glm::dot(ap, ab) / ab2, 0.0, 1.0);
+            const glm::dvec3 diff = p - (a + t * ab);
+            const double d2 = glm::dot(diff, diff);
+            return (std::isfinite(d2) && d2 > 0.0) ? std::sqrt(d2) : 0.0;
+        };
+
+        const auto vertex_importance = [&](const size_t i, const size_t p, const size_t q) noexcept
+            -> std::pair<double, double> {
+            if (!is_finite_pt(points[i]) || !is_finite_pt(points[p]) || !is_finite_pt(points[q]))
+                return {0.0, 0.0};
+            const glm::dvec3 pi(points[i]);
+            const glm::dvec3 pp(points[p]);
+            const glm::dvec3 pq(points[q]);
+            const double h = point_to_segment_dist(pi, pp, pq);
+            const double chord = glm::length(pq - pp);
+            const double l0 = glm::length(pi - pp);
+            const double l1 = glm::length(pq - pi);
+            const double safe_chord = std::isfinite(chord) ? chord : 0.0;
+            const double span = (std::isfinite(l0) ? l0 : 0.0) + (std::isfinite(l1) ? l1 : 0.0);
+            const double metric = h * (safe_chord + h);
+            return {std::isfinite(metric) ? metric : 0.0, std::isfinite(span) ? span : 0.0};
+        };
+
+        std::vector<size_t> prev(n);
+        std::vector<size_t> next(n);
+        std::vector<uint8_t> alive(n, 1);
+        std::vector<double> metrics(n, 0.0);
+        std::vector<double> spans(n, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            prev[i] = i > 0 ? i - 1 : 0;
+            next[i] = i + 1 < n ? i + 1 : n - 1;
+        }
+
+        constexpr size_t kNotInHeap = std::numeric_limits<size_t>::max();
+        std::vector<size_t> heap_pos(n, kNotInHeap);
+        std::vector<size_t> heap;
+        heap.reserve(n);
+
         for (size_t i = 1; i + 1 < n; ++i) {
             if (keep[i])
                 continue;
-            const glm::vec3 d0 = points[i] - points[i - 1];
-            const glm::vec3 d1 = points[i + 1] - points[i];
-            const glm::vec3 chord = points[i + 1] - points[i - 1];
-            const float l0 = glm::length(d0);
-            const float l1 = glm::length(d1);
-            const float lc = glm::length(chord);
-            float turn = 0.0f;
-            if (l0 > 1e-6f && l1 > 1e-6f) {
-                const float cos_t = std::clamp(glm::dot(d0, d1) / (l0 * l1), -1.0f, 1.0f);
-                turn = 1.0f - cos_t;
-            }
-            const float perp = lc > 1e-6f ? (glm::length(glm::cross(d0, d1)) / lc) : 0.0f;
-            float score = turn * (0.25f + 0.75f * std::min(l0, l1)) + perp * 2.0f;
-            if (i % anchor_stride == 0)
-                score += 1e-4f;
-            candidates.push_back({score, i});
+            const auto [metric, span] = vertex_importance(i, prev[i], next[i]);
+            metrics[i] = metric;
+            spans[i] = span;
+            heap_pos[i] = heap.size();
+            heap.push_back(i);
         }
 
-        if (candidates.size() > rem) {
-            auto nth = candidates.begin() + static_cast<std::ptrdiff_t>(rem);
-            std::nth_element(candidates.begin(), nth, candidates.end(),
-                             [](const Candidate& a, const Candidate& b) {
-                                 return a.score != b.score ? a.score > b.score : a.index < b.index;
-                             });
-            candidates.resize(rem);
+        const auto less_important = [&](const size_t a, const size_t b) noexcept -> bool {
+            if (metrics[a] != metrics[b])
+                return metrics[a] < metrics[b];
+            if (spans[a] != spans[b])
+                return spans[a] < spans[b];
+            return a < b;
+        };
+
+        const auto swap_heap = [&](const size_t pos_a, const size_t pos_b) noexcept {
+            std::swap(heap[pos_a], heap[pos_b]);
+            heap_pos[heap[pos_a]] = pos_a;
+            heap_pos[heap[pos_b]] = pos_b;
+        };
+
+        const auto sift_up = [&](size_t pos) noexcept {
+            while (pos > 0) {
+                const size_t parent = (pos - 1) >> 1;
+                if (!less_important(heap[pos], heap[parent]))
+                    break;
+                swap_heap(pos, parent);
+                pos = parent;
+            }
+        };
+
+        const auto sift_down = [&](size_t pos) noexcept {
+            const size_t sz = heap.size();
+            while (true) {
+                const size_t left = (pos << 1) + 1;
+                if (left >= sz)
+                    break;
+                size_t best = left;
+                const size_t right = left + 1;
+                if (right < sz && less_important(heap[right], heap[left]))
+                    best = right;
+                if (!less_important(heap[best], heap[pos]))
+                    break;
+                swap_heap(pos, best);
+                pos = best;
+            }
+        };
+
+        // O(N) Floyd bottom-up heap build.
+        for (size_t pos = heap.size() / 2; pos-- > 0;)
+            sift_down(pos);
+
+        size_t alive_count = n;
+        while (alive_count > budget && !heap.empty()) {
+            const size_t idx = heap[0];
+            const size_t last = heap.back();
+            heap[0] = last;
+            heap_pos[last] = 0;
+            heap.pop_back();
+            heap_pos[idx] = kNotInHeap;
+            if (!heap.empty())
+                sift_down(0);
+
+            if (!alive[idx] || keep[idx])
+                continue;
+
+            alive[idx] = 0;
+            --alive_count;
+
+            const size_t p = prev[idx];
+            const size_t q = next[idx];
+            next[p] = q;
+            prev[q] = p;
+
+            if (heap_pos[p] != kNotInHeap) {
+                const auto [metric, span] = vertex_importance(p, prev[p], next[p]);
+                metrics[p] = metric;
+                spans[p] = span;
+                sift_up(heap_pos[p]);
+                sift_down(heap_pos[p]);
+            }
+            if (heap_pos[q] != kNotInHeap) {
+                const auto [metric, span] = vertex_importance(q, prev[q], next[q]);
+                metrics[q] = metric;
+                spans[q] = span;
+                sift_up(heap_pos[q]);
+                sift_down(heap_pos[q]);
+            }
         }
-        for (const auto& cand : candidates)
-            keep[cand.index] = 1;
 
         std::vector<size_t> out;
-        out.reserve(budget);
+        out.reserve(std::min(alive_count, budget));
         for (size_t i = 0; i < n; ++i) {
-            if (keep[i])
+            if (alive[i])
                 out.push_back(i);
         }
         return out;
@@ -1152,6 +1322,7 @@ namespace lfs::vis {
             struct SegmentSpec {
                 std::vector<size_t> pose_indices;
                 std::vector<uint8_t> vertex_trouble;
+                std::vector<uint8_t> edge_trouble;
                 int color_bucket = -1;
                 bool is_gap_bridge = false;
             };
@@ -1747,15 +1918,21 @@ namespace lfs::vis {
             std::vector<size_t> valid_orig;
             std::vector<int> valid_buckets;
             std::vector<uint8_t> valid_trouble;
+            std::vector<uint8_t> valid_starts_seg;
             valid_pts.reserve(total);
             valid_orig.reserve(total);
             valid_buckets.reserve(total);
             valid_trouble.reserve(total);
+            valid_starts_seg.reserve(total);
 
+            bool pending_starts_seg = false;
             for (size_t i = 0; i < total; ++i) {
                 const glm::vec3 v(trajectory_poses_[i].center);
-                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                    if (trajectory_poses_[i].starts_segment)
+                        pending_starts_seg = true;
                     continue;
+                }
                 valid_pts.push_back(v);
                 valid_orig.push_back(i);
                 const int b = merge_color_active
@@ -1769,72 +1946,253 @@ namespace lfs::vis {
                         tr = tit->second;
                 }
                 valid_trouble.push_back(tr);
+                valid_starts_seg.push_back((trajectory_poses_[i].starts_segment || pending_starts_seg) ? 1u : 0u);
+                pending_starts_seg = false;
             }
 
             if (valid_pts.size() < 2)
                 return;
 
+            constexpr size_t kTrajectoryBudget = 900;
+            constexpr size_t kMinGeometryReserve = 225;                          // Guarantee >= 25% for geometry before any soft pins.
+            constexpr size_t kHardOverflowGeoReserve = 100;                      // Even under >400 segments, preserve >= 100 geometry verts.
+            constexpr size_t kMaxTroubleTransitionPins = kTrajectoryBudget / 16; // <= 56 transitions (<= 112 pins).
+
+            // Partition into contiguous logical segments strictly at hard structural breaks first.
+            // Segment identity is preserved independently of decimated indices so gaps can never be fused.
+            struct RawSegment {
+                size_t lo = 0; // inclusive index into valid_*
+                size_t hi = 0; // inclusive index into valid_*
+                int bucket = -1;
+                bool preceded_by_gap = false;
+                size_t gap_prev_orig = 0;
+                double span_length = 0.0;
+            };
+
             const size_t vn = valid_pts.size();
-            std::vector<uint8_t> forced_keep(vn, 0);
-            forced_keep[0] = 1;
-            forced_keep[vn - 1] = 1;
+            std::vector<RawSegment> raw_segments;
+            raw_segments.reserve(32);
+            size_t seg_lo = 0;
+            bool seg_preceded_by_gap = false;
+            size_t seg_gap_prev_orig = 0;
+            auto finalize_raw_seg = [&](const size_t lo, const size_t hi, const bool preceded_gap, const size_t gap_prev) {
+                glm::dvec3 bmin(valid_pts[lo]);
+                glm::dvec3 bmax(valid_pts[lo]);
+                for (size_t j = lo + 1; j <= hi; ++j) {
+                    const glm::dvec3 dp(valid_pts[j]);
+                    bmin = glm::min(bmin, dp);
+                    bmax = glm::max(bmax, dp);
+                }
+                raw_segments.push_back(RawSegment{
+                    .lo = lo,
+                    .hi = hi,
+                    .bucket = valid_buckets[lo],
+                    .preceded_by_gap = preceded_gap,
+                    .gap_prev_orig = gap_prev,
+                    .span_length = glm::length(bmax - bmin),
+                });
+            };
+
             for (size_t i = 1; i < vn; ++i) {
                 const auto& cur_pose = trajectory_poses_[valid_orig[i]];
                 const auto& prev_pose = trajectory_poses_[valid_orig[i - 1]];
                 const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
                 const bool bucket_changed = valid_buckets[i] != valid_buckets[i - 1];
-                const bool trouble_changed = valid_trouble[i] != valid_trouble[i - 1];
-                if (cur_pose.starts_segment || clip_changed || bucket_changed || trouble_changed) {
-                    forced_keep[i - 1] = 1;
-                    forced_keep[i] = 1;
+                const bool starts_seg = valid_starts_seg[i] != 0;
+                if (starts_seg || clip_changed || bucket_changed) {
+                    finalize_raw_seg(seg_lo, i - 1, seg_preceded_by_gap, seg_gap_prev_orig);
+                    seg_lo = i;
+                    seg_preceded_by_gap = starts_seg && !clip_changed;
+                    seg_gap_prev_orig = valid_orig[i - 1];
+                }
+            }
+            finalize_raw_seg(seg_lo, vn - 1, seg_preceded_by_gap, seg_gap_prev_orig);
+
+            const auto pins_for_segment = [](const RawSegment& s) noexcept -> size_t {
+                return (s.hi > s.lo) ? 2u : 1u;
+            };
+
+            size_t total_hard_pins = 0;
+            for (const auto& s : raw_segments)
+                total_hard_pins += pins_for_segment(s);
+
+            // Decide which complete segments are retained. Only degrade by complete segments when hard
+            // structural pins alone leave less than kHardOverflowGeoReserve for geometry.
+            std::vector<uint8_t> seg_selected(raw_segments.size(), 1);
+            size_t selected_hard_pins = total_hard_pins;
+            constexpr size_t kMaxHardPinCap = kTrajectoryBudget - kHardOverflowGeoReserve;
+            if (total_hard_pins > kMaxHardPinCap && raw_segments.size() > 2) {
+                seg_selected.assign(raw_segments.size(), 0);
+                selected_hard_pins = 0;
+
+                auto try_select = [&](const size_t s_idx) {
+                    if (seg_selected[s_idx])
+                        return;
+                    const size_t need = pins_for_segment(raw_segments[s_idx]);
+                    if (selected_hard_pins + need <= kMaxHardPinCap) {
+                        seg_selected[s_idx] = 1;
+                        selected_hard_pins += need;
+                    }
+                };
+                try_select(0);
+                try_select(raw_segments.size() - 1);
+
+                std::vector<size_t> order;
+                order.reserve(raw_segments.size());
+                for (size_t s = 0; s < raw_segments.size(); ++s) {
+                    if (!seg_selected[s])
+                        order.push_back(s);
+                }
+                std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+                    const auto& sa = raw_segments[a];
+                    const auto& sb = raw_segments[b];
+                    const size_t ca = sa.hi - sa.lo + 1;
+                    const size_t cb = sb.hi - sb.lo + 1;
+                    if (sa.span_length != sb.span_length)
+                        return sa.span_length > sb.span_length;
+                    return ca > cb;
+                });
+                for (const size_t s : order)
+                    try_select(s);
+            }
+
+            // Build the compacted vertex list strictly from selected segments, pinning every segment's endpoints.
+            std::vector<glm::vec3> sub_pts;
+            std::vector<size_t> sub_to_valid;
+            std::vector<size_t> sub_seg_id;
+            std::vector<uint8_t> sub_forced;
+            sub_pts.reserve(vn);
+            sub_to_valid.reserve(vn);
+            sub_seg_id.reserve(vn);
+            sub_forced.reserve(vn);
+
+            for (size_t s = 0; s < raw_segments.size(); ++s) {
+                if (!seg_selected[s])
+                    continue;
+                const auto& rs = raw_segments[s];
+                for (size_t vi = rs.lo; vi <= rs.hi; ++vi) {
+                    sub_pts.push_back(valid_pts[vi]);
+                    sub_to_valid.push_back(vi);
+                    sub_seg_id.push_back(s);
+                    sub_forced.push_back((vi == rs.lo || vi == rs.hi) ? 1u : 0u);
                 }
             }
 
-            const auto kept = decimateSlamTrajectoryIndices(valid_pts, forced_keep, 900);
+            if (sub_pts.size() < 2)
+                return;
+
+            // Allocate soft trouble transition pins strictly from surplus headroom above kMinGeometryReserve,
+            // so trouble transitions can never displace structural boundaries or starve smooth arcs.
+            const size_t rem_after_hard =
+                (kTrajectoryBudget > selected_hard_pins) ? (kTrajectoryBudget - selected_hard_pins) : 0u;
+            const size_t soft_transition_cap =
+                (rem_after_hard > kMinGeometryReserve)
+                    ? std::min(kMaxTroubleTransitionPins, (rem_after_hard - kMinGeometryReserve) / 4)
+                    : 0u;
+
+            if (soft_transition_cap > 0) {
+                std::vector<size_t> trouble_transitions;
+                for (size_t si = 1; si < sub_pts.size(); ++si) {
+                    if (sub_seg_id[si] != sub_seg_id[si - 1])
+                        continue;
+                    if (valid_trouble[sub_to_valid[si]] != valid_trouble[sub_to_valid[si - 1]])
+                        trouble_transitions.push_back(si);
+                }
+                if (trouble_transitions.size() <= soft_transition_cap) {
+                    for (const size_t si : trouble_transitions) {
+                        sub_forced[si - 1] = 1;
+                        sub_forced[si] = 1;
+                    }
+                } else {
+                    for (size_t k = 0; k < soft_transition_cap; ++k) {
+                        const size_t pos = ((2 * k + 1) * trouble_transitions.size()) / (2 * soft_transition_cap);
+                        const size_t si = trouble_transitions[pos];
+                        sub_forced[si - 1] = 1;
+                        sub_forced[si] = 1;
+                    }
+                }
+            }
+
+            const auto kept_sub = decimateSlamTrajectoryIndices(sub_pts, sub_forced, kTrajectoryBudget);
+
             TrajectoryOverlayCache::SegmentSpec seg;
+            uint8_t trailing_dup_trouble = 0;
             auto flush_seg = [&]() {
+                if (trailing_dup_trouble != 0 && !seg.edge_trouble.empty())
+                    seg.edge_trouble.back() = 1;
+                trailing_dup_trouble = 0;
                 if (seg.pose_indices.size() >= 2)
                     cache.segments.push_back(std::move(seg));
                 seg = TrajectoryOverlayCache::SegmentSpec{};
             };
 
-            for (size_t k = 0; k < kept.size(); ++k) {
-                const size_t vi = kept[k];
+            constexpr size_t kNoSeg = std::numeric_limits<size_t>::max();
+            size_t cur_seg_id = kNoSeg;
+            size_t prev_emitted_seg_id = kNoSeg;
+            size_t last_emitted_vi = 0;
+            size_t last_scanned_vi = 0;
+
+            for (const size_t sub_i : kept_sub) {
+                const size_t seg_id = sub_seg_id[sub_i];
+                const size_t vi = sub_to_valid[sub_i];
                 const size_t orig_idx = valid_orig[vi];
-                const auto& cur_pose = trajectory_poses_[orig_idx];
-                const int cur_bucket = valid_buckets[vi];
-                bool is_tracking_gap = false;
-                bool is_break = false;
-                size_t gap_prev_orig = 0;
-                if (k > 0) {
-                    const size_t prev_vi = kept[k - 1];
-                    gap_prev_orig = valid_orig[prev_vi];
-                    const auto& prev_pose = trajectory_poses_[gap_prev_orig];
-                    const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
-                    const bool color_changed = !seg.pose_indices.empty() && (cur_bucket != seg.color_bucket);
-                    is_tracking_gap = cur_pose.starts_segment && !clip_changed;
-                    is_break = cur_pose.starts_segment || clip_changed || color_changed;
-                }
-                if (is_break) {
-                    flush_seg();
-                    if (is_tracking_gap) {
+
+                if (seg_id != cur_seg_id) {
+                    if (cur_seg_id != kNoSeg) {
+                        flush_seg();
+                        prev_emitted_seg_id = cur_seg_id;
+                    }
+                    cur_seg_id = seg_id;
+                    const auto& rs = raw_segments[seg_id];
+                    // Emit a gap bridge strictly between immediately consecutive retained segments.
+                    if (prev_emitted_seg_id != kNoSeg &&
+                        seg_id == prev_emitted_seg_id + 1 &&
+                        rs.preceded_by_gap) {
                         TrajectoryOverlayCache::SegmentSpec gap;
-                        gap.pose_indices = {gap_prev_orig, orig_idx};
+                        gap.pose_indices = {rs.gap_prev_orig, valid_orig[rs.lo]};
                         gap.vertex_trouble = {0u, 0u};
-                        gap.color_bucket = cur_bucket;
+                        gap.edge_trouble = {0u};
+                        gap.color_bucket = rs.bucket;
                         gap.is_gap_bridge = true;
                         cache.segments.push_back(std::move(gap));
                     }
-                }
-                if (seg.pose_indices.empty())
-                    seg.color_bucket = cur_bucket;
-                if (seg.pose_indices.empty() ||
-                    glm::length(valid_pts[vi] - glm::vec3(trajectory_poses_[seg.pose_indices.back()].center)) > 1e-4f) {
+                    seg.color_bucket = rs.bucket;
                     seg.pose_indices.push_back(orig_idx);
                     seg.vertex_trouble.push_back(valid_trouble[vi]);
-                } else if (!seg.vertex_trouble.empty() && valid_trouble[vi] != 0) {
-                    // Preserve stationary tracking trouble when collapsing duplicate vertex positions.
+                    last_emitted_vi = vi;
+                    last_scanned_vi = vi;
+                    trailing_dup_trouble = 0;
+                    continue;
+                }
+
+                // Scan only newly traversed original indices (last_scanned_vi, vi] so total work stays O(N).
+                uint8_t new_trouble = valid_trouble[vi];
+                if (new_trouble == 0 && vi > last_scanned_vi + 1) {
+                    for (size_t mid = last_scanned_vi + 1; mid < vi; ++mid) {
+                        if (valid_trouble[mid] != 0) {
+                            new_trouble = 1;
+                            break;
+                        }
+                    }
+                }
+                last_scanned_vi = vi;
+
+                if (glm::length(valid_pts[vi] - glm::vec3(trajectory_poses_[seg.pose_indices.back()].center)) > 1e-4f) {
+                    // Edge covers the exact inclusive interval [last_emitted_vi, vi], including any
+                    // stationary duplicates folded onto last_emitted_vi (captured in trailing_dup_trouble).
+                    const uint8_t edge_troubled =
+                        (valid_trouble[last_emitted_vi] != 0 || trailing_dup_trouble != 0 || new_trouble != 0) ? 1u : 0u;
+                    seg.pose_indices.push_back(orig_idx);
+                    seg.vertex_trouble.push_back(valid_trouble[vi]);
+                    seg.edge_trouble.push_back(edge_troubled);
+                    last_emitted_vi = vi;
+                    trailing_dup_trouble = 0;
+                } else if (new_trouble != 0) {
+                    // Stationary duplicate at the current emitted vertex: preserve vertex trouble and
+                    // defer edge attribution to the outgoing interval [last_emitted_vi, next_vi]
+                    // (or to the final edge in flush_seg() if this duplicate trails the segment).
                     seg.vertex_trouble.back() = 1;
+                    trailing_dup_trouble = 1;
                 }
             }
             flush_seg();
@@ -1966,6 +2324,7 @@ namespace lfs::vis {
                 overlay.trajectory_segment_colors.reserve(trajectory_overlay_cache_.segments.size());
                 overlay.trajectory_segment_meta.reserve(trajectory_overlay_cache_.segments.size());
                 overlay.trajectory_vertex_trouble.reserve(trajectory_overlay_cache_.segments.size());
+                overlay.trajectory_edge_trouble.reserve(trajectory_overlay_cache_.segments.size());
 
                 for (const auto& spec : trajectory_overlay_cache_.segments) {
                     if (spec.pose_indices.size() < 2)
@@ -1985,6 +2344,7 @@ namespace lfs::vis {
                             .is_gap_bridge = true,
                         });
                         overlay.trajectory_vertex_trouble.push_back({0u, 0u});
+                        overlay.trajectory_edge_trouble.push_back({0u});
                         continue;
                     }
                     std::vector<glm::vec3> pts;
@@ -2001,6 +2361,7 @@ namespace lfs::vis {
                         .is_gap_bridge = false,
                     });
                     overlay.trajectory_vertex_trouble.push_back(spec.vertex_trouble);
+                    overlay.trajectory_edge_trouble.push_back(spec.edge_trouble);
                 }
             }
 

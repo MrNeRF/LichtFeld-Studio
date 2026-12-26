@@ -105,7 +105,8 @@ namespace lfs::vis {
     };
 
     LFS_VIS_API std::array<std::array<float, 3>, 2> slamPointBounds(const core::Tensor& points);
-    // O(N) endpoint- and corner-preserving trajectory decimation keeping <= budget vertices.
+    // O(N log N) curvature-preserving trajectory decimation (spatial anchors + Visvalingam-Whyatt)
+    // keeping <= budget vertices.
     LFS_VIS_API std::vector<size_t> decimateSlamTrajectoryIndices(
         const std::vector<glm::vec3>& points,
         const std::vector<uint8_t>& forced_keep,
