@@ -18660,3 +18660,108 @@ TEST(SlamVideoExtract, WorkerPlanCapsConcurrentDecodersAndSpreadsLargeClipSets) 
     EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 1), 0u);
     EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 1), 0u);
 }
+
+TEST(SubmapMerge, SummarizeMergedBaBudgetExhaustedOnlyWarnsWhenRefinementCutShort) {
+    using lfs::slam::MergedBaPassOutcome;
+    using lfs::slam::summarizeMergedBaBudgetExhausted;
+
+    const MergedBaPassOutcome not_run{};
+    const MergedBaPassOutcome converged{.ran = true, .budget_exhausted = false, .skipped_for_budget = false};
+    const MergedBaPassOutcome exhausted{.ran = true, .budget_exhausted = true, .skipped_for_budget = false};
+    const MergedBaPassOutcome skipped{.ran = false, .budget_exhausted = false, .skipped_for_budget = true};
+
+    // Pass 1 hits its 35% sub-budget slice, but Passes 2 & 3 (or Pass 2 alone) converge cleanly:
+    // must NOT raise a false-positive time-limit warning.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, converged, false, false));
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, not_run, false, false));
+
+    // Pass 1 hits its slice and no later BA pass runs: refinement WAS left incomplete.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, not_run, not_run, false, false));
+
+    // Pass 2 hits its budget and Pass 3 does not run, or Pass 3 itself hits budget: warn.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, exhausted, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, exhausted, false, false));
+
+    // Any required enrichment or follow-up BA/retry skipped because budget ran out: warn,
+    // even if earlier passes finished within their slices or never ran (e.g. 0.30 s total budget
+    // where Pass 1 and Pass 2 slices both fall below the 0.2 s solver minimum).
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, not_run, true, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, skipped, converged, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, skipped, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(not_run, skipped, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(skipped, skipped, not_run, false, false));
+
+    // Disabled / zero-budget runs (nothing ran, nothing skipped for budget): do not warn.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(not_run, not_run, not_run, false, false));
+
+    // User cancellation never reports a time-limit warning even if a pass flagged exhaustion.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, skipped, not_run, true, true));
+}
+
+TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(424242);
+    std::uniform_real_distribution<double> ux(-3.2, 5.2);
+    std::uniform_real_distribution<double> uy(-2.0, 2.0);
+    std::uniform_real_distribution<double> uz(4.5, 9.5);
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(120);
+    for (size_t i = 0; i < 120; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 998877);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 9; ++k) {
+        const double x = double(k) * 0.45;
+        const double yaw = -0.05 * double(k - 4);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.1 * std::sin(double(k)), 0.0);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    const std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.45;
+    S_sub1_from_world.R = Eigen::AngleAxisd(
+                              22.0 * std::numbers::pi / 180.0,
+                              Eigen::Vector3d(0.3, 0.8, -0.4).normalized())
+                              .toRotationMatrix();
+    S_sub1_from_world.t = Eigen::Vector3d(1.8, -0.9, 2.3);
+
+    auto run_with_budget = [&](const double budget_s) {
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.15, 101));
+        submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1_from_world, 0.15, 202));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = cam;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = false;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = budget_s;
+        return mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    };
+
+    // Positive enabled budgets <= 0.25 s and 0.30 s: Pass 1 and Pass 2 slices fall below the
+    // 0.2 s solver minimum (or enrichment <= 0.25 s threshold) and are skipped for budget ->
+    // must report ba_budget_exhausted = true.
+    for (const double tiny_budget : {0.20, 0.25, 0.30}) {
+        const auto rep_tiny = run_with_budget(tiny_budget);
+        EXPECT_EQ(rep_tiny.submaps_merged, 2u) << "budget=" << tiny_budget;
+        EXPECT_TRUE(rep_tiny.ba_budget_exhausted) << "budget=" << tiny_budget;
+    }
+
+    // 0.0 s disabled budget: BA is intentionally off -> must NOT report ba_budget_exhausted.
+    const auto rep_disabled = run_with_budget(0.0);
+    EXPECT_EQ(rep_disabled.submaps_merged, 2u);
+    EXPECT_FALSE(rep_disabled.ba_applied);
+    EXPECT_FALSE(rep_disabled.ba_budget_exhausted);
+}
