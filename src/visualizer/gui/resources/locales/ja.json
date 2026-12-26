@@ -4530,6 +4530,7 @@
     "pick_file": "Open file…",
     "pick_files": "ファイルを開く…",
     "add_videos": "動画を追加…",
+    "clips_without_keyframes": "SLAM キーフレームなし（{clips}）",
     "videos_count": "{count} 本の動画",
     "recent_captures": "最近のキャプチャ",
     "no_recent": "最近のキャプチャはありません",

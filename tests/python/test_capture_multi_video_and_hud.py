@@ -86,6 +86,29 @@ def test_close_capture_cancels_native_source_open(capture_modules):
     assert ctrl._source_open_cancel is None
 
 
+@pytest.mark.parametrize(("indices", "full_range", "excluded", "missing"), [
+    ([0, 0, 2], True, set(), ["b/take.mov"]),
+    ([0, 1, 2], True, set(), []),
+    ([0, 2], False, set(), []),
+    ([0, 2], True, {1}, []),
+    ([], True, set(), []),
+])
+def test_capture_missing_keyframes_use_slam_order(capture_modules, monkeypatch, indices, full_range, excluded, missing):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.video_paths = ["b/take.mov", "a/take.mov", "last.mov"]
+    ctrl.snap = {"phase": "finished", "source_video_paths": ["a/take.mov", "b/take.mov", "last.mov"]}
+    ctrl.capture_range.is_default = lambda _: full_range
+    ctrl._excluded_clips = excluded
+    ctrl.session = SimpleNamespace(keyframe_samples=lambda: [{"source_video_index": i} for i in indices])
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.lf.ui, "tr", lambda key: "Missing {clips}")
+    ctrl._on_slam_terminal(ctrl.snap)
+    assert ctrl.snap.get("clips_without_keyframes", []) == missing
+    assert capture_modules.rail.CaptureRailPanel._missing_clips() == ("Missing take.mov" if missing else "")
+    assert ctrl.slam_phase == "done" and ctrl.handoff_phase == "ready"
+
+
 @pytest.fixture(scope="module")
 def numpy_arrays():
     return pytest.importorskip("numpy")

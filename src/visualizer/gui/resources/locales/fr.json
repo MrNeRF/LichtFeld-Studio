@@ -4530,6 +4530,7 @@
     "pick_file": "Open file…",
     "pick_files": "Ouvrir des fichiers…",
     "add_videos": "Ajouter des vidéos…",
+    "clips_without_keyframes": "Aucune image clé SLAM pour {clips}",
     "videos_count": "{count} vidéos",
     "recent_captures": "Captures récentes",
     "no_recent": "Aucune capture récente",

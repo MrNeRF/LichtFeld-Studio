@@ -340,6 +340,8 @@ class CaptureRailPanel(Panel):
         # Stage 5: Train handoff (no duplicate training controls!)
         b("result_line", self._result_line)
         b("result_line2", self._result_line2)
+        b("missing_clips", self._missing_clips)
+        b("missing_clip_paths", lambda: "\n".join(st().snap.get("clips_without_keyframes", ())))
         b("result_masks", self._result_masks)
         b("result_range", self._result_range)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
@@ -1337,6 +1339,14 @@ class CaptureRailPanel(Panel):
         if rej > 0:
             return f"{label} {val} · {rej:,} masked keypoints rejected"
         return f"{label} {val}"
+
+    @staticmethod
+    def _missing_clips() -> str:
+        missing = controller_mod.get().snap.get("clips_without_keyframes")
+        if not missing:
+            return ""
+        names = ", ".join(PurePath(path).name for path in missing)
+        return lf.ui.tr("capture.clips_without_keyframes").format(clips=names)
 
     @staticmethod
     def _result_masks() -> str:

@@ -614,6 +614,16 @@ class SlamHandoffMixin:
                 self.samples = list(self.session.keyframe_samples())
             except Exception:
                 self.samples = []
+            paths = state.get("source_video_paths") or ()
+            if (len(paths) > 1 and self.samples and self.source_kind == "video"
+                    and not self.calibration_info.get("cameras") and not self._excluded_clips
+                    and self.capture_range.is_default(self.duration)):
+                # Auto-ordering can change the indices relative to the original clip list.
+                covered = {sample.get("source_video_index") for sample in self.samples}
+                if None not in covered:
+                    state["clips_without_keyframes"] = [
+                        path for i, path in enumerate(paths) if i not in covered
+                    ]
             self.refresh_frame_proposal()
         elif phase_str == "stopped" or startup_failed:
             self.slam_phase = "stopped"
