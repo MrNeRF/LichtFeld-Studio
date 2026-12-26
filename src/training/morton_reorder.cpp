@@ -286,10 +286,15 @@ namespace lfs::training::morton {
         // Applies `visit(tensor, through_borrow)` to every row tensor the
         // reorder copies whole, mirroring the permute calls below.
         template <typename Visit>
-        void for_each_permuted_rows(core::SplatData& splat, const AdamOptimizer* optimizer, Visit&& visit) {
+        void for_each_permuted_rows(const core::SplatData& splat, const AdamOptimizer* optimizer, Visit&& visit) {
             for (const Tensor* param : {&splat.means(), &splat.sh0(), &splat.scaling_raw(),
                                         &splat.rotation_raw(), &splat.opacity_raw()}) {
                 visit(*param, true);
+            }
+            if (splat.has_linear_opacity() &&
+                splat.opacity_linear_raw().device() == splat.means().device() &&
+                splat.opacity_linear_raw().is_contiguous()) {
+                visit(splat.opacity_linear_raw(), false);
             }
             visit(splat._densification_info, false);
             visit(splat._max_screen_share, false);
@@ -315,7 +320,7 @@ namespace lfs::training::morton {
 
         // Scratch every row copy fits in, or nullopt when a row tensor cannot
         // be permuted in place through it.
-        [[nodiscard]] std::optional<std::size_t> row_scratch_bytes(core::SplatData& splat,
+        [[nodiscard]] std::optional<std::size_t> row_scratch_bytes(const core::SplatData& splat,
                                                                    const AdamOptimizer* optimizer,
                                                                    const RowSource& extra_rows) {
             std::size_t bytes = 0;
@@ -438,7 +443,17 @@ namespace lfs::training::morton {
         permute_rows_in_place(splat.sh0(), perm32, scratch, stream);
         permute_rows_in_place(splat.scaling_raw(), perm32, scratch, stream);
         permute_rows_in_place(splat.rotation_raw(), perm32, scratch, stream);
-        permute_rows_in_place(splat.opacity_raw(), perm32, scratch, stream);
+        permute_rows_in_place(splat.opacity_raw_unchecked(), perm32, scratch, stream);
+        if (splat.has_linear_opacity()) {
+            if (splat.opacity_linear_raw().device() == perm32.device() &&
+                splat.opacity_linear_raw().is_contiguous()) {
+                permute_rows_in_place(splat.opacity_linear_raw(), perm32, scratch, stream);
+            } else {
+                const Tensor perm_dev = perm32.to(splat.opacity_linear_raw().device());
+                splat.set_opacity_linear(
+                    splat.opacity_linear_raw().index_select(0, perm_dev).contiguous());
+            }
+        }
         permute_shN_impl(splat, result.permutation, stream, scratch);
 
         if (splat._densification_info.is_valid() && splat._densification_info.numel() > 0) {

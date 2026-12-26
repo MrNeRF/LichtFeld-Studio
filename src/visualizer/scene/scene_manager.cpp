@@ -300,6 +300,9 @@ namespace lfs::vis {
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
             result->set_antialiased(src.is_antialiased());
+            if (src.has_linear_opacity()) {
+                result->set_opacity_linear(src.opacity_linear_raw().cpu());
+            }
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;
@@ -322,6 +325,9 @@ namespace lfs::vis {
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().gpu() : lfs::core::Tensor{});
             result->set_antialiased(src.is_antialiased());
+            if (src.has_linear_opacity()) {
+                result->set_opacity_linear(src.opacity_linear_raw().gpu());
+            }
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;

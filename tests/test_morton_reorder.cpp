@@ -37,6 +37,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace lfs::core;
@@ -1242,4 +1243,48 @@ TEST_F(MortonReorderCudaTest, GroupedArenaBorrowAvoidsFullShPrivateAllocation) {
               device_bytes(reference_opt.get_state(ParamType::ShN)->exp_avg));
     EXPECT_EQ(device_bytes(opt.get_state(ParamType::ShN)->joint_bounds),
               device_bytes(reference_opt.get_state(ParamType::ShN)->joint_bounds));
+}
+
+TEST(MortonReorderTest, PermutesLinearOpacityInLockstepWithLogits) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+        GTEST_SKIP() << "GPU tensor backend unavailable";
+
+    constexpr size_t n = 64;
+    auto splat = make_mixed_splat(n, 0);
+    std::vector<float> orig_linear(n);
+    for (size_t i = 0; i < n; ++i) {
+        orig_linear[i] = (i == 0) ? 0.0f : (i == n - 1 ? 1.5625f : 0.02f * static_cast<float>(i));
+    }
+    splat.set_opacity_linear(Tensor::from_vector(orig_linear, {n, size_t{1}}, Device::GPU));
+    ASSERT_TRUE(splat.has_linear_opacity());
+
+    const auto orig_logits_cpu = std::as_const(splat).opacity_raw().cpu().contiguous();
+    const float* orig_logits = orig_logits_cpu.ptr<float>();
+
+    const auto result = morton::apply_morton_reorder(splat, nullptr);
+    ASSERT_TRUE(result.applied);
+    ASSERT_TRUE(splat.has_linear_opacity());
+
+    const auto perm_cpu = result.permutation.to(DataType::Int32).cpu().contiguous();
+    const int32_t* perm = perm_cpu.ptr<int32_t>();
+    bool non_identity = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (perm[i] != static_cast<int32_t>(i))
+            non_identity = true;
+    }
+    ASSERT_TRUE(non_identity);
+
+    const auto after_logits_cpu = std::as_const(splat).opacity_raw().cpu().contiguous();
+    const auto after_linear_cpu = splat.opacity_linear_raw().cpu().contiguous();
+    const float* after_logits = after_logits_cpu.ptr<float>();
+    const float* after_linear = after_linear_cpu.ptr<float>();
+    for (size_t i = 0; i < n; ++i) {
+        const auto src = static_cast<size_t>(perm[i]);
+        EXPECT_FLOAT_EQ(after_logits[i], orig_logits[src]) << "row=" << i;
+        EXPECT_FLOAT_EQ(after_linear[i], orig_linear[src]) << "row=" << i;
+    }
+
+    // Mutating opacity_raw() after reorder still invalidates preserved linear opacity.
+    splat.opacity_raw().fill_(0.0f);
+    EXPECT_FALSE(splat.has_linear_opacity());
 }

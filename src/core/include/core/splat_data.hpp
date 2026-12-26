@@ -275,8 +275,14 @@ namespace lfs::core {
         inline const Tensor& means() const { return _means; }
         inline Tensor& means_raw() { return _means; }
         inline const Tensor& means_raw() const { return _means; }
-        inline Tensor& opacity_raw() { return _opacity; }
+        inline Tensor& opacity_raw() {
+            clear_opacity_linear();
+            return _opacity;
+        }
         inline const Tensor& opacity_raw() const { return _opacity; }
+        // Storage/permutation-only mutable access that does not invalidate _opacity_linear.
+        // Callers must preserve logical opacity values or update _opacity_linear in lockstep.
+        inline Tensor& opacity_raw_unchecked() { return _opacity; }
         inline Tensor& opacity_linear_raw() { return _opacity_linear; }
         inline const Tensor& opacity_linear_raw() const { return _opacity_linear; }
         [[nodiscard]] bool has_linear_opacity() const {

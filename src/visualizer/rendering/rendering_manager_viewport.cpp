@@ -1379,12 +1379,12 @@ namespace lfs::vis {
             lod_leaf_view_rows_ != rows || lod_leaf_view_deleted_version_ != deleted_version) {
             auto view = lfs::core::make_lod_leaf_view(model);
             // Keep decoded opacity in storage owned by the active graphics backend.
-            if (view->opacity_raw().data_ptr() != model.opacity_raw().data_ptr()) {
+            if (std::as_const(*view).opacity_raw().data_ptr() != model.opacity_raw().data_ptr()) {
                 if (const auto allocator = makeSplatTensorAllocator()) {
-                    auto opacity = allocator(view->opacity_raw().shape(), rows,
+                    auto opacity = allocator(std::as_const(*view).opacity_raw().shape(), rows,
                                              lfs::core::DataType::Float32, "SplatData.opacity");
-                    opacity.copy_from(view->opacity_raw());
-                    view->opacity_raw() = std::move(opacity);
+                    opacity.copy_from(std::as_const(*view).opacity_raw());
+                    view->opacity_raw_unchecked() = std::move(opacity);
                 }
             }
             lod_leaf_view_ = std::move(view);

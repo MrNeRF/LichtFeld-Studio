@@ -18,6 +18,7 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <utility>
 
 namespace lfs::core {
 
@@ -607,6 +608,7 @@ namespace lfs::core {
             const bool antialiased = model.is_antialiased();
             auto frozen_ranges = model.frozen_ranges();
             Tensor deleted = model.has_deleted_mask() ? model.deleted() : Tensor{};
+            Tensor opacity_linear = model.has_linear_opacity() ? model.opacity_linear_raw() : Tensor{};
             Tensor densification_info = model._densification_info;
             Tensor max_screen_share = model._max_screen_share;
             // Preserve layout generation across the SplatData rebuild so
@@ -622,7 +624,7 @@ namespace lfs::core {
             Tensor rotation = install_param(
                 model.rotation_raw(), model.rotation_raw().shape(), capacity_, "SplatData.rotation");
             Tensor opacity = install_param(
-                model.opacity_raw(), model.opacity_raw().shape(), capacity_, "SplatData.opacity");
+                std::as_const(model).opacity_raw(), std::as_const(model).opacity_raw().shape(), capacity_, "SplatData.opacity");
 
             Tensor shN;
             Tensor shN_bounds;
@@ -731,6 +733,9 @@ namespace lfs::core {
                               SplatData::ShNLayout::Swizzled);
             rebound.set_active_sh_degree(active_sh, std::move(shN_bounds));
             rebound.set_antialiased(antialiased);
+            if (opacity_linear.is_valid()) {
+                rebound.set_opacity_linear(std::move(opacity_linear));
+            }
             if (deleted.is_valid()) {
                 rebound.deleted() = std::move(deleted);
                 // Preserve soft-delete content across exportable rebind; force a

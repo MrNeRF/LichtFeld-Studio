@@ -164,6 +164,8 @@ namespace lfs::io {
             const bool shN_q16 = model.shN_value_quantized();
             const bool encode_q16 = lfs::core::sh_value_quant::enabled() && !shN_q16;
             lfs::core::Tensor deleted = model.has_deleted_mask() ? std::move(model.deleted()) : lfs::core::Tensor{};
+            lfs::core::Tensor opacity_linear =
+                model.has_linear_opacity() ? std::move(model.opacity_linear_raw()) : lfs::core::Tensor{};
 
 #if defined(__APPLE__)
             // A decoder can use Metal while the selected tensor allocator uses
@@ -200,7 +202,7 @@ namespace lfs::io {
             lfs::core::Tensor sh0 = migrate_and_release(model.sh0_raw(), "SplatData.sh0");
             lfs::core::Tensor scaling = migrate_and_release(model.scaling_raw(), "SplatData.scaling");
             lfs::core::Tensor rotation = migrate_and_release(model.rotation_raw(), "SplatData.rotation");
-            lfs::core::Tensor opacity = migrate_and_release(model.opacity_raw(), "SplatData.opacity");
+            lfs::core::Tensor opacity = migrate_and_release(model.opacity_raw_unchecked(), "SplatData.opacity");
             lfs::core::SplatData migrated(max_sh,
                                           std::move(means),
                                           std::move(sh0),
@@ -212,6 +214,14 @@ namespace lfs::io {
                                           lfs::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
             migrated.set_antialiased(antialiased);
+            if (opacity_linear.is_valid()) {
+#if defined(__APPLE__)
+                if (destination_backend && lfs::core::gpu_backend_of(opacity_linear) &&
+                    lfs::core::gpu_backend_of(opacity_linear) != destination_backend)
+                    opacity_linear = opacity_linear.to(*destination_backend);
+#endif
+                migrated.set_opacity_linear(std::move(opacity_linear));
+            }
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
                 migrated.refresh_deleted_count();

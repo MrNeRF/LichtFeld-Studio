@@ -10,6 +10,7 @@
 #include "scene/scene_manager.hpp"
 
 #include <optional>
+#include <utility>
 
 namespace lfs::vis::op {
 
@@ -230,7 +231,7 @@ namespace lfs::vis::op {
         const float max_opacity = props.get_or<float>("max_opacity", 1.0f);
         const auto group_id = scene.getScene().getActiveSelectionGroup();
 
-        auto new_mask = core::select_by_opacity(model->opacity_raw(), min_opacity, max_opacity, group_id);
+        auto new_mask = core::select_by_opacity(std::as_const(*model).opacity_raw(), min_opacity, max_opacity, group_id);
         scene.getScene().setSelectionMask(std::make_shared<core::Tensor>(std::move(new_mask)));
 
         return OperationResult::success();

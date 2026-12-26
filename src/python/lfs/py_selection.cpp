@@ -852,7 +852,7 @@ namespace lfs::python {
                 if (!model)
                     return;
                 const auto group_id = scene.getActiveSelectionGroup();
-                auto mask = core::select_by_opacity(model->opacity_raw(), min_opacity, max_opacity, group_id);
+                auto mask = core::select_by_opacity(std::as_const(*model).opacity_raw(), min_opacity, max_opacity, group_id);
                 apply_selection_state_with_undo(
                     *sm, "selection.by_opacity",
                     [updated = std::move(mask)](core::Scene& target_scene) mutable {

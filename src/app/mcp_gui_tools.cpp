@@ -2464,7 +2464,7 @@ namespace lfs::app {
             return std::unexpected("No gaussian node specified and no suitable selected/training node is available");
         }
 
-        core::Tensor* resolve_gaussian_field(core::SplatData& splat_data, std::string_view field_name) {
+        const core::Tensor* resolve_gaussian_field(const core::SplatData& splat_data, std::string_view field_name) {
             if (field_name == "means")
                 return &splat_data.means_raw();
             if (field_name == "scales" || field_name == "scaling" || field_name == "scaling_raw")

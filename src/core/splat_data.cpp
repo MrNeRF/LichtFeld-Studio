@@ -817,6 +817,7 @@ namespace lfs::core {
         copy._scaling = _scaling;
         copy._rotation = _rotation;
         copy._opacity = _opacity;
+        copy._opacity_linear = _opacity_linear;
         copy._deleted = _deleted;
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
@@ -885,8 +886,14 @@ namespace lfs::core {
                                 std::memory_order_relaxed);
         view._means = std::move(means);
         view._rotation = std::move(rotations);
+        const bool same_opacity =
+            logits.is_valid() && _opacity.is_valid() &&
+            logits.data_ptr() == _opacity.data_ptr() &&
+            logits.numel() == _opacity.numel();
         view._opacity = std::move(logits);
-        view._opacity_linear = _opacity_linear;
+        if (same_opacity) {
+            view._opacity_linear = _opacity_linear;
+        }
         view._scaling = _scaling;
         view._sh0 = _sh0;
         view._shN = _shN;
@@ -2311,6 +2318,7 @@ namespace lfs::core {
         _scaling = std::move(loaded_scaling);
         _rotation = std::move(loaded_rotation);
         _opacity = std::move(loaded_opacity);
+        _opacity_linear = Tensor{};
         _shN = std::move(loaded_shN);
         _deleted = std::move(loaded_deleted);
         _deleted_count.store(loaded_deleted_count, std::memory_order_relaxed);

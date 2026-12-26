@@ -24,7 +24,9 @@
 #include <webp/encode.h>
 
 #include "core/cuda/sh_layout.cuh"
+#include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_export.hpp"
 #include "core/uuid.hpp"
@@ -37,11 +39,13 @@
 #include "io/loader.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_document.hpp"
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -1681,4 +1685,175 @@ TEST_F(SogFormatTest, SogV3GoldenQuatsSmallPaletteAndTrueOpacityRoundTrip) {
     bad_meta["version"] = 3.5;
     ASSERT_TRUE(write_json(bad_dir / "meta.json", bad_meta));
     EXPECT_FALSE(load_sog(bad_dir).has_value());
+}
+
+TEST_F(SogFormatTest, SogV3OpacityLinearInvalidatesOnLogitEditAndPreservesUntouchedRoundTrip) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+    ScopedSogDirectory dir;
+
+    const std::array<float, 4> source_alphas = {0.0f, 0.5f, 1.0f, 1.5625f};
+    std::vector<float> means = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    std::vector<float> sh0(12, 0.0f);
+    std::vector<float> scales(12, -2.0f);
+    std::vector<float> rots = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    std::vector<float> logits = {-10.0f, 0.0f, 10.0f, 10.0f};
+    SplatData seed(
+        0,
+        Tensor::from_vector(means, {4, 3}, Device::CUDA),
+        Tensor::from_vector(sh0, {4, 1, 3}, Device::CUDA),
+        Tensor::empty({4, 0, 3}, Device::CUDA),
+        Tensor::from_vector(scales, {4, 3}, Device::CUDA),
+        Tensor::from_vector(rots, {4, 4}, Device::CUDA),
+        Tensor::from_vector(logits, {4, 1}, Device::CUDA),
+        1.0f);
+    seed.set_opacity_linear(
+        Tensor::from_vector(std::vector<float>(source_alphas.begin(), source_alphas.end()), {4, 1}, Device::CUDA));
+
+    const fs::path src_sog = dir.path() / "source_v3.sog";
+    SogSaveOptions seed_opts;
+    seed_opts.output_path = src_sog;
+    seed_opts.version = 3;
+    seed_opts.kmeans_iterations = 2;
+    ASSERT_TRUE(save_sog(seed, seed_opts).has_value());
+
+    auto decode_alpha_bytes = [](const fs::path& webp_path, const size_t count) {
+        std::ifstream tf(webp_path, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(tf)), {});
+        int w = 0, h = 0;
+        uint8_t* rgba = WebPDecodeRGBA(raw.data(), raw.size(), &w, &h);
+        std::vector<uint8_t> alphas;
+        if (rgba) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            const size_t n = std::min(total, count);
+            alphas.reserve(n);
+            for (size_t i = 0; i < n; ++i)
+                alphas.push_back(rgba[i * 4 + 3]);
+            WebPFree(rgba);
+        }
+        return alphas;
+    };
+
+    // 1. Untouched v3 SOG load -> const read / readOnlySnapshot / extract_by_mask / random_choose
+    //    / Scene merge & consolidation preserve linear opacity, and untouched v3 re-export preserves
+    //    exact 0.0 and >1.0 opacity bytes on both CPU and CUDA paths.
+    auto untouched = load_sog(src_sog);
+    ASSERT_TRUE(untouched.has_value());
+    ASSERT_TRUE(untouched->has_linear_opacity());
+    // Read-only const access (matching gaussians.read) must not invalidate _opacity_linear.
+    EXPECT_EQ(std::as_const(*untouched).opacity_raw().size(0), 4u);
+    EXPECT_TRUE(untouched->has_linear_opacity());
+
+    const auto snapshot = untouched->readOnlySnapshot();
+    EXPECT_TRUE(snapshot.has_linear_opacity());
+    const auto mask = Tensor::from_vector(std::vector<bool>{true, false, false, true}, {4}, Device::CUDA);
+    const auto extracted = extract_by_mask(*untouched, mask);
+    ASSERT_TRUE(extracted.has_linear_opacity());
+    ASSERT_EQ(extracted.size(), 2u);
+    {
+        auto chosen = untouched->clone();
+        random_choose(chosen, 2, 17);
+        ASSERT_EQ(chosen.size(), 2u);
+        ASSERT_TRUE(chosen.has_linear_opacity());
+        const auto lin_cpu = chosen.opacity_linear_raw().cpu().contiguous();
+        const float* lp = lin_cpu.ptr<float>();
+        for (size_t i = 0; i < 2; ++i) {
+            const bool matches_source =
+                std::any_of(source_alphas.begin(), source_alphas.end(),
+                            [&](const float expected) { return std::abs(lp[i] - expected) < 1e-3f; });
+            EXPECT_TRUE(matches_source) << "chosen linear opacity idx=" << i << " val=" << lp[i];
+        }
+    }
+    // Single-node transformed merge, multi-node identity merge, and combined-model consolidation
+    // must all preserve _opacity_linear instead of wiping it via mutable opacity_raw().
+    {
+        const glm::mat4 translated = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f));
+        const auto merged_xform = Scene::mergeSplatsWithTransforms({{&(*untouched), translated}});
+        ASSERT_TRUE(merged_xform && merged_xform->has_linear_opacity());
+        const auto xlin_cpu = merged_xform->opacity_linear_raw().cpu().contiguous();
+        const float* xlp = xlin_cpu.ptr<float>();
+        std::vector<float> xvals(xlp, xlp + merged_xform->size());
+        std::sort(xvals.begin(), xvals.end());
+        EXPECT_NEAR(xvals.front(), 0.0f, 1e-5f);
+        EXPECT_NEAR(xvals.back(), 1.5625f, 1e-4f);
+
+        auto plain = untouched->clone();
+        plain.clear_opacity_linear();
+        const auto merged_id =
+            Scene::mergeSplatsWithTransforms({{&(*untouched), glm::mat4(1.0f)}, {&plain, glm::mat4(1.0f)}});
+        ASSERT_TRUE(merged_id && merged_id->has_linear_opacity());
+        ASSERT_EQ(merged_id->size(), 8u);
+        const auto ilin_cpu = merged_id->opacity_linear_raw().cpu().contiguous();
+        const float* ilp = ilin_cpu.ptr<float>();
+        std::vector<float> ivals(ilp, ilp + merged_id->size());
+        std::sort(ivals.begin(), ivals.end());
+        EXPECT_NEAR(ivals.front(), 0.0f, 1e-5f);
+        EXPECT_NEAR(ivals.back(), 1.5625f, 1e-4f);
+
+        Scene scene;
+        scene.addSplat("v3", std::make_unique<SplatData>(untouched->clone()));
+        scene.addSplat("plain", std::make_unique<SplatData>(plain.clone()));
+        ASSERT_EQ(scene.consolidateNodeModels(), 2u);
+        const auto* combined = scene.getCombinedModel();
+        ASSERT_NE(combined, nullptr);
+        ASSERT_TRUE(combined->has_linear_opacity());
+        const auto clin_cpu = combined->opacity_linear_raw().cpu().contiguous();
+        const float* clp = clin_cpu.ptr<float>();
+        std::vector<float> cvals(clp, clp + combined->size());
+        std::sort(cvals.begin(), cvals.end());
+        EXPECT_NEAR(cvals.front(), 0.0f, 1e-5f);
+        EXPECT_NEAR(cvals.back(), 1.5625f, 1e-4f);
+    }
+
+    for (const bool use_gpu : {false, true}) {
+        const fs::path untouched_dir = dir.path() / (use_gpu ? "untouched_gpu" : "untouched_cpu");
+        SogEncodeOptions opts;
+        opts.output_path = untouched_dir;
+        opts.version = 3;
+        opts.presorted = true;
+        opts.use_gpu = use_gpu;
+        opts.kmeans_iterations = 2;
+        ASSERT_TRUE(encode_sog_directory(*untouched, opts).has_value());
+        auto alphas = decode_alpha_bytes(untouched_dir / "sh0.webp", 4);
+        ASSERT_EQ(alphas.size(), 4u);
+        std::sort(alphas.begin(), alphas.end());
+        EXPECT_EQ(alphas.front(), 0u) << "use_gpu=" << use_gpu;
+        EXPECT_EQ(alphas.back(), 255u) << "use_gpu=" << use_gpu;
+        std::ifstream min(untouched_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(min);
+        ASSERT_TRUE(meta.contains("opacity")) << "use_gpu=" << use_gpu;
+        EXPECT_NEAR(meta.at("opacity").at("max").get<double>(), 1.5625, 1e-5) << "use_gpu=" << use_gpu;
+    }
+
+    // 2. Editing opacity logits via mutable opacity_raw() (matching gui_capabilities index_copy_ edits)
+    //    must invalidate preserved linear opacity so both CPU and CUDA v3 SOG exports reflect the edit.
+    const uint8_t expected_half_byte = sog::encode_opacity_v3(0.5f);
+    for (const bool use_gpu : {false, true}) {
+        auto edited = load_sog(src_sog);
+        ASSERT_TRUE(edited.has_value());
+        ASSERT_TRUE(edited->has_linear_opacity());
+
+        const auto all_indices = Tensor::from_vector(std::vector<int>{0, 1, 2, 3}, {4}, edited->means_raw().device());
+        const auto zero_logits = Tensor::zeros({4, 1}, edited->means_raw().device(), DataType::Float32);
+        edited->opacity_raw().index_copy_(0, all_indices, zero_logits);
+        EXPECT_FALSE(edited->has_linear_opacity()) << "use_gpu=" << use_gpu;
+
+        const fs::path edited_dir = dir.path() / (use_gpu ? "edited_gpu" : "edited_cpu");
+        SogEncodeOptions opts;
+        opts.output_path = edited_dir;
+        opts.version = 3;
+        opts.presorted = true;
+        opts.use_gpu = use_gpu;
+        opts.kmeans_iterations = 2;
+        ASSERT_TRUE(encode_sog_directory(*edited, opts).has_value());
+
+        const auto alphas = decode_alpha_bytes(edited_dir / "sh0.webp", 4);
+        ASSERT_EQ(alphas.size(), 4u);
+        for (size_t i = 0; i < alphas.size(); ++i) {
+            EXPECT_EQ(alphas[i], expected_half_byte) << "use_gpu=" << use_gpu << " idx=" << i;
+        }
+        std::ifstream min(edited_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(min);
+        EXPECT_FALSE(meta.contains("opacity")) << "use_gpu=" << use_gpu;
+    }
 }

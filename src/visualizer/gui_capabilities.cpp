@@ -33,6 +33,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <unordered_set>
+#include <utility>
 
 namespace lfs::vis::cap {
 
@@ -918,7 +919,7 @@ namespace lfs::vis::cap {
                     : (model.shN_raw().is_valid() ? model.shN_raw().clone() : core::Tensor{}),
                 model.scaling_raw().clone(),
                 model.rotation_raw().clone(),
-                model.opacity_raw().clone(),
+                std::as_const(model).opacity_raw().clone(),
                 model.get_scene_scale(),
                 (sh_f16_storage && rotates_sh)
                     ? core::SplatData::ShNLayout::Canonical
@@ -1698,6 +1699,8 @@ namespace lfs::vis::cap {
             core::sh_codec(src_tensor, *field, {.source_format = core::ShFormat::Canonical, .source_rows = indices.size(), .destination_rows = size_t(node->model->size()), .count = indices.size(), .source_rest = rest, .destination_rest = rest, .scatter = true}, &index_tensor);
         } else {
             field->index_copy_(0, index_tensor, src_tensor);
+            if (canonical_field_name == "opacity_raw")
+                node->model->clear_opacity_linear();
         }
         scene.markPayloadDiverged(node->id);
 

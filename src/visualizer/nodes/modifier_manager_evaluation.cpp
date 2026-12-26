@@ -17,6 +17,7 @@
 #include <format>
 #include <ranges>
 #include <thread>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -61,7 +62,7 @@ namespace lfs::vis {
                 include(object.splats->shN_value_bounds());
                 include(object.splats->scaling_raw());
                 include(object.splats->rotation_raw());
-                include(object.splats->opacity_raw());
+                include(std::as_const(*object.splats).opacity_raw());
                 include(object.splats->deleted());
             }
             if (node->point_cloud) {

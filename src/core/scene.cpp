@@ -1545,9 +1545,15 @@ namespace lfs::core {
         const bool has_any_deleted = std::any_of(
             models.begin(), models.end(),
             [](const auto& model) { return model->has_deleted_mask(); });
+        const bool has_any_linear_opacity = std::any_of(
+            models.begin(), models.end(),
+            [](const auto& model) { return model->has_linear_opacity(); });
         Tensor deleted = has_any_deleted
                              ? Tensor::zeros({total}, device, DataType::Bool)
                              : Tensor();
+        Tensor opacity_linear = has_any_linear_opacity
+                                    ? Tensor::empty({total, 1}, device, DataType::Float32)
+                                    : Tensor();
         std::vector<int> transform_indices_data(total);
 
         size_t offset = 0;
@@ -1565,6 +1571,19 @@ namespace lfs::core {
             rotation.slice(0, offset, offset + size).copy_from(model.rotation_raw());
             sh0.slice(0, offset, offset + size).copy_from(model.sh0_raw());
             opacity.slice(0, offset, offset + size).copy_from(model.opacity_raw());
+            if (has_any_linear_opacity) {
+                Tensor model_linear =
+                    model.has_linear_opacity()
+                        ? model.opacity_linear_raw().reshape({static_cast<int>(size), 1})
+                        : model.opacity_raw().sigmoid().reshape({static_cast<int>(size), 1});
+                if (const auto dst_backend = gpu_backend_of(opacity_linear);
+                    dst_backend && gpu_backend_of(model_linear) != dst_backend) {
+                    model_linear = model_linear.to(*dst_backend);
+                } else if (model_linear.device() != device) {
+                    model_linear = model_linear.to(device);
+                }
+                opacity_linear.slice(0, offset, offset + size).copy_from(model_linear);
+            }
 
             if (!banded_q16 && stats.max_sh_degree > 0 && model.shN_raw().is_valid() &&
                 model.shN_raw().numel() > 0) {
@@ -1631,6 +1650,9 @@ namespace lfs::core {
             }
         }
         result.model->set_antialiased(combined_antialiased);
+        if (has_any_linear_opacity) {
+            result.model->set_opacity_linear(std::move(opacity_linear));
+        }
         if (has_any_deleted) {
             result.model->deleted() = std::move(deleted);
             result.model->refresh_deleted_count();
@@ -2188,10 +2210,21 @@ namespace lfs::core {
             std::move(shN),
             copy_live_ranges(source->scaling_raw(), "SplatData.scaling"),
             copy_live_ranges(source->rotation_raw(), "SplatData.rotation"),
-            copy_live_ranges(source->opacity_raw(), "SplatData.opacity"),
+            copy_live_ranges(std::as_const(*source).opacity_raw(), "SplatData.opacity"),
             source->get_scene_scale(),
             shN_layout);
         compacted->set_active_sh_degree(source->get_active_sh_degree());
+        if (source->has_linear_opacity()) {
+            const auto& lin_src = source->opacity_linear_raw();
+            auto dims = lin_src.shape().dims();
+            dims[0] = new_size;
+            Tensor compacted_linear = Tensor::empty(TensorShape(dims), lin_src.device(), lin_src.dtype());
+            for (const auto& range : live_ranges) {
+                compacted_linear.slice(0, range.dst_start, range.dst_start + range.count)
+                    .copy_from(lin_src.slice(0, range.src_start, range.src_start + range.count));
+            }
+            compacted->set_opacity_linear(std::move(compacted_linear));
+        }
         const auto deleted_host = deleted.is_valid()
                                       ? deleted.cpu().to_vector_bool()
                                       : std::vector<bool>{};
@@ -2948,10 +2981,12 @@ namespace lfs::core {
                          nullptr, data->shN_value_quantized() ? &data->shN_value_bounds() : nullptr, quantized ? &bounds : nullptr);
             }
             auto result = std::make_shared<SplatData>(data->get_max_sh_degree(), slice(data->means_raw()), slice(data->sh0_raw()),
-                                                      std::move(sh), slice(data->scaling_raw()), slice(data->rotation_raw()), slice(data->opacity_raw()),
+                                                      std::move(sh), slice(data->scaling_raw()), slice(data->rotation_raw()), slice(std::as_const(*data).opacity_raw()),
                                                       data->get_scene_scale(), SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh_degree, std::move(bounds));
             result->set_antialiased(antialiased);
+            if (data->has_linear_opacity())
+                result->set_opacity_linear(slice(data->opacity_linear_raw()));
             return result;
         }
         auto keep = Tensor::zeros_bool({static_cast<size_t>(data->size())}, data->means_raw().device());
@@ -6142,15 +6177,16 @@ namespace lfs::core {
                 append_playback(*piece, offset);
                 const size_t visible = static_cast<size_t>(piece->size());
 
-                means.slice(0, offset, offset + visible).copy_from(piece->means_raw());
-                sh0.slice(0, offset, offset + visible).copy_from(piece->sh0_raw());
-                scaling.slice(0, offset, offset + visible).copy_from(piece->scaling_raw());
-                rotation.slice(0, offset, offset + visible).copy_from(piece->rotation_raw());
-                opacity.slice(0, offset, offset + visible).copy_from(piece->opacity_raw());
+                const auto& piece_const = *piece;
+                means.slice(0, offset, offset + visible).copy_from(piece_const.means_raw());
+                sh0.slice(0, offset, offset + visible).copy_from(piece_const.sh0_raw());
+                scaling.slice(0, offset, offset + visible).copy_from(piece_const.scaling_raw());
+                rotation.slice(0, offset, offset + visible).copy_from(piece_const.rotation_raw());
+                opacity.slice(0, offset, offset + visible).copy_from(piece_const.opacity_raw());
                 if (opacity_linear.is_valid()) {
-                    const auto piece_lin = piece->has_linear_opacity()
-                                               ? piece->opacity_linear_raw().reshape({static_cast<int>(visible), 1})
-                                               : piece->opacity_raw().sigmoid().reshape({static_cast<int>(visible), 1});
+                    const auto piece_lin = piece_const.has_linear_opacity()
+                                               ? piece_const.opacity_linear_raw().reshape({static_cast<int>(visible), 1})
+                                               : piece_const.opacity_raw().sigmoid().reshape({static_cast<int>(visible), 1});
                     opacity_linear.slice(0, offset, offset + visible).copy_from(piece_lin);
                 }
 
@@ -6227,17 +6263,18 @@ namespace lfs::core {
 
             append_playback(*transformed, total_count);
 
-            means_list.push_back(transformed->means_raw().clone());
-            sh0_list.push_back(transformed->sh0_raw().clone());
-            scaling_list.push_back(transformed->scaling_raw().clone());
-            rotation_list.push_back(transformed->rotation_raw().clone());
-            opacity_list.push_back(transformed->opacity_raw().clone());
+            const auto& transformed_const = *transformed;
+            means_list.push_back(transformed_const.means_raw().clone());
+            sh0_list.push_back(transformed_const.sh0_raw().clone());
+            scaling_list.push_back(transformed_const.scaling_raw().clone());
+            rotation_list.push_back(transformed_const.rotation_raw().clone());
+            opacity_list.push_back(transformed_const.opacity_raw().clone());
             if (any_linear_opacity_xform) {
-                const int rows = static_cast<int>(transformed->size());
+                const int rows = static_cast<int>(transformed_const.size());
                 opacity_linear_list.push_back(
-                    transformed->has_linear_opacity()
-                        ? transformed->opacity_linear_raw().reshape({rows, 1}).clone()
-                        : transformed->opacity_raw().sigmoid().reshape({rows, 1}).clone());
+                    transformed_const.has_linear_opacity()
+                        ? transformed_const.opacity_linear_raw().reshape({rows, 1}).clone()
+                        : transformed_const.opacity_raw().sigmoid().reshape({rows, 1}).clone());
             }
 
             if (shN_coeffs > 0) {

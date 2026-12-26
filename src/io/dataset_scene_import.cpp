@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 namespace lfs::training {
     std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
         size_t count, const std::function<std::string_view(size_t)>& image_name) {
@@ -516,7 +517,7 @@ namespace lfs::training {
             isAllocatorBackedTrainingTensorReady(model.sh0_raw(), target_capacity) &&
             isAllocatorBackedTrainingTensorReady(model.scaling_raw(), target_capacity) &&
             isAllocatorBackedTrainingTensorReady(model.rotation_raw(), target_capacity) &&
-            isAllocatorBackedTrainingTensorReady(model.opacity_raw(), target_capacity) &&
+            isAllocatorBackedTrainingTensorReady(std::as_const(model).opacity_raw(), target_capacity) &&
             shN_ready && bounds_ready;
         if (already_allocator_backed && !force_reallocation) {
             model.set_tensor_allocator(tensor_allocator);
@@ -532,6 +533,8 @@ namespace lfs::training {
             const bool antialiased = model.is_antialiased();
             auto frozen_ranges = model.frozen_ranges();
             lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
+            lfs::core::Tensor opacity_linear =
+                model.has_linear_opacity() ? model.opacity_linear_raw() : lfs::core::Tensor{};
             lfs::core::Tensor densification_info = model._densification_info;
             lfs::core::Tensor max_screen_share = model._max_screen_share;
 
@@ -570,7 +573,7 @@ namespace lfs::training {
             lfs::core::Tensor rotation = copy_param(
                 model.rotation_raw(), model.rotation_raw().shape(), target_capacity, "SplatData.rotation");
             lfs::core::Tensor opacity = copy_param(
-                model.opacity_raw(), model.opacity_raw().shape(), target_capacity, "SplatData.opacity");
+                std::as_const(model).opacity_raw(), std::as_const(model).opacity_raw().shape(), target_capacity, "SplatData.opacity");
 
             lfs::core::Tensor shN;
             lfs::core::Tensor shN_bounds;
@@ -640,7 +643,7 @@ namespace lfs::training {
             }
 
             if (const auto backend = lfs::core::gpu_backend_of(means)) {
-                for (auto* tensor : {&shN, &shN_bounds, &deleted, &densification_info, &max_screen_share}) {
+                for (auto* tensor : {&shN, &shN_bounds, &deleted, &opacity_linear, &densification_info, &max_screen_share}) {
                     if (tensor->is_valid() && tensor->device() == lfs::core::Device::GPU &&
                         lfs::core::gpu_backend_of(*tensor) != backend) {
                         auto migrated = (*tensor).to(*backend);
@@ -660,6 +663,9 @@ namespace lfs::training {
                                           lfs::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
             migrated.set_antialiased(antialiased);
+            if (opacity_linear.is_valid()) {
+                migrated.set_opacity_linear(std::move(opacity_linear));
+            }
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
                 migrated.refresh_deleted_count();

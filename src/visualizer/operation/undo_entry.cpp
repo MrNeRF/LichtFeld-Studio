@@ -600,6 +600,7 @@ namespace lfs::vis::op {
             total += tensorMemory(splat.scaling_raw());
             total += tensorMemory(splat.rotation_raw());
             total += tensorMemory(splat.opacity_raw());
+            total += tensorMemory(splat.opacity_linear_raw());
             total += tensorMemory(splat.deleted());
             total += tensorMemory(splat._densification_info);
             return total;
@@ -611,7 +612,8 @@ namespace lfs::vis::op {
             offloadTensor(splat.shN_raw());
             offloadTensor(splat.scaling_raw());
             offloadTensor(splat.rotation_raw());
-            offloadTensor(splat.opacity_raw());
+            offloadTensor(splat.opacity_raw_unchecked());
+            offloadTensor(splat.opacity_linear_raw());
             offloadTensor(splat.deleted());
             offloadTensor(splat._densification_info);
         }
@@ -622,7 +624,8 @@ namespace lfs::vis::op {
             restoreTensorToDevice(splat.shN_raw(), device);
             restoreTensorToDevice(splat.scaling_raw(), device);
             restoreTensorToDevice(splat.rotation_raw(), device);
-            restoreTensorToDevice(splat.opacity_raw(), device);
+            restoreTensorToDevice(splat.opacity_raw_unchecked(), device);
+            restoreTensorToDevice(splat.opacity_linear_raw(), device);
             restoreTensorToDevice(splat.deleted(), device);
             restoreTensorToDevice(splat._densification_info, device);
         }
@@ -1523,6 +1526,7 @@ namespace lfs::vis::op {
                 total += tensorBytes(model->scaling_raw());
                 total += tensorBytes(model->rotation_raw());
                 total += tensorBytes(model->opacity_raw());
+                total += tensorBytes(model->opacity_linear_raw());
                 total += tensorBytes(model->deleted());
                 total += tensorBytes(model->_densification_info);
             }

@@ -1285,6 +1285,8 @@ namespace lfs::core {
                      {.source_rows = size_t(splat_data.size()), .destination_rows = size_t(num_required_splat), .count = size_t(num_required_splat), .source_rest = layout_rest, .destination_rest = layout_rest}, &indices_i32);
         }
 
+        // Capture validity before shrinking _means (has_linear_opacity compares against size()).
+        const bool had_linear_opacity = splat_data.has_linear_opacity();
         splat_data._means = splat_data._means.index_select(0, indices_tensor).contiguous();
         splat_data._sh0 = splat_data._sh0.index_select(0, indices_tensor).contiguous();
         if (shN_selected_canonical.is_valid() && shN_selected_canonical.numel() > 0) {
@@ -1298,6 +1300,15 @@ namespace lfs::core {
         splat_data._scaling = splat_data._scaling.index_select(0, indices_tensor).contiguous();
         splat_data._rotation = splat_data._rotation.index_select(0, indices_tensor).contiguous();
         splat_data._opacity = splat_data._opacity.index_select(0, indices_tensor).contiguous();
+        if (had_linear_opacity) {
+            const Tensor linear_indices = splat_data._opacity_linear.device() == indices_tensor.device()
+                                              ? indices_tensor
+                                              : indices_tensor.to(splat_data._opacity_linear.device());
+            splat_data._opacity_linear =
+                splat_data._opacity_linear.index_select(0, linear_indices).contiguous();
+        } else {
+            splat_data.clear_opacity_linear();
+        }
         if (splat_data._tensor_allocator) {
             const size_t dest_cap = std::max(static_cast<size_t>(num_required_splat), old_capacity);
             const auto home = [&](Tensor& tensor, std::string_view name) {
@@ -1615,6 +1626,13 @@ namespace lfs::core {
             splat_data._scene_scale, resident_output ? SplatData::ShNLayout::Swizzled : SplatData::ShNLayout::Canonical);
         result.set_active_sh_degree(splat_data._active_sh_degree, std::move(selected_bounds));
         result.set_antialiased(splat_data._antialiased);
+        if (splat_data.has_linear_opacity()) {
+            const Tensor linear_indices = splat_data._opacity_linear.device() == indices.device()
+                                              ? indices
+                                              : indices.to(splat_data._opacity_linear.device());
+            result.set_opacity_linear(
+                splat_data._opacity_linear.index_select(0, linear_indices).contiguous());
+        }
         if (splat_data.has_temporal_motion())
             result.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
         else if (splat_data.temporal_time_range)

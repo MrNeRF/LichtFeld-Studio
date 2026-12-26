@@ -28,6 +28,8 @@
 #endif
 #include "visualizer/core/training_manager.hpp"
 
+#include <utility>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1519,7 +1521,10 @@ namespace lfs::vis {
             destination.sh0().copy_(prepared.splats->sh0_raw());
             destination.scaling_raw().copy_(prepared.splats->scaling_raw());
             destination.rotation_raw().copy_(prepared.splats->rotation_raw());
-            destination.opacity_raw().copy_(prepared.splats->opacity_raw());
+            destination.opacity_raw().copy_(std::as_const(*prepared.splats).opacity_raw());
+            if (prepared.splats->has_linear_opacity()) {
+                destination.set_opacity_linear(prepared.splats->opacity_linear_raw().clone());
+            }
             if (destination.max_sh_coeffs_rest() > 0) {
                 auto canonical = destination.shN_canonical();
                 const auto source = prepared.splats->shN_canonical();
