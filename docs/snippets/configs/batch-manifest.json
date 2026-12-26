@@ -1,0 +1,24 @@
+{
+  "output_dir": "./batch_outputs",
+  "continue_on_failure": true,
+  "timeout_minutes": 30,
+  "args": [
+    "--strategy",
+    "mrnf",
+    "--iter",
+    "100",
+    "--export",
+    "ply"
+  ],
+  "jobs": [
+    {
+      "name": "mini_scene",
+      "dataset": "../fixtures/mini-dataset",
+      "args": [
+        "--sh-degree",
+        "0",
+        "--no-download"
+      ]
+    }
+  ]
+}

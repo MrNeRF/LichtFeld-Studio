@@ -51,6 +51,8 @@ tests/data/nn/*
 !tests/real_bicycle_sh_degree_training.py
 !tests/python/**/*.py
 !docs/plugins/examples/**/*.py
+!docs/harness/scripts/*.py
+!docs/snippets/**/*.py
 !tools/*.py
 !tools/nn_export/export_lpips_weights.py
 !tools/nn_export/export_llmdet_weights.py

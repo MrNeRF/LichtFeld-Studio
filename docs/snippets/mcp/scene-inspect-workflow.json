@@ -1,0 +1,50 @@
+{
+  "workflow": "scene-inspect",
+  "description": "Bootstrap runtime resources, load a splat file, list scene nodes, inspect camera/render settings, and sample raw Gaussian tensors.",
+  "steps": [
+    {
+      "action": "read_resource",
+      "uri": "lichtfeld://runtime/catalog"
+    },
+    {
+      "action": "read_resource",
+      "uri": "lichtfeld://scene/state"
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_load_ply",
+      "arguments": {
+        "path": "docs/snippets/fixtures/mini.ply"
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_list_nodes",
+      "arguments": {
+        "include_hidden": false,
+        "include_auxiliary": false
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "camera_get",
+      "arguments": {}
+    },
+    {
+      "action": "call_tool",
+      "tool": "render_settings_get",
+      "arguments": {}
+    },
+    {
+      "action": "call_tool",
+      "tool": "gaussians_read",
+      "arguments": {
+        "fields": [
+          "means",
+          "opacities"
+        ],
+        "limit": 16
+      }
+    }
+  ]
+}

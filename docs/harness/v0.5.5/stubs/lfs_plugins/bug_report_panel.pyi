@@ -1,0 +1,133 @@
+from __future__ import annotations
+import threading
+from collections.abc import Callable
+import lichtfeld as lf
+from . import bug_report
+from .portal_account import get_portal_account_service
+from .types import Panel
+from .panels import panel_class
+from .ui.store import PanelStateBinding, RuntimeState, invalidate_panel, new_bug_report_state
+
+def _localized_error_message(error: str) -> str:
+    ...
+
+def request_bug_report_open() -> None:
+    ...
+
+@panel_class('bug_report')
+class BugReportPanel(Panel):
+
+    def __init__(self):
+        ...
+
+    def on_bind_model(self, ctx):
+        ...
+
+    def on_mount(self, doc):
+        ...
+
+    def on_update(self, doc):
+        ...
+
+    def on_unmount(self, doc):
+        ...
+
+    def _prepare_form(self) -> None:
+        ...
+
+    def _set_form_field(self, field: str, value: object) -> None:
+        ...
+
+    def _category_detail_counter(self) -> str:
+        ...
+
+    def _set_log_text(self, value: object) -> None:
+        ...
+
+    def _set_consent_to_logs(self, value: object) -> None:
+        ...
+
+    def _set_include_previous_log(self, value: object) -> None:
+        ...
+
+    def _dirty_form(self) -> None:
+        ...
+
+    def _report_state(self) -> dict[str, object]:
+        ...
+
+    def _show_auth_required(self) -> bool:
+        ...
+
+    def _auth_description(self) -> str:
+        ...
+
+    def _show_form(self) -> bool:
+        ...
+
+    def _can_submit(self) -> bool:
+        ...
+
+    def _validation_hint(self) -> str:
+        ...
+
+    def _submit_label(self) -> str:
+        ...
+
+    def _log_counter(self) -> str:
+        ...
+
+    def _error_message(self) -> str:
+        ...
+
+    def _error_detail(self) -> str:
+        ...
+
+    def _success_status(self) -> str:
+        ...
+
+    def _show_open_portal(self) -> bool:
+        ...
+
+    def _system_rows(self) -> list[dict[str, str]]:
+        ...
+
+    def _training_rows(self) -> list[dict[str, str]]:
+        ...
+
+    def _rows(self, fields) -> list[dict[str, str]]:
+        ...
+
+    def _update_lists(self) -> None:
+        ...
+
+    def _on_set_category(self, _handle, _event, args) -> None:
+        ...
+
+    def _toggle(self, attribute: str) -> None:
+        ...
+
+    def _on_toggle_system(self, _handle, _event, _args) -> None:
+        ...
+
+    def _on_toggle_training(self, _handle, _event, _args) -> None:
+        ...
+
+    def _on_toggle_log(self, _handle, _event, _args) -> None:
+        ...
+
+    def _mark_closed_cycle(self) -> None:
+        ...
+
+    def _on_submit(self, _handle, _event, _args) -> None:
+        ...
+
+    def _on_open_portal(self, _handle, _event, _args) -> None:
+        ...
+
+    def _schedule_state_update(self) -> None:
+        ...
+
+    @staticmethod
+    def _schedule_on_ui_thread(callback: Callable[[], None]) -> None:
+        ...
