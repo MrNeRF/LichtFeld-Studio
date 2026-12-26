@@ -1,0 +1,46 @@
+name: Executable Docs Check
+
+on:
+  pull_request:
+    paths:
+      - "docs/site/**"
+      - "docs/snippets/**"
+      - "docs/harness/**"
+      - "tests/python/test_docs_snippets.py"
+      - ".github/workflows/docs-check.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "docs/site/**"
+      - "docs/snippets/**"
+      - "docs/harness/**"
+      - "tests/python/test_docs_snippets.py"
+      - ".github/workflows/docs-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-check:
+    name: Verify v0.5.5 manifests, stubs, and snippets (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python3 -m pip install --disable-pip-version-check pytest
+
+      - name: Run CPU-safe executable docs tests
+        run: python3 -m pytest tests/python/test_docs_snippets.py -m "not gpu" -v

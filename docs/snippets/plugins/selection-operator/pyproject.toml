@@ -1,0 +1,11 @@
+[project]
+name = "selection-operator"
+version = "0.1.0"
+description = "Typed Operator and Capability plugin that prunes low-opacity Gaussians"
+authors = [{ name = "LichtFeld Studio Docs" }]
+
+[tool.lichtfeld]
+hot_reload = true
+plugin_api = ">=1,<2"
+lichtfeld_version = ">=0.5.5"
+required_features = ["operators.v1", "capabilities.v1"]

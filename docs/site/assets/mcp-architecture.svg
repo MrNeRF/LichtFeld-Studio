@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">LichtFeld Studio 0.5.5 MCP Server Architecture</title>
+  <desc id="desc">External MCP clients connect either directly over localhost HTTP on port 45677 or through the stdio bridge script to LichtFeld Studio's embedded MCP server, exposing 167 tools and 33 resources over live scene, training, selection, shaders, and rendering state.</desc>
+  <defs>
+    <marker id="head-blue" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#1457ff"/>
+    </marker>
+    <marker id="head-green" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#059669"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfefe"/>
+      <stop offset="1" stop-color="#f5f8fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="580" fill="url(#bg)"/>
+
+  <!-- Heading -->
+  <text x="56" y="56" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="30" font-weight="700">Model Context Protocol (MCP) architecture</text>
+  <text x="56" y="86" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="16">Control scenes, cameras, training, selections, shaders, and rendering from any MCP client.</text>
+
+  <!-- Boundary line -->
+  <line x1="600" y1="122" x2="600" y2="520" stroke="#a8b6c9" stroke-width="1.6" stroke-dasharray="3 7" stroke-linecap="round"/>
+  <text x="584" y="138" text-anchor="end" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">EXTERNAL CLIENTS &amp; TRANSPORT</text>
+  <text x="616" y="138" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">LICHTFELD STUDIO v0.5.5</text>
+
+  <!-- Left: MCP Clients -->
+  <rect x="56" y="156" width="230" height="348" rx="16" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="76" y="188" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="18" font-weight="700">MCP Clients</text>
+
+  <rect x="74" y="208" width="194" height="80" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="234" fill="#1457ff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">HTTP-native clients</text>
+  <text x="90" y="255" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Claude Code, Cursor,</text>
+  <text x="90" y="272" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Streamable HTTP SDKs</text>
+
+  <rect x="74" y="304" width="194" height="80" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="330" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">Stdio-only clients</text>
+  <text x="90" y="351" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Claude Desktop,</text>
+  <text x="90" y="368" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">local CLI wrappers</text>
+
+  <rect x="74" y="400" width="194" height="84" rx="10" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <text x="90" y="426" fill="#c2410c" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">Automation scripts</text>
+  <text x="90" y="447" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Batch QA, camera sweeps</text>
+  <text x="90" y="465" fill="#667085" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">JSON-RPC 2.0</text>
+
+  <!-- Middle: Transport -->
+  <rect x="334" y="182" width="230" height="132" rx="14" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <rect x="352" y="198" width="146" height="24" rx="12" fill="#1457ff"/>
+  <text x="425" y="214" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">STREAMABLE HTTP</text>
+  <text x="352" y="248" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="700">127.0.0.1:45677/mcp</text>
+  <text x="352" y="272" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--mcp-port &lt;port&gt;</text>
+  <text x="352" y="294" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Bearer token for LAN bind</text>
+
+  <rect x="334" y="344" width="230" height="132" rx="14" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <rect x="352" y="360" width="116" height="24" rx="12" fill="#047857"/>
+  <text x="410" y="376" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">STDIO BRIDGE</text>
+  <text x="352" y="408" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">lichtfeld_mcp_bridge.py</text>
+  <text x="352" y="430" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Or npx mcp-remote</text>
+  <text x="352" y="452" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Bridges stdio ↔ localhost</text>
+
+  <!-- Connectors Left -> Middle -->
+  <line x1="286" y1="248" x2="324" y2="248" stroke="#1457ff" stroke-width="2.2" marker-end="url(#head-blue)"/>
+  <line x1="286" y1="344" x2="324" y2="394" stroke="#059669" stroke-width="2.2" marker-end="url(#head-green)"/>
+  <line x1="286" y1="442" x2="324" y2="284" stroke="#1457ff" stroke-width="1.8" stroke-dasharray="4 4" marker-end="url(#head-blue)"/>
+
+  <!-- Connector Bridge -> HTTP -->
+  <line x1="449" y1="344" x2="449" y2="324" stroke="#059669" stroke-width="2.2" marker-end="url(#head-green)"/>
+
+  <!-- Connector Middle -> Right -->
+  <line x1="564" y1="248" x2="624" y2="248" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+  <line x1="634" y1="274" x2="574" y2="274" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Right: Embedded MCP Server -->
+  <rect x="634" y="156" width="510" height="348" rx="16" fill="#101828"/>
+  <text x="658" y="192" fill="#ffffff" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="20" font-weight="700">Embedded MCP Server</text>
+  <text x="658" y="214" fill="#9db1d4" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13">Runs in-process on the main studio runtime (disabled in --safe-mode)</text>
+
+  <!-- Tools box -->
+  <rect x="658" y="236" width="224" height="128" rx="12" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <rect x="674" y="250" width="84" height="22" rx="11" fill="#1457ff"/>
+  <text x="716" y="265" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11" font-weight="800">167 TOOLS</text>
+  <text x="674" y="294" fill="#e2e8f0" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">scene · camera · render</text>
+  <text x="674" y="314" fill="#e2e8f0" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">editor · selection · train</text>
+  <text x="674" y="334" fill="#e2e8f0" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">shader · plugin · sequencer</text>
+  <text x="674" y="352" fill="#94a3b8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Normalized _ &amp; dot names</text>
+
+  <!-- Resources box -->
+  <rect x="898" y="236" width="222" height="128" rx="12" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <rect x="914" y="250" width="106" height="22" rx="11" fill="#047857"/>
+  <text x="967" y="265" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11" font-weight="800">33 RESOURCES</text>
+  <text x="914" y="294" fill="#6ee7b7" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">lichtfeld://scene/…</text>
+  <text x="914" y="314" fill="#6ee7b7" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">lichtfeld://training/…</text>
+  <text x="914" y="334" fill="#6ee7b7" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">lichtfeld://camera/…</text>
+  <text x="914" y="352" fill="#94a3b8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Live snapshots &amp; templates</text>
+
+  <!-- Bottom runtime subsystems bar -->
+  <rect x="658" y="384" width="462" height="98" rx="12" fill="#152033" stroke="#334155" stroke-width="1.2"/>
+  <text x="676" y="410" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Live Studio Subsystems</text>
+  <text x="676" y="434" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Scene Graph &amp; I/O · 3DGS / 4DGS Trainer · Undoable Editing</text>
+  <text x="676" y="456" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Slang User Shaders · On-Demand Render · Python (lf.mcp)</text>
+
+  <!-- Footer note -->
+  <text x="56" y="550" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Discovery-first workflow: query resources and tool schemas before mutating scene or training state.</text>
+</svg>

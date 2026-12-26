@@ -1,0 +1,11 @@
+[project]
+name = "hello-panel"
+version = "0.1.0"
+description = "Minimal retained and hybrid RmlUI panel plugin for LichtFeld Studio v0.5.5"
+authors = [{ name = "LichtFeld Studio Docs" }]
+
+[tool.lichtfeld]
+hot_reload = true
+plugin_api = ">=1,<2"
+lichtfeld_version = ">=0.5.5"
+required_features = ["panels.v1", "signals.v1"]

@@ -1,0 +1,3887 @@
+{
+  "version": "0.5.5",
+  "tag": "v0.5.5",
+  "normalization_rule": "Dots ('.') in raw tool names are normalized to underscores ('_') on the MCP wire.",
+  "tool_count": 167,
+  "resource_count": 33,
+  "tools": [
+    {
+      "name": "camera_get",
+      "raw_name": "camera.get",
+      "category": "camera",
+      "description": "Get the current interactive viewport camera state",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_go_to_dataset_camera",
+      "raw_name": "camera.go_to_dataset_camera",
+      "category": "camera",
+      "description": "Move the interactive viewport to a dataset camera by UID or camera node name",
+      "required": [],
+      "properties": {
+        "uid": {
+          "type": "integer",
+          "description": "Dataset camera UID"
+        },
+        "node": {
+          "type": "string",
+          "description": "Dataset camera node name"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_group_remove_disabled",
+      "raw_name": "camera_group.remove_disabled",
+      "category": "scene",
+      "description": "Remove disabled direct cameras from a camera group in one undoable operation",
+      "required": [
+        "camera_group"
+      ],
+      "properties": {
+        "camera_group": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_list",
+      "raw_name": "camera.list",
+      "category": "camera",
+      "description": "List dataset camera nodes currently available in the shared GUI scene",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_reset",
+      "raw_name": "camera.reset",
+      "category": "camera",
+      "description": "Reset the interactive viewport camera to its saved home position",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_selection_start",
+      "raw_name": "camera_selection.start",
+      "category": "scene",
+      "description": "Start a cancellable camera-group selection job. Blurry visually selects enabled cameras below the sharpness threshold; it does not change training flags.",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "camera_set_view",
+      "raw_name": "camera.set_view",
+      "category": "camera",
+      "description": "Set the interactive viewport camera by eye/target/up, with optional FOV override",
+      "required": [
+        "eye",
+        "target"
+      ],
+      "properties": {
+        "eye": {
+          "type": "array"
+        },
+        "target": {
+          "type": "array"
+        },
+        "up": {
+          "type": "array"
+        },
+        "fov_degrees": {
+          "type": "number",
+          "description": "Optional vertical field of view in degrees"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_box_add",
+      "raw_name": "crop_box.add",
+      "category": "crop_box",
+      "description": "Add or reuse a crop box for a node in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional splat or pointcloud node name; defaults to the current selected node"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_box_fit",
+      "raw_name": "crop_box.fit",
+      "category": "crop_box",
+      "description": "Fit a crop box to its parent node bounds",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional crop box node or parent node name; defaults to the current selected crop box"
+        },
+        "use_percentile": {
+          "type": "boolean",
+          "description": "Use percentile bounds instead of strict min/max (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_box_get",
+      "raw_name": "crop_box.get",
+      "category": "crop_box",
+      "description": "Inspect a crop box in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional crop box node or parent node name; defaults to the current selected crop box"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_box_reset",
+      "raw_name": "crop_box.reset",
+      "category": "crop_box",
+      "description": "Reset a crop box to default bounds and identity transform",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional crop box node or parent node name; defaults to the current selected crop box"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_box_set",
+      "raw_name": "crop_box.set",
+      "category": "crop_box",
+      "description": "Update crop box bounds, transform, or render toggles in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional crop box node or parent node name; defaults to the current selected crop box"
+        },
+        "min": {
+          "type": "array"
+        },
+        "max": {
+          "type": "array"
+        },
+        "translation": {
+          "type": "array"
+        },
+        "rotation": {
+          "type": "array"
+        },
+        "scale": {
+          "type": "array"
+        },
+        "inverse": {
+          "type": "boolean",
+          "description": "Invert the crop volume"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable crop filtering for this crop box"
+        },
+        "show": {
+          "type": "boolean",
+          "description": "Show crop boxes in the viewport"
+        },
+        "use": {
+          "type": "boolean",
+          "description": "Use crop box filtering in rendering"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_volume_action",
+      "raw_name": "crop_volume.action",
+      "category": "scene",
+      "description": "Fit, reset, delete or apply a pre-training ROI or Crop volume by role",
+      "required": [
+        "role",
+        "action"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Point cloud node name"
+        },
+        "owner_uuid": {
+          "type": "string",
+          "description": "Point cloud UUID; takes precedence over owner"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "roi",
+            "crop"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "fit",
+            "reset",
+            "delete",
+            "apply"
+          ]
+        },
+        "use_percentile": {
+          "type": "boolean",
+          "description": "Fit to trimmed bounds"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_volume_get",
+      "raw_name": "crop_volume.get",
+      "category": "scene",
+      "description": "Inspect the pre-training ROI or Crop, or the ROI on the active training model, by owner and role",
+      "required": [
+        "role"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Point cloud or active training model node name"
+        },
+        "owner_uuid": {
+          "type": "string",
+          "description": "Point cloud or active training model UUID; takes precedence over owner"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "roi",
+            "crop"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "crop_volume_set",
+      "raw_name": "crop_volume.set",
+      "category": "scene",
+      "description": "Edit the pre-training ROI or Crop volume without changing the other role",
+      "required": [
+        "role"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Point cloud node name"
+        },
+        "owner_uuid": {
+          "type": "string",
+          "description": "Point cloud UUID; takes precedence over owner"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "roi",
+            "crop"
+          ]
+        },
+        "shape": {
+          "type": "string",
+          "enum": [
+            "box",
+            "ellipsoid",
+            "polygon"
+          ]
+        },
+        "min": {
+          "type": "array"
+        },
+        "max": {
+          "type": "array"
+        },
+        "radii": {
+          "type": "array"
+        },
+        "translation": {
+          "type": "array"
+        },
+        "rotation": {
+          "type": "array"
+        },
+        "scale": {
+          "type": "array"
+        },
+        "vertices": {
+          "type": "array"
+        },
+        "half_depth": {
+          "type": "number",
+          "description": "Polygon half extrusion depth"
+        },
+        "inverse": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "dataset_get_info",
+      "raw_name": "dataset.get_info",
+      "category": "dataset",
+      "description": "Inspect the current dataset/training scene metadata",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "editor_activate_document",
+      "raw_name": "editor.activate_document",
+      "category": "editor",
+      "description": "Activate an existing editor document",
+      "required": [
+        "document_id"
+      ],
+      "properties": {
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_get_code",
+      "raw_name": "editor.get_code",
+      "category": "editor",
+      "description": "Read document text and current diagnostic markers",
+      "required": [],
+      "properties": {
+        "max_chars": {
+          "type": "integer"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_get_output",
+      "raw_name": "editor.get_output",
+      "category": "editor",
+      "description": "Read bounded Python console or shader compiler output",
+      "required": [],
+      "properties": {
+        "max_chars": {
+          "type": "integer"
+        },
+        "tail": {
+          "type": "boolean"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_interrupt",
+      "raw_name": "editor.interrupt",
+      "category": "editor",
+      "description": "Interrupt Python or release this document's Shader Run bindings",
+      "required": [],
+      "properties": {
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_is_running",
+      "raw_name": "editor.is_running",
+      "category": "editor",
+      "description": "Observe document work separately from applied shader bindings",
+      "required": [],
+      "properties": {
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_list_documents",
+      "raw_name": "editor.list_documents",
+      "category": "editor",
+      "description": "List editor documents without changing focus",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_new_document",
+      "raw_name": "editor.new_document",
+      "category": "editor",
+      "description": "Create and activate an editor document",
+      "required": [],
+      "properties": {
+        "mode": {
+          "type": "any"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_run",
+      "raw_name": "editor.run",
+      "category": "editor",
+      "description": "Run a document; Python wait defaults remain true with a 2000 ms timeout",
+      "required": [],
+      "properties": {
+        "wait_for_completion": {
+          "type": "boolean"
+        },
+        "wait_for_output": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "type": "integer"
+        },
+        "output_max_chars": {
+          "type": "integer"
+        },
+        "output_tail": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string"
+        },
+        "show_console": {
+          "type": "boolean"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_set_code",
+      "raw_name": "editor.set_code",
+      "category": "editor",
+      "description": "Replace document text without executing it",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "show_console": {
+          "type": "boolean"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_set_mode",
+      "raw_name": "editor.set_mode",
+      "category": "editor",
+      "description": "Change document language without executing or replacing text",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "any"
+        },
+        "shader_id": {
+          "type": "string"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_set_target",
+      "raw_name": "editor.set_target",
+      "category": "editor",
+      "description": "Choose the target of the document's next Shader Run",
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "type": "object"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "editor_wait",
+      "raw_name": "editor.wait",
+      "category": "editor",
+      "description": "Observe one document submission even if the active buffer changes",
+      "required": [],
+      "properties": {
+        "wait_for_completion": {
+          "type": "boolean"
+        },
+        "wait_for_output": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "type": "integer"
+        },
+        "output_max_chars": {
+          "type": "integer"
+        },
+        "output_tail": {
+          "type": "boolean"
+        },
+        "asset_revision": {
+          "type": "integer"
+        },
+        "document_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_editor_tools.cpp"
+    },
+    {
+      "name": "ellipsoid_add",
+      "raw_name": "ellipsoid.add",
+      "category": "ellipsoid",
+      "description": "Add or reuse an ellipsoid helper for a node in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional splat or pointcloud node name; defaults to the current selected node"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "ellipsoid_fit",
+      "raw_name": "ellipsoid.fit",
+      "category": "ellipsoid",
+      "description": "Fit an ellipsoid helper to its parent node bounds",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional ellipsoid node or parent node name; defaults to the current selected ellipsoid"
+        },
+        "use_percentile": {
+          "type": "boolean",
+          "description": "Use percentile bounds instead of strict min/max (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "ellipsoid_get",
+      "raw_name": "ellipsoid.get",
+      "category": "ellipsoid",
+      "description": "Inspect an ellipsoid helper in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional ellipsoid node or parent node name; defaults to the current selected ellipsoid"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "ellipsoid_reset",
+      "raw_name": "ellipsoid.reset",
+      "category": "ellipsoid",
+      "description": "Reset an ellipsoid helper to default radii and identity transform",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional ellipsoid node or parent node name; defaults to the current selected ellipsoid"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "ellipsoid_set",
+      "raw_name": "ellipsoid.set",
+      "category": "ellipsoid",
+      "description": "Update ellipsoid radii, transform, or render toggles in the shared GUI scene",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional ellipsoid node or parent node name; defaults to the current selected ellipsoid"
+        },
+        "radii": {
+          "type": "array"
+        },
+        "translation": {
+          "type": "array"
+        },
+        "rotation": {
+          "type": "array"
+        },
+        "scale": {
+          "type": "array"
+        },
+        "inverse": {
+          "type": "boolean",
+          "description": "Invert the ellipsoid selection volume"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable ellipsoid filtering for this helper"
+        },
+        "show": {
+          "type": "boolean",
+          "description": "Show ellipsoids in the viewport"
+        },
+        "use": {
+          "type": "boolean",
+          "description": "Use ellipsoid filtering in rendering"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "events_list",
+      "raw_name": "events.list",
+      "category": "events",
+      "description": "List active event subscriptions and supported event types",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "events_poll",
+      "raw_name": "events.poll",
+      "category": "events",
+      "description": "Poll queued events for a subscription created with events_subscribe",
+      "required": [
+        "subscription_id"
+      ],
+      "properties": {
+        "subscription_id": {
+          "type": "integer",
+          "description": "Subscription identifier"
+        },
+        "max_events": {
+          "type": "integer",
+          "description": "Maximum queued events to return (default: 100)"
+        },
+        "clear": {
+          "type": "boolean",
+          "description": "Remove returned events from the queue (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "events_subscribe",
+      "raw_name": "events.subscribe",
+      "category": "events",
+      "description": "Create a polling subscription for shared scene/training/render events",
+      "required": [],
+      "properties": {
+        "types": {
+          "type": "array",
+          "description": "Event types to receive; omit or use ['*'] for all supported types"
+        },
+        "max_queue": {
+          "type": "integer",
+          "description": "Maximum queued events to retain before dropping oldest events (default: 256)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "events_unsubscribe",
+      "raw_name": "events.unsubscribe",
+      "category": "events",
+      "description": "Remove an events polling subscription",
+      "required": [
+        "subscription_id"
+      ],
+      "properties": {
+        "subscription_id": {
+          "type": "integer",
+          "description": "Subscription identifier"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "gaussians_read",
+      "raw_name": "gaussians.read",
+      "category": "gaussians",
+      "description": "Read raw gaussian parameter tensors for a node and index set",
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional gaussian node name; defaults to the selected or training node"
+        },
+        "fields": {
+          "type": "array",
+          "description": "Field names to read (means, scales/scaling_raw, rotations/rotation_raw, opacities/opacity_raw, sh0, shN)"
+        },
+        "indices": {
+          "type": "array",
+          "description": "Optional gaussian indices to read"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "When indices are omitted, read the first N rows (default: 256)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "gaussians_write",
+      "raw_name": "gaussians.write",
+      "category": "gaussians",
+      "description": "Write raw gaussian parameter tensor rows for a node and index set",
+      "required": [
+        "field",
+        "indices",
+        "values"
+      ],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional gaussian node name; defaults to the selected or training node"
+        },
+        "field": {
+          "type": "string",
+          "description": "Field name to update (means, scales/scaling_raw, rotations/rotation_raw, opacities/opacity_raw, sh0, shN)"
+        },
+        "indices": {
+          "type": "array",
+          "description": "Gaussian row indices to update"
+        },
+        "values": {
+          "type": "array",
+          "description": "Flat row-major values for the selected tensor slice"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_begin_transaction",
+      "raw_name": "history.begin_transaction",
+      "category": "history",
+      "description": "Begin a grouped transaction in the shared undo/redo history service",
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_commit_transaction",
+      "raw_name": "history.commit_transaction",
+      "category": "history",
+      "description": "Commit the current grouped transaction in the shared undo/redo history service",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_get",
+      "raw_name": "history.get",
+      "category": "history",
+      "description": "Inspect the shared undo/redo history state",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_jump",
+      "raw_name": "history.jump",
+      "category": "history",
+      "description": "Apply multiple undo or redo steps to navigate to a shared history state",
+      "required": [
+        "stack",
+        "count"
+      ],
+      "properties": {
+        "stack": {
+          "type": "string",
+          "enum": [
+            "undo",
+            "redo"
+          ]
+        },
+        "count": {
+          "type": "integer"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_list",
+      "raw_name": "history.list",
+      "category": "history",
+      "description": "List the full undo and redo stacks for the shared history service",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_redo",
+      "raw_name": "history.redo",
+      "category": "history",
+      "description": "Redo the next shared scene operation",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_rollback_transaction",
+      "raw_name": "history.rollback_transaction",
+      "category": "history",
+      "description": "Rollback the current grouped transaction in the shared undo/redo history service",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_shrink",
+      "raw_name": "history.shrink",
+      "category": "history",
+      "description": "Offload shared history to CPU and evict cold entries until GPU usage fits the requested budget",
+      "required": [
+        "target_gpu_bytes"
+      ],
+      "properties": {
+        "target_gpu_bytes": {
+          "type": "integer"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "history_undo",
+      "raw_name": "history.undo",
+      "category": "history",
+      "description": "Undo the most recent shared scene operation",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "operator_cancel_modal",
+      "raw_name": "operator.cancel_modal",
+      "category": "operator",
+      "description": "Cancel the currently active modal operator, if any",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "operator_describe",
+      "raw_name": "operator.describe",
+      "category": "operator",
+      "description": "Describe a registered GUI operator, including schema, flags, and current poll state",
+      "required": [
+        "operator_id"
+      ],
+      "properties": {
+        "operator_id": {
+          "type": "string",
+          "description": "Registered operator id, for example 'transform.translate' or a Python operator id"
+        },
+        "include_schema": {
+          "type": "boolean",
+          "description": "Include the operator input schema (default: true)"
+        },
+        "include_poll": {
+          "type": "boolean",
+          "description": "Include poll result without explicit arguments (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "operator_invoke",
+      "raw_name": "operator.invoke",
+      "category": "operator",
+      "description": "Invoke any registered GUI operator by id using its registered property schema",
+      "required": [
+        "operator_id"
+      ],
+      "properties": {
+        "operator_id": {
+          "type": "string",
+          "description": "Registered operator id, for example 'transform.translate' or a Python operator id"
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Operator properties keyed by schema field name"
+        }
+      },
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "operator_list",
+      "raw_name": "operator.list",
+      "category": "operator",
+      "description": "List registered GUI operators, including Python operators, schemas, and modal/poll metadata",
+      "required": [],
+      "properties": {
+        "include_internal": {
+          "type": "boolean",
+          "description": "Include internal operators (default: false)"
+        },
+        "include_schema": {
+          "type": "boolean",
+          "description": "Include the operator input schema derived from registered properties (default: true)"
+        },
+        "include_poll": {
+          "type": "boolean",
+          "description": "Include poll results without explicit arguments (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "operator_modal_event",
+      "raw_name": "operator.modal_event",
+      "category": "operator",
+      "description": "Dispatch a modal mouse or key event to the currently active modal operator",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Modal event type",
+          "enum": [
+            "mouse_button",
+            "mouse_move",
+            "mouse_scroll",
+            "key"
+          ]
+        },
+        "x": {
+          "type": "number",
+          "description": "Mouse X position for mouse events"
+        },
+        "y": {
+          "type": "number",
+          "description": "Mouse Y position for mouse events"
+        },
+        "dx": {
+          "type": "number",
+          "description": "Mouse X delta for mouse_move events"
+        },
+        "dy": {
+          "type": "number",
+          "description": "Mouse Y delta for mouse_move events"
+        },
+        "button": {
+          "type": "integer",
+          "description": "Mouse button for mouse_button events (0=left, 1=right, 2=middle)"
+        },
+        "key": {
+          "type": "integer",
+          "description": "Key code for key events (for example 256=escape, 257=enter)"
+        },
+        "action": {
+          "type": "integer",
+          "description": "Action code (0=release, 1=press, 2=repeat)"
+        },
+        "mods": {
+          "type": "integer",
+          "description": "Modifier bitmask (1=shift, 2=ctrl, 4=alt, 8=super)"
+        },
+        "scancode": {
+          "type": "integer",
+          "description": "Optional scan code for key events"
+        },
+        "scroll_x": {
+          "type": "number",
+          "description": "Horizontal scroll delta for mouse_scroll events"
+        },
+        "scroll_y": {
+          "type": "number",
+          "description": "Vertical scroll delta for mouse_scroll events"
+        }
+      },
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "operator_modal_state",
+      "raw_name": "operator.modal_state",
+      "category": "operator",
+      "description": "Inspect whether a modal operator is currently active",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "name": "plugin_invoke",
+      "raw_name": "plugin.invoke",
+      "category": "plugin",
+      "description": "Invoke a plugin capability by name. Use plugin_list to see available capabilities.",
+      "required": [
+        "capability"
+      ],
+      "properties": {
+        "capability": {
+          "type": "string",
+          "description": "Capability name (e.g., 'selection.by_text')"
+        },
+        "args": {
+          "type": "object",
+          "description": "Arguments to pass to the capability"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "plugin_list",
+      "raw_name": "plugin.list",
+      "category": "plugin",
+      "description": "List all registered plugin capabilities",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "project_compact",
+      "raw_name": "project_compact",
+      "category": "project",
+      "description": "Verify, compact, and atomically replace the active .licht master",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "project_get_info",
+      "raw_name": "project_get_info",
+      "category": "project",
+      "description": "Read the active project path, identity, generation, dirty chapters, and hydration state",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "project_open",
+      "raw_name": "project_open",
+      "category": "project",
+      "description": "Transactionally open a .licht project and return once its interactive shell is ready",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Existing .licht project path"
+        },
+        "discard_changes": {
+          "type": "boolean",
+          "description": "Explicitly authorize discarding unsaved changes only after the candidate passes Phase A"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "project_save",
+      "raw_name": "project_save",
+      "category": "project",
+      "description": "Append one explicit generation to the active .licht project",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "project_save_as",
+      "raw_name": "project_save_as",
+      "category": "project",
+      "description": "Save the active project to a new .licht path and bind that path as the master",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination .licht path"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "render_capture",
+      "raw_name": "render.capture",
+      "category": "render",
+      "description": "Capture the current scene. Omit camera_index to grab the live viewport region only; pass camera_index to render a dataset camera's view (its pose and vertical field of view; the viewport renders lens cameras as pinhole). Scenes with no Gaussian or point-cloud content (meshes and environment backgrounds alone) are composited straight into the window, so their capture is cropped from it and includes any viewport overlays such as the axis gizmo and floating toolbars.",
+      "required": [],
+      "properties": {
+        "camera_index": {
+          "type": "integer",
+          "description": "Dataset camera UID as camera_list reports it; omit to capture the live viewport region only"
+        },
+        "width": {
+          "type": "integer",
+          "description": "Optional output width; preserves aspect ratio when height is omitted"
+        },
+        "height": {
+          "type": "integer",
+          "description": "Optional output height; preserves aspect ratio when width is omitted"
+        }
+      },
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "render_capture_window",
+      "raw_name": "render.capture_window",
+      "category": "render",
+      "description": "Capture the current composited app window, including panels, toolbars, and GUI overlays. Pass panel_id to capture an open native floating panel window instead.",
+      "required": [],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "description": "Optional output width; preserves aspect ratio when height is omitted"
+        },
+        "height": {
+          "type": "integer",
+          "description": "Optional output height; preserves aspect ratio when width is omitted"
+        },
+        "panel_id": {
+          "type": "string",
+          "description": "Optional native floating panel id; the panel must be open and not minimized"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "render_settings_get",
+      "raw_name": "render.settings.get",
+      "category": "render",
+      "description": "Read the current viewport render settings",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "render_settings_set",
+      "raw_name": "render.settings.set",
+      "category": "render",
+      "description": "Update one or more viewport render settings",
+      "required": [],
+      "properties": {
+        "focal_length_mm": {
+          "type": "number"
+        },
+        "depth_of_field": {
+          "type": "boolean"
+        },
+        "focus_distance": {
+          "type": "number"
+        },
+        "aperture_fstop": {
+          "type": "number"
+        },
+        "lens_scene_units_per_meter": {
+          "type": "number"
+        },
+        "show_focus_point": {
+          "type": "boolean"
+        },
+        "render_scale": {
+          "type": "number"
+        },
+        "scene_upscaler": {
+          "type": "string"
+        },
+        "scene_upscaler_preset": {
+          "type": "string"
+        },
+        "background_color": {
+          "type": "array"
+        },
+        "environment_mode": {
+          "type": "integer"
+        },
+        "environment_map_path": {
+          "type": "string"
+        },
+        "environment_exposure": {
+          "type": "number"
+        },
+        "environment_rotation_degrees": {
+          "type": "number"
+        },
+        "raster_backend": {
+          "type": "string",
+          "enum": [
+            "3dgs",
+            "3dgut"
+          ]
+        },
+        "transparency_mode": {
+          "type": "string",
+          "enum": [
+            "alpha_blend",
+            "stochastic",
+            "steady_splats"
+          ]
+        },
+        "stochastic_max_frames": {
+          "type": "integer"
+        },
+        "antialiasing": {
+          "type": "boolean"
+        },
+        "show_grid": {
+          "type": "boolean"
+        },
+        "show_camera_frustums": {
+          "type": "boolean"
+        },
+        "hide_disabled_camera_frustums": {
+          "type": "boolean"
+        },
+        "point_cloud_mode": {
+          "type": "boolean"
+        },
+        "selection_outline": {
+          "type": "boolean"
+        },
+        "selection_outline_holes": {
+          "type": "boolean"
+        },
+        "selection_outline_color": {
+          "type": "array"
+        },
+        "selection_outline_opacity": {
+          "type": "number"
+        },
+        "selection_outline_width": {
+          "type": "number"
+        },
+        "selection_outline_threshold": {
+          "type": "number"
+        },
+        "show_crop_box": {
+          "type": "boolean"
+        },
+        "use_crop_box": {
+          "type": "boolean"
+        },
+        "show_ellipsoid": {
+          "type": "boolean"
+        },
+        "use_ellipsoid": {
+          "type": "boolean"
+        },
+        "depth_filter_enabled": {
+          "type": "boolean",
+          "description": "Restrict selection to the depth filter volume"
+        },
+        "depth_filter_near": {
+          "type": "number",
+          "description": "Near distance of the depth range along the view axis, across the whole viewport. May be negative in an orthographic view. While the selection tool is active the range follows the viewer camera; selection commands through a dataset camera measure it from that camera"
+        },
+        "depth_filter_far": {
+          "type": "number",
+          "description": "Far distance of the depth range along the view axis"
+        },
+        "depth_filter_min": {
+          "type": "array",
+          "description": "Raw box minimum in the filter frame, which looks down -Z. Use in place of the depth range. An active selection tool replaces a raw box with its own range"
+        },
+        "depth_filter_max": {
+          "type": "array",
+          "description": "Raw box maximum in the filter frame"
+        },
+        "depth_filter_rotation": {
+          "type": "array",
+          "description": "Filter frame rotation, box to world, as a quaternion [w, x, y, z]"
+        },
+        "depth_filter_translation": {
+          "type": "array",
+          "description": "Filter frame origin in world space"
+        },
+        "hide_outside_depth_box": {
+          "type": "boolean"
+        },
+        "ppisp_exposure": {
+          "type": "number"
+        },
+        "ppisp": {
+          "type": "object"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "runtime_events_clear",
+      "raw_name": "runtime.events.clear",
+      "category": "runtime",
+      "description": "Clear retained runtime journal events, optionally limited to specific event types",
+      "required": [],
+      "properties": {
+        "types": {
+          "type": "array",
+          "description": "Optional event type filters; omit to clear all retained events"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_events_tail",
+      "raw_name": "runtime.events.tail",
+      "category": "runtime",
+      "description": "Read recent retained runtime events without creating an explicit subscription",
+      "required": [],
+      "properties": {
+        "types": {
+          "type": "array",
+          "description": "Optional event type filters"
+        },
+        "max_events": {
+          "type": "integer",
+          "description": "Maximum retained events to return (default: 100)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_frame_ledger",
+      "raw_name": "runtime.frame_ledger",
+      "category": "runtime",
+      "description": "Read frame-demand counters, current holders, and the latest frame reasons",
+      "required": [],
+      "properties": {
+        "reset": {
+          "type": "boolean",
+          "description": "Reset counters before taking the snapshot (default: false)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_job_control",
+      "raw_name": "runtime.job.control",
+      "category": "runtime",
+      "description": "Apply a normalized control action to a runtime job",
+      "required": [
+        "job_id",
+        "action"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "Runtime job id"
+        },
+        "action": {
+          "type": "string",
+          "description": "Control action",
+          "enum": [
+            "start",
+            "pause",
+            "resume",
+            "cancel",
+            "dismiss"
+          ]
+        },
+        "include_output": {
+          "type": "boolean",
+          "description": "Include output snapshots when available in the returned job description (default: true)"
+        },
+        "output_max_chars": {
+          "type": "integer",
+          "description": "Maximum output characters to include for text-producing jobs (default: 20000)"
+        },
+        "output_tail": {
+          "type": "boolean",
+          "description": "Return the newest output when truncating text output (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_job_describe",
+      "raw_name": "runtime.job.describe",
+      "category": "runtime",
+      "description": "Describe one normalized runtime job, including output snapshots when available",
+      "required": [
+        "job_id"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "Runtime job id"
+        },
+        "include_output": {
+          "type": "boolean",
+          "description": "Include output snapshots when available (default: true)"
+        },
+        "output_max_chars": {
+          "type": "integer",
+          "description": "Maximum output characters to include for text-producing jobs (default: 20000)"
+        },
+        "output_tail": {
+          "type": "boolean",
+          "description": "Return the newest output when truncating text output (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_job_list",
+      "raw_name": "runtime.job.list",
+      "category": "runtime",
+      "description": "List normalized long-running runtime jobs and their current status",
+      "required": [],
+      "properties": {
+        "include_output": {
+          "type": "boolean",
+          "description": "Include job output snapshots when available (default: false)"
+        },
+        "output_max_chars": {
+          "type": "integer",
+          "description": "Maximum output characters to include for text-producing jobs (default: 20000)"
+        },
+        "output_tail": {
+          "type": "boolean",
+          "description": "Return the newest output when truncating text output (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "runtime_job_wait",
+      "raw_name": "runtime.job.wait",
+      "category": "runtime",
+      "description": "Poll a runtime job until it becomes active, inactive, or changes state/output",
+      "required": [
+        "job_id"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "Runtime job id"
+        },
+        "until": {
+          "type": "string",
+          "description": "Wait condition (default: inactive)",
+          "enum": [
+            "inactive",
+            "active",
+            "changed"
+          ]
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Maximum wait time before returning (default: 2000)"
+        },
+        "poll_interval_ms": {
+          "type": "integer",
+          "description": "Polling interval between checks (default: 100)"
+        },
+        "include_output": {
+          "type": "boolean",
+          "description": "Include output snapshots when available (default: true)"
+        },
+        "output_max_chars": {
+          "type": "integer",
+          "description": "Maximum output characters to include for text-producing jobs (default: 20000)"
+        },
+        "output_tail": {
+          "type": "boolean",
+          "description": "Return the newest output when truncating text output (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "name": "scene_add_group",
+      "raw_name": "scene.add_group",
+      "category": "scene",
+      "description": "Create a new empty group node",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Requested group name"
+        },
+        "parent": {
+          "type": "string",
+          "description": "Optional parent node name"
+        },
+        "parent_uuid": {
+          "type": "string",
+          "description": "Optional durable parent UUID; wins over parent"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_delete_node",
+      "raw_name": "scene.delete_node",
+      "category": "scene",
+      "description": "Delete a scene node, optionally keeping its children attached to the parent",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_duplicate_node",
+      "raw_name": "scene.duplicate_node",
+      "category": "scene",
+      "description": "Duplicate a scene node and its descendants",
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Node to duplicate"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over name"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_cancel",
+      "raw_name": "scene.export_cancel",
+      "category": "scene",
+      "description": "Request cancellation of the managed scene export",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_collision",
+      "raw_name": "scene.export_collision",
+      "category": "scene",
+      "description": "Export a collision node UUID to a voxel JSON/binary pair; caller approves replacing both files",
+      "required": [
+        "uuid",
+        "path"
+      ],
+      "properties": {
+        "uuid": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_colmap",
+      "raw_name": "scene.export_colmap",
+      "category": "scene",
+      "description": "Write the current scene camera and sparse point cloud transforms to COLMAP sparse files",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination COLMAP sparse directory"
+        },
+        "source_path": {
+          "type": "string",
+          "description": "Optional source COLMAP dataset or sparse directory; defaults to the loaded dataset path"
+        },
+        "format": {
+          "type": "string",
+          "description": "Output format: auto, binary, or text"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_html",
+      "raw_name": "scene.export_html",
+      "category": "scene",
+      "description": "Export scene nodes to a standalone HTML viewer and return when the file is written",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_ply",
+      "raw_name": "scene.export_ply",
+      "category": "scene",
+      "description": "Start an asynchronous export of one or more scene nodes to PLY",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_rad",
+      "raw_name": "scene.export_rad",
+      "category": "scene",
+      "description": "Export scene nodes to RAD and return when the file is written",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_sog",
+      "raw_name": "scene.export_sog",
+      "category": "scene",
+      "description": "Export scene nodes to SOG and return when the file is written",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_spz",
+      "raw_name": "scene.export_spz",
+      "category": "scene",
+      "description": "Export scene nodes to SPZ and return when the file is written",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_ssog",
+      "raw_name": "scene.export_ssog",
+      "category": "scene",
+      "description": "Export scene nodes to a PlayCanvas multi-LOD SSOG bundle or directory and return when published",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination .ssog file or directory (contains lod-meta.json)"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "node_ids": {
+          "type": "array",
+          "description": "Optional session-local node IDs"
+        },
+        "lod_levels": {
+          "type": "integer"
+        },
+        "lod_ratio": {
+          "type": "number"
+        },
+        "chunk_count_k": {
+          "type": "integer"
+        },
+        "chunk_extent": {
+          "type": "number"
+        },
+        "chunk_min_k": {
+          "type": "integer"
+        },
+        "kmeans_iterations": {
+          "type": "integer"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_status",
+      "raw_name": "scene.export_status",
+      "category": "scene",
+      "description": "Report the status of the managed scene export worker",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_usd",
+      "raw_name": "scene.export_usd",
+      "category": "scene",
+      "description": "Export scene nodes to USD and return when the file is written",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_export_usdz_nurec",
+      "raw_name": "scene.export_usdz_nurec",
+      "category": "scene",
+      "description": "Export one or more scene nodes to NuRec USDZ compatible with PLY_to_USD / Omniverse",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination .usdz file path"
+        },
+        "node": {
+          "type": "string",
+          "description": "Optional node name"
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Optional list of node names"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        },
+        "uuids": {
+          "type": "array",
+          "description": "Optional durable node UUIDs; win over nodes"
+        },
+        "sh_degree": {
+          "type": "integer",
+          "description": "Optional SH degree to keep in the export"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_generate_collision",
+      "raw_name": "scene.generate_collision",
+      "category": "scene",
+      "description": "Voxelize exactly one selected loaded splat into a new undoable collision node; observe collision.main",
+      "required": [],
+      "properties": {
+        "voxel_size": {
+          "type": "number"
+        },
+        "opacity": {
+          "type": "number"
+        },
+        "auto_resolution": {
+          "type": "boolean"
+        },
+        "cleanup": {
+          "type": "boolean"
+        },
+        "max_gaussian_area": {
+          "type": "number"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_get_selected_nodes",
+      "raw_name": "scene.get_selected_nodes",
+      "category": "scene",
+      "description": "Get the current shared node selection from the GUI scene",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_list_nodes",
+      "raw_name": "scene.list_nodes",
+      "category": "scene",
+      "description": "List scene nodes visible to the shared GUI scene",
+      "required": [],
+      "properties": {
+        "include_hidden": {
+          "type": "boolean",
+          "description": "Include hidden nodes (default: true)"
+        },
+        "include_auxiliary": {
+          "type": "boolean",
+          "description": "Include helper nodes like crop boxes, ellipsoids, cameras, and keyframes (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_load_checkpoint",
+      "raw_name": "scene.load_checkpoint",
+      "category": "scene",
+      "description": "Load a training checkpoint (.resume file)",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to checkpoint file"
+        }
+      },
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "scene_load_dataset",
+      "raw_name": "scene.load_dataset",
+      "category": "scene",
+      "description": "Load a COLMAP dataset or a synchronized COLMAP timestamp file for training/viewing",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to a COLMAP dataset directory or its frame_timestamps.json for synchronized import"
+        },
+        "images_folder": {
+          "type": "string",
+          "description": "Images subfolder (default: images)"
+        },
+        "output_path": {
+          "type": "string",
+          "description": "Optional output directory for project saves and exports (default: <dataset>/output)"
+        },
+        "min_track_length": {
+          "type": "integer",
+          "description": "Minimum COLMAP track length for sparse point import; 0 disables filtering"
+        },
+        "max_iterations": {
+          "type": "integer",
+          "description": "Maximum training iterations (default: 30000)"
+        },
+        "strategy": {
+          "type": "string",
+          "description": "Training strategy or 'default' to keep the built-in default",
+          "enum": [
+            "default",
+            "mcmc",
+            "mrnf",
+            "igs+"
+          ]
+        }
+      },
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "scene_load_ply",
+      "raw_name": "scene.load_ply",
+      "category": "scene",
+      "description": "Load a splat file for viewing, including SSOG (.ssog, lod-meta.json)",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to a splat file or SSOG directory"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_merge_group",
+      "raw_name": "scene.merge_group",
+      "category": "scene",
+      "description": "Merge the splat children of a group into a single splat node",
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Group node to merge"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable group UUID; wins over name"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_rename_node",
+      "raw_name": "scene.rename_node",
+      "category": "scene",
+      "description": "Rename a scene node",
+      "required": [
+        "new_name"
+      ],
+      "properties": {
+        "old_name": {
+          "type": "string",
+          "description": "Current node name"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over old_name"
+        },
+        "new_name": {
+          "type": "string",
+          "description": "New node name"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_reparent_node",
+      "raw_name": "scene.reparent_node",
+      "category": "scene",
+      "description": "Reparent a scene node under another node or move it to the root",
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Node to move"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over name"
+        },
+        "parent": {
+          "type": "string",
+          "description": "New parent node; omit or null for root"
+        },
+        "parent_uuid": {
+          "type": "string",
+          "description": "Durable parent UUID; wins over parent"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_save_ply",
+      "raw_name": "scene.save_ply",
+      "category": "scene",
+      "description": "Save current model as a PLY file",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to save PLY file"
+        },
+        "include_provenance": {
+          "type": "boolean",
+          "description": "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"
+        }
+      },
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "scene_select_node",
+      "raw_name": "scene.select_node",
+      "category": "scene",
+      "description": "Change the shared GUI node selection",
+      "required": [],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Node name to select"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over name"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection update mode (default: replace)",
+          "enum": [
+            "replace",
+            "add"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_set_node_locked",
+      "raw_name": "scene.set_node_locked",
+      "category": "scene",
+      "description": "Lock or unlock a scene node for editing",
+      "required": [
+        "locked"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Node name"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over name"
+        },
+        "locked": {
+          "type": "boolean",
+          "description": "Whether the node should be locked"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "scene_set_node_visibility",
+      "raw_name": "scene.set_node_visibility",
+      "category": "scene",
+      "description": "Show or hide a scene node using the same command path as the UI",
+      "required": [
+        "visible"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Node name"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Durable node UUID; wins over name"
+        },
+        "visible": {
+          "type": "boolean",
+          "description": "Whether the node should be visible"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_brush",
+      "raw_name": "selection.brush",
+      "category": "selection",
+      "description": "Select Gaussians near a screen point using a brush radius",
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "number",
+          "description": "X coordinate"
+        },
+        "y": {
+          "type": "number",
+          "description": "Y coordinate"
+        },
+        "radius": {
+          "type": "number",
+          "description": "Selection radius in pixels (default: 20)"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_by_description",
+      "raw_name": "selection.by_description",
+      "category": "selection",
+      "description": "Select Gaussians by natural language description using LLM vision",
+      "required": [
+        "description"
+      ],
+      "properties": {
+        "description": {
+          "type": "string",
+          "description": "Natural language description of what to select (e.g., 'the bicycle wheel')"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index for rendering (default: 0)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_clear",
+      "raw_name": "selection.clear",
+      "category": "selection",
+      "description": "Clear all selection",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_click",
+      "raw_name": "selection.click",
+      "category": "selection",
+      "description": "Alias for selection_brush",
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "number",
+          "description": "X coordinate"
+        },
+        "y": {
+          "type": "number",
+          "description": "Y coordinate"
+        },
+        "radius": {
+          "type": "number",
+          "description": "Selection radius in pixels (default: 20)"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_get",
+      "raw_name": "selection.get",
+      "category": "selection",
+      "description": "Get current selection (returns selected Gaussian indices)",
+      "required": [],
+      "properties": {
+        "max_indices": {
+          "type": "integer",
+          "description": "Maximum indices to return (default: 100000)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_lasso",
+      "raw_name": "selection.lasso",
+      "category": "selection",
+      "description": "Select Gaussians inside a screen-space lasso path",
+      "required": [
+        "points"
+      ],
+      "properties": {
+        "points": {
+          "type": "any"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_polygon",
+      "raw_name": "selection.polygon",
+      "category": "selection",
+      "description": "Select Gaussians inside a screen polygon",
+      "required": [
+        "points"
+      ],
+      "properties": {
+        "points": {
+          "type": "any"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_rect",
+      "raw_name": "selection.rect",
+      "category": "selection",
+      "description": "Select Gaussians inside a screen rectangle",
+      "required": [
+        "x0",
+        "y0",
+        "x1",
+        "y1"
+      ],
+      "properties": {
+        "x0": {
+          "type": "number",
+          "description": "Left edge X coordinate"
+        },
+        "y0": {
+          "type": "number",
+          "description": "Top edge Y coordinate"
+        },
+        "x1": {
+          "type": "number",
+          "description": "Right edge X coordinate"
+        },
+        "y1": {
+          "type": "number",
+          "description": "Bottom edge Y coordinate"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "selection_ring",
+      "raw_name": "selection.ring",
+      "category": "selection",
+      "description": "Select the front-most Gaussian under a screen point using ring-mode picking",
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "number",
+          "description": "X coordinate"
+        },
+        "y": {
+          "type": "number",
+          "description": "Y coordinate"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index (default: 0)"
+        },
+        "mode": {
+          "type": "string",
+          "description": "Selection mode (default: replace)",
+          "enum": [
+            "replace",
+            "add",
+            "remove",
+            "intersect"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "sequencer_add_keyframe",
+      "raw_name": "sequencer.add_keyframe",
+      "category": "sequencer",
+      "description": "Add a keyframe at the current viewport camera, optionally setting the camera first",
+      "required": [],
+      "properties": {
+        "time": {
+          "type": "number",
+          "description": "Keyframe time in seconds; defaults to the playhead. Times past the clip duration extend it, which scrubbing cannot reach."
+        },
+        "eye": {
+          "type": "array"
+        },
+        "target": {
+          "type": "array"
+        },
+        "up": {
+          "type": "array"
+        },
+        "fov_degrees": {
+          "type": "number",
+          "description": "Optional camera FOV override"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel before operating (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_clear",
+      "raw_name": "sequencer.clear",
+      "category": "sequencer",
+      "description": "Clear all sequencer keyframes",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_delete_keyframe",
+      "raw_name": "sequencer.delete_keyframe",
+      "category": "sequencer",
+      "description": "Delete a keyframe from the shared sequencer timeline",
+      "required": [
+        "keyframe_id"
+      ],
+      "properties": {
+        "keyframe_id": {
+          "type": "integer",
+          "description": "Stable keyframe id"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_get",
+      "raw_name": "sequencer.get",
+      "category": "sequencer",
+      "description": "Inspect sequencer visibility, selected keyframe, and stable keyframe IDs",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_go_to_keyframe",
+      "raw_name": "sequencer.go_to_keyframe",
+      "category": "sequencer",
+      "description": "Move the viewport camera to a sequencer keyframe",
+      "required": [
+        "keyframe_id"
+      ],
+      "properties": {
+        "keyframe_id": {
+          "type": "integer",
+          "description": "Stable keyframe id"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel before operating (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_load_path",
+      "raw_name": "sequencer.load_path",
+      "category": "sequencer",
+      "description": "Load the sequencer camera path from JSON",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Source JSON path"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel before operating (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_load_ply_sequence",
+      "raw_name": "sequencer.load_ply_sequence",
+      "category": "sequencer",
+      "description": "Load an ordered PLY frame sequence from a directory for streaming playback",
+      "required": [
+        "directory"
+      ],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "description": "Directory containing ordered .ply frames"
+        },
+        "fps": {
+          "type": "number",
+          "description": "Playback frame rate (1-240, default 24)"
+        },
+        "append": {
+          "type": "boolean",
+          "description": "Add an independent source to the existing primary PLY sequence (default: false)"
+        },
+        "numbered_order": {
+          "type": "boolean",
+          "description": "Compare ASCII digit runs in filenames by value, breaking ties by filename order (default: true)"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_play_pause",
+      "raw_name": "sequencer.play_pause",
+      "category": "sequencer",
+      "description": "Toggle sequencer playback",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_reveal_get",
+      "raw_name": "sequencer.reveal_get",
+      "category": "sequencer",
+      "description": "Read the live sequencer reveal clip",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_reveal_remove",
+      "raw_name": "sequencer.reveal_remove",
+      "category": "sequencer",
+      "description": "Remove the live sequencer reveal clip",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_reveal_set",
+      "raw_name": "sequencer.reveal_set",
+      "category": "sequencer",
+      "description": "Set the live sequencer reveal clip",
+      "required": [
+        "start",
+        "end",
+        "softness",
+        "effect"
+      ],
+      "properties": {
+        "start": {
+          "type": "number"
+        },
+        "end": {
+          "type": "number"
+        },
+        "softness": {
+          "type": "number"
+        },
+        "effect": {
+          "type": "integer"
+        },
+        "shader_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_save_path",
+      "raw_name": "sequencer.save_path",
+      "category": "sequencer",
+      "description": "Save the sequencer camera path to JSON",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Destination JSON path"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_scrub",
+      "raw_name": "sequencer.scrub",
+      "category": "sequencer",
+      "description": "Move the sequencer playhead to a time (seconds) or PLY-sequence frame index, optionally updating the viewport camera. PLY seeks are asynchronous: success is false and pending is true until the requested frame is displayed. Poll sequencer.get ply_player.on_target and requested_frame_failed for completion",
+      "required": [],
+      "properties": {
+        "time": {
+          "type": "number",
+          "description": "Playhead time in seconds"
+        },
+        "frame": {
+          "type": "integer",
+          "description": "PLY-sequence frame index (overrides time)"
+        },
+        "update_camera": {
+          "type": "boolean",
+          "description": "Apply the interpolated camera pose to the viewport (default: false)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_select_keyframe",
+      "raw_name": "sequencer.select_keyframe",
+      "category": "sequencer",
+      "description": "Select a keyframe in the shared sequencer timeline",
+      "required": [
+        "keyframe_id"
+      ],
+      "properties": {
+        "keyframe_id": {
+          "type": "integer",
+          "description": "Stable keyframe id"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel before operating (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_set_easing",
+      "raw_name": "sequencer.set_easing",
+      "category": "sequencer",
+      "description": "Set the easing mode for a keyframe",
+      "required": [
+        "keyframe_id",
+        "easing"
+      ],
+      "properties": {
+        "keyframe_id": {
+          "type": "integer",
+          "description": "Stable keyframe id"
+        },
+        "easing": {
+          "type": "integer",
+          "description": "Easing mode as integer or name",
+          "enum": [
+            "linear",
+            "ease_in",
+            "ease_out",
+            "ease_in_out"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_set_playback_speed",
+      "raw_name": "sequencer.set_playback_speed",
+      "category": "sequencer",
+      "description": "Set the sequencer playback speed multiplier",
+      "required": [
+        "speed"
+      ],
+      "properties": {
+        "speed": {
+          "type": "number",
+          "description": "Playback speed multiplier"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_set_ply_source_playback",
+      "raw_name": "sequencer.set_ply_source_playback",
+      "category": "sequencer",
+      "description": "Seek or pause/resume an individual PLY source by scene UUID",
+      "required": [
+        "uuid"
+      ],
+      "properties": {
+        "uuid": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "integer"
+        },
+        "playing": {
+          "type": "boolean"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "sequencer_update_keyframe",
+      "raw_name": "sequencer.update_keyframe",
+      "category": "sequencer",
+      "description": "Update the selected keyframe, optionally selecting it and/or setting the viewport camera first",
+      "required": [],
+      "properties": {
+        "keyframe_id": {
+          "type": "integer",
+          "description": "Stable keyframe id to select before updating"
+        },
+        "eye": {
+          "type": "array"
+        },
+        "target": {
+          "type": "array"
+        },
+        "up": {
+          "type": "array"
+        },
+        "fov_degrees": {
+          "type": "number",
+          "description": "Optional camera FOV override"
+        },
+        "show_sequencer": {
+          "type": "boolean",
+          "description": "Show the sequencer panel before operating (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_sequencer_tools.cpp"
+    },
+    {
+      "name": "session_pause",
+      "raw_name": "session.pause",
+      "category": "training",
+      "description": "Pause training in the current runtime",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "session_request_stop",
+      "raw_name": "session.request_stop",
+      "category": "training",
+      "description": "Stop training in the current runtime",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "session_resume",
+      "raw_name": "session.resume",
+      "category": "training",
+      "description": "Resume training in the current runtime",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "shader_bind",
+      "raw_name": "shader.bind",
+      "category": "shader",
+      "description": "Bind a shader to a target; acceptance does not imply display",
+      "required": [
+        "shader_id",
+        "target"
+      ],
+      "properties": {
+        "shader_id": {
+          "type": "string"
+        },
+        "target": {
+          "type": "object"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_get",
+      "raw_name": "shader.get",
+      "category": "shader",
+      "description": "Read a shader asset and its current status",
+      "required": [
+        "shader_id"
+      ],
+      "properties": {
+        "shader_id": {
+          "type": "string"
+        },
+        "include_source": {
+          "type": "boolean"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_list",
+      "raw_name": "shader.list",
+      "category": "shader",
+      "description": "List shader assets and bindings",
+      "required": [],
+      "properties": {},
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_remove",
+      "raw_name": "shader.remove",
+      "category": "shader",
+      "description": "Remove an unbound shader asset",
+      "required": [
+        "shader_id"
+      ],
+      "properties": {
+        "shader_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_set_param",
+      "raw_name": "shader.set_param",
+      "category": "shader",
+      "description": "Update a reflected parameter without linking",
+      "required": [
+        "shader_id",
+        "name",
+        "value"
+      ],
+      "properties": {
+        "shader_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "expected_revision": {
+          "type": "integer"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_set_source",
+      "raw_name": "shader.set_source",
+      "category": "shader",
+      "description": "Create or update shader source; linking follows draw demand",
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "shader_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "type": "integer"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "shader_unbind",
+      "raw_name": "shader.unbind",
+      "category": "shader",
+      "description": "Remove a shader binding",
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "type": "object"
+        },
+        "shader_id": {
+          "type": "string"
+        }
+      },
+      "source_file": "src/visualizer/shaders/shader_api.cpp"
+    },
+    {
+      "name": "training_ask_advisor",
+      "raw_name": "training.ask_advisor",
+      "category": "training",
+      "description": "Ask an LLM for training advice based on current state and render",
+      "required": [],
+      "properties": {
+        "problem": {
+          "type": "string",
+          "description": "Description of the problem or question"
+        },
+        "include_render": {
+          "type": "boolean",
+          "description": "Include current render in request (default: true)"
+        },
+        "camera_index": {
+          "type": "integer",
+          "description": "Camera index for render (default: 0)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "training_get_last_error",
+      "raw_name": "training.get_last_error",
+      "category": "training",
+      "description": "Get the most recent training failure as a structured error envelope, or null if none. During an active run this may briefly differ from the legacy 'last_error' string surface.",
+      "required": [],
+      "properties": {},
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "training_get_loss_history",
+      "raw_name": "training.get_loss_history",
+      "category": "training",
+      "description": "Get training loss history",
+      "required": [],
+      "properties": {
+        "last_n": {
+          "type": "integer",
+          "description": "Return only last N points (default: all)"
+        }
+      },
+      "source_file": "src/mcp/mcp_tools.cpp"
+    },
+    {
+      "name": "training_get_state",
+      "raw_name": "training.get_state",
+      "category": "training",
+      "description": "Get current training state snapshot",
+      "required": [],
+      "properties": {},
+      "source_file": "src/mcp/mcp_tools.cpp"
+    },
+    {
+      "name": "training_list_operations",
+      "raw_name": "training.list_operations",
+      "category": "training",
+      "description": "List all available CommandCenter operations",
+      "required": [],
+      "properties": {},
+      "source_file": "src/mcp/mcp_tools.cpp"
+    },
+    {
+      "name": "training_params_get",
+      "raw_name": "training.params.get",
+      "category": "training",
+      "description": "Read the training parameters for the next run, with type, range, options and whether each is advanced or applies live",
+      "required": [],
+      "properties": {
+        "advanced_only": {
+          "type": "boolean"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "training_params_set",
+      "raw_name": "training.params.set",
+      "category": "training",
+      "description": "Set training parameters by id, e.g. {\"values\": {\"thin_structure_weight\": 1.0}}. Options are passed by name. Live-update parameters also change a running training",
+      "required": [
+        "values"
+      ],
+      "properties": {
+        "values": {
+          "type": "object"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "training_start",
+      "raw_name": "training.start",
+      "category": "training",
+      "description": "Start training in the current runtime",
+      "required": [],
+      "properties": {},
+      "source_file": "src/mcp/shared_scene_tools.cpp"
+    },
+    {
+      "name": "transform_detect_apriltags",
+      "raw_name": "transform.detect_apriltags",
+      "category": "transform",
+      "description": "Start an AprilTag detection job; read results with runtime.job_describe for apriltag.scan",
+      "required": [],
+      "properties": {
+        "family": {
+          "type": "string",
+          "description": "AprilTag family name (default: tag36h11)"
+        },
+        "min_views": {
+          "type": "integer",
+          "description": "Minimum number of camera views per tag (default: 2)"
+        },
+        "min_parallax_deg": {
+          "type": "number",
+          "description": "Minimum ray parallax angle in degrees (default: 1.5)"
+        },
+        "max_reprojection_error_px": {
+          "type": "number",
+          "description": "Maximum reprojection error in pixels (default: 3.0)"
+        },
+        "max_hamming": {
+          "type": "integer",
+          "description": "Maximum corrected bit errors (default: 1)"
+        },
+        "min_decision_margin": {
+          "type": "number",
+          "description": "Minimum detector decision margin (default: 25.0)"
+        },
+        "active_cameras_only": {
+          "type": "boolean",
+          "description": "Scan only training-enabled cameras (default: false)"
+        },
+        "max_image_width": {
+          "type": "integer",
+          "description": "Optional maximum decoded image width in pixels (default: 0)"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_get",
+      "raw_name": "transform.get",
+      "category": "transform",
+      "description": "Inspect local and world transforms for a node or the current shared node selection",
+      "required": [],
+      "properties": {
+        "node": {
+          "type": "string",
+          "description": "Optional node name; defaults to the current selected node(s)"
+        },
+        "uuid": {
+          "type": "string",
+          "description": "Optional durable node UUID; wins over node"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_rotate",
+      "raw_name": "transform.rotate",
+      "category": "transform",
+      "description": "Rotate a node or the current shared node selection by visualizer-world XYZ Euler deltas in radians",
+      "required": [
+        "value"
+      ],
+      "properties": {
+        "value": {
+          "type": "array"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_scale",
+      "raw_name": "transform.scale",
+      "category": "transform",
+      "description": "Scale a node or the current shared node selection by visualizer-world XYZ factors",
+      "required": [
+        "value"
+      ],
+      "properties": {
+        "value": {
+          "type": "array"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_scale_by_apriltags",
+      "raw_name": "transform.scale_by_apriltags",
+      "category": "transform",
+      "description": "Start an AprilTag scene calibration job; read results with runtime.job_describe for apriltag.scan",
+      "required": [
+        "constraints"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "description": "AprilTag family name (default: tag36h11)"
+        },
+        "min_views": {
+          "type": "integer",
+          "description": "Minimum number of camera views per tag (default: 2)"
+        },
+        "min_parallax_deg": {
+          "type": "number",
+          "description": "Minimum ray parallax angle in degrees (default: 1.5)"
+        },
+        "max_reprojection_error_px": {
+          "type": "number",
+          "description": "Maximum reprojection error in pixels (default: 3.0)"
+        },
+        "max_hamming": {
+          "type": "integer",
+          "description": "Maximum corrected bit errors (default: 1)"
+        },
+        "min_decision_margin": {
+          "type": "number",
+          "description": "Minimum detector decision margin (default: 25.0)"
+        },
+        "active_cameras_only": {
+          "type": "boolean",
+          "description": "Scan only training-enabled cameras (default: false)"
+        },
+        "max_image_width": {
+          "type": "integer",
+          "description": "Optional maximum decoded image width in pixels (default: 0)"
+        },
+        "constraints": {
+          "type": "array",
+          "description": "Array of {tag_a, tag_b, distance} constraints in real-world units"
+        },
+        "inlier_relative_threshold": {
+          "type": "number",
+          "description": "RANSAC relative error threshold (default: 0.02)"
+        },
+        "inlier_absolute_threshold": {
+          "type": "number",
+          "description": "Optional RANSAC absolute error floor (default: 0.0)"
+        },
+        "min_inliers": {
+          "type": "integer",
+          "description": "Minimum required inlier constraints (default: 1)"
+        },
+        "min_inlier_ratio": {
+          "type": "number",
+          "description": "Minimum required inlier ratio (default: 0.5)"
+        },
+        "manifest_path": {
+          "type": "string",
+          "description": "Optional output file path for calibration manifest JSON"
+        },
+        "apply_to_scene": {
+          "type": "boolean",
+          "description": "Apply computed scale transform to scene nodes (default: true)"
+        },
+        "targets": {
+          "type": "array",
+          "description": "Explicit partial targets; omitted targets scale the complete scene"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_set",
+      "raw_name": "transform.set",
+      "category": "transform",
+      "description": "Set absolute visualizer-world transform components for a node or the current shared node selection",
+      "required": [],
+      "properties": {
+        "rotation": {
+          "type": "array"
+        },
+        "translation": {
+          "type": "array"
+        },
+        "scale": {
+          "type": "array"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "transform_translate",
+      "raw_name": "transform.translate",
+      "category": "transform",
+      "description": "Translate a node or the current shared node selection in visualizer-world coordinates",
+      "required": [
+        "value"
+      ],
+      "properties": {
+        "value": {
+          "type": "array"
+        }
+      },
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "name": "ui_menu_describe",
+      "raw_name": "ui.menu.describe",
+      "category": "ui",
+      "description": "Describe one top-level menu, including its nested item tree and flat action list",
+      "required": [
+        "menu_id"
+      ],
+      "properties": {
+        "menu_id": {
+          "type": "string",
+          "description": "Registered top-level menu id"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_menu_invoke",
+      "raw_name": "ui.menu.invoke",
+      "category": "ui",
+      "description": "Invoke one menu action by action index, callback index, operator id, or label path",
+      "required": [
+        "menu_id"
+      ],
+      "properties": {
+        "menu_id": {
+          "type": "string",
+          "description": "Registered top-level menu id"
+        },
+        "action_index": {
+          "type": "integer",
+          "description": "Deterministic action index from ui_menu_describe"
+        },
+        "callback_index": {
+          "type": "integer",
+          "description": "Callback index from ui_menu_describe for callback-backed items"
+        },
+        "operator_id": {
+          "type": "string",
+          "description": "Operator id present in this menu"
+        },
+        "path": {
+          "type": "array",
+          "description": "Full raw or display label path, for example ['View', 'Theme', 'Nord']"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_menu_list",
+      "raw_name": "ui.menu.list",
+      "category": "ui",
+      "description": "List menu-bar menus and optionally include their full item trees and actionable entries",
+      "required": [],
+      "properties": {
+        "include_items": {
+          "type": "boolean",
+          "description": "Include full menu item trees and flat action lists (default: false)"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_modal_get",
+      "raw_name": "ui.modal.get",
+      "category": "ui",
+      "description": "Inspect the currently shown confirm/input modal overlay, including button labels and queued dialogs behind it",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_modal_press",
+      "raw_name": "ui.modal.press",
+      "category": "ui",
+      "description": "Press an enabled button on the currently shown modal overlay by label, running the same result path as a real click",
+      "required": [
+        "label"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "Exact button label to press"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_operator_activate",
+      "raw_name": "ui.operator.activate",
+      "category": "ui",
+      "description": "Set the editor's active operator and optional gizmo type",
+      "required": [
+        "operator_id"
+      ],
+      "properties": {
+        "operator_id": {
+          "type": "string",
+          "description": "Operator id to mark active in the editor UI"
+        },
+        "gizmo_type": {
+          "type": "string",
+          "description": "Optional gizmo type to associate with the active operator"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_operator_clear_active",
+      "raw_name": "ui.operator.clear_active",
+      "category": "ui",
+      "description": "Clear the editor's active operator and gizmo state",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_panel_describe",
+      "raw_name": "ui.panel.describe",
+      "category": "ui",
+      "description": "Describe a registered UI panel",
+      "required": [
+        "panel_id"
+      ],
+      "properties": {
+        "panel_id": {
+          "type": "string",
+          "description": "Registered panel id"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_panel_list",
+      "raw_name": "ui.panel.list",
+      "category": "ui",
+      "description": "List registered UI panels across all panel spaces",
+      "required": [],
+      "properties": {},
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_panel_update",
+      "raw_name": "ui.panel.update",
+      "category": "ui",
+      "description": "Update a panel's enabled state or layout metadata",
+      "required": [
+        "panel_id"
+      ],
+      "properties": {
+        "panel_id": {
+          "type": "string",
+          "description": "Registered panel id"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable or disable the panel"
+        },
+        "label": {
+          "type": "string",
+          "description": "Override the display label"
+        },
+        "order": {
+          "type": "integer",
+          "description": "Change the panel sort order"
+        },
+        "space": {
+          "type": "string",
+          "description": "Move the panel to a different panel space",
+          "enum": [
+            "side_panel",
+            "floating",
+            "viewport_overlay",
+            "main_panel_tab",
+            "scene_header",
+            "status_bar"
+          ]
+        },
+        "parent_id": {
+          "type": "string",
+          "description": "Set or clear the parent panel id (use empty string to clear)"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_tool_clear_active",
+      "raw_name": "ui.tool.clear_active",
+      "category": "ui",
+      "description": "Clear the active built-in tool by switching the editor toolbar to none",
+      "required": [],
+      "properties": {
+        "clear_submode": {
+          "type": "boolean",
+          "description": "Also clear the tracked active submode (default: false)"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_tool_describe",
+      "raw_name": "ui.tool.describe",
+      "category": "ui",
+      "description": "Describe one interactive UI tool",
+      "required": [
+        "tool_id"
+      ],
+      "properties": {
+        "tool_id": {
+          "type": "string",
+          "description": "Registered UI tool id, for example 'builtin.select'"
+        },
+        "include_poll": {
+          "type": "boolean",
+          "description": "Include current poll/availability state (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_tool_invoke",
+      "raw_name": "ui.tool.invoke",
+      "category": "ui",
+      "description": "Invoke a registered interactive UI tool, typically activating it in the editor",
+      "required": [
+        "tool_id"
+      ],
+      "properties": {
+        "tool_id": {
+          "type": "string",
+          "description": "Registered UI tool id, for example 'builtin.select'"
+        },
+        "submode_id": {
+          "type": "string",
+          "description": "Optional selection submode to apply before invoking, for example 'rectangle'"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_tool_list",
+      "raw_name": "ui.tool.list",
+      "category": "ui",
+      "description": "List interactive UI tools, including active state and selection submode",
+      "required": [],
+      "properties": {
+        "include_poll": {
+          "type": "boolean",
+          "description": "Include current poll/availability state (default: true)"
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "name": "ui_tool_set_submode",
+      "raw_name": "ui.tool.set_submode",
+      "category": "ui",
+      "description": "Set the active selection submode tracked by the editor and unified tool registry",
+      "required": [
+        "submode_id"
+      ],
+      "properties": {
+        "submode_id": {
+          "type": "string",
+          "description": "Selection submode id",
+          "enum": [
+            "centers",
+            "rectangle",
+            "polygon",
+            "lasso",
+            "rings",
+            "box",
+            "sphere",
+            "color"
+          ]
+        }
+      },
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    }
+  ],
+  "resources": [
+    {
+      "uri": "lichtfeld://editor/code",
+      "is_prefix": false,
+      "name": "Editor Code",
+      "description": "Current contents of the integrated Python editor",
+      "mime_type": "text/x-python",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://editor/output",
+      "is_prefix": false,
+      "name": "Editor Output",
+      "description": "Captured output from the integrated Python editor console",
+      "mime_type": "text/plain",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://editor/state",
+      "is_prefix": false,
+      "name": "Editor State",
+      "description": "Current state of the integrated Python editor and console",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://gaussians/stats",
+      "is_prefix": false,
+      "name": "Gaussian Statistics",
+      "description": "Statistics about the current GUI scene Gaussian model",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://history/stack",
+      "is_prefix": false,
+      "name": "History Stack",
+      "description": "Full undo and redo stacks for the shared GUI history service",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://history/state",
+      "is_prefix": false,
+      "name": "History State",
+      "description": "Current undo/redo state for the shared GUI history service",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://operators/modal_state",
+      "is_prefix": false,
+      "name": "Operator Modal State",
+      "description": "Current modal operator state",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://operators/registry",
+      "is_prefix": false,
+      "name": "Operator Registry",
+      "description": "Registered GUI operators with flags, schemas, and poll status",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_operator_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://render/",
+      "is_prefix": true,
+      "name": "lichtfeld://render/",
+      "description": "Dynamic resource prefix lichtfeld://render/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://render/camera/",
+      "is_prefix": true,
+      "name": "lichtfeld://render/camera/",
+      "description": "Dynamic resource prefix lichtfeld://render/camera/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://render/current",
+      "is_prefix": false,
+      "name": "Current Render",
+      "description": "Base64-encoded PNG capture of the live viewport region only; excludes panels, toolbars, and other window UI",
+      "mime_type": "image/png",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://render/window",
+      "is_prefix": false,
+      "name": "Current Window",
+      "description": "Base64-encoded PNG capture of the full composited app window, including the live viewport, panels, toolbars, and GUI overlays",
+      "mime_type": "image/png",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/catalog",
+      "is_prefix": false,
+      "name": "Runtime Catalog",
+      "description": "Discoverable runtime jobs, event types, and resource URIs",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/events",
+      "is_prefix": false,
+      "name": "Runtime Events",
+      "description": "Recent retained runtime events",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/events/",
+      "is_prefix": true,
+      "name": "lichtfeld://runtime/events/",
+      "description": "Dynamic resource prefix lichtfeld://runtime/events/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/jobs",
+      "is_prefix": false,
+      "name": "Runtime Jobs",
+      "description": "Normalized runtime jobs without large output snapshots",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/jobs/",
+      "is_prefix": true,
+      "name": "lichtfeld://runtime/jobs/",
+      "description": "Dynamic resource prefix lichtfeld://runtime/jobs/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://runtime/state",
+      "is_prefix": false,
+      "name": "Runtime State",
+      "description": "Normalized runtime job summary plus retained runtime event count",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_runtime_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://scene/nodes",
+      "is_prefix": false,
+      "name": "Scene Nodes",
+      "description": "All nodes from the shared GUI scene",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://scene/selected_nodes",
+      "is_prefix": false,
+      "name": "Selected Scene Nodes",
+      "description": "Currently selected nodes from the shared GUI scene",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://scene/state",
+      "is_prefix": false,
+      "name": "Training State",
+      "description": "Current training state snapshot (iteration, loss, gaussians)",
+      "mime_type": "application/json",
+      "source_file": "src/mcp/mcp_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://selection/current",
+      "is_prefix": false,
+      "name": "Current Selection",
+      "description": "Current Gaussian selection from the shared GUI scene",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_gui_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://shaders/assets/",
+      "is_prefix": true,
+      "name": "lichtfeld://shaders/assets/",
+      "description": "Dynamic resource prefix lichtfeld://shaders/assets/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_shader_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://shaders/catalog",
+      "is_prefix": false,
+      "name": "Shaders catalog",
+      "description": "Copied shader service observation",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_shader_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://shaders/state",
+      "is_prefix": false,
+      "name": "Shaders state",
+      "description": "Copied shader service observation",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_shader_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://training/loss_curve",
+      "is_prefix": false,
+      "name": "Loss Curve",
+      "description": "Training loss history",
+      "mime_type": "application/json",
+      "source_file": "src/mcp/mcp_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/menus",
+      "is_prefix": false,
+      "name": "UI Menus",
+      "description": "Top-level menus, nested item trees, and flat action lists",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/menus/",
+      "is_prefix": true,
+      "name": "lichtfeld://ui/menus/",
+      "description": "Dynamic resource prefix lichtfeld://ui/menus/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/panels",
+      "is_prefix": false,
+      "name": "UI Panels",
+      "description": "Registered UI panels across all spaces",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/panels/",
+      "is_prefix": true,
+      "name": "lichtfeld://ui/panels/",
+      "description": "Dynamic resource prefix lichtfeld://ui/panels/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/state",
+      "is_prefix": false,
+      "name": "UI State",
+      "description": "Current active tool, operator, gizmo, and panel counts",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/tools",
+      "is_prefix": false,
+      "name": "UI Tools",
+      "description": "Interactive UI tools with active state and availability",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    },
+    {
+      "uri": "lichtfeld://ui/tools/",
+      "is_prefix": true,
+      "name": "lichtfeld://ui/tools/",
+      "description": "Dynamic resource prefix lichtfeld://ui/tools/*",
+      "mime_type": "application/json",
+      "source_file": "src/app/mcp_ui_registry_tools.cpp"
+    }
+  ]
+}

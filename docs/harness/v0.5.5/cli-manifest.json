@@ -1,0 +1,4035 @@
+{
+  "version": "0.5.5",
+  "tag": "v0.5.5",
+  "binary_names": [
+    "LichtFeld-Studio",
+    "lichtfeld-studio"
+  ],
+  "environment_variables": [
+    {
+      "name": "LFS_LOG_LEVEL",
+      "description": "Set log level (trace, debug, info, perf, warn, error, critical, off)"
+    }
+  ],
+  "top_level_flags": [
+    {
+      "long": "--help",
+      "short": [
+        "-h"
+      ],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Display help menu"
+    },
+    {
+      "long": "--version",
+      "short": [
+        "-V"
+      ],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Display version information"
+    },
+    {
+      "long": "--view",
+      "short": [
+        "-v"
+      ],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "MODE SELECTION",
+      "description": "View file(s). Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all."
+    },
+    {
+      "long": "--resume",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "checkpoint",
+      "group": "MODE SELECTION",
+      "description": "Resume training from a .resume checkpoint or .licht project"
+    },
+    {
+      "long": "--render-camera-path",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "MODE SELECTION",
+      "description": "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options."
+    },
+    {
+      "long": "--slam",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training"
+    },
+    {
+      "long": "--slam-fps",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "fps",
+      "group": "MODE SELECTION",
+      "description": "SLAM processing frame rate in Hz (1..60, default 30)"
+    },
+    {
+      "long": "--slam-no-dense",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)"
+    },
+    {
+      "long": "--slam-packed-fisheye",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "layout",
+      "group": "MODE SELECTION",
+      "description": "Treat input video as packed dual circular fisheye ('side-by-side' or 'top-bottom') during --slam",
+      "choices": [
+        "side-by-side",
+        "top-bottom"
+      ]
+    },
+    {
+      "long": "--slam-reverse-packed-lenses",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Swap front/back lens order for --slam-packed-fisheye"
+    },
+    {
+      "long": "--slam-equirectangular",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Treat input video as 360 equirectangular panorama during --slam (even without spherical container metadata)"
+    },
+    {
+      "long": "--slam-color",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "transform",
+      "group": "MODE SELECTION",
+      "description": "Input color conversion for --slam: auto, original (default), hdr_to_sdr, builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log), or the path of a 3D .cube LUT"
+    },
+    {
+      "long": "--slam-calibration",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "MODE SELECTION",
+      "description": "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)"
+    },
+    {
+      "long": "--slam-floorplan",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "MODE SELECTION",
+      "description": "Optional 2D floorplan PNG for metric localization during --slam"
+    },
+    {
+      "long": "--slam-floorplan-resolution",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "m/px",
+      "group": "MODE SELECTION",
+      "description": "Floorplan resolution in meters per pixel (default 0.01)"
+    },
+    {
+      "long": "--slam-frame-select",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MODE SELECTION",
+      "description": "Enable sharp-only"
+    },
+    {
+      "long": "--slam-min-sharpness",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "ratio",
+      "group": "MODE SELECTION",
+      "description": "Minimum sharpness ratio vs median (0.0..1.5, default 0.80) for --slam-frame-select"
+    },
+    {
+      "long": "--slam-max-overlap",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "pct",
+      "group": "MODE SELECTION",
+      "description": "Maximum spatial-angular overlap % (0..100, default 70) for --slam-frame-select"
+    },
+    {
+      "long": "--slam-max-frames",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "count",
+      "group": "MODE SELECTION",
+      "description": "Maximum proposed keyframes (0 = auto) for --slam-frame-select"
+    },
+    {
+      "long": "--slam-export-fps",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "fps",
+      "group": "MODE SELECTION",
+      "description": "Target extraction frame rate in fps (0.1..30, 0 = auto) for --slam-frame-select"
+    },
+    {
+      "long": "--data-path",
+      "short": [
+        "-d"
+      ],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "data_path",
+      "group": "TRAINING PATHS",
+      "description": "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)"
+    },
+    {
+      "long": "--temporal",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PATHS",
+      "description": "Train headless 4D splats from a capture manifest passed to --data-path."
+    },
+    {
+      "long": "--output-path",
+      "short": [
+        "-o"
+      ],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "output_path",
+      "group": "TRAINING PATHS",
+      "description": "Directory for the project file and --export files"
+    },
+    {
+      "long": "--output-name",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "output_name",
+      "group": "TRAINING PATHS",
+      "description": "Name of the project file and --export files (default project.licht and splat_ITER)"
+    },
+    {
+      "long": "--config",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "config_file",
+      "group": "TRAINING PATHS",
+      "description": "LichtFeldStudio config file (json)"
+    },
+    {
+      "long": "--init",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "TRAINING PATHS",
+      "description": "Initialize from a splat, point cloud or mesh file; a mesh must be in the dataset's coordinates and is converted to splats when training starts"
+    },
+    {
+      "long": "--add-splat",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "TRAINING PATHS",
+      "description": "Append trained splat file(s) to the training model before optimizer initialization"
+    },
+    {
+      "long": "--freeze",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": true,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PATHS",
+      "description": "Freeze the immediately preceding --add-splat rows from optimizer gradients and densification"
+    },
+    {
+      "long": "--freeze-lr-scale",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "scale",
+      "group": "TRAINING PATHS",
+      "description": "Learning-rate scale for frozen splats (0 = fully frozen, default; try 0.01-0.1 to let frozen splats absorb small appearance mismatch)"
+    },
+    {
+      "long": "--exclude-export",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PATHS",
+      "description": "Exclude frozen --add-splat rows from PLY exports"
+    },
+    {
+      "long": "--no-provenance",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PATHS",
+      "description": "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded"
+    },
+    {
+      "long": "--export",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "formats",
+      "group": "TRAINING PATHS",
+      "description": "Also export the final trained splat next to project.licht: comma-separated ply, sog, ssog, spz, usd, usda, usdc, html, rad",
+      "choices": [
+        "ply",
+        "sog",
+        "ssog",
+        "spz",
+        "usd",
+        "usda",
+        "usdc",
+        "html",
+        "rad"
+      ]
+    },
+    {
+      "long": "--import-cameras",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "TRAINING PATHS",
+      "description": "Import COLMAP cameras from sparse folder (no images required)"
+    },
+    {
+      "long": "--render-load",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Trained scene to render (.ply/.sog/.ssog/.spz or .resume checkpoint)"
+    },
+    {
+      "long": "--render-output",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Output video file (.mp4)"
+    },
+    {
+      "long": "--render-width",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "width",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Output width (default 1920)"
+    },
+    {
+      "long": "--render-height",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "height",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Output height (default 1080)"
+    },
+    {
+      "long": "--render-fps",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "fps",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Output framerate (default 30)"
+    },
+    {
+      "long": "--render-crf",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "crf",
+      "group": "RENDER PATH (used with --render-camera-path)",
+      "description": "Video quality, lower=better (default 18)"
+    },
+    {
+      "long": "--iter",
+      "short": [
+        "-i"
+      ],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "iterations",
+      "group": "TRAINING PARAMETERS",
+      "description": "Maximum number of training iterations; cannot be combined with --steps-scaler"
+    },
+    {
+      "long": "--strategy",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "strategy",
+      "group": "TRAINING PARAMETERS",
+      "description": "Optimization strategy: mcmc, mrnf, or igs+; legacy aliases: mnrf, lfs",
+      "choices": [
+        "mrnf",
+        "mcmc",
+        "igs+",
+        "mnrf",
+        "lfs"
+      ]
+    },
+    {
+      "long": "--sh-degree",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "sh_degree",
+      "group": "TRAINING PARAMETERS",
+      "description": "Spherical harmonics degree (0-3)"
+    },
+    {
+      "long": "--sh-degree-interval",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "sh_degree_interval",
+      "group": "TRAINING PARAMETERS",
+      "description": "Iterations between SH degree increases"
+    },
+    {
+      "long": "--morton-reorder-interval",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "morton_reorder_interval",
+      "group": "TRAINING PARAMETERS",
+      "description": "Reorder Gaussians by 3D Morton code every N iterations (0 disables)"
+    },
+    {
+      "long": "--max-cap",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "max_cap",
+      "group": "TRAINING PARAMETERS",
+      "description": "Maximum number of gaussians"
+    },
+    {
+      "long": "--min-opacity",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "min_opacity",
+      "group": "TRAINING PARAMETERS",
+      "description": "Minimum opacity for pruning"
+    },
+    {
+      "long": "--cropbox",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "x0,y0,z0,x1,y1,z1",
+      "group": "TRAINING PARAMETERS",
+      "description": "Train with a region of interest: an enabled crop box on the training model with that minimum and maximum corner in the dataset's coordinates, set up when a headless run starts a fresh model. --cropbox-rotation turns it, --cropbox-loss-weight 0 ignores every pixel outside it and --crop keeps only the splats inside it"
+    },
+    {
+      "long": "--cropbox-rotation",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "rx,ry,rz",
+      "group": "TRAINING PARAMETERS",
+      "description": "Turn the --cropbox box about its centre, keeping its size, by rx, ry and rz degrees about the dataset's X, Y and Z axes, the frame of the --cropbox corners: the rotation Rx(rx)*Ry(ry)*Rz(rz), turning the box about Z first, then Y, then X. Without it the box stays axis-aligned. The GUI transform panel shows the box in the viewer's axes, with Y and Z flipped, so its Rotation fields show the same turn as rx"
+    },
+    {
+      "long": "--crop",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "With an active crop box, removes every splat outside it when training completes and leaves them out of every export. Stopping keeps every splat so the run can resume"
+    },
+    {
+      "long": "--cropbox-lr-scale",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "scale",
+      "group": "TRAINING PARAMETERS",
+      "description": "Scales Adam steps and refinement signals for rejected splats; strategy noise, decay, and resets remain active"
+    },
+    {
+      "long": "--cropbox-loss-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Scales pixel losses for camera rays outside the active crop box"
+    },
+    {
+      "long": "--cropbox-growth-inside",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "share",
+      "group": "TRAINING PARAMETERS",
+      "description": "Share of new splats placed inside the active crop box"
+    },
+    {
+      "long": "--thin-structure-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Makes errors on thin lines such as cables and branches count more so they are not blurred away; 0 turns it off, 0.5 to 1 works well"
+    },
+    {
+      "long": "--late-lr-anneal",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "fraction",
+      "group": "TRAINING PARAMETERS",
+      "description": "After growth ends, color and opacity learning slows to this fraction of normal speed by the last iteration, so the model does not memorize single photos; 1 turns it off"
+    },
+    {
+      "long": "--gradient-loss-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "From iteration 2000, also matches edges and fine texture of the photos to keep the result sharp; 0 turns it off"
+    },
+    {
+      "long": "--densify-structure-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Gives thin lines such as cables and branches priority when new splats are added; 0 turns it off"
+    },
+    {
+      "long": "--color-variance-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables"
+    },
+    {
+      "long": "--color-variance-warmup-iters",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "iterations",
+      "group": "TRAINING PARAMETERS",
+      "description": "Completed training iterations before color variance starts"
+    },
+    {
+      "long": "--opacity-decay-rendered-only",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT"
+    },
+    {
+      "long": "--no-opacity-decay-rendered-only",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Disable: Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT"
+    },
+    {
+      "long": "--steps-scaler",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "steps_scaler",
+      "group": "TRAINING PARAMETERS",
+      "description": "Scale training step counts; cannot be combined with --iter"
+    },
+    {
+      "long": "--pose-opt",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Refine the training camera poses during training; the refined poses replace the cameras' own"
+    },
+    {
+      "long": "--no-calibration-correction",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Disable: Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo."
+    },
+    {
+      "long": "--no-error-map",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Disable: Weight MRNF refine signal by per-pixel SSIM error map"
+    },
+    {
+      "long": "--densify-error-map",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "densify_error_map",
+      "group": "TRAINING PARAMETERS",
+      "description": "Densification error map: full SSIM or contrast-structure only; values: ssim, ssim_cs",
+      "choices": [
+        "Ssim",
+        "SsimCs"
+      ],
+      "default": "ssimssim_cs"
+    },
+    {
+      "long": "--max-screen-share",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "max_screen_share",
+      "group": "TRAINING PARAMETERS",
+      "description": "Shrink splats that cover more than this share of the view; 0 or 1 disables"
+    },
+    {
+      "long": "--screen-share-penalty",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "screen_share_penalty",
+      "group": "TRAINING PARAMETERS",
+      "description": "Soft hinge weight on log-scale for splats over the screen-share cap"
+    },
+    {
+      "long": "--vis-opacity-entropy-reg",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)"
+    },
+    {
+      "long": "--sky-nullspace-reg",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)"
+    },
+    {
+      "long": "--depth-coherence-reg",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)"
+    },
+    {
+      "long": "--lidar-solid-field",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Enable LiDAR Solid Field (analytic TSDF, 4-class foreground/sky labels, planar gap bridging)"
+    },
+    {
+      "long": "--no-lidar-solid-field",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Enable LiDAR Solid Field (analytic TSDF, 4-class foreground/sky labels, planar gap bridging)"
+    },
+    {
+      "long": "--lidar-solid-opacity",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "weight",
+      "group": "TRAINING PARAMETERS",
+      "description": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)"
+    },
+    {
+      "long": "--no-edge-map",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Disable: Weight MRNF refine signal by Canny edge map on GT images"
+    },
+    {
+      "long": "--export-sky-shell",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Export the learned skysphere as a separate Gaussian shell"
+    },
+    {
+      "long": "--no-export-sky-shell",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "TRAINING PARAMETERS",
+      "description": "Disable: Export the learned skysphere as a separate Gaussian shell"
+    },
+    {
+      "long": "--bg-mode",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "mode",
+      "group": "TRAINING PARAMETERS",
+      "description": "Background mode; values: solidcolor, modulation, image, random, skysphere",
+      "choices": [
+        "SolidColor",
+        "Modulation",
+        "Image",
+        "Random",
+        "Skysphere"
+      ]
+    },
+    {
+      "long": "--bg-color",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "color",
+      "group": "TRAINING PARAMETERS",
+      "description": "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)"
+    },
+    {
+      "long": "--bg-image-path",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "TRAINING PARAMETERS",
+      "description": "Background image path (required when --bg-mode image)"
+    },
+    {
+      "long": "--random",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "INITIALIZATION",
+      "description": "Use random initialization instead of SfM"
+    },
+    {
+      "long": "--init-num-pts",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "init_num_pts",
+      "group": "INITIALIZATION",
+      "description": "Number of random points to initialize"
+    },
+    {
+      "long": "--init-extent",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "init_extent",
+      "group": "INITIALIZATION",
+      "description": "Extent of random point cloud"
+    },
+    {
+      "long": "--init-mesh-resolution",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "init_mesh_resolution",
+      "group": "INITIALIZATION",
+      "description": "Mesh2Splat raster resolution when the init file is a mesh; lowered automatically to fit the splat budget"
+    },
+    {
+      "long": "--noise-infill-mesh",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "noise_infill_mesh",
+      "group": "INITIALIZATION",
+      "description": "Closed mesh whose interior opaque noise Gaussians fill during training, re-coloured every step, so transparent surfaces become opaque (noise guided splatting); left out of exports"
+    },
+    {
+      "long": "--images",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "images",
+      "group": "DATASET OPTIONS",
+      "description": "Images folder name"
+    },
+    {
+      "long": "--test-every",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "test_every",
+      "group": "DATASET OPTIONS",
+      "description": "Use every Nth image as test"
+    },
+    {
+      "long": "--resize_factor",
+      "short": [
+        "-r"
+      ],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "resize_factor",
+      "group": "DATASET OPTIONS",
+      "description": "Resize resolution by factor: auto, 1, 2, 4, 8 (default: auto)",
+      "default": "auto1248",
+      "choices": [
+        "auto",
+        "1",
+        "2",
+        "4",
+        "8"
+      ]
+    },
+    {
+      "long": "--max-width",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "max_width",
+      "group": "DATASET OPTIONS",
+      "description": "Max width of images in px; 0 disables the cap (default: 3840)"
+    },
+    {
+      "long": "--min-track-length",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "min_track_length",
+      "group": "DATASET OPTIONS",
+      "description": "Minimum point track length for COLMAP sparse point import; 0 disables filtering"
+    },
+    {
+      "long": "--seed",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "seed",
+      "group": "DATASET OPTIONS",
+      "description": "Seed controlling training image shuffle order (non-negative integer, default: 42)"
+    },
+    {
+      "long": "--no-cpu-cache",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "DATASET OPTIONS",
+      "description": "Disable CPU memory caching (default: enabled)"
+    },
+    {
+      "long": "--use-16bit",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "DATASET OPTIONS",
+      "description": "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000 (default: 8-bit)"
+    },
+    {
+      "long": "--sharpen-amount",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "amount",
+      "group": "DATASET OPTIONS",
+      "description": "Sharpen training images once as they are loaded and cached, 0 to 5: 0 = off, 0.25-0.5 = subtle, 1 = strong. Only brightness is sharpened; evaluation and the GT view keep the original photos (default: 0)"
+    },
+    {
+      "long": "--sharpen-kernel",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "kernel",
+      "group": "DATASET OPTIONS",
+      "description": "Sharpening filter used when --sharpen-amount is above 0: usm = unsharp mask with --sharpen-radius; laplacian4 / laplacian8 = 3x3 kernel over the 4 or 8 neighbours, much stronger per amount (default: usm)",
+      "default": "usmlaplacian4laplacian8",
+      "choices": [
+        "usm",
+        "laplacian4",
+        "laplacian8"
+      ]
+    },
+    {
+      "long": "--sharpen-radius",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "px",
+      "group": "DATASET OPTIONS",
+      "description": "Unsharp mask blur radius (Gaussian sigma) in pixels of the resized training image, 0.3 to 10: small values sharpen fine detail, large values broader edges; usm only (default: 1)"
+    },
+    {
+      "long": "--sharpen-threshold",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "threshold",
+      "group": "DATASET OPTIONS",
+      "description": "Leave brightness differences below this value (0 to 1) unsharpened so flat areas and noise stay untouched; 0.01-0.02 suits noisy photos (default: 0)"
+    },
+    {
+      "long": "--input-lut",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "lut",
+      "group": "DATASET OPTIONS",
+      "description": "Convert the colors of all dataset images, evaluation and the GT view included, as they are loaded: builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log) for Log footage, or the path of a 3D .cube LUT"
+    },
+    {
+      "long": "--undistort",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "DATASET OPTIONS",
+      "description": "Remove lens distortion before training: each image and its mask, depth and normal map are resampled once from full resolution into a distortion-free pinhole camera, which training then uses. Alternative to --gut for distorted or non-pinhole cameras"
+    },
+    {
+      "long": "--centralize",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "mode",
+      "group": "DATASET OPTIONS",
+      "description": "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
+      "default": "offoffby_pointcloudby_pointcloudby_camerasby_cameras",
+      "choices": [
+        "off",
+        "by_pointcloud",
+        "by_cameras"
+      ]
+    },
+    {
+      "long": "--mask-mode",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "mask_mode",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Attention mask behavior during training; values: none, segment, ignore, segment_and_ignore, alpha_consistent",
+      "choices": [
+        "None",
+        "Segment",
+        "Ignore",
+        "SegmentAndIgnore",
+        "AlphaConsistent"
+      ],
+      "default": "nonesegmentignoresegment_and_ignorealpha_consistent"
+    },
+    {
+      "long": "--invert-masks",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Swap object and background in masks"
+    },
+    {
+      "long": "--no-alpha-as-mask",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Disable: Use alpha channel from RGBA images as mask source"
+    },
+    {
+      "long": "--camera-mask",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "[camera:]file",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Apply one static outline mask FILE to every image of CAMERA (camera subfolder, or COLMAP camera ID for flat datasets; omit CAMERA for all images), combined additively (pixel-wise min) with per-frame masks. Repeat per camera or to stack masks; --camera-mask=none clears remembered camera masks"
+    },
+    {
+      "long": "--use-depth-loss",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Use dataset depth maps for depth supervision"
+    },
+    {
+      "long": "--depth-loss-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "depth_loss_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Weight for depth supervision"
+    },
+    {
+      "long": "--depth-loss-mode",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "depth_loss_mode",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Depth prior convention: ssi (auto-detect), ssi-disparity, ssi-depth, or metric",
+      "choices": [
+        "ssi",
+        "ssi-disparity",
+        "ssi-depth",
+        "metric"
+      ]
+    },
+    {
+      "long": "--no-depth-auto-generate",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Disable: Generate missing or size-mismatched depth maps with DA3 from the full-resolution images/ folder"
+    },
+    {
+      "long": "--surface-depth",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Evaluate per-fragment surface depth instead of Gaussian center depth (exact ray density in GUT, first-order conjugate plane in FastGS)"
+    },
+    {
+      "long": "--no-surface-depth",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Disable: Evaluate per-fragment surface depth instead of Gaussian center depth (exact ray density in GUT, first-order conjugate plane in FastGS)"
+    },
+    {
+      "long": "--lidar-depth-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "lidar_depth_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)"
+    },
+    {
+      "long": "--lidar-depth-late-floor",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "lidar_depth_late_floor",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)"
+    },
+    {
+      "long": "--use-normal-loss",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Use dataset normal maps for normal supervision"
+    },
+    {
+      "long": "--no-normal-auto-generate",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Disable: Generate missing or size-mismatched maps with DA3 from the full-resolution images/ folder so they work at every training resolution"
+    },
+    {
+      "long": "--normal-loss-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_loss_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Weight for prior normal supervision"
+    },
+    {
+      "long": "--normal-prior-depth-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_prior_depth_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)"
+    },
+    {
+      "long": "--normal-consistency-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_consistency_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Weight for depth-normal consistency"
+    },
+    {
+      "long": "--normal-flatten-weight",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_flatten_weight",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Min-axis scale flattening weight while normal supervision is active"
+    },
+    {
+      "long": "--normal-start-fraction",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_start_fraction",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Fraction of total iterations at which normal supervision starts"
+    },
+    {
+      "long": "--normal-end-fraction",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "normal_end_fraction",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end"
+    },
+    {
+      "long": "--normal-loss-space",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "normal_loss_space",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world",
+      "choices": [
+        "Auto",
+        "Camera (OpenCV)",
+        "Camera (OpenGL)",
+        "World"
+      ]
+    },
+    {
+      "long": "--profile",
+      "short": [],
+      "aliases": [
+        "--training-profile"
+      ],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "profile",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Training preset profile: sfm or lidar (aliases: default, standard, lidar-flat, tersus)",
+      "choices": [
+        "sfm",
+        "lidar",
+        "default",
+        "standard",
+        "lidar-flat",
+        "tersus"
+      ]
+    },
+    {
+      "long": "--flat-init",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Initialize Gaussians as flat surfels aligned to point-cloud surface normals"
+    },
+    {
+      "long": "--flat-init-ratio",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "flat_init_ratio",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Initial normal-to-tangent scale ratio (s_min / s_tan) when flat initialization is enabled"
+    },
+    {
+      "long": "--flat-init-tangent-scale",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "flat_init_tangent_scale",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Multiplier on local kNN tangent scale during flat surfel initialization"
+    },
+    {
+      "long": "--max-flatness-ratio",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "max_flatness_ratio",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Upper bound on s_min / s_mid enforced during training to keep Gaussians flat (0 disables)"
+    },
+    {
+      "long": "--max-elongation-ratio",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "max_elongation_ratio",
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Upper bound on s_max / s_mid enforced during training (<= 1 disables; MRNF also softly pulls s_max above 1 + 0.5*(R-1))"
+    },
+    {
+      "long": "--use-lidar-priors",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "MASK / DEPTH / NORMAL OPTIONS",
+      "description": "Project the seed LiDAR surfel cloud on GPU into each camera for metric depth and normal supervision"
+    },
+    {
+      "long": "--popspa-target-count",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "popspa_target_count",
+      "group": "SPARSITY OPTIMIZATION",
+      "description": "Exact final Gaussian count."
+    },
+    {
+      "long": "--enable-sparsity",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "SPARSITY OPTIMIZATION",
+      "description": "Run POPSpa sparsification after training"
+    },
+    {
+      "long": "--enable-mip",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Enable mip filtering (anti-aliasing)"
+    },
+    {
+      "long": "--bilateral-grid",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Enable bilateral grid color correction"
+    },
+    {
+      "long": "--exposure-correction",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Combine a per-photo exposure/white-balance model with a local residual grid"
+    },
+    {
+      "long": "--no-exposure-correction",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Disable: Combine a per-photo exposure/white-balance model with a local residual grid"
+    },
+    {
+      "long": "--ppisp-holdout-appearance",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "ppisp_holdout_appearance",
+      "group": "RENDERING OPTIONS",
+      "description": "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure",
+      "choices": [
+        "Mean",
+        "Nearest"
+      ]
+    },
+    {
+      "long": "--ppisp",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Enable per-camera physically plausible image signal processing"
+    },
+    {
+      "long": "--no-ppisp-exif-exposure",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Disable: Seed per-frame PPISP exposure from image EXIF"
+    },
+    {
+      "long": "--ppisp-controller",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Enable PPISP controller for novel view synthesis"
+    },
+    {
+      "long": "--ppisp-freeze",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Load PPISP weights from a sidecar and freeze PPISP learning during training"
+    },
+    {
+      "long": "--ppisp-sidecar",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "RENDERING OPTIONS",
+      "description": "Path to PPISP sidecar (.ppisp) used for frozen PPISP training"
+    },
+    {
+      "long": "--gut",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "RENDERING OPTIONS",
+      "description": "Gaussian Unscented Transform"
+    },
+    {
+      "long": "--eval",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Run evaluation at specified steps"
+    },
+    {
+      "long": "--eval-all",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Train on every image and evaluate all of them; no image is held out"
+    },
+    {
+      "long": "--eval-flip",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Also compute FLIP per evaluated image and save its error map next to the evaluation images"
+    },
+    {
+      "long": "--eval-green-infill",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Also score with opaque green filling the inside of a mesh, --noise-infill-mesh or else the --eval-mask mesh: a see-through surface loses score. Adds a second pass over the views, saved next to the evaluation images, and the share of the green that shows through the surface"
+    },
+    {
+      "long": "--eval-space",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "eval_space",
+      "group": "OUTPUT OPTIONS",
+      "description": "Reference images for evaluation with --undistort: distorted = the original images, with the render warped into the original lens; undistorted = the undistorted training images",
+      "choices": [
+        "Distorted",
+        "Undistorted"
+      ]
+    },
+    {
+      "long": "--eval-bit-depth",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "eval_bit_depth",
+      "group": "OUTPUT OPTIONS",
+      "description": "Grid the render is quantized to before evaluation metrics: auto = each reference image's own encoding (8-bit, 16-bit or float)",
+      "choices": [
+        "Auto",
+        "8-bit",
+        "16-bit",
+        "Float"
+      ]
+    },
+    {
+      "long": "--eval-mask",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "source",
+      "group": "OUTPUT OPTIONS",
+      "description": "Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected. Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed project. Meshes, boxes, point files and splats use the dataset's coordinates"
+    },
+    {
+      "long": "--eval-mask-opacity",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "opacity",
+      "group": "OUTPUT OPTIONS",
+      "description": "Rendered opacity a pixel needs to count as covered by a splat mask; lower widens the mask past the outline, higher pulls it in. Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"
+    },
+    {
+      "long": "--eval-mask-report",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "sets",
+      "group": "OUTPUT OPTIONS",
+      "description": "Pixel sets scored with the evaluation mask, as a comma list of mask (the mask), unmasked (every valid pixel, as without the mask) and inverted (the valid pixels outside the mask)",
+      "choices": [
+        "mask",
+        "unmasked",
+        "inverted"
+      ]
+    },
+    {
+      "long": "--no-download",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Do not download optional model weights"
+    },
+    {
+      "long": "--eval-steps",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "eval_steps",
+      "group": "OUTPUT OPTIONS",
+      "description": "Evaluation iterations as a comma list, e.g. 1000,7000,30000 (replaces the default 7000,30000; the final iteration is always evaluated)"
+    },
+    {
+      "long": "--no-save-eval-images",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)"
+    },
+    {
+      "long": "--keep-all-checkpoints",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved."
+    },
+    {
+      "long": "--no-keep-all-checkpoints",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting."
+    },
+    {
+      "long": "--session-colors",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OUTPUT OPTIONS",
+      "description": "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence."
+    },
+    {
+      "long": "--timelapse-images",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "timelapse_images",
+      "group": "OUTPUT OPTIONS",
+      "description": "Image filenames to render timelapse images for"
+    },
+    {
+      "long": "--timelapse-every",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "timelapse_every",
+      "group": "OUTPUT OPTIONS",
+      "description": "Render timelapse image every N iterations (default: 50)"
+    },
+    {
+      "long": "--save-project-at-iter",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "iterations",
+      "group": "OUTPUT OPTIONS",
+      "description": "Save a .licht project through the training snapshot service at these iterations, as a comma list, e.g. 7000,30000"
+    },
+    {
+      "long": "--save-project-path",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "OUTPUT OPTIONS",
+      "description": "Destination for --save-project-at-iter. If omitted, the bound project path is used. Required with several iterations: each is then a standalone <stem>_<iter>.licht with a new project ID and only that iteration's checkpoint. A run from a project keeps that project's other nodes and embedded dataset. An existing file fails the run before training"
+    },
+    {
+      "long": "--headless",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Run without visualization"
+    },
+    {
+      "long": "--train",
+      "short": [],
+      "aliases": [
+        "--start"
+      ],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Start training or SLAM reconstruction immediately on startup"
+    },
+    {
+      "long": "--safe-mode",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Start with user plugins disabled (recovery mode)"
+    },
+    {
+      "long": "--reset-preferences",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Back up and reset application preferences"
+    },
+    {
+      "long": "--reset-layout",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Back up and reset the UI layout"
+    },
+    {
+      "long": "--reset-all-settings",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Back up and reset application preferences, UI layout, and window state"
+    },
+    {
+      "long": "--no-splash",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Skip splash screen on startup"
+    },
+    {
+      "long": "--debug-python",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "UI OPTIONS",
+      "description": "Start debugpy listener on port 5678 for plugin debugging"
+    },
+    {
+      "long": "--debug-python-port",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "port",
+      "group": "UI OPTIONS",
+      "description": "Port for debugpy listener (default: 5678)"
+    },
+    {
+      "long": "--mcp-port",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "port",
+      "group": "UI OPTIONS",
+      "description": "Override the MCP server port for this GUI launch (not available in headless mode; does not change the saved preference)"
+    },
+    {
+      "long": "--perf-bench",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "PERF / PROFILING",
+      "description": "Enable in-process perf bench collector (writes output/perf_bench.json)"
+    },
+    {
+      "long": "--perf-bench-warmup",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "N",
+      "group": "PERF / PROFILING",
+      "description": "Warmup iterations excluded from steady-state metrics (default: 200)"
+    },
+    {
+      "long": "--profile-window",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "START:STOP",
+      "group": "PERF / PROFILING",
+      "description": "cudaProfilerStart/Stop window [START, STOP); enables per-iter NVTX ranges"
+    },
+    {
+      "long": "--log-level",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "enum",
+      "metavar": "level",
+      "group": "LOGGING",
+      "description": "Log level: trace, debug, info, perf, warn, error, critical, off (default: info)",
+      "choices": [
+        "trace",
+        "debug",
+        "info",
+        "perf",
+        "warn",
+        "error",
+        "critical",
+        "off"
+      ]
+    },
+    {
+      "long": "--verbose",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "LOGGING",
+      "description": "Verbose output (equivalent to --log-level debug)"
+    },
+    {
+      "long": "--quiet",
+      "short": [
+        "-q"
+      ],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "LOGGING",
+      "description": "Suppress non-error output (equivalent to --log-level error)"
+    },
+    {
+      "long": "--log-file",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "file",
+      "group": "LOGGING",
+      "description": "Optional log file path"
+    },
+    {
+      "long": "--log-filter",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "string",
+      "metavar": "pattern",
+      "group": "LOGGING",
+      "description": "Filter log messages (glob: *foo*, regex: \\\\d"
+    },
+    {
+      "long": "--tcp-connection",
+      "short": [],
+      "aliases": [],
+      "takes_value": false,
+      "multiple": false,
+      "value_type": "bool",
+      "metavar": null,
+      "group": "OPTIONS",
+      "description": "Use TCP connection for signals and events"
+    },
+    {
+      "long": "--tcp-server-port",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "tcp_server_connection_port",
+      "group": "OPTIONS",
+      "description": "TCP connection port when tcp connection is in use for server requests, -1 for auto"
+    },
+    {
+      "long": "--tcp-broadcast-port",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "tcp_broadcast_connection_port",
+      "group": "OPTIONS",
+      "description": "TCP connection port when tcp connection is in use for broadcasting, -1 for auto"
+    },
+    {
+      "long": "--python-script",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": true,
+      "value_type": "string",
+      "metavar": "path",
+      "group": "EXTENSIONS",
+      "description": "Python script(s) for custom training callbacks"
+    },
+    {
+      "long": "--sog-iterations",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "iterations",
+      "group": "TRAINING PATHS",
+      "default": "10",
+      "description": "SOG k-means iterations (default: 10)"
+    },
+    {
+      "long": "--lod-levels",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "value",
+      "group": "TRAINING PATHS",
+      "default": "4",
+      "description": "LOD levels including finest [1-8] (default: 4)"
+    },
+    {
+      "long": "--lod-chunk-count",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "value",
+      "group": "TRAINING PATHS",
+      "default": "512",
+      "description": "Target unit size in K gaussians (default: 512)"
+    },
+    {
+      "long": "--lod-chunk-min",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "int",
+      "metavar": "value",
+      "group": "TRAINING PATHS",
+      "default": "8",
+      "description": "Minimum extent split size in K gaussians (default: 8)"
+    },
+    {
+      "long": "--lod-ratio",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "value",
+      "group": "TRAINING PATHS",
+      "default": "0.5",
+      "description": "LOD keep ratio (default: 0.5)"
+    },
+    {
+      "long": "--lod-chunk-extent",
+      "short": [],
+      "aliases": [],
+      "takes_value": true,
+      "multiple": false,
+      "value_type": "float",
+      "metavar": "value",
+      "group": "TRAINING PATHS",
+      "default": "16",
+      "description": "Leaf extent in world units (default: 16)"
+    }
+  ],
+  "subcommands": {
+    "convert": {
+      "name": "convert",
+      "aliases": [],
+      "summary": "Convert splat files between formats",
+      "positionals": [
+        {
+          "name": "input",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Input file or directory"
+        },
+        {
+          "name": "output",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Output file (optional)"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--sequence-fps",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "fps",
+          "group": "OPTIONS",
+          "description": "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS"
+        },
+        {
+          "long": "--output-fps",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "fps",
+          "group": "OPTIONS",
+          "description": "Frame rate of an animated delivery file"
+        },
+        {
+          "long": "--motion-tolerance",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "units",
+          "group": "OPTIONS",
+          "description": "Maximum sampled position error for temporal motion conversion"
+        },
+        {
+          "long": "--opacity-tolerance",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "alpha",
+          "group": "OPTIONS",
+          "description": "Maximum alpha error from changing the temporal opacity cutoff for ASOG or PLY"
+        },
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Output file or SSOG directory"
+        },
+        {
+          "long": "--sh-degree",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "degree",
+          "group": "OPTIONS",
+          "description": "SH degree [0-3], -1 to keep original (default: -1)"
+        },
+        {
+          "long": "--format",
+          "short": [
+            "-f"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "format",
+          "group": "OPTIONS",
+          "description": "Output format: {}",
+          "choices": [
+            "ply",
+            "sog",
+            "ssog",
+            "spz",
+            "glb",
+            "html",
+            "usd",
+            "usda",
+            "usdc",
+            "rad",
+            "licht",
+            "trigsbin",
+            "asog"
+          ]
+        },
+        {
+          "long": "--spz-version",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "version",
+          "group": "OPTIONS",
+          "description": "SPZ container version: 3 (legacy gzip) or 4 (zstd, default)",
+          "choices": [
+            "3",
+            "4"
+          ]
+        },
+        {
+          "long": "--no-provenance",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded"
+        },
+        {
+          "long": "--tiles",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "AxB",
+          "group": "OPTIONS",
+          "description": "Replicate a PLY source across an AxB ground-plane grid (RAD output only)"
+        },
+        {
+          "long": "--lod-builder",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "builder",
+          "group": "OPTIONS",
+          "description": "PLY->RAD LOD tree builder: bhatt (default) or octree (hybrid: octree fine levels",
+          "choices": [
+            "bhatt",
+            "octree"
+          ]
+        },
+        {
+          "long": "--stream",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "RAD output: streamable Spark-compatible chunks (default)"
+        },
+        {
+          "long": "--none-stream",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "RAD output: native LichtFeld chunks"
+        },
+        {
+          "long": "--overwrite",
+          "short": [
+            "-y"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Overwrite existing files without prompting"
+        },
+        {
+          "long": "--capabilities",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Print stable feature identifiers, one per line, and exit"
+        },
+        {
+          "long": "--sog-iterations",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "iterations",
+          "group": "OPTIONS",
+          "default": "10",
+          "description": "SOG k-means iterations (default: 10)"
+        },
+        {
+          "long": "--lod-levels",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "4",
+          "description": "LOD levels including finest [1-8] (default: 4)"
+        },
+        {
+          "long": "--lod-chunk-count",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "512",
+          "description": "Target unit size in K gaussians (default: 512)"
+        },
+        {
+          "long": "--lod-chunk-min",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "8",
+          "description": "Minimum extent split size in K gaussians (default: 8)"
+        },
+        {
+          "long": "--lod-ratio",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "0.5",
+          "description": "LOD keep ratio (default: 0.5)"
+        },
+        {
+          "long": "--lod-chunk-extent",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "16",
+          "description": "Leaf extent in world units (default: 16)"
+        },
+        {
+          "long": "--log-level",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "level",
+          "choices": [
+            "trace",
+            "debug",
+            "info",
+            "perf",
+            "warn",
+            "error",
+            "critical",
+            "off"
+          ],
+          "default": "info",
+          "group": "OPTIONS",
+          "description": "Log level (trace, debug, info, perf, warn, error, critical, off)"
+        }
+      ]
+    },
+    "voxelize": {
+      "name": "voxelize",
+      "aliases": [],
+      "summary": "Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem)",
+      "positionals": [
+        {
+          "name": "input",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Gaussian splat file or SOG/SSOG folder"
+        },
+        {
+          "name": "output",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Output .voxel.json or .schem"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Output .voxel.json or .schem"
+        },
+        {
+          "long": "--crop",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "bounds",
+          "group": "OPTIONS",
+          "description": "Schematic bounds in source axes xmin,ymin,zmin,xmax,ymax,zmax"
+        },
+        {
+          "long": "--reject-white",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Discard weak, unsupported bright haze while retaining solid white surfaces"
+        },
+        {
+          "long": "--largest-component",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Keep only the largest connected surface"
+        },
+        {
+          "long": "--voxel-size",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "size",
+          "group": "OPTIONS",
+          "description": "Cell edge (0.05 for collision, 0.25 for schematic)",
+          "default": "mode.settings.voxel_size"
+        },
+        {
+          "long": "--voxel-opacity",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "opacity",
+          "group": "OPTIONS",
+          "description": "Accumulated opacity threshold [0,1)",
+          "default": "mode.settings.opacity"
+        },
+        {
+          "long": "--max-gaussian-area",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "area",
+          "group": "OPTIONS",
+          "description": "Maximum Gaussian area (0 disables the explicit limit)",
+          "default": "mode.settings.max_gaussian_area"
+        },
+        {
+          "long": "--filter",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "filter",
+          "group": "OPTIONS",
+          "description": "cleanup (default) or none",
+          "choices": [
+            "cleanup",
+            "none"
+          ]
+        },
+        {
+          "long": "--auto",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Scale-relative automatic resolution"
+        },
+        {
+          "long": "--overwrite",
+          "short": [
+            "-y"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Replace output file(s)"
+        },
+        {
+          "long": "--log-level",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "level",
+          "choices": [
+            "trace",
+            "debug",
+            "info",
+            "perf",
+            "warn",
+            "error",
+            "critical",
+            "off"
+          ],
+          "default": "info",
+          "group": "OPTIONS",
+          "description": "Log level (trace, debug, info, perf, warn, error, critical, off)"
+        }
+      ]
+    },
+    "compare": {
+      "name": "compare",
+      "aliases": [],
+      "summary": "Score test images against reference images (PSNR, SSIM, LPIPS, optionally FLIP)",
+      "positionals": [
+        {
+          "name": "reference",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Reference image, folder or COLMAP dataset"
+        },
+        {
+          "name": "test",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Test image, folder or COLMAP dataset"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Output folder (default: <test>_compare next to the test images)"
+        },
+        {
+          "long": "--colmap",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "COLMAP sparse model with the reference cameras, when the reference is a plain folder"
+        },
+        {
+          "long": "--eval-mask",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "masks:<folder>|mesh:<file>|bbox:x0,y0,z0,x1,y1,z1|points:<file>|splat:<file>",
+          "group": "OPTIONS",
+          "description": "Score only the selected pixels; all but masks: need cameras"
+        },
+        {
+          "long": "--eval-mask-opacity",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "opacity",
+          "group": "OPTIONS",
+          "description": "Rendered opacity a pixel needs to count as covered by a splat mask; lower widens the mask past the outline, higher pulls it in. Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"
+        },
+        {
+          "long": "--eval-mask-report",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "sets",
+          "group": "OPTIONS",
+          "description": "Pixel sets scored with the evaluation mask, as a comma list of mask (the mask), unmasked (every valid pixel, as without the mask) and inverted (the valid pixels outside the mask)",
+          "choices": [
+            "mask",
+            "unmasked",
+            "inverted"
+          ]
+        },
+        {
+          "long": "--undistort",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Test images without cameras of their own were rendered with the undistorted reference cameras"
+        },
+        {
+          "long": "--eval-space",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "eval_space",
+          "group": "OPTIONS",
+          "description": "Compare in the reference lens (distorted, default) or on its undistorted pinhole grid (undistorted)",
+          "choices": [
+            "distorted",
+            "undistorted"
+          ]
+        },
+        {
+          "long": "--eval-bit-depth",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "eval_bit_depth",
+          "group": "OPTIONS",
+          "description": "Grid the render is quantized to before evaluation metrics: auto = each reference image's own encoding (8-bit, 16-bit or float)",
+          "choices": [
+            "auto",
+            "8",
+            "16",
+            "float"
+          ]
+        },
+        {
+          "long": "--eval-flip",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Also compute FLIP per evaluated image and save its error map next to the evaluation images"
+        },
+        {
+          "long": "--save-images",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Save reference and test side by side (three rows with a mask), and FLIP error maps with --eval-flip"
+        },
+        {
+          "long": "--no-download",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Do not download the LPIPS weights"
+        },
+        {
+          "long": "--log-level",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "level",
+          "choices": [
+            "trace",
+            "debug",
+            "info",
+            "perf",
+            "warn",
+            "error",
+            "critical",
+            "off"
+          ],
+          "default": "info",
+          "group": "OPTIONS",
+          "description": "Log level (trace, debug, info, perf, warn, error, critical, off)"
+        }
+      ]
+    },
+    "eval": {
+      "name": "eval",
+      "aliases": [],
+      "summary": "Score a .licht project, .resume checkpoint or splat file without training it",
+      "positionals": [
+        {
+          "name": "model",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Path to .licht project, .resume checkpoint, or splat file"
+        }
+      ],
+      "inherits_top_level_flags": true,
+      "disallowed_flags": [
+        "-i",
+        "--iter",
+        "--eval-steps",
+        "--resume",
+        "--init",
+        "--train",
+        "--start",
+        "-v",
+        "--view",
+        "--export",
+        "--save-project-at-iter",
+        "--render-camera-path"
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output-path",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "output",
+          "group": "OPTIONS",
+          "description": "Output folder for evaluation metrics and comparison images (required)"
+        },
+        {
+          "long": "--data-path",
+          "short": [
+            "-d"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "dataset",
+          "group": "OPTIONS",
+          "description": "Dataset folder (required when evaluating a standalone splat file)"
+        },
+        {
+          "long": "--eval-all",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OUTPUT OPTIONS",
+          "description": "Train on every image and evaluate all of them; no image is held out"
+        },
+        {
+          "long": "--eval-mask",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "source",
+          "group": "OUTPUT OPTIONS",
+          "description": "Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected. Sources: mesh:<file> pixels covered by the mesh; bbox:x0,y0,z0,x1,y1,z1 pixels covered by the axis-aligned box with that minimum and maximum corner; cropbox pixels covered by the training model's crop box; masks:<folder> one mask per image, white pixels scored, found at the image's relative path in the folder, else by file name, as .png, .jpg, .jpeg, .mask.png or the image's own extension (a relative folder is resolved from the current directory); depth:near,far solid rendered pixels whose depth lies between near and far; points or points:radius,close pixels around the initial point cloud, each point drawn as a disk of radius pixels (default 2) with gaps up to twice close pixels filled (default 3); points:<file> the same around the points of a splat or point cloud PLY; splat:<file> pixels a splat PLY covers when rendered with its positions, sizes, rotations and opacities, counting pixels whose rendered opacity reaches --eval-mask-opacity; none clears a mask stored in a resumed project. Meshes, boxes, point files and splats use the dataset's coordinates"
+        },
+        {
+          "long": "--eval-mask-opacity",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "opacity",
+          "group": "OUTPUT OPTIONS",
+          "description": "Rendered opacity a pixel needs to count as covered by a splat mask; lower widens the mask past the outline, higher pulls it in. Applies to splat:<file> masks. A splat's edges fade out gradually, so the rendered opacity drops from 1 inside the subject to 0 outside over a few pixels; the cutoff picks where along that falloff the mask boundary lies. 0.5 includes a thin rim of background around the outline, 0.85 follows the outline of opaque subjects closely, and values near 1 start trimming the subject's edges"
+        },
+        {
+          "long": "--eval-flip",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OUTPUT OPTIONS",
+          "description": "Also compute FLIP per evaluated image and save its error map next to the evaluation images"
+        },
+        {
+          "long": "--eval-green-infill",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OUTPUT OPTIONS",
+          "description": "Also score with opaque green filling the inside of a mesh, --noise-infill-mesh or else the --eval-mask mesh: a see-through surface loses score. Adds a second pass over the views, saved next to the evaluation images, and the share of the green that shows through the surface"
+        },
+        {
+          "long": "--eval-space",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "eval_space",
+          "group": "OUTPUT OPTIONS",
+          "description": "Reference images for evaluation with --undistort: distorted = the original images, with the render warped into the original lens; undistorted = the undistorted training images",
+          "choices": [
+            "Distorted",
+            "Undistorted"
+          ]
+        },
+        {
+          "long": "--eval-bit-depth",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "eval_bit_depth",
+          "group": "OUTPUT OPTIONS",
+          "description": "Grid the render is quantized to before evaluation metrics: auto = each reference image's own encoding (8-bit, 16-bit or float)",
+          "choices": [
+            "Auto",
+            "8-bit",
+            "16-bit",
+            "Float"
+          ]
+        },
+        {
+          "long": "--no-calibration-correction",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "TRAINING PARAMETERS",
+          "description": "Disable: Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo."
+        },
+        {
+          "long": "--noise-infill-mesh",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "noise_infill_mesh",
+          "group": "INITIALIZATION",
+          "description": "Closed mesh whose interior opaque noise Gaussians fill during training, re-coloured every step, so transparent surfaces become opaque (noise guided splatting); left out of exports"
+        },
+        {
+          "long": "--eval-mask-report",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "sets",
+          "group": "OUTPUT OPTIONS",
+          "description": "Pixel sets scored with the evaluation mask, as a comma list of mask (the mask), unmasked (every valid pixel, as without the mask) and inverted (the valid pixels outside the mask)",
+          "choices": [
+            "mask",
+            "unmasked",
+            "inverted"
+          ]
+        },
+        {
+          "long": "--no-save-eval-images",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OUTPUT OPTIONS",
+          "description": "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)"
+        }
+      ]
+    },
+    "mesh2splat": {
+      "name": "mesh2splat",
+      "aliases": [
+        "mesh-to-splat"
+      ],
+      "summary": "Convert mesh files to Gaussian splats",
+      "positionals": [
+        {
+          "name": "input",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Input mesh file or directory"
+        },
+        {
+          "name": "output",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Output file or directory (optional)"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Output file or directory"
+        },
+        {
+          "long": "--format",
+          "short": [
+            "-f"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "formats",
+          "group": "OPTIONS",
+          "description": "Output format(s): ply, sog, ssog, spz, html, usd, usda, usdc, rad. Use commas for multiple outputs",
+          "choices": [
+            "ply",
+            "sog",
+            "ssog",
+            "spz",
+            "glb",
+            "html",
+            "usd",
+            "usda",
+            "usdc",
+            "rad"
+          ]
+        },
+        {
+          "long": "--spz-version",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "version",
+          "group": "OPTIONS",
+          "description": "SPZ container version: 3 (legacy gzip) or 4 (zstd, default)",
+          "choices": [
+            "3",
+            "4"
+          ]
+        },
+        {
+          "long": "--no-provenance",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded"
+        },
+        {
+          "long": "--resolution",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "pixels",
+          "group": "OPTIONS",
+          "description": "Mesh2Splat raster resolution target (default: 1024)"
+        },
+        {
+          "long": "--sigma",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "scale",
+          "group": "OPTIONS",
+          "description": "Gaussian scale sigma (default: 0.65)"
+        },
+        {
+          "long": "--overwrite",
+          "short": [
+            "-y"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Overwrite existing files without prompting"
+        },
+        {
+          "long": "--sog-iterations",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "iterations",
+          "group": "OPTIONS",
+          "default": "10",
+          "description": "SOG k-means iterations (default: 10)"
+        },
+        {
+          "long": "--lod-levels",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "4",
+          "description": "LOD levels including finest [1-8] (default: 4)"
+        },
+        {
+          "long": "--lod-chunk-count",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "512",
+          "description": "Target unit size in K gaussians (default: 512)"
+        },
+        {
+          "long": "--lod-chunk-min",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "8",
+          "description": "Minimum extent split size in K gaussians (default: 8)"
+        },
+        {
+          "long": "--lod-ratio",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "0.5",
+          "description": "LOD keep ratio (default: 0.5)"
+        },
+        {
+          "long": "--lod-chunk-extent",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "value",
+          "group": "OPTIONS",
+          "default": "16",
+          "description": "Leaf extent in world units (default: 16)"
+        },
+        {
+          "long": "--log-level",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "level",
+          "choices": [
+            "trace",
+            "debug",
+            "info",
+            "perf",
+            "warn",
+            "error",
+            "critical",
+            "off"
+          ],
+          "default": "info",
+          "group": "OPTIONS",
+          "description": "Log level (trace, debug, info, perf, warn, error, critical, off)"
+        }
+      ]
+    },
+    "mask-video": {
+      "name": "mask-video",
+      "aliases": [],
+      "summary": "Generate SAM2.1 masks for a video or extracted frames",
+      "positionals": [
+        {
+          "name": "input",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Video file or dataset root"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "folder",
+          "group": "OPTIONS",
+          "description": "Output dataset root (required for video input)"
+        },
+        {
+          "long": "--model",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "file",
+          "group": "OPTIONS",
+          "description": "Local SAM2.1 video .lfw weights"
+        },
+        {
+          "long": "--fps",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "fps",
+          "group": "OPTIONS",
+          "description": "Extracted frames per second (default: 1)"
+        },
+        {
+          "long": "--start",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "seconds",
+          "group": "OPTIONS",
+          "description": "Video trim start"
+        },
+        {
+          "long": "--end",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "seconds",
+          "group": "OPTIONS",
+          "description": "Video trim end"
+        },
+        {
+          "long": "--seed",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": true,
+          "value_type": "string",
+          "metavar": "x,y[,label]",
+          "group": "OPTIONS",
+          "description": "Normalized operator seed; repeat for multiple points, label 1 or 0"
+        },
+        {
+          "long": "--seed-frame",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "index",
+          "group": "OPTIONS",
+          "description": "Zero-based extracted frame for seed (default: 0)"
+        },
+        {
+          "long": "--seed-box",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "x0,y0,x1,y1",
+          "group": "OPTIONS",
+          "description": "Normalized operator seed box"
+        },
+        {
+          "long": "--circle",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "cx,cy,rx,ry",
+          "group": "OPTIONS",
+          "description": "Normalized fisheye image circle"
+        },
+        {
+          "long": "--fisheye",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Use a centered image circle with radii 0.5"
+        },
+        {
+          "long": "--recenter",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Recenter the operator in a fisheye view"
+        },
+        {
+          "long": "--fisheye-fov",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "degrees",
+          "group": "OPTIONS",
+          "description": "Fisheye field of view (default: 200)"
+        },
+        {
+          "long": "--view-fov",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "float",
+          "metavar": "degrees",
+          "group": "OPTIONS",
+          "description": "Recentered field of view (default: 160)"
+        },
+        {
+          "long": "--dilation",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "pixels",
+          "group": "OPTIONS",
+          "description": "Mask dilation radius (default: 12)"
+        },
+        {
+          "long": "--require-operator",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Fail when no operator can be localized"
+        },
+        {
+          "long": "--overwrite",
+          "short": [
+            "-y"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Replace existing generated masks and extracted frames"
+        },
+        {
+          "long": "--no-download",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Require cached or local weights"
+        },
+        {
+          "long": "--download-only",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Download/verify weights and exit"
+        }
+      ]
+    },
+    "preprocess": {
+      "name": "preprocess",
+      "aliases": [],
+      "summary": "Generate dataset depth and/or normal maps with DA3",
+      "positionals": [
+        {
+          "name": "dataset",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Dataset root containing the images folder"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--mode",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "mode",
+          "group": "OPTIONS",
+          "description": "Output mode: depth, normals, both (default: both)",
+          "default": "depthnormalnormalsboth",
+          "choices": [
+            "depth",
+            "normal",
+            "both"
+          ]
+        },
+        {
+          "long": "--images",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "folder",
+          "group": "OPTIONS",
+          "description": "Images subfolder (default: images)"
+        },
+        {
+          "long": "--model",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Local .lfw model path; skips default cache download"
+        },
+        {
+          "long": "--inference-backend",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "backend",
+          "group": "OPTIONS",
+          "description": "Inference backend: native (default; auto is an alias)",
+          "default": "autonative",
+          "choices": [
+            "native",
+            "auto"
+          ]
+        },
+        {
+          "long": "--max-side",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "pixels",
+          "group": "OPTIONS",
+          "description": "Inference longest side, rounded to /14 (default: 518; 0 disables resize)"
+        },
+        {
+          "long": "--num-tokens",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "tokens",
+          "group": "OPTIONS",
+          "description": "DA3 dynamic-token input when present (default: 972)"
+        },
+        {
+          "long": "--threads",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "count",
+          "group": "OPTIONS",
+          "description": "Host worker threads for image load/encode (default: all available cores)"
+        },
+        {
+          "long": "--png-compression",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "level",
+          "group": "OPTIONS",
+          "description": "PNG compression level 0-9 (default: 6; 0 is fastest/largest)"
+        },
+        {
+          "long": "--bit-depth",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "bits",
+          "group": "OPTIONS",
+          "description": "Output PNG bit depth, 8 or 16 (default: 16; 8-bit depth priors quantize visibly)",
+          "choices": [
+            "8",
+            "16"
+          ]
+        },
+        {
+          "long": "--overwrite",
+          "short": [
+            "-y"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Overwrite existing depth/normal files"
+        },
+        {
+          "long": "--no-download",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Fail if the default model is not already cached"
+        },
+        {
+          "long": "--download-only",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Download/verify the default model and exit"
+        }
+      ]
+    },
+    "batch-train": {
+      "name": "batch-train",
+      "aliases": [
+        "batch",
+        "batch_train"
+      ],
+      "summary": "Sequentially train Gaussian Splatting models on multiple datasets",
+      "positionals": [
+        {
+          "name": "inputs",
+          "multiple": true,
+          "value_type": "string",
+          "description": "Dataset directories, parent directory to scan, or JSON batch manifest"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display help menu"
+        },
+        {
+          "long": "--output",
+          "short": [
+            "-o"
+          ],
+          "aliases": [
+            "--output-dir",
+            "--output-path"
+          ],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Base output directory for trained models and exports"
+        },
+        {
+          "long": "--manifest",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Batch manifest JSON file"
+        },
+        {
+          "long": "--recursive",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Scan input directory recursively for datasets"
+        },
+        {
+          "long": "--stop-on-failure",
+          "short": [],
+          "aliases": [
+            "--fail-fast"
+          ],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Stop batch execution immediately if any dataset fails (default: continue)"
+        },
+        {
+          "long": "--dry-run",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Validate and print the resolved batch queue without running training"
+        },
+        {
+          "long": "--timeout",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "minutes",
+          "group": "OPTIONS",
+          "description": "Timeout per training job in minutes (default: 0 = disabled)"
+        },
+        {
+          "long": "--summary",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Custom path for the batch JSON summary file"
+        },
+        {
+          "long": "--report",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "path",
+          "group": "OPTIONS",
+          "description": "Custom path for the batch text report file"
+        },
+        {
+          "long": "--log-level",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "enum",
+          "metavar": "level",
+          "choices": [
+            "trace",
+            "debug",
+            "info",
+            "perf",
+            "warn",
+            "error",
+            "critical",
+            "off"
+          ],
+          "default": "info",
+          "group": "OPTIONS",
+          "description": "Log level (trace, debug, info, perf, warn, error, critical, off)"
+        }
+      ],
+      "forwards_training_flags": true
+    },
+    "plugin": {
+      "name": "plugin",
+      "aliases": [],
+      "summary": "Manage plugins (create, check, list)",
+      "sub_actions": [
+        {
+          "name": "create",
+          "args": [
+            "<name>"
+          ],
+          "description": "Create plugin with venv and VS Code config"
+        },
+        {
+          "name": "check",
+          "args": [
+            "<name>"
+          ],
+          "description": "Validate plugin structure"
+        },
+        {
+          "name": "list",
+          "args": [],
+          "description": "List installed plugins"
+        }
+      ],
+      "positionals": [
+        {
+          "name": "command",
+          "multiple": false,
+          "value_type": "enum",
+          "description": "create, check, or list"
+        },
+        {
+          "name": "name",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Plugin name (required for create and check)"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display plugin command usage"
+        }
+      ]
+    },
+    "licht": {
+      "name": "licht",
+      "aliases": [],
+      "summary": "Inspect or maintain .licht project files (embed dataset, list/prune/remove checkpoints)",
+      "listed_in_top_help": false,
+      "positionals": [
+        {
+          "name": "project.licht",
+          "multiple": false,
+          "value_type": "string",
+          "description": "Path to .licht project file"
+        }
+      ],
+      "flags": [
+        {
+          "long": "--help",
+          "short": [
+            "-h"
+          ],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Display licht subcommand usage"
+        },
+        {
+          "long": "--embed",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "optional_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "dataset",
+          "group": "OPTIONS",
+          "description": "Embed the referenced dataset, or the given dataset folder"
+        },
+        {
+          "long": "--checkpoints",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "List the training checkpoints stored in the project"
+        },
+        {
+          "long": "--prune-checkpoints",
+          "short": [],
+          "aliases": [],
+          "takes_value": false,
+          "multiple": false,
+          "value_type": "bool",
+          "metavar": null,
+          "group": "OPTIONS",
+          "description": "Remove every checkpoint except the one training resumes from"
+        },
+        {
+          "long": "--keep",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "int",
+          "metavar": "N",
+          "group": "OPTIONS",
+          "description": "With --prune-checkpoints, also keep the N newest other checkpoints"
+        },
+        {
+          "long": "--remove-checkpoints",
+          "short": [],
+          "aliases": [],
+          "takes_value": true,
+          "multiple": false,
+          "value_type": "string",
+          "metavar": "iteration[,iteration...]",
+          "group": "OPTIONS",
+          "description": "Remove the checkpoints saved at these iterations"
+        }
+      ]
+    }
+  }
+}

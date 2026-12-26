@@ -1,0 +1,38 @@
+<rml>
+<head>
+  <link type="text/rcss" href="hello_panel.rcss"/>
+</head>
+<body id="body" data-model="hello_panel" class="hello-panel text-body">
+  <div class="hello-shell">
+    <div class="section-header text-accent">
+      <span>Hello Panel</span>
+    </div>
+
+    <div class="section-content hello-card">
+      <div class="hello-summary">
+        <span class="hello-summary__title">Active Scene</span>
+        <span class="text-muted">{{scene_summary}}</span>
+      </div>
+
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col">Opacity Floor</span>
+        <div class="setting-row__control-col setting-row__control-col--slider">
+          <input type="range" class="setting-slider" min="0.0" max="1.0" step="0.01" data-value="opacity_floor"/>
+          <span class="slider-value">{{opacity_label}}</span>
+        </div>
+      </div>
+
+      <div class="hello-actions">
+        <button class="btn btn--secondary" data-event-click="reset_floor">Reset Floor</button>
+      </div>
+    </div>
+
+    <div class="section-header text-accent">
+      <span>Quick Actions (draw(ui))</span>
+    </div>
+    <div class="section-content hello-card">
+      <div id="im-root"></div>
+    </div>
+  </div>
+</body>
+</rml>

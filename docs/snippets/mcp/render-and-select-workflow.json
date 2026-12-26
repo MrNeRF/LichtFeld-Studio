@@ -1,0 +1,80 @@
+{
+  "workflow": "render-and-select",
+  "description": "Frame the viewport camera, capture a rendered PNG, perform rectangle selection, read selected indices, inspect history, and clear selection.",
+  "steps": [
+    {
+      "action": "read_resource",
+      "uri": "lichtfeld://selection/current"
+    },
+    {
+      "action": "call_tool",
+      "tool": "camera_set_view",
+      "arguments": {
+        "eye": [
+          0.0,
+          0.5,
+          2.5
+        ],
+        "target": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "up": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "fov_degrees": 55.0
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "render_capture",
+      "arguments": {
+        "width": 1280,
+        "height": 720
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "selection_rect",
+      "arguments": {
+        "x0": 160,
+        "y0": 120,
+        "x1": 640,
+        "y1": 480,
+        "mode": "replace",
+        "camera_index": -1
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "selection_get",
+      "arguments": {
+        "max_indices": 1024
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "gaussians_read",
+      "arguments": {
+        "fields": [
+          "means",
+          "opacities"
+        ],
+        "limit": 16
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "history_get",
+      "arguments": {}
+    },
+    {
+      "action": "call_tool",
+      "tool": "selection_clear",
+      "arguments": {}
+    }
+  ]
+}

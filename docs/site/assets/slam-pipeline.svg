@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">LichtFeld Studio 0.5.5 Native GPU SLAM Pipeline</title>
+  <desc id="desc">Capture inputs (raw video, 360 equirectangular and dual-fisheye, multi-camera rigid rigs, and VI-MCAP LiDAR) flow through 10-bit CUDA LUT color processing and SAM 2.1 operator masking into native GPU SLAM with TSDF reconstruction, handing off directly to 3DGS training or exporting a COLMAP dataset.</desc>
+  <defs>
+    <marker id="head-blue" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#1457ff"/>
+    </marker>
+    <marker id="head-green" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#059669"/>
+    </marker>
+    <marker id="head-warm" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#c2410c"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfefe"/>
+      <stop offset="1" stop-color="#f5f8fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="580" fill="url(#bg)"/>
+
+  <!-- Heading -->
+  <text x="56" y="56" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="30" font-weight="700">Native GPU SLAM pipeline</text>
+  <text x="56" y="86" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="16">From raw video, 360° captures, multi-camera rigs, and LiDAR to live 3DGS training or COLMAP export.</text>
+
+  <!-- Stage labels -->
+  <text x="56" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">1 · CAPTURE INPUTS</text>
+  <text x="332" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">2 · PREPROCESS</text>
+  <text x="612" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">3 · GPU SLAM CORE</text>
+  <text x="932" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">4 · HANDOFF</text>
+
+  <!-- Stage 1: Capture Inputs -->
+  <rect x="56" y="146" width="236" height="368" rx="16" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+
+  <rect x="74" y="166" width="200" height="72" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="192" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">Raw video</text>
+  <text x="90" y="213" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">.mp4 · .mov · .m4v · .qt</text>
+  <text x="90" y="229" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Single or multi-clip</text>
+
+  <rect x="74" y="250" width="200" height="72" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="276" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">360° &amp; dual-fisheye</text>
+  <text x="90" y="297" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">.insv · .osv · equirect</text>
+  <text x="90" y="313" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Packed or split lenses</text>
+
+  <rect x="74" y="334" width="200" height="72" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="360" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">N-camera rigid rig</text>
+  <text x="90" y="381" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--slam-calibration</text>
+  <text x="90" y="397" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Coupled extrinsics JSON</text>
+
+  <rect x="74" y="418" width="200" height="78" rx="10" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <text x="90" y="444" fill="#c2410c" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">VI-MCAP &amp; LiDAR</text>
+  <text x="90" y="465" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">.mcap · .pcd · RTK</text>
+  <text x="90" y="483" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Tersus MVP-S1 + floorplan</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="292" y1="330" x2="322" y2="330" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 2: Preprocess -->
+  <rect x="332" y="146" width="236" height="368" rx="16" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+
+  <rect x="350" y="168" width="200" height="150" rx="12" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="366" y="196" fill="#1457ff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14.5" font-weight="800">Color &amp; 10-bit LUT</text>
+  <text x="366" y="218" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Fused CUDA 3D LUT +</text>
+  <text x="366" y="236" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">HDR-to-SDR tone map</text>
+  <text x="366" y="264" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--slam-color</text>
+  <text x="366" y="282" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10.5">--input-lut &lt;profile|.cube&gt;</text>
+  <text x="366" y="304" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5">S-Log3 · V-Log · D-Log · Apple</text>
+
+  <rect x="350" y="336" width="200" height="158" rx="12" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="366" y="364" fill="#047857" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14.5" font-weight="800">Masking (Stage 3)</text>
+  <text x="366" y="388" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">SAM 2.1 operator &amp;</text>
+  <text x="366" y="406" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">moving-people masking</text>
+  <text x="366" y="434" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--camera-mask</text>
+  <text x="366" y="454" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Static rig mounts, tripods</text>
+  <text x="366" y="472" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">&amp; lens hoods excluded</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="568" y1="330" x2="600" y2="330" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 3: Native GPU SLAM Core -->
+  <rect x="612" y="146" width="270" height="368" rx="16" fill="#101828"/>
+  <text x="636" y="184" fill="#ffffff" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="20" font-weight="700">GPU SLAM Engine</text>
+  <text x="636" y="206" fill="#9db1d4" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">LichtFeld-Studio --slam</text>
+
+  <rect x="634" y="226" width="226" height="74" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="650" y="252" fill="#93c5fd" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Visual &amp; VI-LiDAR Tracking</text>
+  <text x="650" y="272" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Live camera poses, IMU fusion</text>
+  <text x="650" y="289" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">&amp; coupled rig bundle adjust</text>
+
+  <rect x="634" y="314" width="226" height="78" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="650" y="340" fill="#6ee7b7" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Dense Depth &amp; TSDF</text>
+  <text x="650" y="360" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">DA3 depth + TSDF surface</text>
+  <text x="650" y="377" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">consolidation &amp; point cloud</text>
+
+  <rect x="634" y="406" width="226" height="84" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="650" y="432" fill="#fdba74" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Metric Localization</text>
+  <text x="650" y="452" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">RTK georeferencing &amp; 2D</text>
+  <text x="650" y="469" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">floorplan scale alignment</text>
+
+  <!-- Arrows 3 -> 4 -->
+  <line x1="882" y1="248" x2="922" y2="248" stroke="#059669" stroke-width="2.4" marker-end="url(#head-green)"/>
+  <line x1="882" y1="416" x2="922" y2="416" stroke="#c2410c" stroke-width="2.4" marker-end="url(#head-warm)"/>
+
+  <!-- Stage 4: Outputs -->
+  <rect x="932" y="146" width="212" height="196" rx="16" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <rect x="950" y="164" width="156" height="24" rx="12" fill="#047857"/>
+  <text x="1028" y="180" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">ZERO-COPY HANDOFF</text>
+  <text x="950" y="216" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="18" font-weight="700">3DGS Training</text>
+  <text x="950" y="240" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Cameras, masks &amp; init</text>
+  <text x="950" y="258" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">points stay in memory.</text>
+  <text x="950" y="288" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--profile sfm|lidar</text>
+  <text x="950" y="308" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--use-lidar-priors</text>
+
+  <rect x="932" y="360" width="212" height="154" rx="16" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <rect x="950" y="378" width="140" height="24" rx="12" fill="#c2410c"/>
+  <text x="1020" y="394" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">PORTABLE EXPORT</text>
+  <text x="950" y="428" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="18" font-weight="700">COLMAP Dataset</text>
+  <text x="950" y="452" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">sparse/0/ · images/</text>
+  <text x="950" y="472" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">masks/ · points3D</text>
+  <text x="950" y="494" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Ready for batch-train</text>
+
+  <!-- Footer note -->
+  <text x="56" y="552" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Runs interactively in the viewport with live camera/geometry build-up or headlessly via --slam --headless.</text>
+</svg>

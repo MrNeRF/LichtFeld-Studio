@@ -1,0 +1,89 @@
+name: Publish Docs Sync Dispatch
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or tag to sync to lichtfeld-studio-web (e.g. v0.5.5)"
+        required: false
+        default: ""
+      version:
+        description: "Display version (defaults to ref without leading 'v')"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch-docs-sync:
+    name: Notify MrNeRF/lichtfeld-studio-web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release ref and version
+        id: meta
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            TARGET_REF="$INPUT_REF"
+          elif [ -n "$RELEASE_TAG" ]; then
+            TARGET_REF="$RELEASE_TAG"
+          else
+            TARGET_REF="$REF_NAME"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            TARGET_VERSION="$INPUT_VERSION"
+          else
+            TARGET_VERSION="${TARGET_REF#v}"
+          fi
+
+          echo "ref=${TARGET_REF}" >> "$GITHUB_OUTPUT"
+          echo "version=${TARGET_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved docs sync payload: ref=${TARGET_REF}, version=${TARGET_VERSION}"
+
+      # To enable automatic PR creation in MrNeRF/lichtfeld-studio-web on release,
+      # add a repository secret named DOCS_SYNC_TOKEN containing a fine-grained PAT
+      # with `contents: write` permission on MrNeRF/lichtfeld-studio-web.
+      - name: Dispatch docs-release-published event
+        env:
+          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+          TARGET_REF: ${{ steps.meta.outputs.ref }}
+          TARGET_VERSION: ${{ steps.meta.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$DOCS_SYNC_TOKEN" ]; then
+            echo "::notice::DOCS_SYNC_TOKEN secret is not configured; skipping repository_dispatch to MrNeRF/lichtfeld-studio-web for ${TARGET_REF} (${TARGET_VERSION}). Configure DOCS_SYNC_TOKEN with contents:write on MrNeRF/lichtfeld-studio-web to enable automatic docs sync PRs."
+            exit 0
+          fi
+
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DOCS_SYNC_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/MrNeRF/lichtfeld-studio-web/dispatches" \
+            -d "$(jq -n \
+              --arg ref "$TARGET_REF" \
+              --arg version "$TARGET_VERSION" \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg sha "$SOURCE_SHA" \
+              '{
+                event_type: "docs-release-published",
+                client_payload: {
+                  ref: $ref,
+                  version: $version,
+                  source_repo: $repo,
+                  source_sha: $sha
+                }
+              }')"
+          echo "Dispatched docs-release-published for ${TARGET_REF} (${TARGET_VERSION}) to MrNeRF/lichtfeld-studio-web."

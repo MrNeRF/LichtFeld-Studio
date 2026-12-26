@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="title desc">
+  <title id="title">Temporal 4DGS Workflow in LichtFeld Studio 0.5.5</title>
+  <desc id="desc">Synchronized multi-view captures described by sequence.json and frame_timestamps.json train via --temporal into animated 4D Gaussian splats exported as .asog, .trigsbin, or numbered PLY sequences for interactive playback and Blender integration.</desc>
+  <defs>
+    <marker id="head-blue" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#1457ff"/>
+    </marker>
+    <marker id="head-green" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#059669"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfefe"/>
+      <stop offset="1" stop-color="#f5f8fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="560" fill="url(#bg)"/>
+
+  <!-- Heading -->
+  <text x="56" y="56" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="30" font-weight="700">Temporal 4D Gaussian Splatting</text>
+  <text x="56" y="86" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="16">Capture synchronized multi-view motion, train dynamic Gaussians, and deliver animated splats.</text>
+
+  <!-- Stage headers -->
+  <text x="56" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">1 · CAPTURE MANIFEST</text>
+  <text x="346" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">2 · 4DGS TRAINING</text>
+  <text x="646" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">3 · DELIVERY FORMATS</text>
+  <text x="926" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">4 · PLAYBACK &amp; DCC</text>
+
+  <!-- Stage 1 -->
+  <rect x="56" y="148" width="248" height="344" rx="16" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+
+  <rect x="74" y="170" width="212" height="94" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="196" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" font-weight="700">sequence.json</text>
+  <text x="90" y="218" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Multi-view camera list,</text>
+  <text x="90" y="236" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">frame rate &amp; capture range</text>
+  <text x="90" y="254" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Video clips or frame dirs</text>
+
+  <rect x="74" y="280" width="212" height="94" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="306" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">frame_timestamps.json</text>
+  <text x="90" y="328" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Normalized timestamps</text>
+  <text x="90" y="346" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">paired with COLMAP poses</text>
+  <text x="90" y="364" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">Synchronized rigs &amp; shots</text>
+
+  <rect x="74" y="390" width="212" height="82" rx="10" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <text x="90" y="416" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Numbered PLY input</text>
+  <text x="90" y="438" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">--sequence-fps &lt;fps&gt;</text>
+  <text x="90" y="458" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Import external sequences</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="304" y1="320" x2="336" y2="320" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 2: Training -->
+  <rect x="346" y="148" width="256" height="344" rx="16" fill="#101828"/>
+  <text x="370" y="186" fill="#ffffff" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="20" font-weight="700">Temporal Trainer</text>
+  <text x="370" y="210" fill="#9db1d4" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">LichtFeld-Studio --temporal</text>
+
+  <rect x="368" y="232" width="212" height="106" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="384" y="258" fill="#93c5fd" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Time-Varying Gaussians</text>
+  <text x="384" y="280" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Joint spatial-temporal</text>
+  <text x="384" y="298" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">motion, opacity lifetimes &amp;</text>
+  <text x="384" y="316" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">continuous evaluation at t</text>
+
+  <rect x="368" y="354" width="212" height="114" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="384" y="380" fill="#6ee7b7" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Native Scene Tools</text>
+  <text x="384" y="402" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Brush / box selection,</text>
+  <text x="384" y="420" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">crop, mirror &amp; cleanup</text>
+  <text x="384" y="438" fill="#cbd5e1" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">directly on live 4D splats</text>
+  <text x="384" y="456" fill="#94a3b8" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">.licht checkpoints</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="602" y1="320" x2="636" y2="320" stroke="#059669" stroke-width="2.4" marker-end="url(#head-green)"/>
+
+  <!-- Stage 3: Delivery Formats -->
+  <rect x="646" y="148" width="236" height="344" rx="16" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+
+  <rect x="664" y="170" width="200" height="92" rx="10" fill="#ffffff" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="680" y="198" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">.asog</text>
+  <text x="680" y="220" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Compressed animated SOG</text>
+  <text x="680" y="240" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Compact streaming delivery</text>
+
+  <rect x="664" y="278" width="200" height="92" rx="10" fill="#ffffff" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="680" y="306" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" font-weight="700">.trigsbin</text>
+  <text x="680" y="328" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Open4DGS binary format</text>
+  <text x="680" y="348" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Import &amp; export interop</text>
+
+  <rect x="664" y="386" width="200" height="86" rx="10" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <text x="680" y="414" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" font-weight="700">frame_0001.ply…</text>
+  <text x="680" y="436" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Numbered PLY sequence</text>
+  <text x="680" y="456" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Per-frame archival export</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="882" y1="242" x2="916" y2="242" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+  <line x1="882" y1="398" x2="916" y2="398" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 4: Playback & DCC -->
+  <rect x="926" y="148" width="218" height="162" rx="16" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <rect x="944" y="166" width="122" height="24" rx="12" fill="#1457ff"/>
+  <text x="1005" y="182" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">NATIVE VIEWER</text>
+  <text x="944" y="218" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Timeline Playback</text>
+  <text x="944" y="242" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Scrub, loop, edit &amp;</text>
+  <text x="944" y="260" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">render Sequencer MP4</text>
+  <text x="944" y="286" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Real-time CUDA rasterizer</text>
+
+  <rect x="926" y="330" width="218" height="162" rx="16" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <rect x="944" y="348" width="132" height="24" rx="12" fill="#c2410c"/>
+  <text x="1010" y="364" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">BLENDER PLUGIN</text>
+  <text x="944" y="400" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Live 4DGS Bridge</text>
+  <text x="944" y="424" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Launch training from</text>
+  <text x="944" y="442" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Blender or drag splats</text>
+  <text x="944" y="468" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Installable via Preferences</text>
+
+  <!-- Footer note -->
+  <text x="56" y="532" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Use LichtFeld-Studio convert to transcode between .asog, .trigsbin, and numbered PLY sequences.</text>
+</svg>

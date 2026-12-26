@@ -1,0 +1,1228 @@
+{
+  "version": "0.5.5",
+  "tag": "v0.5.5",
+  "optimization_config": {
+    "source_files": [
+      "tests/data/param_json_golden/mrnf.json",
+      "tests/data/param_json_golden/mcmc.json",
+      "tests/data/param_json_golden/igs_plus.json",
+      "src/core/optimization_properties.cpp"
+    ],
+    "strategies": [
+      "mrnf",
+      "mcmc",
+      "igs+"
+    ],
+    "allowed_keys": {
+      "bg_color": {
+        "type": "array",
+        "example_default": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bg_mode": {
+        "type": "string",
+        "example_default": "solid_color",
+        "description": "Background mode",
+        "choices": [
+          "SolidColor",
+          "Modulation",
+          "Image",
+          "Random",
+          "Skysphere"
+        ]
+      },
+      "bg_modulation": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable sinusoidal background modulation"
+      },
+      "bilateral_grid_W": {
+        "type": "integer",
+        "example_default": 8,
+        "description": "Bilateral grid intensity bins"
+      },
+      "bilateral_grid_X": {
+        "type": "integer",
+        "example_default": 16,
+        "description": "Bilateral grid X resolution"
+      },
+      "bilateral_grid_Y": {
+        "type": "integer",
+        "example_default": 16,
+        "description": "Bilateral grid Y resolution"
+      },
+      "bilateral_grid_lr": {
+        "type": "number",
+        "example_default": 0.0020000000949949026,
+        "description": "Bilateral grid learning rate"
+      },
+      "bounds_percentile": {
+        "type": "number",
+        "example_default": 0.800000011920929,
+        "description": "Percentile for bounds computation (MRNF)"
+      },
+      "calibration_correction": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo."
+      },
+      "color_variance_warmup_iters": {
+        "type": "integer",
+        "example_default": 0,
+        "description": "Completed training iterations before color variance starts"
+      },
+      "color_variance_weight": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables"
+      },
+      "crop_to_cropbox": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "With an active crop box, removes every splat outside it when training completes and leaves them out of every export. Stopping keeps every splat so the run can resume"
+      },
+      "cropbox_growth_inside": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Share of new splats placed inside the active crop box"
+      },
+      "cropbox_loss_weight": {
+        "type": "number",
+        "example_default": 0.10000000149011612,
+        "description": "Scales pixel losses for camera rays outside the active crop box"
+      },
+      "cropbox_lr_scale": {
+        "type": "number",
+        "example_default": 0.10000000149011612,
+        "description": "Scales Adam steps and refinement signals for rejected splats; strategy noise, decay, and resets remain active"
+      },
+      "dc_reg": {
+        "type": "number",
+        "example_default": 0.0010000000474974513,
+        "description": "Keeps base colors between black and white so splats cannot cancel each other out; 0 turns it off"
+      },
+      "densify_error_map": {
+        "type": "string",
+        "example_default": "ssim_cs",
+        "description": "Densification error map: full SSIM or contrast-structure only",
+        "choices": [
+          "Ssim",
+          "SsimCs"
+        ]
+      },
+      "densify_structure_weight": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Gives thin lines such as cables and branches priority when new splats are added; 0 turns it off"
+      },
+      "depth_auto_generate": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Generate missing or size-mismatched depth maps with DA3 from the full-resolution images/ folder"
+      },
+      "depth_loss_mode": {
+        "type": "string",
+        "example_default": "ssi",
+        "description": "Depth prior convention: ssi (auto-detect), ssi-disparity, ssi-depth, or metric"
+      },
+      "depth_loss_weight": {
+        "type": "number",
+        "example_default": 2.0,
+        "description": "Weight for depth supervision"
+      },
+      "enable_eval": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Run evaluation at specified steps"
+      },
+      "enable_save_eval_images": {
+        "type": "boolean",
+        "example_default": true
+      },
+      "enable_sparsity": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Run POPSpa sparsification after training"
+      },
+      "erank_reg": {
+        "type": "number",
+        "example_default": 0.0010000000474974513,
+        "description": "Discourages needle-shaped splats that show up as streaks from new angles; 0 turns it off"
+      },
+      "eval_all": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Train on every image and evaluate all of them; no image is held out"
+      },
+      "eval_bit_depth": {
+        "type": "string",
+        "example_default": "auto",
+        "description": "Grid the render is quantized to before evaluation metrics: auto = each reference image's own encoding (8-bit, 16-bit or float)",
+        "choices": [
+          "Auto",
+          "8-bit",
+          "16-bit",
+          "Float"
+        ]
+      },
+      "eval_flip": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Also compute FLIP per evaluated image and save its error map next to the evaluation images"
+      },
+      "eval_green_infill": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Also score with opaque green filling the inside of a mesh, --noise-infill-mesh or else the --eval-mask mesh: a see-through surface loses score. Adds a second pass over the views, saved next to the evaluation images, and the share of the green that shows through the surface"
+      },
+      "eval_mask": {
+        "type": "string",
+        "example_default": "",
+        "description": "Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected"
+      },
+      "eval_mask_opacity": {
+        "type": "number",
+        "example_default": 0.8500000238418579,
+        "description": "Rendered opacity a pixel needs to count as covered by a splat mask; lower widens the mask past the outline, higher pulls it in"
+      },
+      "eval_mask_report": {
+        "type": "string",
+        "example_default": "",
+        "description": "Pixel sets scored with the evaluation mask, comma list of mask, unmasked and inverted; the first is the headline set, whose scores go to metrics.csv, the log and this panel"
+      },
+      "eval_space": {
+        "type": "string",
+        "example_default": "distorted",
+        "description": "Reference images for evaluation with --undistort: distorted = the original images, with the render warped into the original lens; undistorted = the undistorted training images",
+        "choices": [
+          "Distorted",
+          "Undistorted"
+        ]
+      },
+      "eval_steps": {
+        "type": "array",
+        "example_default": [
+          7000,
+          30000
+        ]
+      },
+      "export_sky_shell": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Export the learned skysphere as a separate Gaussian shell"
+      },
+      "exposure_correction_grid_start_iter": {
+        "type": "integer",
+        "example_default": 1000,
+        "description": "Iteration at which the local residual grid starts training"
+      },
+      "flat_init": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Initialize Gaussians as flat surfels aligned to point-cloud surface normals"
+      },
+      "flat_init_ratio": {
+        "type": "number",
+        "example_default": 0.05000000074505806,
+        "description": "Initial normal-to-tangent scale ratio (s_min / s_tan) when flat initialization is enabled"
+      },
+      "flat_init_tangent_scale": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Multiplier on local kNN tangent scale during flat surfel initialization"
+      },
+      "gradient_loss_weight": {
+        "type": "number",
+        "example_default": 1.7999999523162842,
+        "description": "From iteration 2000, also matches edges and fine texture of the photos to keep the result sharp; 0 turns it off"
+      },
+      "grow_fraction": {
+        "type": "number",
+        "example_default": -1.0,
+        "description": "Fraction of above-threshold splats to grow (MRNF)"
+      },
+      "grow_until_iter": {
+        "type": "integer",
+        "example_default": 27500,
+        "description": "Stop MRNF growth after this iteration"
+      },
+      "gut": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Gaussian Unscented Transform"
+      },
+      "headless": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Run without visualization"
+      },
+      "image_count_scaler": {
+        "type": "number",
+        "example_default": 1.0
+      },
+      "image_count_scaler_total": {
+        "type": "number",
+        "example_default": 1.0
+      },
+      "init_extent": {
+        "type": "number",
+        "example_default": 3.0,
+        "description": "Extent of random point cloud"
+      },
+      "init_mesh_resolution": {
+        "type": "integer",
+        "example_default": 1024,
+        "description": "Mesh2Splat raster resolution when the init file is a mesh; lowered automatically to fit the splat budget"
+      },
+      "init_num_pts": {
+        "type": "integer",
+        "example_default": 100000,
+        "description": "Number of random points to initialize"
+      },
+      "init_opacity": {
+        "type": "number",
+        "example_default": 0.5,
+        "description": "Initial opacity for new gaussians"
+      },
+      "init_scaling": {
+        "type": "number",
+        "example_default": 0.10000000149011612,
+        "description": "Initial scale for new gaussians"
+      },
+      "invert_masks": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Swap object and background in masks"
+      },
+      "iterations": {
+        "type": "integer",
+        "example_default": 30000,
+        "description": "Maximum number of training iterations",
+        "required": true
+      },
+      "keep_all_checkpoints": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved."
+      },
+      "lambda_dssim": {
+        "type": "number",
+        "example_default": 0.2199999988079071,
+        "description": "Weight for structural similarity loss",
+        "required": true
+      },
+      "late_lr_anneal": {
+        "type": "number",
+        "example_default": 0.05000000074505806,
+        "description": "After growth ends, color and opacity learning slows to this fraction of normal speed by the last iteration, so the model does not memorize single photos; 1 turns it off"
+      },
+      "lidar_depth_late_floor": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)"
+      },
+      "lidar_depth_weight": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)"
+      },
+      "lidar_solid_field": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable LiDAR Solid Field (analytic TSDF, 4-class foreground/sky labels, planar gap bridging)"
+      },
+      "lidar_solid_opacity": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)"
+      },
+      "mask_mode": {
+        "type": "string",
+        "example_default": "none",
+        "description": "Attention mask behavior during training",
+        "choices": [
+          "None",
+          "Segment",
+          "Ignore",
+          "SegmentAndIgnore",
+          "AlphaConsistent"
+        ]
+      },
+      "mask_opacity_penalty_power": {
+        "type": "number",
+        "example_default": 2.0,
+        "description": "Power for opacity penalty in segment mode"
+      },
+      "mask_opacity_penalty_weight": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Opacity penalty weight for segment mode"
+      },
+      "mask_threshold": {
+        "type": "number",
+        "example_default": 0.5,
+        "description": "Threshold for mask binarization"
+      },
+      "max_cap": {
+        "type": "integer",
+        "example_default": 5000000,
+        "description": "Maximum number of gaussians"
+      },
+      "max_elongation_ratio": {
+        "type": "number",
+        "example_default": 25.0,
+        "description": "Upper bound on s_max / s_mid enforced during training (<= 1 disables; MRNF also softly pulls s_max above 1 + 0.5*(R-1))"
+      },
+      "max_flatness_ratio": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Upper bound on s_min / s_mid enforced during training to keep Gaussians flat (0 disables)"
+      },
+      "max_screen_share": {
+        "type": "number",
+        "example_default": 0.5865110158920288,
+        "description": "Shrink splats that cover more than this share of the view; 0 or 1 disables"
+      },
+      "means_lr": {
+        "type": "number",
+        "example_default": 2.1787100195069797e-05,
+        "description": "Learning rate for gaussian positions",
+        "required": true
+      },
+      "means_lr_end": {
+        "type": "number",
+        "example_default": 2.0000000233721948e-07,
+        "description": "Target end learning rate for gaussian positions"
+      },
+      "means_noise_weight": {
+        "type": "number",
+        "example_default": 50.0,
+        "description": "Exploration noise multiplier for means updates (MRNF)"
+      },
+      "min_opacity": {
+        "type": "number",
+        "example_default": 0.003921568859368563,
+        "description": "Minimum opacity for pruning",
+        "required": true
+      },
+      "mip_filter": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable mip filtering (anti-aliasing)"
+      },
+      "morton_reorder_interval": {
+        "type": "integer",
+        "example_default": 5000,
+        "description": "Reorder Gaussians by 3D Morton code every N iterations (0 disables)"
+      },
+      "noise_infill_mesh": {
+        "type": "string",
+        "example_default": "",
+        "description": "Closed mesh whose interior opaque noise Gaussians fill during training, re-coloured every step, so transparent surfaces become opaque (noise guided splatting); left out of exports"
+      },
+      "normal_auto_generate": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Generate missing or size-mismatched maps with DA3 from the full-resolution images/ folder so they work at every training resolution"
+      },
+      "normal_consistency_weight": {
+        "type": "number",
+        "example_default": 0.0010000000474974513,
+        "description": "Weight for depth-normal consistency"
+      },
+      "normal_end_fraction": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Fraction of total iterations at which normal supervision stops; 1.0 keeps it on until the end"
+      },
+      "normal_flatten_weight": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Min-axis scale flattening weight while normal supervision is active"
+      },
+      "normal_loss_space": {
+        "type": "string",
+        "example_default": "auto",
+        "description": "Normal prior coordinate space: auto, camera-opencv, camera-opengl, or world",
+        "choices": [
+          "Auto",
+          "Camera (OpenCV)",
+          "Camera (OpenGL)",
+          "World"
+        ]
+      },
+      "normal_loss_weight": {
+        "type": "number",
+        "example_default": 0.004999999888241291,
+        "description": "Weight for prior normal supervision"
+      },
+      "normal_prior_depth_weight": {
+        "type": "number",
+        "example_default": -1.0,
+        "description": "Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)"
+      },
+      "normal_start_fraction": {
+        "type": "number",
+        "example_default": 0.07999999821186066,
+        "description": "Fraction of total iterations at which normal supervision starts"
+      },
+      "opacity_decay": {
+        "type": "number",
+        "example_default": 0.004000000189989805,
+        "description": "Opacity decay rate per refine (MRNF)"
+      },
+      "opacity_decay_rendered_only": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Fades the opacity only of splats drawn since the last refinement, so splats out of view are not lost; no effect with GUT"
+      },
+      "opacity_lr": {
+        "type": "number",
+        "example_default": 0.02500000037252903,
+        "description": "Learning rate for opacity",
+        "required": true
+      },
+      "opacity_reg": {
+        "type": "number",
+        "example_default": 0.0,
+        "description": "Opacity regularization weight"
+      },
+      "popspa_erank_epsilon": {
+        "type": "number",
+        "example_default": 1.0000000116860974e-07,
+        "description": "Positive numerical epsilon for effective-rank normalization."
+      },
+      "popspa_erank_weight": {
+        "type": "number",
+        "example_default": 0.009999999776482582,
+        "description": "Weight of the effective-rank shape regularizer."
+      },
+      "popspa_first_prune_count": {
+        "type": "integer",
+        "example_default": 0,
+        "description": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically."
+      },
+      "popspa_means_lr": {
+        "type": "number",
+        "example_default": 1.6000000186977559e-06,
+        "description": "Position learning rate for POPSpa optimization."
+      },
+      "popspa_opacities_lr": {
+        "type": "number",
+        "example_default": 0.05000000074505806,
+        "description": "Opacity learning rate for POPSpa optimization."
+      },
+      "popspa_projection_interval": {
+        "type": "integer",
+        "example_default": 50,
+        "description": "Number of sparse steps between projection and dual updates."
+      },
+      "popspa_quaternions_lr": {
+        "type": "number",
+        "example_default": 0.0010000000474974513,
+        "description": "Quaternion learning rate for POPSpa optimization."
+      },
+      "popspa_refine_steps": {
+        "type": "integer",
+        "example_default": 5000,
+        "description": "Photometric recovery steps after the final prune."
+      },
+      "popspa_rho": {
+        "type": "number",
+        "example_default": 0.0005000000237487257,
+        "description": "GaussianSpa penalty coefficient."
+      },
+      "popspa_scales_lr": {
+        "type": "number",
+        "example_default": 0.004999999888241291,
+        "description": "Scale learning rate for POPSpa optimization."
+      },
+      "popspa_seed": {
+        "type": "integer",
+        "example_default": 42,
+        "description": "Random seed for POPSpa optimization."
+      },
+      "popspa_sh0_lr": {
+        "type": "number",
+        "example_default": 0.0024999999441206455,
+        "description": "Degree-zero spherical-harmonic learning rate."
+      },
+      "popspa_shn_lr": {
+        "type": "number",
+        "example_default": 0.0001250000059371814,
+        "description": "Higher-degree spherical-harmonic learning rate."
+      },
+      "popspa_sparsify_steps": {
+        "type": "integer",
+        "example_default": 5000,
+        "description": "GaussianSpa and shape optimization steps after the first prune."
+      },
+      "popspa_ssim_weight": {
+        "type": "number",
+        "example_default": 0.20000000298023224,
+        "description": "SSIM fraction in the POPSpa photometric loss; the remainder uses L1."
+      },
+      "popspa_target_count": {
+        "type": "integer",
+        "example_default": 256000,
+        "description": "Exact final Gaussian count."
+      },
+      "popspa_thin_scale_weight": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Weight of the thin-scale shape regularizer."
+      },
+      "pose_opt": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Refine the training camera poses during training; the refined poses replace the cameras' own"
+      },
+      "ppisp_controller_activation_step": {
+        "type": "integer",
+        "example_default": -1,
+        "description": "Iteration to start controller distillation (negative = final 5000 planned steps)"
+      },
+      "ppisp_controller_lr": {
+        "type": "number",
+        "example_default": 0.0020000000949949026,
+        "description": "Learning rate for PPISP controller"
+      },
+      "ppisp_exposure_from_exif": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Seed per-frame PPISP exposure from image EXIF"
+      },
+      "ppisp_freeze_from_sidecar": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Load PPISP weights from a sidecar and freeze PPISP learning during training"
+      },
+      "ppisp_freeze_gaussians_on_distill": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Freeze Gaussians during controller distillation"
+      },
+      "ppisp_holdout_appearance": {
+        "type": "string",
+        "example_default": "nearest",
+        "description": "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure",
+        "choices": [
+          "Mean",
+          "Nearest"
+        ]
+      },
+      "ppisp_lr": {
+        "type": "number",
+        "example_default": 0.0020000000949949026,
+        "description": "Learning rate for PPISP parameters"
+      },
+      "ppisp_reg_weight": {
+        "type": "number",
+        "example_default": 0.0010000000474974513,
+        "description": "Regularization weight for PPISP parameters"
+      },
+      "ppisp_sidecar_path": {
+        "type": "string",
+        "example_default": ""
+      },
+      "ppisp_use_controller": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable PPISP controller for novel view synthesis"
+      },
+      "ppisp_warmup_steps": {
+        "type": "integer",
+        "example_default": 500,
+        "description": "Steps before PPISP training starts"
+      },
+      "prune_opacity": {
+        "type": "number",
+        "example_default": 0.004999999888241291,
+        "description": "Opacity threshold for pruning"
+      },
+      "random": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Use random initialization instead of SfM"
+      },
+      "ray_depth_lr": {
+        "type": "number",
+        "example_default": 0.009999999776482582,
+        "description": "Lets splats far from the cameras slide along the viewing ray to the depth the views agree on, growing in proportion; largest step as a fraction of the distance, decays with the position LR; 0 turns it off"
+      },
+      "refine_every": {
+        "type": "integer",
+        "example_default": 163,
+        "description": "Interval for adaptive density control",
+        "required": true
+      },
+      "reset_every": {
+        "type": "integer",
+        "example_default": 3000,
+        "description": "Iteration interval for opacity reset"
+      },
+      "rotation_lr": {
+        "type": "number",
+        "example_default": 0.001500000013038516,
+        "description": "Learning rate for rotations",
+        "required": true
+      },
+      "save_steps": {
+        "type": "array",
+        "example_default": [
+          7000,
+          30000
+        ]
+      },
+      "scale_decay": {
+        "type": "number",
+        "example_default": 0.0020000000949949026,
+        "description": "Scale decay rate per refine (MRNF)"
+      },
+      "scale_reg": {
+        "type": "number",
+        "example_default": 0.009999999776482582,
+        "description": "Scale regularization weight"
+      },
+      "scale_reg_decay_power": {
+        "type": "number",
+        "example_default": 0.4000000059604645,
+        "description": "How fast the scale penalty fades to zero over training; higher starts stronger and fades faster, negative keeps it constant"
+      },
+      "scaling_lr": {
+        "type": "number",
+        "example_default": 0.008280159905552864,
+        "description": "Learning rate for gaussian scales",
+        "required": true
+      },
+      "scaling_lr_end": {
+        "type": "number",
+        "example_default": 0.004999999888241291,
+        "description": "Target end learning rate for gaussian scales"
+      },
+      "screen_share_penalty": {
+        "type": "number",
+        "example_default": 0.8470849990844727,
+        "description": "Soft hinge weight on log-scale for splats over the screen-share cap"
+      },
+      "session_colors": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence."
+      },
+      "sh_degree": {
+        "type": "integer",
+        "example_default": 3,
+        "description": "Spherical harmonics degree (0-3)",
+        "required": true
+      },
+      "sh_degree_interval": {
+        "type": "integer",
+        "example_default": 1,
+        "description": "Iterations between SH degree increases"
+      },
+      "sh_rest_reg": {
+        "type": "number",
+        "example_default": 0.375,
+        "description": "Keeps the angle-dependent part of each color small so splats cannot fake detail by changing color with the view; 0 turns it off"
+      },
+      "shs_lr": {
+        "type": "number",
+        "example_default": -1.0,
+        "description": "Learning rate for spherical harmonics",
+        "required": true
+      },
+      "start_refine": {
+        "type": "integer",
+        "example_default": 0,
+        "description": "Iteration to start refinement",
+        "required": true
+      },
+      "steps_scaler": {
+        "type": "number",
+        "example_default": 1.0,
+        "description": "Scale training step counts"
+      },
+      "stop_refine": {
+        "type": "integer",
+        "example_default": 28500,
+        "description": "Iteration to stop refinement",
+        "required": true
+      },
+      "strategy": {
+        "type": "string",
+        "example_default": "mrnf",
+        "description": "Optimization strategy: mcmc, mrnf, or igs+"
+      },
+      "surface_consistent_depth": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Evaluate per-fragment surface depth instead of Gaussian center depth (exact ray density in GUT, first-order conjugate plane in FastGS)"
+      },
+      "thin_structure_weight": {
+        "type": "number",
+        "example_default": 0.5,
+        "description": "Makes errors on thin lines such as cables and branches count more so they are not blurred away; 0 turns it off, 0.5 to 1 works well"
+      },
+      "training_profile": {
+        "type": "string",
+        "example_default": "sfm",
+        "description": "Training preset profile: sfm or lidar (aliases: default, standard, lidar-flat, tersus)"
+      },
+      "tv_loss_weight": {
+        "type": "number",
+        "example_default": 10.0,
+        "description": "Total variation loss weight"
+      },
+      "undistort": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Remove lens distortion before training: each image and its mask, depth and normal map are resampled once from full resolution into a distortion-free pinhole camera, which training then uses. Alternative to --gut for distorted or non-pinhole cameras"
+      },
+      "use_alpha_as_mask": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Use alpha channel from RGBA images as mask source"
+      },
+      "use_bilateral_grid": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable bilateral grid color correction"
+      },
+      "use_depth_loss": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Use dataset depth maps for depth supervision"
+      },
+      "use_edge_map": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Weight MRNF refine signal by Canny edge map on GT images"
+      },
+      "use_error_map": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Weight MRNF refine signal by per-pixel SSIM error map"
+      },
+      "use_exposure_correction": {
+        "type": "boolean",
+        "example_default": true,
+        "description": "Combine a per-photo exposure/white-balance model with a local residual grid"
+      },
+      "use_lidar_priors": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Project the seed LiDAR surfel cloud on GPU into each camera for metric depth and normal supervision"
+      },
+      "use_normal_loss": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Use dataset normal maps for normal supervision"
+      },
+      "use_ppisp": {
+        "type": "boolean",
+        "example_default": false,
+        "description": "Enable per-camera physically plausible image signal processing"
+      }
+    },
+    "key_count": 152
+  },
+  "plugin_pyproject": {
+    "source_files": [
+      "src/python/lfs_plugins/compat.py",
+      "src/python/lfs_plugins/manager.py",
+      "src/python/lfs_plugins/validator.py"
+    ],
+    "host_version": "0.5.5",
+    "plugin_api_version": "1.0",
+    "supported_required_features": [
+      "capabilities.v1",
+      "menus.v1",
+      "operators.v1",
+      "panels.v1",
+      "settings.v1",
+      "signals.v1"
+    ],
+    "sections": {
+      "project": {
+        "required": [
+          "name",
+          "version",
+          "description"
+        ],
+        "optional": [
+          "authors",
+          "dependencies",
+          "readme",
+          "license",
+          "requires-python"
+        ],
+        "types": {
+          "name": "string",
+          "version": "string",
+          "description": "string",
+          "authors": "array",
+          "dependencies": "array"
+        }
+      },
+      "tool.lichtfeld": {
+        "required": [
+          "hot_reload",
+          "plugin_api",
+          "lichtfeld_version",
+          "required_features"
+        ],
+        "optional": [
+          "auto_start",
+          "entry_point",
+          "author",
+          "display_name"
+        ],
+        "types": {
+          "hot_reload": "boolean",
+          "plugin_api": "pep440_specifier",
+          "lichtfeld_version": "pep440_specifier",
+          "required_features": "array<string>",
+          "auto_start": "boolean",
+          "entry_point": "string",
+          "author": "string",
+          "display_name": "string"
+        }
+      }
+    },
+    "required_python_hooks": [
+      "on_load",
+      "on_unload"
+    ]
+  },
+  "batch_manifest": {
+    "source_file": "src/core/parameters.cpp",
+    "root_types": [
+      "object",
+      "array"
+    ],
+    "top_level_allowed_keys": [
+      "args",
+      "jobs",
+      "output_dir",
+      "summary_file",
+      "report_file",
+      "continue_on_failure",
+      "recursive",
+      "dry_run",
+      "timeout_minutes"
+    ],
+    "top_level_types": {
+      "args": "array<string>",
+      "jobs": "array<job>",
+      "output_dir": "string",
+      "summary_file": "string",
+      "report_file": "string",
+      "continue_on_failure": "boolean",
+      "recursive": "boolean",
+      "dry_run": "boolean",
+      "timeout_minutes": "integer"
+    },
+    "job_required_keys": [
+      "dataset"
+    ],
+    "job_allowed_keys": [
+      "dataset",
+      "name",
+      "output",
+      "config",
+      "args"
+    ],
+    "job_types": {
+      "dataset": "string",
+      "name": "string",
+      "output": "string",
+      "config": "string",
+      "args": "array<string>"
+    }
+  },
+  "temporal_capture_manifest": {
+    "source_file": "src/training/components/temporal_capture.hpp",
+    "formats": {
+      "sequence_manifest": {
+        "filename": "sequence.json",
+        "required_keys": [
+          "frames"
+        ],
+        "min_frames": 2,
+        "frame_variants": {
+          "exported_sequence": {
+            "required": [
+              "frame",
+              "seconds",
+              "dataset"
+            ],
+            "types": {
+              "frame": "integer",
+              "seconds": "number",
+              "dataset": "string"
+            }
+          },
+          "capture_plan": {
+            "required": [
+              "frame",
+              "seconds",
+              "capture",
+              "ordinal"
+            ],
+            "types": {
+              "frame": "integer",
+              "seconds": "number",
+              "capture": "string",
+              "ordinal": "integer"
+            }
+          }
+        },
+        "invariants": [
+          "frames must contain at least 2 entries",
+          "frame numbers and seconds must be finite and strictly increasing",
+          "capture_plan ordinals must start at 0 and be consecutive",
+          "all frames in a manifest must use the same layout (either all 'dataset' or all 'capture')"
+        ]
+      },
+      "synchronized_colmap_timestamps": {
+        "filename": "frame_timestamps.json",
+        "required_keys": [
+          "logical_origin_timestamp_ns",
+          "cameras"
+        ],
+        "types": {
+          "logical_origin_timestamp_ns": "integer",
+          "cameras": "object<camera_folder, {timestamp_ns: array<integer>}>"
+        },
+        "invariants": [
+          "logical_origin_timestamp_ns >= 0",
+          "at least 2 cameras required",
+          "each camera must share the exact same sorted timestamp_ns array (>= 2 entries)"
+        ]
+      }
+    }
+  },
+  "slam_calibration": {
+    "source_file": "src/slam/calibration.cpp",
+    "projection_models": [
+      "PINHOLE",
+      "OPENCV",
+      "OPENCV_FISHEYE"
+    ],
+    "single_camera": {
+      "required_keys": [
+        "width",
+        "height",
+        "fx",
+        "fy",
+        "cx",
+        "cy"
+      ],
+      "optional_keys": [
+        "projection_model",
+        "model",
+        "k1",
+        "k2",
+        "k3",
+        "k4",
+        "p1",
+        "p2",
+        "distortion_coefficients_k1_k2_k3_k4",
+        "principal_point_source"
+      ]
+    },
+    "multi_camera_rig": {
+      "sensor_array_keys": [
+        "cameras",
+        "sensors"
+      ],
+      "optional_top_level_keys": [
+        "single_lens"
+      ],
+      "sensor_required_keys": [
+        "width",
+        "height",
+        "fx",
+        "fy",
+        "cx",
+        "cy"
+      ],
+      "sensor_optional_keys": [
+        "name",
+        "video_stream_index",
+        "active",
+        "projection_model",
+        "model",
+        "k1",
+        "k2",
+        "k3",
+        "k4",
+        "p1",
+        "p2",
+        "distortion_coefficients_k1_k2_k3_k4",
+        "principal_point_source",
+        "T_sensor_from_rig",
+        "T_rig_from_sensor",
+        "R_sr",
+        "t_sr",
+        "sensor_origin_in_rig"
+      ]
+    }
+  },
+  "theme_v2": {
+    "source_file": "docs/static/examples/theme-family-v2.json",
+    "schema_version": 2,
+    "top_level_required": [
+      "schema_version",
+      "id",
+      "name",
+      "variants"
+    ],
+    "top_level_optional": [
+      "shared"
+    ],
+    "variant_names": [
+      "dark",
+      "light"
+    ],
+    "variant_required": [
+      "id",
+      "name"
+    ],
+    "variant_optional": [
+      "label_key",
+      "fallback",
+      "order",
+      "button",
+      "context_menu",
+      "fonts",
+      "gradients",
+      "menu",
+      "overlay",
+      "palette",
+      "shadows",
+      "sizes",
+      "viewport",
+      "vignette"
+    ],
+    "style_sections": {
+      "button": {
+        "tint_active": "number",
+        "tint_hover": "number",
+        "tint_normal": "number"
+      },
+      "context_menu": {
+        "header_active_alpha": "number",
+        "header_alpha": "number",
+        "header_hover_alpha": "number",
+        "item_spacing": "array",
+        "padding": "array",
+        "rounding": "number"
+      },
+      "fonts": {
+        "base_size": "number",
+        "bold_path": "string",
+        "heading_size": "number",
+        "large_size": "number",
+        "regular_path": "string",
+        "section_size": "number",
+        "small_size": "number"
+      },
+      "gradients": {
+        "histogram_fill": "object",
+        "histogram_header": "object",
+        "histogram_selection": "object",
+        "panel_body": "object",
+        "progress": "object",
+        "scrubber_fill": "object",
+        "scrubber_track": "object",
+        "section_header": "object",
+        "section_header_hover": "object",
+        "window_body": "object",
+        "window_title": "object"
+      },
+      "menu": {
+        "active_alpha": "number",
+        "bg_lighten": "number",
+        "border_alpha": "number",
+        "bottom_border_darken": "number",
+        "frame_padding": "array",
+        "hover_lighten": "number",
+        "item_spacing": "array",
+        "popup_border_size": "number",
+        "popup_lighten": "number",
+        "popup_padding": "array",
+        "popup_rounding": "number"
+      },
+      "overlay": {
+        "background": "array",
+        "border": "array",
+        "highlight": "array",
+        "icon": "array",
+        "selection": "array",
+        "text": "array",
+        "text_dim": "array"
+      },
+      "palette": {
+        "background": "array",
+        "border": "array",
+        "error": "array",
+        "info": "array",
+        "primary": "array",
+        "primary_dim": "array",
+        "row_even": "array",
+        "row_odd": "array",
+        "secondary": "array",
+        "success": "array",
+        "surface": "array",
+        "surface_bright": "array",
+        "text": "array",
+        "text_dim": "array",
+        "warning": "array"
+      },
+      "shadows": {
+        "alpha": "number",
+        "blur": "number",
+        "enabled": "boolean",
+        "offset": "array"
+      },
+      "sizes": {
+        "border_size": "number",
+        "child_border_size": "number",
+        "frame_padding": "array",
+        "frame_rounding": "number",
+        "grab_min_size": "number",
+        "grab_rounding": "number",
+        "indent_spacing": "number",
+        "item_inner_spacing": "array",
+        "item_spacing": "array",
+        "popup_border_size": "number",
+        "popup_rounding": "number",
+        "scrollbar_rounding": "number",
+        "scrollbar_size": "number",
+        "tab_rounding": "number",
+        "toolbar_button_size": "number",
+        "toolbar_padding": "number",
+        "toolbar_spacing": "number",
+        "window_padding": "array",
+        "window_rounding": "number"
+      },
+      "viewport": {
+        "border_alpha": "number",
+        "border_darken": "number",
+        "border_size": "number",
+        "corner_radius": "number"
+      },
+      "vignette": {
+        "enabled": "boolean",
+        "intensity": "number",
+        "radius": "number",
+        "softness": "number"
+      }
+    }
+  }
+}

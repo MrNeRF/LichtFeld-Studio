@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">Four-Layer RmlUI Panel Architecture in LichtFeld Studio 0.5.5</title>
+  <desc id="desc">LichtFeld Studio retained panels compose four layers: .rml markup templates, .rcss layout geometry, .theme.rcss design tokens, and Python Panel with reactive PanelStateBinding, connected cleanly to RmlUI rendering and hot reload.</desc>
+  <defs>
+    <marker id="head-blue" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#1457ff"/>
+    </marker>
+    <marker id="head-green" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#059669"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfefe"/>
+      <stop offset="1" stop-color="#f5f8fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="580" fill="url(#bg)"/>
+
+  <!-- Heading -->
+  <text x="56" y="56" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="30" font-weight="700">Four-layer RmlUI panel architecture</text>
+  <text x="56" y="86" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="16">Separate structure, layout, theme tokens, and reactive Python state — with instant hot reload.</text>
+
+  <!-- Left: 4 stacked layers -->
+  <text x="56" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">AUTHORING LAYERS (STRICT SEPARATION)</text>
+
+  <!-- Layer 1: RML -->
+  <rect x="56" y="146" width="668" height="84" rx="14" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <rect x="76" y="164" width="96" height="26" rx="13" fill="#1457ff"/>
+  <text x="124" y="182" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1 · .rml</text>
+  <text x="192" y="182" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Document Markup &amp; Bindings</text>
+  <text x="192" y="208" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">&lt;rml&gt; · data-model · data-value · data-event-click · setting-slider</text>
+
+  <!-- Layer 2: RCSS -->
+  <rect x="56" y="244" width="668" height="84" rx="14" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <rect x="76" y="262" width="96" height="26" rx="13" fill="#334155"/>
+  <text x="124" y="280" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">2 · .rcss</text>
+  <text x="192" y="280" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Layout, Geometry &amp; Spacing</text>
+  <text x="192" y="306" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Flex/grid flow, dp sizing, density rhythm &amp; scroll regions (no raw colors)</text>
+
+  <!-- Layer 3: Theme RCSS -->
+  <rect x="56" y="342" width="668" height="84" rx="14" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <rect x="76" y="360" width="96" height="26" rx="13" fill="#c2410c"/>
+  <text x="124" y="378" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11" font-weight="800">3 · .theme</text>
+  <text x="192" y="378" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Theme v2 Tokens &amp; Surface Palette</text>
+  <text x="192" y="404" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">@{surface} · @{text} · @{accent} · weights 400/600 · dark/light swap</text>
+
+  <!-- Layer 4: Python -->
+  <rect x="56" y="440" width="668" height="90" rx="14" fill="#101828"/>
+  <rect x="76" y="458" width="96" height="26" rx="13" fill="#047857"/>
+  <text x="124" y="476" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">4 · Python</text>
+  <text x="192" y="476" fill="#ffffff" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">lf.ui.Panel &amp; PanelStateBinding</text>
+  <text x="192" y="502" fill="#9db1d4" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">on_bind_model() · on_mount() · on_update() · ScrubFieldController</text>
+
+  <!-- Connector arrows left -> right -->
+  <line x1="724" y1="188" x2="778" y2="274" stroke="#1457ff" stroke-width="2" marker-end="url(#head-blue)"/>
+  <line x1="724" y1="286" x2="778" y2="298" stroke="#1457ff" stroke-width="2" marker-end="url(#head-blue)"/>
+  <line x1="724" y1="384" x2="778" y2="322" stroke="#1457ff" stroke-width="2" marker-end="url(#head-blue)"/>
+  <line x1="724" y1="484" x2="778" y2="394" stroke="#059669" stroke-width="2.2" marker-end="url(#head-green)"/>
+
+  <!-- Right: Native RmlUI Runtime & Panel Spaces -->
+  <text x="790" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">NATIVE RMLUI RUNTIME</text>
+
+  <rect x="790" y="146" width="354" height="384" rx="16" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="814" y="182" fill="#047857" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="19" font-weight="700">Unified Panel Host</text>
+  <text x="814" y="204" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">One base class scales from draw(ui) to DOM</text>
+
+  <rect x="812" y="226" width="310" height="114" rx="12" fill="#ffffff" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="828" y="252" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">Panel Spaces (PanelSpace)</text>
+  <text x="828" y="276" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">MAIN_PANEL_TAB · SIDE_PANEL</text>
+  <text x="828" y="296" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">FLOATING · STATUS_BAR</text>
+  <text x="828" y="316" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">VIEWPORT_OVERLAY · SCENE_HEADER</text>
+
+  <rect x="812" y="356" width="310" height="152" rx="12" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <text x="828" y="382" fill="#101828" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="14" font-weight="800">Built-In Integration Points</text>
+  <text x="828" y="406" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">• Declarative menus &amp; UI hook slots</text>
+  <text x="828" y="428" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">• Native file dialogs &amp; modal prompts</text>
+  <text x="828" y="450" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">• DynamicTexture GPU previews</text>
+  <text x="828" y="472" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">• Live .rml / .rcss / theme hot reload</text>
+  <text x="828" y="494" fill="#667085" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="10.2">poll: SCENE | SELECTION | TRAINING</text>
+
+  <!-- Footer note -->
+  <text x="56" y="558" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Retained panels inherit default shells automatically when template is empty, or load plugin-local .rml/.rcss files.</text>
+</svg>
