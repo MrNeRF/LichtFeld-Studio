@@ -537,6 +537,7 @@ namespace lfs::slam::cuda {
             if (n <= capacity)
                 return;
             const size_t next_cap = std::max<size_t>(512u, std::max(n, capacity * 2u));
+            capacity = 0;
             if (d_in) {
                 checkCuda(cudaFree(d_in), "free d_in");
                 d_in = nullptr;

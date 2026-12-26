@@ -1540,9 +1540,11 @@ namespace lfs::slam {
         // skips PopSIFT, CPU thumbnail readback, and local-map descriptor search on ~90%+ of frames
         // while seamlessly falling back to full PopSIFT whenever a keyframe is due or tracks thin out.
         const bool klt_capable =
-            p.klt_enabled && p.rig_bodies.empty() && frame.rgb.is_valid() &&
+            p.klt_enabled && p.rig_bodies.empty() && frame.source_image_path.empty() &&
+            frame.rgb.is_valid() &&
             frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 && frame.rgb.dtype() == core::DataType::UInt8 &&
-            frame.rgb.shape()[0] >= 32 && frame.rgb.shape()[1] >= 32;
+            frame.rgb.shape()[0] >= 32 && frame.rgb.shape()[1] >= 32 &&
+            int(frame.rgb.shape()[1]) == active_cal.width && int(frame.rgb.shape()[0]) == active_cal.height;
         bool curr_pyr_built = false;
         double rejected_klt_ms = 0.0;
         const bool allow_klt_over_prepared = !prepared || p.ordered_offline_reconstruction;
@@ -1578,6 +1580,7 @@ namespace lfs::slam {
                                                      p.klt_workspace.get());
                     const auto klt_done = std::chrono::steady_clock::now();
 
+                    const size_t masked_before_klt = state.masked_keypoints_rejected;
                     std::vector<engine::SlamEngine::KltTrackedObservation> tracked_obs;
                     tracked_obs.reserve(klt_out.size());
                     for (size_t i = 0; i < klt_out.size(); ++i) {
@@ -1657,6 +1660,7 @@ namespace lfs::slam {
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pub_start).count();
                         return;
                     }
+                    state.masked_keypoints_rejected = masked_before_klt;
                     switch (klt_status) {
                     case engine::SlamEngine::KltCommitStatus::LowTracked: ++p.klt_fail_low_track; break;
                     case engine::SlamEngine::KltCommitStatus::PoseRejected: ++p.klt_fail_pose; break;
@@ -3084,7 +3088,11 @@ namespace lfs::slam {
                 }
                 return changed;
             },
-            on_extract_highres);
+            on_extract_highres,
+            [&](const std::string_view stage_msg) {
+                state.message = std::string(stage_msg);
+                publish();
+            });
         state.final_ba_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
         state.final_ba_attempted = p.final_sparse_ba_budget_seconds > 0.0;
         state.final_ba_applied = ba.applied;

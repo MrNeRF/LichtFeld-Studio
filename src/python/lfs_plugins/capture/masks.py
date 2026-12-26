@@ -294,9 +294,14 @@ def sam_tool_status(s) -> str:
         st = getattr(s, "mask_range_status", None) or {}
         stage = str(st.get("stage") or "").strip().lower()
         base = {
+            "preparing": "Preparing frames",
             "staging": "Staging frames",
+            "patches": "Extracting patches",
+            "motion": "Analyzing motion",
+            "seed": "Seeding subject",
             "forward": "Tracking forward",
             "reverse": "Tracking reverse",
+            "writing": "Writing masks",
         }.get(stage, lf.ui.tr("image_preview.sam_tracking"))
         lens_idx = int(st.get("lens_index", 0) or 0)
         lens_tot = int(st.get("lens_total", 0) or 0)

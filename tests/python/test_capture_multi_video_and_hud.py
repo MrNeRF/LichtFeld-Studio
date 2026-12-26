@@ -4837,12 +4837,12 @@ def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monk
     assert done == [True, True, True, True]
     assert not rail_model.bindings["step3_has_progress"]()
 
-    # Verify capture_rail.rml binds the step 3 progress bar cleanly inside Stage 4's cs-steps container.
+    # Verify capture_rail.rml binds the step 0, step 2 (refining), and step 3 progress bars cleanly inside Stage 4's cs-steps container.
     rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
     root = ET.fromstring(rml.read_text(encoding="utf-8"))
     steps_box = next(el for el in root.iter("div") if "cs-steps" in el.get("class", "").split())
     step_bars = [el.get("data-if") for el in steps_box.iter("progress") if "cs-step-progress" in el.get("class", "").split()]
-    assert step_bars == ["step0_on", "step3_has_progress"]
+    assert step_bars == ["step0_on", "step2_on", "step3_has_progress"]
 
 
 def test_capture_operator_mask_stage3_flow_live_preview_and_slam_overlay(capture_modules, monkeypatch):

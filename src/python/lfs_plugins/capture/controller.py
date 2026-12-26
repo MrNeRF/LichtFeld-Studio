@@ -2608,10 +2608,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def set_frame_sel_export_fps(self, fps: float) -> None:
         val = float(fps)
         clamped = max(0.1, min(30.0, val))
-        if abs(clamped - self.frame_sel_export_fps) < 1e-6 and self.frame_sel_max_frames == 0:
+        if (abs(clamped - self.frame_sel_export_fps) < 1e-6 and self.frame_sel_max_frames == 0
+                and not self.frame_sel_overlap_only):
             return
         self.frame_sel_export_fps = clamped
         self.frame_sel_max_frames = 0
+        self.frame_sel_overlap_only = False
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 
@@ -2691,9 +2693,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_frame_sel_max_frames(self, count: float) -> None:
         clamped = int(max(0, round(float(count))))
-        if clamped == self.frame_sel_max_frames:
+        if clamped == self.frame_sel_max_frames and not (clamped > 0 and self.frame_sel_overlap_only):
             return
         self.frame_sel_max_frames = clamped
+        if clamped > 0:
+            self.frame_sel_overlap_only = False
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 

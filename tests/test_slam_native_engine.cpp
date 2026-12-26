@@ -17086,4 +17086,22 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
     EXPECT_EQ(m_after.status, TrackingStatus::Tracking);
     EXPECT_TRUE(m_after.pose_valid);
     EXPECT_GE(m_after.inliers, 80u);
+
+    // 5. SlamEngine::finish() reports refining sub-stage messages through on_stage.
+    std::vector<std::string> stages;
+    (void)engine.finish({}, {}, {}, [&](const std::string_view stage_msg) {
+        stages.emplace_back(stage_msg);
+    });
+    EXPECT_FALSE(stages.empty());
+    EXPECT_NE(std::find(stages.begin(), stages.end(), "Enriching spatial covisibility"), stages.end());
+    EXPECT_NE(std::find(stages.begin(), stages.end(), "Running Global BA"), stages.end());
+    EXPECT_NE(std::find(stages.begin(), stages.end(), "Refining trajectory & scale"), stages.end());
+
+    // 6. GrayPyramidU8::valid() rejects partially constructed pyramids.
+    lfs::slam::cuda::GrayPyramidU8 partial_pyr;
+    partial_pyr.width = 64;
+    partial_pyr.height = 64;
+    partial_pyr.levels[0] =
+        lfs::core::Tensor::empty({64, 64}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+    EXPECT_FALSE(partial_pyr.valid());
 }
