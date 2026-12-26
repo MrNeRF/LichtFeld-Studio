@@ -5210,6 +5210,7 @@ namespace lfs::io {
                             std::tie(codec_rgb16, codec_w, codec_h, codec_c) =
                                 lfs::core::load_image_u16(item.path, 1, 0);
                         } catch (const std::exception& e) {
+                            // LFS-CENSUS-OK(empty-catch): falls back to stb_image and preserves codec_detail in the error path below
                             codec_detail = e.what();
                             codec_rgb16 = nullptr;
                         }

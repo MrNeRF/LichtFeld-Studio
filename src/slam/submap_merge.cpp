@@ -2959,6 +2959,7 @@ namespace lfs::slam {
                             if (probe.next(sf, std::max(0.0, target_t - 0.1)) && sf.rgb.is_valid())
                                 sample_frames.push_back(std::move(sf));
                         } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): stop sampling optional probe frames if seeking fails on this container
                             break;
                         }
                     }
