@@ -811,14 +811,14 @@ add_subdirectory(src/python)
 
 if(LFS_HIDDEN_SYMBOLS AND NOT WIN32)
     # Match the libraries using LFS_*_API DLL exports; leave static libraries alone.
-    set_target_properties(lfs_logger lfs_error lfs_file_io lfs_image_codecs lfs_media lfs_core lfs_visualizer lfs_mcp PROPERTIES
+    set_target_properties(lfs_logger lfs_error lfs_file_io lfs_image_codecs lfs_media lfs_core lfs_visualizer lfs_mcp lfs_python_runtime PROPERTIES
         CXX_VISIBILITY_PRESET hidden
         CUDA_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
     )
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # ELF shared links otherwise defer missing exports until Python imports the module.
-        foreach(_lfs_export_consumer IN ITEMS lfs_logger lfs_error lfs_file_io lfs_image_codecs lfs_media lfs_core lfs_visualizer lfs_mcp lfs_py)
+        foreach(_lfs_export_consumer IN ITEMS lfs_logger lfs_error lfs_file_io lfs_image_codecs lfs_media lfs_core lfs_visualizer lfs_mcp lfs_python_runtime lfs_py)
             target_link_options(${_lfs_export_consumer} PRIVATE "LINKER:--no-undefined")
         endforeach()
         # SPZ globals must stay local: the Python module links another copy of its archive.
@@ -976,6 +976,12 @@ target_link_libraries(${PROJECT_NAME}
         $<$<NOT:$<PLATFORM_ID:Darwin>>:SDL3::SDL3>
 )
 if(APPLE)
+    # lfs_python_runtime resolves CPython from the host executable via
+    # -undefined,dynamic_lookup; force-load the static archive so ld64 retains
+    # every Py_* symbol even when the executable has no direct references.
+    find_package(Python REQUIRED COMPONENTS Development.Embed)
+    target_link_options(${PROJECT_NAME} PRIVATE
+        "LINKER:-force_load,$<TARGET_LINKER_FILE:Python::Python>")
     target_link_libraries(${PROJECT_NAME} PRIVATE lfs_python_embed)
 endif()
 if(LFS_HAS_CUDA)
