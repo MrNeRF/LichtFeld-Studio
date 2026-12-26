@@ -18,6 +18,7 @@
 #include "lidar_inertial_slam.hpp"
 #include "preprocessing/lens_views.hpp"
 #include "preview.hpp"
+#include "recording_calibration.hpp"
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
 #include "sift_matcher.hpp"
@@ -3369,6 +3370,7 @@ namespace lfs::slam {
                 if (initial_local_seek > 0.0 && !options.realtime)
                     active_video->seek(initial_local_seek);
                 std::unordered_map<size_t, std::optional<AutoCircularFisheyeProbeResult>> clip_fisheye_probes;
+                std::unordered_map<size_t, std::optional<Calibration>> clip_insta360_fisheye_probes;
                 auto probe_clip_fisheye = [&](size_t idx, const Calibration& fallback_cal,
                                               int trk_w, int trk_h)
                     -> const std::optional<AutoCircularFisheyeProbeResult>& {
@@ -3376,6 +3378,18 @@ namespace lfs::slam {
                     if (inserted && options.calibration.empty()) {
                         it->second = probeVideoAutoCircularFisheye(
                             clip_paths[idx], video_options, fallback_cal, trk_w, trk_h, stop);
+                    }
+                    return it->second;
+                };
+                auto probe_clip_insta360_fisheye = [&](size_t idx, const Calibration& pinhole_base)
+                    -> const std::optional<Calibration>& {
+                    auto [it, inserted] = clip_insta360_fisheye_probes.try_emplace(idx);
+                    if (inserted && options.calibration.empty() &&
+                        pinhole_base.source.starts_with("Automatic pinhole")) {
+                        if (auto verified = verifyInsta360SingleLensFisheyeForVideo(
+                                clip_paths[idx], video_options, pinhole_base, stop)) {
+                            it->second = verified->calibration;
+                        }
                     }
                     return it->second;
                 };
@@ -3534,6 +3548,9 @@ namespace lfs::slam {
                     initial_native_aperture_mask = fisheye_probe->native_mask;
                 } else {
                     probe_anycalib_auto_pinhole(start_clip_idx, calibration);
+                    if (const auto& verified = probe_clip_insta360_fisheye(start_clip_idx, calibration)) {
+                        calibration = *verified;
+                    }
                 }
                 state.calibration_source = calibration.source;
                 state.centered_principal_point = calibration.centered_principal_point;
@@ -3688,6 +3705,11 @@ namespace lfs::slam {
                                     clip_cal = fisheye_probe->calibration;
                                     pending_clip_tracking_mask = fisheye_probe->tracking_mask;
                                     pending_clip_native_mask = fisheye_probe->native_mask;
+                                } else {
+                                    probe_anycalib_auto_pinhole(clip_idx, clip_cal);
+                                    if (const auto& verified = probe_clip_insta360_fisheye(clip_idx, clip_cal)) {
+                                        clip_cal = *verified;
+                                    }
                                 }
                                 pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                 local_next_timestamp = 0.0;
@@ -3751,6 +3773,11 @@ namespace lfs::slam {
                                                 clip_cal = fisheye_probe->calibration;
                                                 pending_clip_tracking_mask = fisheye_probe->tracking_mask;
                                                 pending_clip_native_mask = fisheye_probe->native_mask;
+                                            } else {
+                                                probe_anycalib_auto_pinhole(clip_idx, clip_cal);
+                                                if (const auto& verified = probe_clip_insta360_fisheye(clip_idx, clip_cal)) {
+                                                    clip_cal = *verified;
+                                                }
                                             }
                                             pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                             local_next_timestamp = seek_local;

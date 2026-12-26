@@ -183,6 +183,37 @@ namespace lfs::slam {
             return std::nullopt;
         }
 
+        void populateAutoPinholeCalibration(RecordingMetadata& result) {
+            auto& report = result.report;
+            if (!report.contains("video_tracks") || report["video_tracks"].size() != 1)
+                return;
+            const auto& track = report["video_tracks"][0];
+            const int w = track.at("width").get<int>();
+            const int h = track.at("height").get<int>();
+            if (w <= 0 || h <= 0)
+                return;
+            if (track.value("display_rotation", 0) == 0) {
+                if (w % 2 == 0 && w / 2 == h)
+                    report["packed_fisheye_candidate"] = "side_by_side";
+                else if (h % 2 == 0 && h / 2 == w)
+                    report["packed_fisheye_candidate"] = "top_bottom";
+            }
+            Calibration est;
+            est.model = Calibration::Model::Pinhole;
+            est.width = w;
+            est.height = h;
+            const double focal = 0.60 * std::hypot(double(w), double(h));
+            est.fx = focal;
+            est.fy = focal;
+            est.cx = 0.5 * double(w);
+            est.cy = 0.5 * double(h);
+            est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+            est.centered_principal_point = true;
+            result.tracking_calibration = est;
+            report["tracking_calibration_ready"] = true;
+            report["status"] = est.source;
+        }
+
         void annotateClipHealthReport(RecordingMetadata& result) {
             auto& report = result.report;
             int eis_status = -1;
@@ -492,7 +523,8 @@ namespace lfs::slam {
             if (result.insta360->maker) {
                 report["product"] = result.insta360->maker->camera_type;
                 report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
-                if (isSupportedSplitInsv(*result.insta360) && report["video_tracks"].size() == 1) {
+                if (extension == ".insv" && isSupportedSplitInsv(*result.insta360) &&
+                    report["video_tracks"].size() == 1) {
                     const auto& companion_path = result.split_insv_companion = potentialSplitInsvCompanionPath(video);
                     std::error_code companion_ec;
                     if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec)) {
@@ -537,6 +569,9 @@ namespace lfs::slam {
                 }
             }
             report["status"] = "Insta360 lens profiles and sensor metadata loaded. Inter-lens calibration still needs validation before shared-rig tracking.";
+            if (extension != ".insv" && report["video_tracks"].size() == 1) {
+                populateAutoPinholeCalibration(result);
+            }
             annotateClipHealthReport(result);
             appendRecordingLensReport(result);
             return result;
@@ -605,33 +640,7 @@ namespace lfs::slam {
                     result.srt = std::make_shared<const SrtMetadata>(std::move(*srt));
                 }
             }
-            if (report["video_tracks"].size() == 1) {
-                const auto& track = report["video_tracks"][0];
-                const int w = track.at("width").get<int>();
-                const int h = track.at("height").get<int>();
-                if (w > 0 && h > 0) {
-                    if (track.value("display_rotation", 0) == 0) {
-                        if (w % 2 == 0 && w / 2 == h)
-                            report["packed_fisheye_candidate"] = "side_by_side";
-                        else if (h % 2 == 0 && h / 2 == w)
-                            report["packed_fisheye_candidate"] = "top_bottom";
-                    }
-                    Calibration est;
-                    est.model = Calibration::Model::Pinhole;
-                    est.width = w;
-                    est.height = h;
-                    const double focal = 0.60 * std::hypot(double(w), double(h));
-                    est.fx = focal;
-                    est.fy = focal;
-                    est.cx = 0.5 * double(w);
-                    est.cy = 0.5 * double(h);
-                    est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
-                    est.centered_principal_point = true;
-                    result.tracking_calibration = est;
-                    report["tracking_calibration_ready"] = true;
-                    report["status"] = est.source;
-                }
-            }
+            populateAutoPinholeCalibration(result);
             annotateClipHealthReport(result);
             appendRecordingLensReport(result);
             return result;

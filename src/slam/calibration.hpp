@@ -44,8 +44,9 @@ namespace lfs::slam {
             return source.starts_with("Automatic pinhole") || isAutoCircularFisheye();
         }
         [[nodiscard]] bool isNominalEmbeddedFisheye() const {
-            return model == Model::Fisheye && centered_principal_point &&
-                   !device_serial.empty() && source.starts_with("Embedded ");
+            return model == Model::Fisheye &&
+                   ((centered_principal_point && !device_serial.empty() && source.starts_with("Embedded ")) ||
+                    source.starts_with("Embedded Insta360 single-lens fisheye"));
         }
         [[nodiscard]] bool supportsWideHemisphere() const {
             return isAutoCircularFisheye();

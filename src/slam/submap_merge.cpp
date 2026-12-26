@@ -13,6 +13,7 @@
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "preview.hpp"
+#include "recording_calibration.hpp"
 #include "sift_matcher.hpp"
 #include "sky_mask_tracker.hpp"
 #include "srt_metadata.hpp"
@@ -3972,6 +3973,12 @@ namespace lfs::slam {
                             if (!entry.result) {
                                 Calibration probed = cal_raw;
                                 probe_anycalib_for_clip(chunk.path, probed);
+                                if (probed.source.starts_with("Automatic pinhole")) {
+                                    if (auto verified = verifyInsta360SingleLensFisheyeForVideo(
+                                            chunk.path, base_vopts, probed, stop)) {
+                                        probed = verified->calibration;
+                                    }
+                                }
                                 entry.anycalib_calibration = std::move(probed);
                             }
                         });

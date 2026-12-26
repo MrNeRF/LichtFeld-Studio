@@ -13747,6 +13747,286 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     EXPECT_THROW((void)CaptureSource::open(primary), std::invalid_argument);
 }
 
+TEST(MultiBodyDualFisheye, SingleLensInsta360Mp4UsesAutoPinholeWithoutSplitPairing) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by VideoEncoder";
+
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insta360_single_mp4_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    const auto encode_16x9 = [&](const std::filesystem::path& path, const int count, const float intensity) {
+        const auto mp4 = dir / "fixture.mp4";
+        lfs::io::video::VideoEncoder encoder;
+        ASSERT_TRUE(encoder.open(mp4, {.preset = lfs::io::video::VideoPreset::CUSTOM,
+                                       .width = 128,
+                                       .height = 72,
+                                       .framerate = 4})
+                        .has_value());
+        const auto frame = lfs::core::Tensor::from_vector(
+            std::vector<float>(128 * 72 * 3, intensity), {72, 128, 3}, lfs::core::Device::CUDA);
+        for (int i = 0; i < count; ++i)
+            ASSERT_TRUE(encoder.writeFrameGpu(frame.ptr<float>(), 128, 72, frame.stream()).has_value());
+        ASSERT_TRUE(encoder.close().has_value());
+        lfs::core::native_fs::rename(mp4, path);
+    };
+    const auto append_insta_trailer = [&](const std::filesystem::path& path,
+                                          std::string_view camera_type,
+                                          std::string_view offset_v3 = {}) {
+        std::vector<uint8_t> maker;
+        appendProtoString(maker, 2, camera_type);
+        if (!offset_v3.empty())
+            appendProtoString(maker, 54, offset_v3);
+        const auto trailer = dir / "trailer.bin";
+        writeMinimalInsvTrailer(trailer, maker, true);
+        std::ifstream input(lfs::core::native_fs::native_path(trailer), std::ios::binary);
+        std::ofstream output(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::app);
+        output << input.rdbuf();
+        ASSERT_TRUE(output);
+    };
+
+    // 1. Single-lens Insta360 X5 16:9 .mp4 with 1-lens offset_v3 sensor profile and sibling _10_.mp4.
+    const auto x5_primary = dir / "VID_20260509_154718_00_209.mp4";
+    const auto x5_sibling = dir / "VID_20260509_154718_10_209.mp4";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x5_primary, 4, 0.35f));
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x5_sibling, 4, 0.65f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(
+        x5_primary, "Insta360 X5",
+        "1_1.0_2500.0_2500.0_2688.0_2688.0_0_0_0_0_0_0_0_0_0_0_0_5376_5376_0_1"));
+
+    EXPECT_EQ(resolveRecordingVideoPaths({x5_sibling, x5_primary}, CameraVendor::Auto),
+              (std::vector{x5_sibling, x5_primary}));
+
+    const auto meta_x5 = readRecordingMetadata(x5_primary, CameraVendor::Auto);
+    EXPECT_EQ(meta_x5.detected_vendor, CameraVendor::Insta360);
+    EXPECT_EQ(meta_x5.report.at("product"), "Insta360 X5");
+    EXPECT_TRUE(meta_x5.report.at("tracking_calibration_ready").get<bool>());
+    ASSERT_TRUE(meta_x5.tracking_calibration.has_value());
+    EXPECT_EQ(meta_x5.report.at("tracking_calibration_kind"), "auto_pinhole");
+    EXPECT_EQ(meta_x5.report.at("video_tracks").size(), 1u);
+    EXPECT_FALSE(meta_x5.hasPairedSplitInsvTracks());
+    ASSERT_EQ(meta_x5.report.at("lens_calibration_profiles").size(), 1u);
+    ASSERT_EQ(meta_x5.report.at("lenses").size(), 1u);
+    EXPECT_EQ(meta_x5.report.at("lenses")[0].at("profile_id"), "single:active");
+    EXPECT_EQ(meta_x5.report.at("lenses")[0].at("model"), "PINHOLE");
+
+    Calibration loaded_cal;
+    ASSERT_NO_THROW(loaded_cal = loadCalibration(x5_primary, {}, 128, 72, CameraVendor::Auto));
+    EXPECT_EQ(loaded_cal.model, Calibration::Model::Pinhole);
+    EXPECT_EQ(loaded_cal.width, 128);
+    EXPECT_EQ(loaded_cal.height, 72);
+    EXPECT_NEAR(loaded_cal.fx, 0.60 * std::hypot(128.0, 72.0), 1e-6);
+
+    // 2. Single-lens Insta360 X3 .mp4 must also NOT pair with sibling _10_.mp4.
+    const auto x3_mp4 = dir / "VID_20260509_154718_00_210.mp4";
+    const auto x3_sibling_mp4 = dir / "VID_20260509_154718_10_210.mp4";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_mp4, 4, 0.4f));
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_sibling_mp4, 4, 0.7f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(x3_mp4, "Insta360 X3"));
+    const auto meta_x3_mp4 = readRecordingMetadata(x3_mp4, CameraVendor::Auto);
+    EXPECT_EQ(meta_x3_mp4.report.at("video_tracks").size(), 1u);
+    EXPECT_FALSE(meta_x3_mp4.hasPairedSplitInsvTracks());
+    EXPECT_TRUE(meta_x3_mp4.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_NO_THROW((void)loadCalibration(x3_mp4, {}, 128, 72, CameraVendor::Auto));
+
+    // 3. Unpaired split .insv (Insta360 X3 without _10_.insv) still rejects single-lens tracking.
+    const auto x3_unpaired_insv = dir / "VID_20260509_154718_00_211.insv";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_unpaired_insv, 4, 0.4f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(x3_unpaired_insv, "Insta360 X3"));
+    const auto meta_x3_insv = readRecordingMetadata(x3_unpaired_insv, CameraVendor::Auto);
+    EXPECT_FALSE(meta_x3_insv.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_FALSE(meta_x3_insv.tracking_calibration.has_value());
+    EXPECT_THROW((void)loadCalibration(x3_unpaired_insv, {}, 128, 72, CameraVendor::Auto), std::runtime_error);
+}
+
+TEST(MultiBodyDualFisheye, Insta360SingleLensFisheyeDerivationAndEpipolarSelection) {
+    // 1. Construct realistic single-lens Insta360 X5 metadata with offset_v3 and window_crop_info.
+    InsvMetadata insv;
+    InsvMakerMetadata maker;
+    maker.camera_type = "Insta360 X5";
+    maker.window_crop_info[1] = {5376};
+    maker.window_crop_info[2] = {5376};
+    maker.window_crop_info[3] = {4352};
+    maker.window_crop_info[4] = {3264};
+    maker.window_crop_info[5] = {0};
+    maker.window_crop_info[6] = {0};
+
+    InsvCalibrationProfile prof_v3;
+    prof_v3.protobuf_field = 54;
+    prof_v3.field_name = "offset_v3";
+    InsvLensCalibration lens;
+    lens.xi = 2.0;
+    lens.fx = 4288.56;
+    lens.fy = 4288.38;
+    lens.cx = 2720.64;
+    lens.cy = 2679.80;
+    lens.roll = 89.93;
+    lens.k1 = 0.18755159;
+    lens.k2 = 2.08956480;
+    lens.k3 = -3.30193400;
+    lens.width = 5376;
+    lens.height = 5376;
+    prof_v3.lenses.push_back(lens);
+    maker.calibration_profiles.push_back(prof_v3);
+    insv.maker = maker;
+
+    const auto cands = deriveInsta360SingleLensFisheyeCandidates(insv, 3840, 2160);
+    ASSERT_EQ(cands.size(), 3u);
+    EXPECT_EQ(cands[0].crop_label, "window_crop");
+    EXPECT_EQ(cands[1].crop_label, "full_sensor");
+    EXPECT_EQ(cands[2].crop_label, "native_crop");
+    EXPECT_EQ(cands[0].calibration.model, Calibration::Model::Fisheye);
+    EXPECT_TRUE(cands[0].calibration.isNominalEmbeddedFisheye());
+    EXPECT_NEAR(cands[0].calibration.fx, 1261.4, 2.0);
+    EXPECT_LT(cands[0].fit_max_px, 0.15);
+    EXPECT_LT(cands[0].fit_rms_px, 0.05);
+
+    // Also verify offset_v6-only fallback derives an accurate fisheye candidate.
+    InsvMetadata insv_v6;
+    InsvMakerMetadata maker_v6 = maker;
+    maker_v6.calibration_profiles.clear();
+    InsvCalibrationProfile prof_v6;
+    prof_v6.protobuf_field = 111;
+    prof_v6.field_name = "offset_v6";
+    InsvLensCalibration lens_v6 = lens;
+    lens_v6.fx = 4285.02;
+    lens_v6.fy = 4284.87;
+    lens_v6.distortion_v6 = std::array<double, 13>{
+        0.22383261, 1.63351822, -1.20003903, -3.18776727, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    prof_v6.lenses.push_back(lens_v6);
+    maker_v6.calibration_profiles.push_back(prof_v6);
+    insv_v6.maker = maker_v6;
+    const auto cands_v6 = deriveInsta360SingleLensFisheyeCandidates(insv_v6, 3840, 2160);
+    ASSERT_GE(cands_v6.size(), 1u);
+    EXPECT_EQ(cands_v6[0].crop_label, "window_crop");
+    EXPECT_NEAR(cands_v6[0].calibration.fx, 1260.4, 3.0);
+    EXPECT_LT(cands_v6[0].fit_max_px, 0.25);
+
+    // 2. Synthesize 3 realistic two-view correspondence pairs at 960x540 probe resolution
+    // from a 3D point cloud spanning both center and outer periphery (with optional pixel noise
+    // and optional center-only spatial restriction).
+    constexpr int kPW = 960, kPH = 540;
+    auto make_pairs = [&](const Calibration& true_cal, const double noise_sigma_px = 0.0,
+                          const bool center_only = false) {
+        const Calibration scaled = true_cal.scaled(kPW, kPH);
+        std::vector<MotionMatchPair> pairs;
+        const std::array<Eigen::Vector3d, 3> translations = {
+            Eigen::Vector3d(0.45, -0.05, 0.12),
+            Eigen::Vector3d(-0.35, 0.18, 0.20),
+            Eigen::Vector3d(0.28, 0.22, -0.15)};
+        const std::array<Eigen::Vector3d, 3> rot_axes = {
+            Eigen::Vector3d(0.03, 0.14, -0.02),
+            Eigen::Vector3d(-0.08, -0.10, 0.04),
+            Eigen::Vector3d(0.06, -0.12, -0.03)};
+        std::mt19937 rng(42u);
+        const double u_lo = center_only ? double(kPW) * 0.36 : 20.0;
+        const double u_hi = center_only ? double(kPW) * 0.64 : double(kPW - 20);
+        const double v_lo = center_only ? double(kPH) * 0.36 : 20.0;
+        const double v_hi = center_only ? double(kPH) * 0.64 : double(kPH - 20);
+        std::uniform_real_distribution<double> u_dist(u_lo, u_hi);
+        std::uniform_real_distribution<double> v_dist(v_lo, v_hi);
+        std::uniform_real_distribution<double> z_dist(1.8, 9.0);
+        std::normal_distribution<double> noise_dist(0.0, noise_sigma_px > 0.0 ? noise_sigma_px : 1.0);
+        for (size_t p = 0; p < 3; ++p) {
+            const Eigen::Matrix3d R =
+                Eigen::AngleAxisd(rot_axes[p].norm(), rot_axes[p].normalized()).toRotationMatrix();
+            const Eigen::Vector3d t = translations[p];
+            MotionMatchPair mp;
+            for (int k = 0; k < 700 && mp.pts1.size() < 260; ++k) {
+                const glm::dvec2 px1(u_dist(rng), v_dist(rng));
+                const auto ray1 = scaled.bearing(px1);
+                if (!ray1)
+                    continue;
+                const double depth = z_dist(rng);
+                const Eigen::Vector3d X1(ray1->x * depth, ray1->y * depth, ray1->z * depth);
+                const Eigen::Vector3d X2 = R * X1 + t;
+                if (X2.z() <= 0.3)
+                    continue;
+                const auto px2 = scaled.project(glm::dvec3(X2.x(), X2.y(), X2.z()));
+                if (!px2 || px2->x < 5.0 || px2->x >= double(kPW - 5) ||
+                    px2->y < 5.0 || px2->y >= double(kPH - 5))
+                    continue;
+                glm::dvec2 p1 = px1;
+                glm::dvec2 p2 = *px2;
+                if (noise_sigma_px > 0.0) {
+                    p1.x += noise_dist(rng);
+                    p1.y += noise_dist(rng);
+                    p2.x += noise_dist(rng);
+                    p2.y += noise_dist(rng);
+                }
+                mp.pts1.push_back(p1);
+                mp.pts2.push_back(p2);
+            }
+            pairs.push_back(std::move(mp));
+        }
+        return pairs;
+    };
+
+    std::vector<Calibration> cands_probe;
+    for (const auto& c : cands)
+        cands_probe.push_back(c.calibration.scaled(kPW, kPH));
+
+    Calibration pinhole_base;
+    pinhole_base.model = Calibration::Model::Pinhole;
+    pinhole_base.width = 3840;
+    pinhole_base.height = 2160;
+    pinhole_base.fx = 1400.0;
+    pinhole_base.fy = 1400.0;
+    pinhole_base.cx = 1920.0;
+    pinhole_base.cy = 1080.0;
+
+    // 2a. True window_crop fisheye (with realistic pixel noise) -> MUST select index 0 cleanly.
+    const auto win_pairs = make_pairs(cands[0].calibration, /*noise_sigma_px=*/0.25);
+    const auto win_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), win_pairs);
+    EXPECT_EQ(win_dec.best_index, 0);
+    EXPECT_LT(win_dec.best_score.mean_msac_px, 0.75);
+    EXPECT_GT(win_dec.pinhole_score.peripheral_msac_px, 1.5);
+    EXPECT_GT(win_dec.best_score.inliers_2px, win_dec.pinhole_score.inliers_2px);
+
+    // 2b. True native_crop fisheye -> MUST select index 2 (native_crop).
+    const auto nat_pairs = make_pairs(cands[2].calibration, /*noise_sigma_px=*/0.25);
+    const auto nat_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), nat_pairs);
+    EXPECT_EQ(nat_dec.best_index, 2);
+    EXPECT_LT(nat_dec.best_score.mean_msac_px, 0.75);
+
+    // 2c. True rectilinear / Dewarp-ON pinhole video (fx=1850) evaluated against an INACCURATE
+    // automatic pinhole focal guess (0.60 * diag = 2643.5 px) + pixel noise -> MUST still
+    // reject ALL fisheye candidates (-1)!
+    Calibration linear_true;
+    linear_true.model = Calibration::Model::Pinhole;
+    linear_true.width = 3840;
+    linear_true.height = 2160;
+    linear_true.fx = 1850.0;
+    linear_true.fy = 1850.0;
+    linear_true.cx = 1920.0;
+    linear_true.cy = 1080.0;
+    Calibration inaccurate_auto_pinhole = linear_true;
+    const double default_auto_f = 0.60 * std::hypot(3840.0, 2160.0);
+    inaccurate_auto_pinhole.fx = default_auto_f;
+    inaccurate_auto_pinhole.fy = default_auto_f;
+    const auto lin_pairs = make_pairs(linear_true, /*noise_sigma_px=*/0.35);
+    const auto lin_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, inaccurate_auto_pinhole.scaled(kPW, kPH), lin_pairs);
+    EXPECT_EQ(lin_dec.best_index, -1);
+
+    // 2d. Insufficient peripheral coverage (center-only matches) -> MUST refuse to force fisheye!
+    const auto center_pairs = make_pairs(cands[0].calibration, /*noise_sigma_px=*/0.15, /*center_only=*/true);
+    const auto center_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), center_pairs);
+    EXPECT_EQ(center_dec.best_index, -1);
+}
+
 TEST(MultiBodyDualFisheye, InsvBodyFingerprintSeparatesBodiesAndHidesSerial) {
     const auto tmp_dir =
         lfs::core::native_fs::temp_directory_path() / ("lfs_insv_fp_test_" + lfs::core::generate_uuid_v4().to_string());

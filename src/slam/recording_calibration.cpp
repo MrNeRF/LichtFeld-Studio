@@ -1,12 +1,19 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "recording_calibration.hpp"
+#include "engine/geometry.hpp"
+#include "gpu_service.hpp"
+#include "insv_metadata.hpp"
 #include "recording_metadata.hpp"
 #include "rig_self_calibration.hpp"
+#include "sift_matcher.hpp"
 #include "vi_mcap.hpp"
+#include "video.hpp"
+#include <Eigen/Cholesky>
 #include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <core/event_bridge/localization_manager.hpp>
+#include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 
@@ -15,6 +22,8 @@
 #include <fstream>
 #include <limits>
 #include <numbers>
+#include <numeric>
+#include <random>
 #include <stdexcept>
 
 namespace lfs::slam {
@@ -830,7 +839,7 @@ namespace lfs::slam {
                 }
             }
         }
-        if (profiles.empty() && metadata.tracking_calibration && tracks.size() == 1) {
+        if (report["lenses"].empty() && metadata.tracking_calibration && tracks.size() == 1) {
             const auto& c = *metadata.tracking_calibration;
             const std::string proj =
                 report.contains("calibration")
@@ -861,5 +870,770 @@ namespace lfs::slam {
         }
         report["has_per_lens_calibration"] = !profiles.empty() || metadata.tracking_calibration.has_value();
         report["lens_calibration_source"] = core::path_to_utf8(metadata.source);
+    }
+
+    namespace {
+        bool hasInsta360TrailerMagic(const std::filesystem::path& path) {
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(path, ec))
+                return false;
+            std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary);
+            if (!input)
+                return false;
+            constexpr std::string_view kMagic = "8db42d694ccc418790edff439fe026bf";
+            input.seekg(0, std::ios::end);
+            if (input.tellg() < std::streamoff(kMagic.size()))
+                return false;
+            input.seekg(-std::streamoff(kMagic.size()), std::ios::end);
+            std::string tail(kMagic.size(), '\0');
+            input.read(tail.data(), std::streamsize(tail.size()));
+            return input && tail == kMagic;
+        }
+
+        double medianOfValues(std::vector<double> vals) {
+            if (vals.empty())
+                return std::numeric_limits<double>::infinity();
+            std::sort(vals.begin(), vals.end());
+            return 0.5 * (vals[(vals.size() - 1) / 2] + vals[vals.size() / 2]);
+        }
+
+        std::optional<double> projectInsta360UnifiedRadiusPx(const InsvLensCalibration& lens, const double theta) {
+            const double denom = std::cos(theta) + lens.xi;
+            if (!(denom > 1e-6))
+                return std::nullopt;
+            const double m = std::sin(theta) / denom;
+            const double r2 = m * m;
+            double rad = 1.0;
+            if (lens.distortion_v6) {
+                const auto& dv6 = *lens.distortion_v6;
+                rad = 1.0 + r2 * (dv6[0] + r2 * (dv6[1] + r2 * (dv6[2] + r2 * dv6[3])));
+            } else {
+                rad = 1.0 + r2 * (lens.k1 + r2 * (lens.k2 + r2 * lens.k3));
+            }
+            const double px = lens.fx * m * rad;
+            if (!std::isfinite(px) || !(px >= 0.0))
+                return std::nullopt;
+            return px;
+        }
+    } // namespace
+
+    std::vector<Insta360SingleLensCandidate>
+    deriveInsta360SingleLensFisheyeCandidates(const InsvMetadata& metadata,
+                                              const int video_width, const int video_height) {
+        std::vector<Insta360SingleLensCandidate> out;
+        if (!metadata.maker || video_width <= 0 || video_height <= 0)
+            return out;
+
+        const auto& maker = *metadata.maker;
+        const InsvLensCalibration* chosen_lens = nullptr;
+        int best_priority = -1;
+        for (const auto& profile : maker.calibration_profiles) {
+            if (!profile.parse_error.empty() || profile.lenses.size() != 1)
+                continue;
+            const auto& lens = profile.lenses.front();
+            if (lens.width <= 0 || lens.height <= 0 ||
+                !std::isfinite(lens.fx) || !std::isfinite(lens.fy) ||
+                !(lens.fx > 0.0) || !(lens.fy > 0.0) ||
+                !std::isfinite(lens.cx) || !std::isfinite(lens.cy) ||
+                lens.cx <= 0.0 || lens.cx >= double(lens.width) ||
+                lens.cy <= 0.0 || lens.cy >= double(lens.height) ||
+                !std::isfinite(lens.xi) || lens.xi < 0.0 || lens.xi > 5.0) {
+                continue;
+            }
+            int priority = 0;
+            if (profile.field_name == "offset_v3")
+                priority = 4;
+            else if (profile.field_name == "original_offset_v3")
+                priority = 3;
+            else if (profile.field_name == "offset_v6")
+                priority = 2;
+            else if (profile.field_name == "original_offset_v6")
+                priority = 1;
+            if (priority > best_priority) {
+                best_priority = priority;
+                chosen_lens = &lens;
+            }
+        }
+        if (!chosen_lens)
+            return out;
+
+        const InsvLensCalibration& lens = *chosen_lens;
+        const double sensor_w = double(lens.width);
+        const double sensor_h = double(lens.height);
+        const double video_ar = double(video_width) / double(video_height);
+
+        struct CropSpec {
+            std::string label;
+            double crop_w = 0.0;
+            double crop_h = 0.0;
+            double ox = 0.0;
+            double oy = 0.0;
+        };
+        std::vector<CropSpec> crops;
+        auto push_crop = [&](std::string label, double cw, double ch, double ox, double oy) {
+            if (!(cw > 64.0) || !(ch > 64.0) || cw > sensor_w + 1.0 || ch > sensor_h + 1.0)
+                return;
+            for (const auto& existing : crops) {
+                if (std::abs(existing.crop_w - cw) < 2.0 && std::abs(existing.crop_h - ch) < 2.0 &&
+                    std::abs(existing.ox - ox) < 2.0 && std::abs(existing.oy - oy) < 2.0) {
+                    return;
+                }
+            }
+            crops.push_back({std::move(label), cw, ch, ox, oy});
+        };
+
+        // 1. Primary crop from maker window_crop_info (fields 1..6: src_w, src_h, dst_w, dst_h, off_x, off_y).
+        const auto get_wci = [&](uint32_t field) -> std::optional<double> {
+            const auto it = maker.window_crop_info.find(field);
+            if (it == maker.window_crop_info.end() || it->second.empty())
+                return std::nullopt;
+            return static_cast<double>(it->second.front());
+        };
+        if (const auto src_w = get_wci(1), src_h = get_wci(2), dst_w = get_wci(3), dst_h = get_wci(4);
+            src_w && src_h && dst_w && dst_h &&
+            *src_w > 0.0 && *src_h > 0.0 && *dst_w > 0.0 && *dst_h > 0.0 &&
+            *dst_w <= *src_w + 1.0 && *dst_h <= *src_h + 1.0) {
+            const double rw = sensor_w / *src_w;
+            const double rh = sensor_h / *src_h;
+            const double win_w = (*dst_w) * rw;
+            const double win_h = (*dst_h) * rh;
+            double cw = win_w;
+            double ch = win_w / video_ar;
+            if (ch > win_h + 1e-3) {
+                ch = win_h;
+                cw = win_h * video_ar;
+            }
+            const double off_x = get_wci(5).value_or(0.0) * rw;
+            const double off_y = get_wci(6).value_or(0.0) * rh;
+            const double ox = std::clamp(0.5 * (sensor_w - cw) + off_x, 0.0, std::max(0.0, sensor_w - cw));
+            const double oy = std::clamp(0.5 * (sensor_h - ch) + off_y, 0.0, std::max(0.0, sensor_h - ch));
+            push_crop("window_crop", cw, ch, ox, oy);
+        }
+
+        // 2. Largest aspect-preserving full-sensor crop.
+        {
+            double cw = sensor_w;
+            double ch = sensor_w / video_ar;
+            if (ch > sensor_h + 1e-3) {
+                ch = sensor_h;
+                cw = sensor_h * video_ar;
+            }
+            push_crop("full_sensor", cw, ch, 0.5 * (sensor_w - cw), 0.5 * (sensor_h - ch));
+        }
+
+        // 3. 1:1 native pixel center crop when video fits within sensor.
+        if (double(video_width) <= sensor_w + 1e-3 && double(video_height) <= sensor_h + 1e-3) {
+            push_crop("native_crop", double(video_width), double(video_height),
+                      0.5 * (sensor_w - double(video_width)),
+                      0.5 * (sensor_h - double(video_height)));
+        }
+
+        const double diag = std::hypot(double(video_width), double(video_height));
+        const double max_r_out = 0.5 * diag * 1.03;
+
+        for (const auto& crop : crops) {
+            const double sx = double(video_width) / crop.crop_w;
+            const double sy = double(video_height) / crop.crop_h;
+
+            // Sample monotonic radial curve r_out(theta) up to slightly beyond image corners
+            // within the OPENCV_FISHEYE forward hemisphere (< 89 deg).
+            constexpr int kGridSamples = 240;
+            constexpr double kMaxSampleTheta = 1.55;
+            std::vector<double> sample_thetas;
+            std::vector<double> sample_radii;
+            sample_thetas.reserve(kGridSamples);
+            sample_radii.reserve(kGridSamples);
+            double prev_r = -1.0;
+            for (int i = 1; i <= kGridSamples; ++i) {
+                const double theta = kMaxSampleTheta * double(i) / double(kGridSamples);
+                const auto r_sensor = projectInsta360UnifiedRadiusPx(lens, theta);
+                if (!r_sensor)
+                    break;
+                const double r_out = (*r_sensor) * sx;
+                if (!(r_out > prev_r + 1e-6))
+                    break;
+                prev_r = r_out;
+                if (r_out >= 1.0) {
+                    sample_thetas.push_back(theta);
+                    sample_radii.push_back(r_out);
+                }
+                if (r_out > max_r_out)
+                    break;
+            }
+            const double half_long_edge = 0.5 * double(std::max(video_width, video_height));
+            if (sample_thetas.size() < 20 || sample_radii.back() < 0.75 * half_long_edge)
+                continue;
+
+            // Linear least squares: r(theta) = f*theta + (f*k1)*theta^3 + (f*k2)*theta^5 + (f*k3)*theta^7 + (f*k4)*theta^9
+            Eigen::Matrix<double, 5, 5> H = Eigen::Matrix<double, 5, 5>::Zero();
+            Eigen::Matrix<double, 5, 1> g = Eigen::Matrix<double, 5, 1>::Zero();
+            for (size_t i = 0; i < sample_thetas.size(); ++i) {
+                const double t = sample_thetas[i];
+                const double t2 = t * t;
+                Eigen::Matrix<double, 5, 1> row;
+                row << t, t * t2, t * t2 * t2, t * t2 * t2 * t2, t * t2 * t2 * t2 * t2;
+                H.noalias() += row * row.transpose();
+                g.noalias() += sample_radii[i] * row;
+            }
+            const Eigen::Matrix<double, 5, 1> coef = H.ldlt().solve(g);
+            if (!coef.allFinite())
+                continue;
+            const double f_fit = coef[0];
+            if (!(f_fit >= 0.15 * diag && f_fit <= 2.5 * diag))
+                continue;
+            const std::array<double, 4> k_fit = {
+                coef[1] / f_fit, coef[2] / f_fit, coef[3] / f_fit, coef[4] / f_fit};
+            if (!std::ranges::all_of(k_fit, [](double v) { return std::isfinite(v) && std::abs(v) <= 2.0; }))
+                continue;
+
+            double sum_sq = 0.0;
+            double max_err = 0.0;
+            bool monotonic = true;
+            const double theta_limit = sample_thetas.back();
+            for (size_t i = 0; i < sample_thetas.size(); ++i) {
+                const double t = sample_thetas[i];
+                const double t2 = t * t;
+                const double pred =
+                    f_fit * t * (1.0 + t2 * (k_fit[0] + t2 * (k_fit[1] + t2 * (k_fit[2] + t2 * k_fit[3]))));
+                const double dtd =
+                    1.0 + t2 * (3.0 * k_fit[0] + t2 * (5.0 * k_fit[1] + t2 * (7.0 * k_fit[2] + t2 * 9.0 * k_fit[3])));
+                if (!std::isfinite(dtd) || dtd <= 0.10) {
+                    monotonic = false;
+                    break;
+                }
+                const double err = std::abs(pred - sample_radii[i]);
+                sum_sq += err * err;
+                max_err = std::max(max_err, err);
+            }
+            if (!monotonic || !(theta_limit > 0.1))
+                continue;
+            const double rms_err = std::sqrt(sum_sq / double(sample_thetas.size()));
+            if (max_err > 1.5 || rms_err > 0.75)
+                continue;
+
+            Calibration cal;
+            cal.model = Calibration::Model::Fisheye;
+            cal.width = video_width;
+            cal.height = video_height;
+            cal.fx = f_fit;
+            cal.fy = f_fit * (lens.fy / lens.fx) * (sy / sx);
+            // When the sensor calibration carries a ~90 deg body roll offset, initialize at
+            // image center and let Global BA's tight nominal prior refine (cx, cy) without
+            // assuming the sensor-to-output 90 deg rotation sign.
+            const bool rolled_sensor = std::isfinite(lens.roll) && std::abs(lens.roll) >= 45.0;
+            if (rolled_sensor) {
+                cal.cx = 0.5 * double(video_width);
+                cal.cy = 0.5 * double(video_height);
+                cal.centered_principal_point = true;
+            } else {
+                const double cx_out = (lens.cx - crop.ox) * sx;
+                const double cy_out = (lens.cy - crop.oy) * sy;
+                if (cx_out < 0.25 * double(video_width) || cx_out > 0.75 * double(video_width) ||
+                    cy_out < 0.25 * double(video_height) || cy_out > 0.75 * double(video_height)) {
+                    cal.cx = 0.5 * double(video_width);
+                    cal.cy = 0.5 * double(video_height);
+                    cal.centered_principal_point = true;
+                } else {
+                    cal.cx = cx_out;
+                    cal.cy = cy_out;
+                    cal.centered_principal_point = false;
+                }
+            }
+            cal.k = k_fit;
+            cal.source = "Embedded Insta360 single-lens fisheye (" + crop.label + ")";
+
+            // Verify interior cardinal and diagonal points within the fitted forward-hemisphere
+            // domain round-trip cleanly through OPENCV_FISHEYE bearing().
+            const double check_rx = std::min(0.45 * double(video_width), 0.85 * sample_radii.back());
+            const double check_ry = std::min(0.45 * double(video_height), 0.85 * sample_radii.back());
+            const double check_d = std::min(std::min(check_rx, check_ry), 0.60 * sample_radii.back());
+            bool domain_ok = true;
+            for (const glm::dvec2 pt : {
+                     glm::dvec2(cal.cx - check_rx, cal.cy),
+                     glm::dvec2(cal.cx + check_rx, cal.cy),
+                     glm::dvec2(cal.cx, cal.cy - check_ry),
+                     glm::dvec2(cal.cx, cal.cy + check_ry),
+                     glm::dvec2(cal.cx - check_d, cal.cy - check_d),
+                     glm::dvec2(cal.cx + check_d, cal.cy - check_d),
+                     glm::dvec2(cal.cx - check_d, cal.cy + check_d),
+                     glm::dvec2(cal.cx + check_d, cal.cy + check_d),
+                 }) {
+                if (!cal.bearing(pt)) {
+                    domain_ok = false;
+                    break;
+                }
+            }
+            if (!domain_ok)
+                continue;
+
+            out.push_back(Insta360SingleLensCandidate{std::move(cal), crop.label, rms_err, max_err});
+        }
+
+        return out;
+    }
+
+    std::vector<Insta360SingleLensCandidate>
+    deriveInsta360SingleLensFisheyeCandidatesForVideo(const std::filesystem::path& video_path,
+                                                      const int video_width, const int video_height,
+                                                      const std::stop_token stop) {
+        if (video_width <= 0 || video_height <= 0 || !hasInsta360TrailerMagic(video_path))
+            return {};
+        try {
+            const auto insv = readInsvMetadata(video_path, {.stop = stop, .maker_only = true});
+            return deriveInsta360SingleLensFisheyeCandidates(insv, video_width, video_height);
+        } catch (const std::exception& e) {
+            LOG_DEBUG("Insta360 single-lens fisheye candidate derivation skipped for '{}': {}",
+                      core::path_to_utf8(video_path.filename()), e.what());
+            return {};
+        }
+    }
+
+    namespace {
+        // Exact 3x2 local pixel-to-bearing Jacobian J = [db/du, db/dv] at pixel px.
+        Eigen::Matrix<double, 3, 2> bearingPixelJacobian(
+            const Calibration& cal, const glm::dvec2& px, const Eigen::Vector3d& b) {
+            Eigen::Matrix<double, 3, 2> J = Eigen::Matrix<double, 3, 2>::Zero();
+            const double inv_f = 1.0 / std::max(1.0, 0.5 * (cal.fx + cal.fy));
+
+            const auto b_xp = cal.bearing(glm::dvec2(px.x + 0.5, px.y));
+            const auto b_xm = cal.bearing(glm::dvec2(px.x - 0.5, px.y));
+            if (b_xp && b_xm) {
+                J.col(0) = Eigen::Vector3d(b_xp->x - b_xm->x, b_xp->y - b_xm->y, b_xp->z - b_xm->z);
+            } else if (b_xp) {
+                J.col(0) = 2.0 * Eigen::Vector3d(b_xp->x - b.x(), b_xp->y - b.y(), b_xp->z - b.z());
+            } else if (b_xm) {
+                J.col(0) = 2.0 * Eigen::Vector3d(b.x() - b_xm->x, b.y() - b_xm->y, b.z() - b_xm->z);
+            } else {
+                J.col(0) = Eigen::Vector3d(inv_f, 0.0, 0.0);
+            }
+
+            const auto b_yp = cal.bearing(glm::dvec2(px.x, px.y + 0.5));
+            const auto b_ym = cal.bearing(glm::dvec2(px.x, px.y - 0.5));
+            if (b_yp && b_ym) {
+                J.col(1) = Eigen::Vector3d(b_yp->x - b_ym->x, b_yp->y - b_ym->y, b_yp->z - b_ym->z);
+            } else if (b_yp) {
+                J.col(1) = 2.0 * Eigen::Vector3d(b_yp->x - b.x(), b_yp->y - b.y(), b_yp->z - b.z());
+            } else if (b_ym) {
+                J.col(1) = 2.0 * Eigen::Vector3d(b.x() - b_ym->x, b.y() - b_ym->y, b.z() - b_ym->z);
+            } else {
+                J.col(1) = Eigen::Vector3d(0.0, inv_f, 0.0);
+            }
+            return J;
+        }
+    } // namespace
+
+    EpipolarModelScore scoreCalibrationOnMatchPairs(
+        const Calibration& cal_at_probe,
+        const std::vector<MotionMatchPair>& pairs,
+        const std::stop_token stop) {
+        EpipolarModelScore out;
+        if (stop.stop_requested() || cal_at_probe.width <= 0 || cal_at_probe.height <= 0 || pairs.empty())
+            return out;
+
+        constexpr double kMsacCapPx = 3.0;
+        constexpr double kMsacCapSq = kMsacCapPx * kMsacCapPx;
+        constexpr double kInlierPx = 2.0;
+        constexpr int kRansacIters = 180;
+        const double img_cx = 0.5 * double(cal_at_probe.width);
+        const double img_cy = 0.5 * double(cal_at_probe.height);
+        const double half_diag = std::hypot(img_cx, img_cy);
+        const double periph_r_sq = (0.45 * half_diag) * (0.45 * half_diag);
+
+        double total_msac_sq = 0.0;
+        size_t total_matches = 0;
+        double periph_msac_sq = 0.0;
+        size_t periph_matches = 0;
+        size_t total_inliers_2px = 0;
+        std::vector<double> all_inlier_px;
+
+        for (size_t pi = 0; pi < pairs.size(); ++pi) {
+            if (stop.stop_requested())
+                return EpipolarModelScore{};
+            const auto& mp = pairs[pi];
+            const size_t n_raw = std::min(mp.pts1.size(), mp.pts2.size());
+            if (n_raw < 20)
+                continue;
+
+            // Subsample deterministically to <= 400 matches identically across all models so every
+            // candidate and the pinhole baseline are evaluated on the exact same match population.
+            std::vector<size_t> sel;
+            if (n_raw <= 400) {
+                sel.resize(n_raw);
+                std::iota(sel.begin(), sel.end(), size_t{0});
+            } else {
+                sel.reserve(400);
+                for (size_t k = 0; k < 400; ++k)
+                    sel.push_back((k * n_raw) / 400u);
+            }
+
+            std::vector<Eigen::Vector3d> b1, b2;
+            std::vector<Eigen::Matrix<double, 3, 2>> J1, J2;
+            std::vector<bool> is_periph;
+            b1.reserve(sel.size());
+            b2.reserve(sel.size());
+            J1.reserve(sel.size());
+            J2.reserve(sel.size());
+            is_periph.reserve(sel.size());
+
+            size_t pair_periph_total = 0;
+            size_t dropped_outside_domain = 0;
+            size_t dropped_periph_outside_domain = 0;
+            for (const size_t idx : sel) {
+                const double d1_sq =
+                    (mp.pts1[idx].x - img_cx) * (mp.pts1[idx].x - img_cx) +
+                    (mp.pts1[idx].y - img_cy) * (mp.pts1[idx].y - img_cy);
+                const double d2_sq =
+                    (mp.pts2[idx].x - img_cx) * (mp.pts2[idx].x - img_cx) +
+                    (mp.pts2[idx].y - img_cy) * (mp.pts2[idx].y - img_cy);
+                const bool periph = std::max(d1_sq, d2_sq) >= periph_r_sq;
+                if (periph)
+                    ++pair_periph_total;
+
+                const auto r1 = cal_at_probe.bearing(mp.pts1[idx]);
+                const auto r2 = cal_at_probe.bearing(mp.pts2[idx]);
+                if (!r1 || !r2) {
+                    ++dropped_outside_domain;
+                    if (periph)
+                        ++dropped_periph_outside_domain;
+                    continue;
+                }
+                const Eigen::Vector3d e1(r1->x, r1->y, r1->z);
+                const Eigen::Vector3d e2(r2->x, r2->y, r2->z);
+                b1.push_back(e1);
+                b2.push_back(e2);
+                J1.push_back(bearingPixelJacobian(cal_at_probe, mp.pts1[idx], e1));
+                J2.push_back(bearingPixelJacobian(cal_at_probe, mp.pts2[idx], e2));
+                is_periph.push_back(periph);
+            }
+
+            // Always include every eligible pair in the common denominator so a broken candidate
+            // cannot improve its average by dropping difficult pairs.
+            ++out.pairs_evaluated;
+            total_matches += sel.size();
+            periph_matches += pair_periph_total;
+
+            const size_t n = b1.size();
+            if (n < 20) {
+                total_msac_sq += double(sel.size()) * kMsacCapSq;
+                periph_msac_sq += double(pair_periph_total) * kMsacCapSq;
+                continue;
+            }
+
+            auto eval_pixel_err = [&](const Eigen::Matrix3d& E, const size_t i) -> double {
+                const Eigen::Vector3d l2 = E * b1[i];
+                const Eigen::Vector3d l1 = E.transpose() * b2[i];
+                const Eigen::Vector2d g2 = J2[i].transpose() * l2;
+                const Eigen::Vector2d g1 = J1[i].transpose() * l1;
+                const double g2_norm = g2.norm();
+                const double g1_norm = g1.norm();
+                if (!(g2_norm > 1e-12) || !(g1_norm > 1e-12))
+                    return kMsacCapPx;
+                const double num = std::abs(b2[i].dot(l2));
+                const double px2 = num / g2_norm;
+                const double px1 = num / g1_norm;
+                return std::sqrt(0.5 * (px1 * px1 + px2 * px2));
+            };
+
+            std::mt19937 rng(static_cast<uint32_t>(0x5EED1234u + pi * 977u));
+            std::uniform_int_distribution<size_t> dist(0, n - 1);
+            Eigen::Matrix3d best_E = Eigen::Matrix3d::Zero();
+            double best_cost = std::numeric_limits<double>::infinity();
+            bool found_E = false;
+
+            int iter_limit = kRansacIters;
+            for (int iter = 0; iter < iter_limit; ++iter) {
+                if ((iter & 15) == 0 && stop.stop_requested())
+                    return EpipolarModelScore{};
+                std::array<size_t, 5> idx{};
+                bool dup = false;
+                for (int k = 0; k < 5; ++k) {
+                    idx[k] = dist(rng);
+                    for (int j = 0; j < k; ++j) {
+                        if (idx[j] == idx[k]) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup)
+                        break;
+                }
+                if (dup)
+                    continue;
+                std::array<Eigen::Vector3d, 5> s1, s2;
+                for (int k = 0; k < 5; ++k) {
+                    s1[k] = b1[idx[k]];
+                    s2[k] = b2[idx[k]];
+                }
+                const auto e_cands = engine::solveEssential5Point(s1, s2);
+                for (const auto& E : e_cands) {
+                    double cost = 0.0;
+                    size_t inl = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const double e_px = eval_pixel_err(E, i);
+                        if (e_px < kMsacCapPx) {
+                            cost += e_px * e_px;
+                            if (e_px < kInlierPx)
+                                ++inl;
+                        } else {
+                            cost += kMsacCapSq;
+                        }
+                    }
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_E = E;
+                        found_E = true;
+                        const double r = double(inl) / double(n);
+                        const double p5 = r * r * r * r * r;
+                        if (p5 > 1e-4 && p5 < 0.99999) {
+                            const int needed = int(std::ceil(std::log(0.005) / std::log(1.0 - p5)));
+                            iter_limit = std::min(iter_limit, std::max(30, needed));
+                        }
+                    }
+                }
+            }
+            if (!found_E) {
+                total_msac_sq += double(sel.size()) * kMsacCapSq;
+                periph_msac_sq += double(pair_periph_total) * kMsacCapSq;
+                continue;
+            }
+
+            // Matches outside the candidate's bearing domain incur the MSAC cap penalty so an
+            // over-narrow fisheye domain cannot inflate its score by dropping outer matches.
+            total_msac_sq += double(dropped_outside_domain) * kMsacCapSq;
+            periph_msac_sq += double(dropped_periph_outside_domain) * kMsacCapSq;
+
+            for (size_t i = 0; i < n; ++i) {
+                const double e_px = eval_pixel_err(best_E, i);
+                const double c_sq = (e_px < kMsacCapPx) ? (e_px * e_px) : kMsacCapSq;
+                total_msac_sq += c_sq;
+                if (is_periph[i]) {
+                    periph_msac_sq += c_sq;
+                }
+                if (e_px < kInlierPx) {
+                    ++total_inliers_2px;
+                    all_inlier_px.push_back(e_px);
+                }
+            }
+        }
+
+        if (out.pairs_evaluated == 0 || total_matches == 0)
+            return out;
+        out.mean_msac_px = std::sqrt(total_msac_sq / double(total_matches));
+        out.peripheral_msac_px =
+            periph_matches > 0
+                ? std::sqrt(periph_msac_sq / double(periph_matches))
+                : std::numeric_limits<double>::infinity();
+        out.median_inlier_px = all_inlier_px.empty() ? kMsacCapPx : medianOfValues(std::move(all_inlier_px));
+        out.inliers_2px = total_inliers_2px;
+        out.total_matches = total_matches;
+        out.peripheral_matches = periph_matches;
+        out.valid = std::isfinite(out.mean_msac_px);
+        return out;
+    }
+
+    EpipolarSelectionDecision selectBestCandidateByEpipolarGeometry(
+        const std::vector<Calibration>& candidates_at_probe,
+        const Calibration& pinhole_at_probe,
+        const std::vector<MotionMatchPair>& pairs,
+        const std::stop_token stop) {
+        EpipolarSelectionDecision decision;
+        if (stop.stop_requested() || candidates_at_probe.empty() || pairs.empty())
+            return decision;
+
+        decision.pinhole_score = scoreCalibrationOnMatchPairs(pinhole_at_probe, pairs, stop);
+        if (stop.stop_requested() || !decision.pinhole_score.valid || decision.pinhole_score.pairs_evaluated == 0)
+            return decision;
+
+        int best_idx = -1;
+        EpipolarModelScore best_score;
+        for (size_t ci = 0; ci < candidates_at_probe.size(); ++ci) {
+            if (stop.stop_requested())
+                return EpipolarSelectionDecision{};
+            const auto sc = scoreCalibrationOnMatchPairs(candidates_at_probe[ci], pairs, stop);
+            if (!sc.valid || sc.pairs_evaluated == 0)
+                continue;
+            LOG_DEBUG("Epipolar candidate[{}] '{}': msac={:.3f}px periph={:.3f}px ({}) med={:.3f}px inl2px={}/{} (pinhole: msac={:.3f}px periph={:.3f}px ({}) inl2px={}/{})",
+                      ci, candidates_at_probe[ci].source, sc.mean_msac_px, sc.peripheral_msac_px,
+                      sc.peripheral_matches, sc.median_inlier_px, sc.inliers_2px, sc.total_matches,
+                      decision.pinhole_score.mean_msac_px, decision.pinhole_score.peripheral_msac_px,
+                      decision.pinhole_score.peripheral_matches,
+                      decision.pinhole_score.inliers_2px, decision.pinhole_score.total_matches);
+            if (best_idx < 0 || sc.mean_msac_px < best_score.mean_msac_px) {
+                best_idx = static_cast<int>(ci);
+                best_score = sc;
+            }
+        }
+        if (best_idx < 0)
+            return decision;
+
+        const auto& pin = decision.pinhole_score;
+        constexpr size_t kMinPeripheralMatches = 40;
+        const bool min_support =
+            best_score.pairs_evaluated >= 2 && best_score.inliers_2px >= 80 &&
+            best_score.median_inlier_px <= 1.25 &&
+            best_score.peripheral_matches >= kMinPeripheralMatches &&
+            pin.peripheral_matches >= kMinPeripheralMatches &&
+            std::isfinite(best_score.peripheral_msac_px) &&
+            std::isfinite(pin.peripheral_msac_px);
+        const bool clearly_lower_err =
+            best_score.mean_msac_px <= 0.82 * pin.mean_msac_px &&
+            best_score.peripheral_msac_px <= 0.78 * pin.peripheral_msac_px;
+        const bool stronger_inliers =
+            best_score.inliers_2px > pin.inliers_2px &&
+            (best_score.inliers_2px * 100u >= pin.inliers_2px * 105u ||
+             best_score.mean_msac_px <= 0.70 * pin.mean_msac_px);
+
+        if (min_support && clearly_lower_err && stronger_inliers) {
+            decision.best_index = best_idx;
+            decision.best_score = best_score;
+        }
+        return decision;
+    }
+
+    std::optional<Insta360SingleLensCandidate>
+    verifyInsta360SingleLensFisheyeForVideo(const std::filesystem::path& video_path,
+                                            const VideoOptions& base_video_opts,
+                                            const Calibration& pinhole_baseline,
+                                            const std::stop_token stop) {
+        if (stop.stop_requested() || pinhole_baseline.width < 64 || pinhole_baseline.height < 64)
+            return std::nullopt;
+        const auto candidates = deriveInsta360SingleLensFisheyeCandidatesForVideo(
+            video_path, pinhole_baseline.width, pinhole_baseline.height, stop);
+        if (candidates.empty() || stop.stop_requested())
+            return std::nullopt;
+
+        try {
+            VideoOptions probe_opts = base_video_opts;
+            probe_opts.causal_replay = false;
+            probe_opts.source_epoch = {};
+            probe_opts.retain_cpu_preview = false;
+            probe_opts.color = io::video::VideoColorOptions::original();
+            probe_opts.resolved_colors.reset();
+            probe_opts.resolved_color_override.reset();
+            probe_opts.read_motion_metadata = false;
+            probe_opts.metadata_callback = {};
+
+            Video probe(video_path, /*max_width=*/960, stop, probe_opts);
+            const int pw = probe.width();
+            const int ph = probe.height();
+            const double dur = probe.duration();
+            if (pw < 64 || ph < 64 || !std::isfinite(dur) || dur < 0.8)
+                return std::nullopt;
+
+            auto sift_lease = SlamGpuService::instance().acquireSiftLease();
+            std::vector<MotionMatchPair> pairs;
+            pairs.reserve(5);
+
+            for (const double frac : {0.10, 0.28, 0.46, 0.64, 0.82}) {
+                if (stop.stop_requested())
+                    return std::nullopt;
+                const double t1 = std::max(0.0, std::min(dur - 0.6, dur * frac));
+                VideoFrame f1, f2;
+                try {
+                    probe.seek(t1);
+                    if (!probe.next(f1, std::max(0.0, t1 - 0.1)) || !f1.rgb.is_valid())
+                        continue;
+                    bool got_f2 = false;
+                    for (const double dt : {0.75, 1.5, 0.35}) {
+                        if (stop.stop_requested())
+                            return std::nullopt;
+                        const double target_t2 = f1.timestamp + dt;
+                        if (target_t2 >= dur - 0.05)
+                            continue;
+                        if (dt < 0.75) {
+                            probe.seek(target_t2);
+                        }
+                        while (probe.next(f2, std::max(0.0, target_t2 - 0.05))) {
+                            if (f2.timestamp >= target_t2 - 0.05 && f2.rgb.is_valid()) {
+                                got_f2 = true;
+                                break;
+                            }
+                            if (stop.stop_requested())
+                                return std::nullopt;
+                        }
+                        if (got_f2)
+                            break;
+                    }
+                    if (!got_f2 || !f2.rgb.is_valid())
+                        continue;
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("Insta360 single-lens probe seek skipped: {}", e.what());
+                    continue;
+                }
+
+                if (stop.stop_requested())
+                    return std::nullopt;
+                const auto s1 = SlamGpuService::instance().extractSift(
+                    SiftExtractRequest{f1.rgb, false, false, false, true, std::nullopt});
+                if (stop.stop_requested())
+                    return std::nullopt;
+                const auto s2 = SlamGpuService::instance().extractSift(
+                    SiftExtractRequest{f2.rgb, false, false, false, true, std::nullopt});
+                if (s1.keypoints.size() < 80 || s2.keypoints.size() < 80 ||
+                    s1.descriptors.empty() || s2.descriptors.empty()) {
+                    continue;
+                }
+                SiftMatchConfig mcfg;
+                mcfg.max_ratio = 0.78f;
+                mcfg.cross_check = true;
+                const auto matches = matchSiftGpu(s1.descriptors, s2.descriptors, mcfg);
+                if (matches.size() < 60)
+                    continue;
+
+                MotionMatchPair mp;
+                mp.pts1.reserve(matches.size());
+                mp.pts2.reserve(matches.size());
+                std::vector<double> disp;
+                disp.reserve(matches.size());
+                for (const auto& [i1, i2] : matches) {
+                    if (i1 < 0 || i2 < 0 || size_t(i1) >= s1.keypoints.size() || size_t(i2) >= s2.keypoints.size())
+                        continue;
+                    const glm::dvec2 p1(s1.keypoints[size_t(i1)].pt.x, s1.keypoints[size_t(i1)].pt.y);
+                    const glm::dvec2 p2(s2.keypoints[size_t(i2)].pt.x, s2.keypoints[size_t(i2)].pt.y);
+                    mp.pts1.push_back(p1);
+                    mp.pts2.push_back(p2);
+                    disp.push_back(glm::length(p2 - p1));
+                }
+                if (mp.pts1.size() < 60)
+                    continue;
+                // Require non-trivial motion across the pair so epipolar geometry constrains distortion.
+                if (medianOfValues(std::move(disp)) < 8.0)
+                    continue;
+                pairs.push_back(std::move(mp));
+            }
+            if (stop.stop_requested() || pairs.size() < 2)
+                return std::nullopt;
+
+            std::vector<Calibration> cands_probe;
+            cands_probe.reserve(candidates.size());
+            for (const auto& c : candidates)
+                cands_probe.push_back(c.calibration.scaled(pw, ph));
+            const Calibration pin_probe = pinhole_baseline.scaled(pw, ph);
+
+            const auto decision = selectBestCandidateByEpipolarGeometry(cands_probe, pin_probe, pairs, stop);
+            if (stop.stop_requested())
+                return std::nullopt;
+            if (decision.best_index >= 0 && static_cast<size_t>(decision.best_index) < candidates.size()) {
+                const auto& chosen = candidates[static_cast<size_t>(decision.best_index)];
+                LOG_INFO("Verified embedded Insta360 single-lens fisheye ({}, {}x{}, {} pair(s)): fx={:.1f} fy={:.1f} k=[{:.4f},{:.4f},{:.4f},{:.4f}] (epipolar msac {:.2f}px / periph {:.2f}px / {} inliers vs pinhole {:.2f}px / {:.2f}px / {} inliers)",
+                         chosen.crop_label, chosen.calibration.width, chosen.calibration.height,
+                         decision.best_score.pairs_evaluated,
+                         chosen.calibration.fx, chosen.calibration.fy,
+                         chosen.calibration.k[0], chosen.calibration.k[1],
+                         chosen.calibration.k[2], chosen.calibration.k[3],
+                         decision.best_score.mean_msac_px, decision.best_score.peripheral_msac_px,
+                         decision.best_score.inliers_2px,
+                         decision.pinhole_score.mean_msac_px, decision.pinhole_score.peripheral_msac_px,
+                         decision.pinhole_score.inliers_2px);
+                return chosen;
+            }
+            LOG_INFO("Insta360 single-lens fisheye probe fell back to pinhole/AnyCalib for '{}' ({} pair(s), pinhole msac={:.2f}px periph={:.2f}px)",
+                     core::path_to_utf8(video_path.filename()), decision.pinhole_score.pairs_evaluated,
+                     decision.pinhole_score.mean_msac_px, decision.pinhole_score.peripheral_msac_px);
+            return std::nullopt;
+        } catch (const std::exception& e) {
+            LOG_DEBUG("Insta360 single-lens epipolar verification skipped: {}", e.what());
+            return std::nullopt;
+        }
     }
 } // namespace lfs::slam
