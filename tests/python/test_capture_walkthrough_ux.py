@@ -1,0 +1,206 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Regression tests for Capture Stage 3/4/5 UX and handoff improvements."""
+
+import importlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from test_capture_multi_video_and_hud import capture_modules  # noqa: F401
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_sam_tool_status_distinguishes_stages_and_lens_step(capture_modules):
+    mk = importlib.import_module(f"{capture_modules.controller.__package__}.masks")
+    s = SimpleNamespace(
+        _people_range=object(),
+        mask_range_status={"stage": "staging", "progress": 0.15, "completed": 15, "total": 100, "lens_index": 1, "lens_total": 2},
+    )
+    assert mk.sam_tool_status(s) == "Staging frames (1/2) · 15% (15 / 100)"
+
+    s.mask_range_status = {"stage": "forward", "progress": 0.45, "completed": 45, "total": 100, "lens_index": 1, "lens_total": 2}
+    assert mk.sam_tool_status(s) == "Tracking forward (1/2) · 45% (45 / 100)"
+
+    s.mask_range_status = {"stage": "reverse", "progress": 0.80, "completed": 80, "total": 100, "lens_index": 2, "lens_total": 2}
+    assert mk.sam_tool_status(s) == "Tracking reverse (2/2) · 80% (80 / 100)"
+
+
+def test_people_range_updates_coverage_after_first_lens_and_cleans_on_cancel(capture_modules):
+    ctrl_mod = capture_modules.controller
+    people_mod = importlib.import_module(f"{ctrl_mod.__package__}.people")
+
+    ctrl = ctrl_mod.CaptureController()
+    src = object()
+    ctrl.source = src
+    ctrl.color_revision = 0
+    ctrl.sam = SimpleNamespace(busy=False)
+    cov_calls = []
+    ctrl._update_coverage = lambda: cov_calls.append(dict(ctrl.mask_range_jobs))
+
+    class FakeMask:
+        shape = (8, 8)
+        def reshape(self, _):
+            return self
+
+    class FakeJob:
+        def __init__(self, statuses):
+            self._statuses = list(statuses)
+            self.cancelled = False
+        def status(self):
+            return self._statuses.pop(0) if len(self._statuses) > 1 else self._statuses[0]
+        def cancel(self):
+            self.cancelled = True
+
+    job0 = FakeJob([
+        {"done": False, "stage": "forward", "progress": 0.5, "completed": 5, "total": 10},
+        {"done": True, "stage": "done", "progress": 1.0, "completed": 10, "total": 10},
+    ])
+    job1 = FakeJob([
+        {"done": False, "stage": "staging", "progress": 0.2, "completed": 2, "total": 10},
+        {"done": True, "cancelled": True, "progress": 0.2},
+    ])
+    launched = [job0, job1]
+    ctrl._launch_mask_range = lambda *_a, **_kw: launched.pop(0)
+
+    proposal = people_mod.PeopleProposal(
+        source=src, frame=0, semantic={}, masks={0: FakeMask(), 1: FakeMask()}, limited=False, color_revision=0, border_offset=0
+    )
+    ctrl._people_range = people_mod.PeopleRange(proposal, object(), 0, (0, 9), [0, 1])
+
+    # Launch lens 0
+    assert ctrl._poll_people_range()
+    assert ctrl._active_range_job == (0, 0)
+    # Lens 0 mid-progress includes lens_index=1/2
+    assert ctrl._poll_people_range()
+    assert ctrl.mask_range_status["lens_index"] == 1
+    assert ctrl.mask_range_status["lens_total"] == 2
+    assert ctrl.mask_range_status["stage"] == "forward"
+    assert len(cov_calls) == 0
+
+    # Lens 0 completes -> coverage updates progressively BEFORE lens 1 finishes while keeping mask_range_jobs atomic!
+    assert ctrl._poll_people_range()
+    assert not ctrl.mask_range_jobs
+    assert ctrl._people_range.completed.get((0, 0)) is job0
+    assert len(cov_calls) == 1
+    assert ctrl._active_range_job == (0, 1)
+
+    # Lens 1 cancelled -> partial lens 0 job discarded cleanly and coverage refreshed
+    assert ctrl._poll_people_range()
+    assert ctrl.mask_range_status["lens_index"] == 2
+    assert ctrl._poll_people_range()
+    assert not ctrl.mask_range_jobs
+    assert ctrl._people_range is None
+    assert len(cov_calls) == 2
+
+
+def test_stage4_refining_progress_imu_badge_and_fast_sparse_mode(capture_modules, tmp_path):
+    ctrl_mod = capture_modules.controller
+    rail_mod = capture_modules.rail
+    fake_lf = capture_modules.lf
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.capture_path = str(tmp_path / "clip.mp4")
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = "finishing"
+    ctrl.snap = {"phase": "refining", "state": "Refining", "message": "Running Global BA", "orientation_predictions": 420}
+
+    with patch.object(rail_mod.controller_mod, "get", return_value=ctrl):
+        assert rail_mod.CaptureRailPanel._step_value(2) == "Global BA…"
+        assert 0.2 <= float(rail_mod.CaptureRailPanel._track_progress()) <= 0.9
+        assert "IMU: active" in rail_mod.CaptureRailPanel._imu_badge_text()
+
+        ctrl.snap["message"] = "High-res keyframe refinement"
+        assert rail_mod.CaptureRailPanel._step_value(2) == "High-res BA…"
+        assert float(rail_mod.CaptureRailPanel._track_progress()) >= 0.7
+
+        ctrl.snap["orientation_predictions"] = 0
+        ctrl.snap["orientation_samples"] = 0
+        assert rail_mod.CaptureRailPanel._imu_badge_text() == ""
+
+    # Fast sparse mode toggle forwards no_dense=True to Session.start
+    clip_file = tmp_path / "clip.mp4"
+    clip_file.touch()
+    ctrl.capture_path = str(clip_file)
+    ctrl.video_paths = [str(clip_file)]
+    ctrl.slam_phase = "ready"
+    assert ctrl.slam_no_dense is False
+    ctrl.toggle_slam_no_dense()
+    assert ctrl.slam_no_dense is True
+
+    start = Mock()
+    publisher = Mock(name="pub")
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=start),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+    ctrl.source = SimpleNamespace(
+        frame_count=lambda _l=0: 10,
+        frame_time=lambda _l, f: float(f),
+        select_frames=lambda _r: list(range(10)),
+    )
+    ctrl.frame_count = 10
+    ctrl.frame_times = [float(i) for i in range(10)]
+    ctrl.duration = 9.0
+    ctrl.stage = 4
+    ctrl.status = {1: "done", 2: "done", 3: "done", 4: "ready", 5: "locked"}
+    ctrl.build_mask_spec = lambda: None
+    ctrl.start_slam()
+    start.assert_called_once()
+    assert start.call_args.kwargs.get("no_dense") is True
+
+
+def test_stage5_frustum_autoscale_show_cameras_skysphere_and_lidar_visibility(capture_modules, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.session = object()
+    ctrl.slam_phase = "done"
+    ctrl.samples = [{"center": (0.0, 0.0, 0.0)}, {"center": (0.2, 0.0, 0.0)}, {"center": (0.4, 0.0, 0.0)}]
+    ctrl.publisher = SimpleNamespace(sync_proposed_cameras=lambda *_a: None)
+    settings = SimpleNamespace(show_camera_frustums=False, camera_frustum_scale=0.045)
+    monkeypatch.setattr(fake_lf, "get_render_settings", lambda: settings, raising=False)
+
+    # Tight 0.2m camera spacing auto-scales frustum down from 0.25 to ~0.07
+    ctrl._apply_proposed_cameras_to_viewport([1, 2, 3])
+    assert settings.show_camera_frustums is True
+    assert 0.05 <= settings.camera_frustum_scale <= 0.10
+
+    # Quick Show cameras toggle flips render settings cleanly
+    assert ctrl.step5_cameras_visible() is True
+    ctrl.toggle_step5_cameras()
+    assert settings.show_camera_frustums is False
+    assert ctrl.step5_cameras_visible() is False
+
+    # Handoff preserves BackgroundMode.SKYSPHERE when already configured
+    bg_enum = SimpleNamespace(SOLID_COLOR="solid", SKYSPHERE="skysphere")
+    params = SimpleNamespace(
+        has_params=lambda: True, gut=True, undistort=True, pose_opt=False,
+        training_profile="sfm", mask_mode=None, bg_mode=bg_enum.SKYSPHERE,
+    )
+    monkeypatch.setattr(fake_lf, "BackgroundMode", bg_enum, raising=False)
+    monkeypatch.setattr(fake_lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(fake_lf, "MaskMode", SimpleNamespace(IGNORE="ignore", NONE="none"), raising=False)
+
+    ctrl._configure_training_params_for_handoff(has_masks=False)
+    assert params.bg_mode == bg_enum.SKYSPHERE
+
+    # When bg_mode is None, handoff defaults to SOLID_COLOR
+    params.bg_mode = None
+    ctrl._configure_training_params_for_handoff(has_masks=False)
+    assert params.bg_mode == bg_enum.SOLID_COLOR
+
+    # LiDAR color button in capture_rail.rml is gated on has_lidar
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    lidar_btn = next(el for el in root.iter("button") if el.get("id") == "cs-color-lidar")
+    assert lidar_btn.get("data-if") == "has_lidar"

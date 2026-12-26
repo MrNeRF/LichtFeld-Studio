@@ -262,6 +262,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.publisher = None
         self.snap: dict[str, Any] = {}
         self.slam_fps: float = 30.0
+        self.slam_no_dense: bool = False
         self.slam_phase = "ready"
         self.slam_stop_future = None
         self.slam_work_directory_override = ""
@@ -2653,6 +2654,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 
+    def toggle_slam_no_dense(self) -> None:
+        if self.slam_phase not in ("ready", "stopped"):
+            return
+        self.slam_no_dense = not self.slam_no_dense
+        self.touch(timeline=False)
+
+    def step5_cameras_visible(self) -> bool:
+        settings = lf.get_render_settings()
+        if settings is not None and hasattr(settings, "show_camera_frustums"):
+            return bool(settings.show_camera_frustums)
+        return bool(self.visual_opts.get("show_camera_frustum", True))
+
+    def toggle_step5_cameras(self) -> None:
+        next_val = not self.step5_cameras_visible()
+        self.visual_opts["show_camera_frustum"] = next_val
+        settings = lf.get_render_settings()
+        if settings is not None and hasattr(settings, "show_camera_frustums"):
+            settings.show_camera_frustums = next_val
+        self.touch(timeline=False)
+
     def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
         clamped = float(max(0.0, min(100.0, round(float(pct)))))
         if abs(clamped - self.frame_sel_min_sharpness_pct) < 1e-6:
@@ -4155,10 +4176,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return gaps[-1]
 
     def _update_coverage(self) -> None:
+        tracking = getattr(self, "_people_range", None)
+        clip = self._mask_clip(self.frame) if tracking is not None else 0
         for lens in range(min(2, self.lens_count)):
             h, w = self._lens_shape(lens)
             circ = self.circles[lens] if self.mask_presets.get("circle", True) else None
             occ = self.effective_occluder(lens, self.frame)
+            if occ is None and tracking is not None:
+                done_job = tracking.completed.get((clip, lens))
+                if done_job is not None and hasattr(done_job, "preview_mask"):
+                    occ = done_job.preview_mask(self.frame)
             op = self.tracked_overlay_mask_for(lens, self.frame)
             pnt = self.user_paint(lens, self.frame)
             self.coverage[lens] = mk.coverage(h, w, circ, occ, op, pnt)

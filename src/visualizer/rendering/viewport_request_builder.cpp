@@ -32,7 +32,7 @@ namespace lfs::vis {
             if (!ctx.training_active)
                 return false;
             const auto* const tm = ctx.scene_manager ? ctx.scene_manager->getTrainerManager() : nullptr;
-            if (!tm)
+            if (!tm || !tm->isRunning())
                 return false;
             const auto* const trainer = tm->getTrainer();
             return tm->isPoseOptimizationActive() ||

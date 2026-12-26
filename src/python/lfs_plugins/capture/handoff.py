@@ -169,6 +169,8 @@ class SlamHandoffMixin:
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
+        if bool(getattr(self, "slam_no_dense", False)):
+            start_kwargs["no_dense"] = True
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
         if work_directory:
@@ -543,10 +545,46 @@ class SlamHandoffMixin:
                 self._step5_frustums_applied = True
                 if hasattr(settings, "show_camera_frustums") and self.visual_opts.get("show_camera_frustum", True):
                     settings.show_camera_frustums = True
-                # Restore standard COLMAP frustum scale when still at our tiny live-SLAM default.
+                # Auto-scale frustums from scene spacing/extent when still at our tiny live-SLAM default.
                 if hasattr(settings, "camera_frustum_scale") and abs(float(settings.camera_frustum_scale) - 0.045) < 0.01:
-                    settings.camera_frustum_scale = 0.25
+                    settings.camera_frustum_scale = self._auto_step5_frustum_scale()
         lf.ui.request_redraw()
+
+    def _auto_step5_frustum_scale(self) -> float:
+        samples = getattr(self, "samples", None) or []
+        positions = []
+        for s in samples:
+            c = s.get("center") if isinstance(s, dict) else getattr(s, "center", None)
+            if c is not None and len(c) >= 3:
+                try:
+                    x, y, z = float(c[0]), float(c[1]), float(c[2])
+                    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                        positions.append((x, y, z))
+                except (TypeError, ValueError):
+                    pass
+        if len(positions) >= 2:
+            steps = []
+            for a, b in zip(positions, positions[1:]):
+                d = math.dist(a, b)
+                if d > 1e-4:
+                    steps.append(d)
+            if steps:
+                steps.sort()
+                med_step = steps[len(steps) // 2]
+                return max(0.03, min(0.25, round(0.35 * med_step, 3)))
+        bounds = getattr(self, "final_bounds", None)
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+            try:
+                lo, hi = bounds[0], bounds[1]
+                diag = math.dist(
+                    (float(lo[0]), float(lo[1]), float(lo[2])),
+                    (float(hi[0]), float(hi[1]), float(hi[2])),
+                )
+                if math.isfinite(diag) and diag > 1e-3:
+                    return max(0.03, min(0.25, round(0.015 * diag, 3)))
+            except (TypeError, ValueError, IndexError):
+                pass
+        return 0.25
 
     def _on_slam_terminal(self, state: dict[str, Any]) -> None:
         phase_str = str(state.get("phase", "")).lower()
@@ -768,7 +806,7 @@ class SlamHandoffMixin:
             params.undistort = False
             params.pose_opt = True
             solid_bg = getattr(getattr(lf, "BackgroundMode", None), "SOLID_COLOR", None)
-            if solid_bg is not None:
+            if solid_bg is not None and getattr(params, "bg_mode", None) is None:
                 params.bg_mode = solid_bg
 
     @staticmethod

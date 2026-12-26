@@ -291,8 +291,17 @@ def sam_live_phase_text(s, *, lens_step: tuple[int, int] | None = None) -> str:
 
 def sam_tool_status(s) -> str:
     if getattr(s, "_people_range", None) is not None or track_runs_on_current_clip(s):
-        base = lf.ui.tr("image_preview.sam_tracking")
         st = getattr(s, "mask_range_status", None) or {}
+        stage = str(st.get("stage") or "").strip().lower()
+        base = {
+            "staging": "Staging frames",
+            "forward": "Tracking forward",
+            "reverse": "Tracking reverse",
+        }.get(stage, lf.ui.tr("image_preview.sam_tracking"))
+        lens_idx = int(st.get("lens_index", 0) or 0)
+        lens_tot = int(st.get("lens_total", 0) or 0)
+        if lens_tot > 1 and lens_idx > 0:
+            base = f"{base} ({lens_idx}/{lens_tot})"
         prog = float(st.get("progress", 0.0) or 0.0)
         completed = int(st.get("completed", 0) or 0)
         total = int(st.get("total", 0) or 0)

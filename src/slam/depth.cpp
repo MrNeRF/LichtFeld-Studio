@@ -4603,7 +4603,9 @@ namespace lfs::slam {
                     return v->learned_refinement_depth.is_valid();
                 });
             }
+            size_t mvs_pass_index = 0;
             for (auto* view : order) {
+                ++mvs_pass_index;
                 if (stop.stop_requested())
                     return;
                 LearnedDepthRefinementDiagnostics record;
@@ -4997,8 +4999,8 @@ namespace lfs::slam {
                     extra_call_issued = true;
                 const auto began = std::chrono::steady_clock::now();
                 if ((finishing_drain || request.drain) && ping) {
-                    state.depth_message = std::format("Refining depth (MVS) {} / {}",
-                                                      diag.learned_depth_refinement_attempts, order.size());
+                    state.depth_message = std::format("Stage 2/3 · Refining depth (MVS) {} / {}",
+                                                      std::min(mvs_pass_index, order.size()), order.size());
                     ping();
                 }
                 try {
@@ -5622,7 +5624,9 @@ namespace lfs::slam {
                 diag.views.push_back(std::move(vd));
                 continue;
             }
-            state.depth_message = std::format("Estimating depth {} / {}", p.cache.size() + 1, state.depth_total);
+            const size_t est_total = std::max(state.depth_total, p.cache.size() + 1);
+            state.depth_message = std::format("Stage 1/3 · Estimating depth {} / {}",
+                                              std::min(p.cache.size() + 1, est_total), est_total);
             ping();
             CachedView view;
             view.id = camera->id;
@@ -6008,7 +6012,9 @@ namespace lfs::slam {
                                                   !p.surface_consolidated;
         const auto fuse_progress = [&](size_t done) {
             const auto started = std::chrono::steady_clock::now();
-            state.depth_message = std::format("Fusing surfaces {} / {}", done, accepted.size());
+            const size_t fuse_total = std::max<size_t>(1, accepted.size());
+            state.depth_message = std::format("Stage 3/3 · Fusing surfaces {} / {}",
+                                              std::min(done, fuse_total), fuse_total);
             ping();
             diag.fusion_progress_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };

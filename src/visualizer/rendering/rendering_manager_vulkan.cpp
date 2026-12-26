@@ -2275,6 +2275,7 @@ namespace lfs::vis {
 
         const bool is_training = scene_manager && scene_manager->hasDataset() &&
                                  trainer_manager && trainer_manager->isTrainingActive();
+        const bool is_training_running = is_training && trainer_manager->isRunning();
         const bool training_initializing = trainer_manager &&
                                            trainer_manager->getState() == TrainingState::Starting;
         if (!is_training && vksplat_viewport_renderer_) {
@@ -2560,7 +2561,7 @@ namespace lfs::vis {
         }
         auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const double viewer_turn_ms = arena ? arena->turn_stats().viewer_turn_ms : 0.0;
-        const bool rest_only = is_training && navigationRendersOnlyAtRest(viewer_turn_ms);
+        const bool rest_only = is_training_running && navigationRendersOnlyAtRest(viewer_turn_ms);
         if (rest_only && camera_changed) {
             camera_settle_pending_ = true;
             camera_settle_deadline_ = now + kCameraSettle;
@@ -2604,7 +2605,7 @@ namespace lfs::vis {
         if (arena) {
             const DirtyMask effective_dirty =
                 dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_;
-            if (is_training && !prefer_private_training_scratch &&
+            if (is_training_running && !prefer_private_training_scratch &&
                 (effective_dirty & DirtyFlag::CAMERA) != 0)
                 arena->prepare_viewer_frame();
             else
@@ -2817,7 +2818,7 @@ namespace lfs::vis {
         if (vksplat_viewport_renderer_ && !context.offscreen_capture) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
             vksplat_viewport_renderer_->setCameraNavigating(
-                is_training && ((frame_dirty | parked_arena_retry_) & DirtyFlag::CAMERA) != 0);
+                is_training_running && ((frame_dirty | parked_arena_retry_) & DirtyFlag::CAMERA) != 0);
         }
         if (lod_controller_ && lod_controller_->hasReadyResults()) {
             frame_dirty |= DirtyFlag::CAMERA;
