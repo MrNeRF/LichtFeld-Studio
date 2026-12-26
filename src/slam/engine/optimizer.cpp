@@ -12,6 +12,7 @@
 #include <cmath>
 #include <core/logger.hpp>
 #include <new>
+#include <optional>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
@@ -1144,13 +1145,33 @@ namespace lfs::slam::engine {
         std::vector<int32_t> csr_blk_idx;
         std::vector<uint8_t> csr_blk_trans;
 
-        // Direct sparse LDLT structures initialized lazily only when direct solve / PCG fallback is needed.
-        Eigen::SparseMatrix<double> S_sparse;
-        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> sparse_solver;
-        std::vector<std::array<int32_t, 36>> block_off_a;
-        std::vector<std::array<int32_t, 36>> block_off_b;
+        // Direct sparse LDLT workspace initialized lazily only when direct solve / PCG fallback is needed.
+        // Grouped in std::optional so reset() destroys S_sparse, SimplicialLDLT factors, and lookup tables
+        // together without allocating (avoiding Eigen::SparseMatrix default-ctor resize under OOM).
+        struct SparseLdltWorkspace {
+            Eigen::SparseMatrix<double> S_sparse;
+            Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+            std::vector<std::array<int32_t, 36>> block_off_a;
+            std::vector<std::array<int32_t, 36>> block_off_b;
+        };
+        std::optional<SparseLdltWorkspace> sparse_ldlt;
         bool sparse_ldlt_built = false;
         bool sparse_ldlt_ready = false;
+
+        auto release_sparse_ldlt = [&]() noexcept {
+            sparse_ldlt.reset();
+            sparse_ldlt_ready = false;
+        };
+
+        auto log_ldlt_oom = [&](const char* stage, const bool fallback_to_pcg) noexcept {
+            try {
+                LOG_WARN("Global BA sparse LDLT {} exhausted memory ({} KFs, {} blocks); {}",
+                         stage, n_var, block_keys.size(),
+                         fallback_to_pcg ? "falling back to PCG" : "aborting direct solve");
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): Best-effort diagnostic under OOM; never abort recovery.
+            }
+        };
 
         double t_pattern = 0.0;
         double t_asm = 0.0;
@@ -1168,68 +1189,68 @@ namespace lfs::slam::engine {
             return it != pair_to_block_map.end() ? it->second : -1;
         };
 
-        auto ensure_sparse_ldlt = [&]() -> bool {
+        auto ensure_sparse_ldlt = [&](const bool allow_pcg_fallback) -> bool {
             if (sparse_ldlt_built)
                 return sparse_ldlt_ready;
             const auto tp0 = std::chrono::steady_clock::now();
             sparse_ldlt_built = true;
             try {
-                std::vector<Eigen::Triplet<double>> pattern_triplets;
-                pattern_triplets.reserve(block_keys.size() * 72);
-                for (const uint64_t k : block_keys) {
-                    const int va = int(uint32_t(k >> 32));
-                    const int vb = int(uint32_t(k));
-                    for (int r = 0; r < 6; ++r) {
-                        for (int c = 0; c < 6; ++c) {
-                            if (va == vb && c < r)
-                                continue;
-                            pattern_triplets.emplace_back(6 * va + r, 6 * vb + c, 1.0);
-                            if (va != vb || r != c)
-                                pattern_triplets.emplace_back(6 * vb + c, 6 * va + r, 1.0);
+                auto& ws = sparse_ldlt.emplace();
+                {
+                    std::vector<Eigen::Triplet<double>> pattern_triplets;
+                    pattern_triplets.reserve(block_keys.size() * 72);
+                    for (const uint64_t k : block_keys) {
+                        const int va = int(uint32_t(k >> 32));
+                        const int vb = int(uint32_t(k));
+                        for (int r = 0; r < 6; ++r) {
+                            for (int c = 0; c < 6; ++c) {
+                                if (va == vb && c < r)
+                                    continue;
+                                pattern_triplets.emplace_back(6 * va + r, 6 * vb + c, 1.0);
+                                if (va != vb || r != c)
+                                    pattern_triplets.emplace_back(6 * vb + c, 6 * va + r, 1.0);
+                            }
                         }
                     }
+                    ws.S_sparse.resize(cam_dim, cam_dim);
+                    ws.S_sparse.setFromTriplets(pattern_triplets.begin(), pattern_triplets.end());
                 }
-                S_sparse.resize(cam_dim, cam_dim);
-                S_sparse.setFromTriplets(pattern_triplets.begin(), pattern_triplets.end());
-                S_sparse.makeCompressed();
-                sparse_solver.analyzePattern(S_sparse);
-                sparse_ldlt_ready = (sparse_solver.info() == Eigen::Success);
-
-                const auto* outer = S_sparse.outerIndexPtr();
-                const auto* inner = S_sparse.innerIndexPtr();
-                auto find_csc = [&](int row, int col) -> int32_t {
-                    const auto* beg = inner + outer[col];
-                    const auto* end = inner + outer[col + 1];
-                    const auto* it = std::lower_bound(beg, end, row);
-                    return (it != end && *it == row) ? static_cast<int32_t>(it - inner) : -1;
-                };
-                block_off_a.resize(block_keys.size());
-                block_off_b.resize(block_keys.size());
-                for (size_t bi = 0; bi < block_keys.size(); ++bi) {
-                    block_off_a[bi].fill(-1);
-                    block_off_b[bi].fill(-1);
-                    const int va = int(uint32_t(block_keys[bi] >> 32));
-                    const int vb = int(uint32_t(block_keys[bi]));
-                    for (int r = 0; r < 6; ++r) {
-                        for (int c = 0; c < 6; ++c) {
-                            if (va == vb && c < r)
-                                continue;
-                            const int idx = r * 6 + c;
-                            block_off_a[bi][idx] = find_csc(6 * va + r, 6 * vb + c);
-                            if (va != vb || r != c)
-                                block_off_b[bi][idx] = find_csc(6 * vb + c, 6 * va + r);
+                ws.S_sparse.makeCompressed();
+                ws.solver.analyzePattern(ws.S_sparse);
+                if (ws.solver.info() != Eigen::Success) {
+                    release_sparse_ldlt();
+                } else {
+                    const auto* outer = ws.S_sparse.outerIndexPtr();
+                    const auto* inner = ws.S_sparse.innerIndexPtr();
+                    auto find_csc = [&](int row, int col) -> int32_t {
+                        const auto* beg = inner + outer[col];
+                        const auto* end = inner + outer[col + 1];
+                        const auto* it = std::lower_bound(beg, end, row);
+                        return (it != end && *it == row) ? static_cast<int32_t>(it - inner) : -1;
+                    };
+                    ws.block_off_a.resize(block_keys.size());
+                    ws.block_off_b.resize(block_keys.size());
+                    for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+                        ws.block_off_a[bi].fill(-1);
+                        ws.block_off_b[bi].fill(-1);
+                        const int va = int(uint32_t(block_keys[bi] >> 32));
+                        const int vb = int(uint32_t(block_keys[bi]));
+                        for (int r = 0; r < 6; ++r) {
+                            for (int c = 0; c < 6; ++c) {
+                                if (va == vb && c < r)
+                                    continue;
+                                const int idx = r * 6 + c;
+                                ws.block_off_a[bi][idx] = find_csc(6 * va + r, 6 * vb + c);
+                                if (va != vb || r != c)
+                                    ws.block_off_b[bi][idx] = find_csc(6 * vb + c, 6 * va + r);
+                            }
                         }
                     }
+                    sparse_ldlt_ready = true;
                 }
             } catch (const std::bad_alloc&) {
-                LOG_WARN("Global BA sparse LDLT pattern analysis exhausted memory ({} KFs, {} blocks); disabling direct LDLT",
-                         n_var, block_keys.size());
-                S_sparse = Eigen::SparseMatrix<double>();
-                block_off_a.clear();
-                block_off_a.shrink_to_fit();
-                block_off_b.clear();
-                block_off_b.shrink_to_fit();
-                sparse_ldlt_ready = false;
+                release_sparse_ldlt();
+                log_ldlt_oom("pattern analysis", allow_pcg_fallback);
             }
             t_pattern += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
             return sparse_ldlt_ready;
@@ -1435,6 +1456,8 @@ namespace lfs::slam::engine {
             bool force_exact_next = false;
             for (int iter = 0; iter < max_iters; ++iter) {
                 if (over_budget())
+                    break;
+                if (!use_dense && !use_blocked_dense_llt && !use_pcg && sparse_ldlt_built && !sparse_ldlt_ready)
                     break;
                 // Hybrid Inexact-Exact Newton: exact SimplicialLDLT on iter 0, every 8th iter,
                 // and before declaring early convergence so low-frequency global scale modes
@@ -2416,24 +2439,25 @@ namespace lfs::slam::engine {
                                 }
                                 ++ldlt_solves;
                             } else {
-                                if (!ensure_sparse_ldlt()) {
+                                const bool can_fallback_pcg = use_pcg && !pcg_only_live;
+                                if (!ensure_sparse_ldlt(can_fallback_pcg) || !sparse_ldlt) {
                                     t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                    if (use_pcg && !pcg_only_live) {
+                                    if (can_fallback_pcg) {
                                         pcg_first_live = true;
                                         pcg_only_live = true;
                                         iter_use_pcg = true;
                                         continue;
                                     }
-                                    reject_trial();
-                                    continue;
+                                    break;
                                 }
+                                auto& ws = *sparse_ldlt;
                                 // Scatter directly into the pre-analyzed CSC sparse value array (zero triplets/re-ordering).
-                                double* val_ptr = S_sparse.valuePtr();
-                                std::fill_n(val_ptr, S_sparse.nonZeros(), 0.0);
+                                double* val_ptr = ws.S_sparse.valuePtr();
+                                std::fill_n(val_ptr, ws.S_sparse.nonZeros(), 0.0);
                                 for (size_t bi = 0; bi < sparse_blocks.size(); ++bi) {
                                     const auto& blk = sparse_blocks[bi];
-                                    const auto& oa = block_off_a[bi];
-                                    const auto& ob = block_off_b[bi];
+                                    const auto& oa = ws.block_off_a[bi];
+                                    const auto& ob = ws.block_off_b[bi];
                                     for (int r = 0; r < 6; ++r) {
                                         for (int c = 0; c < 6; ++c) {
                                             const int idx = r * 6 + c;
@@ -2449,53 +2473,47 @@ namespace lfs::slam::engine {
                                     }
                                 }
                                 try {
-                                    sparse_solver.factorize(S_sparse);
+                                    ws.solver.factorize(ws.S_sparse);
+                                    if (ws.solver.info() != Eigen::Success) {
+                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                        reject_trial();
+                                        continue;
+                                    }
+                                    if (opt_mono) {
+                                        // Exact block Schur complement solve for 5 global intrinsics (zero sparse fill-in!).
+                                        const Eigen::MatrixXd U = ws.solver.solve(S_ci);
+                                        const Eigen::VectorXd v = ws.solver.solve(rhs);
+                                        if (ws.solver.info() != Eigen::Success || !U.allFinite() || !v.allFinite()) {
+                                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                            reject_trial();
+                                            continue;
+                                        }
+                                        const Eigen::MatrixXd M = S_ii - S_ci.transpose() * U;
+                                        Eigen::LDLT<Eigen::MatrixXd> m_ldlt(M);
+                                        if (m_ldlt.info() != Eigen::Success) {
+                                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                            reject_trial();
+                                            continue;
+                                        }
+                                        delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
+                                        delta_c = v - U * delta_i;
+                                    } else {
+                                        delta_c = ws.solver.solve(rhs);
+                                    }
+                                    ++ldlt_solves;
                                 } catch (const std::bad_alloc&) {
-                                    LOG_WARN("Global BA sparse LDLT factorization exhausted memory ({} KFs, {} blocks); falling back to PCG",
-                                             n_var, block_keys.size());
-                                    S_sparse = Eigen::SparseMatrix<double>();
-                                    block_off_a.clear();
-                                    block_off_a.shrink_to_fit();
-                                    block_off_b.clear();
-                                    block_off_b.shrink_to_fit();
-                                    sparse_ldlt_ready = false;
+                                    release_sparse_ldlt();
                                     t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                    if (use_pcg && !pcg_only_live) {
+                                    if (can_fallback_pcg) {
                                         pcg_first_live = true;
                                         pcg_only_live = true;
                                         iter_use_pcg = true;
-                                        continue;
                                     }
-                                    reject_trial();
-                                    continue;
-                                }
-                                if (sparse_solver.info() != Eigen::Success) {
-                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                    reject_trial();
-                                    continue;
-                                }
-                                if (opt_mono) {
-                                    // Exact block Schur complement solve for 5 global intrinsics (zero sparse fill-in!).
-                                    const Eigen::MatrixXd U = sparse_solver.solve(S_ci);
-                                    const Eigen::VectorXd v = sparse_solver.solve(rhs);
-                                    if (sparse_solver.info() != Eigen::Success || !U.allFinite() || !v.allFinite()) {
-                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                        reject_trial();
+                                    log_ldlt_oom("solve", can_fallback_pcg);
+                                    if (can_fallback_pcg)
                                         continue;
-                                    }
-                                    const Eigen::MatrixXd M = S_ii - S_ci.transpose() * U;
-                                    Eigen::LDLT<Eigen::MatrixXd> m_ldlt(M);
-                                    if (m_ldlt.info() != Eigen::Success) {
-                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                        reject_trial();
-                                        continue;
-                                    }
-                                    delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
-                                    delta_c = v - U * delta_i;
-                                } else {
-                                    delta_c = sparse_solver.solve(rhs);
+                                    break;
                                 }
-                                ++ldlt_solves;
                             }
                         }
                         t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
