@@ -421,6 +421,108 @@ namespace lfs::slam {
             EXPECT_EQ(seq_res.clip_group_index, (std::vector<int>{-1, -1, -1}));
         }
 
+        TEST(SlamSkyMaskTest, TakeClockOffsetsRequireIndependentZoneEvidenceForDistantClocks) {
+            constexpr double t = 1789969433.0;
+            std::vector<TakeGroupClipInput> clips = {
+                {t, 432.6, "DJI_20260921134352_0009_D.MP4"},
+                {t + 449, 538.9, "DJI_20260921135121_0010_D.MP4"},
+                {t + 25860, 434.2, "DJI_20260921135453_0113_D.MP4"},
+                {t + 26319, 539.3, "DJI_20260921140232_0114_D.MP4"}};
+            const std::vector<std::string> sources = {"a", "a", "b", "b"};
+            const auto shifts = takeClockShifts(clips, sources);
+            ASSERT_EQ(shifts, (std::vector<double>{0, 0, -25865, -25865}));
+            EXPECT_EQ(takeClockShifts(clips, {"z", "z", "b", "b"}),
+                      (std::vector<double>{25865, 25865, 0, 0}));
+            auto aligned = clips;
+            for (size_t i = 0; i < clips.size(); ++i)
+                aligned[i].start_epoch_s += shifts[i];
+            EXPECT_FALSE(computeSimultaneousTakeGroups(clips).has_simultaneous_groups);
+            EXPECT_EQ(computeSimultaneousTakeGroups(aligned).clip_group_index, (std::vector<int>{0, 1, 0, 1}));
+
+            const std::vector<double> none(4, 0);
+            clips[3].label = "DJI_20260921140192_0114_D.MP4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "renamed.mp4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "DJI_20260921150232_0114_D.MP4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "DJI_20260921140233_0114_D.MP4";
+            clips[3].start_epoch_s += 1;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].start_epoch_s -= 1;
+            clips[3].duration_s = clips[1].duration_s = 433;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+        }
+
+        TEST(SlamSkyMaskTest, TakeClockOffsetsRequireConsistentDistinctAnchors) {
+            std::vector<TakeGroupClipInput> clips = {
+                {120, 65, "b"},
+                {100, 65.1, "a"},
+                {220, 70, "b"},
+                {200, 70, "a"},
+                {320, 80, "b"},
+                {300, 80, "a"},
+                {420, 0.3, "b"},
+                {400, 0.3, "a"}};
+            const std::vector<std::string> sources = {"b", "a", "b", "a", "b", "a", "b", "a"};
+            const auto shifts = takeClockShifts(clips, sources);
+            EXPECT_EQ(shifts, (std::vector<double>{-20, 0, -20, 0, -20, 0, -20, 0}));
+            std::vector<ClipPreScanInput> inputs(2);
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                inputs[i].start_epoch_s = clips[i + 6].start_epoch_s;
+                inputs[i].duration_s = clips[i + 6].duration_s;
+            }
+            const auto before = preScanClips(inputs);
+            EXPECT_TRUE(before.simultaneous_groups.empty());
+            inputs[0].take_clock_shift_s = shifts[6];
+            const auto after = preScanClips(inputs);
+            EXPECT_EQ(after.ordered_indices, before.ordered_indices);
+            EXPECT_EQ(after.simultaneous_groups, (std::vector<std::vector<size_t>>{{0, 1}}));
+
+            const std::vector<double> none(clips.size(), 0.0);
+            EXPECT_EQ(takeClockShifts(clips, std::vector<std::string>(clips.size(), "one")), none);
+            clips[4].start_epoch_s = 321;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[4].start_epoch_s = 0;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[4].start_epoch_s = 220;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[4].start_epoch_s = 320;
+            clips[4].duration_s = 81;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            for (auto& clip : clips)
+                clip.duration_s = 65;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+        }
+
+        TEST(SlamSkyMaskTest, ShortClipCannotDisplaceMatchingCameraFromNextTake) {
+            const double start = 1719400000.0;
+            const std::vector<TakeGroupClipInput> clips = {
+                {start, 85.4, "a"},
+                {start + 1, 85.3, "b"},
+                {start + 2, 7.9, "previous"},
+                {start + 20, 85.4, "c"},
+            };
+            const auto groups = computeSimultaneousTakeGroups(clips);
+            ASSERT_EQ(groups.groups.size(), 2u);
+            EXPECT_EQ(groups.groups.front().clip_indices, (std::vector<size_t>{0, 1, 3}));
+            EXPECT_EQ(groups.groups.back().clip_indices, (std::vector<size_t>{2}));
+
+            std::vector<ClipPreScanInput> inputs(clips.size());
+            for (size_t i = 0; i < clips.size(); ++i) {
+                inputs[i].start_epoch_s = clips[i].start_epoch_s;
+                inputs[i].duration_s = clips[i].duration_s;
+            }
+            const auto scan = preScanClips(inputs);
+            ASSERT_EQ(scan.simultaneous_groups.size(), 1u);
+            EXPECT_EQ(scan.simultaneous_groups.front(), (std::vector<size_t>{0, 1, 3}));
+            ASSERT_EQ(scan.overlap_edges.size(), 6u);
+            for (const auto& edge : scan.overlap_edges) {
+                if (edge.clip_a == 2 || edge.clip_b == 2)
+                    EXPECT_FALSE(edge.simultaneous);
+            }
+        }
+
         TEST(SlamSkyMaskTest, InitFrameReferenceInvalidationPreservesProbeCadence) {
             SkyMaskConfig cfg;
             cfg.enabled = true;

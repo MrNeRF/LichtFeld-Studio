@@ -32,6 +32,7 @@ namespace lfs::slam {
         std::filesystem::path path;
         double start_epoch_s = -1.0; // Unix epoch start time if known (< 0 if unknown).
         double duration_s = 0.0;
+        double take_clock_shift_s = 0.0;               // Grouping only. Keep ordering on original timestamps.
         std::optional<Eigen::Vector3d> gps_enu_anchor; // Optional ENU position centroid (meters).
         std::vector<engine::PlaceDatabase::Signature> visual_signatures;
     };
@@ -72,7 +73,11 @@ namespace lfs::slam {
         std::vector<int> clip_group_index;
     };
 
-    // Strict complete-linkage simultaneous take grouping (>= 50% overlap of shorter clip,
+    // Estimate constant shifts from repeated, unambiguous simultaneous recordings.
+    [[nodiscard]] std::vector<double> takeClockShifts(const std::vector<TakeGroupClipInput>& clips,
+                                                      const std::vector<std::string>& sources);
+
+    // Strict complete-linkage simultaneous take grouping (>= 50% duration ratio and overlap of shorter clip,
     // without single-link chaining across adjacent takes) for UI display and camera coloring.
     [[nodiscard]] TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips);
 

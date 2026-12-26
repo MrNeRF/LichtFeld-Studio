@@ -1164,6 +1164,24 @@ namespace lfs::slam {
                 cj.value("filename", std::string{}),
             });
         }
+        std::vector<std::string> sources;
+        sources.reserve(per_clip.size());
+        const bool use_serials = std::any_of(per_clip.begin(), per_clip.end(), [](const auto& clip) {
+            return clip.tracking_calibration && !clip.tracking_calibration->device_serial.empty();
+        });
+        for (size_t i = 0; i < per_clip.size(); ++i) {
+            const auto& cal = per_clip[i].tracking_calibration;
+            sources.push_back(use_serials
+                                  ? (cal ? cal->device_serial : std::string{})
+                                  : core::path_to_utf8(valid_paths[i].parent_path()));
+        }
+        const auto shifts = takeClockShifts(group_inputs, sources);
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            if (shifts[i] != 0.0) {
+                group_inputs[i].start_epoch_s += shifts[i];
+                clips_json[i]["take_clock_shift_s"] = shifts[i];
+            }
+        }
         const auto take_grouping = computeSimultaneousTakeGroups(group_inputs);
         json take_groups_json = json::array();
         if (take_grouping.has_simultaneous_groups) {
