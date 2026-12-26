@@ -3283,8 +3283,8 @@ namespace lfs::slam {
                 const int requested_parallel_workers = submapWorkers(
                     clip_paths.size(), total_duration, options.range, options.realtime,
                     options.parallel_submap_workers, options.start_timestamp);
+                std::vector<VideoChunkPlan> chunks;
                 if (requested_parallel_workers >= 2 && !stop.stop_requested()) {
-                    std::vector<VideoChunkPlan> chunks;
                     if (clip_paths.size() >= 2) {
                         chunks.reserve(clip_paths.size());
                         for (size_t i = 0; i < clip_paths.size(); ++i) {
@@ -3303,8 +3303,27 @@ namespace lfs::slam {
                             chunks[i].clip_label = std::format("Segment {}", i + 1);
                         }
                     }
-                    for (auto& chunk : chunks)
+                    // A binding limit selects an ordered prefix. Estimate the full sampling
+                    // plan, counting overlap and the first sample of every chunk.
+                    const double step = 1.0 / std::max(1.0, options.target_fps) - 0.001;
+                    double planned_frames = 0.0;
+                    for (auto& chunk : chunks) {
                         chunk.clock = clip_clocks[chunk.clip_index];
+                        if (!options.maximum_frames)
+                            continue;
+                        const double span = chunk.local_end_s > 0.0
+                                                ? chunk.local_end_s - chunk.local_start_s
+                                                : timeline[chunk.clip_index].duration;
+                        if (!(step > 0.0 && span > 0.0)) {
+                            chunks.clear();
+                            break;
+                        }
+                        planned_frames += 1.0 + std::floor(span / step);
+                    }
+                    if (options.maximum_frames && planned_frames > double(options.maximum_frames))
+                        chunks.clear();
+                }
+                if (!chunks.empty() && !stop.stop_requested()) {
                     parallel_submap_entered = true;
                     state.duration = total_duration;
                     state.phase = SlamPhase::Tracking;
@@ -3552,7 +3571,7 @@ namespace lfs::slam {
                     state.preview_source_lens_left = 0;
                     parallel_submap_entered = false;
                     publish(state);
-                    LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");
+                    LOG_WARN("Parallel submap tracking produced no usable map; falling back to sequential tracking");
                 }
 
                 const double initial_seek_time =

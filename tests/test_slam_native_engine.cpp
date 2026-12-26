@@ -5931,7 +5931,7 @@ TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
 }
 
-TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
+static void checkTwoClipFrameCount(const size_t limit, const size_t expected, const bool expect_parallel) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
         GTEST_SKIP() << "CUDA is required by SLAM";
@@ -5946,6 +5946,7 @@ TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
     opts.decoder = "software";
     opts.no_dense = true;
     opts.operator_mask = false;
+    opts.maximum_frames = limit;
     opts.parallel_submap_workers = 2;
     opts.ignore_sky = false;
     opts.final_sparse_ba_budget_seconds = 0.0;
@@ -5970,24 +5971,39 @@ TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
     session.stop();
     ASSERT_FALSE(state->running) << "Timed out waiting for sequential fallback after 20 seconds";
     ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
-    ASSERT_TRUE(fallback) << "Expected a transition out of parallel tracking";
-    EXPECT_EQ(fallback->phase, SlamPhase::Opening);
-    EXPECT_EQ(fallback->state, "Opening");
-    EXPECT_EQ(fallback->startup_progress, 0.0);
-    EXPECT_EQ(fallback->frames, 0u);
-    EXPECT_EQ(fallback->timestamp, 0.0);
-    EXPECT_EQ(fallback->image_width, 0);
-    EXPECT_EQ(fallback->fx, 0.0);
-    EXPECT_EQ(fallback->features, 0u);
-    EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
-    EXPECT_EQ(fallback->source_video_paths, opts.videos);
-    EXPECT_GT(fallback->map_version, 0u);
+    ASSERT_EQ(bool(fallback), expect_parallel);
+    if (expect_parallel) {
+        EXPECT_EQ(fallback->phase, SlamPhase::Opening);
+        EXPECT_EQ(fallback->state, "Opening");
+        EXPECT_EQ(fallback->startup_progress, 0.0);
+        EXPECT_EQ(fallback->frames, 0u);
+        EXPECT_EQ(fallback->timestamp, 0.0);
+        EXPECT_EQ(fallback->image_width, 0);
+        EXPECT_EQ(fallback->fx, 0.0);
+        EXPECT_EQ(fallback->features, 0u);
+        EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
+        EXPECT_EQ(fallback->source_video_paths, opts.videos);
+        EXPECT_GT(fallback->map_version, 0u);
+    }
     EXPECT_FALSE(state->parallel_submap_active);
-    EXPECT_EQ(state->frames, 10u);
+    EXPECT_EQ(state->frames, expected);
     const auto timings = session.frameTimings();
-    ASSERT_EQ(timings.size(), 10u);
+    ASSERT_EQ(timings.size(), expected);
     for (size_t i = 0; i < timings.size(); ++i)
         EXPECT_EQ(timings[i].frame, i + 1);
+    EXPECT_DOUBLE_EQ(state->timestamp, double(expected - 1));
+}
+
+TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
+    checkTwoClipFrameCount(0, 10, true);
+}
+
+TEST(SubmapMerge, FrameLimitSelectsOnePrefixAcrossClips) {
+    checkTwoClipFrameCount(7, 7, false);
+}
+
+TEST(SubmapMerge, FrameLimitCoveringBothClipsPreservesParallelTracking) {
+    checkTwoClipFrameCount(50, 10, true);
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {

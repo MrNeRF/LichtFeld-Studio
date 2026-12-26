@@ -3717,6 +3717,7 @@ namespace lfs::slam {
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
+        std::atomic<size_t> frame_attempts{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4319,7 +4320,9 @@ namespace lfs::slam {
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
                         if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
                             break;
-                        if (options.maximum_frames > 0 && local_frames >= options.maximum_frames)
+                        // Metadata can underestimate the length. Never merge a race-dependent prefix.
+                        if (options.maximum_frames &&
+                            frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
                             break;
                         next_t = vf.timestamp + step_s - 0.001;
                         if (vf.orientation.has_value())
@@ -4953,6 +4956,10 @@ namespace lfs::slam {
             std::rethrow_exception(first_error);
         }
 
+        // An underestimated duration may have exhausted the budget out of order.
+        // Leave the map empty so Session retries in recording order.
+        if (options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
+            return out;
         out.total_sky_masked_keypoints = total_sky_rejected.load(std::memory_order_relaxed);
         out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
