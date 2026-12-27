@@ -107,9 +107,11 @@ namespace lfs::slam {
             return true;
         }
 
-        // Case-insensitive search for key followed by optional spaces and ':' or '=', then a number.
-        std::optional<double> findLabeledNumber(std::string_view lower_body, std::string_view key) {
+        // Legacy flight readouts also allow a space separator, with a mandatory unit.
+        std::optional<double> findLabeledNumber(std::string_view lower_body, std::string_view key,
+                                                std::string_view unit = {}) {
             size_t pos = 0;
+            std::optional<double> measured;
             while ((pos = lower_body.find(key, pos)) != std::string_view::npos) {
                 const bool left_ok = pos == 0 ||
                                      (!std::isalnum(static_cast<unsigned char>(lower_body[pos - 1])) &&
@@ -120,16 +122,31 @@ namespace lfs::slam {
                            std::isspace(static_cast<unsigned char>(lower_body[after]))) {
                         ++after;
                     }
-                    if (after < lower_body.size() && (lower_body[after] == ':' || lower_body[after] == '=')) {
+                    if (after < lower_body.size() && (lower_body[after] == ':' || lower_body[after] == '='))
                         ++after;
-                        double val = 0.0;
-                        if (parseDoublePrefix(lower_body.substr(after), val))
+                    else if (unit.empty() || after == pos + key.size()) {
+                        pos += key.size();
+                        continue;
+                    }
+                    auto value = trimAscii(lower_body.substr(after));
+                    if (!unit.empty() && value.starts_with('+') && !value.starts_with("+-"))
+                        value.remove_prefix(1);
+                    double val = 0.0;
+                    size_t consumed = 0;
+                    if (parseDoublePrefix(value, val, &consumed)) {
+                        if (unit.empty())
                             return val;
+                        const auto rest = value.substr(consumed);
+                        if (trimAscii(rest.substr(0, rest.find_first_of(",\r\n"))) == unit) {
+                            if (measured)
+                                return std::nullopt;
+                            measured = val;
+                        }
                     }
                 }
                 pos += key.size();
             }
-            return std::nullopt;
+            return measured;
         }
 
         // Parses Potensic/DJI-style `GPS:(a,b)` or `GPS (a, b, c)` tuples.
@@ -274,6 +291,25 @@ namespace lfs::slam {
             return out;
         }
     } // namespace
+
+    std::optional<DjiFlightSample> parseDjiFlightSample(const std::string_view body) {
+        const auto lower = toLowerAscii(body);
+        if (lower.find("gps (") == std::string::npos && lower.find("dzoom ") == std::string::npos)
+            return std::nullopt;
+        // The third GPS tuple component is not a reliable altitude on these recordings.
+        DjiFlightSample sample;
+        sample.distance_m = findLabeledNumber(lower, "d", "m");
+        sample.relative_height_m = findLabeledNumber(lower, "h", "m");
+        sample.horizontal_speed_mps = findLabeledNumber(lower, "h.s", "m/s");
+        sample.vertical_speed_mps = findLabeledNumber(lower, "v.s", "m/s");
+        if (sample.distance_m && *sample.distance_m < 0)
+            sample.distance_m.reset();
+        if (sample.horizontal_speed_mps && *sample.horizontal_speed_mps < 0)
+            sample.horizontal_speed_mps.reset();
+        if (!sample.horizontal_speed_mps && !sample.vertical_speed_mps)
+            return std::nullopt;
+        return sample;
+    }
 
     std::optional<std::filesystem::path> findCompanionSrtPath(const std::filesystem::path& video_path) {
         if (video_path.empty())
