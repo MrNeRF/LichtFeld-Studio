@@ -27,7 +27,6 @@ namespace lfs::slam::engine {
         using Clock = std::chrono::steady_clock;
         constexpr double kRadToDeg = 180.0 / std::numbers::pi;
         constexpr double kDegToRad = std::numbers::pi / 180.0;
-        constexpr double kMaxRelativeDepthUncertainty = 0.18;
         constexpr int32_t kMinMatchDot = 178000;    // cos > ~0.68 (angular < ~0.82 rad)
         constexpr int32_t kStrictMatchDot = 192000; // cos > ~0.73 (angular < ~0.75 rad)
         constexpr int32_t kFuseMatchDot = 198000;   // cos > ~0.755 (angular < ~0.71 rad)
@@ -5815,7 +5814,7 @@ namespace lfs::slam::engine {
                 const double ang_sigma = std::max(
                     double(o1.sigma_px) / std::max(100.0, camera_.focal(o1.sensor)),
                     double(o2.sigma_px) / std::max(100.0, camera_.focal(o2.sensor)));
-                if (relativeDepthUncertainty(ang_sigma, parallax_rad) > kMaxRelativeDepthUncertainty)
+                if (relativeDepthUncertainty(ang_sigma, parallax_rad) > 0.18)
                     continue;
                 if (const auto it = best_by_cur.find(ci); it != best_by_cur.end() && parallax_deg <= it->second.first)
                     continue;
@@ -15650,12 +15649,13 @@ namespace lfs::slam::engine {
                             const auto lm = map_.getLandmark(ba_points[size_t(e.point_idx)].lm_id);
                             if (!lm)
                                 return false;
-                            // Unreliable triangulation cannot veto the prior. Otherwise allow for
-                            // pixel error at both ends of the disparity before rejecting it.
+                            // Approximate both ends of the disparity with this observation's sigma.
+                            // The map stores the maximum parallax but not the pair that produced it.
+                            // Vanishing parallax makes the lower bound nonpositive and keeps the prior.
                             const double angular_sigma = 1.0 / (std::sqrt(e.inv_var) * std::max(100.0, camera_.focal(e.sensor)));
                             const double uncertainty = relativeDepthUncertainty(angular_sigma, lm->max_parallax_deg * kDegToRad);
-                            return uncertainty <= kMaxRelativeDepthUncertainty &&
-                                   z * (1.0 - 2.0 * uncertainty) > e.depth_prior * std::max(kf->map_units_per_meter, s_global);
+                            const double lower_z = z * (1.0 - 2.0 * uncertainty);
+                            return lower_z > e.depth_prior * std::max(kf->map_units_per_meter, s_global);
                         };
                         for (auto& e : ba_edges) {
                             if (e.depth_prior > 0.20 && !is_distant(e)) {
