@@ -3760,6 +3760,38 @@ TEST_F(UndoHistoryTest, RemoveNodesByIdValidatesWholeBatchBeforeDeletingAny) {
     EXPECT_NE(scene.getNodeById(model_id), nullptr);
 }
 
+TEST_F(UndoHistoryTest, RemovingSelectedCamerasIsRefusedWhileTrainingUsesOneOfThem) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>();
+    auto trainer_manager = std::make_unique<lfs::vis::TrainerManager>();
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+    lfs::vis::services().set(trainer_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    scene.addSplat("Model", make_test_splat({0.0f, 0.0f, 0.0f}));
+    const auto group = scene.addCameraGroup("Training", scene.addGroup("Cameras"), 3);
+    const auto first = scene.addCamera("first.png", group, make_test_camera("first.png", 1));
+    const auto second = scene.addCamera("second.png", group, make_test_camera("second.png", 2));
+    const auto used = scene.addCamera("used.png", group, make_test_camera("used.png", 3));
+    scene.setCameraTrainingEnabled(first, false);
+    scene.setCameraTrainingEnabled(second, false);
+    scene.setTrainingModelNode("Model");
+    scene_manager->changeContentType(lfs::vis::SceneManager::ContentType::Dataset);
+
+    trainer_manager->setScene(&scene);
+    trainer_manager->setTrainerFromCheckpoint(std::make_unique<lfs::training::Trainer>(scene), 0);
+    ASSERT_FALSE(trainer_manager->canPerform(lfs::vis::TrainingAction::DeleteTrainingNode));
+
+    EXPECT_FALSE(scene_manager->removeNodesByIdsWithResult({first, second, used}, false));
+    EXPECT_EQ(scene.getNodeById(group)->children, (std::vector<lfs::core::NodeId>{first, second, used}));
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+
+    EXPECT_TRUE(scene_manager->removeNodesByIdsWithResult({first, second}, false));
+    EXPECT_EQ(scene.getNodeById(group)->children, std::vector<lfs::core::NodeId>{used});
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+}
+
 TEST_F(UndoHistoryTest, CameraDeleteUndoRepublishesCameraCount) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>();

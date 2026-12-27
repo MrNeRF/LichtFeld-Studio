@@ -14,6 +14,7 @@
 #include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
+#include "visualizer/app_store.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -472,4 +473,182 @@ TEST_F(SceneBatchRemovalUndo, DeletedCameraTreeComesBackInOrder) {
         EXPECT_EQ(describe(), removed);
         EXPECT_EQ(scene.getCameraByUid(105), nullptr);
     }
+}
+
+TEST_F(SceneBatchRemovalUndo, SelectedCamerasKeepEventsOrderAndOneHistoryStep) {
+    auto& scene = manager_->getScene();
+    const auto group = scene.addCameraGroup("Cameras", scene.addGroup("Camera Tracking"), 12);
+    std::vector<NodeId> cameras;
+    for (int i = 0; i < 12; ++i)
+        cameras.push_back(scene.addCamera("camera" + std::to_string(i), group, makeCamera(i), i % 3 == 0));
+    const auto extra = scene.addGroup("extra");
+    scene.addGroup("after");
+    manager_->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+
+    // Gaps between the cameras, an unsorted request and a group between two runs of cameras.
+    const std::vector<NodeId> request{cameras[7], cameras[1], cameras[2], extra, cameras[4], cameras[11]};
+    std::vector<std::string> expected;
+    std::vector<Uuid> removed_uuids;
+    for (const auto id : request) {
+        const auto* const node = scene.getNodeById(id);
+        expected.push_back(node->name + "|" + node->uuid.to_string() + (id == extra ? "|" : "|Cameras"));
+        removed_uuids.push_back(node->uuid);
+    }
+
+    std::vector<std::string> removals;
+    int additions = 0;
+    lfs::event::ScopedHandler handler;
+    handler.subscribe<lfs::core::events::state::PLYRemoved>([&](const auto& event) {
+        if (event.from_history)
+            return;
+        EXPECT_FALSE(event.children_kept);
+        removals.push_back(event.name + "|" + event.uuid.to_string() + "|" + event.parent_of_removed);
+    });
+    handler.subscribe<lfs::core::events::state::PLYAdded>([&](const auto& event) { additions += event.from_history; });
+
+    const auto child_names = [&] {
+        std::vector<std::string> names;
+        for (const auto id : scene.getNode("Cameras")->children)
+            names.push_back(scene.getNodeById(id)->name);
+        return names;
+    };
+    const auto original = child_names();
+    const std::vector<std::string> remaining{"camera0", "camera3", "camera5", "camera6", "camera8", "camera9", "camera10"};
+
+    manager_->selectNodesById(request);
+    ASSERT_TRUE(manager_->removeNodesByIdsWithResult(request, false));
+    EXPECT_EQ(removals, expected);
+    EXPECT_EQ(child_names(), remaining);
+    EXPECT_TRUE(manager_->getSelectedNodeIds().empty());
+    EXPECT_EQ(lfs::vis::app_store().import_overlay_state.get().num_images, 7u);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+
+    for (int i = 0; i < 2; ++i) {
+        additions = 0;
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(child_names(), original);
+        // The whole document is announced: 12 cameras and the four groups.
+        EXPECT_EQ(additions, 16);
+        std::set<NodeId> restored;
+        for (const auto& uuid : removed_uuids)
+            restored.insert(scene.getNodeIdByUuid(uuid));
+        const auto selected = manager_->getSelectedNodeIds();
+        EXPECT_EQ(std::set<NodeId>(selected.begin(), selected.end()), restored);
+        EXPECT_EQ(scene.getNodeById(cameras[3])->name, "camera3");
+        EXPECT_TRUE(scene.getNode("camera0")->training_enabled);
+        EXPECT_FALSE(scene.getNode("camera1")->training_enabled);
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        EXPECT_EQ(child_names(), remaining);
+        EXPECT_EQ(scene.getCameraByUid(7), nullptr);
+    }
+}
+
+TEST_F(SceneBatchRemovalUndo, OneLockedCameraRefusesTheWholeSelection) {
+    auto& scene = manager_->getScene();
+    const auto group = scene.addCameraGroup("Cameras", NULL_NODE, 4);
+    std::vector<NodeId> cameras;
+    for (int i = 0; i < 4; ++i)
+        cameras.push_back(scene.addCamera("camera" + std::to_string(i), group, makeCamera(i), false));
+    scene.getNodeById(cameras[2])->locked.setQuiet(true);
+
+    EXPECT_FALSE(manager_->removeNodesByIdsWithResult(cameras, false));
+    EXPECT_EQ(scene.getNodeById(group)->children, cameras);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+}
+
+TEST_F(SceneBatchRemovalUndo, ANodeRefusedDuringTheBatchStopsItAndIsReported) {
+    auto& scene = manager_->getScene();
+    scene.addGroup("document");
+    manager_->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+
+    for (const bool transient : {false, true}) {
+        SCOPED_TRACE(transient ? "transient" : "document");
+        const auto cameras = scene.addCameraGroup("Cameras", NULL_NODE, 3);
+        const auto first = scene.addCamera("first", cameras, makeCamera(1), false);
+        const auto between = scene.addGroup("between");
+        const auto refused = scene.addCamera("refused", cameras, makeCamera(2), false);
+        const auto last = scene.addCamera("last", cameras, makeCamera(3), false);
+        const std::vector<NodeId> request{first, between, refused, last};
+        for (const auto id : request)
+            scene.getNodeById(id)->transient = transient;
+
+        // The batch was allowed as a whole; a listener locks one of its nodes while it runs.
+        lfs::event::ScopedHandler handler;
+        handler.subscribe<lfs::core::events::state::PLYRemoved>([&](const auto& event) {
+            if (event.name == "first")
+                scene.getNodeById(refused)->locked.setQuiet(true);
+        });
+
+        const auto result = manager_->removeNodesByIdsWithResult(request, false);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), "Cannot delete 'refused': node is locked");
+        EXPECT_EQ(scene.getNodeById(first), nullptr);
+        EXPECT_EQ(scene.getNodeById(between), nullptr);
+        EXPECT_EQ(scene.getNodeById(cameras)->children, (std::vector<NodeId>{refused, last}));
+        EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+
+        scene.getNodeById(refused)->locked.setQuiet(false);
+        scene.removeNodeById(cameras);
+    }
+}
+
+TEST_F(SceneBatchRemovalUndo, RemovingEveryCameraOfASceneClearsIt) {
+    auto& scene = manager_->getScene();
+    std::vector<NodeId> cameras;
+    for (int i = 0; i < 5; ++i)
+        cameras.push_back(scene.addCamera("camera" + std::to_string(i), NULL_NODE, makeCamera(i), false));
+    manager_->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+    int cleared = 0;
+    int removed = 0;
+    lfs::event::ScopedHandler handler;
+    handler.subscribe<lfs::core::events::state::SceneCleared>([&](const auto&) { ++cleared; });
+    handler.subscribe<lfs::core::events::state::PLYRemoved>([&](const auto&) { ++removed; });
+
+    ASSERT_TRUE(manager_->removeNodesByIdsWithResult(cameras, false));
+    EXPECT_EQ(scene.getNodeCount(), 0u);
+    EXPECT_EQ(removed, 5);
+    EXPECT_EQ(cleared, 1);
+    EXPECT_EQ(manager_->getContentType(), lfs::vis::SceneManager::ContentType::Empty);
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    const auto roots = scene.getRootNodes();
+    ASSERT_EQ(roots.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(scene.getNodeById(roots[static_cast<size_t>(i)])->name, "camera" + std::to_string(i));
+}
+
+TEST_F(SceneBatchRemovalUndo, TransientCamerasLeaveNoHistory) {
+    auto& scene = manager_->getScene();
+    scene.addGroup("document");
+    const auto group = scene.addCameraGroup("Preview", NULL_NODE, 3);
+    std::vector<NodeId> cameras;
+    for (int i = 0; i < 3; ++i) {
+        cameras.push_back(scene.addCamera("camera" + std::to_string(i), group, makeCamera(i), false));
+        scene.getNodeById(cameras.back())->transient = true;
+    }
+    SceneChanges changes;
+    ASSERT_TRUE(manager_->removeNodesByIdsWithResult(cameras, false));
+    EXPECT_TRUE(scene.getNodeById(group)->children.empty());
+    EXPECT_GT(changes.count, 0);
+    EXPECT_EQ(changes.document, 0);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+}
+
+TEST_F(SceneBatchRemovalUndo, GaussianSelectionSurvivesCameraUndo) {
+    auto& scene = manager_->getScene();
+    scene.addSplat("first", makeSplat(2));
+    const auto group = scene.addCameraGroup("Cameras", NULL_NODE, 6);
+    std::vector<NodeId> cameras;
+    for (int i = 0; i < 6; ++i)
+        cameras.push_back(scene.addCamera("camera" + std::to_string(i), group, makeCamera(i), false));
+    scene.addSplat("second", makeSplat(3));
+    manager_->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+    const std::vector<int> selected{0, 1, 1, 0, 1};
+    scene.setSelectionMask(makeMask(selected));
+
+    ASSERT_TRUE(manager_->removeNodesByIdsWithResult({cameras[0], cameras[1], cameras[4]}, false));
+    EXPECT_EQ(maskValues(scene.getSelectionMask()), selected);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(maskValues(scene.getSelectionMask()), selected);
+    EXPECT_EQ(scene.getNode("Cameras")->children.size(), 6u);
 }

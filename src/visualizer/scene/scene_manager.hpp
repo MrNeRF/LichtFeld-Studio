@@ -32,6 +32,7 @@
 #include <glm/vec2.hpp>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <thread>
 #include <unordered_map>
@@ -546,6 +547,14 @@ namespace lfs::vis {
                                                                       bool keep_children,
                                                                       HistoryMode history_mode,
                                                                       TrainingRemovalImpact impact, bool internal_import = false);
+        using PlannedRemoval = std::pair<core::NodeId, TrainingRemovalImpact>;
+        // Removes the planned nodes in order, without history. Stops at the first refused node and
+        // returns why it was refused; nullopt means all of them are gone.
+        [[nodiscard]] std::optional<std::string> removePlannedNodes(std::span<const PlannedRemoval> planned,
+                                                                    bool keep_children);
+        // Removes the cameras at the front of the plan in one pass over the scene. Returns how many
+        // nodes that covered; the rest needs removeNodeImpl.
+        [[nodiscard]] size_t removeLeadingCameras(std::span<const PlannedRemoval> planned, bool keep_children);
         void setupEventHandlers();
         [[nodiscard]] CameraTrainingCommitResult commitCameraTrainingFlags(
             std::span<const core::Scene::CameraTrainingFlag> flags,
