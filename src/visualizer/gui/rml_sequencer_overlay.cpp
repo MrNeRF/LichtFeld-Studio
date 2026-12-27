@@ -465,12 +465,11 @@ namespace lfs::vis::gui {
         if (!time_edit_active_ || !el_time_input_)
             return;
 
-        const Rml::String val = lfs::core::normalize_decimal_text(
+        const auto new_time = lfs::core::parse_decimal_text(
             el_time_input_->GetAttribute<Rml::String>("value", ""),
             lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
-        const float new_time = std::strtof(val.c_str(), nullptr);
-        if (new_time > 0.0f && time_edit_index_ > 0)
-            pending_time_edit_ = EditResult{time_edit_index_, new_time};
+        if (new_time && *new_time > 0.0f && time_edit_index_ > 0)
+            pending_time_edit_ = EditResult{time_edit_index_, *new_time};
 
         time_edit_active_ = false;
         has_text_focus_ = false;
@@ -483,12 +482,11 @@ namespace lfs::vis::gui {
         if (!focal_edit_active_ || !el_focal_input_)
             return;
 
-        const Rml::String val = lfs::core::normalize_decimal_text(
+        const auto new_focal = lfs::core::parse_decimal_text(
             el_focal_input_->GetAttribute<Rml::String>("value", ""),
             lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
-        const float new_focal = std::strtof(val.c_str(), nullptr);
-        if (new_focal > 0.0f)
-            pending_focal_edit_ = EditResult{focal_edit_index_, new_focal};
+        if (new_focal && *new_focal > 0.0f)
+            pending_focal_edit_ = EditResult{focal_edit_index_, *new_focal};
 
         focal_edit_active_ = false;
         has_text_focus_ = false;

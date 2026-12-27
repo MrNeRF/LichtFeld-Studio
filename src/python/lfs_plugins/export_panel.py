@@ -281,7 +281,10 @@ class ExportPanel(Panel):
         cast, low, high = bounds[field]
         try:
             normalize = normalize_integer_text if cast is int else normalize_decimal_text
-            self._ssog_settings[field] = cast(max(low, min(high, float(normalize(value)))))
+            number = float(normalize(value))
+            if not math.isfinite(number):
+                return
+            self._ssog_settings[field] = cast(max(low, min(high, number)))
         except (ValueError, TypeError, OverflowError):
             return
         self._dirty_model(field)

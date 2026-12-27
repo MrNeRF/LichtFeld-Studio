@@ -421,9 +421,8 @@ class ScrubFieldController:
         if not text:
             return
 
-        if state.spec.data_type is int:
-            text = normalize_integer_text(text)
-        text = normalize_decimal_text(text)
+        normalize = normalize_integer_text if state.spec.data_type is int else normalize_decimal_text
+        text = normalize(text)
 
         try:
             parsed = float(text)

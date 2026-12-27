@@ -986,6 +986,11 @@ def test_export_settings_accept_a_decimal_comma_in_turkish(export_panel_module):
     assert panel._ssog_settings["lod_ratio"] == 0.4
     assert panel._ssog_settings["chunk_extent"] == 12.5
     assert panel._ssog_settings["chunk_count_k"] == 2048
+    for text in ("0,5e999", "nan", "inf", "1.234,5"):
+        panel._set_ssog_setting("lod_ratio", text)
+        panel._set_ssog_setting("chunk_count_k", text)
+    assert panel._ssog_settings["lod_ratio"] == 0.4
+    assert panel._ssog_settings["chunk_count_k"] == 2048
 
     panel._format = module.ExportFormat.ASOG
     panel._show_temporal_setting = lambda field: field == "opacity_tolerance"

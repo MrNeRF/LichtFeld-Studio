@@ -1424,16 +1424,10 @@ namespace lfs::python {
         last_clicked_ = false;
         if (slot.events->changed) {
             slot.events->changed = false;
-            try {
-                float parsed = std::stof(lfs::core::normalize_decimal_text(
+            if (const auto parsed = lfs::core::parse_decimal_text(
                     slot.events->string_value,
-                    lfs::event::LocalizationManager::getInstance().getCurrentLanguage()));
-                return {true, parsed};
-            } catch (const std::exception&) {
-                // LFS-CENSUS-OK(empty-catch): pure C++ std::stof parse of widget text (no
-                // Python boundary); an unparseable entry keeps the prior value.
-                return {false, value};
-            }
+                    lfs::event::LocalizationManager::getInstance().getCurrentLanguage()))
+                return {true, *parsed};
         }
         return {false, value};
     }

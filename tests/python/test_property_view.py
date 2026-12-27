@@ -1304,7 +1304,8 @@ def test_decimal_comma_follows_the_ui_language(monkeypatch):
     assert property_view.row_matches_query("refine_every", "\u0130yile\u015ftirme aral\u0131\u011f\u0131", "iyile\u015ftirme")
 
 
-def test_parse_clamp_and_invalid_commit_behavior():
+def test_parse_clamp_and_invalid_commit_behavior(monkeypatch):
+    monkeypatch.setattr(property_view.lf.ui, "get_current_language", lambda: "en", raising=False)
     assert property_view.parse_clamped_number(
         "2.0", is_int=False, min_value=0.0, max_value=1.0
     ) == pytest.approx(1.0)

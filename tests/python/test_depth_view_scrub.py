@@ -228,6 +228,9 @@ def test_numeric_text_uses_ui_decimal_separator(monkeypatch, language, text, exp
     ("en", "30,000", 30000),
     ("en", "30.000", 30),
     ("tr", "30000", 30000),
+    ("tr", "30,0000", 5),
+    ("tr", "1,5", 5),
+    ("en", "1,5", 5),
 ])
 def test_whole_number_text_keeps_its_digit_groups(monkeypatch, language, text, expected):
     module = import_module("lfs_plugins.scrub_fields")

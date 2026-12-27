@@ -210,7 +210,7 @@ class RenderingDefaultsSection:
                 value = bool(value)
             else:
                 normalize = normalize_integer_text if isinstance(default, int) else normalize_decimal_text
-                value = float(normalize(value).replace(",", ""))
+                value = float(normalize(value))
                 low, high = RANGES[prop]
                 if not math.isfinite(value) or not low <= value <= high:
                     raise ValueError("Out of range")
