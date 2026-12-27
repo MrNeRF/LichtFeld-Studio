@@ -7424,16 +7424,16 @@ def test_hover_cleanup_on_worker_switch_and_panel_lifecycle(capture_modules, mon
 
 def test_chase_34_view_turns_smoothly_across_180_reversal():
     import math
-    slam_panel = importlib.import_module("lfs_plugins.slam_panel")
+    camera_director = importlib.import_module("lfs_plugins.capture.camera_director")
     # Forward pose along +Z, then direct 180-degree reversal along -Z.
     pose_fwd = {"center": (0.0, 0.0, 5.0), "forward": (0.0, 0.0, 1.0), "scene_scale_unit": 1.0}
-    eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(None, None, None, None, pose_fwd, 0.25, 0.0)
+    eye, tgt, _up, sc, fwd = camera_director._chase_34_view(None, None, None, None, pose_fwd, 0.25, 0.0)
     assert fwd[2] > 0.8
 
     # Reversing directly 180 degrees along -Z must smoothly turn via wrapped yaw instead of locking at +Z.
     pose_rev = {"center": (0.0, 0.0, 4.0), "forward": (0.0, 0.0, -1.0), "scene_scale_unit": 1.0}
     for i in range(16):
-        eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(eye, tgt, sc, fwd, pose_rev, 0.25, 0.25 * (i + 1))
+        eye, tgt, _up, sc, fwd = camera_director._chase_34_view(eye, tgt, sc, fwd, pose_rev, 0.25, 0.25 * (i + 1))
         assert math.isfinite(fwd[0]) and math.isfinite(fwd[2])
     assert fwd[2] < -0.5
 

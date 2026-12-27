@@ -21,7 +21,7 @@ import lichtfeld as lf
 
 from . import preferences as capture_prefs
 from .camera_director import (
-    _capture_dataset_location, _chase_34_view, _request_overlay_sync,
+    _capture_dataset_location, _chase_34_view, _normalize_vec3, _request_overlay_sync,
     _work_root, auto_slam_voxel_size, resolve_fit_metric,
 )
 
@@ -990,7 +990,7 @@ class SlamHandoffMixin:
 
         center = tuple(float(v) for v in pose["center"])
         raw_fwd = tuple(float(v) for v in pose["forward"])
-        horiz_fwd = sp._normalize_vec3((raw_fwd[0], 0.0, raw_fwd[2]), fallback=(0.0, 0.0, 1.0))
+        horiz_fwd = _normalize_vec3((raw_fwd[0], 0.0, raw_fwd[2]), fallback=(0.0, 0.0, 1.0))
         unit = max(0.25, float(pose.get("scene_scale_unit", 1.0)))
 
         if frame_changed and self.chase is not None:
