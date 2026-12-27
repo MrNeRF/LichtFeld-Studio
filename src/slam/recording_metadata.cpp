@@ -799,7 +799,24 @@ namespace lfs::slam {
                 }
             }
             if (auto tel = osmo::read_telemetry(video, best_osmo_stream, stop)) {
-                report["telemetry_format"] = tel->has_raw_imu ? "dji_osmo_imu" : "dji_osmo_attitude_imu";
+                if (!tel->cam_imu_extrinsics.master_valid || !tel->cam_imu_extrinsics.slave_valid) {
+                    for (const auto& om : result.dji_osmo) {
+                        const auto extracted = osmo::extract_cam_imu_extrinsics(om.dewarp_profiles);
+                        if (extracted.master_valid && !tel->cam_imu_extrinsics.master_valid) {
+                            tel->cam_imu_extrinsics.master_valid = true;
+                            tel->cam_imu_extrinsics.master_q = extracted.master_q;
+                        }
+                        if (extracted.slave_valid && !tel->cam_imu_extrinsics.slave_valid) {
+                            tel->cam_imu_extrinsics.slave_valid = true;
+                            tel->cam_imu_extrinsics.slave_q = extracted.slave_q;
+                        }
+                    }
+                }
+                if (tel->usableImu()) {
+                    report["telemetry_format"] = tel->has_raw_imu ? "dji_osmo_imu" : "dji_osmo_attitude_imu";
+                } else if (tel->usableExposure()) {
+                    report["telemetry_format"] = "dji_osmo_exposure";
+                }
                 report["has_gyroscope"] = tel->usableImu();
                 report["has_accelerometer"] = tel->usableImu();
                 report["has_gravity"] = tel->usableImu();
@@ -807,6 +824,7 @@ namespace lfs::slam {
                     report["has_gps"] = true;
                 report["osmo_imu_samples"] = tel->imu.size();
                 report["osmo_gps_samples"] = tel->gps.size();
+                report["osmo_exposure_samples"] = tel->exposure.size();
                 result.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(std::move(*tel));
             }
         }
@@ -947,12 +965,13 @@ namespace lfs::slam {
                                      const std::filesystem::path& default_path,
                                      const std::array<size_t, 2>& track_indices) {
         const auto& tracks = metadata.report.at("video_tracks");
+        const bool is_osmo_rig = !metadata.dji_osmo.empty() && !metadata.packed_fisheye;
         for (size_t lens = 0; lens < options.cameras.size(); ++lens) {
             const auto& track = tracks.at(track_indices[lens]);
             auto& camera = options.cameras[lens];
             camera.path = recordingTrackPath(track, default_path);
             camera.video_stream_index = track.at("stream_index").get<int>();
-            camera.metadata_format = RigMetadataFormat::None;
+            camera.metadata_format = is_osmo_rig ? RigMetadataFormat::Osmo360 : RigMetadataFormat::None;
             if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
                 camera.source_to_rig_offset_ns = offset->get<int64_t>();
         }

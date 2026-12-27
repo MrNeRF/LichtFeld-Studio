@@ -144,6 +144,26 @@ namespace lfs::slam {
             sample.cx = principal.x();
             sample.cy = principal.y();
             sample.theta_max_rad = lens.calibration.theta_max;
+            if (pose.has_omega_rig && pose.omega_rig.allFinite()) {
+                const Eigen::Vector3d omega_s = lens.R_sr * pose.omega_rig;
+                if (omega_s.allFinite()) {
+                    sample.omega_camera = {omega_s.x(), omega_s.y(), omega_s.z()};
+                    sample.has_omega_camera = true;
+                    sample.omega_from_gyro = pose.omega_from_gyro;
+                }
+            }
+            if (pose.has_velocity_world && pose.velocity_world.allFinite()) {
+                const Eigen::Matrix3d R_cw_s = lens.R_sr * pose.rotation;
+                Eigen::Vector3d vel_s = R_cw_s * pose.velocity_world;
+                if (sample.has_omega_camera) {
+                    const Eigen::Vector3d omega_s(sample.omega_camera.x, sample.omega_camera.y, sample.omega_camera.z);
+                    vel_s -= omega_s.cross(lens.t_sr);
+                }
+                if (vel_s.allFinite()) {
+                    sample.velocity_camera = {vel_s.x(), vel_s.y(), vel_s.z()};
+                    sample.has_velocity_camera = true;
+                }
+            }
             return sample;
         }
         glm::dmat2 glmCovariance(const Eigen::Matrix2d& m) {
@@ -684,6 +704,7 @@ namespace lfs::slam {
         struct JpegJob {
             std::filesystem::path path;
             core::Tensor image;
+            std::vector<uint8_t> exif_app1;
         };
         std::mutex jpeg_mutex;
         std::condition_variable jpeg_cv;
@@ -1011,17 +1032,11 @@ namespace lfs::slam {
             if (!meta.dji_osmo_telemetry || !meta.dji_osmo_telemetry->usableImu())
                 return;
             const auto& tel = *meta.dji_osmo_telemetry;
-            const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
+            const auto flat = osmo::calibrated_stream0_from_imu(tel);
             Eigen::Matrix3d R_s0_imu;
-            if (plus_x) {
-                R_s0_imu << 0.0, 1.0, 0.0,
-                    0.0, 0.0, 1.0,
-                    1.0, 0.0, 0.0;
-            } else {
-                R_s0_imu << 0.0, -1.0, 0.0,
-                    0.0, 0.0, 1.0,
-                    -1.0, 0.0, 0.0;
-            }
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R_s0_imu(r, c) = flat[size_t(3 * r + c)];
             size_t stream0_cam = 0;
             if (rig.cameras[0].video_stream_index >= 0 &&
                 rig.cameras[1].video_stream_index >= 0 &&
@@ -1515,19 +1530,34 @@ namespace lfs::slam {
             if (!options.camera_image_directory.empty()) {
                 camera.image_path = options.camera_image_directory / name;
                 jpeg_copy_ms.add(copy_ms);
+                std::vector<uint8_t> exif_app1;
+                if (camera.source_video_index < clip_entries.size()) {
+                    const auto& clip_meta = clip_entries[camera.source_video_index].metadata;
+                    if (clip_meta && clip_meta->dji_osmo_telemetry &&
+                        clip_meta->dji_osmo_telemetry->usableExposure()) {
+                        const double ts = camera.source_local_timestamp >= 0.0
+                                              ? camera.source_local_timestamp
+                                              : camera.timestamp;
+                        if (const auto exp = osmo::lookup_exposure(
+                                clip_meta->dji_osmo_telemetry->exposure, ts, camera.source_pts)) {
+                            exif_app1 = osmo::build_exif_app1_segment(*exp, int(camera.lens_index));
+                        }
+                    }
+                }
                 // Hand ownership to the JPEG writer and evict raw full-res RGB from keyframe RAM immediately.
                 camera.image_rgb = {};
-                enqueueJpeg(camera.image_path, std::move(owned_rgb));
+                enqueueJpeg(camera.image_path, std::move(owned_rgb), std::move(exif_app1));
                 jpeg_ms += elapsed(began) * 1000;
             } else {
                 camera.image_rgb = std::move(owned_rgb);
             }
         }
-        void enqueueJpeg(std::filesystem::path path, core::Tensor image) {
+        void enqueueJpeg(std::filesystem::path path, core::Tensor image,
+                         std::vector<uint8_t> exif_app1 = {}) {
             {
                 std::unique_lock lock(jpeg_mutex);
                 jpeg_cv.wait(lock, [&] { return jpeg_queue.size() < jpeg_queue_limit; });
-                jpeg_queue.push_back({std::move(path), std::move(image)});
+                jpeg_queue.push_back({std::move(path), std::move(image), std::move(exif_app1)});
             }
             jpeg_cv.notify_all();
         }
@@ -1547,6 +1577,8 @@ namespace lfs::slam {
                 const auto began = Clock::now();
                 try {
                     core::save_image_u8(job.path, job.image);
+                    if (!job.exif_app1.empty())
+                        (void)osmo::inject_jpeg_exif_app1(job.path, job.exif_app1);
                     ++camera_images_written;
                 } catch (const std::exception& error) {
                     if (jpeg_failures.fetch_add(1) == 0)
@@ -1771,6 +1803,8 @@ namespace lfs::slam {
                 return false;
             auto phase_begin = Clock::now();
             const auto map = tracker->rigMap(bulk, depth_sync_due, !force);
+            state.rolling_shutter_readout_s = map.rolling_shutter_readout_s;
+            state.rolling_shutter_residual_reduction = map.rolling_shutter_residual_reduction;
             if (timing) {
                 timing->rig_snapshot_ms = map.map_export_ms;
                 timing->rig_map_lock_wait_ms = map.map_lock_wait_ms;
@@ -1838,8 +1872,18 @@ namespace lfs::slam {
                     primary.starts_segment = old ? old->starts_segment
                                                  : primary.id == 0 || !history->find(primary.id - 1) ||
                                                        clip_start_pair_indices.contains(pose.pair_index);
-                    history->upsert(primary.id, {primary.id, primary.timestamp, primary.rotation, primary.center, primary.starts_segment},
-                                    state.bulk_revision + 1);
+                    TrackedCameraPose tcp;
+                    tcp.id = primary.id;
+                    tcp.timestamp = primary.timestamp;
+                    tcp.rotation = primary.rotation;
+                    tcp.center = primary.center;
+                    tcp.starts_segment = primary.starts_segment;
+                    tcp.omega_camera = primary.omega_camera;
+                    tcp.velocity_camera = primary.velocity_camera;
+                    tcp.has_omega_camera = primary.has_omega_camera;
+                    tcp.has_velocity_camera = primary.has_velocity_camera;
+                    tcp.omega_from_gyro = primary.omega_from_gyro;
+                    history->upsert(primary.id, std::move(tcp), state.bulk_revision + 1);
                 } else {
                     const bool has_history = state.trajectory_history && !state.trajectory_history->empty();
                     const bool has_previous = !state.trajectory.empty() || has_history;
@@ -1860,12 +1904,23 @@ namespace lfs::slam {
                         if (!pose_body.cameras.uses_camera(lens))
                             continue;
                         const auto corrected = cameraSample(pose, pose_body.cameras.cameras[lens], lens, it->second[lens].id);
-                        if (it->second[lens].rotation != corrected.rotation || it->second[lens].center != corrected.center) {
+                        if (it->second[lens].rotation != corrected.rotation ||
+                            it->second[lens].center != corrected.center ||
+                            it->second[lens].has_omega_camera != corrected.has_omega_camera ||
+                            it->second[lens].omega_camera != corrected.omega_camera ||
+                            it->second[lens].has_velocity_camera != corrected.has_velocity_camera ||
+                            it->second[lens].velocity_camera != corrected.velocity_camera ||
+                            it->second[lens].omega_from_gyro != corrected.omega_from_gyro) {
                             changed_display_pairs.insert(pose.pair_index);
                         }
                         it->second[lens].rotation = corrected.rotation;
                         it->second[lens].center = corrected.center;
                         it->second[lens].pair_index = pose.pair_index;
+                        it->second[lens].omega_camera = corrected.omega_camera;
+                        it->second[lens].velocity_camera = corrected.velocity_camera;
+                        it->second[lens].has_omega_camera = corrected.has_omega_camera;
+                        it->second[lens].has_velocity_camera = corrected.has_velocity_camera;
+                        it->second[lens].omega_from_gyro = corrected.omega_from_gyro;
                     }
                 }
                 if (update_inventory_poses && pose_body.depth_projector) {

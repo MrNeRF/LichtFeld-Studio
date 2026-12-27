@@ -97,24 +97,79 @@ namespace lfs::io::video {
             uint64_t size_ = 0;
         };
 
-        // The color mode of a DJI metadata sample. Its field path is only known for these schemas.
-        std::string djiProfile(const std::string_view sample) {
-            const auto header = dji::field(dji::field(sample, 1).bytes, 1).bytes;
-            const auto schema = dji::field(header, 1).bytes;
-            if (dji::field(header, 7).integer || dji::field(header, 8).integer) // encrypted or compressed
-                return {};
-            auto settings = dji::field(sample, 2).bytes;
-            if (schema == "dvtm_AVATA360.proto" || schema == "dvtm_eagle4_wa530.proto")
-                settings = dji::field(settings, 2).bytes;
-            else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto" &&
-                     schema != "dvtm_OQ102.proto")
-                return {};
-            const uint64_t mode = dji::field(dji::field(settings, 4).bytes, 1).integer;
+        enum class DjiModeStatus {
+            Log,
+            ExplicitNonLog,
+            Absent,
+            Invalid,
+        };
+
+        struct DjiModeResult {
+            DjiModeStatus status = DjiModeStatus::Invalid;
+            std::string profile;
+        };
+
+        std::string djiModeToProfile(const uint64_t mode) {
             return mode == 2 ? "dji-dlog" : mode == 19 ? "dji-dlog-m"
                                                        : "";
         }
 
-        // Every DJI track of the file must report the same mode.
+        // The color mode of a DJI metadata sample. Its field path is only known for these schemas.
+        DjiModeResult djiProfile(const std::string_view sample) {
+            const auto header = dji::field(dji::field(sample, 1).bytes, 1).bytes;
+            const auto schema = dji::field(header, 1).bytes;
+            if (dji::field(header, 7).integer || dji::field(header, 8).integer) // encrypted or compressed
+                return {DjiModeStatus::Invalid, {}};
+            if (schema == "dvtm_OQ102.proto") {
+                // Osmo 360 II stores per-frame color mode + bit depth in frame.camera.14.1
+                // (e.g. packed varints [19, 10] for 10-bit D-Log M), while stream.4.1 is 1.
+                // Secondary djmd streams omit frame.camera.14 completely and abstain.
+                const auto cam = dji::field(dji::field(sample, 3).bytes, 2).bytes;
+                const auto color_msg = dji::field(cam, 14);
+                if (color_msg.number && color_msg.wire == 2 && !color_msg.bytes.empty()) {
+                    const auto mode_field = dji::field(color_msg.bytes, 1);
+                    uint64_t mode = 0;
+                    bool have_mode = false;
+                    if (mode_field.number && mode_field.wire == 0) {
+                        mode = mode_field.integer;
+                        have_mode = true;
+                    } else if (mode_field.number && mode_field.wire == 2 && !mode_field.bytes.empty()) {
+                        size_t offset = 0;
+                        mode = dji::varint(mode_field.bytes, offset);
+                        have_mode = true;
+                    }
+                    if (have_mode) {
+                        auto found = djiModeToProfile(mode);
+                        return found.empty() ? DjiModeResult{DjiModeStatus::ExplicitNonLog, {}}
+                                             : DjiModeResult{DjiModeStatus::Log, std::move(found)};
+                    }
+                }
+                const auto stream_mode_msg = dji::field(dji::field(sample, 2).bytes, 4);
+                if (stream_mode_msg.number && stream_mode_msg.wire == 2 && !stream_mode_msg.bytes.empty()) {
+                    const auto mode_field = dji::field(stream_mode_msg.bytes, 1);
+                    if (mode_field.number && mode_field.wire == 0) {
+                        if (auto found = djiModeToProfile(mode_field.integer); !found.empty())
+                            return {DjiModeStatus::Log, std::move(found)};
+                    }
+                }
+                return {DjiModeStatus::Absent, {}};
+            }
+            auto settings = dji::field(sample, 2).bytes;
+            if (schema == "dvtm_AVATA360.proto" || schema == "dvtm_eagle4_wa530.proto")
+                settings = dji::field(settings, 2).bytes;
+            else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto")
+                return {DjiModeStatus::Invalid, {}};
+            const auto mode_msg = dji::field(settings, 4);
+            if (!mode_msg.number)
+                return {DjiModeStatus::Absent, {}};
+            const uint64_t mode = dji::field(mode_msg.bytes, 1).integer;
+            auto found = djiModeToProfile(mode);
+            return found.empty() ? DjiModeResult{DjiModeStatus::ExplicitNonLog, {}}
+                                 : DjiModeResult{DjiModeStatus::Log, std::move(found)};
+        }
+
+        // Every DJI track that reports a color mode must agree; secondary tracks
+        // that omit the color-mode field abstain rather than vetoing detection.
         std::string detectDji(const AVFormatContext& context, BoxReader& reader) {
             std::string profile;
             bool first = true;
@@ -127,9 +182,11 @@ namespace lfs::io::video {
                     return {};
                 const auto sample = reader.read(static_cast<uint64_t>(entry->pos), static_cast<uint64_t>(entry->size));
                 const auto found = djiProfile(sample);
-                if (found.empty() || (!first && found != profile))
+                if (found.status == DjiModeStatus::Absent)
+                    continue;
+                if (found.status != DjiModeStatus::Log || (!first && found.profile != profile))
                     return {};
-                profile = found;
+                profile = found.profile;
                 first = false;
             }
             return profile;

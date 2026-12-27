@@ -31,6 +31,14 @@ namespace lfs::core {
         Eval
     };
 
+    enum class ShutterType : uint8_t {
+        ROLLING_TOP_TO_BOTTOM = 0,
+        ROLLING_LEFT_TO_RIGHT = 1,
+        ROLLING_BOTTOM_TO_TOP = 2,
+        ROLLING_RIGHT_TO_LEFT = 3,
+        GLOBAL = 4,
+    };
+
     struct PriorCacheKey {
         int resize_factor;
         int max_width;
@@ -176,6 +184,55 @@ namespace lfs::core {
         }
         const float* cam_position_ptr() const {
             return _cam_position.ptr<float>();
+        }
+
+        // Rolling-shutter state relative to the mid-frame world-to-camera pose (R, T):
+        //   T_start = start_rel * T_mid,  T_end = end_rel * T_mid
+        // Keeping start_rel and end_rel fixed in camera axes preserves the shutter motion
+        // symmetrically across set_pose(), set_device_pose(), and translate().
+        struct RollingShutter {
+            ShutterType type = ShutterType::GLOBAL;
+            float readout_seconds = 0.0f;
+            std::array<float, 3> omega_camera{0.0f, 0.0f, 0.0f};
+            std::array<float, 3> velocity_camera{0.0f, 0.0f, 0.0f};
+            std::array<float, 16> start_rel{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            std::array<float, 16> end_rel{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        };
+
+        void set_rolling_shutter(ShutterType type,
+                                 std::array<float, 3> omega_dt,
+                                 std::array<float, 3> vel_dt,
+                                 float readout_seconds = 0.0f,
+                                 std::array<float, 3> omega_camera = {0.0f, 0.0f, 0.0f},
+                                 std::array<float, 3> velocity_camera = {0.0f, 0.0f, 0.0f});
+        void set_rolling_shutter_poses(ShutterType type,
+                                       const std::array<float, 16>& w2c_start,
+                                       const std::array<float, 16>& w2c_end,
+                                       float readout_seconds = 0.0f,
+                                       std::array<float, 3> omega_camera = {0.0f, 0.0f, 0.0f},
+                                       std::array<float, 3> velocity_camera = {0.0f, 0.0f, 0.0f});
+        void clear_rolling_shutter();
+
+        [[nodiscard]] bool has_rolling_shutter() const noexcept {
+            return _rolling_shutter.type != ShutterType::GLOBAL;
+        }
+        [[nodiscard]] ShutterType shutter_type() const noexcept { return _rolling_shutter.type; }
+        [[nodiscard]] const RollingShutter& rolling_shutter() const noexcept { return _rolling_shutter; }
+        [[nodiscard]] const Tensor& world_view_transform_start() const noexcept {
+            return _world_view_transform_start;
+        }
+        [[nodiscard]] const Tensor& world_view_transform_end() const noexcept {
+            return _world_view_transform_end;
+        }
+        [[nodiscard]] const float* world_view_transform_start_ptr() const noexcept {
+            return has_rolling_shutter() && _world_view_transform_start.is_valid()
+                       ? _world_view_transform_start.ptr<float>()
+                       : nullptr;
+        }
+        [[nodiscard]] const float* world_view_transform_end_ptr() const noexcept {
+            return has_rolling_shutter() && _world_view_transform_end.is_valid()
+                       ? _world_view_transform_end.ptr<float>()
+                       : nullptr;
         }
 
         const Tensor& R() const { return _R; }
@@ -418,6 +475,14 @@ namespace lfs::core {
         // GPU tensors (computed on demand)
         Tensor _world_view_transform;
         Tensor _cam_position;
+        RollingShutter _rolling_shutter;
+        Tensor _rs_start_rel;               // [4, 4] CUDA when rolling shutter active, empty otherwise
+        Tensor _rs_end_rel;                 // [4, 4] CUDA when rolling shutter active, empty otherwise
+        Tensor _world_view_transform_start; // [1, 4, 4] CUDA when rolling shutter active, empty otherwise
+        Tensor _world_view_transform_end;   // [1, 4, 4] CUDA when rolling shutter active, empty otherwise
+
+        void sync_rolling_shutter_transforms_from_host(const std::array<float, 16>& mid_w2c,
+                                                       cudaStream_t stream, bool sync_stream);
 
         // Training's loaders, the evaluation, pose refinement and the application load and replace one camera's
         // mask from several threads; this guards every mask field below and _mask_path.

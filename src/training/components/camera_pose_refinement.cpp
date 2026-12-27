@@ -44,6 +44,7 @@ namespace lfs::training {
         constexpr float kMaxSharedRotRad = static_cast<float>(0.5 / kRadToDeg);
         constexpr float kSharedTransLr = 1.5e-5f;
         constexpr float kMaxSharedTransMeters = 0.015f;
+        constexpr float kMaxRigidSharedTransMeters = 0.05f;
         constexpr float kSecTransLrScale = 0.5f;
         constexpr float kMaxSecTransMeters = 0.006f;
         constexpr float kSecTransSpring = 0.005f;
@@ -288,7 +289,9 @@ namespace lfs::training {
     CameraPoseOffsets::CameraPoseOffsets(std::vector<core::CameraViewGroup> groups,
                                          const bool couple_rigs,
                                          const std::array<float, 3> initial_shared_rho,
-                                         const std::array<float, 3> initial_shared_trans) {
+                                         const std::array<float, 3> initial_shared_trans,
+                                         const RigExtrinsicsMode rig_extrinsics_mode)
+        : rig_extrinsics_mode_(rig_extrinsics_mode) {
         constexpr std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
         photograph_count_ = groups.size();
 
@@ -403,7 +406,23 @@ namespace lfs::training {
                         return renders_through_calibrated_lens(*camera);
                     });
                 };
-                const bool fixed = native(groups[i]) || native(groups[j]);
+                const bool is_native = native(groups[i]) || native(groups[j]);
+                uint8_t sec_slot = 1u;
+                switch (rig_extrinsics_mode_) {
+                case RigExtrinsicsMode::Locked:
+                    sec_slot = 2u;
+                    break;
+                case RigExtrinsicsMode::RigidSharedOnly:
+                    sec_slot = 3u;
+                    break;
+                case RigExtrinsicsMode::Elastic:
+                    sec_slot = 1u;
+                    break;
+                case RigExtrinsicsMode::Auto:
+                default:
+                    sec_slot = is_native ? 3u : 1u;
+                    break;
+                }
                 row_group.drawn.insert(row_group.drawn.end(), groups[j].drawn.begin(), groups[j].drawn.end());
                 row_members.push_back(MemberPhoto{
                     .photograph = groups[j].photograph,
@@ -412,7 +431,7 @@ namespace lfs::training {
                     .start_center = input_centers[j],
                     .lens_to_owner = pair.R_21,
                     .offset_in_owner = pair.o_2,
-                    .lens_slot = static_cast<uint8_t>(fixed ? 2 : 1),
+                    .lens_slot = sec_slot,
                 });
             }
 
@@ -456,7 +475,12 @@ namespace lfs::training {
             draw_offset_ = Tensor::from_vector(draw_offset_host_, {total_draws, 3}, Device::CUDA);
             auto slot_cpu = Tensor::empty({total_draws}, Device::CPU, lfs::core::DataType::UInt8);
             if (!draw_lens_slot_host_.empty()) {
-                std::memcpy(slot_cpu.ptr<uint8_t>(), draw_lens_slot_host_.data(), draw_lens_slot_host_.size());
+                auto* dst = slot_cpu.ptr<uint8_t>();
+                for (size_t k = 0; k < draw_lens_slot_host_.size(); ++k) {
+                    // CUDA kernel applies shared_rho/shared_trans on slot == 1 and freezes on slot == 2;
+                    // rigid-shared-only (host slot 3) runs on GPU slot 1 with lr_sec_trans == 0.
+                    dst[k] = (draw_lens_slot_host_[k] == 3u) ? 1u : draw_lens_slot_host_[k];
+                }
             }
             draw_lens_slot_ = slot_cpu.to(Device::CUDA);
             shared_rho_ = Tensor::from_vector(
@@ -499,12 +523,14 @@ namespace lfs::training {
         adam.draw_count = static_cast<int>(drawn.size());
         adam.lr_rotation = lr_rotation;
         adam.lr_translation = lr_translation;
-        const bool elastic = draw_lens_slot_host_[draw] == 1u;
-        adam.lr_shared_rot = elastic ? lr_shared_rot : 0.0f;
+        const uint8_t slot = draw_lens_slot_host_[draw];
+        const bool allow_shared = (slot == 1u || slot == 3u);
+        const bool allow_sec_trans = (slot == 1u);
+        adam.lr_shared_rot = allow_shared ? lr_shared_rot : 0.0f;
         adam.max_shared_rot = kMaxSharedRotRad;
-        adam.lr_shared_trans = elastic ? lr_shared_trans : 0.0f;
-        adam.max_shared_trans = kMaxSharedTransMeters;
-        adam.lr_sec_trans = elastic ? lr_sec_trans : 0.0f;
+        adam.lr_shared_trans = allow_shared ? lr_shared_trans : 0.0f;
+        adam.max_shared_trans = (slot == 3u) ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters;
+        adam.lr_sec_trans = allow_sec_trans ? lr_sec_trans : 0.0f;
         adam.max_sec_trans = kMaxSecTransMeters;
         adam.sec_trans_spring = kSecTransSpring;
         stream = stream ? stream : core::getCurrentCUDAStream();
@@ -581,7 +607,7 @@ namespace lfs::training {
     }
 
     void CameraPoseOffsets::set_row_pose(const size_t row, const float* owner_pose, const float* owner_center,
-                                         const float* shared_rho, const float* sec_delta) {
+                                         const float* shared_rho, const float* shared_trans, const float* sec_trans) {
         constexpr std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
         const auto& row_members = members_[row];
         const auto& drawn = groups_[row].drawn;
@@ -590,16 +616,23 @@ namespace lfs::training {
             if (!rigid_coupled_) {
                 set_camera_pose(*member.photograph, owner_pose, stream_, owner_center);
             } else {
+                const bool uses_shared = (member.lens_slot == 1u || member.lens_slot == 3u);
+                const bool uses_sec = (member.lens_slot == 1u);
                 float off_eff[3] = {member.offset_in_owner[0], member.offset_in_owner[1], member.offset_in_owner[2]};
-                if (member.lens_slot == 1u && sec_delta != nullptr) {
-                    off_eff[0] += sec_delta[0];
-                    off_eff[1] += sec_delta[1];
-                    off_eff[2] += sec_delta[2];
+                if (uses_shared && shared_trans != nullptr) {
+                    off_eff[0] += shared_trans[0];
+                    off_eff[1] += shared_trans[1];
+                    off_eff[2] += shared_trans[2];
+                }
+                if (uses_sec && sec_trans != nullptr) {
+                    off_eff[0] += sec_trans[0];
+                    off_eff[1] += sec_trans[1];
+                    off_eff[2] += sec_trans[2];
                 }
                 float member_pose[16], member_center[3];
                 camera_pose::compose_rigid_draw(
                     owner_pose, owner_center, identity.data(), member.lens_to_owner.data(),
-                    off_eff, shared_rho, member.lens_slot == 1u, member_pose, member_center);
+                    off_eff, shared_rho, uses_shared, member_pose, member_center);
                 set_camera_pose(*member.photograph, member_pose, stream_, member_center);
             }
         }
@@ -614,18 +647,26 @@ namespace lfs::training {
                 camera_pose::rotate_rows<true>(rotations_host_.data() + 9 * d, owner_pose, view_pose);
                 set_camera_pose(*drawn[i], view_pose, stream_, owner_center);
             } else {
+                const uint8_t d_slot = draw_lens_slot_host_[d];
+                const bool uses_shared = (d_slot == 1u || d_slot == 3u);
+                const bool uses_sec = (d_slot == 1u);
                 float off_eff[3] = {draw_offset_host_[3 * d + 0], draw_offset_host_[3 * d + 1],
                                     draw_offset_host_[3 * d + 2]};
-                if (draw_lens_slot_host_[d] == 1u && sec_delta != nullptr) {
-                    off_eff[0] += sec_delta[0];
-                    off_eff[1] += sec_delta[1];
-                    off_eff[2] += sec_delta[2];
+                if (uses_shared && shared_trans != nullptr) {
+                    off_eff[0] += shared_trans[0];
+                    off_eff[1] += shared_trans[1];
+                    off_eff[2] += shared_trans[2];
+                }
+                if (uses_sec && sec_trans != nullptr) {
+                    off_eff[0] += sec_trans[0];
+                    off_eff[1] += sec_trans[1];
+                    off_eff[2] += sec_trans[2];
                 }
                 float view_pose[16], view_center[3];
                 camera_pose::compose_rigid_draw(
                     owner_pose, owner_center, rotations_host_.data() + 9 * d,
                     lens_to_owner_host_.data() + 9 * d, off_eff,
-                    shared_rho, draw_lens_slot_host_[d] == 1u, view_pose, view_center);
+                    shared_rho, uses_shared, view_pose, view_center);
                 set_camera_pose(*drawn[i], view_pose, stream_, view_center);
             }
         }
@@ -664,14 +705,13 @@ namespace lfs::training {
                 continue;
             float w2c[16], centre[3];
             camera_pose::compose(start_pose(static_cast<int>(row)), off, w2c, centre);
-            float sec_delta[3] = {state.shared_trans[0], state.shared_trans[1], state.shared_trans[2]};
-            if (state.sec_trans.size() >= (row + 1) * 3) {
-                sec_delta[0] += state.sec_trans[row * 3 + 0];
-                sec_delta[1] += state.sec_trans[row * 3 + 1];
-                sec_delta[2] += state.sec_trans[row * 3 + 2];
-            }
-            set_row_pose(row, w2c, centre, rigid_coupled_ ? state.shared_rho.data() : nullptr,
-                         rigid_coupled_ ? sec_delta : nullptr);
+            const float* sec_ptr = (rigid_coupled_ && state.sec_trans.size() >= (row + 1) * 3)
+                                       ? (state.sec_trans.data() + row * 3)
+                                       : nullptr;
+            set_row_pose(row, w2c, centre,
+                         rigid_coupled_ ? state.shared_rho.data() : nullptr,
+                         rigid_coupled_ ? state.shared_trans.data() : nullptr,
+                         sec_ptr);
         }
     }
 
@@ -682,7 +722,8 @@ namespace lfs::training {
     }
 
     lfs::Result<std::unique_ptr<CameraPoseRefinement>> CameraPoseRefinement::create(
-        std::vector<core::CameraViewGroup> groups, const int iterations, const bool couple_rigs) {
+        std::vector<core::CameraViewGroup> groups, const int iterations, const bool couple_rigs,
+        const RigExtrinsicsMode rig_extrinsics_mode) {
         if (groups.empty())
             return pose_error(lfs::ErrorCode::FailedPrecondition, "--pose-opt: there are no training cameras",
                               LFS_SOURCE_SITE_CURRENT());
@@ -692,13 +733,14 @@ namespace lfs::training {
                     return lens.error();
             }
         }
-        return std::make_unique<CameraPoseRefinement>(std::move(groups), iterations, couple_rigs);
+        return std::make_unique<CameraPoseRefinement>(std::move(groups), iterations, couple_rigs, rig_extrinsics_mode);
     }
 
     CameraPoseRefinement::CameraPoseRefinement(std::vector<core::CameraViewGroup> groups,
                                                const int iterations,
-                                               const bool couple_rigs)
-        : offsets_(std::move(groups), couple_rigs),
+                                               const bool couple_rigs,
+                                               const RigExtrinsicsMode rig_extrinsics_mode)
+        : offsets_(std::move(groups), couple_rigs, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, rig_extrinsics_mode),
           iterations_(iterations),
           start_(offsets_.is_rig_coupled() ? iterations / 15 : iterations / 10),
           hold_(iterations / 2),
@@ -812,12 +854,14 @@ namespace lfs::training {
             float owner_pose[16], owner_center[3];
             camera_pose::compose(start, off, owner_pose, owner_center);
             for (const auto& member : all_members[row]) {
+                const bool uses_shared = (member.lens_slot == 1u || member.lens_slot == 3u);
+                const bool uses_sec = (member.lens_slot == 1u);
                 float off_eff[3] = {member.offset_in_owner[0], member.offset_in_owner[1], member.offset_in_owner[2]};
-                if (member.lens_slot == 1u) {
+                if (uses_shared) {
                     off_eff[0] += state.shared_trans[0];
                     off_eff[1] += state.shared_trans[1];
                     off_eff[2] += state.shared_trans[2];
-                    if (state.sec_trans.size() >= (row + 1) * 3) {
+                    if (uses_sec && state.sec_trans.size() >= (row + 1) * 3) {
                         off_eff[0] += state.sec_trans[row * 3 + 0];
                         off_eff[1] += state.sec_trans[row * 3 + 1];
                         off_eff[2] += state.sec_trans[row * 3 + 2];
@@ -826,7 +870,7 @@ namespace lfs::training {
                 float member_pose[16], member_center[3];
                 camera_pose::compose_rigid_draw(
                     owner_pose, owner_center, identity.data(), member.lens_to_owner.data(),
-                    off_eff, state.shared_rho.data(), member.lens_slot == 1u,
+                    off_eff, state.shared_rho.data(), uses_shared,
                     member_pose, member_center);
                 const std::array<double, 3> move{
                     static_cast<double>(member_center[0]) - static_cast<double>(member.start_center[0]),
@@ -863,7 +907,8 @@ namespace lfs::training {
                                              lfs::core::SplatData& model,
                                              lfs::core::Tensor& background,
                                              const Settings& settings)
-        : offsets_(std::move(groups), settings.couple_rigs, settings.shared_rho, settings.shared_trans) {
+        : offsets_(std::move(groups), settings.couple_rigs, settings.shared_rho, settings.shared_trans,
+                   settings.rig_extrinsics_mode) {
         fitted_.shared_rho = settings.shared_rho;
         fitted_.shared_trans = settings.shared_trans;
         fitted_.shared_step = 0.0f;
@@ -919,7 +964,7 @@ namespace lfs::training {
             copy_groups.push_back(std::move(copies));
         }
         CameraPoseOffsets offsets(std::move(copy_groups), settings.couple_rigs && members.size() > 1,
-                                  settings.shared_rho, settings.shared_trans);
+                                  settings.shared_rho, settings.shared_trans, settings.rig_extrinsics_mode);
         const auto& drawn = offsets.groups().front().drawn;
         const int refit_steps = std::max(kRefitSteps, static_cast<int>(30 * drawn.size()));
         losses::PhotometricLoss loss;

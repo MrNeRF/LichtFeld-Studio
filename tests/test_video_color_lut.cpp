@@ -28,6 +28,7 @@ extern "C" {
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -813,6 +814,22 @@ namespace {
         return protobuf(1, protobuf(1, header)) + settings;
     }
 
+    // Osmo 360 II (dvtm_OQ102.proto) writes stream.4.1 = 1 and stores per-frame
+    // [color_mode, bit_depth] in frame.camera.14.1 on Stream 3 while Stream 4 omits field 14.
+    std::string djiOq102Sample(const std::optional<uint8_t> frame_mode,
+                               const uint8_t bit_depth = 10,
+                               const uint8_t stream_mode = 1) {
+        const auto header = protobuf(1, "dvtm_OQ102.proto");
+        const auto stream_block = protobuf(2, protobuf(4, std::string{'\x08', static_cast<char>(stream_mode)}));
+        std::string frame_block;
+        if (frame_mode) {
+            const std::string packed{static_cast<char>(*frame_mode), static_cast<char>(bit_depth)};
+            const auto cam = protobuf(14, protobuf(1, packed));
+            frame_block = protobuf(3, protobuf(2, cam));
+        }
+        return protobuf(1, protobuf(1, header)) + stream_block + frame_block;
+    }
+
     // A 10-bit BT.2020 HEVC track that never says Log, plus optional DJI metadata tracks.
     void writeMovie(const fs::path& path, const std::vector<std::string>& dji_samples,
                     const std::string& in_movie, const std::string& at_end) {
@@ -891,6 +908,12 @@ TEST(LogDetection, ReadsTheDjiColorMode) {
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 19), djiSample("dvtm_oq101.proto", action, 19)}), "dji-dlog-m");
     EXPECT_EQ(detectIn({djiSample("dvtm_AVATA360.proto", avata, 19)}), "dji-dlog-m");
     EXPECT_EQ(detectIn({djiSample("dvtm_eagle4_wa530.proto", avata, 2)}), "dji-dlog");
+    // Osmo 360 II (dvtm_OQ102.proto): frame.camera.14.1 = [19, 10] on Stream 3, omitted on Stream 4.
+    EXPECT_EQ(detectIn({djiOq102Sample(19)}), "dji-dlog-m");
+    EXPECT_EQ(detectIn({djiOq102Sample(2)}), "dji-dlog");
+    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(std::nullopt)}), "dji-dlog-m");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt), djiOq102Sample(19)}), "dji-dlog-m");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt, 10, 19)}), "dji-dlog-m");
 }
 
 TEST(LogDetection, IgnoresUncertainDjiMetadata) {
@@ -903,6 +926,10 @@ TEST(LogDetection, IgnoresUncertainDjiMetadata) {
     EXPECT_EQ(detectIn({djiSample("dvtm_ac204.proto", action, 2, true)}), "");
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 2), djiSample("dvtm_oq101.proto", action, 19)}), "");
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 2), djiSample("dvtm_oq101.proto", action, 0)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(1), djiOq102Sample(std::nullopt)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(2)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(1)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt), djiOq102Sample(std::nullopt)}), "");
     EXPECT_EQ(detectIn({std::string(64, '\xFF')}), "");
 }
 

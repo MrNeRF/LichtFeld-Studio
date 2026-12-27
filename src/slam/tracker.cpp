@@ -87,6 +87,132 @@ namespace lfs::slam {
             return s;
         }
 
+        double extractSensorReadoutHint(const RecordingMetadata* metadata) {
+            if (!metadata)
+                return 0.0;
+            for (const auto& om : metadata->dji_osmo) {
+                if (om.has_sensor_readout_seconds && std::isfinite(om.sensor_readout_seconds) &&
+                    om.sensor_readout_seconds > 1e-4 && om.sensor_readout_seconds <= 0.10) {
+                    return om.sensor_readout_seconds;
+                }
+            }
+            if (metadata->dji_osmo_telemetry &&
+                std::isfinite(metadata->dji_osmo_telemetry->sensor_readout_seconds) &&
+                metadata->dji_osmo_telemetry->sensor_readout_seconds > 1e-4 &&
+                metadata->dji_osmo_telemetry->sensor_readout_seconds <= 0.10) {
+                return metadata->dji_osmo_telemetry->sensor_readout_seconds;
+            }
+            return 0.0;
+        }
+
+        struct PoseKinematics {
+            Eigen::Vector3d omega_rig = Eigen::Vector3d::Zero();
+            Eigen::Vector3d velocity_world = Eigen::Vector3d::Zero();
+            bool has_omega_rig = false;
+            bool has_velocity_world = false;
+            bool omega_from_gyro = false;
+        };
+
+        PoseKinematics estimateTrajectoryKinematics(
+            const std::vector<engine::TrackedPoseRecord>& trajectory,
+            const std::vector<engine::SE3>& resolved_poses,
+            const size_t resolved_base,
+            const size_t idx,
+            const engine::SlamEngine::RollingShutterState& rs) {
+            PoseKinematics out;
+            if (idx >= trajectory.size() || idx < resolved_base ||
+                idx - resolved_base >= resolved_poses.size()) {
+                return out;
+            }
+            const auto& rec = trajectory[idx];
+            if (rec.pruned || !std::isfinite(rec.timestamp))
+                return out;
+
+            if (const auto w_gyro = rs.sampleRigOmega(rec.timestamp, rec.clip_id)) {
+                out.omega_rig = *w_gyro;
+                out.has_omega_rig = true;
+                out.omega_from_gyro = true;
+            }
+
+            constexpr double kMinDt = 1e-4;
+            constexpr double kMaxDt = 0.5;
+            const size_t resolved_end = resolved_base + resolved_poses.size();
+
+            size_t prev_idx = idx;
+            bool has_prev = false;
+            if (!rec.starts_segment && idx > resolved_base) {
+                for (size_t j = idx; j-- > resolved_base;) {
+                    const auto& cand = trajectory[j];
+                    if (cand.clip_id != rec.clip_id)
+                        break;
+                    if (!cand.pruned && std::isfinite(cand.timestamp)) {
+                        const double dt = rec.timestamp - cand.timestamp;
+                        if (dt > kMaxDt)
+                            break;
+                        if (dt >= kMinDt) {
+                            prev_idx = j;
+                            has_prev = true;
+                            break;
+                        }
+                    }
+                    if (cand.starts_segment)
+                        break;
+                }
+            }
+
+            size_t next_idx = idx;
+            bool has_next = false;
+            for (size_t j = idx + 1; j < trajectory.size() && j < resolved_end; ++j) {
+                const auto& cand = trajectory[j];
+                if (cand.clip_id != rec.clip_id || cand.starts_segment)
+                    break;
+                if (!cand.pruned && std::isfinite(cand.timestamp)) {
+                    const double dt = cand.timestamp - rec.timestamp;
+                    if (dt > kMaxDt)
+                        break;
+                    if (dt >= kMinDt) {
+                        next_idx = j;
+                        has_next = true;
+                        break;
+                    }
+                }
+            }
+
+            size_t a = idx;
+            size_t b = idx;
+            if (has_prev && has_next && (trajectory[next_idx].timestamp - trajectory[prev_idx].timestamp) <= kMaxDt) {
+                a = prev_idx;
+                b = next_idx;
+            } else if (has_prev) {
+                a = prev_idx;
+                b = idx;
+            } else if (has_next) {
+                a = idx;
+                b = next_idx;
+            }
+            if (a != b) {
+                const double dt = trajectory[b].timestamp - trajectory[a].timestamp;
+                if (dt >= kMinDt && dt <= kMaxDt) {
+                    const engine::SE3& pose_a = resolved_poses[a - resolved_base];
+                    const engine::SE3& pose_b = resolved_poses[b - resolved_base];
+                    const Eigen::Vector3d vel = (pose_b.center() - pose_a.center()) / dt;
+                    if (vel.allFinite()) {
+                        out.velocity_world = vel;
+                        out.has_velocity_world = true;
+                    }
+                    if (!out.has_omega_rig) {
+                        const Eigen::Vector3d w_fd = engine::logSO3(pose_a.R * pose_b.R.transpose()) / dt;
+                        if (w_fd.allFinite()) {
+                            out.omega_rig = w_fd;
+                            out.has_omega_rig = true;
+                            out.omega_from_gyro = false;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
         float sigmaForOctave(int octave) {
             // `octave` stores the fine DoG scale-space level (3 levels/octave, 0..11).
             // Keep sub-pixel weighting tight so Global BA outlier gates reject 2.5-5 px errors cleanly.
@@ -397,6 +523,7 @@ namespace lfs::slam {
             cfg.allow_load_shedding = options.realtime && !cfg.deterministic_ordered_mapping;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
+            cfg.sensor_readout_seconds = extractSensorReadoutHint(metadata);
             if (options.ordered_offline_reconstruction && !options.realtime && rig_bodies.empty() &&
                 !cfg.enable_inertial_recovery && cfg.final_global_ba_budget_seconds > 0)
                 cfg.final_global_ba_budget_seconds = std::numeric_limits<double>::infinity();
@@ -737,8 +864,13 @@ namespace lfs::slam {
             }
 
             // Snapshot coherent map state (complete or incremental delta) under brief lock!
+            const auto rs_state = engine->rollingShutterState();
+            state.rolling_shutter_readout_s = rs_state.calibrated ? rs_state.readout_s : 0.0;
+            state.rolling_shutter_residual_reduction = rs_state.calibrated ? rs_state.residual_reduction : 0.0;
+
             struct KfSnap {
                 uint32_t id = 0;
+                uint64_t frame_id = 0;
                 uint32_t clip_id = 0;
                 uint8_t mono_camera_index = 0;
                 uint32_t spanning_root = 1;
@@ -754,6 +886,7 @@ namespace lfs::slam {
                 int source_image_height = 0;
                 float sharpness = -1.0f;
                 engine::SE3 pose_cw;
+                PoseKinematics kinematics{};
                 std::vector<engine::Observation> obs;
                 std::vector<uint32_t> lm_ids;
             };
@@ -772,6 +905,7 @@ namespace lfs::slam {
                 std::filesystem::path source_image_path;
                 std::filesystem::path source_mask_path;
                 engine::SE3 pose_cw;
+                PoseKinematics kinematics{};
                 bool starts_segment = false;
             };
             struct MonoProvSnap {
@@ -831,12 +965,7 @@ namespace lfs::slam {
                            map.provenance.size() < mono_published_prov_count;
 
                 auto copy_kf = [&](const engine::Keyframe& kf) {
-                    kfs.push_back({kf.id, kf.clip_id, kf.mono_camera_index, kf.spanning_root,
-                                   kf.timestamp, kf.source_local_timestamp, kf.source_pts,
-                                   kf.source_video_path, kf.video_stream_index,
-                                   kf.source_image_path, kf.source_mask_path,
-                                   kf.display_rotation, kf.source_image_width, kf.source_image_height,
-                                   kf.sharpness, kf.pose_cw, kf.observations, kf.landmark_ids});
+                    kfs.push_back({kf.id, kf.frame_id, kf.clip_id, kf.mono_camera_index, kf.spanning_root, kf.timestamp, kf.source_local_timestamp, kf.source_pts, kf.source_video_path, kf.video_stream_index, kf.source_image_path, kf.source_mask_path, kf.display_rotation, kf.source_image_width, kf.source_image_height, kf.sharpness, kf.pose_cw, {}, kf.observations, kf.landmark_ids});
                 };
 
                 if (complete) {
@@ -852,6 +981,8 @@ namespace lfs::slam {
                         changed_points.push_back(packMapPoint(id, *lm));
                     }
                     const auto resolved_poses = map.resolveTrajectoryPoses();
+                    std::unordered_map<uint64_t, PoseKinematics> kf_kin_by_frame;
+                    kf_kin_by_frame.reserve(map.trajectory.size());
                     traj.reserve(map.trajectory.size());
                     bool pending_segment_break = false;
                     for (size_t i = 0; i < map.trajectory.size(); ++i) {
@@ -862,11 +993,22 @@ namespace lfs::slam {
                         }
                         const bool starts_seg = pending_segment_break || rec.starts_segment;
                         pending_segment_break = false;
+                        const auto kin = estimateTrajectoryKinematics(map.trajectory, resolved_poses, 0, i, rs_state);
+                        kf_kin_by_frame.emplace(rec.frame_id, kin);
                         traj.push_back({i, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
                                         rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
                                         rec.source_image_height, rec.display_rotation, rec.sharpness,
                                         rec.source_image_path, rec.source_mask_path,
-                                        resolved_poses[i], starts_seg});
+                                        resolved_poses[i], kin, starts_seg});
+                    }
+                    for (auto& k : kfs) {
+                        if (const auto kit = kf_kin_by_frame.find(k.frame_id); kit != kf_kin_by_frame.end()) {
+                            k.kinematics = kit->second;
+                        } else if (const auto w_gyro = rs_state.sampleRigOmega(k.timestamp, k.clip_id)) {
+                            k.kinematics.omega_rig = *w_gyro;
+                            k.kinematics.has_omega_rig = true;
+                            k.kinematics.omega_from_gyro = true;
+                        }
                     }
                 } else {
                     std::unordered_set<uint32_t> dirty_kf_ids;
@@ -898,16 +1040,30 @@ namespace lfs::slam {
                         dirty_traj.empty()
                             ? std::vector<engine::SE3>{}
                             : map.resolveTrajectoryPosesFrom(dirty_traj.front(), resolved_base);
+                    std::unordered_map<uint64_t, PoseKinematics> kf_kin_by_frame;
+                    kf_kin_by_frame.reserve(dirty_traj.size());
                     traj.reserve(dirty_traj.size());
                     for (const size_t idx : dirty_traj) {
                         const auto& rec = map.trajectory[idx];
                         if (rec.pruned)
                             continue;
+                        const auto kin =
+                            estimateTrajectoryKinematics(map.trajectory, resolved_poses, resolved_base, idx, rs_state);
+                        kf_kin_by_frame.emplace(rec.frame_id, kin);
                         traj.push_back({idx, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
                                         rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
                                         rec.source_image_height, rec.display_rotation, rec.sharpness,
                                         rec.source_image_path, rec.source_mask_path,
-                                        resolved_poses[idx - resolved_base], rec.starts_segment});
+                                        resolved_poses[idx - resolved_base], kin, rec.starts_segment});
+                    }
+                    for (auto& k : kfs) {
+                        if (const auto kit = kf_kin_by_frame.find(k.frame_id); kit != kf_kin_by_frame.end()) {
+                            k.kinematics = kit->second;
+                        } else if (const auto w_gyro = rs_state.sampleRigOmega(k.timestamp, k.clip_id)) {
+                            k.kinematics.omega_rig = *w_gyro;
+                            k.kinematics.has_omega_rig = true;
+                            k.kinematics.omega_from_gyro = true;
+                        }
                     }
                 }
 
@@ -994,6 +1150,18 @@ namespace lfs::slam {
                 c.source_image_height = k.source_image_height;
                 c.source_pts = k.source_pts;
                 c.sharpness = k.sharpness;
+                if (k.kinematics.has_omega_rig) {
+                    c.omega_camera = {k.kinematics.omega_rig.x(), k.kinematics.omega_rig.y(), k.kinematics.omega_rig.z()};
+                    c.has_omega_camera = true;
+                    c.omega_from_gyro = k.kinematics.omega_from_gyro;
+                }
+                if (k.kinematics.has_velocity_world) {
+                    const Eigen::Vector3d v_cam = k.pose_cw.R * k.kinematics.velocity_world;
+                    if (v_cam.allFinite()) {
+                        c.velocity_camera = {v_cam.x(), v_cam.y(), v_cam.z()};
+                        c.has_velocity_camera = true;
+                    }
+                }
                 c.source_image_path = k.source_image_path;
                 c.source_mask_path = k.source_mask_path;
                 c.snapshot_ns = snap_ns;
@@ -1283,6 +1451,19 @@ namespace lfs::slam {
                     tcp.sharpness = tp.sharpness;
                     tcp.source_image_path = tp.source_image_path;
                     tcp.source_mask_path = tp.source_mask_path;
+                    if (tp.kinematics.has_omega_rig) {
+                        tcp.omega_camera = {
+                            tp.kinematics.omega_rig.x(), tp.kinematics.omega_rig.y(), tp.kinematics.omega_rig.z()};
+                        tcp.has_omega_camera = true;
+                        tcp.omega_from_gyro = tp.kinematics.omega_from_gyro;
+                    }
+                    if (tp.kinematics.has_velocity_world) {
+                        const Eigen::Vector3d v_cam = tp.pose_cw.R * tp.kinematics.velocity_world;
+                        if (v_cam.allFinite()) {
+                            tcp.velocity_camera = {v_cam.x(), v_cam.y(), v_cam.z()};
+                            tcp.has_velocity_camera = true;
+                        }
+                    }
                     history->upsert(tp.frame_id, std::move(tcp), traj_rev);
                 }
                 state.trajectory.clear();
@@ -1464,6 +1645,8 @@ namespace lfs::slam {
             p.calibration = p.camera.monoCalibration(mono_idx);
         }
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
+        if (const double readout_hint = extractSensorReadoutHint(rig_metadata); readout_hint > 0.0)
+            p.engine->setSensorReadoutHint(readout_hint);
         p.seedGpmfGravity(rig_metadata, time_offset);
         p.resetKltClipState();
         p.sky_tracker.resetForClip();
@@ -2596,6 +2779,7 @@ namespace lfs::slam {
         auto& p = *impl_;
         if (!p.rig_options)
             throw std::logic_error("Rig snapshot requested from a monocular tracker");
+        const auto rs_state = p.engine->rollingShutterState();
         const auto wait_begin = std::chrono::steady_clock::now();
         auto& map = p.engine->map();
         std::unique_lock lock(map.mutex);
@@ -2605,6 +2789,8 @@ namespace lfs::slam {
         result.map_lock_wait_ms = std::chrono::duration<double, std::milli>(locked - wait_begin).count();
         result.geometry_version = map.geometry_version;
         result.warp_epoch = map.warp_epoch;
+        result.rolling_shutter_readout_s = rs_state.calibrated ? rs_state.readout_s : 0.0;
+        result.rolling_shutter_residual_reduction = rs_state.calibrated ? rs_state.residual_reduction : 0.0;
         result.covisibility_changed = false;
         result.graph_complete = false;
 
@@ -2647,7 +2833,10 @@ namespace lfs::slam {
                     if (rec.pruned)
                         continue;
                     const engine::SE3& pose_cw = resolved_poses[ti];
-                    rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center()};
+                    const auto kin = estimateTrajectoryKinematics(map.trajectory, resolved_poses, 0, ti, rs_state);
+                    rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center(),
+                                      kin.omega_rig, kin.velocity_world,
+                                      kin.has_omega_rig, kin.has_velocity_world, kin.omega_from_gyro};
                     p.rig_published_poses[fp.pair_index] = fp;
                     result.poses.push_back(fp);
                     p.rig_published_max_pair = std::max(p.rig_published_max_pair, fp.pair_index);
@@ -2668,11 +2857,20 @@ namespace lfs::slam {
                         continue;
                     }
                     const engine::SE3& pose_cw = resolved_poses[idx - resolved_base];
-                    rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center()};
+                    const auto kin =
+                        estimateTrajectoryKinematics(map.trajectory, resolved_poses, resolved_base, idx, rs_state);
+                    rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center(),
+                                      kin.omega_rig, kin.velocity_world,
+                                      kin.has_omega_rig, kin.has_velocity_world, kin.omega_from_gyro};
                     auto it = p.rig_published_poses.find(fp.pair_index);
-                    const bool changed = it == p.rig_published_poses.end() ||
-                                         (it->second.center - fp.center).squaredNorm() > 1e-12 ||
-                                         (it->second.rotation - fp.rotation).squaredNorm() > 1e-12;
+                    const bool changed =
+                        it == p.rig_published_poses.end() ||
+                        (it->second.center - fp.center).squaredNorm() > 1e-12 ||
+                        (it->second.rotation - fp.rotation).squaredNorm() > 1e-12 ||
+                        it->second.has_omega_rig != fp.has_omega_rig ||
+                        (fp.has_omega_rig && (it->second.omega_rig - fp.omega_rig).squaredNorm() > 1e-12) ||
+                        it->second.has_velocity_world != fp.has_velocity_world ||
+                        (fp.has_velocity_world && (it->second.velocity_world - fp.velocity_world).squaredNorm() > 1e-12);
                     if (changed) {
                         p.rig_published_poses[fp.pair_index] = fp;
                         result.poses.push_back(fp);

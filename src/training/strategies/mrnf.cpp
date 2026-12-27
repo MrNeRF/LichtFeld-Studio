@@ -1707,14 +1707,46 @@ namespace lfs::training {
             _optimizer != nullptr && !_optimizer->has_signed_evidence_observer_buckets();
         struct ObserverCam {
             int uid = -1;
+            int photograph_uid = -1;
+            int camera_id = -1;
             float x = 0.0f;
             float y = 0.0f;
             float z = 0.0f;
+            std::string rig_pair_key;
+            bool has_capture_time = false;
+            int64_t capture_time_us = 0;
+        };
+        const auto extract_rig_pair_key = [](const std::string_view name) -> std::string {
+            const size_t slash = name.find_last_of("/\\");
+            const size_t dir_end = (slash == std::string_view::npos) ? size_t{0} : (slash + 1u);
+            const size_t dot = name.find_last_of('.');
+            std::string_view stem =
+                (dot != std::string_view::npos && dot > dir_end) ? name.substr(0, dot) : name;
+            // Strip pinhole-view face suffixes when views were cut from a multi-lens photograph.
+            for (const std::string_view face : {"_px", "_nx", "_py", "_ny", "_pz", "_nz", "_f"}) {
+                if (stem.size() > dir_end + face.size() && stem.ends_with(face)) {
+                    stem.remove_suffix(face.size());
+                    break;
+                }
+            }
+            constexpr std::string_view kLensTag = "_lens";
+            const size_t tag = stem.rfind(kLensTag);
+            if (tag == std::string_view::npos || tag <= dir_end)
+                return {};
+            const std::string_view digits = stem.substr(tag + kLensTag.size());
+            if (digits.empty())
+                return {};
+            for (const char ch : digits) {
+                if (ch < '0' || ch > '9')
+                    return {};
+            }
+            return std::string(stem.substr(0, tag));
         };
         std::vector<ObserverCam> observer_cams;
         float observer_cell = 2e-3f;
         float observer_inv_cell = 500.0f;
         float concentric_r = 1e-4f;
+        float rig_pair_r = 0.5f;
         if (build_observer_buckets) {
             observer_cams.reserve(n_cam);
             const float raw_scale = _splat_data ? _splat_data->get_scene_scale() : 1.0f;
@@ -1722,6 +1754,7 @@ namespace lfs::training {
             observer_cell = std::max(1e-3f, 2e-3f * scene_scale);
             observer_inv_cell = 1.0f / observer_cell;
             concentric_r = 1e-4f * scene_scale;
+            rig_pair_r = std::max(0.5f, 0.05f * scene_scale);
         }
         size_t counted = 0;
         for (size_t i = 0; i < n_cam; ++i) {
@@ -1741,7 +1774,19 @@ namespace lfs::training {
                 continue;
             }
             if (build_observer_buckets && cam->uid() >= 0) {
-                observer_cams.push_back({cam->uid(), p[0], p[1], p[2]});
+                ObserverCam oc;
+                oc.uid = cam->uid();
+                oc.photograph_uid = cam->photograph_uid();
+                oc.camera_id = cam->camera_id();
+                oc.x = p[0];
+                oc.y = p[1];
+                oc.z = p[2];
+                oc.rig_pair_key = extract_rig_pair_key(cam->image_name());
+                if (const auto ts = cam->capture_seconds(); ts && std::isfinite(*ts)) {
+                    oc.has_capture_time = true;
+                    oc.capture_time_us = static_cast<int64_t>(std::llround(*ts * 1.0e6));
+                }
+                observer_cams.push_back(std::move(oc));
             }
             sum_x += p[0];
             sum_y += p[1];
@@ -1764,9 +1809,11 @@ namespace lfs::training {
             ++counted;
         }
         if (build_observer_buckets && !observer_cams.empty()) {
-            // Order-independent concentric-rig collapse: union cameras within concentric_r
-            // (tight tolerance >> float32 jitter, << observer_cell so moving tracks never chain),
-            // then hash each component's canonical mean center into [0, kNumObserverBuckets).
+            // Order-independent concentric-rig and pair-aware collapse: union cameras within
+            // concentric_r (tight tolerance >> float32 jitter, << observer_cell so moving tracks
+            // never chain) AND cameras sharing a synchronized rig capture pair (same _lens<N>
+            // frame stem, photograph_uid, or capture timestamp across distinct lenses) within
+            // physical rig baseline tolerance, then hash each component's canonical mean center.
             struct CellKey {
                 int64_t x = 0;
                 int64_t y = 0;
@@ -1837,6 +1884,52 @@ namespace lfs::training {
                     }
                 }
                 conc_grid[ck].push_back(i);
+            }
+            // Pair-aware rig capture collapse: keep physically separated lenses (~2-15 cm)
+            // of the same capture pose in one observer bucket without merging distinct walking poses.
+            const float rig_pair_r2 = rig_pair_r * rig_pair_r;
+            const auto unite_group_within_baseline = [&](const std::vector<size_t>& group,
+                                                         const bool require_distinct_camera_id) {
+                for (size_t a = 0; a < group.size(); ++a) {
+                    const size_t ia = group[a];
+                    const auto& ca = observer_cams[ia];
+                    for (size_t b = a + 1; b < group.size(); ++b) {
+                        const size_t ib = group[b];
+                        const auto& cb = observer_cams[ib];
+                        if (require_distinct_camera_id && ca.camera_id == cb.camera_id)
+                            continue;
+                        const float ex = ca.x - cb.x;
+                        const float ey = ca.y - cb.y;
+                        const float ez = ca.z - cb.z;
+                        if (ex * ex + ey * ey + ez * ez <= rig_pair_r2)
+                            unite(ia, ib);
+                    }
+                }
+            };
+            std::unordered_map<int, std::vector<size_t>> by_photo_uid;
+            std::unordered_map<std::string_view, std::vector<size_t>> by_pair_key;
+            std::unordered_map<int64_t, std::vector<size_t>> by_capture_time;
+            for (size_t i = 0; i < m; ++i) {
+                const auto& c = observer_cams[i];
+                if (c.photograph_uid >= 0)
+                    by_photo_uid[c.photograph_uid].push_back(i);
+                if (!c.rig_pair_key.empty()) {
+                    by_pair_key[c.rig_pair_key].push_back(i);
+                } else if (c.has_capture_time && c.camera_id >= 0) {
+                    by_capture_time[c.capture_time_us].push_back(i);
+                }
+            }
+            for (const auto& [photo_uid, group] : by_photo_uid) {
+                if (group.size() >= 2)
+                    unite_group_within_baseline(group, false);
+            }
+            for (const auto& [key, group] : by_pair_key) {
+                if (group.size() >= 2)
+                    unite_group_within_baseline(group, false);
+            }
+            for (const auto& [ts_us, group] : by_capture_time) {
+                if (group.size() >= 2)
+                    unite_group_within_baseline(group, true);
             }
             struct CompSum {
                 double x = 0.0;

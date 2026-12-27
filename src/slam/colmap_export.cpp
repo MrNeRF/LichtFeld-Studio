@@ -5,6 +5,7 @@
 #include "calibration.hpp"
 #include "cuda/video_preprocess.cuh"
 #include "io/sharpness_score.hpp"
+#include "osmo_metadata.hpp"
 #include "rig_video.hpp"
 #include "video.hpp"
 #include <algorithm>
@@ -25,9 +26,11 @@
 #include <core/point_cloud.hpp>
 #include <core/progress.hpp>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <glm/gtc/quaternion.hpp>
 #include <io/atomic_output.hpp>
@@ -39,6 +42,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <queue>
 #include <set>
@@ -131,6 +135,7 @@ namespace lfs::slam {
             int32_t model_id = 1;
             uint64_t width = 0;
             uint64_t height = 0;
+            int shutter_cw_turns = 0;
             std::vector<double> params;
 
             bool operator<(const ColmapCameraKey& other) const {
@@ -140,6 +145,8 @@ namespace lfs::slam {
                     return width < other.width;
                 if (height != other.height)
                     return height < other.height;
+                if (shutter_cw_turns != other.shutter_cw_turns)
+                    return shutter_cw_turns < other.shutter_cw_turns;
                 return params < other.params;
             }
         };
@@ -156,9 +163,16 @@ namespace lfs::slam {
             std::filesystem::path source_mask_path;
             int64_t source_pts = std::numeric_limits<int64_t>::min();
             double timestamp = 0.0;
+            double timeline_timestamp = 0.0;
+            bool starts_segment = false;
             int video_stream_index = -1;
             unsigned lens_index = 0;
             int rotate_cw_turns = 0;
+            glm::dvec3 omega_camera{0.0};
+            glm::dvec3 velocity_camera{0.0};
+            bool has_omega_camera = false;
+            bool has_velocity_camera = false;
+            bool omega_from_gyro = false;
             core::Tensor valid_mask;
             core::Tensor secondary_valid_mask;
             // Per-frame layers over valid_mask, rendered only while the mask file is written.
@@ -940,6 +954,8 @@ namespace lfs::slam {
                 const auto q = glm::normalize(glm::quat_cast(placed_R));
                 image.qvec = {q.w, q.x, q.y, q.z};
                 image.tvec = {placed_t.x, placed_t.y, placed_t.z};
+                if (image.has_velocity_camera)
+                    image.velocity_camera *= scale;
             }
 
             void apply(std::vector<ColmapPoint3D>& points) const {
@@ -1298,6 +1314,119 @@ namespace lfs::slam {
             return visual_exported.size();
         }
 
+        std::vector<uint8_t> readExistingJpegExifApp1(const std::filesystem::path& jpeg_path) {
+            std::ifstream in;
+            if (!core::open_file_for_read(jpeg_path, std::ios::binary, in))
+                return {};
+            std::vector<uint8_t> buf(64u * 1024u);
+            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            const auto nread = static_cast<size_t>(in.gcount());
+            if (nread < 4 || buf[0] != 0xFF || buf[1] != 0xD8)
+                return {};
+            size_t pos = 2;
+            while (pos + 4 <= nread && buf[pos] == 0xFF) {
+                size_t mpos = pos;
+                while (mpos < nread && buf[mpos] == 0xFF)
+                    ++mpos;
+                if (mpos >= nread)
+                    break;
+                const uint8_t marker = buf[mpos];
+                if (marker == 0xD9 || marker == 0xDA)
+                    break;
+                if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                    pos = mpos + 1;
+                    continue;
+                }
+                if (mpos + 2 >= nread)
+                    break;
+                const uint16_t len =
+                    static_cast<uint16_t>((uint16_t(buf[mpos + 1]) << 8) | uint16_t(buf[mpos + 2]));
+                const size_t next_pos = mpos + 1 + size_t(len);
+                if (len < 2 || next_pos > nread)
+                    break;
+                if (marker == 0xE1 && len >= 8 &&
+                    std::memcmp(buf.data() + mpos + 3, "Exif\0\0", 6) == 0) {
+                    return std::vector<uint8_t>(buf.begin() + std::ptrdiff_t(mpos - 1),
+                                                buf.begin() + std::ptrdiff_t(next_pos));
+                }
+                pos = next_pos;
+            }
+            return {};
+        }
+
+        bool isJpegExtension(const std::filesystem::path& path) {
+            auto ext = core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext == ".jpg" || ext == ".jpeg";
+        }
+
+        void injectOsmoExifForExportedImages(const std::vector<ColmapImage>& images,
+                                             const std::function<std::filesystem::path(size_t)>& path_for_index,
+                                             const std::stop_token& stop) {
+            std::map<std::string, std::pair<std::filesystem::path, std::vector<size_t>>> by_video;
+            std::error_code ec;
+            for (size_t i = 0; i < images.size(); ++i) {
+                const auto& img = images[i];
+                if (!img.source_image_path.empty() || img.source_video_path.empty())
+                    continue;
+                const auto dest = path_for_index(i);
+                ec.clear();
+                if (dest.empty() || !isJpegExtension(dest) || !core::native_fs::is_regular_file(dest, ec) || ec)
+                    continue;
+                const auto key = core::path_to_utf8(img.source_video_path);
+                auto& entry = by_video[key];
+                if (entry.first.empty())
+                    entry.first = img.source_video_path;
+                entry.second.push_back(i);
+            }
+            for (const auto& [key, entry] : by_video) {
+                (void)key;
+                throwIfExportCancelled(stop);
+                ec.clear();
+                if (!core::native_fs::is_regular_file(entry.first, ec) || ec)
+                    continue;
+                auto exposures = osmo::read_exposure_track(entry.first, -1, stop);
+                if (exposures.empty())
+                    continue;
+                std::vector<int64_t> target_pts;
+                target_pts.reserve(entry.second.size());
+                for (const size_t idx : entry.second) {
+                    if (images[idx].source_pts != std::numeric_limits<int64_t>::min())
+                        target_pts.push_back(images[idx].source_pts);
+                }
+                if (!target_pts.empty()) {
+                    std::sort(target_pts.begin(), target_pts.end());
+                    target_pts.erase(std::unique(target_pts.begin(), target_pts.end()), target_pts.end());
+                    osmo::enrich_exposure_with_dbgi(entry.first, target_pts, exposures, stop);
+                }
+                std::atomic<size_t> injected{0};
+                tbb::parallel_for(
+                    tbb::blocked_range<size_t>(0, entry.second.size()),
+                    [&](const tbb::blocked_range<size_t>& range) {
+                        for (size_t ri = range.begin(); ri != range.end(); ++ri) {
+                            if (stop.stop_requested())
+                                return;
+                            const size_t idx = entry.second[ri];
+                            const auto& img = images[idx];
+                            const auto exp = osmo::lookup_exposure(exposures, img.timestamp, img.source_pts);
+                            if (!exp)
+                                continue;
+                            const auto app1 = osmo::build_exif_app1_segment(*exp, static_cast<int>(img.lens_index));
+                            if (app1.empty())
+                                continue;
+                            if (osmo::inject_jpeg_exif_app1(path_for_index(idx), app1))
+                                injected.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                throwIfExportCancelled(stop);
+                if (const size_t count = injected.load(std::memory_order_relaxed); count > 0) {
+                    LOG_INFO("Injected Osmo EXIF exposure metadata into {}/{} exported JPEG(s) from '{}'",
+                             count, entry.second.size(), core::path_to_utf8(entry.first.filename()));
+                }
+            }
+        }
+
         void stageImageFile(const std::filesystem::path& source, const std::filesystem::path& destination,
                             const bool allow_hardlink = true) {
             std::error_code ec;
@@ -1414,6 +1543,281 @@ namespace lfs::slam {
             for (int i = 0; i < cw_turns; ++i)
                 result = step * result;
             return result;
+        }
+
+        glm::dmat3 expSO3Glm(const glm::dvec3& w) {
+            const double th2 = glm::dot(w, w);
+            double a = 1.0;
+            double b = 0.5;
+            if (th2 > 1e-12) {
+                const double th = std::sqrt(th2);
+                a = std::sin(th) / th;
+                b = (1.0 - std::cos(th)) / th2;
+            }
+            glm::dmat3 R(1.0);
+            R[0][0] = 1.0 + b * (w.x * w.x - th2);
+            R[1][0] = b * w.x * w.y - a * w.z;
+            R[2][0] = b * w.x * w.z + a * w.y;
+            R[0][1] = b * w.x * w.y + a * w.z;
+            R[1][1] = 1.0 + b * (w.y * w.y - th2);
+            R[2][1] = b * w.y * w.z - a * w.x;
+            R[0][2] = b * w.x * w.z - a * w.y;
+            R[1][2] = b * w.y * w.z + a * w.x;
+            R[2][2] = 1.0 + b * (w.z * w.z - th2);
+            return R;
+        }
+
+        glm::dvec3 logSO3Glm(const glm::dmat3& R) {
+            const double tr = R[0][0] + R[1][1] + R[2][2];
+            const double cos_th = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+            const double th = std::acos(cos_th);
+            if (th < 1e-8)
+                return 0.5 * glm::dvec3(R[1][2] - R[2][1], R[2][0] - R[0][2], R[0][1] - R[1][0]);
+            const double sin_th = std::sin(th);
+            if (std::abs(sin_th) < 1e-8) {
+                const glm::dquat q = glm::normalize(glm::quat_cast(R));
+                const glm::dvec3 axis(q.x, q.y, q.z);
+                const double an = glm::length(axis);
+                return an > 1e-12 ? (th * (axis / an)) : glm::dvec3(0.0);
+            }
+            const double scale = th / (2.0 * sin_th);
+            return scale * glm::dvec3(R[1][2] - R[2][1], R[2][0] - R[0][2], R[0][1] - R[1][0]);
+        }
+
+        std::array<double, 2> rollingShutterFraction(const double readout_s, const int rotate_cw_turns) {
+            const glm::dvec3 scan = displayFromSensorRotation(rotate_cw_turns) * glm::dvec3(0.0, readout_s, 0.0);
+            return {scan.x, scan.y};
+        }
+
+        core::ShutterType rollingShutterTypeFromFraction(const std::array<double, 2>& fraction) {
+            if (std::abs(fraction[0]) <= 1e-9 && std::abs(fraction[1]) <= 1e-9)
+                return core::ShutterType::GLOBAL;
+            if (std::abs(fraction[1]) >= std::abs(fraction[0])) {
+                return fraction[1] >= 0.0 ? core::ShutterType::ROLLING_TOP_TO_BOTTOM
+                                          : core::ShutterType::ROLLING_BOTTOM_TO_TOP;
+            }
+            return fraction[0] >= 0.0 ? core::ShutterType::ROLLING_LEFT_TO_RIGHT
+                                      : core::ShutterType::ROLLING_RIGHT_TO_LEFT;
+        }
+
+        const char* rollingShutterTypeName(const core::ShutterType type) {
+            switch (type) {
+            case core::ShutterType::ROLLING_TOP_TO_BOTTOM:
+                return "ROLLING_TOP_TO_BOTTOM";
+            case core::ShutterType::ROLLING_BOTTOM_TO_TOP:
+                return "ROLLING_BOTTOM_TO_TOP";
+            case core::ShutterType::ROLLING_LEFT_TO_RIGHT:
+                return "ROLLING_LEFT_TO_RIGHT";
+            case core::ShutterType::ROLLING_RIGHT_TO_LEFT:
+                return "ROLLING_RIGHT_TO_LEFT";
+            case core::ShutterType::GLOBAL:
+            default:
+                return "GLOBAL";
+            }
+        }
+
+        void attachRollingShutterMotion(ColmapImage& img,
+                                        const CameraSample& sample,
+                                        const glm::dmat3& R_disp_from_sens) {
+            img.timeline_timestamp = sample.timestamp;
+            img.starts_segment = sample.starts_segment;
+            if (sample.has_omega_camera && vectorFinite(sample.omega_camera)) {
+                img.omega_camera = R_disp_from_sens * sample.omega_camera;
+                img.has_omega_camera = true;
+                img.omega_from_gyro = sample.omega_from_gyro;
+            }
+            if (sample.has_velocity_camera && vectorFinite(sample.velocity_camera)) {
+                img.velocity_camera = R_disp_from_sens * sample.velocity_camera;
+                img.has_velocity_camera = true;
+            }
+        }
+
+        void fillMissingRollingShutterKinematics(std::vector<ColmapImage>& images) {
+            if (images.size() < 2)
+                return;
+            std::map<std::pair<std::string, unsigned>, std::vector<size_t>> groups;
+            for (size_t i = 0; i < images.size(); ++i) {
+                groups[{core::path_to_utf8(images[i].source_video_path), images[i].lens_index}].push_back(i);
+            }
+            constexpr double kMinDt = 1e-4;
+            constexpr double kMaxDt = 1.5;
+            for (auto& [key, idxs] : groups) {
+                (void)key;
+                if (idxs.size() < 2)
+                    continue;
+                std::stable_sort(idxs.begin(), idxs.end(), [&](const size_t a, const size_t b) {
+                    return images[a].timeline_timestamp < images[b].timeline_timestamp;
+                });
+                const size_t n = idxs.size();
+                std::vector<glm::dmat3> Rs(n);
+                std::vector<glm::dvec3> Cs(n);
+                for (size_t k = 0; k < n; ++k) {
+                    const auto& im = images[idxs[k]];
+                    Rs[k] = glm::mat3_cast(glm::dquat(im.qvec[0], im.qvec[1], im.qvec[2], im.qvec[3]));
+                    Cs[k] = -(glm::transpose(Rs[k]) * glm::dvec3(im.tvec[0], im.tvec[1], im.tvec[2]));
+                }
+                for (size_t k = 0; k < n; ++k) {
+                    auto& cur = images[idxs[k]];
+                    if (cur.has_omega_camera && cur.has_velocity_camera)
+                        continue;
+                    const bool has_prev =
+                        k > 0 && !cur.starts_segment &&
+                        (cur.timeline_timestamp - images[idxs[k - 1]].timeline_timestamp) >= kMinDt &&
+                        (cur.timeline_timestamp - images[idxs[k - 1]].timeline_timestamp) <= kMaxDt;
+                    const bool has_next =
+                        k + 1 < n && !images[idxs[k + 1]].starts_segment &&
+                        (images[idxs[k + 1]].timeline_timestamp - cur.timeline_timestamp) >= kMinDt &&
+                        (images[idxs[k + 1]].timeline_timestamp - cur.timeline_timestamp) <= kMaxDt;
+                    size_t a = k;
+                    size_t b = k;
+                    if (has_prev && has_next &&
+                        (images[idxs[k + 1]].timeline_timestamp - images[idxs[k - 1]].timeline_timestamp) <= kMaxDt) {
+                        a = k - 1;
+                        b = k + 1;
+                    } else if (has_prev) {
+                        a = k - 1;
+                        b = k;
+                    } else if (has_next) {
+                        a = k;
+                        b = k + 1;
+                    }
+                    if (a == b)
+                        continue;
+                    const double dt = images[idxs[b]].timeline_timestamp - images[idxs[a]].timeline_timestamp;
+                    if (dt < kMinDt)
+                        continue;
+                    if (!cur.has_velocity_camera) {
+                        const glm::dvec3 v_world = (Cs[b] - Cs[a]) / dt;
+                        const glm::dvec3 v_cam = Rs[k] * v_world;
+                        if (vectorFinite(v_cam)) {
+                            cur.velocity_camera = v_cam;
+                            cur.has_velocity_camera = true;
+                        }
+                    }
+                    if (!cur.has_omega_camera) {
+                        const glm::dvec3 w_cam = logSO3Glm(Rs[a] * glm::transpose(Rs[b])) / dt;
+                        if (vectorFinite(w_cam)) {
+                            cur.omega_camera = w_cam;
+                            cur.has_omega_camera = true;
+                            cur.omega_from_gyro = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        struct RollingShutterViewRecord {
+            uint32_t image_id = 0;
+            uint32_t camera_id = 0;
+            std::string name;
+            std::array<double, 4> qvec{};
+            std::array<double, 3> tvec{};
+            glm::dvec3 omega_camera{0.0};
+            glm::dvec3 velocity_camera{0.0};
+            bool has_omega_camera = false;
+            bool has_velocity_camera = false;
+            bool omega_from_gyro = false;
+            int rotate_cw_turns = 0;
+        };
+
+        void writeRollingShutterSidecar(const std::filesystem::path& sparse_dir,
+                                        const double readout_s,
+                                        const double residual_reduction,
+                                        const std::vector<io::ColmapBinaryCameraRecord>& cameras,
+                                        const std::vector<RollingShutterViewRecord>& views,
+                                        const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
+            const auto path = sparse_dir / "rolling-shutter.json";
+            if (!std::isfinite(readout_s) || std::abs(readout_s) <= 1e-6 || cameras.empty() || views.empty()) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(path, ec);
+                return;
+            }
+
+            std::unordered_map<uint32_t, int> cam_cw_turns;
+            cam_cw_turns.reserve(cameras.size());
+            for (const auto& v : views)
+                cam_cw_turns.try_emplace(v.camera_id, v.rotate_cw_turns);
+
+            const double clean_reduction = std::isfinite(residual_reduction) ? residual_reduction : 0.0;
+            nlohmann::json cameras_json = nlohmann::json::array();
+            for (const auto& cam : cameras) {
+                const auto it = cam_cw_turns.find(cam.camera_id);
+                if (it == cam_cw_turns.end())
+                    continue;
+                const auto fraction = rollingShutterFraction(readout_s, it->second);
+                const auto stype = rollingShutterTypeFromFraction(fraction);
+                if (stype == core::ShutterType::GLOBAL)
+                    continue;
+                cameras_json.push_back({
+                    {"camera_id", int(cam.camera_id)},
+                    {"width", cam.width},
+                    {"height", cam.height},
+                    {"shutter_type", rollingShutterTypeName(stype)},
+                    {"fraction_frame_step", {fraction[0], fraction[1]}},
+                    {"readout_seconds", {fraction[0], fraction[1]}},
+                    {"residual_reduction", clean_reduction},
+                    {"motion_time_unit", "second"},
+                });
+            }
+            if (cameras_json.empty())
+                return;
+
+            const double span = std::abs(readout_s);
+            nlohmann::json views_json = nlohmann::json::array();
+            for (const auto& v : views) {
+                if ((views_json.size() & 255u) == 0u)
+                    throwIfExportCancelled(stop);
+                const glm::dmat3 R0 = glm::mat3_cast(glm::dquat(v.qvec[0], v.qvec[1], v.qvec[2], v.qvec[3]));
+                const glm::dvec3 t0(v.tvec[0], v.tvec[1], v.tvec[2]);
+                const glm::dvec3 c0 = -(glm::transpose(R0) * t0);
+                const glm::dvec3 omega_c =
+                    (v.has_omega_camera && vectorFinite(v.omega_camera)) ? v.omega_camera : glm::dvec3(0.0);
+                const glm::dvec3 vel_c =
+                    (v.has_velocity_camera && vectorFinite(v.velocity_camera)) ? v.velocity_camera : glm::dvec3(0.0);
+                const glm::dvec3 vel_w = glm::transpose(R0) * vel_c;
+                const auto pose_at = [&](const double dt) {
+                    const glm::dmat3 R = expSO3Glm(-omega_c * dt) * R0;
+                    const glm::dvec3 C = c0 + vel_w * dt;
+                    const glm::dvec3 t = -(R * C);
+                    glm::dquat q = glm::normalize(glm::quat_cast(R));
+                    return nlohmann::json{
+                        {"qvec", {q.w, q.x, q.y, q.z}},
+                        {"tvec", {t.x, t.y, t.z}},
+                    };
+                };
+                views_json.push_back({
+                    {"image_id", int(v.image_id)},
+                    {"name", v.name},
+                    {"camera_id", int(v.camera_id)},
+                    {"angular_rate_source", v.omega_from_gyro ? "gyro" : (v.has_omega_camera ? "sequence" : "none")},
+                    {"omega_camera", {omega_c.x, omega_c.y, omega_c.z}},
+                    {"velocity_camera", {vel_c.x, vel_c.y, vel_c.z}},
+                    {"pose_start", pose_at(-0.5 * span)},
+                    {"pose_end", pose_at(0.5 * span)},
+                });
+            }
+
+            const nlohmann::json doc{
+                {"version", 1},
+                {"pose_convention", "world_to_camera_colmap"},
+                {"cameras", std::move(cameras_json)},
+                {"views", std::move(views_json)},
+            };
+
+            io::ScopedAtomicOutputFile atomic_out(path);
+            std::ofstream out;
+            if (!core::open_file_for_write(atomic_out.temp_path(), std::ios::binary | std::ios::trunc, out))
+                throw std::runtime_error(std::format("Cannot open '{}' for writing", core::path_to_utf8(path)));
+            out << doc.dump(2) << '\n';
+            out.flush();
+            if (!out)
+                throw std::runtime_error(std::format("Failed writing '{}'", core::path_to_utf8(path)));
+            out.close();
+            if (const auto res = atomic_out.commit(); !res)
+                throw std::runtime_error(res.error().format());
+            LOG_INFO("Wrote rolling-shutter sidecar '{}' (readout={:+.2f} ms, {} view(s))",
+                     core::path_to_utf8(path), readout_s * 1e3, views.size());
         }
 
         core::Tensor rotateImageU8Clockwise(const core::Tensor& src, const int cw_turns) {
@@ -2026,6 +2430,7 @@ namespace lfs::slam {
         struct ExposureUnit {
             std::vector<const CameraSample*> samples;
             float sharpness = 0.0f;
+            float rs_shear_rad = 0.0f;
             bool is_keyframe = false;
             bool starts_segment = false;
             uint32_t clip_index = 0;
@@ -2374,6 +2779,78 @@ namespace lfs::slam {
             proposal.median_sharpness = valid_unit_scores[valid_unit_scores.size() / 2];
         }
 
+        // Compute per-unit rolling-shutter rotational shear ||omega_camera|| * |readout_s| so
+        // curation prefers calm low-shear frames over rapidly panning frames when RS is active.
+        const double abs_rs_readout_s =
+            std::isfinite(state.rolling_shutter_readout_s) ? std::abs(state.rolling_shutter_readout_s) : 0.0;
+        if (abs_rs_readout_s > 1e-6) {
+            const auto rep_sample = [](const ExposureUnit& u) -> const CameraSample* {
+                const CameraSample* rep = u.samples.front();
+                for (const auto* s : u.samples) {
+                    if (s->lens_index == 0)
+                        return s;
+                }
+                return rep;
+            };
+            for (size_t i = 0; i < units.size(); ++i) {
+                double omega_norm = 0.0;
+                bool has_omega = false;
+                for (const auto* s : units[i].samples) {
+                    if (s->has_omega_camera && vectorFinite(s->omega_camera)) {
+                        omega_norm = std::max(omega_norm, glm::length(s->omega_camera));
+                        has_omega = true;
+                    }
+                }
+                if (!has_omega) {
+                    const CameraSample* cur = rep_sample(units[i]);
+                    if (matrixFinite(cur->rotation)) {
+                        constexpr double kMinDt = 1e-4;
+                        constexpr double kMaxDt = 1.5;
+                        const bool has_prev =
+                            i > 0 && !units[i].starts_segment && units[i - 1].clip_index == units[i].clip_index &&
+                            (units[i].timestamp - units[i - 1].timestamp) >= kMinDt &&
+                            (units[i].timestamp - units[i - 1].timestamp) <= kMaxDt &&
+                            matrixFinite(rep_sample(units[i - 1])->rotation);
+                        const bool has_next =
+                            i + 1 < units.size() && !units[i + 1].starts_segment &&
+                            units[i + 1].clip_index == units[i].clip_index &&
+                            (units[i + 1].timestamp - units[i].timestamp) >= kMinDt &&
+                            (units[i + 1].timestamp - units[i].timestamp) <= kMaxDt &&
+                            matrixFinite(rep_sample(units[i + 1])->rotation);
+                        size_t a = i;
+                        size_t b = i;
+                        if (has_prev && has_next && (units[i + 1].timestamp - units[i - 1].timestamp) <= kMaxDt) {
+                            a = i - 1;
+                            b = i + 1;
+                        } else if (has_prev) {
+                            a = i - 1;
+                            b = i;
+                        } else if (has_next) {
+                            a = i;
+                            b = i + 1;
+                        }
+                        if (a != b) {
+                            const double dt = units[b].timestamp - units[a].timestamp;
+                            const glm::dmat3 R_rel =
+                                glm::transpose(rep_sample(units[a])->rotation) * rep_sample(units[b])->rotation;
+                            const double w = glm::length(logSO3Glm(R_rel)) / dt;
+                            if (std::isfinite(w))
+                                omega_norm = w;
+                        }
+                    }
+                }
+                if (std::isfinite(omega_norm) && omega_norm > 0.0)
+                    units[i].rs_shear_rad = static_cast<float>(omega_norm * abs_rs_readout_s);
+            }
+        }
+        const auto rs_calm_factor = [&](const size_t ui) -> float {
+            if (!(abs_rs_readout_s > 1e-6) || units[ui].rs_shear_rad <= 0.0f)
+                return 1.0f;
+            constexpr float kHalfWeightShearRad = 0.010f;
+            const float x = units[ui].rs_shear_rad / kHalfWeightShearRad;
+            return std::max(0.25f, 1.0f / (1.0f + x * x));
+        };
+
         // Compute a step-preserving local reference sharpness per unit within each continuous
         // clip/segment so dark indoor corridors and smooth rooms are evaluated against their own
         // lighting/texture neighborhood rather than being wiped out by bright sunlit outdoors.
@@ -2552,8 +3029,9 @@ namespace lfs::slam {
                                     size_t best_m = bin_lo;
                                     float best_s = -1.0f;
                                     for (size_t q = bin_lo; q <= m; ++q) {
-                                        if (units[q].sharpness > best_s) {
-                                            best_s = units[q].sharpness;
+                                        const float q_score = units[q].sharpness * rs_calm_factor(q);
+                                        if (q_score > best_s) {
+                                            best_s = q_score;
                                             best_m = q;
                                         }
                                     }
@@ -2672,7 +3150,8 @@ namespace lfs::slam {
                     const size_t ui = sharp_unit_indices[i];
                     const auto& u = units[ui];
                     cams.push_back(u.spatial);
-                    const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
+                    const float norm_s =
+                        (std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f) * rs_calm_factor(ui);
                     const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
                     base_bonus.push_back(6.0f * norm_s + kf_bonus);
                     const float seed_score = norm_s + (u.is_keyframe ? 0.02f : 0.0f);
@@ -2827,11 +3306,12 @@ namespace lfs::slam {
                         const size_t lo = (b * sharp_count) / desired_budget;
                         const size_t hi = std::max(lo + 1, ((b + 1) * sharp_count) / desired_budget);
                         size_t best_idx = sharp_unit_indices[lo];
-                        float best_s = units[best_idx].sharpness;
+                        float best_s = units[best_idx].sharpness * rs_calm_factor(best_idx);
                         for (size_t k = lo + 1; k < hi && k < sharp_count; ++k) {
                             const size_t ui = sharp_unit_indices[k];
-                            if (units[ui].sharpness > best_s) {
-                                best_s = units[ui].sharpness;
+                            const float u_score = units[ui].sharpness * rs_calm_factor(ui);
+                            if (u_score > best_s) {
+                                best_s = u_score;
                                 best_idx = ui;
                             }
                         }
@@ -2848,8 +3328,8 @@ namespace lfs::slam {
             std::vector<size_t> sharp_order(sharp_count);
             std::iota(sharp_order.begin(), sharp_order.end(), size_t{0});
             std::stable_sort(sharp_order.begin(), sharp_order.end(), [&](size_t a, size_t b) {
-                const float sa = local_sharpness_ratio(sharp_unit_indices[a]);
-                const float sb = local_sharpness_ratio(sharp_unit_indices[b]);
+                const float sa = local_sharpness_ratio(sharp_unit_indices[a]) * rs_calm_factor(sharp_unit_indices[a]);
+                const float sb = local_sharpness_ratio(sharp_unit_indices[b]) * rs_calm_factor(sharp_unit_indices[b]);
                 return sa != sb ? (sa > sb) : (sharp_unit_indices[a] < sharp_unit_indices[b]);
             });
 
@@ -3393,6 +3873,10 @@ namespace lfs::slam {
             q.y /= q_norm;
             q.z /= q_norm;
 
+            const bool export_has_rs =
+                std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
+            if (export_has_rs)
+                key.shutter_cw_turns = sample_cw_turns;
             auto [it, inserted] = camera_ids.emplace(key, static_cast<uint32_t>(cameras.size() + 1));
             if (inserted) {
                 cameras.push_back(io::ColmapBinaryCameraRecord{it->second, key.model_id, key.width, key.height, key.params});
@@ -3416,6 +3900,7 @@ namespace lfs::slam {
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
+            attachRollingShutterMotion(img, *sample, R_disp_from_sens);
             attachValidMasks(img, *sample);
             images.push_back(std::move(img));
         }
@@ -3641,6 +4126,11 @@ namespace lfs::slam {
             throw std::runtime_error(std::format(
                 "Cannot export COLMAP dataset: only {} native image(s) materialized on disk (need at least 2)",
                 images.size()));
+
+        injectOsmoExifForExportedImages(
+            images,
+            [&](const size_t idx) { return images_dir / core::utf8_to_path(images[idx].name); },
+            stop);
 
         // Export standalone static per-camera masks (e.g. lens circle/rim, static paint, Stage 3
         // camera masks) into camera_masks/ so Training Parameters and CLI --camera-mask can use
@@ -4096,15 +4586,39 @@ namespace lfs::slam {
             }
         }
         throwIfExportCancelled(stop);
+        const bool has_rolling_shutter =
+            std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
+        if (has_rolling_shutter)
+            fillMissingRollingShutterKinematics(images);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
+        std::vector<RollingShutterViewRecord> rs_views;
+        if (has_rolling_shutter)
+            rs_views.reserve(images.size());
         for (auto& img : images) {
             placement.apply(img);
             image_records.push_back(sparseImageRecord(img, img.camera_id));
+            if (has_rolling_shutter) {
+                rs_views.push_back(RollingShutterViewRecord{
+                    .image_id = img.id,
+                    .camera_id = img.camera_id,
+                    .name = img.name,
+                    .qvec = img.qvec,
+                    .tvec = img.tvec,
+                    .omega_camera = img.omega_camera,
+                    .velocity_camera = img.velocity_camera,
+                    .has_omega_camera = img.has_omega_camera,
+                    .has_velocity_camera = img.has_velocity_camera,
+                    .omega_from_gyro = img.omega_from_gyro,
+                    .rotate_cw_turns = img.rotate_cw_turns,
+                });
+            }
         }
         placement.apply(exported_points);
         writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
                          exported_any_normals, exported_any_reflectivity, stop);
+        writeRollingShutterSidecar(sparse_dir, state.rolling_shutter_readout_s,
+                                   state.rolling_shutter_residual_reduction, cameras, rs_views, stop);
     }
 
     PrunedPointCloud prunePointCloudGeometryAware(
@@ -4363,9 +4877,15 @@ namespace lfs::slam {
             auto output = mask ? core::undistort_mask_area(input, params, input.stream())
                                : core::undistort_image(input, params, input.stream());
             throwIfExportCancelled(stop);
+            // Preserve any EXIF APP1 exposure tags across undistortion re-encoding.
+            const auto saved_exif = (!mask && isJpegExtension(path))
+                                        ? readExistingJpegExifApp1(path)
+                                        : std::vector<uint8_t>{};
             // Staged originals can be hard links. Publish the replacement as a new file.
             io::ScopedAtomicOutputFile staged(path, io::AtomicOutputTempName::PreserveExtension);
             core::save_image(staged.temp_path(), std::move(output));
+            if (!saved_exif.empty())
+                (void)osmo::inject_jpeg_exif_app1(staged.temp_path(), saved_exif);
             throwIfExportCancelled(stop);
             if (auto committed = staged.commit(); !committed)
                 throw std::runtime_error(committed.error().format());
@@ -4724,6 +5244,10 @@ namespace lfs::slam {
             q.y /= q_norm;
             q.z /= q_norm;
 
+            const bool handoff_has_rs =
+                std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
+            if (handoff_has_rs)
+                key.shutter_cw_turns = sample_cw_turns;
             auto [it, inserted] = camera_ids.emplace(key, static_cast<uint32_t>(cam_records.size() + 1));
             if (inserted)
                 cam_records.push_back(io::ColmapBinaryCameraRecord{it->second, key.model_id, key.width, key.height, key.params});
@@ -4743,6 +5267,7 @@ namespace lfs::slam {
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
+            attachRollingShutterMotion(img, *sample, R_disp_from_sens);
             attachValidMasks(img, *sample);
             images.push_back(std::move(img));
         }
@@ -4913,11 +5438,21 @@ namespace lfs::slam {
             report(DatasetExportPhase::Images, materialized, images.size());
         }
 
+        injectOsmoExifForExportedImages(
+            images,
+            [&](const size_t idx) { return resolved_image_paths[idx]; },
+            stop);
+
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
         out_cameras.reserve(images.size());
         std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
         std::vector<io::ColmapBinaryImageRecord> persistent_images;
+        std::vector<RollingShutterViewRecord> persistent_rs_views;
         std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
+        const bool has_rolling_shutter =
+            std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
+        if (has_rolling_shutter)
+            fillMissingRollingShutterKinematics(images);
         io::UndistortionCache undistortions;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
@@ -5245,6 +5780,27 @@ namespace lfs::slam {
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(output_camera_id));
             undistortions.adopt(*cam_obj);
+            if (has_rolling_shutter) {
+                const auto fraction = rollingShutterFraction(state.rolling_shutter_readout_s, img.rotate_cw_turns);
+                const auto shutter_type = rollingShutterTypeFromFraction(fraction);
+                if (shutter_type != core::ShutterType::GLOBAL) {
+                    const float span_s = static_cast<float>(std::abs(state.rolling_shutter_readout_s));
+                    const glm::dvec3 omega_c =
+                        (img.has_omega_camera && vectorFinite(img.omega_camera)) ? img.omega_camera : glm::dvec3(0.0);
+                    const glm::dvec3 vel_c =
+                        (img.has_velocity_camera && vectorFinite(img.velocity_camera)) ? img.velocity_camera
+                                                                                       : glm::dvec3(0.0);
+                    const std::array<float, 3> omega_cam{
+                        static_cast<float>(omega_c.x), static_cast<float>(omega_c.y), static_cast<float>(omega_c.z)};
+                    const std::array<float, 3> vel_cam{
+                        static_cast<float>(vel_c.x), static_cast<float>(vel_c.y), static_cast<float>(vel_c.z)};
+                    const std::array<float, 3> omega_dt{
+                        omega_cam[0] * span_s, omega_cam[1] * span_s, omega_cam[2] * span_s};
+                    const std::array<float, 3> vel_dt{
+                        vel_cam[0] * span_s, vel_cam[1] * span_s, vel_cam[2] * span_s};
+                    cam_obj->set_rolling_shutter(shutter_type, omega_dt, vel_dt, span_s, omega_cam, vel_cam);
+                }
+            }
             if (has_exported_static_camera_mask)
                 cam_obj->set_extra_mask_paths({static_cam_it->second.file});
             if (in_memory_mask.is_valid())
@@ -5259,6 +5815,21 @@ namespace lfs::slam {
                     persistent_cameras.push_back(io::make_colmap_binary_camera_record(*cam_obj, output_camera_id));
                 auto& record = persistent_images.emplace_back(sparseImageRecord(img, output_camera_id));
                 record.name = published_name;
+                if (has_rolling_shutter) {
+                    persistent_rs_views.push_back(RollingShutterViewRecord{
+                        .image_id = record.image_id,
+                        .camera_id = output_camera_id,
+                        .name = published_name,
+                        .qvec = img.qvec,
+                        .tvec = img.tvec,
+                        .omega_camera = img.omega_camera,
+                        .velocity_camera = img.velocity_camera,
+                        .has_omega_camera = img.has_omega_camera,
+                        .has_velocity_camera = img.has_velocity_camera,
+                        .omega_from_gyro = img.omega_from_gyro,
+                        .rotate_cw_turns = img.rotate_cw_turns,
+                    });
+                }
             }
             out_cameras.push_back(std::move(cam_obj));
             if (mask_written_now)
@@ -5523,8 +6094,12 @@ namespace lfs::slam {
             if (persist_dataset && !selected.empty()) {
                 for (size_t i = 0; i < selected.size(); ++i)
                     selected[i].id = static_cast<uint64_t>(i + 1);
-                writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
+                const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
+                writeSparseModel(sparse_dir, persistent_cameras, persistent_images,
                                  selected, true, any_normals, any_reflectivity, stop);
+                writeRollingShutterSidecar(sparse_dir, state.rolling_shutter_readout_s,
+                                           state.rolling_shutter_residual_reduction,
+                                           persistent_cameras, persistent_rs_views, stop);
             }
             throwIfExportCancelled(stop);
             const size_t m = selected.size();
@@ -5563,8 +6138,12 @@ namespace lfs::slam {
         }
 
         if (persist_dataset && result.point_count == 0) {
-            writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
+            const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
+            writeSparseModel(sparse_dir, persistent_cameras, persistent_images,
                              {}, true, false, false, stop);
+            writeRollingShutterSidecar(sparse_dir, state.rolling_shutter_readout_s,
+                                       state.rolling_shutter_residual_reduction,
+                                       persistent_cameras, persistent_rs_views, stop);
         }
 
         throwIfExportCancelled(stop);

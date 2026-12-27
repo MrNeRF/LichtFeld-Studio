@@ -14,8 +14,8 @@
 #include "core/native_fs.hpp"
 #include "core/normal_prior_rotation.hpp"
 #include "core/path_utils.hpp"
-#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "core/tensor/internal/tensor_ops.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -112,6 +112,85 @@ namespace lfs::core {
     }
 
     namespace {
+        [[nodiscard]] std::array<float, 16> mul4x4_row_major(const std::array<float, 16>& a,
+                                                             const std::array<float, 16>& b) noexcept {
+            std::array<float, 16> out{};
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    double sum = 0.0;
+                    for (int k = 0; k < 4; ++k)
+                        sum += static_cast<double>(a[r * 4 + k]) * static_cast<double>(b[k * 4 + c]);
+                    out[r * 4 + c] = static_cast<float>(sum);
+                }
+            }
+            return out;
+        }
+
+        [[nodiscard]] std::array<float, 16> invert_rigid_se3_row_major(const std::array<float, 16>& m) noexcept {
+            std::array<float, 16> inv{
+                m[0], m[4], m[8], 0.0f,
+                m[1], m[5], m[9], 0.0f,
+                m[2], m[6], m[10], 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f};
+            for (int r = 0; r < 3; ++r) {
+                const double tx = static_cast<double>(m[3]);
+                const double ty = static_cast<double>(m[7]);
+                const double tz = static_cast<double>(m[11]);
+                inv[r * 4 + 3] = static_cast<float>(-(static_cast<double>(inv[r * 4 + 0]) * tx +
+                                                      static_cast<double>(inv[r * 4 + 1]) * ty +
+                                                      static_cast<double>(inv[r * 4 + 2]) * tz));
+            }
+            return inv;
+        }
+
+        // Left-multiplier mapping mid-frame W2C to W2C at relative time `s` (s = -0.5 start, +0.5 end):
+        //   R(s) = exp(-[s * omega_dt]x) * R_mid
+        //   t(s) = exp(-[s * omega_dt]x) * (t_mid - s * vel_dt)
+        [[nodiscard]] std::array<float, 16> rolling_shutter_rel_matrix(
+            const std::array<float, 3>& omega_dt,
+            const std::array<float, 3>& vel_dt,
+            const double s) noexcept {
+            const double wx = -s * static_cast<double>(omega_dt[0]);
+            const double wy = -s * static_cast<double>(omega_dt[1]);
+            const double wz = -s * static_cast<double>(omega_dt[2]);
+            const double th2 = wx * wx + wy * wy + wz * wz;
+            double a = 1.0;
+            double b = 0.5;
+            if (th2 > 1e-12) {
+                const double th = std::sqrt(th2);
+                a = std::sin(th) / th;
+                b = (1.0 - std::cos(th)) / th2;
+            }
+            const double R[9] = {
+                1.0 + b * (wx * wx - th2),
+                b * wx * wy - a * wz,
+                b * wx * wz + a * wy,
+                b * wx * wy + a * wz,
+                1.0 + b * (wy * wy - th2),
+                b * wy * wz - a * wx,
+                b * wx * wz - a * wy,
+                b * wy * wz + a * wx,
+                1.0 + b * (wz * wz - th2),
+            };
+            const double dvx = -s * static_cast<double>(vel_dt[0]);
+            const double dvy = -s * static_cast<double>(vel_dt[1]);
+            const double dvz = -s * static_cast<double>(vel_dt[2]);
+            std::array<float, 16> m{
+                static_cast<float>(R[0]), static_cast<float>(R[1]), static_cast<float>(R[2]),
+                static_cast<float>(R[0] * dvx + R[1] * dvy + R[2] * dvz),
+                static_cast<float>(R[3]), static_cast<float>(R[4]), static_cast<float>(R[5]),
+                static_cast<float>(R[3] * dvx + R[4] * dvy + R[5] * dvz),
+                static_cast<float>(R[6]), static_cast<float>(R[7]), static_cast<float>(R[8]),
+                static_cast<float>(R[6] * dvx + R[7] * dvy + R[8] * dvz),
+                0.0f, 0.0f, 0.0f, 1.0f};
+            return m;
+        }
+
+        template <size_t N>
+        [[nodiscard]] bool all_finite(const std::array<float, N>& values) noexcept {
+            return std::ranges::all_of(values, [](const float v) { return std::isfinite(v); });
+        }
+
         [[nodiscard]] std::pair<int, int> compute_resized_source_dimensions(
             const Camera::SourceState& source, const int resize_factor, const int max_width,
             int* const source_width, int* const source_height) {
@@ -341,6 +420,11 @@ namespace lfs::core {
           _source_image_height(other._source_image_height),
           _world_view_transform(std::move(other._world_view_transform)),
           _cam_position(std::move(other._cam_position)),
+          _rolling_shutter(other._rolling_shutter),
+          _rs_start_rel(std::move(other._rs_start_rel)),
+          _rs_end_rel(std::move(other._rs_end_rel)),
+          _world_view_transform_start(std::move(other._world_view_transform_start)),
+          _world_view_transform_end(std::move(other._world_view_transform_end)),
           _cached_mask(std::move(other._cached_mask)),
           _mask_loaded(other._mask_loaded),
           _cached_mask_resize_factor(other._cached_mask_resize_factor),
@@ -372,6 +456,7 @@ namespace lfs::core {
             other._stream = nullptr;
         }
         other._mask_loaded = false;
+        other._rolling_shutter = {};
         other._depth_cache.clear();
         other._normal_cache.clear();
         other._undistort_precomputed = false;
@@ -429,6 +514,11 @@ namespace lfs::core {
             _source_image_height = other._source_image_height;
             _world_view_transform = std::move(other._world_view_transform);
             _cam_position = std::move(other._cam_position);
+            _rolling_shutter = other._rolling_shutter;
+            _rs_start_rel = std::move(other._rs_start_rel);
+            _rs_end_rel = std::move(other._rs_end_rel);
+            _world_view_transform_start = std::move(other._world_view_transform_start);
+            _world_view_transform_end = std::move(other._world_view_transform_end);
             _cached_mask = std::move(other._cached_mask);
             _mask_loaded = other._mask_loaded;
             _cached_mask_resize_factor = other._cached_mask_resize_factor;
@@ -458,6 +548,7 @@ namespace lfs::core {
             _sfm_observation_count = other._sfm_observation_count;
 
             other._mask_loaded = false;
+            other._rolling_shutter = {};
             other._depth_cache.clear();
             other._normal_cache.clear();
             other._undistort_precomputed = false;
@@ -521,6 +612,144 @@ namespace lfs::core {
             _undistort_params = other._undistort_params;
         }
         _stream = nullptr;
+        if (other.has_rolling_shutter()) {
+            _rolling_shutter = other._rolling_shutter;
+            if (_world_view_transform.is_valid() && _world_view_transform.numel() == 16) {
+                const auto mid_vec = _world_view_transform.cpu().contiguous().to_vector();
+                std::array<float, 16> mid_w2c{};
+                std::copy_n(mid_vec.begin(), 16, mid_w2c.begin());
+                sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+            }
+        }
+    }
+
+    void Camera::initialize_cuda_tensors() {
+        if (!_world_view_transform.is_valid() || !_cam_position.is_valid()) {
+            Tensor R_cpu;
+            Tensor T_cpu;
+            {
+                const std::lock_guard lock(_prior_mutex);
+                R_cpu = _R.cpu().contiguous();
+                T_cpu = _T.cpu().contiguous();
+            }
+            _world_view_transform = world_to_view(R_cpu, T_cpu);
+            auto R_T = R_cpu.transpose(0, 1);
+            auto cam_pos = R_T.matmul(T_cpu.unsqueeze(1)).squeeze(1).neg();
+            _cam_position = cam_pos.to(Device::CUDA).contiguous();
+        }
+        if (has_rolling_shutter() &&
+            (!_rs_start_rel.is_valid() || !_rs_end_rel.is_valid() ||
+             !_world_view_transform_start.is_valid() || !_world_view_transform_end.is_valid())) {
+            const auto mid_vec = _world_view_transform.cpu().contiguous().to_vector();
+            if (mid_vec.size() == 16) {
+                std::array<float, 16> mid_w2c{};
+                std::copy_n(mid_vec.begin(), 16, mid_w2c.begin());
+                sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+            }
+        }
+    }
+
+    void Camera::sync_rolling_shutter_transforms_from_host(
+        const std::array<float, 16>& mid_w2c, cudaStream_t stream, const bool sync_stream) {
+        if (!has_rolling_shutter())
+            return;
+        if (!_rs_start_rel.is_valid() || _rs_start_rel.numel() != 16) {
+            _rs_start_rel = Tensor::from_vector(
+                std::vector<float>(_rolling_shutter.start_rel.begin(), _rolling_shutter.start_rel.end()),
+                {4, 4}, Device::CUDA);
+        } else {
+            LFS_CUDA_TRY(cudaMemcpyAsync(_rs_start_rel.ptr<float>(), _rolling_shutter.start_rel.data(),
+                                         16 * sizeof(float), cudaMemcpyHostToDevice, stream),
+                         stream, "camera rolling-shutter start_rel upload");
+        }
+        if (!_rs_end_rel.is_valid() || _rs_end_rel.numel() != 16) {
+            _rs_end_rel = Tensor::from_vector(
+                std::vector<float>(_rolling_shutter.end_rel.begin(), _rolling_shutter.end_rel.end()),
+                {4, 4}, Device::CUDA);
+        } else {
+            LFS_CUDA_TRY(cudaMemcpyAsync(_rs_end_rel.ptr<float>(), _rolling_shutter.end_rel.data(),
+                                         16 * sizeof(float), cudaMemcpyHostToDevice, stream),
+                         stream, "camera rolling-shutter end_rel upload");
+        }
+        const auto start_w2c = mul4x4_row_major(_rolling_shutter.start_rel, mid_w2c);
+        const auto end_w2c = mul4x4_row_major(_rolling_shutter.end_rel, mid_w2c);
+        if (!_world_view_transform_start.is_valid() || _world_view_transform_start.numel() != 16) {
+            _world_view_transform_start = Tensor::empty({1, 4, 4}, Device::CUDA, DataType::Float32);
+        }
+        if (!_world_view_transform_end.is_valid() || _world_view_transform_end.numel() != 16) {
+            _world_view_transform_end = Tensor::empty({1, 4, 4}, Device::CUDA, DataType::Float32);
+        }
+        LFS_CUDA_TRY(cudaMemcpyAsync(_world_view_transform_start.ptr<float>(), start_w2c.data(),
+                                     16 * sizeof(float), cudaMemcpyHostToDevice, stream),
+                     stream, "camera rolling-shutter start pose upload");
+        LFS_CUDA_TRY(cudaMemcpyAsync(_world_view_transform_end.ptr<float>(), end_w2c.data(),
+                                     16 * sizeof(float), cudaMemcpyHostToDevice, stream),
+                     stream, "camera rolling-shutter end pose upload");
+        if (sync_stream) {
+            LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "camera rolling-shutter upload sync");
+        }
+    }
+
+    void Camera::set_rolling_shutter(const ShutterType type,
+                                     const std::array<float, 3> omega_dt,
+                                     const std::array<float, 3> vel_dt,
+                                     const float readout_seconds,
+                                     const std::array<float, 3> omega_camera,
+                                     const std::array<float, 3> velocity_camera) {
+        if (type == ShutterType::GLOBAL || !all_finite(omega_dt) || !all_finite(vel_dt) ||
+            !std::isfinite(readout_seconds) || !all_finite(omega_camera) || !all_finite(velocity_camera)) {
+            clear_rolling_shutter();
+            return;
+        }
+        _rolling_shutter.type = type;
+        _rolling_shutter.readout_seconds = readout_seconds;
+        _rolling_shutter.omega_camera = omega_camera;
+        _rolling_shutter.velocity_camera = velocity_camera;
+        _rolling_shutter.start_rel = rolling_shutter_rel_matrix(omega_dt, vel_dt, -0.5);
+        _rolling_shutter.end_rel = rolling_shutter_rel_matrix(omega_dt, vel_dt, 0.5);
+        if (_world_view_transform.is_valid() && _world_view_transform.numel() == 16) {
+            const auto mid_vec = _world_view_transform.cpu().contiguous().to_vector();
+            std::array<float, 16> mid_w2c{};
+            std::copy_n(mid_vec.begin(), 16, mid_w2c.begin());
+            sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+        }
+    }
+
+    void Camera::set_rolling_shutter_poses(const ShutterType type,
+                                           const std::array<float, 16>& w2c_start,
+                                           const std::array<float, 16>& w2c_end,
+                                           const float readout_seconds,
+                                           const std::array<float, 3> omega_camera,
+                                           const std::array<float, 3> velocity_camera) {
+        if (type == ShutterType::GLOBAL || !all_finite(w2c_start) || !all_finite(w2c_end) ||
+            !std::isfinite(readout_seconds) || !all_finite(omega_camera) || !all_finite(velocity_camera) ||
+            !_world_view_transform.is_valid() || _world_view_transform.numel() != 16) {
+            clear_rolling_shutter();
+            return;
+        }
+        const auto mid_vec = _world_view_transform.cpu().contiguous().to_vector();
+        std::array<float, 16> mid_w2c{};
+        std::copy_n(mid_vec.begin(), 16, mid_w2c.begin());
+        if (!all_finite(mid_w2c)) {
+            clear_rolling_shutter();
+            return;
+        }
+        const auto inv_mid = invert_rigid_se3_row_major(mid_w2c);
+        _rolling_shutter.type = type;
+        _rolling_shutter.readout_seconds = readout_seconds;
+        _rolling_shutter.omega_camera = omega_camera;
+        _rolling_shutter.velocity_camera = velocity_camera;
+        _rolling_shutter.start_rel = mul4x4_row_major(w2c_start, inv_mid);
+        _rolling_shutter.end_rel = mul4x4_row_major(w2c_end, inv_mid);
+        sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+    }
+
+    void Camera::clear_rolling_shutter() {
+        _rolling_shutter = {};
+        _rs_start_rel = {};
+        _rs_end_rel = {};
+        _world_view_transform_start = {};
+        _world_view_transform_end = {};
     }
     Tensor Camera::K() const {
         // Create [1, 3, 3] zero matrix on same device as world_view_transform
@@ -1754,6 +1983,14 @@ namespace lfs::core {
             _T = std::move(next_T);
             _world_view_transform = world_to_view(_R, _T);
         }
+        if (has_rolling_shutter()) {
+            const std::array<float, 16> mid_w2c{
+                R_acc(0, 0), R_acc(0, 1), R_acc(0, 2), T_new[0],
+                R_acc(1, 0), R_acc(1, 1), R_acc(1, 2), T_new[1],
+                R_acc(2, 0), R_acc(2, 1), R_acc(2, 2), T_new[2],
+                0.0f, 0.0f, 0.0f, 1.0f};
+            sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+        }
         _cam_position = _cam_position + trans.to(Device::CUDA).contiguous();
         if (_sfm_observation_source)
             set_sfm_observations(sfm_observations());
@@ -1789,6 +2026,9 @@ namespace lfs::core {
         LFS_CUDA_TRY(cudaMemcpyAsync(_cam_position.ptr<float>(), shared_centre, sizeof(centre),
                                      cudaMemcpyHostToDevice, stream),
                      stream, "camera position upload");
+        if (has_rolling_shutter()) {
+            sync_rolling_shutter_transforms_from_host(w2c, stream, false);
+        }
         LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "camera pose upload sync");
         {
             const std::lock_guard lock(_prior_mutex);
@@ -1805,6 +2045,13 @@ namespace lfs::core {
         LFS_CUDA_TRY(cudaMemcpyAsync(_cam_position.ptr<float>(), cam_position, 3 * sizeof(float),
                                      cudaMemcpyDeviceToDevice, stream),
                      stream, "camera device position");
+        if (has_rolling_shutter() && _rs_start_rel.is_valid() && _rs_end_rel.is_valid() &&
+            _world_view_transform_start.is_valid() && _world_view_transform_end.is_valid()) {
+            tensor_ops::launch_sgemm(_rs_start_rel.ptr<float>(), w2c,
+                                     _world_view_transform_start.ptr<float>(), 4, 4, 4, stream);
+            tensor_ops::launch_sgemm(_rs_end_rel.ptr<float>(), w2c,
+                                     _world_view_transform_end.ptr<float>(), 4, 4, 4, stream);
+        }
     }
 
     bool Camera::has_distortion() const noexcept {

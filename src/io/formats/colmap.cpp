@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -3127,6 +3128,376 @@ namespace lfs::io {
         return calibration.camera_model_type != lfs::core::CameraModelType::PINHOLE;
     }
 
+    struct RollingShutterSidecarCamera {
+        lfs::core::ShutterType shutter_type = lfs::core::ShutterType::GLOBAL;
+        float readout_seconds = 0.0f;
+        float motion_span = 0.0f; // multiplier mapping (omega_camera, velocity_camera) to full-readout delta
+    };
+
+    struct RollingShutterSidecarView {
+        std::optional<uint32_t> image_id;
+        std::string name;
+        std::optional<uint32_t> camera_id;
+        std::optional<lfs::core::ShutterType> shutter_type;
+        std::optional<float> readout_seconds;
+        bool has_motion = false;
+        std::array<float, 3> omega_camera{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> velocity_camera{0.0f, 0.0f, 0.0f};
+        bool has_poses = false;
+        std::array<float, 16> w2c_start{};
+        std::array<float, 16> w2c_end{};
+    };
+
+    struct RollingShutterSidecar {
+        lfs::core::ShutterType default_shutter_type = lfs::core::ShutterType::GLOBAL;
+        float default_readout_seconds = 0.0f;
+        std::unordered_map<uint32_t, RollingShutterSidecarCamera> cameras;
+        std::unordered_map<uint32_t, size_t> view_by_image_id;
+        std::unordered_map<std::string, size_t> view_by_name;
+        std::vector<RollingShutterSidecarView> views;
+    };
+
+    static std::optional<lfs::core::ShutterType> parse_shutter_type_string(const std::string_view value) {
+        if (value == "GLOBAL")
+            return lfs::core::ShutterType::GLOBAL;
+        if (value == "ROLLING_TOP_TO_BOTTOM")
+            return lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM;
+        if (value == "ROLLING_LEFT_TO_RIGHT")
+            return lfs::core::ShutterType::ROLLING_LEFT_TO_RIGHT;
+        if (value == "ROLLING_BOTTOM_TO_TOP")
+            return lfs::core::ShutterType::ROLLING_BOTTOM_TO_TOP;
+        if (value == "ROLLING_RIGHT_TO_LEFT")
+            return lfs::core::ShutterType::ROLLING_RIGHT_TO_LEFT;
+        return std::nullopt;
+    }
+
+    static lfs::core::ShutterType infer_shutter_type_from_pair(const double fx, const double fy) {
+        if (fx == 0.0 && fy == 0.0)
+            return lfs::core::ShutterType::GLOBAL;
+        if (std::abs(fy) >= std::abs(fx))
+            return fy >= 0.0 ? lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM
+                             : lfs::core::ShutterType::ROLLING_BOTTOM_TO_TOP;
+        return fx >= 0.0 ? lfs::core::ShutterType::ROLLING_LEFT_TO_RIGHT
+                         : lfs::core::ShutterType::ROLLING_RIGHT_TO_LEFT;
+    }
+
+    template <size_t N>
+    static bool parse_json_float_array(const nlohmann::json& j, std::array<float, N>& out) {
+        if (!j.is_array() || j.size() != N)
+            return false;
+        for (size_t i = 0; i < N; ++i) {
+            if (!j[i].is_number())
+                return false;
+            const double v = j[i].get<double>();
+            if (!std::isfinite(v))
+                return false;
+            out[i] = static_cast<float>(v);
+        }
+        return true;
+    }
+
+    static bool parse_json_colmap_pose(const nlohmann::json& j, std::array<float, 16>& w2c_out) {
+        if (!j.is_object() || !j.contains("qvec") || !j.contains("tvec"))
+            return false;
+        std::array<float, 4> q{};
+        std::array<float, 3> t{};
+        if (!parse_json_float_array(j["qvec"], q) || !parse_json_float_array(j["tvec"], t))
+            return false;
+        const double qnorm = std::sqrt(double(q[0]) * q[0] + double(q[1]) * q[1] +
+                                       double(q[2]) * q[2] + double(q[3]) * q[3]);
+        if (!(qnorm > 1e-8) || !std::isfinite(qnorm))
+            return false;
+        const double qw = q[0] / qnorm;
+        const double qx = q[1] / qnorm;
+        const double qy = q[2] / qnorm;
+        const double qz = q[3] / qnorm;
+        w2c_out = {
+            static_cast<float>(1.0 - 2.0 * (qy * qy + qz * qz)),
+            static_cast<float>(2.0 * (qx * qy - qw * qz)),
+            static_cast<float>(2.0 * (qx * qz + qw * qy)),
+            t[0],
+            static_cast<float>(2.0 * (qx * qy + qw * qz)),
+            static_cast<float>(1.0 - 2.0 * (qx * qx + qz * qz)),
+            static_cast<float>(2.0 * (qy * qz - qw * qx)),
+            t[1],
+            static_cast<float>(2.0 * (qx * qz - qw * qy)),
+            static_cast<float>(2.0 * (qy * qz + qw * qx)),
+            static_cast<float>(1.0 - 2.0 * (qx * qx + qy * qy)),
+            t[2],
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+        };
+        return true;
+    }
+
+    static bool parse_readout_field(const nlohmann::json& value, float& seconds_out,
+                                    std::optional<lfs::core::ShutterType>& inferred_type) {
+        if (value.is_number()) {
+            const double s = value.get<double>();
+            if (!std::isfinite(s))
+                return false;
+            seconds_out = static_cast<float>(std::abs(s));
+            if (s != 0.0 && !inferred_type)
+                inferred_type = infer_shutter_type_from_pair(0.0, s);
+            return true;
+        }
+        if (value.is_array() && value.size() == 2 && value[0].is_number() && value[1].is_number()) {
+            const double rx = value[0].get<double>();
+            const double ry = value[1].get<double>();
+            if (!std::isfinite(rx) || !std::isfinite(ry))
+                return false;
+            seconds_out = static_cast<float>(std::max(std::abs(rx), std::abs(ry)));
+            if (!inferred_type)
+                inferred_type = infer_shutter_type_from_pair(rx, ry);
+            return true;
+        }
+        return false;
+    }
+
+    static std::optional<RollingShutterSidecar> load_rolling_shutter_sidecar(const fs::path& sparse_dir) {
+        if (sparse_dir.empty())
+            return std::nullopt;
+        const fs::path path = sparse_dir / "rolling-shutter.json";
+        if (!lfs::core::native_fs::exists(path))
+            return std::nullopt;
+
+        std::ifstream file;
+        if (!lfs::core::open_file_for_read(path, std::ios::binary, file)) {
+            LOG_WARN("Ignoring unreadable rolling-shutter sidecar '{}'", lfs::core::path_to_utf8(path));
+            return std::nullopt;
+        }
+        const nlohmann::json doc = nlohmann::json::parse(file, nullptr, /*allow_exceptions=*/false);
+        if (doc.is_discarded() || !doc.is_object()) {
+            LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid JSON object",
+                     lfs::core::path_to_utf8(path));
+            return std::nullopt;
+        }
+        if (!doc.contains("version") || !doc["version"].is_number_integer() || doc["version"].get<int>() != 1) {
+            LOG_WARN("Ignoring rolling-shutter sidecar '{}': expected version == 1",
+                     lfs::core::path_to_utf8(path));
+            return std::nullopt;
+        }
+        if (!doc.contains("views") || !doc["views"].is_array()) {
+            LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': missing 'views' array",
+                     lfs::core::path_to_utf8(path));
+            return std::nullopt;
+        }
+
+        RollingShutterSidecar sidecar;
+        std::optional<lfs::core::ShutterType> top_inferred;
+        if (doc.contains("shutter_type")) {
+            if (!doc["shutter_type"].is_string()) {
+                LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid top-level shutter_type",
+                         lfs::core::path_to_utf8(path));
+                return std::nullopt;
+            }
+            const auto parsed = parse_shutter_type_string(doc["shutter_type"].get<std::string>());
+            if (!parsed) {
+                LOG_WARN("Ignoring rolling-shutter sidecar '{}': unsupported shutter_type '{}'",
+                         lfs::core::path_to_utf8(path), doc["shutter_type"].get<std::string>());
+                return std::nullopt;
+            }
+            sidecar.default_shutter_type = *parsed;
+        }
+        if (doc.contains("readout_seconds") && !doc["readout_seconds"].is_null()) {
+            if (!parse_readout_field(doc["readout_seconds"], sidecar.default_readout_seconds, top_inferred)) {
+                LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid top-level readout_seconds",
+                         lfs::core::path_to_utf8(path));
+                return std::nullopt;
+            }
+            if (sidecar.default_shutter_type == lfs::core::ShutterType::GLOBAL && top_inferred)
+                sidecar.default_shutter_type = *top_inferred;
+        }
+
+        if (doc.contains("cameras")) {
+            if (!doc["cameras"].is_array()) {
+                LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': 'cameras' must be an array",
+                         lfs::core::path_to_utf8(path));
+                return std::nullopt;
+            }
+            for (const auto& cam_j : doc["cameras"]) {
+                if (!cam_j.is_object() || !cam_j.contains("camera_id") || !cam_j["camera_id"].is_number_integer()) {
+                    LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid camera entry",
+                             lfs::core::path_to_utf8(path));
+                    return std::nullopt;
+                }
+                const int64_t raw_cid = cam_j["camera_id"].get<int64_t>();
+                if (raw_cid < 0 || raw_cid > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+                    continue;
+                RollingShutterSidecarCamera cam_rs;
+                cam_rs.shutter_type = sidecar.default_shutter_type;
+                cam_rs.readout_seconds = sidecar.default_readout_seconds;
+                std::optional<lfs::core::ShutterType> explicit_type;
+                std::optional<lfs::core::ShutterType> inferred_type;
+                if (cam_j.contains("shutter_type") && cam_j["shutter_type"].is_string()) {
+                    explicit_type = parse_shutter_type_string(cam_j["shutter_type"].get<std::string>());
+                    if (!explicit_type) {
+                        LOG_WARN("Ignoring rolling-shutter sidecar '{}': unsupported camera shutter_type '{}'",
+                                 lfs::core::path_to_utf8(path), cam_j["shutter_type"].get<std::string>());
+                        return std::nullopt;
+                    }
+                    cam_rs.shutter_type = *explicit_type;
+                }
+                if (cam_j.contains("fraction_frame_step") && cam_j["fraction_frame_step"].is_array() &&
+                    cam_j["fraction_frame_step"].size() == 2 &&
+                    cam_j["fraction_frame_step"][0].is_number() && cam_j["fraction_frame_step"][1].is_number()) {
+                    const double fx = cam_j["fraction_frame_step"][0].get<double>();
+                    const double fy = cam_j["fraction_frame_step"][1].get<double>();
+                    if (std::isfinite(fx) && std::isfinite(fy)) {
+                        cam_rs.motion_span = static_cast<float>(std::max(std::abs(fx), std::abs(fy)));
+                        inferred_type = infer_shutter_type_from_pair(fx, fy);
+                    }
+                }
+                if (cam_j.contains("readout_seconds") && !cam_j["readout_seconds"].is_null()) {
+                    if (!parse_readout_field(cam_j["readout_seconds"], cam_rs.readout_seconds, inferred_type)) {
+                        LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid camera readout_seconds",
+                                 lfs::core::path_to_utf8(path));
+                        return std::nullopt;
+                    }
+                }
+                if (!explicit_type && inferred_type)
+                    cam_rs.shutter_type = *inferred_type;
+                const bool motion_in_seconds =
+                    cam_j.contains("motion_time_unit") && cam_j["motion_time_unit"].is_string() &&
+                    cam_j["motion_time_unit"].get<std::string>() == "second";
+                if ((motion_in_seconds && cam_rs.readout_seconds > 0.0f) || cam_rs.motion_span <= 0.0f)
+                    cam_rs.motion_span = cam_rs.readout_seconds;
+                sidecar.cameras[static_cast<uint32_t>(raw_cid)] = cam_rs;
+            }
+        }
+
+        sidecar.views.reserve(doc["views"].size());
+        for (const auto& view_j : doc["views"]) {
+            if (!view_j.is_object()) {
+                LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': view entry is not an object",
+                         lfs::core::path_to_utf8(path));
+                return std::nullopt;
+            }
+            RollingShutterSidecarView v;
+            if (view_j.contains("image_id") && view_j["image_id"].is_number_integer()) {
+                const int64_t raw_id = view_j["image_id"].get<int64_t>();
+                if (raw_id >= 0 && raw_id <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+                    v.image_id = static_cast<uint32_t>(raw_id);
+            }
+            if (view_j.contains("name") && view_j["name"].is_string()) {
+                v.name = view_j["name"].get<std::string>();
+            }
+            if (!v.image_id && v.name.empty())
+                continue;
+            if (view_j.contains("camera_id") && view_j["camera_id"].is_number_integer()) {
+                const int64_t raw_cid = view_j["camera_id"].get<int64_t>();
+                if (raw_cid >= 0 && raw_cid <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+                    v.camera_id = static_cast<uint32_t>(raw_cid);
+            }
+            if (view_j.contains("shutter_type") && view_j["shutter_type"].is_string()) {
+                v.shutter_type = parse_shutter_type_string(view_j["shutter_type"].get<std::string>());
+                if (!v.shutter_type) {
+                    LOG_WARN("Ignoring rolling-shutter sidecar '{}': unsupported view shutter_type '{}'",
+                             lfs::core::path_to_utf8(path), view_j["shutter_type"].get<std::string>());
+                    return std::nullopt;
+                }
+            }
+            if (view_j.contains("readout_seconds") && !view_j["readout_seconds"].is_null()) {
+                float sec = 0.0f;
+                std::optional<lfs::core::ShutterType> inf;
+                if (!parse_readout_field(view_j["readout_seconds"], sec, inf)) {
+                    LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid view readout_seconds",
+                             lfs::core::path_to_utf8(path));
+                    return std::nullopt;
+                }
+                v.readout_seconds = sec;
+                if (!v.shutter_type && inf)
+                    v.shutter_type = inf;
+            }
+            const bool has_omega = view_j.contains("omega_camera") && parse_json_float_array(view_j["omega_camera"], v.omega_camera);
+            const bool has_vel = view_j.contains("velocity_camera") && parse_json_float_array(view_j["velocity_camera"], v.velocity_camera);
+            v.has_motion = has_omega || has_vel;
+            if (view_j.contains("pose_start") && view_j.contains("pose_end")) {
+                if (!parse_json_colmap_pose(view_j["pose_start"], v.w2c_start) ||
+                    !parse_json_colmap_pose(view_j["pose_end"], v.w2c_end)) {
+                    LOG_WARN("Ignoring malformed rolling-shutter sidecar '{}': invalid pose_start/pose_end",
+                             lfs::core::path_to_utf8(path));
+                    return std::nullopt;
+                }
+                v.has_poses = true;
+            }
+            if (!v.has_poses && !v.has_motion)
+                continue;
+            const size_t idx = sidecar.views.size();
+            if (v.image_id)
+                sidecar.view_by_image_id.emplace(*v.image_id, idx);
+            if (!v.name.empty())
+                sidecar.view_by_name.emplace(v.name, idx);
+            sidecar.views.push_back(std::move(v));
+        }
+
+        if (sidecar.views.empty())
+            return std::nullopt;
+        return sidecar;
+    }
+
+    static bool apply_rolling_shutter_sidecar_to_camera(Camera& camera,
+                                                        const ImageData& img,
+                                                        const RollingShutterSidecar& sidecar) {
+        const RollingShutterSidecarView* view = nullptr;
+        if (const auto it = sidecar.view_by_image_id.find(img.image_id); it != sidecar.view_by_image_id.end()) {
+            const auto& candidate = sidecar.views[it->second];
+            if (candidate.name.empty() || candidate.name == img.name)
+                view = &candidate;
+        }
+        if (!view) {
+            if (const auto it = sidecar.view_by_name.find(img.name); it != sidecar.view_by_name.end())
+                view = &sidecar.views[it->second];
+        }
+        if (!view)
+            return false;
+
+        lfs::core::ShutterType shutter_type = sidecar.default_shutter_type;
+        float readout_seconds = sidecar.default_readout_seconds;
+        float motion_span = sidecar.default_readout_seconds;
+        const uint32_t cam_id = view->camera_id.value_or(img.camera_id);
+        if (const auto cit = sidecar.cameras.find(cam_id); cit != sidecar.cameras.end()) {
+            shutter_type = cit->second.shutter_type;
+            readout_seconds = cit->second.readout_seconds;
+            motion_span = cit->second.motion_span;
+        }
+        if (view->shutter_type)
+            shutter_type = *view->shutter_type;
+        if (view->readout_seconds) {
+            readout_seconds = *view->readout_seconds;
+            if (motion_span <= 0.0f)
+                motion_span = readout_seconds;
+        }
+        if (shutter_type == lfs::core::ShutterType::GLOBAL)
+            return false;
+
+        if (view->has_poses) {
+            camera.set_rolling_shutter_poses(
+                shutter_type, view->w2c_start, view->w2c_end,
+                readout_seconds, view->omega_camera, view->velocity_camera);
+            return camera.has_rolling_shutter();
+        }
+        if (view->has_motion && motion_span > 0.0f) {
+            const std::array<float, 3> omega_dt{
+                view->omega_camera[0] * motion_span,
+                view->omega_camera[1] * motion_span,
+                view->omega_camera[2] * motion_span,
+            };
+            const std::array<float, 3> vel_dt{
+                view->velocity_camera[0] * motion_span,
+                view->velocity_camera[1] * motion_span,
+                view->velocity_camera[2] * motion_span,
+            };
+            camera.set_rolling_shutter(
+                shutter_type, omega_dt, vel_dt,
+                readout_seconds, view->omega_camera, view->velocity_camera);
+            return camera.has_rolling_shutter();
+        }
+        return false;
+    }
+
     // -----------------------------------------------------------------------------
     //  Assemble cameras with dimension verification
     // -----------------------------------------------------------------------------
@@ -3137,7 +3508,8 @@ namespace lfs::io {
                             const std::string& images_folder,
                             const LoadOptions& options = {},
                             ColmapDatasetCaches caches = {},
-                            const ColmapPointPositions& points_xyz = {}) {
+                            const ColmapPointPositions& points_xyz = {},
+                            const RollingShutterSidecar* rolling_shutter = nullptr) {
 
         LOG_TIMER_TRACE("Assemble COLMAP cameras");
         LOG_TIMER_DEBUG("COLMAP assemble: cameras");
@@ -3548,6 +3920,8 @@ namespace lfs::io {
                     normal_path);
                 if (img.capture_seconds)
                     camera->set_capture_seconds(*img.capture_seconds);
+                if (rolling_shutter)
+                    (void)apply_rolling_shutter_sidecar_to_camera(*camera, img, *rolling_shutter);
                 // The probed prior sizes decide whether the priors travel at their own size, and size the loader's slots.
                 camera->set_prior_sizes({output.depth_sizes[0], output.depth_sizes[1]},
                                         {output.normal_sizes[0], output.normal_sizes[1]});
@@ -5317,10 +5691,22 @@ namespace lfs::io {
                     point_records->warnings.push_back(std::move(*diagnostic));
                 }
             }
+            const auto rolling_shutter = load_rolling_shutter_sidecar(cams_file.parent_path());
             auto assembled = assemble_colmap_cameras(
-                base, cam_map, images, images_folder, options, std::move(*validation), points_xyz);
+                base, cam_map, images, images_folder, options, std::move(*validation), points_xyz,
+                rolling_shutter ? &*rolling_shutter : nullptr);
             if (!assembled) {
                 return std::unexpected(assembled.error());
+            }
+            if (rolling_shutter) {
+                const auto& loaded_cams = std::get<0>(assembled->value);
+                const size_t attached = static_cast<size_t>(std::ranges::count_if(
+                    loaded_cams, [](const auto& cam) { return cam && cam->has_rolling_shutter(); }));
+                if (attached > 0) {
+                    LOG_INFO("Loaded rolling-shutter sidecar '{}' ({}/{} view(s) attached)",
+                             lfs::core::path_to_utf8(cams_file.parent_path() / "rolling-shutter.json"),
+                             attached, loaded_cams.size());
+                }
             }
             auto outcome = std::move(*assembled);
             if (auto diagnostic = camera_tally.to_diagnostic(lfs::ErrorCode::DataLoss, "camera(s)")) {
@@ -5438,10 +5824,22 @@ namespace lfs::io {
                 return std::unexpected(validation.error());
             }
             auto points_xyz = load_colmap_point_positions_if_needed(base, images, options);
+            const auto rolling_shutter = load_rolling_shutter_sidecar(cams_file.parent_path());
             auto assembled = assemble_colmap_cameras(
-                base, cam_map, images, images_folder, options, std::move(*validation), points_xyz);
+                base, cam_map, images, images_folder, options, std::move(*validation), points_xyz,
+                rolling_shutter ? &*rolling_shutter : nullptr);
             if (!assembled) {
                 return std::unexpected(assembled.error());
+            }
+            if (rolling_shutter) {
+                const auto& loaded_cams = std::get<0>(assembled->value);
+                const size_t attached = static_cast<size_t>(std::ranges::count_if(
+                    loaded_cams, [](const auto& cam) { return cam && cam->has_rolling_shutter(); }));
+                if (attached > 0) {
+                    LOG_INFO("Loaded rolling-shutter sidecar '{}' ({}/{} view(s) attached)",
+                             lfs::core::path_to_utf8(cams_file.parent_path() / "rolling-shutter.json"),
+                             attached, loaded_cams.size());
+                }
             }
             auto outcome = std::move(*assembled);
             if (auto diagnostic = camera_tally.to_diagnostic(lfs::ErrorCode::DataLoss, "camera(s)")) {
@@ -5493,6 +5891,8 @@ namespace lfs::io {
             }
 
             LOG_INFO("Read {} cameras and {} images from COLMAP", cam_map.size(), images.size());
+            const auto rolling_shutter = load_rolling_shutter_sidecar(sparse_path);
+            size_t rs_attached = 0;
 
             if (first_uid < 0 || images.size() > static_cast<size_t>(std::numeric_limits<int>::max() - first_uid))
                 throw std::overflow_error("COLMAP camera uids would exceed the int range");
@@ -5696,7 +6096,10 @@ namespace lfs::io {
                     fs::path{}, // Empty mask path
                     cam_data.width,
                     cam_data.height,
-                    first_uid + static_cast<int>(cameras.size()));
+                    first_uid + static_cast<int>(cameras.size()),
+                    static_cast<int>(img.camera_id));
+                if (rolling_shutter && apply_rolling_shutter_sidecar_to_camera(*camera, img, *rolling_shutter))
+                    ++rs_attached;
                 undistortions.adopt(*camera);
 
                 cameras.push_back(std::move(camera));
@@ -5722,6 +6125,11 @@ namespace lfs::io {
             if (skipped != 0) {
                 LOG_WARN("COLMAP: skipped {} camera/image/point2D record(s) during read_colmap_cameras_only",
                          skipped);
+            }
+            if (rs_attached > 0) {
+                LOG_INFO("Loaded rolling-shutter sidecar '{}' ({}/{} view(s) attached)",
+                         lfs::core::path_to_utf8(sparse_path / "rolling-shutter.json"),
+                         rs_attached, cameras.size());
             }
             LOG_INFO("Loaded {} cameras (no images required)", cameras.size());
 

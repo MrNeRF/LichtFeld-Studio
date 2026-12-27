@@ -5929,3 +5929,86 @@ TEST_F(GsplatRasterizerTest, RgbdWithRgbBackgroundImageSupportsPopScores) {
     ASSERT_TRUE(status.has_value()) << status.error().detail();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
+
+TEST_F(GsplatRasterizerTest, RollingShutterForwardAndBackwardUsesPerBandRaysAndShiftsRows) {
+    constexpr int W = 32;
+    constexpr int H = 32;
+    auto splat = make_visible_splat(24);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    // Baseline global-shutter render on a distorted fisheye camera (which caches camera_rays_oct_ref).
+    // make_visible_splat places splats on z=0, so T=(0,0,3) puts all 24 splats in front of the camera.
+    auto make_fisheye_cam = [&]() {
+        auto R = Tensor::eye(3, Device::CPU);
+        auto T = Tensor::from_vector({0.f, 0.f, 3.f}, {3}, Device::CPU);
+        auto radial = Tensor::from_vector({-0.02f, 0.005f, 0.0f, 0.0f}, {4}, Device::CPU);
+        return lfs::core::Camera(R, T, 28.f, 28.f, W * 0.5f, H * 0.5f, radial, Tensor{},
+                                 lfs::core::CameraModelType::FISHEYE, "rs_test.png", "", "", W, H, 0);
+    };
+
+    auto cam_global = make_fisheye_cam();
+    auto fwd_global = gsplat_rasterize_forward(
+        cam_global, *splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+    ASSERT_TRUE(fwd_global.has_value()) << fwd_global.error();
+    ASSERT_GT(fwd_global->second.n_isects, 0);
+    const auto img_global = fwd_global->first.image.cpu().to_vector();
+    EXPECT_NE(fwd_global->second.camera_rays_oct_ref, nullptr);
+    release_ctx_arena(fwd_global->second);
+
+    // Rolling-shutter render with strong yaw sweep: disables camera_rays_oct_ref, shifts rendered pixels,
+    // and completes backward with finite non-zero gradients.
+    auto cam_rs = make_fisheye_cam();
+    cam_rs.set_rolling_shutter(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM,
+                               {0.0f, 0.35f, 0.0f}, {0.0f, 0.0f, 0.0f}, 0.0121f);
+    ASSERT_TRUE(cam_rs.has_rolling_shutter());
+
+    auto fwd_rs = gsplat_rasterize_forward(
+        cam_rs, *splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+    ASSERT_TRUE(fwd_rs.has_value()) << fwd_rs.error();
+    ASSERT_GT(fwd_rs->second.n_isects, 0);
+    EXPECT_EQ(fwd_rs->second.camera_rays_oct_ref, nullptr);
+    const auto img_rs = fwd_rs->first.image.cpu().to_vector();
+    ASSERT_EQ(img_rs.size(), img_global.size());
+
+    double max_global = 0.0;
+    double max_rs = 0.0;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < img_rs.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(img_rs[i]));
+        max_global = std::max(max_global, static_cast<double>(img_global[i]));
+        max_rs = std::max(max_rs, static_cast<double>(img_rs[i]));
+        max_diff = std::max(max_diff, std::abs(static_cast<double>(img_rs[i]) - static_cast<double>(img_global[i])));
+    }
+    EXPECT_GT(max_global, 1e-2);
+    EXPECT_GT(max_rs, 1e-2);
+    EXPECT_GT(max_diff, 1e-3);
+
+    AdamConfig opt_cfg;
+    opt_cfg.lr = 1e-3f;
+    opt_cfg.initial_capacity = 64;
+    AdamOptimizer optimizer(*splat, opt_cfg);
+    optimizer.allocate_gradients(64);
+    std::vector<float> grad_host(static_cast<size_t>(3 * H * W), 0.0f);
+    for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                grad_host[static_cast<size_t>((c * H + y) * W + x)] =
+                    0.5f + static_cast<float>(x) / static_cast<float>(W) +
+                    0.25f * static_cast<float>(y) / static_cast<float>(H);
+            }
+        }
+    }
+    auto grad_img = Tensor::from_vector(
+        grad_host, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    auto grad_alpha = Tensor::zeros_like(fwd_rs->first.alpha);
+    (void)gsplat_rasterize_backward(fwd_rs->second, grad_img, grad_alpha, *splat, optimizer);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto means_grad = optimizer.get_grad(ParamType::Means).cpu().to_vector();
+    double grad_norm = 0.0;
+    for (const float g : means_grad) {
+        ASSERT_TRUE(std::isfinite(g));
+        grad_norm += static_cast<double>(g) * static_cast<double>(g);
+    }
+    EXPECT_GT(grad_norm, 0.0);
+}

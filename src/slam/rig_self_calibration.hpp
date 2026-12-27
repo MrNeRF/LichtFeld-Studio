@@ -77,6 +77,10 @@ namespace lfs::slam {
         bool extrinsic_rot_prior_tilt_only = false; // constrain optical-axis tilt only; leave sensor roll free
         Eigen::Matrix3d extrinsic_rot_prior = Eigen::Matrix3d::Identity();
         double extrinsic_rot_prior_sigma_rad = 0.012;
+        bool use_extrinsic_trans_prior = false;
+        Eigen::Vector3d extrinsic_trans_prior = Eigen::Vector3d::Zero();
+        Eigen::Vector3d extrinsic_trans_prior_sigma = Eigen::Vector3d(0.005, 0.005, 0.020);
+        double max_extrinsic_trans_norm = 0.0; // > 0 bounds ||t_10|| <= max_extrinsic_trans_norm
         bool use_principal_point_prior = false;
         std::array<Eigen::Vector2d, 2> principal_point_prior = {Eigen::Vector2d::Zero(), Eigen::Vector2d::Zero()};
         double principal_point_prior_sigma_px = 6.0;

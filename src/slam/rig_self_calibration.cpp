@@ -2030,6 +2030,16 @@ namespace lfs::slam {
                 const double w_z = opts.extrinsic_rot_prior_tilt_only ? 0.0 : w_rot;
                 total_cost += 0.5 * (w_rot * (r_rot.x() * r_rot.x() + r_rot.y() * r_rot.y()) + w_z * r_rot.z() * r_rot.z());
             }
+            if (opts.use_extrinsic_trans_prior && ext_offset >= 0 && ext_dim == 6) {
+                const Eigen::Vector3d r_t = cams[1].t_sr - opts.extrinsic_trans_prior;
+                for (int a = 0; a < 3; ++a) {
+                    const double sig = opts.extrinsic_trans_prior_sigma[a];
+                    if (sig > 1e-6) {
+                        const double wt = 1.0 / (sig * sig);
+                        total_cost += 0.5 * wt * r_t[a] * r_t[a];
+                    }
+                }
+            }
             if (opts.use_principal_point_prior && opts.principal_point_prior_sigma_px > 1e-6) {
                 for (unsigned s = 0; s < 2; ++s) {
                     if (intr_offset[s] >= 0) {
@@ -2300,6 +2310,22 @@ namespace lfs::slam {
                 H_cc.block<3, 3>(ext_offset, ext_offset).noalias() += J_r.transpose() * W * J_r;
                 g_c.segment<3>(ext_offset).noalias() -= J_r.transpose() * (W * r_rot);
             }
+            if (opts.use_extrinsic_trans_prior && ext_offset >= 0 && ext_dim == 6) {
+                const Eigen::Vector3d& t10 = problem.cameras[1].t_sr;
+                const Eigen::Vector3d r_t = t10 - opts.extrinsic_trans_prior;
+                Eigen::Vector3d w_diag = Eigen::Vector3d::Zero();
+                for (int a = 0; a < 3; ++a) {
+                    const double sig = opts.extrinsic_trans_prior_sigma[a];
+                    if (sig > 1e-6)
+                        w_diag[a] = 1.0 / (sig * sig);
+                }
+                Eigen::Matrix<double, 3, 6> J_t;
+                J_t.leftCols<3>() = -engine::skew(t10);
+                J_t.rightCols<3>() = Eigen::Matrix3d::Identity();
+                const Eigen::DiagonalMatrix<double, 3> W_t(w_diag);
+                H_cc.block<6, 6>(ext_offset, ext_offset).noalias() += J_t.transpose() * W_t * J_t;
+                g_c.segment<6>(ext_offset).noalias() -= J_t.transpose() * (W_t * r_t);
+            }
             if (opts.use_principal_point_prior && opts.principal_point_prior_sigma_px > 1e-6) {
                 for (unsigned s = 0; s < 2; ++s) {
                     if (intr_offset[s] >= 0) {
@@ -2382,8 +2408,14 @@ namespace lfs::slam {
                     const engine::SE3 T_old{cand_cams[1].R_sr, cand_cams[1].t_sr};
                     const engine::SE3 T_new = engine::expSE3(xi) * T_old;
                     cand_cams[1].R_sr = T_new.R;
-                    if (ext_dim == 6)
+                    if (ext_dim == 6) {
                         cand_cams[1].t_sr = T_new.t;
+                        if (opts.max_extrinsic_trans_norm > 0.0) {
+                            const double t_norm = cand_cams[1].t_sr.norm();
+                            if (t_norm > opts.max_extrinsic_trans_norm)
+                                cand_cams[1].t_sr *= (opts.max_extrinsic_trans_norm / t_norm);
+                        }
+                    }
                 }
                 bool intr_ok = true;
                 for (unsigned s = 0; s < 2; ++s) {
@@ -2760,14 +2792,26 @@ namespace lfs::slam {
 
         std::unordered_map<uint32_t, int> kf_to_pose;
         std::vector<uint32_t> sampled_kf_ids;
+        std::vector<double> units_per_m_samples;
+        size_t vi_imu_kfs = 0;
+        size_t gps_kfs = 0;
         {
             std::lock_guard lock(map.mutex);
             std::vector<uint32_t> alive_kfs;
             alive_kfs.reserve(map.keyframe_order.size());
             for (const uint32_t id : map.keyframe_order) {
                 if (const auto kf = map.getKeyframe(id);
-                    kf && !kf->erased && kf->mono_camera_index == body_index)
+                    kf && !kf->erased && kf->mono_camera_index == body_index) {
                     alive_kfs.push_back(id);
+                    if (std::isfinite(kf->map_units_per_meter) && kf->map_units_per_meter > 0.0)
+                        units_per_m_samples.push_back(kf->map_units_per_meter);
+                    if (kf->motion.source && kf->motion.source->has_calibrated_accel &&
+                        kf->motion.source->samples.size() >= 100)
+                        ++vi_imu_kfs;
+                    if (kf->motion.position_enu.has_value() ||
+                        (kf->motion.gps_track && kf->motion.gps_track->samples.size() >= 6))
+                        ++gps_kfs;
+                }
             }
             if (alive_kfs.size() < 6)
                 return false;
@@ -2857,8 +2901,25 @@ namespace lfs::slam {
                 report->cross_lens_landmarks = cross_count;
         }
 
+        const bool has_explicit_units = units_per_m_samples.size() >= 4;
+        const double metric_units_per_meter =
+            has_explicit_units ? quantileValue(std::move(units_per_m_samples), 0.5) : 1.0;
+        const bool valid_metric_scale =
+            std::isfinite(metric_units_per_meter) && metric_units_per_meter > 1e-3 && metric_units_per_meter < 1e3;
+        const bool map_is_metric = valid_metric_scale && (has_explicit_units || vi_imu_kfs >= 12 || gps_kfs >= 6);
+
         const bool concentric = cameras.cameras[1].t_sr.norm() < 1e-4;
-        const bool fix_trans = concentric || factory_calibrated_priors;
+        const bool fixed_rig_provenance =
+            cameras.cameras[1].provenance.find("fixed rig:") != std::string::npos &&
+            cameras.cameras[1].provenance.find("self_calibrated_dual_fisheye") == std::string::npos;
+        const bool user_locked_trans =
+            factory_calibrated_priors || (fixed_rig_provenance && !concentric);
+        constexpr double kMaxMetricBaselineMeters = 0.08;
+        const double max_metric_baseline = kMaxMetricBaselineMeters * metric_units_per_meter;
+        const bool bounded_metric_trans_polish =
+            !optimize_intrinsics && map_is_metric && !user_locked_trans &&
+            cameras.cameras[1].t_sr.norm() <= max_metric_baseline;
+        const bool fix_trans = user_locked_trans || (concentric && !bounded_metric_trans_polish);
         const bool can_opt_intr =
             optimize_intrinsics &&
             cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
@@ -2873,6 +2934,12 @@ namespace lfs::slam {
         opts.optimize_points = true;
         opts.max_iterations = 40;
         opts.huber_delta_px = 2.0;
+        if (bounded_metric_trans_polish) {
+            opts.use_extrinsic_trans_prior = true;
+            opts.extrinsic_trans_prior = cameras.cameras[1].t_sr;
+            opts.extrinsic_trans_prior_sigma = Eigen::Vector3d(0.005, 0.005, 0.020) * metric_units_per_meter;
+            opts.max_extrinsic_trans_norm = max_metric_baseline;
+        }
         if (factory_calibrated_priors) {
             // Preserve calibrated physical baseline t_sr and anchor R_sr + principal points tightly
             // around factory calibration while absorbing small residual lens/mount mismatches.
@@ -2922,8 +2989,11 @@ namespace lfs::slam {
         eval_only.optimize_points = false;
         const auto before_res = optimizeRigSelfCalibrationBA(problem, eval_only);
 
-        // Prune gross > 4.0 px outliers before refining calibration.
+        // Prune gross outliers before refining calibration. When unlocking t_10 from zero on a
+        // metric dual-fisheye map, keep near-field overlap observations up to 10 px so ~3 cm
+        // lens separation parallax at 1-2 m survives into Pass 1 before Pass 2 tightens to 2.5 px.
         {
+            const double pre_pass1_err_sq = (bounded_metric_trans_polish && concentric) ? 100.0 : 16.0;
             std::vector<SelfCalibObservation> clean;
             clean.reserve(problem.observations.size());
             std::vector<int> cnt(problem.points_w.size(), 0);
@@ -2931,7 +3001,7 @@ namespace lfs::slam {
                 const auto& cam = problem.cameras[obs.lens];
                 const Eigen::Vector3d p_s = cam.R_sr * (problem.poses_rw[obs.pose_index] * problem.points_w[obs.point_index]) + cam.t_sr;
                 Eigen::Vector2d uv;
-                if (projectPixelOnly(cam, p_s, uv) && (uv - obs.pixel).squaredNorm() <= 16.0) {
+                if (projectPixelOnly(cam, p_s, uv) && (uv - obs.pixel).squaredNorm() <= pre_pass1_err_sq) {
                     clean.push_back(obs);
                     ++cnt[obs.point_index];
                 }
@@ -3017,6 +3087,8 @@ namespace lfs::slam {
         }
         if (!problem.cameras[1].R_sr.allFinite() || !problem.cameras[1].t_sr.allFinite())
             return false;
+        if (bounded_metric_trans_polish && problem.cameras[1].t_sr.norm() > max_metric_baseline + 1e-6)
+            return false;
 
         const double before_med = 0.5 * (before_res.median_reproj_px[0] + before_res.median_reproj_px[1]);
         const double after_med = 0.5 * (after_res.median_reproj_px[0] + after_res.median_reproj_px[1]);
@@ -3036,11 +3108,17 @@ namespace lfs::slam {
             report->p90_reproj_px = after_res.p90_reproj_px;
             const Eigen::AngleAxisd aa(cameras.cameras[1].R_sr);
             report->extrinsic_rotation_deg = aa.angle() * 180.0 / std::numbers::pi;
+            if (!fix_trans) {
+                const double b_norm = cameras.cameras[1].t_sr.norm();
+                report->extrinsic_baseline_norm = b_norm;
+                report->baseline_zeroed = (b_norm < 1e-4);
+            }
         }
         LOG_INFO("Post-SLAM rig calibration polish (body {}): median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
-                 "axis_angle={:.2f}deg, cam0 f=({:.1f},{:.1f}), cam1 f=({:.1f},{:.1f})",
+                 "axis_angle={:.2f}deg, t10=({:.4f},{:.4f},{:.4f}), cam0 f=({:.1f},{:.1f}), cam1 f=({:.1f},{:.1f})",
                  unsigned(body_index), before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
                  Eigen::AngleAxisd(cameras.cameras[1].R_sr).angle() * 180.0 / std::numbers::pi,
+                 cameras.cameras[1].t_sr.x(), cameras.cameras[1].t_sr.y(), cameras.cameras[1].t_sr.z(),
                  cameras.cameras[0].calibration.camera_matrix(0, 0),
                  cameras.cameras[0].calibration.camera_matrix(1, 1),
                  cameras.cameras[1].calibration.camera_matrix(0, 0),

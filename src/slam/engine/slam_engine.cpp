@@ -15096,6 +15096,7 @@ namespace lfs::slam::engine {
             std::shared_ptr<const ImuMeasurements> imu_src;
             double timeshift_s = 0.0;
             double readout_s = 0.0;
+            double readout_reduction = 0.0;
             Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
             Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
@@ -16082,17 +16083,40 @@ namespace lfs::slam::engine {
                     const double zero_cost = eval_rs_cost(0.0);
                     double best_tr = 0.0;
                     double best_cost = zero_cost;
+                    const double hint_s =
+                        (std::isfinite(config_.sensor_readout_seconds) &&
+                         config_.sensor_readout_seconds > 1e-4 &&
+                         config_.sensor_readout_seconds <= 0.10)
+                            ? config_.sensor_readout_seconds
+                            : 0.0;
+                    const double max_grid_tr = hint_s > 0.0 ? std::clamp(hint_s * 1.15, 0.006, 0.040) : 0.040;
+                    const double max_bound_tr = hint_s > 0.0 ? std::clamp(hint_s * 1.15, 0.006, 0.045) : 0.045;
                     constexpr int kGrid = 16;
                     for (int g = 0; g <= kGrid; ++g) {
-                        const double tr = -0.040 + 0.080 * double(g) / double(kGrid);
+                        const double tr = -max_grid_tr + (2.0 * max_grid_tr) * double(g) / double(kGrid);
                         const double c = eval_rs_cost(tr);
                         if (c < best_cost) {
                             best_cost = c;
                             best_tr = tr;
                         }
                     }
-                    double lo = std::max(-0.045, best_tr - 0.005);
-                    double hi = std::min(0.045, best_tr + 0.005);
+                    if (hint_s > 0.0) {
+                        for (const double frac : {0.5, 0.75, 1.0}) {
+                            for (const double sign : {-1.0, 1.0}) {
+                                const double tr = sign * frac * hint_s;
+                                if (std::abs(tr) > max_bound_tr)
+                                    continue;
+                                const double c = eval_rs_cost(tr);
+                                if (c < best_cost) {
+                                    best_cost = c;
+                                    best_tr = tr;
+                                }
+                            }
+                        }
+                    }
+                    const double step_tr = (2.0 * max_grid_tr) / double(kGrid);
+                    double lo = std::max(-max_bound_tr, best_tr - step_tr);
+                    double hi = std::min(max_bound_tr, best_tr + step_tr);
                     constexpr double kPhi = 0.6180339887498949;
                     double c1 = hi - kPhi * (hi - lo);
                     double c2 = lo + kPhi * (hi - lo);
@@ -16145,12 +16169,24 @@ namespace lfs::slam::engine {
                         }
                         refine_structure_fixed_poses();
                         vi_state.readout_s = best_tr;
+                        vi_state.readout_reduction = rel_red;
                         vi_state.deskewed = true;
-                        LOG_INFO("Rolling-shutter deskew calibrated: readout={:+.2f} ms ({:.1f}% rotating-frame cost reduction across {} KFs, {} obs deskewed)",
-                                 best_tr * 1e3, rel_red * 100.0, rot_kfs.size(), deskewed_obs);
+                        {
+                            std::lock_guard rslock(rs_mutex_);
+                            rs_state_.calibrated = true;
+                            rs_state_.readout_s = best_tr;
+                            rs_state_.residual_reduction = rel_red;
+                            rs_state_.clip_id = vi_state.clip_id;
+                            rs_state_.imu_src = vi_state.imu_src;
+                            rs_state_.timeshift_s = vi_state.timeshift_s;
+                            rs_state_.R_rig_imu = vi_state.R_rig_imu;
+                            rs_state_.gyro_bias = vi_state.gyro_bias;
+                        }
+                        LOG_INFO("Rolling-shutter deskew calibrated: readout={:+.2f} ms (hint={:.2f} ms, {:.1f}% rotating-frame cost reduction across {} KFs, {} obs deskewed)",
+                                 best_tr * 1e3, hint_s * 1e3, rel_red * 100.0, rot_kfs.size(), deskewed_obs);
                     } else {
-                        LOG_INFO("Rolling-shutter check: readout={:+.2f} ms ({:.1f}% reduction across {} KFs < 2.2% gate); keeping global shutter",
-                                 best_tr * 1e3, rel_red * 100.0, rot_kfs.size());
+                        LOG_INFO("Rolling-shutter check: readout={:+.2f} ms (hint={:.2f} ms, {:.1f}% reduction across {} KFs < 2.2% gate); keeping global shutter",
+                                 best_tr * 1e3, hint_s * 1e3, rel_red * 100.0, rot_kfs.size());
                     }
                 }
             }
@@ -16812,6 +16848,22 @@ namespace lfs::slam::engine {
                              rstats.refined, rstats.total_non_kf, rstats.bridged, rstats.fallback,
                              rstats.median_err_before_px, rstats.median_err_after_px);
                 }
+            }
+        }
+
+        if (vi_state.active || vi_state.deskewed) {
+            std::lock_guard rslock(rs_mutex_);
+            if (vi_state.deskewed && std::abs(vi_state.readout_s) > 1e-6) {
+                rs_state_.calibrated = true;
+                rs_state_.readout_s = vi_state.readout_s;
+                rs_state_.residual_reduction = vi_state.readout_reduction;
+            }
+            if (vi_state.imu_src) {
+                rs_state_.clip_id = vi_state.clip_id;
+                rs_state_.imu_src = vi_state.imu_src;
+                rs_state_.timeshift_s = vi_state.timeshift_s;
+                rs_state_.R_rig_imu = vi_state.R_rig_imu;
+                rs_state_.gyro_bias = vi_state.gyro_bias;
             }
         }
 

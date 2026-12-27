@@ -1106,11 +1106,12 @@ TEST(CameraPoseOffsetsTest, RigidDualLensCouplingMovesRestoresAndWritesBothLense
     EXPECT_TRUE(row1.starts_with("rig_000000000010_lens1.jpg\t2\t"));
     EXPECT_TRUE(row2.starts_with("rig_000000000010_lens2.jpg\t2\t"));
 
-    // A fixed pair must ignore even nonzero calibration inherited from elastic rows.
+    // A locked pair must ignore even nonzero calibration inherited from elastic rows.
     auto a = make_named_cam(w2c1, "clip_10_lens1.jpg", 201, CameraModelType::FISHEYE);
     auto b = make_named_cam(w2c2, "clip_10_lens2.jpg", 202, CameraModelType::FISHEYE);
-    CameraPoseOffsets fixed({{a, {a}}, {b, {b}}}, true, {.01f, 0, 0}, {.002f, 0, 0});
+    CameraPoseOffsets fixed({{a, {a}}, {b, {b}}}, true, {.01f, 0, 0}, {.002f, 0, 0}, RigExtrinsicsMode::Locked);
     ASSERT_TRUE(fixed.is_rig_coupled());
+    ASSERT_EQ(fixed.row_members().front().back().lens_slot, 2u);
     upload_pose_gradient(fixed, grad2, {.5f, .2f, -.1f});
     fixed.step(*b, .001f, .001f, nullptr, .01f, .01f, .01f);
     const auto state = fixed.download();
@@ -1127,6 +1128,122 @@ TEST(CameraPoseOffsetsTest, RigidDualLensCouplingMovesRestoresAndWritesBothLense
         cp::compose_rigid_draw(pose.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, expected.data(), center);
         for (int i = 0; i < 12; ++i)
             EXPECT_NEAR(second[i], expected[i], 2e-6);
+    }
+}
+
+TEST(CameraPoseOffsetsTest, NativeDualFisheyeRigidSharedOnlyOptimizesSharedAndKeepsSecTransZero) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    lfs::test::licht::TemporaryDirectory temp;
+
+    const float r21_aa[3] = {0.01f, 3.12f, -0.015f};
+    float R_21[9];
+    const float I9[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    cp::exp_so3(r21_aa, R_21);
+    const float o_2[3] = {0.0f, 0.0f, -0.025f};
+
+    const auto make_pair_poses = [&](const float dx) {
+        Pose p1 = start_pose();
+        p1[3] -= dx;
+        float c1[3];
+        for (int j = 0; j < 3; ++j)
+            c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+        Pose p2{};
+        float c2[3];
+        cp::compose_rigid_draw(p1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, p2.data(), c2);
+        return std::pair{p1, p2};
+    };
+
+    const auto make_native_cam = [&](const Pose& p, const std::string& name, const int uid,
+                                     const CameraModelType type) {
+        const auto base = make_camera(p);
+        const Tensor radial = Tensor::from_vector({-0.02f, 0.005f, 0.0f, 0.0f}, {4}, Device::CPU);
+        const Tensor tangential =
+            type == CameraModelType::THIN_PRISM_FISHEYE
+                ? Tensor::from_vector({0.001f, -0.001f, 0.002f, -0.002f, 0.0f, 0.0f}, {6}, Device::CPU)
+                : Tensor{};
+        return std::make_shared<Camera>(base.R(), base.T(), 70, 70, kWidth / 2, kHeight / 2, radial, tangential,
+                                        type, name, temp.path / name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        const auto [p0_1, p0_2] = make_pair_poses(0.0f);
+        const auto [p1_1, p1_2] = make_pair_poses(0.4f);
+        const auto c0_1 = make_native_cam(p0_1, "rig_000000000001_lens1.jpg", 301, model);
+        const auto c0_2 = make_native_cam(p0_2, "rig_000000000001_lens2.jpg", 302, model);
+        const auto c1_1 = make_native_cam(p1_1, "rig_000000000002_lens1.jpg", 303, model);
+        const auto c1_2 = make_native_cam(p1_2, "rig_000000000002_lens2.jpg", 304, model);
+
+        // CameraPoseRefinement default Auto mode assigns rigid-shared-only (slot 3) to native dual-fisheye.
+        std::vector<CameraViewGroup> ref_groups{{c0_1, {c0_1}}, {c0_2, {c0_2}}, {c1_1, {c1_1}}, {c1_2, {c1_2}}};
+        auto fit = CameraPoseRefinement::create(std::move(ref_groups), 150, /*couple_rigs=*/true);
+        ASSERT_TRUE(fit);
+        ASSERT_TRUE((*fit)->is_rig_coupled());
+
+        FastGSFusedExtraGradients extra{};
+        (*fit)->bind_gradients(extra, 15);
+        ASSERT_NE(extra.grad_w2c, nullptr);
+        ASSERT_NE(extra.grad_cam_position, nullptr);
+        const Pose grad2{-0.8f, 0.6f, -0.4f, -0.5f, 0.3f, -0.9f, 0.5f, 0.7f, -0.2f, 0.4f, 0.6f, -0.3f};
+        const std::array<float, 3> gc2{0.4f, -0.3f, 0.9f};
+        ASSERT_EQ(cudaMemcpy(extra.grad_w2c, grad2.data(), sizeof(grad2), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(extra.grad_cam_position, gc2.data(), sizeof(gc2), cudaMemcpyHostToDevice), cudaSuccess);
+        (*fit)->step(*c0_2, 15, nullptr);
+
+        const auto rho = (*fit)->shared_rho();
+        const auto st = (*fit)->shared_trans();
+        EXPECT_GT(std::hypot(rho[0], rho[1], rho[2]), 0.0);
+        EXPECT_GT(std::hypot(st[0], st[1], st[2]), 0.0);
+
+        // Direct CameraPoseOffsets test: verify slot 3, per-frame sec_trans == 0, shared_trans cap <= 0.05 m,
+        // and strict rigid commit across both frames.
+        const auto d0_1 = make_native_cam(p0_1, "rig_000000000011_lens1.jpg", 401, model);
+        const auto d0_2 = make_native_cam(p0_2, "rig_000000000011_lens2.jpg", 402, model);
+        const auto d1_1 = make_native_cam(p1_1, "rig_000000000012_lens1.jpg", 403, model);
+        const auto d1_2 = make_native_cam(p1_2, "rig_000000000012_lens2.jpg", 404, model);
+        CameraPoseOffsets offsets({{d0_1, {d0_1}}, {d0_2, {d0_2}}, {d1_1, {d1_1}}, {d1_2, {d1_2}}}, true);
+        ASSERT_TRUE(offsets.is_rig_coupled());
+        ASSERT_EQ(offsets.row_members().size(), 2u);
+        EXPECT_EQ(offsets.row_members()[0][1].lens_slot, 3u);
+        EXPECT_EQ(offsets.row_members()[1][1].lens_slot, 3u);
+
+        // Push strong gradients on shared_trans and nonzero lr_sec_trans across multiple steps.
+        for (int step_i = 0; step_i < 25; ++step_i) {
+            upload_pose_gradient(offsets, grad2, {0.2f, -0.1f, 2.0f});
+            offsets.step(*d0_2, 1e-4f, 1e-4f, nullptr, 1e-3f, 5e-3f, 5e-3f);
+            upload_pose_gradient(offsets, grad2, {-0.1f, 0.2f, 2.0f});
+            offsets.step(*d1_2, 1e-4f, 1e-4f, nullptr, 1e-3f, 5e-3f, 5e-3f);
+        }
+        const auto state = offsets.download();
+        EXPECT_GT(state.shared_step, 0.0f);
+        const double st_norm = std::hypot(state.shared_trans[0], state.shared_trans[1], state.shared_trans[2]);
+        EXPECT_GT(st_norm, 0.015);
+        EXPECT_LE(st_norm, 0.05 + 1e-5);
+        ASSERT_EQ(state.sec_trans.size(), 6u);
+        for (const float v : state.sec_trans)
+            EXPECT_FLOAT_EQ(v, 0.0f);
+
+        offsets.commit(state);
+        for (const auto& [owner_cam, sec_cam] : std::array{std::pair{d0_1, d0_2}, std::pair{d1_1, d1_2}}) {
+            const auto owner_pose = owner_cam->world_view_transform().cpu().to_vector();
+            const auto sec_pose = sec_cam->world_view_transform().cpu().to_vector();
+            float owner_c[3];
+            for (int j = 0; j < 3; ++j)
+                owner_c[j] = -(owner_pose[j] * owner_pose[3] + owner_pose[4 + j] * owner_pose[7] +
+                               owner_pose[8 + j] * owner_pose[11]);
+            const float eff_o[3] = {
+                o_2[0] + state.shared_trans[0],
+                o_2[1] + state.shared_trans[1],
+                o_2[2] + state.shared_trans[2],
+            };
+            Pose expected{};
+            float exp_c[3];
+            cp::compose_rigid_draw(owner_pose.data(), owner_c, I9, R_21, eff_o,
+                                   state.shared_rho.data(), true, expected.data(), exp_c);
+            for (int i = 0; i < 12; ++i)
+                EXPECT_NEAR(sec_pose[i], expected[i], 2e-5f);
+        }
     }
 }
 

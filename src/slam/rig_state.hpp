@@ -34,6 +34,11 @@ namespace lfs::slam::rig {
         double timestamp = 0;
         Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity(); // world to rig
         Eigen::Vector3d center = Eigen::Vector3d::Zero();
+        Eigen::Vector3d omega_rig = Eigen::Vector3d::Zero();
+        Eigen::Vector3d velocity_world = Eigen::Vector3d::Zero();
+        bool has_omega_rig = false;
+        bool has_velocity_world = false;
+        bool omega_from_gyro = false;
     };
     struct DepthObservation {
         uint64_t landmark_id = 0;
@@ -101,6 +106,8 @@ namespace lfs::slam::rig {
         double map_lock_wait_ms = 0, map_export_ms = 0;
         uint64_t geometry_version = 0;
         uint64_t warp_epoch = 0;
+        double rolling_shutter_readout_s = 0.0;
+        double rolling_shutter_residual_reduction = 0.0;
         std::vector<MapPoint> points;
         std::vector<uint64_t> removed_point_ids;
         std::unordered_map<unsigned int, unsigned int> landmark_replacements;

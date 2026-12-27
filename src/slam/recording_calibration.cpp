@@ -214,8 +214,11 @@ namespace lfs::slam {
         std::shared_ptr<const RecordingPreviewCalibration> osmoPreviewCalibration(const RecordingMetadata& metadata) {
             const auto product = metadata.report.find("product");
             const auto tracks_it = metadata.report.find("video_tracks");
-            if (product == metadata.report.end() || *product != "Osmo 360" ||
+            if (product == metadata.report.end() || !product->is_string() ||
                 tracks_it == metadata.report.end() || !tracks_it->is_array() || tracks_it->size() != 2)
+                return {};
+            const auto& product_name = product->get_ref<const std::string&>();
+            if (!product_name.starts_with("Osmo 360"))
                 return {};
             const auto& tracks = *tracks_it;
             const auto matches_integer = [](const json& track, const char* field, const int expected) {
@@ -231,11 +234,15 @@ namespace lfs::slam {
                 master.metadata_stream_index != slave.metadata_stream_index)
                 return {};
 
-            // The original OQ101 sample aligns stream 0 to slave and stream 1 to master.
-            // Metadata alone does not establish that association. The preview
-            // uses the slave as its orientation reference. Tracking verifies its
-            // rig assignment and transforms independently.
-            const std::array profiles{&slave, &master};
+            // OQ101 ("Osmo 360") maps stream 0 to slave and stream 1 to master;
+            // OQ102 ("Osmo 360 II") maps stream 0 to master and stream 1 to slave.
+            // Tracking still verifies its rig assignment and transforms independently.
+            const bool stream0_is_master =
+                product_name == "Osmo 360 II" ||
+                std::ranges::any_of(metadata.dji_osmo,
+                                    [](const auto& m) { return m.schema == "dvtm_OQ102.proto"; });
+            const std::array profiles = stream0_is_master ? std::array{&master, &slave}
+                                                          : std::array{&slave, &master};
             std::array<Eigen::Quaterniond, 2> rotations;
             for (size_t i = 0; i < profiles.size(); ++i) {
                 const auto& profile = *profiles[i];

@@ -40,6 +40,7 @@ namespace lfs::slam::engine {
         bool enable_inertial_recovery = false;
         size_t max_local_ba_keyframes = 14;
         bool enable_soft_rig_refinement = true; // Fixed virtual views share one optical center.
+        double sensor_readout_seconds = 0.0;    // Optional hardware rolling-shutter readout upper bound/seed (s).
     };
 
     struct LoopReceipt {
@@ -318,6 +319,44 @@ namespace lfs::slam::engine {
         void setFinalGlobalBaBudgetSeconds(const double budget_seconds) noexcept {
             config_.final_global_ba_budget_seconds =
                 (std::isfinite(budget_seconds) && budget_seconds > 0.0) ? budget_seconds : 0.0;
+        }
+        void setSensorReadoutHint(const double readout_seconds) noexcept {
+            if (std::isfinite(readout_seconds) && readout_seconds > 1e-4 && readout_seconds <= 0.10)
+                config_.sensor_readout_seconds = readout_seconds;
+        }
+
+        struct RollingShutterState {
+            bool calibrated = false;
+            double readout_s = 0.0;          // Signed vertical readout duration (s); >0 top-to-bottom, <0 bottom-to-top.
+            double residual_reduction = 0.0; // Relative rotating-frame cost reduction during RS calibration.
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+
+            [[nodiscard]] std::optional<Eigen::Vector3d> sampleRigOmega(const double timestamp,
+                                                                        const uint32_t query_clip_id) const {
+                if (!imu_src || query_clip_id != clip_id || !std::isfinite(timestamp))
+                    return std::nullopt;
+                const auto w_imu = sampleAngularVelocity(*imu_src, timestamp + timeshift_s, gyro_bias, 0.008);
+                if (!w_imu || !w_imu->allFinite())
+                    return std::nullopt;
+                const Eigen::Vector3d w_rig = R_rig_imu * (*w_imu);
+                if (!w_rig.allFinite())
+                    return std::nullopt;
+                return w_rig;
+            }
+        };
+
+        [[nodiscard]] RollingShutterState rollingShutterState() const {
+            std::lock_guard lock(rs_mutex_);
+            return rs_state_;
+        }
+        [[nodiscard]] std::optional<Eigen::Vector3d> sampleRigAngularVelocity(const double timestamp,
+                                                                              const uint32_t clip_id) const {
+            std::lock_guard lock(rs_mutex_);
+            return rs_state_.sampleRigOmega(timestamp, clip_id);
         }
 
         // Lock-free query for frontend workers to defer non-keyframe cross-lens stereo matching.
@@ -710,6 +749,8 @@ namespace lfs::slam::engine {
         uint32_t local_map_seen_gen_ = 0;
 
         LiveViState live_vi_state_;
+        mutable std::mutex rs_mutex_;
+        RollingShutterState rs_state_;
     };
 
     namespace detail {

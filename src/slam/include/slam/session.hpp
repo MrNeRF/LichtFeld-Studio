@@ -314,6 +314,12 @@ namespace lfs::slam {
         // Extra SLAM keyframe exposures support measured links without consuming the
         // original periodic depth-admission clock.
         bool periodic_depth_sample = true;
+        // Rolling-shutter kinematics in this camera's frame at mid-frame exposure.
+        glm::dvec3 omega_camera{0.0};    // Instantaneous angular velocity (rad/s).
+        glm::dvec3 velocity_camera{0.0}; // Instantaneous camera-center velocity (world_units/s).
+        bool has_omega_camera = false;
+        bool has_velocity_camera = false;
+        bool omega_from_gyro = false;
         const DepthAnchorObservations& depthObservations() const {
             static const DepthAnchorObservations empty;
             return depth_observations ? *depth_observations : empty;
@@ -348,6 +354,11 @@ namespace lfs::slam {
         float sharpness = -1.0f;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        glm::dvec3 omega_camera{0.0};
+        glm::dvec3 velocity_camera{0.0};
+        bool has_omega_camera = false;
+        bool has_velocity_camera = false;
+        bool omega_from_gyro = false;
     };
 
     // Persistent ordered rows. Writers copy only search paths; readers can
@@ -663,6 +674,8 @@ namespace lfs::slam {
         std::string final_ba_status;
         size_t final_ba_iterations = 0;
         double final_ba_initial_cost = 0, final_ba_final_cost = 0;
+        double rolling_shutter_readout_s = 0.0;          // Calibrated signed vertical readout time (s); >0 top-to-bottom.
+        double rolling_shutter_residual_reduction = 0.0; // Relative rotating-frame cost reduction during RS calibration.
         size_t waiting_selected_frames = 0, peak_waiting_selected_frames = 0;
         size_t camera_images_written = 0, preview_ring_retained = 0, depth_views_refreshed = 0;
         size_t decoded_source_frames = 0, hardware_frames = 0, software_frames = 0;
@@ -814,6 +827,11 @@ namespace lfs::slam {
                 sample.sharpness = pose.sharpness;
                 sample.source_image_path = pose.source_image_path;
                 sample.source_mask_path = pose.source_mask_path;
+                sample.omega_camera = pose.omega_camera;
+                sample.velocity_camera = pose.velocity_camera;
+                sample.has_omega_camera = pose.has_omega_camera;
+                sample.has_velocity_camera = pose.has_velocity_camera;
+                sample.omega_from_gyro = pose.omega_from_gyro;
                 result.push_back(std::move(sample));
             }
             result.insert(result.end(), trajectory.begin(), trajectory.end());

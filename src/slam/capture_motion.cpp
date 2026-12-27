@@ -681,23 +681,15 @@ namespace lfs::slam {
             return track;
         }
         Eigen::Matrix3d osmoCam0FromImu(const osmo::OsmoTelemetry& tel) {
-            // Verified against visual rotations + SVD on real Osmo 360 (dvtm_oq101.proto)
-            // and Osmo 360 II (dvtm_OQ102.proto) captures:
-            // Stream 0 is a fixed physical lens independent of rig self-calibration's
-            // master/slave profile assignment (symmetric OQ102 lenses can assign either label):
+            // Applies factory-calibrated cam_imu_extri_q (cam_imu_cali_enable == 1) when present
+            // and within physical bounds, falling back to the verified schema axis permutation:
             //   dvtm_oq101.proto stream 0: +X_cam = -Y_imu, +Y_cam = +Z_imu (down), +Z_cam = -X_imu
             //   dvtm_OQ102.proto stream 0: +X_cam = +Y_imu, +Y_cam = +Z_imu (down), +Z_cam = +X_imu
-            const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
+            const auto flat = osmo::calibrated_stream0_from_imu(tel);
             Eigen::Matrix3d R;
-            if (plus_x) {
-                R << 0.0, 1.0, 0.0,
-                    0.0, 0.0, 1.0,
-                    1.0, 0.0, 0.0;
-            } else {
-                R << 0.0, -1.0, 0.0,
-                    0.0, 0.0, 1.0,
-                    -1.0, 0.0, 0.0;
-            }
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R(r, c) = flat[size_t(3 * r + c)];
             return R;
         }
 

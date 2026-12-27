@@ -5446,3 +5446,97 @@ TEST(MRNFStrategyTest, ServSignedEvidenceBroadenedDecayRetireAndGlobalGrowthMode
         EXPECT_NEAR(w[4], 64.0f, 1e-4f);
     }
 }
+
+TEST(MRNFStrategyTest, ObserverBucketingCollapsesNonConcentricDualLensPairsWithoutMergingWalkPoses) {
+    using namespace lfs::training::signed_evidence;
+
+    const auto make_named_cam = [](float x, float y, float z, int uid, const std::string& name, int camera_id = 1,
+                                   std::optional<double> capture_s = std::nullopt) {
+        std::vector<float> R_data = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        std::vector<float> T_data = {-x, -y, -z};
+        auto R = Tensor::from_vector(R_data, TensorShape({3, 3}), Device::CPU).cuda();
+        auto T = Tensor::from_vector(T_data, TensorShape({3}), Device::CPU).cuda();
+        auto cam = std::make_shared<Camera>(
+            R, T, 100.f, 100.f, 4.f, 4.f, Tensor(), Tensor(),
+            CameraModelType::FISHEYE, name, "", std::filesystem::path{}, 8, 8, uid, camera_id);
+        if (capture_s)
+            cam->set_capture_seconds(*capture_s);
+        return cam;
+    };
+
+    // Scene scale = 10 m -> concentric_r = 1 mm, observer_cell = 2 cm.
+    // A physical 3 cm Osmo 360 lens separation exceeds both concentric_r (30x) and observer_cell (1.5x).
+    constexpr float kSceneScale = 10.0f;
+    constexpr float kObserverInvCell = 1.0f / (2e-3f * kSceneScale);
+    constexpr float kBaseline = 0.03f;
+
+    const auto build_cameras = [&]() {
+        std::vector<std::shared_ptr<Camera>> cams;
+        // 8 walking rig poses spaced 0.5 m apart along +X, each with a 3 cm Z-axis lens pair.
+        for (int k = 0; k < 8; ++k) {
+            const float x = 0.5f * static_cast<float>(k);
+            const std::string prefix = "rig_0000000000" + std::to_string(k);
+            cams.push_back(make_named_cam(x, 0.0f, 0.0f, 100 + 2 * k, prefix + "_lens1.jpg", 1));
+            cams.push_back(make_named_cam(x, 0.0f, -kBaseline, 100 + 2 * k + 1, prefix + "_lens2.jpg", 2));
+        }
+        // Pinhole cubemap faces cut from a dual-lens pair at 3 cm separation.
+        cams.push_back(make_named_cam(5.0f, 1.0f, 0.0f, 200, "clip01_rig_000099_lens1_px.jpg", 1));
+        cams.push_back(make_named_cam(5.0f, 1.0f, -kBaseline, 201, "clip01_rig_000099_lens2_f.jpg", 2));
+        // Generic names sharing capture_seconds() across distinct camera_ids at 3 cm separation.
+        cams.push_back(make_named_cam(6.0f, -1.0f, 0.0f, 300, "camA_0010.jpg", 1, 12.345));
+        cams.push_back(make_named_cam(6.0f, -1.0f, -kBaseline, 301, "camB_0010.jpg", 2, 12.345));
+        return cams;
+    };
+
+    const auto run_bucketing = [&](std::vector<std::shared_ptr<Camera>> cams) {
+        auto splat = create_mrnf_test_splat_data(4, 0);
+        splat.set_scene_scale(kSceneScale);
+        MRNF strat(splat);
+        auto opt = vanilla_mrnf_params();
+        opt.max_cap = 8;
+        strat.initialize(opt);
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        strat.set_training_dataset(std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL));
+        std::unordered_map<int, int> buckets;
+        const auto& opt_ref = strat.get_optimizer();
+        for (int k = 0; k < 8; ++k) {
+            buckets[100 + 2 * k] = opt_ref.signed_evidence_observer_bucket(100 + 2 * k);
+            buckets[100 + 2 * k + 1] = opt_ref.signed_evidence_observer_bucket(100 + 2 * k + 1);
+        }
+        for (const int uid : {200, 201, 300, 301})
+            buckets[uid] = opt_ref.signed_evidence_observer_bucket(uid);
+        return buckets;
+    };
+
+    auto cams_fwd = build_cameras();
+    auto cams_rev = build_cameras();
+    std::reverse(cams_rev.begin(), cams_rev.end());
+
+    const auto buckets_fwd = run_bucketing(std::move(cams_fwd));
+    const auto buckets_rev = run_bucketing(std::move(cams_rev));
+
+    // Order-independence: reversed insertion order must yield identical buckets for every UID.
+    EXPECT_EQ(buckets_fwd, buckets_rev);
+
+    // Every 3 cm dual-lens pair collapses into ONE observer bucket computed at its midpoint.
+    std::unordered_set<int> walk_buckets;
+    for (int k = 0; k < 8; ++k) {
+        const int b1 = buckets_fwd.at(100 + 2 * k);
+        const int b2 = buckets_fwd.at(100 + 2 * k + 1);
+        const int expected = compute_observer_bucket(
+            0.5f * static_cast<float>(k), 0.0f, -0.5f * kBaseline, 0.0f, 0.0f, 0.0f, kObserverInvCell);
+        ASSERT_GE(b1, 0);
+        EXPECT_EQ(b1, b2) << "walking pose " << k;
+        EXPECT_EQ(b1, expected) << "walking pose " << k;
+        walk_buckets.insert(b1);
+    }
+    // Distinct walking poses must NOT be merged into a single observer bucket.
+    EXPECT_GE(walk_buckets.size(), 5u);
+
+    // Pinhole-view suffix pair and capture-timestamp pair must each collapse to one bucket.
+    EXPECT_GE(buckets_fwd.at(200), 0);
+    EXPECT_EQ(buckets_fwd.at(200), buckets_fwd.at(201));
+    EXPECT_GE(buckets_fwd.at(300), 0);
+    EXPECT_EQ(buckets_fwd.at(300), buckets_fwd.at(301));
+}

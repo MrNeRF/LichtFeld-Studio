@@ -260,3 +260,227 @@ TEST_F(ColmapCameraImportTest, DiskWriteBackPreservesFormatFromDatasetRootOrSpar
         }
     }
 }
+
+TEST_F(ColmapCameraImportTest, RollingShutterSidecarV1ParsesPosesAndMotionAndIgnoresMalformed) {
+    // 1. Absent sidecar -> GLOBAL zero-overhead default.
+    const auto plain_sparse = write_model("rs_plain", {2.0, 3.0});
+    {
+        const auto loaded = lfs::io::read_colmap_cameras_only(plain_sparse);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+        const auto& cams = std::get<0>(*loaded);
+        ASSERT_EQ(cams.size(), 2u);
+        for (const auto& cam : cams) {
+            EXPECT_FALSE(cam->has_rolling_shutter());
+            EXPECT_EQ(cam->shutter_type(), lfs::core::ShutterType::GLOBAL);
+            EXPECT_EQ(cam->world_view_transform_start_ptr(), nullptr);
+            EXPECT_EQ(cam->world_view_transform_end_ptr(), nullptr);
+        }
+    }
+
+    // 2. Valid lsfm rolling-shutter.json v1: view 1 supplies explicit pose_start/pose_end,
+    //    view 2 supplies (omega_camera, velocity_camera) fallback.
+    const auto rs_sparse = write_model("rs_valid", {2.0, 3.0});
+    {
+        // Half-angle = 0.05 rad around +Y: start uses +0.05 rad, end uses -0.05 rad.
+        const double half = 0.05;
+        const double cw = std::cos(0.5 * half);
+        const double sy = std::sin(0.5 * half);
+        std::ofstream rs_out(rs_sparse / "rolling-shutter.json");
+        rs_out << "{\n"
+                  "  \"version\": 1,\n"
+                  "  \"pose_convention\": \"world_to_camera_colmap\",\n"
+                  "  \"cameras\": [\n"
+                  "    {\n"
+                  "      \"camera_id\": 1,\n"
+                  "      \"width\": 64,\n"
+                  "      \"height\": 48,\n"
+                  "      \"shutter_type\": \"ROLLING_TOP_TO_BOTTOM\",\n"
+                  "      \"fraction_frame_step\": [0.0, 0.0121],\n"
+                  "      \"readout_seconds\": [0.0, 0.0121],\n"
+                  "      \"residual_reduction\": 0.45,\n"
+                  "      \"motion_time_unit\": \"second\"\n"
+                  "    }\n"
+                  "  ],\n"
+                  "  \"views\": [\n"
+                  "    {\n"
+                  "      \"image_id\": 1,\n"
+                  "      \"name\": \"rs_valid_0.png\",\n"
+                  "      \"camera_id\": 1,\n"
+                  "      \"omega_camera\": [0.0, 8.26446, 0.0],\n"
+                  "      \"velocity_camera\": [0.0, 0.0, 0.0],\n"
+                  "      \"pose_start\": { \"qvec\": ["
+               << cw << ", 0.0, " << sy << ", 0.0], \"tvec\": [0.1, 0.0, 2.0] },\n"
+                                           "      \"pose_end\":   { \"qvec\": ["
+               << cw << ", 0.0, " << -sy << ", 0.0], \"tvec\": [-0.1, 0.0, 2.0] }\n"
+                                            "    },\n"
+                                            "    {\n"
+                                            "      \"image_id\": 2,\n"
+                                            "      \"name\": \"rs_valid_1.png\",\n"
+                                            "      \"camera_id\": 1,\n"
+                                            "      \"omega_camera\": [0.0, 10.0, 0.0],\n"
+                                            "      \"velocity_camera\": [4.0, 0.0, 0.0]\n"
+                                            "    }\n"
+                                            "  ]\n"
+                                            "}\n";
+    }
+    {
+        const auto loaded = lfs::io::read_colmap_cameras_only(rs_sparse);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+        const auto& cams = std::get<0>(*loaded);
+        ASSERT_EQ(cams.size(), 2u);
+
+        const auto& c0 = *cams[0];
+        EXPECT_TRUE(c0.has_rolling_shutter());
+        EXPECT_EQ(c0.shutter_type(), lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM);
+        EXPECT_NEAR(c0.rolling_shutter().readout_seconds, 0.0121f, 1e-6f);
+        ASSERT_NE(c0.world_view_transform_start_ptr(), nullptr);
+        ASSERT_NE(c0.world_view_transform_end_ptr(), nullptr);
+        const auto s0 = c0.world_view_transform_start().cpu().to_vector();
+        const auto e0 = c0.world_view_transform_end().cpu().to_vector();
+        ASSERT_EQ(s0.size(), 16u);
+        ASSERT_EQ(e0.size(), 16u);
+        EXPECT_NEAR(s0[3], 0.1f, 1e-5f);
+        EXPECT_NEAR(e0[3], -0.1f, 1e-5f);
+        EXPECT_NEAR(s0[2], static_cast<float>(std::sin(0.05)), 1e-5f);
+        EXPECT_NEAR(e0[2], static_cast<float>(-std::sin(0.05)), 1e-5f);
+
+        const auto& c1 = *cams[1];
+        EXPECT_TRUE(c1.has_rolling_shutter());
+        EXPECT_EQ(c1.shutter_type(), lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM);
+        ASSERT_NE(c1.world_view_transform_start_ptr(), nullptr);
+        ASSERT_NE(c1.world_view_transform_end_ptr(), nullptr);
+        const auto s1 = c1.world_view_transform_start().cpu().to_vector();
+        const auto e1 = c1.world_view_transform_end().cpu().to_vector();
+        // omega_dt_y = 10 * 0.0121 = 0.121 rad -> start rotates by +0.0605 rad, end by -0.0605 rad.
+        EXPECT_NEAR(s1[2], static_cast<float>(std::sin(0.0605)), 1e-5f);
+        EXPECT_NEAR(e1[2], static_cast<float>(-std::sin(0.0605)), 1e-5f);
+    }
+
+    // 3. Malformed sidecar logs a warning and degrades cleanly to GLOBAL without failing dataset load.
+    const auto bad_sparse = write_model("rs_bad", {2.0});
+    {
+        std::ofstream bad_out(bad_sparse / "rolling-shutter.json");
+        bad_out << "{ not valid json";
+    }
+    {
+        const auto loaded = lfs::io::read_colmap_cameras_only(bad_sparse);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+        const auto& cams = std::get<0>(*loaded);
+        ASSERT_EQ(cams.size(), 1u);
+        EXPECT_FALSE(cams[0]->has_rolling_shutter());
+        EXPECT_EQ(cams[0]->world_view_transform_start_ptr(), nullptr);
+    }
+}
+
+TEST_F(ColmapCameraImportTest, RollingShutterCameraMaintainsSymmetricStartEndAcrossPoseUpdates) {
+    auto R0 = lfs::core::Tensor::eye(3, lfs::core::Device::CPU);
+    auto T0 = lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f}, {3}, lfs::core::Device::CPU);
+    lfs::core::Camera cam(R0, T0, 50.0f, 50.0f, 32.0f, 24.0f, {}, {},
+                          lfs::core::CameraModelType::PINHOLE, "rs_cam.png", "", "", 64, 48, 0, 1);
+
+    // GLOBAL default has zero extra allocations and null start/end pointers.
+    EXPECT_FALSE(cam.has_rolling_shutter());
+    EXPECT_EQ(cam.world_view_transform_start_ptr(), nullptr);
+    EXPECT_EQ(cam.world_view_transform_end_ptr(), nullptr);
+    EXPECT_FALSE(cam.world_view_transform_start().is_valid());
+    EXPECT_FALSE(cam.world_view_transform_end().is_valid());
+
+    const auto cam_center = [](const std::vector<float>& w2c) {
+        std::array<float, 3> c{};
+        for (int j = 0; j < 3; ++j)
+            c[j] = -(w2c[j] * w2c[3] + w2c[4 + j] * w2c[7] + w2c[8 + j] * w2c[11]);
+        return c;
+    };
+
+    const std::array<float, 3> omega_dt{0.0f, 0.08f, 0.0f};
+    const std::array<float, 3> vel_dt{0.20f, 0.0f, 0.0f};
+    cam.set_rolling_shutter(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM, omega_dt, vel_dt, 0.0121f);
+    ASSERT_TRUE(cam.has_rolling_shutter());
+    const float* const start_ptr_orig = cam.world_view_transform_start_ptr();
+    const float* const end_ptr_orig = cam.world_view_transform_end_ptr();
+    ASSERT_NE(start_ptr_orig, nullptr);
+    ASSERT_NE(end_ptr_orig, nullptr);
+
+    // Symmetric around mid-frame center (0, 0, -2): c_start = (-0.1, 0, -2), c_end = (+0.1, 0, -2).
+    {
+        const auto s = cam.world_view_transform_start().cpu().to_vector();
+        const auto e = cam.world_view_transform_end().cpu().to_vector();
+        const auto cs = cam_center(s);
+        const auto ce = cam_center(e);
+        EXPECT_NEAR(cs[0], -0.10f, 1e-5f);
+        EXPECT_NEAR(ce[0], 0.10f, 1e-5f);
+        EXPECT_NEAR(cs[2], -2.0f, 1e-5f);
+        EXPECT_NEAR(ce[2], -2.0f, 1e-5f);
+        EXPECT_NEAR(s[2], static_cast<float>(std::sin(0.04)), 1e-5f);
+        EXPECT_NEAR(e[2], static_cast<float>(-std::sin(0.04)), 1e-5f);
+    }
+
+    // translate() shifts mid, start, and end camera centers identically in world space.
+    cam.translate(lfs::core::Tensor::from_vector({1.5f, -0.5f, 0.25f}, {3}, lfs::core::Device::CPU));
+    {
+        const auto s = cam.world_view_transform_start().cpu().to_vector();
+        const auto e = cam.world_view_transform_end().cpu().to_vector();
+        const auto cs = cam_center(s);
+        const auto ce = cam_center(e);
+        EXPECT_NEAR(cs[0], 1.40f, 1e-5f);
+        EXPECT_NEAR(ce[0], 1.60f, 1e-5f);
+        EXPECT_NEAR(cs[1], -0.50f, 1e-5f);
+        EXPECT_NEAR(ce[1], -0.50f, 1e-5f);
+        EXPECT_NEAR(cs[2], -1.75f, 1e-5f);
+        EXPECT_NEAR(ce[2], -1.75f, 1e-5f);
+    }
+
+    // set_pose() preserves start_rel / end_rel in the rotated camera frame and keeps device pointers stable.
+    const auto R90 = lfs::core::Tensor::from_vector({0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f},
+                                                    {3, 3}, lfs::core::Device::CPU);
+    const auto T_new = lfs::core::Tensor::from_vector({0.5f, -1.0f, 3.0f}, {3}, lfs::core::Device::CPU);
+    cam.set_pose(R90, T_new, nullptr);
+    EXPECT_EQ(cam.world_view_transform_start_ptr(), start_ptr_orig);
+    EXPECT_EQ(cam.world_view_transform_end_ptr(), end_ptr_orig);
+    {
+        const auto mid = cam.world_view_transform().cpu().to_vector();
+        const auto s = cam.world_view_transform_start().cpu().to_vector();
+        const auto e = cam.world_view_transform_end().cpu().to_vector();
+        const auto cm = cam_center(mid);
+        const auto cs = cam_center(s);
+        const auto ce = cam_center(e);
+        // Camera +X maps to world +Z under R90^T (row 0 of R90 is [0, 0, 1]), so start/end shift along +Z by 0.20.
+        EXPECT_NEAR(0.5f * (cs[0] + ce[0]), cm[0], 1e-5f);
+        EXPECT_NEAR(0.5f * (cs[1] + ce[1]), cm[1], 1e-5f);
+        EXPECT_NEAR(0.5f * (cs[2] + ce[2]), cm[2], 1e-5f);
+        EXPECT_NEAR(ce[2] - cs[2], 0.20f, 1e-5f);
+    }
+
+    // set_device_pose() updates GPU start/end poses asynchronously without breaking pointer stability.
+    const auto dev_w2c = lfs::core::Tensor::from_vector(
+        {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+        {16}, lfs::core::Device::CUDA);
+    const auto dev_pos = lfs::core::Tensor::from_vector({0.0f, 0.0f, -4.0f}, {3}, lfs::core::Device::CUDA);
+    cam.set_device_pose(dev_w2c.ptr<float>(), dev_pos.ptr<float>(), nullptr);
+    EXPECT_EQ(cam.world_view_transform_start_ptr(), start_ptr_orig);
+    EXPECT_EQ(cam.world_view_transform_end_ptr(), end_ptr_orig);
+    {
+        const auto s = cam.world_view_transform_start().cpu().to_vector();
+        const auto e = cam.world_view_transform_end().cpu().to_vector();
+        const auto cs = cam_center(s);
+        const auto ce = cam_center(e);
+        EXPECT_NEAR(cs[0], -0.10f, 1e-5f);
+        EXPECT_NEAR(ce[0], 0.10f, 1e-5f);
+        EXPECT_NEAR(cs[2], -4.0f, 1e-5f);
+        EXPECT_NEAR(ce[2], -4.0f, 1e-5f);
+    }
+
+    // Pose-clone constructor preserves rolling shutter state cleanly.
+    lfs::core::Camera cloned(cam, cam.world_view_transform().clone());
+    EXPECT_TRUE(cloned.has_rolling_shutter());
+    EXPECT_EQ(cloned.shutter_type(), lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM);
+    const auto cs_clone = cloned.world_view_transform_start().cpu().to_vector();
+    const auto cs_orig = cam.world_view_transform_start().cpu().to_vector();
+    for (size_t i = 0; i < 16; ++i)
+        EXPECT_NEAR(cs_clone[i], cs_orig[i], 1e-6f);
+
+    cam.clear_rolling_shutter();
+    EXPECT_FALSE(cam.has_rolling_shutter());
+    EXPECT_EQ(cam.world_view_transform_start_ptr(), nullptr);
+    EXPECT_EQ(cam.world_view_transform_end_ptr(), nullptr);
+}

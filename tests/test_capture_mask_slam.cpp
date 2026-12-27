@@ -202,6 +202,14 @@ namespace {
         EXPECT_TRUE(std::isnan(outside[1]));
 
         metadata.report["product"] = "Osmo 360 II";
+        const auto calibrated_v2 = recordingPreviewCalibration(metadata);
+        ASSERT_TRUE(calibrated_v2);
+        const auto rear_v2 = (*calibrated_v2)[0].project({0, 0, -1});
+        const auto front_v2 = (*calibrated_v2)[1].project({0, 0, 1});
+        EXPECT_FLOAT_EQ(rear_v2[0], 1900.5f / 3840);
+        EXPECT_FLOAT_EQ(front_v2[0], 1920.5f / 3840);
+
+        metadata.report["product"] = "Osmo Action 5 Pro";
         EXPECT_FALSE(recordingPreviewCalibration(metadata));
         metadata.report["product"] = "Osmo 360";
         metadata.report["video_tracks"][0]["width"] = 1920;

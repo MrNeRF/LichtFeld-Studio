@@ -923,7 +923,31 @@ namespace lfs::training {
             size_t pending_pair_trim_target_ = 0;
         };
 
+        [[nodiscard]] ::ShutterType to_gsplat_shutter_type(const core::ShutterType type) noexcept {
+            switch (type) {
+            case core::ShutterType::ROLLING_TOP_TO_BOTTOM:
+                return ShutterType::ROLLING_TOP_TO_BOTTOM;
+            case core::ShutterType::ROLLING_LEFT_TO_RIGHT:
+                return ShutterType::ROLLING_LEFT_TO_RIGHT;
+            case core::ShutterType::ROLLING_BOTTOM_TO_TOP:
+                return ShutterType::ROLLING_BOTTOM_TO_TOP;
+            case core::ShutterType::ROLLING_RIGHT_TO_LEFT:
+                return ShutterType::ROLLING_RIGHT_TO_LEFT;
+            case core::ShutterType::GLOBAL:
+            default:
+                return ShutterType::GLOBAL;
+            }
+        }
+
         struct GsplatThreadLocalCaches {
+            struct ActiveRollingShutter {
+                uint64_t frame_id = 0;
+                const float* viewmat0 = nullptr;
+                const float* viewmat1 = nullptr;
+                ::ShutterType rs_type = ShutterType::GLOBAL;
+            };
+            static constexpr size_t kRollingShutterRingSize = 8u;
+
             PinnedDeviceFloats staging;
             MacroBinTuner macro_bin_tuner;
             core::Tensor K;
@@ -935,6 +959,41 @@ namespace lfs::training {
             core::Tensor depth_chw;
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
+            std::array<ActiveRollingShutter, kRollingShutterRingSize> rolling_shutter_frames{};
+            size_t rolling_shutter_cursor = 0u;
+
+            void record_rolling_shutter(const uint64_t frame_id,
+                                        const float* viewmat0,
+                                        const float* viewmat1,
+                                        const ::ShutterType rs_type) noexcept {
+                for (auto& slot : rolling_shutter_frames) {
+                    if (slot.frame_id == frame_id) {
+                        slot = {frame_id, viewmat0, viewmat1, rs_type};
+                        return;
+                    }
+                }
+                rolling_shutter_frames[rolling_shutter_cursor] = {frame_id, viewmat0, viewmat1, rs_type};
+                rolling_shutter_cursor = (rolling_shutter_cursor + 1u) % kRollingShutterRingSize;
+            }
+
+            [[nodiscard]] ActiveRollingShutter take_rolling_shutter(const uint64_t frame_id,
+                                                                    const float* fallback_viewmat) noexcept {
+                for (auto& slot : rolling_shutter_frames) {
+                    if (slot.frame_id == frame_id) {
+                        const ActiveRollingShutter found = slot;
+                        slot = {};
+                        return found;
+                    }
+                }
+                return ActiveRollingShutter{frame_id, fallback_viewmat, nullptr, ShutterType::GLOBAL};
+            }
+
+            void clear_rolling_shutter(const uint64_t frame_id) noexcept {
+                for (auto& slot : rolling_shutter_frames) {
+                    if (slot.frame_id == frame_id)
+                        slot = {};
+                }
+            }
         };
 
         thread_local GsplatThreadLocalCaches gsplat_thread_caches;
@@ -1036,6 +1095,17 @@ namespace lfs::training {
             const uint32_t image_height = (tile_height > 0) ? static_cast<uint32_t>(tile_height) : full_image_height;
 
             const float* viewmat_ptr = viewpoint_camera.world_view_transform_ptr();
+            const bool has_rolling_shutter =
+                viewpoint_camera.has_rolling_shutter() &&
+                viewpoint_camera.world_view_transform_start_ptr() != nullptr &&
+                viewpoint_camera.world_view_transform_end_ptr() != nullptr;
+            const ::ShutterType rs_type = has_rolling_shutter
+                                              ? to_gsplat_shutter_type(viewpoint_camera.shutter_type())
+                                              : ShutterType::GLOBAL;
+            const float* const viewmat0_ptr =
+                has_rolling_shutter ? viewpoint_camera.world_view_transform_start_ptr() : viewmat_ptr;
+            const float* const viewmat1_ptr =
+                has_rolling_shutter ? viewpoint_camera.world_view_transform_end_ptr() : nullptr;
 
             // Prepared undistortion already supplies pinhole intrinsics and undistorted images.
             // Ignore the retained camera model and coefficients to avoid applying distortion twice.
@@ -1458,11 +1528,12 @@ namespace lfs::training {
             tuner_token = tuner_plan.token;
 
             // Camera-space rays depend on the intrinsics alone, so views of one camera share them.
-            // Perfect pinhole rays are cheaper to compute than to read.
+            // Perfect pinhole rays are cheaper to compute than to read; rolling shutter computes
+            // per-band world rays via for_each_ray_band instead of reusing global-shutter rays.
             std::shared_ptr<const gsplat_lfs::CameraRayOctEntry> camera_rays_oct_ref;
             const bool perfect_pinhole = camera_model == CameraModelType::PINHOLE &&
                                          !radial_ptr && !tangential_ptr && !thin_prism_ptr;
-            if (can_cache_camera_rays && !perfect_pinhole) {
+            if (can_cache_camera_rays && !perfect_pinhole && rs_type == ShutterType::GLOBAL) {
                 LFS_CUDA_CHECK(cudaGetDevice(&ray_key.device));
                 camera_rays_oct_ref = gsplat_lfs::ensure_gsplat_camera_rays_oct(
                     ray_key, K_ptr, radial_ptr, tangential_ptr, thin_prism_ptr, fwd_stream);
@@ -1473,11 +1544,11 @@ namespace lfs::training {
             // Step 1: Projection
             gsplat_lfs::projection_ut_3dgs_fused(
                 means_ptr, quats_ptr, scales_ptr, opacities_ptr,
-                viewmat_ptr, nullptr, K_ptr,
+                viewmat0_ptr, viewmat1_ptr, K_ptr,
                 N, C, image_width, image_height,
                 eps2d, near_plane, far_plane, radius_clip,
                 calc_compensations, camera_model,
-                ut_params, ShutterType::GLOBAL,
+                ut_params, rs_type,
                 radial_ptr, tangential_ptr, thin_prism_ptr,
                 radii_ptr_out, means2d_ptr_out, depths_ptr_out, conics_ptr_out,
                 compensations_ptr_out, dilations_ptr_out, fwd_stream);
@@ -1487,7 +1558,8 @@ namespace lfs::training {
             uint32_t active_tile_size = tuner_plan.tile_size;
             uint32_t active_tile_width = (W + active_tile_size - 1u) / active_tile_size;
             uint32_t active_tile_height = (H + active_tile_size - 1u) / active_tile_size;
-            const float* const slab_ptr = conics_ptr_out;
+            // Single-pose 2D slabs are valid only under global shutter (matching Rasterization.cpp).
+            const float* const slab_ptr = (rs_type == ShutterType::GLOBAL) ? conics_ptr_out : nullptr;
 
             const auto count_state = gsplat_lfs::intersect_tile_count_async(
                 means2d_ptr_out, radii_ptr_out,
@@ -1503,13 +1575,13 @@ namespace lfs::training {
                     render_mode == GsplatRenderMode::RGB_D_N) {
                     gsplat_lfs::launch_spherical_harmonics_swizzled_fwd_kernel(
                         sh_degree, sh_layout_degree, channels,
-                        means_ptr, viewmat_ptr, C, N,
+                        means_ptr, viewmat0_ptr, C, N,
                         sh0_ptr, shN_ptr, nullptr, radii_ptr_out,
                         colors_ptr_out, fwd_stream, sh_value_bounds);
                 }
                 if (channels != 3u) {
                     gsplat_lfs::geometry_features_fwd(
-                        means_ptr, quats_ptr, scales_ptr, viewmat_ptr, colors_ptr_out,
+                        means_ptr, quats_ptr, scales_ptr, viewmat0_ptr, colors_ptr_out,
                         N, C, channels, camera_model, fwd_stream);
                 }
             }
@@ -1586,16 +1658,18 @@ namespace lfs::training {
                      .image_width = image_width,
                      .image_height = image_height,
                      .tile_size = active_tile_size,
-                     .viewmats0 = viewmat_ptr,
+                     .viewmats0 = viewmat0_ptr,
+                     .viewmats1 = viewmat1_ptr,
                      .Ks = K_ptr,
                      .camera_model = camera_model,
+                     .rs_type = rs_type,
                      .radial_coeffs = radial_ptr,
                      .tangential_coeffs = tangential_ptr,
                      .thin_prism_coeffs = thin_prism_ptr,
                      .tile_offsets = tile_offsets_ptr_out,
                      .flatten_ids = batch.flatten_ids,
-                     .means2d = means2d_ptr_out,
-                     .radii = radii_ptr_out,
+                     .means2d = (rs_type == ShutterType::GLOBAL) ? means2d_ptr_out : nullptr,
+                     .radii = (rs_type == ShutterType::GLOBAL) ? radii_ptr_out : nullptr,
                      .camera_rays_oct = camera_rays_oct_ptr,
                      .tiles = tiles,
                      .surface_depth = surface_depth},
@@ -1778,8 +1852,15 @@ namespace lfs::training {
             ctx.render_tile_width = tile_width;
             ctx.render_tile_height = tile_height;
 
+            if (rs_type != ShutterType::GLOBAL) {
+                gsplat_thread_caches.record_rolling_shutter(frame_id, viewmat0_ptr, viewmat1_ptr, rs_type);
+            } else {
+                gsplat_thread_caches.clear_rolling_shutter(frame_id);
+            }
+
             return std::pair{render_output, ctx};
         } catch (const lfs::Exception& exception) {
+            gsplat_thread_caches.clear_rolling_shutter(frame_id);
             gsplat_thread_caches.macro_bin_tuner.abort_forward(tuner_token);
             arena.end_frame(frame_id, core::getCurrentCUDAStream());
             auto error = exception.error();
@@ -1792,6 +1873,7 @@ namespace lfs::training {
             // End on the same stream begin_frame used (same guard → same value),
             // not the streamless device-sync path, so the arena frame chain stays
             // intact for the next frame instead of falling back to a full sync.
+            gsplat_thread_caches.clear_rolling_shutter(frame_id);
             gsplat_thread_caches.macro_bin_tuner.abort_forward(tuner_token);
             arena.end_frame(frame_id, core::getCurrentCUDAStream());
             throw;
@@ -2066,8 +2148,9 @@ namespace lfs::training {
                 }
             }
 
+            const auto bwd_rs = gsplat_thread_caches.take_rolling_shutter(ctx.frame_id, ctx.viewmat_ptr);
             const float2* camera_rays_oct_ptr = nullptr;
-            if (ctx.camera_rays_oct_ref) {
+            if (bwd_rs.rs_type == ShutterType::GLOBAL && ctx.camera_rays_oct_ref) {
                 ctx.camera_rays_oct_ref->prepare_for_stream(stream);
                 camera_rays_oct_ptr = ctx.camera_rays_oct_ref->data();
             }
@@ -2088,9 +2171,11 @@ namespace lfs::training {
                           .image_width = ctx.image_width,
                           .image_height = ctx.image_height,
                           .tile_size = ctx.tile_size,
-                          .viewmats0 = ctx.viewmat_ptr,
+                          .viewmats0 = bwd_rs.viewmat0,
+                          .viewmats1 = bwd_rs.viewmat1,
                           .Ks = ctx.K_ptr,
                           .camera_model = ctx.camera_model,
+                          .rs_type = bwd_rs.rs_type,
                           .radial_coeffs = ctx.radial_ptr,
                           .tangential_coeffs = ctx.tangential_ptr,
                           .thin_prism_coeffs = ctx.thin_prism_ptr,
@@ -2191,7 +2276,7 @@ namespace lfs::training {
                         n_sz * ch_sz * sizeof(float), stream)),
                     .channels = channels,
                     .means = ctx.means,
-                    .viewmat = ctx.viewmat_ptr,
+                    .viewmat = bwd_rs.viewmat0,
                     .stream = stream};
             }
 
@@ -2203,6 +2288,7 @@ namespace lfs::training {
             arena.end_frame(ctx.frame_id, stream);
             return pending_shN_step;
         } catch (...) {
+            gsplat_thread_caches.clear_rolling_shutter(ctx.frame_id);
             gsplat_thread_caches.macro_bin_tuner.abort_forward(ctx.tuner_token);
             arena.end_frame(ctx.frame_id, stream);
             throw;
@@ -2213,6 +2299,8 @@ namespace lfs::training {
         const bool had_gsplat_activity = gsplat_thread_caches.K.is_valid();
         gsplat_thread_caches.staging.release();
         gsplat_thread_caches.macro_bin_tuner.release();
+        gsplat_thread_caches.rolling_shutter_frames = {};
+        gsplat_thread_caches.rolling_shutter_cursor = 0u;
         gsplat_thread_caches.K = {};
         gsplat_thread_caches.radial = {};
         gsplat_thread_caches.tangential = {};
