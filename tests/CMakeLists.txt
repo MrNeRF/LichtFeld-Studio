@@ -288,6 +288,12 @@ target_link_libraries(lichtfeld_model_registration_tests PRIVATE lfs_geometry GT
 add_test(NAME lichtfeld.model_registration COMMAND lichtfeld_model_registration_tests)
 set_tests_properties(lichtfeld.model_registration PROPERTIES LABELS "cpu;geometry" TIMEOUT 300)
 
+add_executable(lichtfeld_level_estimation_tests test_level_estimation.cpp)
+target_compile_features(lichtfeld_level_estimation_tests PRIVATE cxx_std_23)
+target_link_libraries(lichtfeld_level_estimation_tests PRIVATE lfs_geometry GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.level_estimation COMMAND lichtfeld_level_estimation_tests)
+set_tests_properties(lichtfeld.level_estimation PROPERTIES LABELS "cpu;geometry" TIMEOUT 120)
+
 # =============================================================================
 # CPU-only visualizer tests (no LibTorch)
 # =============================================================================

@@ -2586,13 +2586,26 @@ def toggle_model_alignment_preview() -> None:
     """Switch between picking matching points and previewing model alignment"""
 
 def can_apply_align() -> bool:
-    """True when the align tool has 3 non-degenerate points ready to apply"""
+    """
+    True when the align tool has 3 non-degenerate points or a level found by auto_level ready to apply
+    """
 
 def apply_align() -> bool:
     """Request the running align modal to apply the current triangle"""
 
 def clear_align_points() -> None:
     """Request the running align modal to clear all picked points"""
+
+def auto_level() -> None:
+    """
+    Find the floor of the selection and preview it leveled. While that preview is open, try the next direction
+    """
+
+def can_auto_level() -> bool:
+    """Whether the selection can be leveled"""
+
+def get_auto_level_active() -> bool:
+    """Whether the align tool holds a level found by auto_level"""
 
 def get_align_preview() -> bool:
     """Whether the alignment result is being previewed"""

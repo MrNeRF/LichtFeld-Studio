@@ -887,7 +887,16 @@ class _GizmoToolbarController:
 
         active = active_tool_id == self._ALIGN_TOOL_ID
         can_apply = active and lf.ui.can_apply_align()
+        auto_level = lf.ui.get_auto_level_active()
+        next_direction = auto_level and lf.ui.get_align_preview()
         records = [
+            _button_record(
+                "align-auto-level", "align_auto_level", "", _icon_src("magnet"),
+                tooltip_key="align.auto_level_next" if next_direction else "align.auto_level",
+                tooltip_text="Try the next floor direction" if next_direction else "Level automatically",
+                label=_ui_label("align.auto_level_label", "Auto level"),
+                selected=auto_level, enabled=active and lf.ui.can_auto_level(),
+            ),
             _button_record(
                 "align-preview", "align_toggle_preview", "", _icon_src("scene/visible"),
                 tooltip_key="align.preview", tooltip_text="Preview alignment",
@@ -924,7 +933,7 @@ class _GizmoToolbarController:
                 tooltip_text="Axis snap",
                 label=_ui_label("align.snap", "Axis snap"),
                 selected=lf.ui.get_align_axis_snap(),
-                enabled=active,
+                enabled=active and not auto_level,
             ),
             _button_record(
                 "align-edge-to-axis",
@@ -935,7 +944,7 @@ class _GizmoToolbarController:
                 tooltip_text="Levels the plane, then turns edge 1 to 2 toward the red X arrow. Use Preview to compare.",
                 label=_ui_label("align.edge_label", "1 → 2 along X"),
                 selected=lf.ui.get_align_edge_to_axis(),
-                enabled=active,
+                enabled=active and not auto_level,
             ),
         ]
 
@@ -1321,6 +1330,12 @@ class _GizmoToolbarController:
                                                    "right": mode.OVERLAY_RIGHT, "wipe": mode.WIPE}[value])
             return
 
+        if action == "align_auto_level":
+            lf.ui.auto_level()
+            if lf.ui.get_auto_level_active():
+                lf.focus_selection()  # A turned scene often leaves the view.
+            return
+
         if action == "align_toggle_preview":
             lf.ui.toggle_align_preview()
             return
@@ -1331,6 +1346,10 @@ class _GizmoToolbarController:
 
         if action == "align_clear":
             lf.ui.clear_align_points()
+            return
+
+        # The style alone does not stop a click on these.
+        if action in ("align_toggle_snap", "align_toggle_edge_to_axis") and lf.ui.get_auto_level_active():
             return
 
         if action == "align_toggle_snap":
@@ -2313,6 +2332,8 @@ class _ViewportToolbarController:
                 align_split_mode = (split_mode, alignment.linked, alignment.display_mode,
                                     alignment.can_swap_roles, alignment.can_delete_pair, alignment.can_undo, alignment.has_pairs,
                                     alignment.auto_running)
+            else:
+                align_split_mode = (split_mode, lf.ui.get_auto_level_active(), lf.ui.can_auto_level())
             align_can_apply = alignment.can_apply if alignment.active else bool(call(False, getattr(lf.ui, "can_apply_align", None)))
             align_axis_snap = bool(call(True, getattr(lf.ui, "get_align_axis_snap", None)))
             align_edge_to_axis = lf.ui.get_align_edge_to_axis()
@@ -2456,6 +2477,7 @@ class _ViewportToolbarController:
             "model_alignment_apply",
             "model_alignment_clear",
             "model_alignment_pairs",
+            "align_auto_level",
             "align_toggle_preview",
             "align_apply",
             "align_clear",

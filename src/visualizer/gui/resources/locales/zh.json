@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "训练会话尚未准备好恢复。"
   },
   "align": {
+    "auto_level_label": "自动调平",
+    "auto_level": "自动调平：根据平整表面和照片找到地面，然后显示预览。",
+    "auto_level_next": "地面不对？尝试下一个方向。",
+    "auto_level_found": "已找到地面。请检查后再应用。",
+    "auto_level_uncertain": "最佳推测。应用前请确认地面在下方。",
+    "auto_level_photos_disagree": "部分照片与其他照片上下颠倒，相机解算可能有误。",
+    "auto_level_original": "原始场景。打开“预览对齐”可查看调平后的结果。",
+    "auto_level_help": "再次点击“自动调平”可尝试其他方向。“应用”会保留结果。{0}：恢复原状。",
+    "auto_level_no_height": "没有清晰的地面：高度保持不变。",
+    "auto_level_direction": "方向 {0} / {1}",
+    "auto_level_failed": "点或照片不足，无法找到地面。",
+    "auto_level_moved": "所选对象已移动。请重新运行自动调平。",
     "pair_recover_help": "{0}：恢复之前的点。",
     "pair_edit_help": "拖动点以移动。{0}：删除选中的点对。{1}：撤销上次编辑。{2}：退出且不应用。",
     "history_unavailable": "更改场景历史前，请先结束模型对齐。",

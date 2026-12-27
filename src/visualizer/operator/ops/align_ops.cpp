@@ -3,22 +3,28 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "align_ops.hpp"
+#include "core/camera.hpp"
+#include "core/exif.hpp"
+#include "core/logger.hpp"
 #include "core/services.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/string_keys.hpp"
 #include "model_alignment_ops.hpp"
+#include "model_snapshot.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
+#include "training/training_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
 #include <algorithm>
 #include <cmath>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <utility>
 
 namespace lfs::vis::op {
@@ -37,6 +43,170 @@ namespace lfs::vis::op {
 
     AlignPickPointOperator::AlignPickPointOperator()
         : PointPickOperator(services().alignPointPick(), 3, lichtfeld::Strings::Align::STATUS_NO_SURFACE) {}
+
+    namespace {
+        void collectSubtree(const core::Scene& scene, const core::NodeId id, std::vector<const core::SceneNode*>& nodes) {
+            const auto* const node = scene.getNodeById(id);
+            if (!node)
+                return;
+            nodes.push_back(node);
+            for (const auto child : node->children)
+                collectSubtree(scene, child, nodes);
+        }
+
+        // Points of the visible models and point clouds, in visualizer world space.
+        std::vector<glm::vec3> levelPoints(const core::Scene& scene, const std::vector<const core::SceneNode*>& nodes) {
+            constexpr std::size_t MAX_CLOUD_POINTS = 1'500'000;
+            std::vector<glm::vec3> points;
+            for (const auto* const node : nodes) {
+                if (!scene.isNodeEffectivelyVisible(node->id))
+                    continue;
+                const glm::mat4 world = vis::scene_coords::nodeVisualizerWorldTransform(scene, node->id);
+                const auto add = [&](const glm::vec3& point) { points.emplace_back(world * glm::vec4(point, 1.0f)); };
+                if (node->model) {
+                    for (const auto& splat : snapshotSplats(*node->model))
+                        if (splat.opacity > 0.3f)
+                            add(splat.position);
+                } else if (node->point_cloud && node->point_cloud->means.is_valid() && node->point_cloud->means.ndim() == 2 &&
+                           node->point_cloud->means.shape()[1] == 3) {
+                    const auto means = node->point_cloud->means.to(core::DataType::Float32).cpu().contiguous();
+                    const auto count = static_cast<std::size_t>(means.shape()[0]);
+                    const auto* const p = means.ptr<float>();
+                    for (std::size_t i = 0; i < count; i += count / MAX_CLOUD_POINTS + 1)
+                        add({p[3 * i], p[3 * i + 1], p[3 * i + 2]});
+                }
+            }
+            return points;
+        }
+
+        // The photos these nodes were made from, in visualizer world space.
+        std::vector<geometry::LevelView> levelViews(const core::Scene& scene, const std::vector<core::NodeId>& targets) {
+            constexpr std::size_t MAX_VIEWS = 200; // Each one opens its file.
+            std::vector<core::NodeId> roots;
+            for (auto id : targets) {
+                for (const auto* node = scene.getNodeById(id); node && node->parent_id != core::NULL_NODE;
+                     node = scene.getNodeById(id))
+                    id = node->parent_id;
+                if (std::ranges::find(roots, id) == roots.end())
+                    roots.push_back(id);
+            }
+            std::vector<const core::SceneNode*> cameras;
+            for (const auto root : roots)
+                collectSubtree(scene, root, cameras);
+            std::erase_if(cameras, [](const auto* node) {
+                return node->type != core::NodeType::CAMERA || !node->camera || !node->camera->R().is_valid() || !node->camera->T().is_valid();
+            });
+
+            std::vector<geometry::LevelView> views;
+            for (std::size_t i = 0; i < cameras.size(); i += (cameras.size() + MAX_VIEWS - 1) / MAX_VIEWS) {
+                const auto& camera = *cameras[i]->camera;
+                const auto rotation = camera.R().cpu().contiguous();
+                const auto translation = camera.T().cpu().contiguous();
+                if (rotation.numel() != 9 || translation.numel() != 3)
+                    continue;
+                // Row-major world-to-camera, so glm reads it as camera-to-world.
+                const glm::mat3 to_world = glm::make_mat3(rotation.ptr<float>());
+                const glm::vec3 center = to_world * -glm::make_vec3(translation.ptr<float>());
+                // The stored pixels follow the sensor; the tag tells which side of them is the bottom.
+                const auto orientation = core::read_photo_exif(camera.image_path()).orientation;
+                glm::vec3 down(0.0f, 1.0f, 0.0f);
+                switch (orientation.value_or(1)) {
+                case 3:
+                case 4: down = {0.0f, -1.0f, 0.0f}; break;
+                case 5:
+                case 6: down = {1.0f, 0.0f, 0.0f}; break;
+                case 7:
+                case 8: down = {-1.0f, 0.0f, 0.0f}; break;
+                default: break;
+                }
+                const glm::mat4 world = vis::scene_coords::nodeVisualizerWorldTransform(scene, cameras[i]->id);
+                views.push_back({.center = glm::vec3(world * glm::vec4(center, 1.0f)),
+                                 .right = glm::mat3(world) * (to_world * glm::vec3(down.y, -down.x, 0.0f)),
+                                 .down = glm::mat3(world) * (to_world * down),
+                                 .orientation_known = orientation.has_value()});
+            }
+            return views;
+        }
+    } // namespace
+
+    OperatorResult AlignPickPointOperator::invoke(OperatorContext& ctx, OperatorProperties& props) {
+        const auto result = PointPickOperator::invoke(ctx, props);
+        if (props.get_or<bool>("auto_level", false)) {
+            press_active_ = false; // No click started this.
+            autoLevelOrNext(ctx);
+        }
+        return result;
+    }
+
+    void AlignPickPointOperator::pointsCleared() {
+        if (!auto_level_)
+            return;
+        auto_level_.reset();
+        services().alignPointPick().notifyChanged(); // There may have been no point to clear.
+    }
+
+    void AlignPickPointOperator::autoLevelOrNext(OperatorContext& ctx) {
+        if (auto_level_ && services().getAlignPreviewEnabled()) {
+            auto_level_->current = (auto_level_->current + 1) % auto_level_->choices.size();
+            (void)updatePreview(ctx);
+            return;
+        }
+        restorePreview(ctx);
+        clearAllPoints();
+        const auto& scene = ctx.scene().getScene();
+        const auto targets = resolvePointPickTargets(ctx, true);
+        if (targets.empty()) {
+            setStatus(lichtfeld::Strings::Align::STATUS_NO_TARGET, 2.0);
+            return;
+        }
+        AutoLevel level;
+        try {
+            std::vector<const core::SceneNode*> nodes;
+            for (const auto id : targets) {
+                level.targets.emplace_back(scene.getNodeById(id)->uuid, vis::scene_coords::nodeVisualizerWorldTransform(scene, id));
+                collectSubtree(scene, id, nodes);
+            }
+            const auto points = [&] {
+                auto* const trainers = services().trainerOrNull();
+                const ModelReadGuard guard(trainers ? trainers->getTrainer() : nullptr);
+                return levelPoints(scene, nodes);
+            }();
+            const auto views = levelViews(scene, targets);
+            const auto estimate = geometry::estimateLevel(points, views);
+            if (!estimate) {
+                setStatus("align.auto_level_failed", 5.0);
+                return;
+            }
+            glm::dvec3 sum(0.0);
+            std::size_t count = 0;
+            for (const auto& point : points) {
+                const glm::dvec3 p(point);
+                if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                    sum += p;
+                    ++count;
+                }
+            }
+            const glm::vec3 center = count ? glm::vec3(sum / static_cast<double>(count)) : glm::vec3(0.0f);
+            level.confidence = estimate->confidence;
+            for (const auto& down : estimate->down) {
+                const auto floor = geometry::estimateFloorHeight(points, views, down);
+                level.choices.push_back({computeLevelTransform(down, center, floor), floor.has_value()});
+            }
+            const auto& best = estimate->down.front();
+            LOG_INFO("Auto level: {} points, {} photos, down ({:.4f}, {:.4f}, {:.4f}), confidence {}, floor {}",
+                     points.size(), views.size(), best.x, best.y, best.z, static_cast<int>(level.confidence),
+                     level.choices.front().floor_found ? "found" : "not found");
+        } catch (const std::exception& e) {
+            LOG_ERROR("Auto level could not read the scene: {}", e.what());
+            setStatus("align.auto_level_failed", 5.0);
+            return;
+        }
+        auto_level_ = std::move(level);
+        if (!updatePreview(ctx))
+            auto_level_.reset();
+        services().alignPointPick().notifyChanged();
+        markOverlayDirty();
+    }
 
     std::optional<OperatorResult> AlignPickPointOperator::prepareModal(OperatorContext& ctx) {
         if (!preview_targets_.empty()) {
@@ -74,7 +244,7 @@ namespace lfs::vis::op {
     }
 
     bool AlignPickPointOperator::applyPickedPoints(OperatorContext& ctx, float /*value*/) {
-        return picked_points_.size() == 3 && pointsAreNonDegenerate(picked_points_) && applyAlignment(ctx);
+        return (auto_level_ || pointsAreNonDegenerate(picked_points_)) && applyAlignment(ctx);
     }
 
     void AlignPickPointOperator::handleToolUiAction(OperatorContext& ctx, const PointPickState::UiAction action) {
@@ -85,13 +255,15 @@ namespace lfs::vis::op {
                 (void)updatePreview(ctx);
         } else if (action == PointPickState::UiAction::RefreshPreview && services().getAlignPreviewEnabled()) {
             (void)updatePreview(ctx);
+        } else if (action == PointPickState::UiAction::AutoLevel) {
+            autoLevelOrNext(ctx);
         }
     }
 
     OperatorResult AlignPickPointOperator::handleToolAction(OperatorContext& ctx, const input::Action action) {
         if (action != input::Action::APPLY_ALIGNMENT)
             return OperatorResult::PASS_THROUGH;
-        if (picked_points_.size() == 3 && applyAlignment(ctx)) {
+        if ((auto_level_ || picked_points_.size() == 3) && applyAlignment(ctx)) {
             clearAllPoints();
             return OperatorResult::FINISHED;
         }
@@ -146,7 +318,7 @@ namespace lfs::vis::op {
     }
 
     bool AlignPickPointOperator::updatePreview(OperatorContext& ctx) {
-        if (!pointsAreNonDegenerate(picked_points_)) {
+        if (!auto_level_ && !pointsAreNonDegenerate(picked_points_)) {
             return false;
         }
         auto& scene = ctx.scene().getScene();
@@ -160,16 +332,30 @@ namespace lfs::vis::op {
                 setStatus(lichtfeld::Strings::Align::STATUS_NO_TARGET, 2.0);
                 return false;
             }
+            if (auto_level_ && !std::ranges::equal(preview_targets_, auto_level_->targets, [](const auto& now, const auto& then) {
+                    return now.uuid == then.first && now.world == then.second;
+                })) {
+                preview_targets_.clear();
+                auto_level_.reset();
+                services().alignPointPick().notifyChanged();
+                setStatus("align.auto_level_moved", 5.0);
+                return false;
+            }
             preview_snap_world_ = resolveAlignSnapTargetWorld(ctx.scene());
             preview_facing_ = capturedFacing();
         }
-        AlignTransformInputs inputs{.p0 = picked_points_[0], .p1 = picked_points_[1], .p2 = picked_points_[2]};
-        inputs.setFacing(preview_facing_);
-        if (services().getAlignAxisSnapEnabled()) {
-            inputs.snap_node_world = preview_snap_world_;
+        std::optional<glm::mat4> transform;
+        if (auto_level_) {
+            transform = auto_level_->choices[auto_level_->current].transform;
+        } else {
+            AlignTransformInputs inputs{.p0 = picked_points_[0], .p1 = picked_points_[1], .p2 = picked_points_[2]};
+            inputs.setFacing(preview_facing_);
+            if (services().getAlignAxisSnapEnabled()) {
+                inputs.snap_node_world = preview_snap_world_;
+            }
+            inputs.edge_to_world_x = services().getAlignEdgeToAxisEnabled();
+            transform = computeAlignTransform(inputs);
         }
-        inputs.edge_to_world_x = services().getAlignEdgeToAxisEnabled();
-        const auto transform = computeAlignTransform(inputs);
         if (!transform) {
             restorePreview(ctx);
             return false;
@@ -282,6 +468,26 @@ namespace lfs::vis::op {
         return true;
     }
 
+    glm::mat4 rotationToWorldUp(const glm::vec3& up) {
+        constexpr glm::vec3 kTargetUp(0.0f, 1.0f, 0.0f);
+        const float up_dot = glm::dot(up, kTargetUp);
+        const glm::vec3 axis = glm::cross(up, kTargetUp);
+        const float axis_len = glm::length(axis);
+        if (axis_len > 1e-6f) {
+            return glm::rotate(glm::mat4(1.0f), std::atan2(axis_len, up_dot), axis / axis_len);
+        }
+        return up_dot < 0.0f ? glm::rotate(glm::mat4(1.0f), glm::pi<float>(), glm::vec3(1.0f, 0.0f, 0.0f)) : glm::mat4(1.0f);
+    }
+
+    glm::mat4 computeLevelTransform(const glm::vec3& down, const glm::vec3& center, const std::optional<float> floor_height) {
+        const glm::vec3 up = -glm::normalize(down);
+        glm::vec3 leveled_center = center;
+        if (floor_height) {
+            leveled_center.y = glm::dot(center, up) - *floor_height;
+        }
+        return glm::translate(glm::mat4(1.0f), leveled_center) * rotationToWorldUp(up) * glm::translate(glm::mat4(1.0f), -center);
+    }
+
     std::optional<glm::mat4> computeAlignTransform(const AlignTransformInputs& in) {
         const glm::vec3 v01 = in.p1 - in.p0;
         const glm::vec3 v02 = in.p2 - in.p0;
@@ -299,25 +505,14 @@ namespace lfs::vis::op {
             (void)snapAlignNormalToNodeAxes(normal, *in.snap_node_world);
         }
 
-        constexpr glm::vec3 kTargetUp(0.0f, 1.0f, 0.0f);
-        glm::mat4 rotation(1.0f);
-        const float up_dot = glm::dot(normal, kTargetUp);
-        const glm::vec3 axis = glm::cross(normal, kTargetUp);
-        const float axis_len = glm::length(axis);
-        if (axis_len > 1e-6f) {
-            const float angle = std::atan2(axis_len, up_dot);
-            rotation = glm::rotate(glm::mat4(1.0f), angle, axis / axis_len);
-        } else if (up_dot < 0.0f) {
-            rotation = glm::rotate(glm::mat4(1.0f), glm::pi<float>(), glm::vec3(1.0f, 0.0f, 0.0f));
-        }
-
+        glm::mat4 rotation = rotationToWorldUp(normal);
         if (in.edge_to_world_x) {
             rotation = alignEdgeToWorldXRotation(rotation, in.p0, in.p1) * rotation;
         }
 
         const glm::mat4 to_origin = glm::translate(glm::mat4(1.0f), -center);
         const glm::mat4 from_origin =
-            glm::translate(glm::mat4(1.0f), center - glm::dot(center, kTargetUp) * kTargetUp);
+            glm::translate(glm::mat4(1.0f), glm::vec3(center.x, 0.0f, center.z));
         return from_origin * rotation * to_origin;
     }
 

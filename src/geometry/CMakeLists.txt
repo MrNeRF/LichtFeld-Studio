@@ -12,6 +12,7 @@ set(GEOMETRY_SOURCES
     euclidean_transform.cpp
     bounding_box.cpp
     geometry_misc.cpp
+    level_estimation.cpp
     model_registration.cpp
 )
 

@@ -17,7 +17,11 @@ namespace lfs::core {
         std::optional<double> exposure_ev;
         std::optional<std::chrono::local_time<std::chrono::milliseconds>> capture_time;
         bool complete_exposure = false; // Shutter time, aperture and ISO are all available.
+        std::optional<int> orientation; // The Exif value, 1 to 8. The stored pixels are not turned by it.
     };
+
+    /// Tags of this file alone.
+    [[nodiscard]] LFS_CORE_API PhotoExif read_photo_exif(const std::filesystem::path& image);
 
     /// Exposure and local capture time from the photograph or its full-resolution copy.
     [[nodiscard]] LFS_CORE_API PhotoExif photo_exif_for_training_image(

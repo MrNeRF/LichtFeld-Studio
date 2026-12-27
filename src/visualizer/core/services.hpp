@@ -41,6 +41,7 @@ namespace lfs::vis {
             RefreshPreview,
             DeleteSelected,
             AutoAlign,
+            AutoLevel,
         };
 
         void setPickedPoints(std::vector<glm::vec3> points) {

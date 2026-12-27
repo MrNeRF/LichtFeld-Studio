@@ -141,6 +141,18 @@ namespace lfs::python {
             return vis::op::operators().dispatchModalEvent(event);
         }
 
+        // The click on the toolbar button took the keyboard focus, and Escape has to reach the preview.
+        void returnKeysToViewport() {
+            if (auto* const controller = vis::InputController::instance())
+                controller->focusViewportKeyboard();
+        }
+
+        bool alignAutoLevelActive() {
+            const auto picker = std::dynamic_pointer_cast<const vis::op::AlignPickPointOperator>(
+                vis::op::operators().activeCppModal(vis::op::BuiltinOp::AlignPickPoint));
+            return picker && picker->autoLevel();
+        }
+
     } // namespace
 
     using lfs::training::CommandCenter;
@@ -5061,10 +5073,11 @@ namespace lfs::python {
             []() -> bool {
                 const auto* scene = lfs::vis::services().sceneOrNull();
                 return scene &&
-                       lfs::vis::op::pointsAreNonDegenerate(lfs::vis::services().alignPointPick().getPickedPoints()) &&
+                       (alignAutoLevelActive() ||
+                        lfs::vis::op::pointsAreNonDegenerate(lfs::vis::services().alignPointPick().getPickedPoints())) &&
                        lfs::vis::op::resolveAlignSnapTargetWorld(*scene).has_value();
             },
-            "True when the align tool has 3 non-degenerate points ready to apply");
+            "True when the align tool has 3 non-degenerate points or a level found by auto_level ready to apply");
 
         m.def(
             "apply_align",
@@ -5083,8 +5096,22 @@ namespace lfs::python {
             },
             "Request the running align modal to clear all picked points");
 
+        m.def(
+            "auto_level", [] { invoke_on_viewer([] {
+                                   returnKeysToViewport();
+                                   if (dispatchPointPickUiAction(vis::op::BuiltinOp::AlignPickPoint, vis::services().alignPointPick(),
+                                                                 vis::PointPickState::UiAction::AutoLevel))
+                                       return;
+                                   vis::op::OperatorProperties props;
+                                   props.set("auto_level", true);
+                                   (void)vis::op::operators().invoke(vis::op::BuiltinOp::AlignPickPoint, &props);
+                               }); },
+            "Find the floor of the selection and preview it leveled. While that preview is open, try the next direction");
+        m.def("can_auto_level", [] { return vis::op::operators().poll(vis::op::BuiltinOp::AlignPickPoint); }, "Whether the selection can be leveled");
+        m.def("get_auto_level_active", [] { return alignAutoLevelActive(); }, "Whether the align tool holds a level found by auto_level");
+
         m.def("get_align_preview", [] { return lfs::vis::services().getAlignPreviewEnabled(); }, "Whether the alignment result is being previewed");
-        m.def("toggle_align_preview", [] { (void)dispatchPointPickUiAction(vis::op::BuiltinOp::AlignPickPoint,
+        m.def("toggle_align_preview", [] { returnKeysToViewport(); (void)dispatchPointPickUiAction(vis::op::BuiltinOp::AlignPickPoint,
                                                                            vis::services().alignPointPick(), vis::PointPickState::UiAction::TogglePreview); }, "Switch between the original scene and the alignment preview");
 
         m.def(

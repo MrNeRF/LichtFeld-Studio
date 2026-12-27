@@ -420,6 +420,24 @@ namespace lfs::vis::tools {
         } else if (in_review) {
             facing.camera_pos = services().getAlignCameraPosition();
         }
+        if (const auto* level = picker && picker->autoLevel() ? &*picker->autoLevel() : nullptr) {
+            const char* hint = "align.auto_level_uncertain";
+            if (!services().getAlignPreviewEnabled())
+                hint = "align.auto_level_original";
+            else if (level->confidence == geometry::LevelConfidence::PhotosDisagree)
+                hint = "align.auto_level_photos_disagree";
+            else if (level->confidence == geometry::LevelConfidence::Reliable && level->current == 0)
+                hint = "align.auto_level_found";
+            std::string help;
+            if (services().getAlignPreviewEnabled())
+                help = LOCF("align.auto_level_help", pointPickShortcut(input::Action::CANCEL_POLYGON));
+            if (services().getAlignPreviewEnabled() && !level->choices[level->current].floor_found)
+                help += " " + std::string(LOC("align.auto_level_no_height"));
+            drawPointPickHud(*overlay, panel_proj, LOC(hint),
+                             LOCF("align.auto_level_direction", level->current + 1, level->choices.size()),
+                             services().alignPointPick().getStatusMessage(), help);
+            return;
+        }
         const auto snap_target_world =
             sm ? op::resolveAlignSnapTargetWorld(*sm) : std::optional<glm::mat4>{};
 

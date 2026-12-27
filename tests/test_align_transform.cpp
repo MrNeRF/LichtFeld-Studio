@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/point_cloud.hpp"
 #include "core/services.hpp"
@@ -22,6 +23,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
@@ -840,6 +843,143 @@ namespace lfs::vis::op {
         EXPECT_EQ(transform(), original);
         EXPECT_TRUE(undoHistory().redo().success);
         EXPECT_EQ(transform(), preview);
+    }
+
+    // A dataset of a room that arrived tilted, as an unreferenced camera solve does. In the untilted frame
+    // +Y points to the floor and the floor is at y = 0.
+    class AutoLevelTest : public AlignPreviewTest {
+    protected:
+        static constexpr float WIDTH = 5.0f, HEIGHT = 2.5f, DEPTH = 4.0f;
+
+        void SetUp() override {
+            AlignPreviewTest::SetUp();
+            action(PointPickState::UiAction::Clear);
+            tilt_ = glm::mat3(glm::rotate(glm::mat4(1.0f), glm::radians(118.0f), glm::normalize(glm::vec3(1.0f, 0.3f, -0.6f))));
+            auto& scene = manager_->getScene();
+            dataset_ = scene.addDataset("room");
+            std::vector<float> means;
+            for (float a = 0.0f; a <= 1.0f; a += 0.02f) {
+                for (float b = 0.0f; b <= 1.0f; b += 0.02f) {
+                    for (const auto& p : {glm::vec3(a * WIDTH, 0, b * DEPTH), glm::vec3(a * WIDTH, -HEIGHT, b * DEPTH),
+                                          glm::vec3(a * WIDTH, -b * HEIGHT, 0), glm::vec3(a * WIDTH, -b * HEIGHT, DEPTH),
+                                          glm::vec3(0, -a * HEIGHT, b * DEPTH), glm::vec3(WIDTH, -a * HEIGHT, b * DEPTH)}) {
+                        const glm::vec3 q = tilt_ * p;
+                        means.insert(means.end(), {q.x, q.y, q.z});
+                    }
+                }
+            }
+            const std::size_t count = means.size() / 3;
+            scene.addPointCloud("points", std::make_shared<core::PointCloud>(core::Tensor::from_vector(means, {count, std::size_t{3}}, core::Device::CPU), core::Tensor::from_vector(std::vector<float>(3 * count, 1.0f), {count, std::size_t{3}}, core::Device::CPU)),
+                                dataset_);
+            manager_->selectNode("room");
+        }
+
+        // Photos all around the room, stored lying on their side like those of a phone held upright.
+        void addPhonePhotos(const int upside_down = 0) {
+            const auto file = temporary_.path / "photo.jpg";
+            const std::string bytes("\xFF\xD8\xFF\xE1\x00\x22"
+                                    "Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0",
+                                    38);
+            std::ofstream(file, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            for (int i = 0; i < 20; ++i) {
+                const float yaw = glm::radians(18.0f * static_cast<float>(i));
+                const glm::vec3 forward(std::sin(yaw), 0, std::cos(yaw));
+                const glm::vec3 down(0, i < upside_down ? -1.0f : 1.0f, 0);
+                // Stored +X is the bottom of the photo.
+                const glm::mat3 to_world = tilt_ * glm::mat3(down, glm::cross(forward, down), forward);
+                const glm::vec3 t = -(glm::transpose(to_world) * (tilt_ * glm::vec3(WIDTH / 2, -1.5f, DEPTH / 2)));
+                std::vector<float> r;
+                for (int row = 0; row < 3; ++row)
+                    r.insert(r.end(), {to_world[row].x, to_world[row].y, to_world[row].z});
+                manager_->getScene().addCamera("photo" + std::to_string(i), dataset_, std::make_shared<core::Camera>(core::Tensor::from_vector(r, {std::size_t{3}, std::size_t{3}}, core::Device::CPU), core::Tensor::from_vector(std::vector<float>{t.x, t.y, t.z}, {std::size_t{3}}, core::Device::CPU), 500.0f, 500.0f, 320.0f, 240.0f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE, "photo.jpg", file, std::filesystem::path{}, 640, 480, i));
+            }
+        }
+
+        // Where a point of the untilted room is shown.
+        glm::vec3 shown(const glm::vec3& point) const {
+            const auto& scene = manager_->getScene();
+            return glm::vec3(scene_coords::nodeVisualizerWorldTransform(scene, scene.getNode("room")->id) *
+                             glm::vec4(tilt_ * point, 1.0f));
+        }
+        glm::mat4 roomTransform() const { return manager_->getScene().getNode("room")->transform(); }
+
+        lfs::test::licht::TemporaryDirectory temporary_{"lfs-auto-level"};
+        glm::mat3 tilt_{1.0f};
+        core::NodeId dataset_ = core::NULL_NODE;
+    };
+
+    TEST_F(AutoLevelTest, PreviewsTheRoomUprightWithTheFloorAtZeroAndAppliesOneUndoStep) {
+        addPhonePhotos();
+        const auto original = roomTransform();
+        action(PointPickState::UiAction::AutoLevel);
+        ASSERT_TRUE(operation_.autoLevel());
+        EXPECT_EQ(operation_.autoLevel()->confidence, geometry::LevelConfidence::Reliable);
+        EXPECT_TRUE(services().getAlignPreviewEnabled());
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+        for (const auto& corner : {glm::vec3(0), glm::vec3(WIDTH, 0, 0), glm::vec3(0, 0, DEPTH)}) {
+            EXPECT_NEAR(shown(corner).y, 0.0f, 0.02f);
+            EXPECT_NEAR(shown(corner - glm::vec3(0, HEIGHT, 0)).y, HEIGHT, 0.02f); // Not upside down.
+        }
+        const auto preview = roomTransform();
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_EQ(roomTransform(), preview);
+        EXPECT_FALSE(operation_.autoLevel());
+        EXPECT_EQ(undoHistory().undoCount(), 1u);
+        ASSERT_TRUE(undoHistory().undo().success);
+        EXPECT_EQ(roomTransform(), original);
+    }
+
+    TEST_F(AutoLevelTest, RepeatedUseStepsThroughEveryDirectionAndCancelRestores) {
+        const auto original = roomTransform();
+        action(PointPickState::UiAction::AutoLevel);
+        ASSERT_TRUE(operation_.autoLevel());
+        EXPECT_EQ(operation_.autoLevel()->confidence, geometry::LevelConfidence::Uncertain); // No photos.
+        const auto first = roomTransform();
+        ASSERT_EQ(operation_.autoLevel()->choices.size(), 6u);
+        int floor_down = 0;
+        for (int i = 0; i < 6; ++i) {
+            const auto up = shown({0, -1, 0}) - shown({0, 0, 0});
+            floor_down += up.y > 0.999f;
+            action(PointPickState::UiAction::AutoLevel);
+        }
+        EXPECT_EQ(floor_down, 1);
+        EXPECT_EQ(roomTransform(), first);
+        operation_.cancel(*context_);
+        EXPECT_EQ(roomTransform(), original);
+        EXPECT_FALSE(operation_.autoLevel());
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
+    TEST_F(AutoLevelTest, StartsFromTheToolbarWithoutAPointAndKeepsPhotoConflictsVisible) {
+        addPhonePhotos(8);
+        OperatorProperties properties;
+        properties.set("auto_level", true);
+        EXPECT_EQ(operation_.invoke(*context_, properties), OperatorResult::RUNNING_MODAL);
+        ASSERT_TRUE(operation_.autoLevel());
+        EXPECT_EQ(operation_.autoLevel()->confidence, geometry::LevelConfidence::PhotosDisagree);
+        EXPECT_TRUE(services().alignPointPick().getPickedPoints().empty());
+    }
+
+    TEST_F(AutoLevelTest, ALevelIsDroppedWhenTheSelectionMovedMeanwhile) {
+        addPhonePhotos();
+        action(PointPickState::UiAction::AutoLevel);
+        action(PointPickState::UiAction::TogglePreview);
+        ASSERT_TRUE(operation_.autoLevel());
+        ASSERT_FALSE(services().getAlignPreviewEnabled());
+        const auto moved = glm::translate(glm::mat4(1.0f), glm::vec3(1, 2, 3));
+        manager_->setNodeTransform("room", moved);
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::RUNNING_MODAL);
+        EXPECT_FALSE(operation_.autoLevel());
+        EXPECT_EQ(roomTransform(), moved);
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
+    TEST_F(AutoLevelTest, AnEmptySelectionReportsThatNoFloorWasFound) {
+        manager_->selectNode("target");
+        action(PointPickState::UiAction::AutoLevel);
+        EXPECT_FALSE(operation_.autoLevel());
+        EXPECT_FALSE(services().getAlignPreviewEnabled());
+        EXPECT_NE(services().alignPointPick().getStatusMessage(), nullptr);
     }
 
     class ModelAlignmentTest : public ::testing::Test {

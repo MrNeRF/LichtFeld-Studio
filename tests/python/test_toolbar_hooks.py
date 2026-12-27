@@ -2771,6 +2771,9 @@ def test_align_toolbar_signature_tracks_can_apply(toolbar_module):
     lf_stub.ui.get_align_edge_to_axis = lambda: False
     preview = {"value": False}
     lf_stub.ui.get_align_preview = lambda: preview["value"]
+    auto_level = {"active": False, "possible": True}
+    lf_stub.ui.get_auto_level_active = lambda: auto_level["active"]
+    lf_stub.ui.can_auto_level = lambda: auto_level["possible"]
 
     signature_disabled = controller._toolbar_signature(None)
     can_apply["value"] = True
@@ -2782,6 +2785,11 @@ def test_align_toolbar_signature_tracks_can_apply(toolbar_module):
     split_mode["value"] = "ply_comparison"
     assert controller._toolbar_signature(None) != signature_enabled
     split_mode["value"] = "none"
+
+    for key in auto_level:
+        auto_level[key] = not auto_level[key]
+        assert controller._toolbar_signature(None) != signature_enabled
+        auto_level[key] = not auto_level[key]
 
     preview["value"] = True
     assert controller._toolbar_signature(None) != signature_enabled
@@ -2806,11 +2814,52 @@ def test_align_toolbar_actions_route_to_gizmo_dispatch(toolbar_module):
     lf_stub.ui.toggle_align_preview = lambda: calls.append(("preview", None))
     lf_stub.ui.apply_align = lambda: calls.append(("apply", None))
     lf_stub.ui.clear_align_points = lambda: calls.append(("clear", None))
+    lf_stub.ui.auto_level = lambda: calls.append(("auto_level", None))
+    lf_stub.ui.get_auto_level_active = lambda: True
+    lf_stub.focus_selection = lambda: calls.append(("focus", None))
+
+    for action in ("align_toggle_snap", "align_toggle_edge_to_axis"):
+        controller._on_toolbar_action(None, None, [action, ""])
+    assert calls == []
+    level_active = {"value": True}
+    lf_stub.ui.get_auto_level_active = lambda: level_active["value"]
+    controller._on_toolbar_action(None, None, ["align_auto_level", ""])
+    level_active["value"] = False
 
     for action in ("align_toggle_preview", "align_toggle_snap", "align_toggle_edge_to_axis", "align_apply", "align_clear"):
         controller._on_toolbar_action(None, None, [action, ""])
 
-    assert calls == [("preview", None), ("snap", False), ("edge", True), ("apply", None), ("clear", None)]
+    assert calls == [("auto_level", None), ("focus", None), ("preview", None), ("snap", False), ("edge", True), ("apply", None), ("clear", None)]
+
+
+def test_auto_level_offers_the_next_direction_and_locks_point_options(toolbar_module):
+    module, _hook_calls, _remove_calls = toolbar_module
+    ui = sys.modules["lichtfeld"].ui
+    state = {"active": False, "preview": False}
+    ui.can_apply_align = lambda: state["active"]
+    ui.can_auto_level = lambda: True
+    ui.get_auto_level_active = lambda: state["active"]
+    ui.get_align_preview = lambda: state["preview"]
+    ui.get_align_axis_snap = lambda: True
+    ui.get_align_edge_to_axis = lambda: False
+    gizmo = module._ViewportToolbarController()._gizmo
+
+    def records():
+        return {record["button_id"]: record for record in gizmo._build_align_action_records("builtin.align")}
+
+    idle = records()
+    assert idle["align-auto-level"]["enabled"] and not idle["align-auto-level"]["selected"]
+    assert idle["align-auto-level"]["tooltip_key"] == "align.auto_level"
+    assert idle["align-snap"]["enabled"] and not idle["align-apply"]["enabled"]
+
+    state.update(active=True, preview=True)
+    found = records()
+    assert found["align-auto-level"]["tooltip_key"] == "align.auto_level_next"
+    assert found["align-apply"]["enabled"]
+    assert not found["align-snap"]["enabled"] and not found["align-edge-to-axis"]["enabled"]
+
+    state["preview"] = False
+    assert records()["align-auto-level"]["tooltip_key"] == "align.auto_level"
 
 
 def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(toolbar_module):
@@ -2935,9 +2984,12 @@ def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     lf_stub.ui.get_align_axis_snap = lambda: True
     lf_stub.ui.get_align_edge_to_axis = lambda: False
     lf_stub.ui.get_align_preview = lambda: False
+    lf_stub.ui.get_auto_level_active = lambda: False
+    lf_stub.ui.can_auto_level = lambda: True
     controller = module._GizmoToolbarController()
 
-    buttons = controller._build_align_action_records("builtin.align")
+    auto_level, *buttons = controller._build_align_action_records("builtin.align")
+    assert auto_level["action"] == "align_auto_level"
     assert [button["action"] for button in buttons] == [
         "align_toggle_preview", "align_apply", "align_clear", "align_toggle_snap", "align_toggle_edge_to_axis"
     ]
@@ -2952,7 +3004,7 @@ def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     lf_stub.ui.get_align_axis_snap = lambda: False
     lf_stub.ui.get_align_edge_to_axis = lambda: True
     lf_stub.ui.get_align_preview = lambda: True
-    buttons = controller._build_align_action_records("builtin.align")
+    auto_level, *buttons = controller._build_align_action_records("builtin.align")
     assert buttons[0]["enabled"] is True
     assert buttons[0]["selected"] is True
     assert buttons[1]["enabled"] is True
@@ -2960,7 +3012,7 @@ def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     assert buttons[4]["selected"] is True
 
     lf_stub.ui.get_split_view_mode = lambda: "ply_comparison"
-    assert controller._build_align_action_records("builtin.align") == buttons
+    assert controller._build_align_action_records("builtin.align") == [auto_level, *buttons]
 
 
 @pytest.mark.parametrize("mode,error,handled", [("walk", "No Walk support below the camera", True),

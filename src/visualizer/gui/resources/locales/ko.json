@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "학습 세션을 아직 재개할 수 없습니다."
   },
   "align": {
+    "auto_level_label": "자동 수평 맞춤",
+    "auto_level": "자동 수평 맞춤: 평평한 면과 사진에서 바닥을 찾아 미리보기를 표시합니다.",
+    "auto_level_next": "바닥이 잘못되었나요? 다음 방향을 시도합니다.",
+    "auto_level_found": "바닥을 찾았습니다. 확인한 후 적용하세요.",
+    "auto_level_uncertain": "가장 가능성 높은 추정입니다. 적용하기 전에 바닥이 아래에 있는지 확인하세요.",
+    "auto_level_photos_disagree": "일부 사진이 다른 사진과 위아래가 반대입니다. 카메라 추정이 잘못되었을 수 있습니다.",
+    "auto_level_original": "원본 장면입니다. 수평을 맞춘 결과를 보려면 ‘정렬 미리보기’을(를) 켜세요.",
+    "auto_level_help": "다른 방향을 시도하려면 자동 수평 맞춤을 다시 누르세요. 적용하면 결과가 유지됩니다. {0}: 원래대로 복원.",
+    "auto_level_no_height": "뚜렷한 바닥 면이 없어 높이는 그대로 유지됩니다.",
+    "auto_level_direction": "방향 {0} / {1}",
+    "auto_level_failed": "바닥을 찾기에 점 또는 사진이 부족합니다.",
+    "auto_level_moved": "선택한 항목이 이동했습니다. 자동 수평 맞춤을 다시 실행하세요.",
     "pair_recover_help": "{0}: 이전 점을 복원합니다.",
     "pair_edit_help": "점을 드래그하여 이동합니다. {0}: 선택한 쌍 삭제. {1}: 마지막 편집 취소. {2}: 적용하지 않고 종료.",
     "history_unavailable": "장면 기록을 변경하기 전에 모델 정렬을 종료하세요.",
