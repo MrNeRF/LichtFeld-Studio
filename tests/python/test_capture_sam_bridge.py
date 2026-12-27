@@ -1370,3 +1370,17 @@ def test_sam_superseded_workspace_releases_busy_without_closing_new_request(tmp_
 
     extractor.close()
     assert state["closed"] == 1
+
+
+
+def test_extraction_sampling_uses_localized_decimal_text(lf, monkeypatch):
+    from lfs_plugins.capture.extraction_settings import numeric_setting
+
+    monkeypatch.setattr(lf.ui, "get_current_language", lambda: "tr")
+    assert numeric_setting("fps", "0,5", "FPS") == 0.5
+    assert numeric_setting("fps", "0.5", "FPS") == 0.5
+    with pytest.raises(ValueError, match="FPS"):
+        numeric_setting("fps", "0,5,0", "FPS")
+    monkeypatch.setattr(lf.ui, "get_current_language", lambda: "en")
+    with pytest.raises(ValueError, match="FPS"):
+        numeric_setting("fps", "0,5", "FPS")

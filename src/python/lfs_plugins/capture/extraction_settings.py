@@ -6,6 +6,8 @@ import math
 
 import lichtfeld as lf
 
+from ..localization import normalize_decimal_text, normalize_integer_text
+
 
 DEFAULTS = dict(mode="fps", sequence_mode="all", fps="1", interval="1", format="png", quality="95",
                 size="original", scale="50", width="1920", height="1080", rotation="0",
@@ -18,7 +20,7 @@ DEFAULTS = dict(mode="fps", sequence_mode="all", fps="1", interval="1", format="
 def validated_format(settings, labels):
     values = settings.copy()
     try:
-        values["quality"] = int(values["quality"]) if values["format"] == "jpg" else int(DEFAULTS["quality"])
+        values["quality"] = int(normalize_integer_text(values["quality"])) if values["format"] == "jpg" else int(DEFAULTS["quality"])
     except (ValueError, OverflowError):
         raise ValueError(labels["quality_label"]) from None
     if not 1 <= values["quality"] <= 100:
@@ -28,7 +30,10 @@ def validated_format(settings, labels):
 
 def numeric_setting(key, raw, label):
     try:
-        value = float(raw) if key in ("fps", "threshold", "fov", "view", "x", "y") else int(raw)
+        if key in ("fps", "threshold", "fov", "view", "x", "y"):
+            value = float(normalize_decimal_text(raw))
+        else:
+            value = int(normalize_integer_text(raw))
     except (ValueError, OverflowError):
         raise ValueError(label) from None
     if not math.isfinite(value) or abs(value) > 2147483647:
