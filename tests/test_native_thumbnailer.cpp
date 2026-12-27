@@ -1447,10 +1447,12 @@ namespace {
                 const auto migrated = lfs::vis::loadThumbnailPreferences();
                 EXPECT_FALSE(migrated.licht_enabled);
                 EXPECT_FALSE(migrated.ply_enabled);
-                std::ifstream in(mig_file);
-                const auto parsed = nlohmann::json::parse(in);
-                EXPECT_FALSE(parsed["thumbnails"]["licht_enabled"].get<bool>());
-                EXPECT_FALSE(parsed["thumbnails"]["ply_enabled"].get<bool>());
+                {
+                    std::ifstream in(mig_file);
+                    const auto parsed = nlohmann::json::parse(in);
+                    EXPECT_FALSE(parsed["thumbnails"]["licht_enabled"].get<bool>());
+                    EXPECT_FALSE(parsed["thumbnails"]["ply_enabled"].get<bool>());
+                }
 
                 // Active controller + facade toggles preserve the sibling flag without clobbering.
                 ScopedEnvVar allow_custom("LFS_THUMBNAIL_ALLOW_CUSTOM_HOME", std::string("1"));
