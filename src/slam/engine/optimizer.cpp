@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <core/logger.hpp>
+#include <limits>
 #include <new>
 #include <optional>
 #include <tbb/blocked_range.h>
@@ -1118,17 +1119,14 @@ namespace lfs::slam::engine {
             int var_c = -1;
             int8_t intr_slot = -1;
             Eigen::Matrix<double, 6, 3> W_cp = Eigen::Matrix<double, 6, 3>::Zero();
-            Eigen::Matrix<double, kIntrDim, 3> W_ip = Eigen::Matrix<double, kIntrDim, 3>::Zero();
         };
         std::vector<ActiveEdgeBlock> edge_blocks(edges.size());
+        std::vector<Eigen::Matrix<double, kIntrDim, 3>> edge_W_ip(opt_mono ? edges.size() : size_t(0));
         std::vector<uint8_t> edge_valid_cur(edges.size(), 0);
         std::vector<uint8_t> point_active(points.size(), 0);
         std::vector<Eigen::Matrix3d> H_pp_inv(points.size());
         std::vector<uint8_t> H_pp_ok(points.size(), 0);
         std::vector<Eigen::Matrix<double, 6, 3>> edge_Y(!use_dense ? edges.size() : size_t(0));
-        std::vector<double> point_W_ip_sum((!use_dense && opt_mono) ? (points.size() * size_t(intr_dim) * 3u) : size_t(0),
-                                           0.0);
-        std::vector<uint8_t> point_has_ip((!use_dense && opt_mono) ? points.size() : size_t(0), 0);
 
         // Precompute sparse Schur complement block layout & 6x6-block CSR ONCE per BA call.
         // Outlier rejection only removes nonzeros, so the superset pattern stays valid across passes.
@@ -1258,7 +1256,17 @@ namespace lfs::slam::engine {
 
         if (!use_dense) {
             const auto tp0 = std::chrono::steady_clock::now();
-            block_keys.reserve(size_t(n_var) * 20);
+            constexpr size_t kBlockKeyCompactMin = size_t(1) << 22; // 4M keys (~32 MB)
+            size_t block_key_compact_threshold = kBlockKeyCompactMin;
+            auto compact_block_keys = [&] {
+                std::sort(block_keys.begin(), block_keys.end());
+                block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+                const size_t scaled = (block_keys.size() <= (std::numeric_limits<size_t>::max() / 4))
+                                          ? (block_keys.size() * 4)
+                                          : std::numeric_limits<size_t>::max();
+                block_key_compact_threshold = std::max(kBlockKeyCompactMin, scaled);
+            };
+            block_keys.reserve(std::min(size_t(n_var) * 20, kBlockKeyCompactMin));
             for (int vc = 0; vc < n_var; ++vc)
                 block_keys.push_back(key_of(vc, vc));
             for (const auto& rp : rot_priors) {
@@ -1316,9 +1324,11 @@ namespace lfs::slam::engine {
                             block_keys.push_back(key_of(std::min(va, vb), std::max(va, vb)));
                     }
                 }
+                if (block_keys.size() >= block_key_compact_threshold)
+                    compact_block_keys();
             }
-            std::sort(block_keys.begin(), block_keys.end());
-            block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+            compact_block_keys();
+            block_keys.shrink_to_fit();
 
             if (use_flat_block_lut) {
                 pair_to_block_flat.assign(size_t(n_var) * size_t(n_var), -1);
@@ -1535,7 +1545,7 @@ namespace lfs::slam::engine {
                                         wi * (J_i.transpose() * J_i);
                                     acc.g_i.segment<kIntrDim>(off).noalias() += wi * (J_i.transpose() * r);
                                     edge_blocks[ei].intr_slot = slot;
-                                    edge_blocks[ei].W_ip.noalias() = wi * (J_i.transpose() * J_p);
+                                    edge_W_ip[ei].noalias() = wi * (J_i.transpose() * J_p);
                                 }
                             }
 
@@ -1858,7 +1868,7 @@ namespace lfs::slam::engine {
                                 for (const size_t ei : pe) {
                                     if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                         W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
-                                            .noalias() += edge_blocks[ei].W_ip;
+                                            .noalias() += edge_W_ip[ei];
                                         any_ip = true;
                                     }
                                     const int vc = edge_blocks[ei].var_c;
@@ -2010,13 +2020,14 @@ namespace lfs::slam::engine {
                                       rhs_i(Eigen::VectorXd::Zero(dim)) {}
                             };
                             auto phase1_points = [&](size_t p_begin, size_t p_end, IntrSchurAccum* intr_acc) {
+                                Eigen::Matrix<double, Eigen::Dynamic, 3> W_ip_sum;
                                 Eigen::Matrix<double, Eigen::Dynamic, 3> Y_ip;
-                                if (opt_mono)
+                                if (opt_mono) {
+                                    W_ip_sum.resize(intr_dim, 3);
                                     Y_ip.resize(intr_dim, 3);
+                                }
                                 for (size_t p = p_begin; p < p_end; ++p) {
                                     H_pp_ok[p] = 0;
-                                    if (opt_mono)
-                                        point_has_ip[p] = 0;
                                     if (!point_active[p])
                                         continue;
                                     Eigen::Matrix3d D = H_pp[p];
@@ -2028,29 +2039,22 @@ namespace lfs::slam::engine {
                                     H_pp_ok[p] = 1;
 
                                     const auto& pe = point_edges[p];
-                                    Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>> W_ip_sum(
-                                        opt_mono ? (point_W_ip_sum.data() + p * size_t(intr_dim) * 3u) : nullptr,
-                                        opt_mono ? intr_dim : 0,
-                                        3);
                                     bool any_ip = false;
                                     if (opt_mono)
                                         W_ip_sum.setZero();
                                     for (const size_t ei : pe) {
                                         if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                             W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
-                                                .noalias() += edge_blocks[ei].W_ip;
+                                                .noalias() += edge_W_ip[ei];
                                             any_ip = true;
                                         }
                                         if (edge_blocks[ei].var_c >= 0)
                                             edge_Y[ei].noalias() = edge_blocks[ei].W_cp * H_pp_inv[p];
                                     }
-                                    if (opt_mono && any_ip) {
-                                        point_has_ip[p] = 1;
-                                        if (intr_acc) {
-                                            Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
-                                            intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
-                                            intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
-                                        }
+                                    if (opt_mono && any_ip && intr_acc) {
+                                        Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
+                                        intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
+                                        intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
                                     }
                                 }
                             };
@@ -2106,12 +2110,11 @@ namespace lfs::slam::engine {
                                             continue;
                                         const auto& Ye = edge_Y[ei];
                                         rhs_va.noalias() += Ye * g_p[p];
-                                        if (opt_mono && point_has_ip[p]) {
-                                            const Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>>
-                                                W_ip_p(point_W_ip_sum.data() + p * size_t(intr_dim) * 3u, intr_dim, 3);
-                                            S_ci_va.noalias() -= Ye * W_ip_p.transpose();
-                                        }
                                         for (const size_t fi : point_edges[p]) {
+                                            if (opt_mono && edge_blocks[fi].intr_slot >= 0) {
+                                                S_ci_va.middleCols<kIntrDim>(kIntrDim * int(edge_blocks[fi].intr_slot))
+                                                    .noalias() -= Ye * edge_W_ip[fi].transpose();
+                                            }
                                             const int vb = edge_blocks[fi].var_c;
                                             if (vb < va)
                                                 continue;
@@ -2559,7 +2562,7 @@ namespace lfs::slam::engine {
                                     b_p.noalias() -= edge_blocks[ei].W_cp.transpose() * delta_c.segment<6>(6 * vc);
                                 if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                     b_p.noalias() -=
-                                        edge_blocks[ei].W_ip.transpose() *
+                                        edge_W_ip[ei].transpose() *
                                         delta_i.segment<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot));
                                 }
                             }

@@ -909,6 +909,12 @@ namespace lfs::slam {
                     ba_poses.push_back({kid, kf->pose_cw, idx == 0});
                 }
                 ba_points.reserve(target_map.landmarks.size());
+                size_t estimated_edges = 0;
+                for (const auto& [lm_id, lm] : target_map.landmarks) {
+                    if (lm && !lm->erased && lm->observations.size() >= 2 && lm->position.allFinite())
+                        estimated_edges += lm->observations.size();
+                }
+                ba_edges.reserve(estimated_edges);
                 for (const auto& [lm_id, lm] : target_map.landmarks) {
                     if (!lm || lm->erased || lm->observations.size() < 2 || !lm->position.allFinite())
                         continue;
@@ -2652,7 +2658,8 @@ namespace lfs::slam {
             const bool allow_cluster_rescue,
             const bool start_relaxed,
             std::unordered_map<uint32_t, uint32_t>* out_kf_to_submap,
-            std::vector<uint8_t>* out_merged_flags) {
+            std::vector<uint8_t>* out_merged_flags,
+            const bool release_merged_submaps) {
             const auto merge_start = std::chrono::steady_clock::now();
             SubmapMergeReport report;
             if (submaps.empty())
@@ -2954,9 +2961,12 @@ namespace lfs::slam {
                     }
 
                     // 4. Fuse submap into target_map under lock: remap IDs, warp poses & landmarks, fuse duplicates.
+                    // Keep the scoped_lock in its own block so sub_map.mutex is unlocked before
+                    // releasing sub.map below.
                     const engine::Sim3 S_ts =
                         best_seam.valid ? best_seam.S_target_from_sub : (gps_seeded ? S_gps_ts : engine::Sim3{});
-                    std::scoped_lock lock(target_map.mutex, sub_map.mutex);
+                    {
+                        std::scoped_lock lock(target_map.mutex, sub_map.mutex);
 
                     // Register submap's monocular calibrations into target_camera if heterogeneous.
                     std::unordered_map<uint8_t, uint8_t> cam_idx_remap;
@@ -3275,10 +3285,14 @@ namespace lfs::slam {
                             target_map.updateLandmarkGeometry(*lm);
                     }
 
-                    for (const uint32_t kid : touched_kfs)
-                        target_map.updateCovisibility(kid);
-                    target_map.advanceWarpEpoch();
-                    target_map.bumpGeometryVersion();
+                        for (const uint32_t kid : touched_kfs)
+                            target_map.updateCovisibility(kid);
+                        target_map.advanceWarpEpoch();
+                        target_map.bumpGeometryVersion();
+                    }
+
+                    if (release_merged_submaps)
+                        sub.map.reset();
 
                     merged_flags[si] = 1;
                     ++report.submaps_merged;
@@ -3354,6 +3368,7 @@ namespace lfs::slam {
                     std::vector<size_t> pool_indices = disconnected_indices;
                     std::vector<TrackedSubmap> secondary_clusters;
                     std::vector<std::vector<size_t>> cluster_members;
+                    std::vector<size_t> cluster_kf_counts;
                     while (!pool_indices.empty() && !stop.stop_requested()) {
                         std::vector<TrackedSubmap> pool;
                         pool.reserve(pool_indices.size());
@@ -3371,9 +3386,11 @@ namespace lfs::slam {
                                                hasUnrefinedAutoMonoCamera(cluster.camera);
                         c_opts.global_ba_budget_seconds = pre_ba_budget;
                         std::vector<uint8_t> c_flags;
+                        // Keep source submaps intact until the secondary cluster actually bridges into target_map.
                         (void)mergeSubmapsImpl(
                             *cluster.map, cluster.camera, pool, c_opts, stop,
-                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/false, nullptr, &c_flags);
+                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/false, nullptr, &c_flags,
+                            /*release_merged_submaps=*/false);
 
                         std::vector<size_t> next_pool_indices;
                         std::vector<size_t> members;
@@ -3387,9 +3404,11 @@ namespace lfs::slam {
                         }
                         if (members.empty())
                             break;
-                        if (cluster.map->numKeyframes() > 0 && (members.size() >= 2 || target_pre_ba_ran)) {
+                        const size_t cluster_kfs = cluster.map ? cluster.map->numKeyframes() : 0;
+                        if (cluster_kfs > 0 && (members.size() >= 2 || target_pre_ba_ran)) {
                             secondary_clusters.push_back(std::move(cluster));
                             cluster_members.push_back(std::move(members));
+                            cluster_kf_counts.push_back(cluster_kfs);
                         }
                         pool_indices = std::move(next_pool_indices);
                     }
@@ -3400,18 +3419,20 @@ namespace lfs::slam {
                         std::vector<uint8_t> bridged_flags;
                         const auto bridge_rep = mergeSubmapsImpl(
                             target_map, target_camera, secondary_clusters, bridge_opts, stop,
-                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/true, &kf_to_submap, &bridged_flags);
+                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/true, &kf_to_submap, &bridged_flags,
+                            /*release_merged_submaps=*/true);
                         report.seam_matches += bridge_rep.seam_matches;
                         report.landmarks_fused += bridge_rep.landmarks_fused;
                         for (size_t ci = 0; ci < secondary_clusters.size(); ++ci) {
                             if (ci < bridged_flags.size() && bridged_flags[ci]) {
                                 for (const size_t orig_idx : cluster_members[ci]) {
+                                    if (release_merged_submaps)
+                                        submaps[orig_idx].map.reset();
                                     merged_flags[orig_idx] = 1;
                                     ++report.submaps_merged;
                                 }
                                 LOG_INFO("Merged multi-video secondary cluster ({} submap(s), {} KFs) into primary map",
-                                         cluster_members[ci].size(),
-                                         secondary_clusters[ci].map ? secondary_clusters[ci].map->numKeyframes() : 0);
+                                         cluster_members[ci].size(), cluster_kf_counts[ci]);
                             }
                         }
                     }
@@ -3421,7 +3442,7 @@ namespace lfs::slam {
             // Count any submaps that still shared zero geometric overlap with the merged map.
             // Never classify unattempted merges on cancellation as geometrically disconnected.
             for (size_t si = 0; si < submaps.size(); ++si) {
-                if (!merged_flags[si] && !empty_flags[si] && submaps[si].map && submaps[si].map->numKeyframes() > 0) {
+                if (!merged_flags[si] && !empty_flags[si]) {
                     if (stop.stop_requested()) {
                         ++report.submaps_cancelled;
                     } else {
@@ -3691,7 +3712,8 @@ namespace lfs::slam {
         const std::stop_token stop) {
         return mergeSubmapsImpl(
             target_map, target_camera, submaps, options, stop,
-            /*allow_cluster_rescue=*/true, /*start_relaxed=*/false, nullptr, nullptr);
+            /*allow_cluster_rescue=*/true, /*start_relaxed=*/false, nullptr, nullptr,
+            /*release_merged_submaps=*/true);
     }
 
     ParallelSubmapResult runParallelSubmapTracking(
@@ -4896,6 +4918,13 @@ namespace lfs::slam {
             threads.emplace_back(worker_fn);
         threads.clear(); // Join all workers cleanly.
 
+        // Snapshot non-empty chunk status before mergeSubmaps releases merged submap maps.
+        std::vector<uint8_t> chunk_has_keyframes(chunks.size(), 0);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (submaps[i].map && submaps[i].map->numKeyframes() > 0)
+                chunk_has_keyframes[i] = 1;
+        }
+
         auto populate_chunk_accounting = [&](SubmapMergeReport& rep) {
             rep.submaps_total = chunks.size();
             rep.disconnected_chunk_labels.clear();
@@ -4923,7 +4952,7 @@ namespace lfs::slam {
                             ++failed_count;
                             rep.failed_chunk_labels.push_back(label);
                         }
-                    } else if (!submaps[i].map || submaps[i].map->numKeyframes() == 0) {
+                    } else if (!chunk_has_keyframes[i]) {
                         if (stop.stop_requested()) {
                             st.state = SubmapWorkerState::Cancelled;
                             ++cancelled_count;
