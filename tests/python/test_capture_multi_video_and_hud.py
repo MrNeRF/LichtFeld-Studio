@@ -8318,4 +8318,5 @@ def test_extractor_shutdown_cancels_active_export_and_uses_shared_teardown(captu
     assert not module.extraction_running()
     rail = capture_modules.rail.FrameExtractorRailPanel()
     rail.on_visibility_changed(False)
+    assert module._EXTRACTOR is None
     assert rail._existing_controller() is None
