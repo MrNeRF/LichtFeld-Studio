@@ -405,6 +405,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._last_preview_rev: list[int] = [0, 0]
         self._last_ref_rev: list[int] = [0, 0]
         self._step5_frustums_applied = False
+        self._pending_proposed_camera_ids: list[int] | None = None
+        self._proposed_cameras_deferred = False
         self.match_counts: list[tuple[int, int]] = [(0, 0), (0, 0)]
         self.hold_ref = False
         self.match_rev = 0
@@ -3156,6 +3158,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         settings = lf.get_render_settings()
         if settings is not None and hasattr(settings, "show_camera_frustums"):
             settings.show_camera_frustums = next_val
+        if self.publisher is not None:
+            try:
+                self.publisher.set_visual_options(dict(self.visual_opts))
+            except Exception:
+                pass
+        if next_val and getattr(self, "_proposed_cameras_deferred", False):
+            self._apply_proposed_cameras_to_viewport(getattr(self, "_pending_proposed_camera_ids", None))
         self.touch(timeline=False)
 
     def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
@@ -6077,6 +6086,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         self._update_collapse()
         changed |= self._poll_frame_proposal()
+        if (
+            self.slam_phase == "done"
+            and getattr(self, "_proposed_cameras_deferred", False)
+            and self.step5_cameras_visible()
+        ):
+            self._apply_proposed_cameras_to_viewport(getattr(self, "_pending_proposed_camera_ids", None))
+            changed = True
         self._poll_handoff()
         if hasattr(self.camera, "check_user_override"):
             self.camera.check_user_override()

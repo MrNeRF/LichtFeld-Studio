@@ -876,6 +876,7 @@ namespace lfs::core {
 
         [[nodiscard]] std::shared_ptr<lfs::core::Camera> getCameraByUid(int uid);
         [[nodiscard]] std::shared_ptr<const lfs::core::Camera> getCameraByUid(int uid) const;
+        void syncCameraUidIndex(NodeId id, std::optional<int> previous_uid = std::nullopt);
         [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getAllCameras() const;
         // Immutable snapshot; the training thread and the UI read it concurrently.
         [[nodiscard]] std::shared_ptr<const std::vector<std::shared_ptr<lfs::core::Camera>>>
@@ -1039,6 +1040,8 @@ namespace lfs::core {
         std::unordered_map<NodeId, size_t> id_to_index_;
         std::unordered_map<std::string, NodeId> name_to_id_;
         std::unordered_map<Uuid, NodeId> uuid_to_id_;
+        std::unordered_map<int, NodeId> camera_uid_to_id_;
+        std::unordered_map<int, std::vector<NodeId>> duplicate_camera_uid_ids_;
         NodeId next_node_id_ = 0;
 
         uint32_t pending_mutations_ = 0;
@@ -1048,6 +1051,12 @@ namespace lfs::core {
         int transient_transaction_depth_ = 0;
         std::uint64_t camera_list_generation_ = 0;
         std::uint64_t camera_training_generation_ = 0;
+        void indexCameraNode(const SceneNode& node);
+        void unindexCameraNode(NodeId id, int uid);
+        [[nodiscard]] SceneNode* findCameraNodeByUid(int uid);
+        [[nodiscard]] const SceneNode* findCameraNodeByUid(int uid) const;
+        void syncSelectionMasksToCapacity();
+        void notifyMutationInternal(MutationType type, bool transient, bool may_affect_selection_capacity);
         void flushMutations();
         void removeConsolidatedNodeData(NodeId id);
         void rebuildConsolidatedTransformIndices() const;

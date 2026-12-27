@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -1405,4 +1406,147 @@ TEST(SceneCameraCache, ClearReleasesTheCachedCameras) {
     EXPECT_TRUE(watched.expired()) << "the scene's camera lists keep a cleared camera alive";
     EXPECT_TRUE(scene.getAllCameras().empty());
     EXPECT_TRUE(scene.getVisibleCameras().empty());
+}
+
+TEST(SceneCameraUidIndex, StaysConsistentAcrossAllMutationPaths) {
+    auto make_camera = [](const int uid, const std::string& name) {
+        return std::make_shared<lfs::core::Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            100.f, 100.f, 32.f, 24.f, Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE,
+            name, std::filesystem::path{}, std::filesystem::path{}, 64, 48, uid);
+    };
+
+    lfs::core::Scene scene;
+    const auto group = scene.addCameraGroup("Cameras", scene.addGroup("Dataset"), 4);
+
+    // 1. Basic add, const/non-const lookup, transform, and training flag.
+    const auto cam10 = make_camera(10, "cam10.png");
+    const auto id10 = scene.addCamera("cam10", group, cam10, true);
+    ASSERT_NE(id10, lfs::core::NULL_NODE);
+    glm::mat4 tx10(1.0f);
+    tx10[3] = glm::vec4(3.0f, 4.0f, 5.0f, 1.0f);
+    scene.setNodeTransform(id10, tx10);
+    EXPECT_EQ(scene.getCameraByUid(10), cam10);
+    const lfs::core::Scene& const_scene = scene;
+    EXPECT_EQ(const_scene.getCameraByUid(10), cam10);
+    const auto found_tx10 = const_scene.getCameraSceneTransformByUid(10);
+    ASSERT_TRUE(found_tx10.has_value());
+    EXPECT_EQ(*found_tx10, tx10);
+    EXPECT_TRUE(const_scene.isCameraTrainingEnabled(10));
+    scene.setCameraTrainingEnabled(id10, false);
+    EXPECT_FALSE(const_scene.isCameraTrainingEnabled(10));
+
+    // 2. Duplicate UIDs preserve first-inserted precedence and fall back on removal.
+    const auto cam42_a = make_camera(42, "cam42_a.png");
+    const auto cam42_b = make_camera(42, "cam42_b.png");
+    const auto id42_a = scene.addCamera("cam42_a", group, cam42_a, true);
+    const auto id42_b = scene.addCamera("cam42_b", group, cam42_b, false);
+    EXPECT_EQ(scene.getCameraByUid(42), cam42_a);
+    EXPECT_TRUE(const_scene.isCameraTrainingEnabled(42));
+    scene.removeNodeById(id42_a);
+    EXPECT_EQ(scene.getCameraByUid(42), cam42_b);
+    EXPECT_FALSE(const_scene.isCameraTrainingEnabled(42));
+    scene.removeNodeById(id42_b);
+    EXPECT_EQ(scene.getCameraByUid(42), nullptr);
+    EXPECT_FALSE(const_scene.getCameraSceneTransformByUid(42).has_value());
+
+    // 3. In-place camera replacement & clearing (undo restore path) via syncCameraUidIndex.
+    auto* node10 = scene.getNodeById(id10);
+    ASSERT_NE(node10, nullptr);
+    const auto cam11 = make_camera(11, "cam11.png");
+    node10->camera = cam11;
+    node10->camera_uid = 11;
+    scene.syncCameraUidIndex(id10, 10);
+    EXPECT_EQ(scene.getCameraByUid(10), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(11), cam11);
+    node10->camera.reset();
+    node10->camera_uid = -1;
+    scene.syncCameraUidIndex(id10, 11);
+    EXPECT_EQ(scene.getCameraByUid(11), nullptr);
+    node10->camera = cam10;
+    node10->camera_uid = 10;
+    scene.syncCameraUidIndex(id10);
+    EXPECT_EQ(scene.getCameraByUid(10), cam10);
+
+    // 4. External preview camera add / replace / shrink.
+    const auto preview_root = scene.addExternalPreview("Ext", "Model");
+    const auto preview_uuid = scene.getNodeUuid(preview_root);
+    std::vector<lfs::core::Scene::ExternalPreviewCamera> preview_cams;
+    preview_cams.push_back({make_camera(500, "ext0.png"), glm::mat4(1.0f)});
+    preview_cams.push_back({make_camera(501, "ext1.png"), glm::mat4(1.0f)});
+    ASSERT_TRUE(scene.updateExternalPreviewCameras(preview_uuid, "ExtCams", preview_cams));
+    EXPECT_NE(scene.getCameraByUid(500), nullptr);
+    EXPECT_NE(scene.getCameraByUid(501), nullptr);
+
+    std::vector<lfs::core::Scene::ExternalPreviewCamera> shrunk_cams;
+    shrunk_cams.push_back({make_camera(999, "ext0_updated.png"), glm::mat4(1.0f)});
+    ASSERT_TRUE(scene.updateExternalPreviewCameras(preview_uuid, "ExtCams", shrunk_cams));
+    ASSERT_NE(scene.getCameraByUid(500), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(500)->image_name(), "ext0_updated.png");
+    EXPECT_EQ(scene.getCameraByUid(501), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(999), nullptr);
+
+    // 5. commitRestoreStage swaps the index cleanly.
+    auto staged = lfs::core::Scene::createRestoreStage(scene);
+    const auto staged_group = staged->addCameraGroup("Restored", staged->addGroup("Root"), 1);
+    const auto cam77 = make_camera(77, "cam77.png");
+    ASSERT_NE(staged->addCamera("cam77", staged_group, cam77, true), lfs::core::NULL_NODE);
+    auto old_scene = scene.commitRestoreStage(std::move(staged));
+    EXPECT_EQ(scene.getCameraByUid(10), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(500), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(77), cam77);
+    EXPECT_EQ(old_scene->getCameraByUid(10), cam10);
+
+    // 6. restoreNodeWithUuid and clear preserve consistency.
+    const auto cam88 = make_camera(88, "cam88.png");
+    lfs::core::Scene::RestoreNodeDesc desc;
+    desc.uuid = lfs::core::generate_uuid_v4();
+    desc.parent = staged_group;
+    desc.type = lfs::core::NodeType::CAMERA;
+    desc.name = "cam88";
+    desc.camera = cam88;
+    ASSERT_NE(scene.restoreNodeWithUuid(std::move(desc)), lfs::core::NULL_NODE);
+    EXPECT_EQ(scene.getCameraByUid(88), cam88);
+
+    scene.clear();
+    EXPECT_EQ(scene.getCameraByUid(77), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(88), nullptr);
+    EXPECT_FALSE(scene.getCameraSceneTransformByUid(77).has_value());
+}
+
+TEST(SceneCameraUidIndex, ScalesLinearlyForLargeCameraCounts) {
+    constexpr int kCameraCount = 25000;
+    lfs::core::Scene scene;
+    const auto group = scene.addCameraGroup("Large", scene.addGroup("Dataset"), kCameraCount);
+    const auto identity_r = Tensor::eye(3, Device::CPU);
+    const auto zero_t = Tensor::zeros({3}, Device::CPU);
+
+    const auto start = std::chrono::steady_clock::now();
+    {
+        lfs::core::Scene::Transaction tx(scene, true);
+        int next_uid = 0;
+        for (int i = 0; i < kCameraCount; ++i) {
+            while (scene.getCameraByUid(next_uid))
+                ++next_uid;
+            const int uid = next_uid++;
+            auto cam = std::make_shared<lfs::core::Camera>(
+                identity_r, zero_t,
+                500.f, 500.f, 320.f, 240.f, Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE,
+                "cam_" + std::to_string(i) + ".jpg", std::filesystem::path{}, std::filesystem::path{},
+                640, 480, uid);
+            ASSERT_NE(scene.addCamera("cam_" + std::to_string(i), group, std::move(cam), (i % 2) == 0),
+                      lfs::core::NULL_NODE);
+        }
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    EXPECT_LT(elapsed_ms, 5000) << "Inserting and probing 25k cameras took " << elapsed_ms << " ms";
+    ASSERT_NE(scene.getCameraByUid(0), nullptr);
+    ASSERT_NE(scene.getCameraByUid(kCameraCount / 2), nullptr);
+    ASSERT_NE(scene.getCameraByUid(kCameraCount - 1), nullptr);
+    EXPECT_EQ(scene.getCameraByUid(kCameraCount), nullptr);
+    EXPECT_TRUE(scene.getCameraSceneTransformByUid(kCameraCount - 1).has_value());
+    EXPECT_TRUE(scene.isCameraTrainingEnabled(0));
+    EXPECT_FALSE(scene.isCameraTrainingEnabled(1));
 }

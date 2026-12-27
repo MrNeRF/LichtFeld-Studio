@@ -285,7 +285,106 @@ namespace lfs::core {
           restore_target_(&target),
           restore_staging_(true) {}
 
+    void Scene::indexCameraNode(const SceneNode& node) {
+        if (node.type != NodeType::CAMERA || !node.camera) {
+            return;
+        }
+        const int uid = node.camera->uid();
+        const auto [it, inserted] = camera_uid_to_id_.try_emplace(uid, node.id);
+        if (!inserted && it->second != node.id) {
+            auto& duplicates = duplicate_camera_uid_ids_[uid];
+            if (std::ranges::find(duplicates, node.id) == duplicates.end()) {
+                duplicates.push_back(node.id);
+            }
+        }
+    }
+
+    void Scene::unindexCameraNode(const NodeId id, const int uid) {
+        const auto it = camera_uid_to_id_.find(uid);
+        if (it == camera_uid_to_id_.end()) {
+            return;
+        }
+        if (it->second == id) {
+            if (const auto dup_it = duplicate_camera_uid_ids_.find(uid);
+                dup_it != duplicate_camera_uid_ids_.end() && !dup_it->second.empty()) {
+                it->second = dup_it->second.front();
+                dup_it->second.erase(dup_it->second.begin());
+                if (dup_it->second.empty()) {
+                    duplicate_camera_uid_ids_.erase(dup_it);
+                }
+            } else {
+                camera_uid_to_id_.erase(it);
+            }
+            return;
+        }
+        if (const auto dup_it = duplicate_camera_uid_ids_.find(uid);
+            dup_it != duplicate_camera_uid_ids_.end()) {
+            std::erase(dup_it->second, id);
+            if (dup_it->second.empty()) {
+                duplicate_camera_uid_ids_.erase(dup_it);
+            }
+        }
+    }
+
+    void Scene::syncCameraUidIndex(const NodeId id, const std::optional<int> previous_uid) {
+        if (previous_uid.has_value()) {
+            unindexCameraNode(id, *previous_uid);
+        }
+        if (const auto* node = getNodeById(id); node && node->type == NodeType::CAMERA && node->camera) {
+            indexCameraNode(*node);
+        }
+    }
+
+    SceneNode* Scene::findCameraNodeByUid(const int uid) {
+        const auto it = camera_uid_to_id_.find(uid);
+        if (it == camera_uid_to_id_.end()) {
+            return nullptr;
+        }
+        auto* node = getNodeById(it->second);
+        if (node && node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
+            return node;
+        }
+        return nullptr;
+    }
+
+    const SceneNode* Scene::findCameraNodeByUid(const int uid) const {
+        const auto it = camera_uid_to_id_.find(uid);
+        if (it == camera_uid_to_id_.end()) {
+            return nullptr;
+        }
+        const auto* node = getNodeById(it->second);
+        if (node && node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
+            return node;
+        }
+        return nullptr;
+    }
+
+    void Scene::syncSelectionMasksToCapacity() {
+        bool check_splat = false;
+        bool check_point_cloud = false;
+        {
+            std::shared_lock lock(selection_mutex_);
+            check_splat = selection_mask_ && selection_mask_->is_valid();
+            check_point_cloud = point_cloud_selection_mask_ && point_cloud_selection_mask_->is_valid();
+        }
+        if (check_splat) {
+            resizeSelectionIfSizeMismatch(
+                SelectionDomain::Splat,
+                currentSelectionCapacity(SelectionDomain::Splat));
+        }
+        if (check_point_cloud) {
+            resizeSelectionIfSizeMismatch(
+                SelectionDomain::PointCloud,
+                currentSelectionCapacity(SelectionDomain::PointCloud));
+        }
+    }
+
     void Scene::notifyMutation(MutationType type, const bool transient) {
+        notifyMutationInternal(type, transient, true);
+    }
+
+    void Scene::notifyMutationInternal(MutationType type, const bool transient,
+                                       const bool may_affect_selection_capacity) {
         if (restore_staging_) {
             return;
         }
@@ -330,23 +429,20 @@ namespace lfs::core {
             break;
         }
 
-        switch (type) {
-        case MutationType::NODE_ADDED:
-        case MutationType::NODE_REMOVED:
-        case MutationType::MODEL_CHANGED:
-            if (transient_transaction_depth_ > 0) {
-                pending_selection_resize_ = true;
+        if (may_affect_selection_capacity) {
+            switch (type) {
+            case MutationType::NODE_ADDED:
+            case MutationType::NODE_REMOVED:
+            case MutationType::MODEL_CHANGED:
+                if (transient_transaction_depth_ > 0) {
+                    pending_selection_resize_ = true;
+                    break;
+                }
+                syncSelectionMasksToCapacity();
+                break;
+            default:
                 break;
             }
-            resizeSelectionIfSizeMismatch(
-                SelectionDomain::Splat,
-                currentSelectionCapacity(SelectionDomain::Splat));
-            resizeSelectionIfSizeMismatch(
-                SelectionDomain::PointCloud,
-                currentSelectionCapacity(SelectionDomain::PointCloud));
-            break;
-        default:
-            break;
         }
 
         if (transaction_depth_ == 0) {
@@ -357,8 +453,7 @@ namespace lfs::core {
     void Scene::flushMutations() {
         if (pending_selection_resize_) {
             pending_selection_resize_ = false;
-            resizeSelectionIfSizeMismatch(SelectionDomain::Splat, currentSelectionCapacity(SelectionDomain::Splat));
-            resizeSelectionIfSizeMismatch(SelectionDomain::PointCloud, currentSelectionCapacity(SelectionDomain::PointCloud));
+            syncSelectionMasksToCapacity();
         }
         if (pending_mutations_ == 0)
             return;
@@ -470,18 +565,21 @@ namespace lfs::core {
             parent->children.push_back(id);
         }
 
+        const NodeType added_type = node->type;
         id_to_index_[id] = nodes_.size();
         name_to_id_.try_emplace(name, id);
         const auto [uuid_it, uuid_inserted] = uuid_to_id_.emplace(node->uuid, id);
         (void)uuid_it;
         assert(uuid_inserted);
+        indexCameraNode(*node);
         node->initObservables(restore_target_ ? restore_target_ : this);
         nodes_.push_back(std::move(node));
         // Mutation notifications may allocate selection masks or invoke observers.
         // Publish identity first so a provisional import can roll back on failure.
         if (inserted_uuid)
             *inserted_uuid = nodes_.back()->uuid;
-        notifyMutation(MutationType::NODE_ADDED);
+        notifyMutationInternal(MutationType::NODE_ADDED, false,
+                               added_type == NodeType::SPLAT || added_type == NodeType::POINTCLOUD);
         return id;
     }
 
@@ -671,12 +769,16 @@ namespace lfs::core {
         (void)retireCombinedModelIfInFlight(std::move(node->model));
 
         const Uuid uuid_copy = node->uuid;
+        const NodeType removed_type = node->type;
         const bool removed_transient = node->transient;
         const bool removed_training_model = (training_model_uuid_ == uuid_copy);
 
         removeConsolidatedNodeData(id);
 
         auto removed_node = std::move(nodes_[removed_index]);
+        if (removed_node->type == NodeType::CAMERA && removed_node->camera) {
+            unindexCameraNode(id, removed_node->camera->uid());
+        }
         std::string name_copy = std::move(removed_node->name);
         const auto name_it = name_to_id_.find(name_copy);
         assert(name_it != name_to_id_.end());
@@ -717,14 +819,17 @@ namespace lfs::core {
             training_model_node_.clear();
         }
 
-        const bool has_point_cloud_nodes = std::any_of(
-            nodes_.begin(), nodes_.end(),
-            [](const std::unique_ptr<SceneNode>& n) { return n->type == NodeType::POINTCLOUD && n->point_cloud; });
-        if (!has_point_cloud_nodes) {
-            initial_point_cloud_.reset();
+        if (removed_type == NodeType::POINTCLOUD && initial_point_cloud_) {
+            const bool has_point_cloud_nodes = std::any_of(
+                nodes_.begin(), nodes_.end(),
+                [](const std::unique_ptr<SceneNode>& n) { return n->type == NodeType::POINTCLOUD && n->point_cloud; });
+            if (!has_point_cloud_nodes) {
+                initial_point_cloud_.reset();
+            }
         }
 
-        notifyMutation(MutationType::NODE_REMOVED, removed_transient);
+        notifyMutationInternal(MutationType::NODE_REMOVED, removed_transient,
+                               removed_type == NodeType::SPLAT || removed_type == NodeType::POINTCLOUD);
         if (!name_copy.empty()) {
             LOG_DEBUG("Removed node '{}'{}", name_copy, keep_children ? " (children kept)" : "");
         }
@@ -905,6 +1010,9 @@ namespace lfs::core {
             const auto id = previous[i];
             auto* node = getNodeById(id);
             assert(node && node->type == NodeType::CAMERA && node->isExternalPreview());
+            if (node->camera) {
+                unindexCameraNode(id, node->camera->uid());
+            }
             retired.push_back({std::move(node->camera), node->local_transform.get()});
             name_to_id_.erase(node->name);
             uuid_to_id_.erase(node->uuid);
@@ -924,8 +1032,13 @@ namespace lfs::core {
             if (i < previous.size()) {
                 auto* node = getNodeById(previous[i]);
                 assert(node && node->type == NodeType::CAMERA && node->isExternalPreview());
+                const std::optional<int> previous_uid =
+                    node->camera ? std::optional<int>(node->camera->uid()) : std::nullopt;
                 entry.camera->_uid = node->camera_uid;
                 retired.push_back({std::exchange(node->camera, std::move(entry.camera)), node->local_transform.get()});
+                if (!previous_uid || *previous_uid != node->camera->uid()) {
+                    syncCameraUidIndex(node->id, previous_uid);
+                }
                 node->external_transform_ = entry.transform;
                 node->local_transform.setQuiet(entry.transform);
                 markTransformDirty(node->id);
@@ -1062,6 +1175,8 @@ namespace lfs::core {
         id_to_index_.clear();
         name_to_id_.clear();
         uuid_to_id_.clear();
+        camera_uid_to_id_.clear();
+        duplicate_camera_uid_ids_.clear();
         {
             std::lock_guard lock(camera_cache_mutex_);
             cached_all_cameras_.reset();
@@ -3072,10 +3187,8 @@ namespace lfs::core {
     }
 
     bool Scene::isCameraTrainingEnabled(const int uid) const {
-        for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
-                return node->training_enabled;
-            }
+        if (const auto* node = findCameraNodeByUid(uid)) {
+            return node->training_enabled;
         }
         return true;
     }
@@ -5272,6 +5385,8 @@ namespace lfs::core {
         id_to_index_.swap(staged->id_to_index_);
         name_to_id_.swap(staged->name_to_id_);
         uuid_to_id_.swap(staged->uuid_to_id_);
+        camera_uid_to_id_.swap(staged->camera_uid_to_id_);
+        duplicate_camera_uid_ids_.swap(staged->duplicate_camera_uid_ids_);
         std::swap(next_node_id_, staged->next_node_id_);
 
         cached_combined_.swap(staged->cached_combined_);
@@ -7352,28 +7467,22 @@ namespace lfs::core {
     }
 
     std::shared_ptr<lfs::core::Camera> Scene::getCameraByUid(const int uid) {
-        for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
-                return node->camera;
-            }
+        if (auto* node = findCameraNodeByUid(uid)) {
+            return node->camera;
         }
         return nullptr;
     }
 
     std::shared_ptr<const lfs::core::Camera> Scene::getCameraByUid(const int uid) const {
-        for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
-                return node->camera;
-            }
+        if (const auto* node = findCameraNodeByUid(uid)) {
+            return node->camera;
         }
         return nullptr;
     }
 
     std::optional<glm::mat4> Scene::getCameraSceneTransformByUid(int uid) const {
-        for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
-                return getWorldTransform(node->id);
-            }
+        if (const auto* node = findCameraNodeByUid(uid)) {
+            return getWorldTransform(node->id);
         }
         return std::nullopt;
     }

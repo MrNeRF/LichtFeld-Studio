@@ -277,3 +277,51 @@ def test_stage5_frustum_autoscale_show_cameras_skysphere_and_lidar_visibility(ca
     root = ET.fromstring(rml.read_text(encoding="utf-8"))
     lidar_btn = next(el for el in root.iter("button") if el.get("id") == "cs-color-lidar")
     assert lidar_btn.get("data-if") == "has_lidar"
+
+
+def test_stage5_deferred_proposed_cameras_flush_when_show_cameras_toggled_on(capture_modules, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.session = object()
+    ctrl.slam_phase = "done"
+    ctrl.render_mode_set = True
+    ctrl.visual_opts["show_camera_frustum"] = False
+
+    sync_calls = []
+    vis_opts_calls = []
+    settings = SimpleNamespace(show_camera_frustums=False, camera_frustum_scale=0.1)
+    monkeypatch.setattr(fake_lf, "get_render_settings", lambda: settings, raising=False)
+    ctrl.publisher = SimpleNamespace(
+        name="",
+        set_visual_options=lambda opts: vis_opts_calls.append(dict(opts)),
+        sync_proposed_cameras=lambda sess, ids: sync_calls.append((sess, ids, settings.show_camera_frustums)),
+    )
+
+    # 1. With Show cameras disabled, _apply_proposed_cameras_to_viewport records deferred state.
+    ctrl._apply_proposed_cameras_to_viewport([10, 20, 30])
+    assert ctrl._proposed_cameras_deferred is True
+    assert ctrl._pending_proposed_camera_ids == [10, 20, 30]
+    assert sync_calls == [(ctrl.session, [10, 20, 30], False)]
+    assert vis_opts_calls[-1]["show_camera_frustum"] is False
+
+    # 2. Toggling Show cameras ON via Step 5 chip immediately flushes pending cameras with frustums visible.
+    ctrl.toggle_step5_cameras()
+    assert settings.show_camera_frustums is True
+    assert ctrl._proposed_cameras_deferred is False
+    assert sync_calls[-1] == (ctrl.session, [10, 20, 30], True)
+    assert vis_opts_calls[-1]["show_camera_frustum"] is True
+
+    # 3. Toggling OFF via visual option, receiving a new proposal, then enabling externally flushes on tick().
+    ctrl.toggle_visual_option("show_camera_frustum")
+    assert settings.show_camera_frustums is False
+    ctrl._apply_proposed_cameras_to_viewport([40, 50])
+    assert ctrl._proposed_cameras_deferred is True
+    assert sync_calls[-1] == (ctrl.session, [40, 50], False)
+
+    settings.show_camera_frustums = True
+    ctrl._last_tick = 0.0
+    ctrl.tick()
+    assert ctrl._proposed_cameras_deferred is False
+    assert sync_calls[-1] == (ctrl.session, [40, 50], True)

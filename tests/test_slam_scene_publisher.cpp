@@ -11,6 +11,7 @@
 #include "visualizer/scene/slam_scene_publisher.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -2837,4 +2838,137 @@ TEST(SlamScenePublisherTest, DualLensSightingRaysInterleaveLensesAndFallbackWhen
         // Dataset +Z maps to visualizer -Z under the default dataset-to-visualizer transform.
         EXPECT_LT(r.target.z, 0.0f);
     }
+}
+
+TEST(SlamScenePublisherTest, SyncProposedCamerasDefersWhenCameraFrustumsDisabledAndMaterializesOnToggle) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    constexpr size_t kN = 32;
+    constexpr uint32_t kCandidateCount = 200;
+    std::vector<float> pts(kN * 3, 1.0f);
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = false;
+    s->image_width = 640;
+    s->image_height = 480;
+    s->fx = 500.0;
+    s->fy = 500.0;
+    s->cx = 320.0;
+    s->cy = 240.0;
+
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    s->cameras.push_back(live_cam);
+    s->cameras.reserve(kCandidateCount + 1);
+    for (uint32_t id = 0; id < kCandidateCount; ++id) {
+        lfs::slam::CameraSample cam;
+        cam.id = id;
+        cam.lens_index = 0;
+        cam.center = glm::dvec3(double(id) * 0.25, 0.0, 0.0);
+        cam.image_width = 640;
+        cam.image_height = 480;
+        cam.fx = 500.0;
+        cam.fy = 500.0;
+        cam.cx = 320.0;
+        cam.cy = 240.0;
+        s->cameras.push_back(cam);
+    }
+
+    auto opts = publisher.visualOptions();
+    opts.show_camera_frustum = false;
+    publisher.setVisualOptions(opts);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    // Only the live camera exists before proposed sync.
+    ASSERT_EQ(scene.getAllCameras().size(), 1u);
+
+    // 1. With Show cameras disabled, syncProposedCameras returns the proposed count without creating SceneNodes.
+    const std::vector<uint32_t> subset1 = {5u, 10u, 20u, 40u, 80u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset1), subset1.size());
+    EXPECT_EQ(scene.getAllCameras().size(), 1u);
+    const auto* live_node = scene.getNode("Live camera lens 1");
+    ASSERT_NE(live_node, nullptr);
+    EXPECT_FALSE(live_node->visible);
+
+    // 2. Updating the subset while still disabled keeps materialization deferred.
+    const std::vector<uint32_t> subset2 = {10u, 15u, 30u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset2), subset2.size());
+    EXPECT_EQ(scene.getAllCameras().size(), 1u);
+
+    // 3. Re-enabling Show cameras materializes only the deferred subset on demand (not all 200 candidates).
+    opts.show_camera_frustum = true;
+    publisher.setVisualOptions(opts);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), subset2.size());
+    EXPECT_EQ(scene.getAllCameras().size(), 1u + subset2.size());
+
+    // 4. Selecting additional IDs materializes only newly requested candidates; unselected ones remain uncreated.
+    const std::vector<uint32_t> subset3 = {15u, 50u, 99u, 150u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset3), subset3.size());
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), subset3.size());
+    EXPECT_EQ(scene.getAllCameras().size(), 1u + 6u); // {10, 15, 30, 50, 99, 150}
+
+    // 5. Clearing the filter materializes all eligible candidates.
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, std::nullopt), kCandidateCount);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), kCandidateCount);
+    EXPECT_EQ(scene.getAllCameras().size(), 1u + kCandidateCount);
+}
+
+TEST(SlamScenePublisherTest, SyncProposedCamerasScalesLinearlyWithLargeCandidatePool) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setTransient(true);
+
+    constexpr size_t kN = 32;
+    constexpr uint32_t kCandidateCount = 20000;
+    std::vector<float> pts(kN * 3, 1.0f);
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = false;
+    s->image_width = 640;
+    s->image_height = 480;
+    s->fx = 500.0;
+    s->fy = 500.0;
+    s->cx = 320.0;
+    s->cy = 240.0;
+
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    s->cameras.reserve(kCandidateCount + 1);
+    s->cameras.push_back(live_cam);
+    for (uint32_t id = 0; id < kCandidateCount; ++id) {
+        lfs::slam::CameraSample cam;
+        cam.id = id;
+        cam.lens_index = 0;
+        cam.center = glm::dvec3(double(id) * 0.05, 0.0, 0.0);
+        cam.image_width = 640;
+        cam.image_height = 480;
+        cam.fx = 500.0;
+        cam.fy = 500.0;
+        cam.cx = 320.0;
+        cam.cy = 240.0;
+        s->cameras.push_back(cam);
+    }
+
+    auto opts = publisher.visualOptions();
+    opts.show_camera_frustum = false;
+    publisher.setVisualOptions(opts);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    // 1. Deferred sync over 20k candidates creates 0 proposed SceneNodes and returns quickly.
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, std::nullopt), kCandidateCount);
+    const auto deferred_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(scene.getAllCameras().size(), 1u);
+    EXPECT_LT(deferred_ms, 2000) << "Deferred sync over 20k candidates took " << deferred_ms << " ms";
+
+    // 2. Enabling frustums and syncing all 20k candidates completes in O(N) without O(N^2) stalls.
+    const auto t1 = std::chrono::steady_clock::now();
+    opts.show_camera_frustum = true;
+    publisher.setVisualOptions(opts);
+    const auto materialized_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), kCandidateCount);
+    EXPECT_LT(materialized_ms, 10000) << "Materializing 20k proposed cameras took " << materialized_ms << " ms";
+    EXPECT_NE(scene.getCameraByUid(static_cast<int>(kCandidateCount)), nullptr);
 }

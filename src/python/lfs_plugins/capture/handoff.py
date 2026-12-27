@@ -351,6 +351,8 @@ class SlamHandoffMixin:
         self._last_preview_rev = [0, 0]
         self._last_ref_rev = [0, 0]
         self._step5_frustums_applied = False
+        self._pending_proposed_camera_ids = None
+        self._proposed_cameras_deferred = False
         self.match_counts = [(0, 0), (0, 0)]
         self.hold_ref = False
         self.render_mode_set = False
@@ -444,6 +446,13 @@ class SlamHandoffMixin:
                     self.publisher.set_visual_options(dict(self.visual_opts))
                 except Exception:
                     pass
+            if (
+                key in ("show_camera_frustum", "show_overlays")
+                and self.slam_phase == "done"
+                and getattr(self, "_proposed_cameras_deferred", False)
+                and self.step5_cameras_visible()
+            ):
+                self._apply_proposed_cameras_to_viewport(getattr(self, "_pending_proposed_camera_ids", None))
         self.touch()
 
     def slam_step_index(self) -> int:
@@ -762,24 +771,32 @@ class SlamHandoffMixin:
         if not callable(sync_fn):
             return
         ids_arg = None if selected_ids is None else [int(x) for x in selected_ids]
-        try:
-            if hasattr(self.publisher, "set_camera_color_mode"):
-                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
-            sync_fn(self.session, ids_arg)
-        except Exception:
-            return
+        self._pending_proposed_camera_ids = ids_arg
         settings = lf.get_render_settings()
         if settings is not None:
             if not getattr(self, "_step5_frustums_applied", False):
                 self._step5_frustums_applied = True
-                if hasattr(settings, "show_camera_frustums") and (
-                    self.visual_opts.get("show_overlays", True)
-                    and self.visual_opts.get("show_camera_frustum", True)
+                if (
+                    not getattr(self, "render_mode_set", False)
+                    and hasattr(settings, "show_camera_frustums")
+                    and (
+                        self.visual_opts.get("show_overlays", True)
+                        and self.visual_opts.get("show_camera_frustum", True)
+                    )
                 ):
                     settings.show_camera_frustums = True
                 # Auto-scale frustums from scene spacing/extent when still at our tiny live-SLAM default.
                 if hasattr(settings, "camera_frustum_scale") and abs(float(settings.camera_frustum_scale) - 0.045) < 0.01:
                     settings.camera_frustum_scale = self._auto_step5_frustum_scale()
+        try:
+            if hasattr(self.publisher, "set_visual_options"):
+                self.publisher.set_visual_options(dict(self.visual_opts))
+            if hasattr(self.publisher, "set_camera_color_mode"):
+                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
+            sync_fn(self.session, ids_arg)
+        except Exception:
+            return
+        self._proposed_cameras_deferred = not self.step5_cameras_visible()
         lf.ui.request_redraw()
 
     def _auto_step5_frustum_scale(self) -> float:

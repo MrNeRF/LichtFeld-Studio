@@ -16,6 +16,7 @@
 #include "python/python_runtime.hpp"
 #include "rendering/camera_frustum_style.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene/slam_viewport_overlay.hpp"
 #include "visualizer/app_store.hpp"
@@ -1431,6 +1432,11 @@ namespace lfs::vis {
         std::map<uint32_t, core::Uuid> proposed_camera_nodes_;
         std::map<uint32_t, uint32_t> proposed_camera_clip_indices_;
         uint64_t proposed_cameras_snapshot_rev_ = UINT64_MAX;
+        bool proposed_cameras_all_materialized_ = false;
+        bool proposed_cameras_deferred_ = false;
+        bool deferred_proposed_from_session_ = false;
+        std::shared_ptr<const slam::Snapshot> deferred_proposed_snapshot_;
+        std::optional<std::vector<uint32_t>> deferred_proposed_selected_ids_;
         bool started_ = false;
         bool finalized_ = false;
         std::string name_;
@@ -3181,6 +3187,12 @@ namespace lfs::vis {
                     }
                     proposed_camera_nodes_.clear();
                     proposed_camera_clip_indices_.clear();
+                    proposed_cameras_snapshot_rev_ = UINT64_MAX;
+                    proposed_cameras_all_materialized_ = false;
+                    proposed_cameras_deferred_ = false;
+                    deferred_proposed_from_session_ = false;
+                    deferred_proposed_snapshot_.reset();
+                    deferred_proposed_selected_ids_.reset();
                     cached_sparse_map_pts_.clear();
                     cached_sparse_support_.clear();
                     cached_sparse_source_ = core::Tensor{};
@@ -4336,7 +4348,7 @@ namespace lfs::vis {
                 }
             }
             group = scene->getNodeByUuid(cameras_);
-            if (group && proposed_camera_nodes_.empty())
+            if (group && proposed_camera_nodes_.empty() && !proposed_cameras_deferred_)
                 group->gaussian_count = camera_nodes_.size();
 
             // Trigger paired emerald endpoint loop-closure cues from verified loop arcs (coalescing bursts).
@@ -4533,19 +4545,27 @@ namespace lfs::vis {
             return created;
         }
 
+        [[nodiscard]] bool proposedCameraDisplayEnabled(const bool check_render_settings) const {
+            if (check_render_settings) {
+                if (const auto* rendering = python::get_rendering_manager()) {
+                    return rendering->getSettings().show_camera_frustums;
+                }
+            }
+            return visual_options_.show_overlays && visual_options_.show_camera_frustum;
+        }
+
         size_t syncProposedCameras(const std::shared_ptr<const slam::Snapshot>& latest,
-                                   const std::vector<slam::CameraSample>& candidates,
+                                   const slam::Session* session,
                                    core::Scene* scene,
-                                   const std::optional<std::vector<uint32_t>>& selected_ids) {
+                                   const std::optional<std::vector<uint32_t>>& selected_ids,
+                                   const bool check_render_settings) {
             if (!started_ || !latest || !scene || scene != scene_)
                 return 0;
             auto* group = scene->getNodeByUuid(cameras_);
             if (!group)
                 return 0;
 
-            std::optional<core::Scene::Transaction> transient_tx;
-            if (transient_)
-                transient_tx.emplace(*scene, true);
+            core::Scene::Transaction tx(*scene, transient_);
 
             const auto is_live = [&](const uint32_t id) {
                 return id == UINT32_MAX || (latest->lens_count == 2 && id == UINT32_MAX - 1);
@@ -4554,54 +4574,141 @@ namespace lfs::vis {
             std::unordered_set<uint32_t> selected_set;
             if (selected_ids.has_value()) {
                 selected_set.reserve(selected_ids->size());
-                for (const uint32_t id : *selected_ids)
-                    selected_set.insert(id);
+                for (const uint32_t id : *selected_ids) {
+                    if (!is_live(id))
+                        selected_set.insert(id);
+                }
             }
 
             bool geometry_changed = false;
             bool visibility_changed = false;
-            const bool rebuild_poses =
-                proposed_camera_nodes_.empty() || proposed_cameras_snapshot_rev_ != latest->revision;
 
-            if (rebuild_poses) {
-                std::unordered_set<uint32_t> valid_ids;
-                valid_ids.reserve(candidates.size());
-                for (const auto& pose : candidates) {
-                    if (!is_live(pose.id))
-                        valid_ids.insert(pose.id);
+            // Hide the live head camera nodes once dataset proposal frustums take over.
+            for (const auto& [live_id, live_uuid] : camera_nodes_) {
+                (void)live_id;
+                if (auto* live_node = scene->getNodeByUuid(live_uuid); live_node && live_node->visible) {
+                    scene->setNodeVisibility(live_node->id, false);
+                    visibility_changed = true;
                 }
-                for (auto it = proposed_camera_nodes_.begin(); it != proposed_camera_nodes_.end();) {
-                    if (!valid_ids.contains(it->first)) {
-                        if (const auto* stale = scene->getNodeByUuid(it->second)) {
-                            scene->removeNode(stale->name);
-                            geometry_changed = true;
-                        }
-                        proposed_camera_clip_indices_.erase(it->first);
-                        it = proposed_camera_nodes_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+            }
 
-                // Hide the live head camera nodes once dataset proposal frustums take over.
-                for (const auto& [live_id, live_uuid] : camera_nodes_) {
-                    (void)live_id;
-                    if (auto* live_node = scene->getNodeByUuid(live_uuid); live_node && live_node->visible) {
-                        scene->setNodeVisibility(live_node->id, false);
+            const auto load_candidates = [&]() -> std::vector<slam::CameraSample> {
+                if (session)
+                    return session->datasetCandidateCameras(true);
+                return latest->displayCameras();
+            };
+
+            if (!proposedCameraDisplayEnabled(check_render_settings)) {
+                proposed_cameras_deferred_ = true;
+                deferred_proposed_from_session_ = (session != nullptr);
+                deferred_proposed_snapshot_ = latest;
+                deferred_proposed_selected_ids_ = selected_ids;
+
+                std::vector<core::Scene::CameraTrainingFlag> training_flags;
+                for (const auto& [cam_id, cam_uuid] : proposed_camera_nodes_) {
+                    auto* cam_node = scene->getNodeByUuid(cam_uuid);
+                    if (!cam_node)
+                        continue;
+                    const bool selected = !selected_ids.has_value() || selected_set.contains(cam_id);
+                    if (cam_node->training_enabled != selected) {
+                        training_flags.push_back({.camera_id = cam_node->id, .enabled = selected});
                         visibility_changed = true;
                     }
+                    if (cam_node->visible != selected) {
+                        scene->setNodeVisibility(cam_node->id, selected);
+                        visibility_changed = true;
+                    }
+                }
+                if (!training_flags.empty())
+                    static_cast<void>(scene->setCameraTrainingFlags(training_flags));
+
+                size_t proposed_count = 0;
+                if (selected_ids.has_value() && session != nullptr) {
+                    proposed_count = selected_set.size();
+                } else {
+                    const auto candidates = load_candidates();
+                    for (const auto& pose : candidates) {
+                        if (is_live(pose.id))
+                            continue;
+                        if (!selected_ids.has_value() || selected_set.contains(pose.id))
+                            ++proposed_count;
+                    }
+                }
+
+                if (auto* updated_group = scene->getNodeByUuid(cameras_))
+                    updated_group->gaussian_count = proposed_count;
+
+                if (visibility_changed) {
+                    scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
+                    publishOverlaySnapshot(scene, latest.get());
+                    python::request_redraw();
+                }
+                return proposed_count;
+            }
+
+            proposed_cameras_deferred_ = false;
+            deferred_proposed_from_session_ = false;
+            deferred_proposed_snapshot_.reset();
+            deferred_proposed_selected_ids_.reset();
+
+            const bool snapshot_changed = (proposed_cameras_snapshot_rev_ != latest->revision);
+            bool needs_materialization = snapshot_changed;
+            if (!needs_materialization) {
+                if (!selected_ids.has_value()) {
+                    needs_materialization = !proposed_cameras_all_materialized_;
+                } else {
+                    for (const uint32_t id : selected_set) {
+                        const auto it = proposed_camera_nodes_.find(id);
+                        if (it == proposed_camera_nodes_.end() || !scene->getNodeByUuid(it->second)) {
+                            needs_materialization = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool overlay_dirty = false;
+            if (needs_materialization) {
+                const auto candidates = load_candidates();
+
+                if (snapshot_changed && !proposed_camera_nodes_.empty()) {
+                    std::unordered_set<uint32_t> valid_ids;
+                    valid_ids.reserve(candidates.size());
+                    for (const auto& pose : candidates) {
+                        if (!is_live(pose.id))
+                            valid_ids.insert(pose.id);
+                    }
+                    for (auto it = proposed_camera_nodes_.begin(); it != proposed_camera_nodes_.end();) {
+                        if (!valid_ids.contains(it->first)) {
+                            if (const auto* stale = scene->getNodeByUuid(it->second)) {
+                                scene->removeNodeById(stale->id);
+                                geometry_changed = true;
+                            }
+                            proposed_camera_clip_indices_.erase(it->first);
+                            it = proposed_camera_nodes_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    proposed_cameras_all_materialized_ = false;
                 }
 
                 const int base_w = std::max(1, latest->image_width);
                 const int base_h = std::max(1, latest->image_height);
+                bool styles_dirty = snapshot_changed;
+
                 for (const auto& pose : candidates) {
                     if (is_live(pose.id))
                         continue;
+                    const bool selected = !selected_ids.has_value() || selected_set.contains(pose.id);
+
                     core::SceneNode* cam_node = nullptr;
                     if (const auto it = proposed_camera_nodes_.find(pose.id); it != proposed_camera_nodes_.end())
                         cam_node = scene->getNodeByUuid(it->second);
                     const auto img_path = !pose.source_image_path.empty() ? pose.source_image_path : pose.image_path;
                     if (!cam_node) {
+                        if (!selected)
+                            continue;
                         const std::string camera_name =
                             std::format("Dataset camera {:06} lens {}", pose.id, pose.lens_index + 1);
                         auto r = core::Tensor::zeros({3, 3}, core::Device::CPU);
@@ -4642,8 +4749,6 @@ namespace lfs::vis {
                         group = scene->getNodeByUuid(cameras_);
                         if (!group)
                             return 0;
-                        const bool selected =
-                            !selected_ids.has_value() || selected_set.contains(pose.id);
                         const auto id = scene->addCamera(
                             camera_name, group->id, std::move(camera), selected);
                         cam_node = scene->getNodeById(id);
@@ -4654,6 +4759,9 @@ namespace lfs::vis {
                         proposed_camera_nodes_[pose.id] = cam_node->uuid;
                         proposed_camera_clip_indices_[pose.id] = pose.source_video_index;
                         geometry_changed = true;
+                        styles_dirty = true;
+                    } else if (!snapshot_changed) {
+                        continue;
                     } else {
                         proposed_camera_clip_indices_[pose.id] = pose.source_video_index;
                         if (cam_node->camera && cam_node->camera->image_path() != img_path) {
@@ -4668,8 +4776,12 @@ namespace lfs::vis {
                     }
                     scene->setNodeTransform(cam_node->id, world);
                 }
-                applyProposedCameraStyles(scene, latest.get());
+                if (styles_dirty)
+                    applyProposedCameraStyles(scene, latest.get());
+                if (!selected_ids.has_value())
+                    proposed_cameras_all_materialized_ = true;
                 proposed_cameras_snapshot_rev_ = latest->revision;
+                overlay_dirty = true;
             }
 
             size_t visible_count = 0;
@@ -4701,7 +4813,7 @@ namespace lfs::vis {
             else if (visibility_changed)
                 scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
 
-            if (rebuild_poses)
+            if (overlay_dirty)
                 publishOverlaySnapshot(scene, latest.get());
 
             if (geometry_changed || visibility_changed)
@@ -4734,8 +4846,7 @@ namespace lfs::vis {
         const auto latest = session.snapshot();
         if (!latest)
             return 0;
-        const auto candidates = session.datasetCandidateCameras(true);
-        return impl_->syncProposedCameras(latest, candidates, scene, selected_ids);
+        return impl_->syncProposedCameras(latest, &session, scene, selected_ids, /*check_render_settings=*/true);
     }
 
     size_t SlamScenePublisher::syncProposedCameras(const std::shared_ptr<const slam::Snapshot>& snapshot,
@@ -4743,7 +4854,7 @@ namespace lfs::vis {
                                                    const std::optional<std::vector<uint32_t>>& selected_ids) {
         if (!snapshot)
             return 0;
-        return impl_->syncProposedCameras(snapshot, snapshot->displayCameras(), &scene, selected_ids);
+        return impl_->syncProposedCameras(snapshot, nullptr, &scene, selected_ids, /*check_render_settings=*/false);
     }
 
     bool SlamScenePublisher::tickVisuals() {
@@ -4908,6 +5019,18 @@ namespace lfs::vis {
                     scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
                 }
             }
+        }
+        const bool was_proposed_visible = prev.show_overlays && prev.show_camera_frustum;
+        const bool is_proposed_visible = options.show_overlays && options.show_camera_frustum;
+        if (!was_proposed_visible && is_proposed_visible &&
+            impl_->proposed_cameras_deferred_ &&
+            !impl_->deferred_proposed_from_session_ &&
+            impl_->deferred_proposed_snapshot_ &&
+            impl_->started_ && scene && scene == impl_->scene_) {
+            const auto snapshot = impl_->deferred_proposed_snapshot_;
+            const auto selected_ids = impl_->deferred_proposed_selected_ids_;
+            static_cast<void>(impl_->syncProposedCameras(
+                snapshot, nullptr, scene, selected_ids, /*check_render_settings=*/false));
         }
         if (impl_->started_ && scene && scene == impl_->scene_) {
             impl_->publishOverlaySnapshot(scene, impl_->displayed_bulk_.get());
