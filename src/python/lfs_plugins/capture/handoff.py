@@ -2160,12 +2160,13 @@ class SlamHandoffMixin:
                 settings.background_color = (0.038, 0.056, 0.088)
             self._configure_lens_params_for_handoff()
             self._set_iteration_budget()
-            if hasattr(self.camera, "check_user_override"):
-                self.camera.check_user_override()
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
             lb = self.loaded_bounds()
             b = lb if lb is not None else self.final_bounds
             st["framed_bounds"] = b
-            if b is not None and not getattr(self.camera, "user_override", False):
+            if b is not None and not getattr(cam, "user_override", False):
                 self._frame_overview(b)
             self.open_training_tab()
             st["framed_at"] = now
@@ -2174,9 +2175,10 @@ class SlamHandoffMixin:
             self.touch()
         elif not st["rechecked"] and now - st["framed_at"] > 2.5:
             st["rechecked"] = True
-            if hasattr(self.camera, "check_user_override"):
-                self.camera.check_user_override()
-            if self.camera.mode == "idle" and not getattr(self.camera, "user_override", False):
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
+            if cam is not None and getattr(cam, "mode", None) == "idle" and not getattr(cam, "user_override", False):
                 lb = self.loaded_bounds()
                 b = lb if lb is not None else self.final_bounds
                 if b is not None and b != st.get("framed_bounds"):

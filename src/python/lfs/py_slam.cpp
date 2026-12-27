@@ -769,8 +769,10 @@ namespace lfs::python {
                     }
                     return nb::cpp_function([prepared, scene_generation, stop, persistent = !staging_dir.empty()](const std::string& destination, const bool discard) -> nb::object {
                         if (discard) {
-                            nb::gil_scoped_release release;
-                            prepared->dispose();
+                            {
+                                nb::gil_scoped_release release;
+                                prepared->dispose();
+                            }
                             return nb::none();
                         }
                         if (stop.stop_requested()) {
@@ -781,8 +783,10 @@ namespace lfs::python {
                             throw core::OperationCancelled();
                         }
                         if (slamSceneEpoch() != scene_generation) {
-                            nb::gil_scoped_release release;
-                            prepared->dispose();
+                            {
+                                nb::gil_scoped_release release;
+                                prepared->dispose();
+                            }
                             return nb::none();
                         }
                         if (!prepared->dataset)

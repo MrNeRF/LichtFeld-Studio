@@ -350,6 +350,8 @@ def _install_lf_stub(monkeypatch):
         set_native_floating_windows=lambda enabled: setattr(state, "native_floating_windows", enabled),
         get_zoom_speed_preference=lambda: 0.0,
         set_zoom_speed_preference=lambda _speed: None,
+        get_zoom_to_cursor_preference=lambda: False,
+        set_zoom_to_cursor_preference=lambda _enabled, persist=True: None,
         get_navigation_speed_preference=lambda: 0.0,
         set_navigation_speed_preference=lambda _speed: None,
         remember_camera_navigation=lambda: False,

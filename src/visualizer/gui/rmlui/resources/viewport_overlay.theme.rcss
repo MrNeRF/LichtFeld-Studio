@@ -164,7 +164,7 @@
 .capture-recenter-pill {
     border-radius: 12dp;
     background-color: @{alpha(surface,0.86)};
-    border-color: @{alpha(primary,0.72)};
+    border-color: @{primary};
     color: @{text};
 }
 
