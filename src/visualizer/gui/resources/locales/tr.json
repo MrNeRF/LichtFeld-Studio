@@ -4339,8 +4339,8 @@
     "status_no_surface": "İmlecin altında yüzey yok.",
     "status_no_target": "Ölçeklenecek dönüştürülebilir bir hedef yok."
   },
-  "training.save.keep_all_checkpoints": "Keep all checkpoints",
-  "training.tooltip.keep_all_checkpoints": "Keep every saved training checkpoint. When off, a new checkpoint replaces the one it supersedes. Existing checkpoint history is preserved. Keeping all checkpoints increases project size.",
+  "training.save.keep_all_checkpoints": "Tüm checkpoint'leri sakla",
+  "training.tooltip.keep_all_checkpoints": "Eğitim sırasında kaydedilen tüm checkpoint'leri saklar. Bu seçenek kapalıysa yeni checkpoint bir öncekinin yerini alır. Mevcut checkpoint geçmişi korunur. Tüm checkpoint'leri saklamak proje boyutunu artırır.",
   "training.save.session_colors": "Güne göre renkler",
   "training.tooltip.session_colors": "Fotoğraflar iki veya daha fazla yakalama gününe yayılıyorsa, eğitim bittikten sonra her günün renkleri, geometri sabit tutularak o günün fotoğraflarıyla yeniden eğitilir. Renkleri, kendi ayrılmış test fotoğraflarında 97.5 % güvenle ana modelden daha iyi olan gün, dışa aktarılan dosyanın yanına sessions/YYYY-MM-DD.ply olarak yazılır; diğer günler ve ikiden az test fotoğrafı olan günler ana modelde kalır. Her gün, eğitim fotoğrafı başına 19 adım sürer.",
   "editor.diagnostic": "Tanılama",
