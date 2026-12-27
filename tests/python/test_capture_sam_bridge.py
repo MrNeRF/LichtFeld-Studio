@@ -1364,7 +1364,7 @@ def test_sam_superseded_workspace_releases_busy_without_closing_new_request(tmp_
     assert not capture.busy
 
     capture.request, capture.phase = 7, "running"
-    assert capture.poll()
+    assert not capture.poll()  # No mask result belongs to this bridge.
     assert not capture.busy
     assert extractor.request == 8
 

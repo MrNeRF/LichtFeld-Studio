@@ -683,7 +683,7 @@ class SamBridge:
             self.request = 0
             self.phase = "idle"
             self.status_rev += 1
-            return True
+            return False
         phase = str(res.get("phase", ""))
         if phase in _SAM_BUSY_PHASES or phase == "idle":
             if phase in _SAM_BUSY_PHASES:
