@@ -2193,6 +2193,33 @@ TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
     EXPECT_EQ(state.observation_links.size(), inc_links);
 }
 
+TEST(SlamPublication, MonoGravityUsesEachClipsDisplayRotation) {
+    using namespace lfs::slam;
+    std::stop_source stop;
+    Options opts;
+    opts.no_dense = true;
+    Tracker tracker(makeSyntheticMonoCalib(), opts, stop.get_token());
+    auto& map = tracker.map();
+    populateSyntheticMap(map, 1, 0, 20, 0);
+    {
+        std::lock_guard lock(map.mutex);
+        // The second clip is portrait but both clips show the same level scene.
+        engine::TrackedPoseMeta meta;
+        meta.display_rotation = 90;
+        engine::SE3 pose;
+        pose.R = Eigen::AngleAxisd(-std::numbers::pi / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        for (uint64_t i = 20; i < 30; ++i) {
+            pose.t = pose.R * Eigen::Vector3d(-0.01 * double(i), 0.0, 0.0);
+            map.recordTrackedPose(i, double(i) / 30.0, map.keyframe_order.front(), pose, false, 1, 0, &meta);
+        }
+    }
+    Snapshot state;
+    tracker.publishSnapshot(state, /*force_bulk=*/true);
+    ASSERT_EQ(state.gravity_alignment.source, GravitySource::VisualTrajectory);
+    EXPECT_EQ(state.gravity_alignment.samples, 30u);
+    EXPECT_NEAR(state.gravity_alignment.down_map.y, 1.0, 1e-8);
+}
+
 TEST(SlamPublication, MonoFinalGravityUsesRetainedPosesWithoutOverridingConflictingDirections) {
     using namespace lfs::slam;
     for (const double tilt : {0.3, 0.9}) {

@@ -100,6 +100,14 @@ namespace lfs::slam {
     }
 
     namespace detail {
+        inline glm::dvec3 displayDownForPose(const auto& pose, int display_rotation) {
+            if constexpr (requires { pose.source_display_rotation; }) {
+                if (pose.source_display_rotation >= 0)
+                    display_rotation = pose.source_display_rotation;
+            }
+            return DisplayOrientation(display_rotation).displayDownInCamera();
+        }
+
         // Exact 3x3 symmetric Jacobi eigensolver returning eigenvalues sorted ascending
         // and corresponding unit eigenvectors in columns of V.
         inline void symmetricEigen3x3(double A[3][3], double evals[3], double evecs[3][3]) {
@@ -410,14 +418,13 @@ namespace lfs::slam {
     inline GravityAlignment estimateVisualGravityFromPoses(const Poses& poses,
                                                            const float* surface_normals = nullptr,
                                                            size_t normal_count = 0, int display_rotation = 0) {
-        const auto camera_down = DisplayOrientation(display_rotation).displayDownInCamera();
         std::vector<glm::dvec3> centers;
         std::vector<glm::dvec3> downs;
         centers.reserve(poses.size());
         downs.reserve(poses.size());
         for (const auto& pose : poses) {
             centers.push_back(pose.center);
-            downs.push_back(pose.rotation * camera_down);
+            downs.push_back(pose.rotation * detail::displayDownForPose(pose, display_rotation));
         }
         return estimateVisualGravity(centers, downs, surface_normals, normal_count);
     }
@@ -432,8 +439,7 @@ namespace lfs::slam {
         if (poses.size() < 10)
             return {};
         const auto display_axes = [display_rotation](const auto& pose) {
-            const int degrees = pose.source_display_rotation >= 0 ? pose.source_display_rotation : display_rotation;
-            const auto down = DisplayOrientation(degrees).displayDownInCamera();
+            const auto down = detail::displayDownForPose(pose, display_rotation);
             return std::array{pose.rotation * glm::dvec3(down.y, -down.x, 0.0), pose.rotation * down};
         };
         double scatter[3][3]{};
