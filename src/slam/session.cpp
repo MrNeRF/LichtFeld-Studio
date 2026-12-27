@@ -3305,17 +3305,17 @@ namespace lfs::slam {
                     }
                     // A binding limit selects an ordered prefix. Estimate the full sampling
                     // plan, counting overlap and the first sample of every chunk.
-                    const double step = 1.0 / std::max(1.0, options.target_fps) - 0.001;
+                    const double step = nextSubmapSampleTime(0.0, options.target_fps);
                     double planned_frames = 0.0;
                     for (auto& chunk : chunks) {
                         chunk.clock = clip_clocks[chunk.clip_index];
                         if (!options.maximum_frames)
                             continue;
                         const double span = chunk.local_end_s > 0.0
-                                                ? chunk.local_end_s - chunk.local_start_s
+                                                ? chunk.local_end_s + kSubmapTimestampTolerance - chunk.local_start_s
                                                 : timeline[chunk.clip_index].duration;
-                        if (!(step > 0.0 && span > 0.0)) {
-                            chunks.clear();
+                        if (!(step > 0.0 && span > 0.0 && std::isfinite(span))) {
+                            planned_frames = std::numeric_limits<double>::infinity();
                             break;
                         }
                         // Video::next returns the first frame at or after the requested
@@ -3329,8 +3329,10 @@ namespace lfs::slam {
                         // Whole clips end at EOF. Split chunks include the sample at their end.
                         planned_frames += chunk.local_end_s > 0.0 ? 1.0 + std::floor(samples) : std::ceil(samples);
                     }
-                    if (options.maximum_frames && planned_frames > double(options.maximum_frames))
+                    if (options.maximum_frames && planned_frames > double(options.maximum_frames)) {
+                        LOG_INFO("Tracking in recording order to respect the {} frame limit", options.maximum_frames);
                         chunks.clear();
+                    }
                 }
                 if (!chunks.empty() && !stop.stop_requested()) {
                     parallel_submap_entered = true;

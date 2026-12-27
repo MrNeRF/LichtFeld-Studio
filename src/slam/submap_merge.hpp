@@ -10,6 +10,7 @@
 #include "video.hpp"
 
 #include <Eigen/Core>
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,13 @@ namespace lfs::slam {
         std::string take_label;
         std::string clip_label;
     };
+
+    inline constexpr double kSubmapTimestampTolerance = 0.001;
+
+    // Use the same timestamp tolerance for the worker and its frame-budget estimate.
+    [[nodiscard]] inline double nextSubmapSampleTime(double timestamp, double target_fps) {
+        return timestamp + 1.0 / std::max(1.0, target_fps) - kSubmapTimestampTolerance;
+    }
 
     // Splits a long recording into `worker_count` (clamped to [2, 4]) overlapping time chunks.
     [[nodiscard]] std::vector<VideoChunkPlan> planOverlappingChunks(

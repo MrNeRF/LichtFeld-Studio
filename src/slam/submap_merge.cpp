@@ -4279,7 +4279,6 @@ namespace lfs::slam {
                     engine::SlamEngine eng(cam_model, ecfg, stop);
 
                     double next_t = chunk.local_start_s;
-                    const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
                     SubmapTrackingCounts counts;
                     size_t local_keyframes = 0;
@@ -4318,13 +4317,13 @@ namespace lfs::slam {
                     }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
-                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
+                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
                             break;
                         // Metadata can underestimate the length. Never merge a race-dependent prefix.
                         if (options.maximum_frames &&
                             frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
                             break;
-                        next_t = vf.timestamp + step_s - 0.001;
+                        next_t = nextSubmapSampleTime(vf.timestamp, options.target_fps);
                         if (vf.orientation.has_value())
                             local_has_attitude = true;
 
@@ -4956,10 +4955,6 @@ namespace lfs::slam {
             std::rethrow_exception(first_error);
         }
 
-        // An underestimated duration may have exhausted the budget out of order.
-        // Leave the map empty so Session retries in recording order.
-        if (options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
-            return out;
         out.total_sky_masked_keypoints = total_sky_rejected.load(std::memory_order_relaxed);
         out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
@@ -4975,6 +4970,10 @@ namespace lfs::slam {
             for (auto& [fid, p] : worker_img_paths[idx])
                 out.keyframe_image_paths.emplace(fid, std::move(p));
         }
+        // An underestimated duration may have exhausted the budget out of order.
+        // Leave the map empty so Session retries in recording order.
+        if (!stop.stop_requested() && options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
+            return out;
         for (const auto& sm : submaps) {
             if (sm.map && sm.map->numKeyframes() > 0) {
                 out.merged_camera = sm.camera;
