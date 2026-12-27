@@ -20,7 +20,9 @@ HEAD_MAGIC = b"LFSHEAD\0"
 HEAD_SLOT_OFFSETS = (4096, 8192)
 HEAD_SLOT_BYTES = 4096
 CHUNK_ALIGNMENT = 64
-MIN_PREVIEW_OFFSET = 65536 + 64  # The reserved region and one chunk header
+COMMIT_RECORD_BYTES = 256
+APPEND_REGION_OFFSET = 65536  # Everything before it is reserved
+MIN_PREVIEW_OFFSET = APPEND_REGION_OFFSET + 64  # The first chunk starts with a header
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 PREVIEW_FORMAT_PNG = 1
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -54,16 +56,31 @@ def read_at(stream, offset, size):
 
 
 def read_head(stream, slot, file_ids, file_size):
-    """Return (sequence, preview offset, preview bytes), or None for an unusable slot."""
+    """Return (sequence, preview offset, preview bytes), or None for an unusable slot.
+
+    These are the checks of parse_head() in src/io/project/project_container.cpp
+    that need only the slot itself.
+    """
     head = read_at(stream, HEAD_SLOT_OFFSETS[slot], HEAD_SLOT_BYTES)
     if not head.startswith(HEAD_MAGIC) or not has_valid_crc(head):
         return None
-    slot_id, head_bytes, sequence = struct.unpack_from("<IIQ", head, 8)
+    slot_id, head_bytes, sequence, generation = struct.unpack_from("<IIQQ", head, 8)
     if slot_id != slot or head_bytes != HEAD_SLOT_BYTES or head[32:64] != file_ids:
         return None
-    (committed_end,) = struct.unpack_from("<Q", head, 96)
-    offset, size, preview_format = struct.unpack_from("<QII", head, 112)
-    if committed_end > file_size:
+    commit_offset, commit_bytes, committed_end = struct.unpack_from("<QQQ", head, 80)
+    flags, offset, size, preview_format = struct.unpack_from("<IQII", head, 108)
+    if (
+        sequence < 1
+        or generation < 1
+        or not any(head[64:80])  # The commit id
+        or commit_offset < APPEND_REGION_OFFSET
+        or commit_offset % CHUNK_ALIGNMENT != 0
+        or commit_bytes != COMMIT_RECORD_BYTES
+        or committed_end != commit_offset + COMMIT_RECORD_BYTES
+        or committed_end > file_size
+        or flags != 0
+        or any(head[128:-4])  # Reserved
+    ):
         return None
     if offset == 0:
         if size != 0 or preview_format != 0:
@@ -102,6 +119,16 @@ def check_png(data):
         or width * height > MAX_PNG_PIXELS
     ):
         raise ValueError(f"the preview has unsupported dimensions: {width}x{height}")
+    # Every chunk is a 4-byte length, a 4-byte type, the data, and a CRC32
+    position, end, has_pixels = 33, len(data) - len(PNG_IEND), False
+    while position < end:
+        length, kind = struct.unpack_from(">I4s", data, position)
+        if kind == b"IEND":
+            break
+        has_pixels = has_pixels or kind == b"IDAT"
+        position += 12 + length
+    if position != end or not has_pixels:
+        raise ValueError("the preview has damaged or missing PNG chunks")
 
 
 def read_preview(path):

@@ -22,6 +22,7 @@ spec.loader.exec_module(inspect_licht)
 HEAD_SLOTS = inspect_licht.HEAD_SLOTS
 HEAD_BYTES = inspect_licht.HEAD_BYTES
 PROJECT_BYTES = PROJECT.stat().st_size
+COMMIT_BYTES = 256
 
 
 def png_chunk(kind, body):
@@ -45,23 +46,34 @@ def aligned(offset):
 OLD_PNG = make_png(0)
 NEW_PNG = make_png(255)
 OLD_OFFSET = aligned(PROJECT_BYTES)
-NEW_OFFSET = aligned(OLD_OFFSET + len(OLD_PNG))
+NEW_OFFSET = aligned(OLD_OFFSET + len(OLD_PNG)) + COMMIT_BYTES
+NEW_COMMIT = aligned(NEW_OFFSET + len(NEW_PNG))
 
 
-def put_head(data, slot, sequence, locator):
-    """Copy head A into a slot with another sequence and preview locator."""
+def add_commit(data):
+    """Append an aligned commit record. The thumbnailer checks only where it is."""
+    return data.ljust(aligned(len(data)) + COMMIT_BYTES, b"\0")
+
+
+def put_head(data, slot, sequence, locator, *changes):
+    """Copy head A into a slot, pointing to the last commit and another preview.
+
+    Each change is (offset, struct format, values...), made before the CRC.
+    """
     head = bytearray(data[HEAD_SLOTS[0] : HEAD_SLOTS[0] + HEAD_BYTES])
     struct.pack_into("<I", head, 8, slot)
     struct.pack_into("<Q", head, 16, sequence)
-    struct.pack_into("<Q", head, 96, len(data))
+    struct.pack_into("<QQQ", head, 80, len(data) - COMMIT_BYTES, COMMIT_BYTES, len(data))
     struct.pack_into("<QII", head, 112, *locator)
+    for offset, layout, *values in changes:
+        struct.pack_into(layout, head, offset, *values)
     struct.pack_into("<I", head, 4092, inspect_licht.crc32c(bytes(head[:4092])))
     data[HEAD_SLOTS[slot] : HEAD_SLOTS[slot] + HEAD_BYTES] = head
 
 
 def with_preview(preview):
     """The project with a single preview."""
-    data = bytearray(PROJECT.read_bytes()).ljust(OLD_OFFSET, b"\0") + preview
+    data = add_commit(bytearray(PROJECT.read_bytes()).ljust(OLD_OFFSET, b"\0") + preview)
     put_head(data, 0, 7, (OLD_OFFSET, len(preview), 1))
     return data
 
@@ -69,9 +81,8 @@ def with_preview(preview):
 @pytest.fixture
 def project():
     """A project saved by the application, given an old and a new preview."""
-    data = with_preview(OLD_PNG).ljust(NEW_OFFSET, b"\0") + NEW_PNG
+    data = add_commit(with_preview(OLD_PNG) + NEW_PNG)
     put_head(data, 1, 8, (NEW_OFFSET, len(NEW_PNG), 1))
-    put_head(data, 0, 7, (OLD_OFFSET, len(OLD_PNG), 1))
     return data
 
 
@@ -130,6 +141,58 @@ def test_invalid_locator_is_not_followed(tmp_path, project, locator):
     assert png == OLD_PNG
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        (8, "<I", 0),
+        (12, "<I", 4095),
+        (24, "<Q", 0),
+        (32, "16s", b"another project"),
+        (48, "16s", b"another file"),
+        (64, "16s", b""),
+        (80, "<QQQ", 65536 - 64, COMMIT_BYTES, 65536 - 64 + COMMIT_BYTES),
+        (80, "<QQQ", NEW_COMMIT - 32, COMMIT_BYTES, NEW_COMMIT - 32 + COMMIT_BYTES),
+        (80, "<QQQ", NEW_COMMIT, COMMIT_BYTES - 1, NEW_COMMIT + COMMIT_BYTES),
+        (80, "<QQQ", NEW_COMMIT, COMMIT_BYTES, NEW_COMMIT + COMMIT_BYTES - 1),
+        (80, "<QQQ", NEW_COMMIT - 64, COMMIT_BYTES, NEW_COMMIT + COMMIT_BYTES),
+        (80, "<QQQ", NEW_COMMIT + 64, COMMIT_BYTES, NEW_COMMIT + 64 + COMMIT_BYTES),
+        (108, "<I", 1),
+        (128, "B", 1),
+        (4091, "B", 1),
+    ],
+)
+def test_invalid_newer_head_falls_back(tmp_path, project, change):
+    # Without a preview of its own, this head hides the older one if it is accepted
+    put_head(project, 1, 8, (0, 0, 0), change)
+    result, png = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    assert png == OLD_PNG
+
+
+def test_head_sequence_starts_at_one(tmp_path):
+    data = with_preview(OLD_PNG)
+    data[HEAD_SLOTS[1] : HEAD_SLOTS[1] + HEAD_BYTES] = bytes(HEAD_BYTES)
+    put_head(data, 0, 1, (OLD_OFFSET, len(OLD_PNG), 1))
+    result, png = run(tmp_path, data, "first.png")
+    assert result.returncode == 0, result.stderr
+    assert png == OLD_PNG
+
+    put_head(data, 0, 0, (OLD_OFFSET, len(OLD_PNG), 1))
+    result, png = run(tmp_path, data)
+    assert result.returncode == 1
+    assert "no valid head slot" in result.stderr
+    assert png is None
+
+
+def test_first_commit_offset(tmp_path, project):
+    change = (80, "<QQQ", 65536, COMMIT_BYTES, 65536 + COMMIT_BYTES)
+    put_head(project, 1, 8, (0, 0, 0), change)
+    result, png = run(tmp_path, project)
+    assert result.returncode == 1
+    assert "no preview" in result.stderr
+    assert png is None
+
+
 def test_project_without_preview_writes_nothing(tmp_path):
     result, png = run(tmp_path, PROJECT.read_bytes())
     assert result.returncode == 1
@@ -146,7 +209,8 @@ def test_newest_head_without_preview_wins(tmp_path, project):
 
 
 def test_preview_at_lowest_offset(tmp_path):
-    data = bytearray(PROJECT.read_bytes())[:65536].ljust(65600, b"\0") + NEW_PNG
+    data = bytearray(PROJECT.read_bytes())[:65536].ljust(65600, b"\0")
+    data = add_commit(data + NEW_PNG)
     put_head(data, 0, 7, (65600, len(NEW_PNG), 1))
     result, png = run(tmp_path, data)
     assert result.returncode == 0, result.stderr
@@ -167,9 +231,16 @@ def test_largest_dimensions(tmp_path, size):
         b"\x89PNG\r\n\x1a\n",
         OLD_PNG[:33],
         OLD_PNG[:-1],
+        OLD_PNG[:-4] + bytes(4),
         OLD_PNG[:16] + OLD_PNG[-12:],
         OLD_PNG[:19] + b"\3" + OLD_PNG[20:],
         OLD_PNG[:8] + png_chunk(b"iHDR", OLD_PNG[16:29]) + OLD_PNG[33:],
+        OLD_PNG[:33] + OLD_PNG[-12:],
+        OLD_PNG[:33] + png_chunk(b"tEXt", b"IDAT") + OLD_PNG[-12:],
+        OLD_PNG[:33] + OLD_PNG[-12:] + OLD_PNG[33:],
+        OLD_PNG[:36] + bytes((OLD_PNG[36] + 1,)) + OLD_PNG[37:],
+        OLD_PNG[:33] + b"\xff\xff\xff\xff" + OLD_PNG[37:],
+        OLD_PNG[:-12] + b"\0" + OLD_PNG[-12:],
         make_png(0, (0, 2, 8, 0, 0, 0, 0)),
         make_png(0, (2, 0, 8, 0, 0, 0, 0)),
         make_png(0, (32769, 1, 8, 0, 0, 0, 0)),
@@ -188,6 +259,21 @@ def test_bad_png_writes_nothing(tmp_path, preview):
     assert result.stderr.startswith("lichtfeld-thumbnailer: ")
     assert "the preview" in result.stderr
     assert png is None
+
+
+def test_other_chunks_are_accepted(tmp_path):
+    split = zlib.compress(bytes(6))
+    preview = (
+        OLD_PNG[:33]
+        + png_chunk(b"tEXt", b"Software\0test")
+        + png_chunk(b"IDAT", split[:4])
+        + png_chunk(b"IDAT", split[4:])
+        + png_chunk(b"tIME", bytes((7, 234, 12, 27, 0, 0, 0)))
+        + OLD_PNG[-12:]
+    )
+    result, png = run(tmp_path, with_preview(preview))
+    assert result.returncode == 0, result.stderr
+    assert png == preview
 
 
 def test_existing_thumbnail_is_replaced(tmp_path, project):
