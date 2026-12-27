@@ -82,6 +82,7 @@ namespace lfs::vis {
         Viewport viewport(640, 480);
         const ViewportRegion region{0, 0, 640, 480};
         FrameContext frame{.viewport = viewport, .viewport_region = &region, .scene_manager = sm, .settings = {}, .render_size = {640, 480}};
+        frame.settings.show_grid = false; // Isolate align-tool exact-depth contract from world-grid exact-depth replay.
         int wakes = 0;
         rm->setWakeCallback([&] { ++wakes; });
         auto check = [&](const bool enabled, const bool hidden = false) {
@@ -198,6 +199,7 @@ namespace {
                          .scene_manager = &manager,
                          .settings = {},
                          .render_size = {640, 480}};
+        ctx.settings.show_grid = false; // Isolate frustum/picking exact-depth contract from world-grid exact-depth replay.
         auto& scene = manager.getScene();
         const auto volume = collision_test::box({}, glm::ivec3(1), .05f);
         scene.addCollision("First", volume);

@@ -170,7 +170,7 @@ namespace lfs::vis::input {
                         << entry.path() << ": " << key;
                 }
             }
-            EXPECT_EQ(locale_count, 10u);
+            EXPECT_EQ(locale_count, 11u);
         }
 
         TEST_F(KeymapTest, EditorCaptureRoundTripsEveryDefaultTrigger) {
