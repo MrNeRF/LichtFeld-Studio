@@ -18354,6 +18354,71 @@ TEST(SlamCudaKltSe2, FourLevelLargeDisplacementInitThetaAsyncAndResolutionFloors
     EXPECT_EQ(st, SlamEngine::KltCommitStatus::Accepted);
 }
 
+TEST(SlamNativeEngine, GlobalBaKeepsDistantPointsOutOfNearFieldDepthPriors) {
+    // A weak monocular estimate mistakes part of a distant background for nearby structure.
+    // The verified visual map is in arbitrary units, including a gauge where 40 m is only 8 units.
+    const auto check = [](const double units_per_meter, const double background_m) {
+        SCOPED_TRACE(units_per_meter);
+        SCOPED_TRACE(background_m);
+        const auto cam = CameraModel::fromMono(makePinhole());
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        cfg.final_global_ba_budget_seconds = 5.0;
+        SlamEngine engine(cam, cfg, std::stop_token{});
+        SlamEngineTestAccess::setMonoMetricScaleInit(engine, true);
+        auto& map = engine.map();
+        const auto descs = makeDistinctDescriptors(60, 912);
+        std::vector<std::shared_ptr<Landmark>> points;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const double z = i < 40 ? 6.0 : background_m;
+            const Eigen::Vector3d ray(0.08 * (double(i % 10) - 4.5), 0.08 * (double(i / 10) - 2.5), 1.0);
+            points.push_back(map.createLandmark(units_per_meter * z * ray, 1, {}));
+        }
+        for (int k = 0; k < 5; ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(k);
+            kf->timestamp = 0.25 * k;
+            kf->pose_cw.t.x() = -0.09 * k * units_per_meter;
+            kf->map_units_per_meter = units_per_meter;
+            kf->has_mono_depth = true;
+            kf->obs_mono_depth.assign(points.size(), 6.0f);
+            kf->landmark_ids.resize(points.size());
+            map.addKeyframe(kf);
+            for (size_t i = 0; i < points.size(); ++i) {
+                Observation obs;
+                ASSERT_TRUE(cam.projectRig(0, kf->pose_cw * points[i]->position, obs.pixel, true));
+                obs.bearing_sensor = cam.unprojectSensor(0, obs.pixel).value();
+                obs.rig_dir = obs.bearing_sensor;
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+                map.addObservation(kf->id, uint32_t(i), points[i]->id);
+            }
+            kf->grids[0].build(kf->observations, 0u, 1280, 720);
+        }
+        for (const auto& lm : points)
+            map.updateLandmarkGeometry(*lm);
+        for (const auto id : map.keyframe_order)
+            map.updateCovisibility(id);
+
+        const auto stats = engine.finish();
+        if (background_m == 10.0) {
+            // At the near-field boundary the discrepant depth measurements still enter the solve.
+            EXPECT_GT(stats.initial_cost, 1.0);
+            return;
+        }
+        EXPECT_NEAR(stats.initial_cost, 0.0, 1e-8);
+        ASSERT_EQ(map.numKeyframes(), 5u);
+        ASSERT_EQ(map.numLandmarks(), points.size());
+        for (size_t i = 0; i < points.size(); ++i) {
+            EXPECT_NEAR(points[i]->position.z() / units_per_meter, i < 40 ? 6.0 : background_m, 0.01);
+        }
+    };
+    check(1.0, 40.0);
+    check(0.2, 40.0);
+    check(2.0, 10.0);
+}
+
 TEST(SlamNativeEngine, AsyncWarpEpochGuardsLoopAnchorInvalidationAndAsyncNeuralPrior) {
     using Access = lfs::slam::engine::SlamEngineTestAccess;
     const Calibration cal = makePinhole(640, 480, 500.0);

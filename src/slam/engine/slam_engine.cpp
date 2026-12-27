@@ -15309,8 +15309,9 @@ namespace lfs::slam::engine {
                             continue;
                         const auto& obs = okf->observations[obs_idx];
                         const unsigned s = camera_.effectiveSensor(obs.sensor, okf->mono_camera_index);
+                        const Eigen::Vector3d p_rig = okf->pose_cw * lm->position;
                         Eigen::Vector2d uv_chk;
-                        if (!camera_.projectRig(s, okf->pose_cw * lm->position, uv_chk, false) ||
+                        if (!camera_.projectRig(s, p_rig, uv_chk, false) ||
                             (uv_chk - obs.pixel).squaredNorm() > pre_ba_max_err_sq) {
                             pre_ba_outliers.emplace_back(okf_id, obs_idx);
                             continue;
@@ -15320,10 +15321,14 @@ namespace lfs::slam::engine {
                         // near-field (<= 10 m) landmarks (pure rotations / slow hovers) where visual
                         // depth is unobservable; distant road/horizon landmarks and well-triangulated
                         // multi-view geometry stay 100% pure multi-view MLE.
+                        // When the map has a metric scale, the visual point must also be near.
+                        constexpr double kNearDepthM = 10.0;
                         const double raw_depth_m =
                             (lm->max_parallax_deg < 4.0f && okf->has_mono_depth &&
                              obs_idx < okf->obs_mono_depth.size() &&
-                             okf->obs_mono_depth[obs_idx] <= 10.0f)
+                             okf->obs_mono_depth[obs_idx] <= kNearDepthM &&
+                             (!(okf->map_units_per_meter > 0.0) ||
+                              (p_rig.z() > 0.0 && p_rig.z() <= kNearDepthM * okf->map_units_per_meter)))
                                 ? double(okf->obs_mono_depth[obs_idx])
                                 : 0.0;
                         ba_edges.push_back({it->second, pidx, obs_idx, s, obs.pixel, iv, false, raw_depth_m, 0.0});
