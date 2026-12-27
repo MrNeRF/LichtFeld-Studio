@@ -4746,21 +4746,67 @@ namespace lfs::vis::gui {
             before_ids = after_ids = {collider};
         before_ids.insert(before_ids.end(), previous.begin(), previous.end());
         auto before = op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, before_ids, options);
-        // First, so that the new node can take over the name.
-        for (const auto id : previous)
-            scene.removeNodeById(id);
+        auto metadata = options;
+        metadata.payload_uuids.emplace(); // Copies no meshes.
+        const bool was_visible = collider != core::NULL_NODE && scene.getNodeById(collider)->visible;
         core::Uuid uuid;
-        const auto id = scene.addMesh(preview.name, std::move(preview.mesh), core::NULL_NODE, &uuid);
-        if (id == core::NULL_NODE)
-            throw core::collisionError("selection.operation_failed_generic", "Cannot add collision mesh node");
-        scene.setNodeTransform(id, collider != core::NULL_NODE ? scene.getWorldTransform(collider) : preview.transform);
-        if (collider != core::NULL_NODE)
-            scene.setNodeVisibility(collider, false);
-        after_ids.push_back(id);
-        collision_previews_.emplace(uuid, preview.collider);
-        op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-            *scene_manager, LOC("collision.preview"), std::move(before),
-            op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, after_ids, options)));
+        auto id = core::NULL_NODE;
+        bool replacing = false;
+        try {
+            // Make the copies for the history while the previous preview is still untouched.
+            id = scene.addMesh(preview.name, std::move(preview.mesh), core::NULL_NODE, &uuid);
+            if (id == core::NULL_NODE)
+                throw core::collisionError("selection.operation_failed_generic", "Cannot add collision mesh node");
+            scene.setNodeTransform(id, collider != core::NULL_NODE ? scene.getWorldTransform(collider) : preview.transform);
+            if (collider != core::NULL_NODE)
+                scene.setNodeVisibility(collider, false);
+            collision_previews_.emplace(uuid, preview.collider);
+            auto added = op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, {id}, options);
+            auto history_before = before;
+
+            if (!previous.empty()) {
+                const auto selected = scene_manager->getSelectedNodeIds();
+                before.selected_node_uuids.emplace(); // For a rollback only.
+                for (const auto node : selected)
+                    before.selected_node_uuids->push_back(scene.getNodeUuid(node));
+                replacing = true;
+                // The viewport draws from pointers to the meshes that are about to go.
+                if (auto* rendering = viewer_->getRenderingManager())
+                    rendering->clearVulkanMeshFrame();
+                for (const auto node : selected)
+                    for (const auto* it = scene.getNodeById(node); it; it = scene.getNodeById(it->parent_id))
+                        if (std::ranges::contains(previous, it->id)) {
+                            scene_manager->removeFromSelection(node);
+                            break;
+                        }
+                for (const auto node : previous)
+                    scene.removeNodeById(node);
+                scene_manager->invalidateNodeSelectionMask();
+                scene.renameNode(id, preview.name); // The previous preview held the name until now.
+            }
+            after_ids.push_back(id);
+            auto after = op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, after_ids, metadata);
+            auto& node = *std::ranges::find(after.roots, uuid, &op::SceneGraphNodeSnapshot::uuid);
+            node.mesh = std::move(added.roots.front().mesh);
+            node.payload_device = added.roots.front().payload_device;
+            node.payload_hydration = added.roots.front().payload_hydration;
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                *scene_manager, LOC("collision.preview"), std::move(history_before), std::move(after)));
+        } catch (...) {
+            try {
+                collision_previews_.erase(uuid);
+                scene.removeNodeById(scene.getNodeIdByUuid(uuid));
+                if (replacing)
+                    op::SceneGraphPatchEntry(*scene_manager, {}, std::move(before),
+                                             op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, {collider}, metadata))
+                        .undo();
+                else if (collider != core::NULL_NODE)
+                    scene.setNodeVisibility(collider, was_visible);
+            } catch (const std::exception& e) {
+                LOG_ERROR("Cannot restore the previous collision preview: {}", e.what());
+            }
+            throw;
+        }
     }
 
     void AsyncTaskManager::startCollisionExport(core::Uuid uuid, const std::filesystem::path& path,

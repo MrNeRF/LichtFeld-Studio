@@ -271,6 +271,7 @@ namespace lfs::io {
         // Chunks of cubes that can contain surface. Cube c joins cells c - 1 and c on every axis.
         std::vector<I3> surfaceChunks(const core::CollisionVolume& v, const std::stop_token& stop) {
             std::vector<uint64_t> keys;
+            size_t compact_at = size_t(1) << 20;
             auto visit = [&](auto&& self, uint32_t index, I3 lo, int size) -> void {
                 const auto value = v.words[index];
                 const auto hi = glm::min(lo + size, v.dimensions);
@@ -290,9 +291,10 @@ namespace lfs::io {
                         for (int x = first.x; x <= last.x; x += shell ? 1 : std::max(1, last.x - first.x))
                             keys.push_back(uint64_t(z) << 42 | uint64_t(y) << 21 | uint64_t(x));
                     }
-                if (keys.size() > (size_t(1) << 20)) {
+                if (keys.size() > compact_at) {
                     std::ranges::sort(keys);
                     keys.erase(std::ranges::unique(keys).begin(), keys.end());
+                    compact_at = std::max(compact_at, keys.size() * 2); // Do not sort again until it doubles.
                 }
             };
             visit(visit, 0, {}, v.edge);

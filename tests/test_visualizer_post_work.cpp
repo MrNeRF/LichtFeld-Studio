@@ -26288,6 +26288,85 @@ namespace lfs::vis::gui {
             EXPECT_EQ(scene().getWorldTransform(scene().getNodeIdByName("Wall (low poly)")), moved);
         }
 
+        void installPreview(const Uuid& collider, std::shared_ptr<MeshData> mesh) {
+            tasks().collision_preview_ = {.collider = collider, .name = "Floor (low poly)", .mesh = std::move(mesh)};
+            tasks().installCollisionPreview();
+        }
+        std::shared_ptr<MeshData> copyPreview() {
+            const auto& mesh = *meshes().front()->mesh;
+            return std::make_shared<MeshData>(mesh.vertices.clone(), mesh.indices.clone());
+        }
+        void FailedMeshPreviewKeepsThePreviousOne() {
+            const auto collider = scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20}));
+            const auto uuid = scene().getNodeUuid(collider);
+            const auto steps = op::undoHistory().undoCount();
+            EXPECT_THROW(installPreview(uuid, nullptr), lfs::Exception);
+            EXPECT_TRUE(meshes().empty());
+            EXPECT_TRUE(bool(scene().getNodeById(collider)->visible));
+
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            const auto faces = meshes().front()->mesh->face_count();
+            auto& manager = *viewer_->getSceneManager();
+            manager.selectNode(meshes().front()->id);
+            // The first mesh cannot be added at all. With the second, a scene observer fails after the old preview is gone.
+            const auto fail = std::make_shared<bool>(false);
+            events::state::SceneChanged::when([this, first, fail](const auto&) {
+                if (*fail && !scene().getNodeByUuid(first)) {
+                    *fail = false;
+                    throw std::bad_alloc();
+                }
+            });
+            for (const bool late : {false, true}) {
+                SCOPED_TRACE(late);
+                *fail = late;
+                EXPECT_ANY_THROW(installPreview(uuid, late ? copyPreview() : nullptr));
+                EXPECT_FALSE(*fail);
+                *fail = false;
+                ASSERT_EQ(meshes().size(), 1);
+                EXPECT_EQ(meshes().front()->uuid, first);
+                EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+                EXPECT_EQ(meshes().front()->mesh->face_count(), faces);
+                EXPECT_FALSE(bool(scene().getNodeByUuid(uuid)->visible));
+                EXPECT_EQ(manager.getSelectedNodeIds(), std::vector{meshes().front()->id});
+                EXPECT_EQ(tasks().collision_previews_.size(), 1);
+                EXPECT_EQ(op::undoHistory().undoCount(), steps + 1);
+            }
+        }
+
+        void ReplacingMeshPreviewReleasesTheOldMesh() {
+            const auto uuid = scene().getNodeUuid(scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20})));
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            auto& manager = *viewer_->getSceneManager();
+            manager.selectNode(meshes().front()->id);
+            // Replacing it drops the draw list and the selection that refer to the old mesh. Undo drops the draw list too.
+            auto* rendering = viewer_->getRenderingManager();
+            ASSERT_NE(rendering, nullptr);
+            const auto draw = [&] {
+                RenderingManager::VulkanMeshFrame frame;
+                frame.items.push_back({.mesh = meshes().front()->mesh.get()});
+                rendering->setVulkanMeshFrame(std::move(frame));
+                ASSERT_TRUE(rendering->hasVulkanMeshItems());
+            };
+            draw();
+            installPreview(uuid, copyPreview());
+            EXPECT_FALSE(rendering->hasVulkanMeshItems());
+            EXPECT_TRUE(manager.getSelectedNodeIds().empty());
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            draw();
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            EXPECT_FALSE(rendering->hasVulkanMeshItems());
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+        }
+
         void ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity() {
             const auto path = temporary_.path / "other.licht";
             const auto second_path = temporary_.path / "second.licht";
@@ -26471,6 +26550,14 @@ namespace lfs::vis::gui {
 
     TEST_F(CollisionJobsTest, MeshPreviewReplacesItselfAndUndoes) {
         MeshPreviewReplacesItselfAndUndoes();
+    }
+
+    TEST_F(CollisionJobsTest, FailedMeshPreviewKeepsThePreviousOne) {
+        FailedMeshPreviewKeepsThePreviousOne();
+    }
+
+    TEST_F(CollisionJobsTest, ReplacingMeshPreviewReleasesTheOldMesh) {
+        ReplacingMeshPreviewReleasesTheOldMesh();
     }
 
     TEST_F(CollisionJobsTest, ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity) {
