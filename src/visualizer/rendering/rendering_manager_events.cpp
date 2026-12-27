@@ -303,6 +303,12 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleTrainingStarted() {
+        // When initialization rendered a cached point-cloud preview, invalidate
+        // the full frame so the first live pass transitions cleanly to splats.
+        if (cached_point_cloud_preview_active_) {
+            markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::TrainingProgress);
+            return;
+        }
         // The worker completion handoff only invalidates overlay state. Any
         // renderer setup is consumed by the next render cadence tick.
         markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);

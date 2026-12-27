@@ -9206,6 +9206,103 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
     }
 
+    TEST_F(VisualizerImplResetTest, TrainingInitializationUpdatesCachedPointCloudAcrossCameraMotion) {
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .defer_first_training_preview = true,
+            .block_input_during_gpu_preparation = false,
+        };
+        VisualizerImpl viewer(options);
+        if (!viewer.getWindowManager()->init())
+            GTEST_SKIP() << "Vulkan window initialization unavailable";
+        auto* const context = viewer.getWindowManager()->getVulkanContext();
+        if (!context)
+            GTEST_SKIP() << "Vulkan context unavailable";
+
+        auto* const scene_manager = viewer.getSceneManager();
+        auto& scene = viewer.getScene();
+        const auto cameras_group = scene.addGroup("Cameras");
+        ASSERT_NE(scene.addCamera("cam0.png", cameras_group, make_project_request_test_camera()),
+                  core::NULL_NODE);
+
+        auto cloud = std::make_shared<core::PointCloud>(
+            core::Tensor::from_vector(std::vector<float>{0.0f, 0.0f, 0.0f}, {1, 3}, core::Device::CPU),
+            core::Tensor::from_vector(std::vector<float>{1.0f, 0.0f, 0.0f}, {1, 3}, core::Device::CPU));
+        const auto cloud_id = scene.addPointCloud("PointCloud", cloud);
+        ASSERT_NE(cloud_id, core::NULL_NODE);
+        scene_manager->changeContentType(SceneManager::ContentType::Dataset);
+
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        auto* const trainer = viewer.getTrainer();
+        auto* const rendering = viewer.getRenderingManager();
+
+        EXPECT_FALSE(rendering->canRenderCachedPointCloudPreview());
+
+        auto settings = rendering->getSettings();
+        settings.voxel_size = 0.25f;
+        rendering->updateSettings(settings);
+
+        Viewport viewport(256, 128);
+        viewport.frameBufferSize = viewport.windowSize;
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(0.0f, 0.0f, 4.0f));
+        const auto initial = rendering->renderVulkanFrame({.viewport = viewport,
+                                                           .settings = settings,
+                                                           .scene_manager = scene_manager,
+                                                           .vulkan_context = context,
+                                                           .on_screen = true});
+        ASSERT_TRUE(initial.rendered);
+        ASSERT_NE(initial.external_image, VK_NULL_HANDLE);
+        EXPECT_TRUE(rendering->canRenderCachedPointCloudPreview());
+
+        auto& machine = const_cast<TrainingStateMachine&>(manager->getStateMachine());
+        if (machine.getState() == TrainingState::Idle)
+            ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+
+        EXPECT_TRUE(viewer.isPreparingTrainingPreview());
+        EXPECT_TRUE(viewer.shouldRenderDeferredPointCloudPreview());
+
+        // Simulate installTrainingModel removing the point cloud node while
+        // training initialization (e.g. skysphere parallax fit) holds render_mutex_.
+        scene.removeNodeById(cloud_id);
+        std::unique_lock<std::shared_mutex> exclusive_render_lock(trainer->getRenderMutex());
+
+        // 1. Deferred PTX path: renderCachedPointCloudPreview updates cleanly on camera motion.
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(2.0f, 0.0f, 4.0f));
+        rendering->markCameraPoseChanged();
+        const auto deferred_moved = rendering->renderCachedPointCloudPreview({.viewport = viewport,
+                                                                              .settings = settings,
+                                                                              .scene_manager = scene_manager,
+                                                                              .vulkan_context = context,
+                                                                              .on_screen = true});
+        ASSERT_TRUE(deferred_moved.rendered);
+        ASSERT_NE(deferred_moved.external_image, VK_NULL_HANDLE);
+        EXPECT_NE(deferred_moved.external_image_generation, initial.external_image_generation);
+
+        // 2. Non-PTX path during TrainingState::Starting (uninitialized trainer / contended lock):
+        // renderVulkanFrame also updates the cached point cloud instead of returning a stale frame.
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(-2.0f, 0.0f, 4.0f));
+        rendering->markCameraPoseChanged();
+        const auto starting_moved = rendering->renderVulkanFrame({.viewport = viewport,
+                                                                  .settings = settings,
+                                                                  .scene_manager = scene_manager,
+                                                                  .vulkan_context = context,
+                                                                  .on_screen = true});
+        ASSERT_TRUE(starting_moved.rendered);
+        ASSERT_NE(starting_moved.external_image, VK_NULL_HANDLE);
+        EXPECT_NE(starting_moved.external_image_generation, deferred_moved.external_image_generation);
+
+        // Split view disables cached single-view preview cleanly.
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        rendering->updateSettings(settings);
+        EXPECT_FALSE(rendering->canRenderCachedPointCloudPreview());
+        EXPECT_FALSE(viewer.shouldRenderDeferredPointCloudPreview());
+
+        exclusive_render_lock.unlock();
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
+    }
+
     TEST_F(VisualizerImplResetTest, DirectSplatLoadRejectsActiveTrainingWithoutConsent) {
         for (const auto state : {TrainingState::Starting, TrainingState::Running, TrainingState::Paused}) {
             SCOPED_TRACE(static_cast<int>(state));

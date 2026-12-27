@@ -688,6 +688,8 @@ namespace lfs::vis {
         if (point_cloud_vulkan_renderer_) {
             point_cloud_vulkan_renderer_->reset();
         }
+        cached_point_cloud_filters_ = {};
+        cached_point_cloud_preview_active_ = false;
         frame_lifecycle_service_.resetModelTracking();
         // The viewport is empty now; draw whatever the scene still holds.
         markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
@@ -758,6 +760,8 @@ namespace lfs::vis {
         if (point_cloud_vulkan_renderer_) {
             point_cloud_vulkan_renderer_->reset();
         }
+        cached_point_cloud_filters_ = {};
+        cached_point_cloud_preview_active_ = false;
         frame_lifecycle_service_.resetModelTracking();
         lfs::core::Tensor::trim_memory_pool();
     }

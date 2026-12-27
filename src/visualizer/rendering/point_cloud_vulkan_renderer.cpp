@@ -2726,9 +2726,71 @@ namespace lfs::vis {
             }
         }
 
+        [[nodiscard]] bool hasCachedGeometryLocked() const {
+            if (!initialized || cache.cached_positions_count == 0) {
+                return false;
+            }
+            const auto pos = binding(cache.positions);
+            const auto col = binding(cache.colors);
+            return pos.buffer != VK_NULL_HANDLE && col.buffer != VK_NULL_HANDLE;
+        }
+
+        // Pure-Vulkan upload for dynamic view-side overlays used when reusing
+        // cached point geometry without touching CUDA tensors or streams.
+        [[nodiscard]] lfs::Result<void> uploadCachedOverlayBuffers(VkCommandBuffer cb,
+                                                                   const RenderRequest& req) {
+            const auto fail = [](std::string detail) {
+                return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Internal,
+                    .domain = lfs::ErrorDomain::Vulkan,
+                    .user_message = "Point-cloud cached overlay upload failed.",
+                    .detail = std::move(detail),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            if (hasCropPolygon(req) &&
+                (cache.crop_polygon.buffer == VK_NULL_HANDLE ||
+                 !std::ranges::equal(cache.cached_crop_polygon, req.crop_polygon->vertices))) {
+                static_assert(sizeof(glm::vec2) == sizeof(float) * 2);
+                if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, req.crop_polygon->vertices.data(),
+                                        req.crop_polygon->vertices.size_bytes(), cache.crop_polygon, "crop polygon");
+                    !r) {
+                    return fail(std::move(r.error()));
+                }
+                cache.cached_crop_polygon.assign(req.crop_polygon->vertices.begin(), req.crop_polygon->vertices.end());
+            }
+
+            if (req.view_volume) {
+                const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
+                if (cache.view_volume.buffer == VK_NULL_HANDLE || !cache.cached_view_volume_valid ||
+                    std::memcmp(&cache.cached_view_volume, &volume, sizeof(volume)) != 0) {
+                    cache.cached_view_volume_valid = false;
+                    if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &volume, sizeof(volume),
+                                            cache.view_volume, "view volume");
+                        !r) {
+                        return fail(std::move(r.error()));
+                    }
+                    cache.cached_view_volume = volume;
+                    cache.cached_view_volume_valid = true;
+                }
+            }
+
+            return {};
+        }
+
         std::expected<RenderResult, std::string> doRender(const RenderRequest& req,
-                                                          OutputSlot output_slot) {
+                                                          OutputSlot output_slot,
+                                                          const bool reuse_cached_buffers = false,
+                                                          const VulkanContext* const expected_context = nullptr) {
             std::lock_guard<std::mutex> command_lock(command_mutex);
+            if (reuse_cached_buffers) {
+                if (!initialized || context == nullptr ||
+                    (expected_context != nullptr && context != expected_context) ||
+                    !hasCachedGeometryLocked()) {
+                    return std::unexpected<std::string>(
+                        "Point-cloud cached render requested without uploaded geometry");
+                }
+            }
             const std::size_t slot_idx = static_cast<std::size_t>(output_slot);
             if (slot_idx >= kSlotCount) {
                 return std::unexpected<std::string>(std::format(
@@ -2839,7 +2901,17 @@ namespace lfs::vis {
             }
 
             const std::size_t stagings_before = pending_stagings.size();
-            if (auto u = uploadIfChanged(command_buffer, req); !u) {
+            std::string upload_error;
+            if (reuse_cached_buffers) {
+                if (auto u = uploadCachedOverlayBuffers(command_buffer, req); !u) {
+                    upload_error = std::string(u.error().detail());
+                }
+            } else {
+                if (auto u = uploadIfChanged(command_buffer, req); !u) {
+                    upload_error = std::move(u.error());
+                }
+            }
+            if (!upload_error.empty()) {
                 const VkResult end_result = vkEndCommandBuffer(command_buffer);
                 if (end_result != VK_SUCCESS) {
                     LOG_ERROR("Vulkan: {}",
@@ -2848,11 +2920,11 @@ namespace lfs::vis {
                                   end_result,
                                   std::format("Point-cloud upload error cleanup could not end command-buffer recording (command_buffer={:#x}, upload_error={})",
                                               vkHandleValue(command_buffer),
-                                              u.error()),
+                                              upload_error),
                                   __FILE__,
                                   __LINE__));
                 }
-                return std::unexpected<std::string>(u.error());
+                return std::unexpected<std::string>(std::move(upload_error));
             }
             const bool used_transfer_cb = pending_stagings.size() > stagings_before;
 
@@ -2931,22 +3003,34 @@ namespace lfs::vis {
                     identity = (identity ^ bytes[i]) * 1099511628211ull;
             };
             hash(&push, sizeof(push));
-            hash(&req.positions, sizeof(req.positions));
-            hash(&req.positions_revision, sizeof(req.positions_revision));
-            hash(&req.deleted_mask_revision, sizeof(req.deleted_mask_revision));
-            hash(&req.selection_revision, sizeof(req.selection_revision));
-            hash(&req.preview_selection_revision, sizeof(req.preview_selection_revision));
+            if (reuse_cached_buffers) {
+                hash(&cache.cached_positions_ptr, sizeof(cache.cached_positions_ptr));
+                hash(&cache.cached_positions_revision, sizeof(cache.cached_positions_revision));
+                hash(&cache.cached_deleted_mask_revision, sizeof(cache.cached_deleted_mask_revision));
+                hash(&cache.cached_selection_revision, sizeof(cache.cached_selection_revision));
+                hash(&cache.cached_preview_selection_revision, sizeof(cache.cached_preview_selection_revision));
+                if (!cache.cached_transforms.empty())
+                    hash(cache.cached_transforms.data(), cache.cached_transforms.size() * sizeof(glm::mat4));
+                if (!cache.cached_visibility.empty())
+                    hash(cache.cached_visibility.data(), cache.cached_visibility.size() * sizeof(std::uint32_t));
+            } else {
+                hash(&req.positions, sizeof(req.positions));
+                hash(&req.positions_revision, sizeof(req.positions_revision));
+                hash(&req.deleted_mask_revision, sizeof(req.deleted_mask_revision));
+                hash(&req.selection_revision, sizeof(req.selection_revision));
+                hash(&req.preview_selection_revision, sizeof(req.preview_selection_revision));
+                if (req.model_transforms)
+                    hash(req.model_transforms->data(), req.model_transforms->size() * sizeof(glm::mat4));
+                if (req.node_visibility_mask)
+                    for (const bool visible : *req.node_visibility_mask)
+                        hash(&visible, sizeof(visible));
+            }
             if (hasCropPolygon(req))
                 hash(req.crop_polygon->vertices.data(), req.crop_polygon->vertices.size_bytes());
             if (req.view_volume) {
                 const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
                 hash(&volume, sizeof(volume));
             }
-            if (req.model_transforms)
-                hash(req.model_transforms->data(), req.model_transforms->size() * sizeof(glm::mat4));
-            if (req.node_visibility_mask)
-                for (const bool visible : *req.node_visibility_mask)
-                    hash(&visible, sizeof(visible));
             slot.depth_identity = identity;
 
             const bool use_spatial_cull =
@@ -3571,6 +3655,11 @@ namespace lfs::vis {
 
     PointCloudVulkanRenderer::~PointCloudVulkanRenderer() = default;
 
+    bool PointCloudVulkanRenderer::hasCachedGeometry() const {
+        std::lock_guard<std::mutex> lock(impl_->command_mutex);
+        return impl_->hasCachedGeometryLocked();
+    }
+
     std::expected<PointCloudVulkanRenderer::RenderResult, std::string>
     PointCloudVulkanRenderer::render(VulkanContext& context, const RenderRequest& request,
                                      OutputSlot output_slot) {
@@ -3578,6 +3667,22 @@ namespace lfs::vis {
             return std::unexpected<std::string>(r.error());
         }
         return impl_->doRender(request, output_slot);
+    }
+
+    lfs::Result<PointCloudVulkanRenderer::RenderResult>
+    PointCloudVulkanRenderer::renderCached(VulkanContext& context, const RenderRequest& request,
+                                           OutputSlot output_slot) {
+        auto result = impl_->doRender(request, output_slot, /*reuse_cached_buffers=*/true, &context);
+        if (!result) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::Vulkan,
+                .user_message = "Cached point-cloud render unavailable.",
+                .detail = std::move(result.error()),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+        return std::move(*result);
     }
 
     std::expected<std::shared_ptr<lfs::core::Tensor>, std::string>

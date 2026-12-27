@@ -2404,6 +2404,284 @@ namespace lfs::vis {
                                        splitViewUsesNodeComparison(frame.settings.split_view_mode));
     }
 
+    bool RenderingManager::canRenderCachedPointCloudPreview() const {
+        if (!point_cloud_vulkan_renderer_ || !point_cloud_vulkan_renderer_->hasCachedGeometry()) {
+            return false;
+        }
+        std::lock_guard lock(settings_mutex_);
+        return !split_view_service_.isActive(settings_);
+    }
+
+    RenderingManager::VulkanFrameResult RenderingManager::renderCachedPointCloudPreview(
+        const RenderContext& context) {
+        return renderCachedPointCloudPreviewImpl(context, std::nullopt);
+    }
+
+    RenderingManager::VulkanFrameResult RenderingManager::renderCachedPointCloudPreviewImpl(
+        const RenderContext& context,
+        const std::optional<DirtyMask> explicit_dirty) {
+        if (context.offscreen_capture || context.preparing_import || !context.vulkan_context ||
+            !point_cloud_vulkan_renderer_ || !point_cloud_vulkan_renderer_->hasCachedGeometry()) {
+            return {};
+        }
+
+        SceneManager* const scene_manager = context.scene_manager;
+        const bool skybox_visible = !scene_manager || scene_manager->learnedSkyboxVisible();
+        std::shared_ptr<const std::filesystem::path> environment_map_path;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
+        RenderSettings frame_settings = [this, skybox_visible, &environment_map_path, &learned_skybox] {
+            std::lock_guard lock(settings_mutex_);
+            learned_skybox_visible_ = skybox_visible;
+            environment_map_path = environment_map_path_;
+            learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
+            return settings_;
+        }();
+        if (split_view_service_.isActive(frame_settings)) {
+            return {};
+        }
+
+        last_vulkan_context_ = context.vulkan_context;
+        const auto framebuffer_region =
+            resolveFramebufferViewportRegion(context.viewport, context.screen_size_px, context.viewport_region);
+        if (framebuffer_region.valid()) {
+            framebuffer_viewport_rect_ = {
+                .top_left = {framebuffer_region.gl_pos.x,
+                             context.viewport.frameBufferSize.y - framebuffer_region.gl_pos.y - framebuffer_region.size.y},
+                .size = framebuffer_region.size};
+        }
+        glm::ivec2 current_size = context.viewport.frameBufferSize;
+        if (context.viewport_region) {
+            current_size = framebuffer_region.size;
+        }
+        if (current_size.x <= 0 || current_size.y <= 0) {
+            return {.image = vulkan_viewport_image_,
+                    .external_image = vulkan_external_viewport_image_,
+                    .external_image_view = vulkan_external_viewport_image_view_,
+                    .external_image_layout = vulkan_external_viewport_image_layout_,
+                    .external_image_generation = vulkan_external_viewport_image_generation_,
+                    .image_generation = vulkan_viewport_image_generation_,
+                    .size = vulkan_viewport_image_size_,
+                    .alloc_size = vulkan_viewport_image_alloc_size_,
+                    .flip_y = vulkan_viewport_image_flip_y_};
+        }
+        last_nonzero_viewport_size_ = current_size;
+        initialized_ = true;
+
+        glm::vec2 screen_viewport_pos(0.0f, 0.0f);
+        glm::vec2 screen_viewport_size(
+            static_cast<float>(context.viewport.windowSize.x),
+            static_cast<float>(context.viewport.windowSize.y));
+        if (context.viewport_region) {
+            screen_viewport_pos = {context.viewport_region->x, context.viewport_region->y};
+            screen_viewport_size = {context.viewport_region->width, context.viewport_region->height};
+        }
+        const auto interaction_panels = buildVulkanInteractionPanels(
+            context.viewport,
+            split_view_service_,
+            frame_settings,
+            isSplitWipeActive(),
+            screen_viewport_pos,
+            screen_viewport_size);
+        viewport_interaction_context_.updatePickContext(interaction_panels);
+
+        const auto resize_result = frame_lifecycle_service_.handleViewportResize(current_size);
+        if (resize_result.dirty) {
+            markDirty(resize_result.dirty, lfs::vis::FrameReason::SceneChange);
+        }
+        float scale = effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false);
+        if (resize_result.use_interactive_render_scale) {
+            scale = std::min(scale, kInteractiveResizeRenderScale);
+        }
+        if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
+            scale = std::clamp(scale * 0.5f, 0.25f, 1.0f);
+        }
+        const glm::ivec2 render_size(
+            std::max(static_cast<int>(std::lround(static_cast<float>(current_size.x) * scale)), 1),
+            std::max(static_cast<int>(std::lround(static_cast<float>(current_size.y) * scale)), 1));
+
+        const bool camera_changed = !navigation_pose_valid_ ||
+                                    last_navigation_rotation_ != context.viewport.camera.R ||
+                                    last_navigation_translation_ != context.viewport.camera.t;
+        last_navigation_rotation_ = context.viewport.camera.R;
+        last_navigation_translation_ = context.viewport.camera.t;
+        navigation_pose_valid_ = true;
+
+        const DirtyMask frame_dirty = explicit_dirty ? *explicit_dirty : dirty_mask_.exchange(0);
+        constexpr DirtyMask projection_dirty =
+            DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::VIEWPORT | DirtyFlag::SPLIT_VIEW;
+        if (camera_changed || (frame_dirty & projection_dirty) != 0) {
+            ++viewport_projection_generation_;
+            if (viewport_projection_generation_ == 0) {
+                ++viewport_projection_generation_;
+            }
+        }
+
+        const bool has_matching_cached_image =
+            vulkan_external_viewport_image_ != VK_NULL_HANDLE &&
+            vulkan_viewport_image_size_ == render_size &&
+            vulkan_viewport_coordinate_size_ == current_size;
+        if (has_matching_cached_image && !camera_changed &&
+            (frame_dirty == 0 || frame_dirty == DirtyFlag::OVERLAY)) {
+            return {.image = {},
+                    .external_image = vulkan_external_viewport_image_,
+                    .external_image_view = vulkan_external_viewport_image_view_,
+                    .external_image_layout = vulkan_external_viewport_image_layout_,
+                    .external_image_generation = vulkan_external_viewport_image_generation_,
+                    .image_generation = vulkan_viewport_image_generation_,
+                    .size = vulkan_viewport_image_size_,
+                    .alloc_size = vulkan_viewport_image_alloc_size_,
+                    .flip_y = vulkan_viewport_image_flip_y_,
+                    .matches_viewport_extent = true};
+        }
+
+        const bool has_learned_skybox = learned_skybox != nullptr;
+        SceneRenderState preview_scene_state{};
+        if (scene_manager) {
+            preview_scene_state.meshes = scene_manager->getScene().getVisibleMeshes(true);
+            for (auto& vm : preview_scene_state.meshes) {
+                vm.transform = rendering::dataWorldTransformToVisualizerWorld(vm.transform);
+                vm.is_selected = scene_manager->selectionState().isNodeSelected(vm.node_id);
+            }
+        }
+        live_ortho_reference_height_.store(context.viewport.windowSize.y, std::memory_order_relaxed);
+        live_ortho_scale_overrides_[0].store(
+            context.viewport.ortho_scale_override
+                ? lfs::rendering::sanitizeOrthoScale(*context.viewport.ortho_scale_override)
+                : 0.0f,
+            std::memory_order_relaxed);
+        const FrameContext frame_ctx{
+            .viewport = context.viewport,
+            .viewport_region = context.viewport_region,
+            .scene_manager = scene_manager,
+            .scene_state = std::move(preview_scene_state),
+            .settings = frame_settings,
+            .render_size = render_size,
+            .viewport_pos = {0, 0},
+            .ortho_reference_height = context.viewport.windowSize.y,
+            .intrinsics_override = context.intrinsics_override,
+            .ortho_shear = context.ortho_shear,
+            .ortho_focus_distance = context.ortho_focus_distance,
+            .frame_dirty = frame_dirty,
+            .training_active = true,
+            .has_learned_skybox = has_learned_skybox,
+            .cursor_preview = {},
+            .gizmo = {},
+            .view_panels = {}};
+
+        const auto frame = frame_ctx.makeFrameView();
+        const glm::mat4 view = frame.getViewMatrix();
+        const float near_plane = lfs::rendering::effectiveNearPlane(frame.orthographic, frame.near_plane);
+        const glm::mat4 projection = lfs::rendering::createProjectionMatrix(
+            frame.size, lfs::rendering::focalLengthToVFov(frame.focal_length_mm), frame.orthographic,
+            frame.ortho_scale, near_plane, frame.far_plane);
+        glm::mat4 clip_y_flip(1.0f);
+        clip_y_flip[1][1] = -1.0f;
+
+        PointCloudVulkanRenderer::RenderRequest vk_req{};
+        vk_req.view = view;
+        vk_req.view_projection = clip_y_flip * projection * view;
+        vk_req.size = frame.size;
+        vk_req.pixel_geometry = {
+            .storage_size = frame.size,
+            .full_raster_size = frame.cameraSize(),
+            .storage_origin = frame.subregion_origin,
+        };
+        vk_req.background_color = frame.background_color;
+        vk_req.transparent_background =
+            environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
+        vk_req.orthographic = frame.orthographic;
+        vk_req.equirectangular = frame_settings.equirectangular;
+        vk_req.ortho_scale = frame.ortho_scale;
+        vk_req.focal_y =
+            lfs::core::fov2focal(lfs::rendering::focalLengthToVFovRad(frame.focal_length_mm), frame.size.y);
+        vk_req.voxel_size = frame_settings.voxel_size;
+        vk_req.scaling_modifier = frame_settings.scaling_modifier;
+        vk_req.depth_view = frame_settings.depth_view;
+        vk_req.depth_view_min = frame_settings.depth_view_min;
+        vk_req.depth_view_max = frame_settings.depth_view_max;
+        vk_req.depth_visualization_mode = frame_settings.depth_visualization_mode;
+        if (const auto& box = cached_point_cloud_filters_.crop) {
+            vk_req.crop = PointCloudVulkanRenderer::CropBox{
+                .to_local = box->to_local,
+                .min = box->min,
+                .max = box->max,
+                .inverse = box->inverse,
+                .desaturate = box->desaturate};
+        } else if (const auto& ellipsoid = cached_point_cloud_filters_.crop_ellipsoid) {
+            vk_req.crop_ellipsoid = PointCloudVulkanRenderer::CropEllipsoid{
+                .to_local = ellipsoid->to_local,
+                .radii = ellipsoid->radii,
+                .inverse = ellipsoid->inverse,
+                .desaturate = ellipsoid->desaturate};
+        } else if (cached_point_cloud_filters_.has_crop_polygon &&
+                   !cached_point_cloud_filters_.crop_polygon_vertices.empty()) {
+            vk_req.crop_polygon = PointCloudVulkanRenderer::CropPolygon{
+                .to_local = cached_point_cloud_filters_.crop_polygon_to_local,
+                .vertices = cached_point_cloud_filters_.crop_polygon_vertices,
+                .half_depth = cached_point_cloud_filters_.crop_polygon_half_depth,
+                .inverse = cached_point_cloud_filters_.crop_polygon_inverse,
+                .desaturate = cached_point_cloud_filters_.crop_polygon_desaturate};
+        }
+        if (const auto& volume = cached_point_cloud_filters_.view_volume) {
+            vk_req.view_volume = PointCloudVulkanRenderer::ViewVolume{
+                .to_local = volume->to_local,
+                .min = volume->min,
+                .max = volume->max,
+                .cull_outside = volume->cull_outside};
+        }
+
+        LOG_TIMER("renderVulkanFrame.cached_point_cloud_preview");
+        auto render_result = point_cloud_vulkan_renderer_->renderCached(
+            *context.vulkan_context, vk_req);
+        if (!render_result) {
+            LOG_DEBUG("Cached point-cloud preview render skipped: {}", render_result.error().detail());
+            return {};
+        }
+
+        cached_point_cloud_preview_active_ = true;
+        point_cloud_last_frame_serial_ = context.vulkan_context->lastFrameSubmitSerial() + 1;
+        vksplat_stale_frame_guard_.onSuccess();
+        clearVulkanViewportImageState(render_result->size, render_result->flip_y);
+        vulkan_external_viewport_image_ = render_result->image;
+        vulkan_external_viewport_image_view_ = render_result->image_view;
+        vulkan_external_viewport_image_layout_ = render_result->image_layout;
+        vulkan_external_viewport_image_generation_ = render_result->generation;
+        vulkan_viewport_coordinate_size_ = current_size;
+
+        if (!frame_ctx.scene_state.meshes.empty() ||
+            environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
+            render_result->depth_image_view != VK_NULL_HANDLE) {
+            VulkanSplitViewParams empty_split{};
+            auto mesh_frame = populateMeshFrame(
+                frame_ctx, frame_settings, empty_split, environment_map_path, learned_skybox);
+            if (render_result->depth_image_view != VK_NULL_HANDLE) {
+                mesh_frame.depth_blit.external_image_view = render_result->depth_image_view;
+                mesh_frame.depth_blit.external_image_generation = render_result->depth_generation;
+                mesh_frame.depth_blit.depth_is_ndc = true;
+                mesh_frame.depth_blit.ndc_to_view_coeffs = {
+                    projection[2][2], projection[3][2],
+                    projection[2][3], projection[3][3]};
+                mesh_frame.depth_blit.flip_y = render_result->flip_y;
+                mesh_frame.depth_blit.orthographic = frame.orthographic;
+            }
+            setVulkanMeshFrame(std::move(mesh_frame));
+        } else {
+            clearVulkanMeshFrame();
+        }
+        viewport_interaction_context_.scene_manager = scene_manager;
+
+        return VulkanFrameResult{
+            .image = {},
+            .external_image = vulkan_external_viewport_image_,
+            .external_image_view = vulkan_external_viewport_image_view_,
+            .external_image_layout = vulkan_external_viewport_image_layout_,
+            .external_image_generation = vulkan_external_viewport_image_generation_,
+            .size = vulkan_viewport_image_size_,
+            .flip_y = vulkan_viewport_image_flip_y_,
+            .matches_viewport_extent = true,
+            .rendered = true};
+    }
+
     RenderingManager::VulkanFrameResult RenderingManager::drawVulkanFrame(const RenderContext& context) {
         LOG_TIMER("renderVulkanFrame");
         if (context.deterministic_export && !context.offscreen_capture)
@@ -2507,6 +2785,21 @@ namespace lfs::vis {
         const bool is_training_running = is_training && trainer_manager->isRunning();
         const bool training_initializing = trainer_manager &&
                                            trainer_manager->getState() == TrainingState::Starting;
+        const bool trainer_uninitialized_starting =
+            training_initializing &&
+            trainer_manager &&
+            (!trainer_manager->getTrainer() || !trainer_manager->getTrainer()->isInitialized());
+        if (trainer_uninitialized_starting && !context.offscreen_capture && !context.preparing_import &&
+            !split_view_service_.isActive(frame_settings) &&
+            point_cloud_vulkan_renderer_ && point_cloud_vulkan_renderer_->hasCachedGeometry()) {
+            if (auto preview = renderCachedPointCloudPreviewImpl(context, std::nullopt);
+                preview.rendered || preview.external_image != VK_NULL_HANDLE) {
+                return preview;
+            }
+        }
+        if (std::exchange(cached_point_cloud_preview_active_, false)) {
+            dirty_mask_.fetch_or(DirtyFlag::ALL, std::memory_order_relaxed);
+        }
         if (!is_training && vksplat_viewport_renderer_) {
             // Clear a callback capturing the previous trainer before any cached or
             // minimized-frame early return can leave it reachable by an auxiliary submit.
@@ -3085,6 +3378,15 @@ namespace lfs::vis {
                 queueLockRetry(vksplatSharedScratchRetryDirty(frame_dirty));
             } else if (vksplat_viewport_renderer_) {
                 vksplat_viewport_renderer_->cancelArenaHandoff();
+            }
+            if (training_initializing && !context.offscreen_capture && !context.preparing_import &&
+                !split_view_service_.isActive(frame_settings) &&
+                point_cloud_vulkan_renderer_ && point_cloud_vulkan_renderer_->hasCachedGeometry()) {
+                render_lock.reset();
+                if (auto preview = renderCachedPointCloudPreviewImpl(context, frame_dirty);
+                    preview.rendered) {
+                    return preview;
+                }
             }
             LOG_PERF("renderVulkanFrame: {} lock contended (deferring preview)",
                      training_initializing ? "training initialization" : "step-boundary");
@@ -5096,6 +5398,8 @@ namespace lfs::vis {
             point_cloud_colors_cache_ = {};
             point_cloud_colors_cache_key_ = nullptr;
             point_cloud_colors_cache_size_ = 0;
+            cached_point_cloud_filters_ = {};
+            cached_point_cloud_preview_active_ = false;
             point_cloud_vulkan_renderer_.reset();
         };
 
@@ -5225,6 +5529,37 @@ namespace lfs::vis {
                     // A failed resize has already destroyed the previous output images.
                     retireViewportOutput();
                     return std::nullopt;
+                }
+
+                cached_point_cloud_filters_ = {};
+                if (vk_req.crop) {
+                    cached_point_cloud_filters_.crop = CachedPointCloudFilters::CropBox{
+                        .to_local = vk_req.crop->to_local,
+                        .min = vk_req.crop->min,
+                        .max = vk_req.crop->max,
+                        .inverse = vk_req.crop->inverse,
+                        .desaturate = vk_req.crop->desaturate};
+                } else if (vk_req.crop_ellipsoid) {
+                    cached_point_cloud_filters_.crop_ellipsoid = CachedPointCloudFilters::CropEllipsoid{
+                        .to_local = vk_req.crop_ellipsoid->to_local,
+                        .radii = vk_req.crop_ellipsoid->radii,
+                        .inverse = vk_req.crop_ellipsoid->inverse,
+                        .desaturate = vk_req.crop_ellipsoid->desaturate};
+                } else if (vk_req.crop_polygon) {
+                    cached_point_cloud_filters_.has_crop_polygon = true;
+                    cached_point_cloud_filters_.crop_polygon_to_local = vk_req.crop_polygon->to_local;
+                    cached_point_cloud_filters_.crop_polygon_vertices.assign(
+                        vk_req.crop_polygon->vertices.begin(), vk_req.crop_polygon->vertices.end());
+                    cached_point_cloud_filters_.crop_polygon_half_depth = vk_req.crop_polygon->half_depth;
+                    cached_point_cloud_filters_.crop_polygon_inverse = vk_req.crop_polygon->inverse;
+                    cached_point_cloud_filters_.crop_polygon_desaturate = vk_req.crop_polygon->desaturate;
+                }
+                if (vk_req.view_volume) {
+                    cached_point_cloud_filters_.view_volume = CachedPointCloudFilters::ViewVolume{
+                        .to_local = vk_req.view_volume->to_local,
+                        .min = vk_req.view_volume->min,
+                        .max = vk_req.view_volume->max,
+                        .cull_outside = vk_req.view_volume->cull_outside};
                 }
 
                 render_lock.reset();

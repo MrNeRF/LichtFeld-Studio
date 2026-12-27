@@ -146,6 +146,7 @@ namespace lfs::vis {
         [[nodiscard]] bool isPreparingStartupGpu() const;
         [[nodiscard]] bool startupBlocksInput() const;
         [[nodiscard]] bool isPreparingTrainingPreview() const;
+        [[nodiscard]] bool shouldRenderDeferredPointCloudPreview() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }

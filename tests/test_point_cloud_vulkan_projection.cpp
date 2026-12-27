@@ -348,4 +348,51 @@ namespace {
         expectColor(**image, {128, 64}, {0, 0, 0});
         expectColor(**image, {160, 64}, {0, 0, 1});
     }
+
+    TEST_F(PointCloudVulkanProjectionTest, RenderCachedUpdatesViewportWithoutTensorInputs) {
+        EXPECT_FALSE(renderer->hasCachedGeometry());
+        Renderer::RenderRequest empty_req = request;
+        empty_req.positions = nullptr;
+        empty_req.colors = nullptr;
+        EXPECT_FALSE(renderer->renderCached(*context, empty_req));
+
+        points({0, 0, -4}, {1, 0, 0});
+        ASSERT_TRUE(renderer->render(*context, request));
+        ASSERT_TRUE(renderer->hasCachedGeometry());
+        auto before = renderer->readOutputImage(*context);
+        ASSERT_TRUE(before);
+        expectColor(**before, {128, 64}, {1, 0, 0});
+        expectColor(**before, {160, 64}, {0, 0, 0});
+
+        // Drop source tensors completely and re-render from a moved camera + new viewport size.
+        positions = {};
+        colors = {};
+        Renderer::RenderRequest moved = request;
+        moved.positions = nullptr;
+        moved.colors = nullptr;
+        moved.view = glm::translate(glm::mat4(1.0f), glm::vec3(2.0f, 0.0f, 0.0f));
+        glm::mat4 flip(1.0f);
+        flip[1][1] = -1.0f;
+        moved.view_projection = flip * glm::perspective(glm::radians(90.0f), 2.0f, 0.1f, 100.0f) * moved.view;
+
+        const auto moved_result = renderer->renderCached(*context, moved);
+        ASSERT_TRUE(moved_result) << moved_result.error().detail();
+        EXPECT_EQ(moved_result->size, request.size);
+        auto after = renderer->readOutputImage(*context);
+        ASSERT_TRUE(after);
+        expectColor(**after, {128, 64}, {0, 0, 0});
+        expectColor(**after, {160, 64}, {1, 0, 0});
+
+        // Also verify viewport resize works purely through cached buffers.
+        moved.size = {192, 96};
+        moved.focal_y = 48.0f;
+        moved.pixel_geometry = {
+            .storage_size = moved.size,
+            .full_raster_size = moved.size,
+            .storage_origin = {0, 0},
+        };
+        const auto resized_result = renderer->renderCached(*context, moved);
+        ASSERT_TRUE(resized_result) << resized_result.error().detail();
+        EXPECT_EQ(resized_result->size, (glm::ivec2{192, 96}));
+    }
 } // namespace

@@ -187,6 +187,10 @@ namespace lfs::vis {
 
         // Main render function
         VulkanFrameResult renderVulkanFrame(const RenderContext& context);
+        // Pure-Vulkan re-render of already uploaded point-cloud geometry for
+        // interactive camera motion during training initialization / PTX JIT.
+        [[nodiscard]] bool canRenderCachedPointCloudPreview() const;
+        VulkanFrameResult renderCachedPointCloudPreview(const RenderContext& context);
         // Stereo eyes at the given poses, one output slot per eye.
         [[nodiscard]] lfs::Result<std::array<VulkanFrameResult, 2>> renderVrEyes(
             VulkanContext& context, SceneManager& scene,
@@ -1228,6 +1232,9 @@ namespace lfs::vis {
         void requestRenderFollowUp();
         // The frame renderVulkanFrame draws; that notes the custom effects it ran.
         VulkanFrameResult drawVulkanFrame(const RenderContext& context);
+        VulkanFrameResult renderCachedPointCloudPreviewImpl(
+            const RenderContext& context,
+            std::optional<DirtyMask> explicit_dirty = std::nullopt);
         // Execution facts only; host demand is resolved before submission.
         // Gives `state` the custom effect of the displayed bindings, or of an
         // export's, at timeline `time`, if one applies.
@@ -1364,6 +1371,38 @@ namespace lfs::vis {
         // Submit serial of the last frame that drew the point cloud; its buffers
         // are released only after that frame has retired on the GPU.
         std::uint64_t point_cloud_last_frame_serial_ = 0;
+        struct CachedPointCloudFilters {
+            struct CropBox {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 min{0.0f};
+                glm::vec3 max{0.0f};
+                bool inverse = false;
+                bool desaturate = false;
+            };
+            struct CropEllipsoid {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 radii{1.0f};
+                bool inverse = false;
+                bool desaturate = false;
+            };
+            struct ViewVolume {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 min{0.0f};
+                glm::vec3 max{0.0f};
+                bool cull_outside = false;
+            };
+            std::optional<CropBox> crop;
+            std::optional<CropEllipsoid> crop_ellipsoid;
+            std::vector<glm::vec2> crop_polygon_vertices;
+            bool has_crop_polygon = false;
+            glm::mat4 crop_polygon_to_local{1.0f};
+            float crop_polygon_half_depth = 1.0f;
+            bool crop_polygon_inverse = false;
+            bool crop_polygon_desaturate = false;
+            std::optional<ViewVolume> view_volume;
+        };
+        CachedPointCloudFilters cached_point_cloud_filters_;
+        bool cached_point_cloud_preview_active_ = false;
         // Advanced by every markDirty carrying SPLATS (SELECTION for the selection
         // revision) for a reason other than SettingsChange, from any thread: the
         // data may have changed in place, so the point cloud uploads it again.

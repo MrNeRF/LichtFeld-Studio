@@ -2864,7 +2864,9 @@ namespace lfs::vis {
         FrameDemand demand;
         demand.viewport_export_locked = viewport_export_locked;
         const bool defer_training_preview = isPreparingTrainingPreview();
-        demand.scene_dirty = (!defer_training_preview && rendering_manager_ && rendering_manager_->pollDirtyState()) ||
+        const bool allow_deferred_pc_preview = shouldRenderDeferredPointCloudPreview();
+        demand.scene_dirty = ((!defer_training_preview || allow_deferred_pc_preview) &&
+                              rendering_manager_ && rendering_manager_->pollDirtyState()) ||
                              (vr_active_ && vr_->mirror().rendered);
         demand.continuous_input = input_controller_ && input_controller_->needsCameraAnimationFrame();
         const bool plugin_preload_running = python::is_plugin_preload_running();
@@ -3507,6 +3509,14 @@ namespace lfs::vis {
                trainer_manager_ &&
                trainer_manager_->isWaitingForFirstTrainingProgress();
     }
+
+    bool VisualizerImpl::shouldRenderDeferredPointCloudPreview() const {
+        return !vr_active_ &&
+               trainingPreviewDeferred() &&
+               startup_phase_ != StartupPhase::RestoringCheckpoint &&
+               rendering_manager_ &&
+               rendering_manager_->canRenderCachedPointCloudPreview();
+    }
     void VisualizerImpl::render() {
         if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
             return;
@@ -3710,6 +3720,7 @@ namespace lfs::vis {
 
         const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
         const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool deferred_pc_preview = shouldRenderDeferredPointCloudPreview();
         const bool preview_was_deferred = std::exchange(training_preview_deferred_, defer_training_preview);
         if (rendering_manager_) {
             if (preview_was_deferred && !defer_training_preview)
@@ -3745,7 +3756,7 @@ namespace lfs::vis {
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.
-        if (has_rendered_view_fingerprint_ && !defer_training_preview &&
+        if (has_rendered_view_fingerprint_ && (!defer_training_preview || deferred_pc_preview) &&
             current_view_fingerprint != last_rendered_view_fingerprint_ &&
             rendering_manager_->pendingDirtyMask() == 0 &&
             !rendering_manager_->hasParkedTrainingRetry() &&
@@ -3782,7 +3793,7 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
-        if (defer_training_preview)
+        if (defer_training_preview && !deferred_pc_preview)
             ledger_plan.render_views = 0;
         // Idle scratch maintenance can release CUDA allocations.
         // Leave it until the warmup worker releases the driver.
@@ -3874,12 +3885,17 @@ namespace lfs::vis {
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
             viewport_presentations = python::capture_viewport_presentations();
-            const auto vulkan_frame = vr_active_ ? vr_->mirror() : rendering_manager_->renderVulkanFrame(context);
+            const auto vulkan_frame =
+                vr_active_
+                    ? vr_->mirror()
+                    : (deferred_pc_preview
+                           ? rendering_manager_->renderCachedPointCloudPreview(context)
+                           : rendering_manager_->renderVulkanFrame(context));
             capture_view_rendered = vulkan_frame.rendered;
             if (!vulkan_frame.rendered)
                 viewport_presentations.clear();
             // Passive training previews must not restart the idle scratch release timer.
-            if (!(is_training && preview_refresh_only))
+            if (!deferred_pc_preview && !(is_training && preview_refresh_only))
                 rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);

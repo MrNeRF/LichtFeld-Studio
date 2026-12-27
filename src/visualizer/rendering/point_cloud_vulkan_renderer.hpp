@@ -171,7 +171,16 @@ namespace lfs::vis {
         PointCloudVulkanRenderer(const PointCloudVulkanRenderer&) = delete;
         PointCloudVulkanRenderer& operator=(const PointCloudVulkanRenderer&) = delete;
 
+        [[nodiscard]] bool hasCachedGeometry() const;
+
         [[nodiscard]] std::expected<RenderResult, std::string> render(
+            VulkanContext& context,
+            const RenderRequest& request,
+            OutputSlot output_slot = OutputSlot::Main);
+        // Pure-Vulkan re-render using the already uploaded point buffers.
+        // Never touches CUDA tensors or streams, so it stays non-blocking while
+        // a worker holds CUDA driver or training locks.
+        [[nodiscard]] lfs::Result<RenderResult> renderCached(
             VulkanContext& context,
             const RenderRequest& request,
             OutputSlot output_slot = OutputSlot::Main);
