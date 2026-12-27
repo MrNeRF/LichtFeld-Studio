@@ -2731,7 +2731,7 @@ def test_camera_error_resolves_locale_when_presented(training_panel_module, monk
 def test_camera_guidance_locales_use_gui_options():
     locale_dir = Path(__file__).resolve().parents[2] / "src/visualizer/gui/resources/locales"
     locales = list(locale_dir.glob("*.json"))
-    assert len(locales) == 10
+    assert len(locales) == 11
     for path in locales:
         messages = json.loads(path.read_text(encoding="utf-8"))["messages"]
         for key in ("err_distorted_images", "err_non_pinhole"):

@@ -1534,7 +1534,7 @@ def test_all_declaration_and_schema_locale_keys_resolve_in_every_locale(lf):
 
     assert keys
     locale_paths = sorted(LOCALES.glob("*.json"))
-    assert len(locale_paths) == 10
+    assert len(locale_paths) == 11
     for locale_path in locale_paths:
         localized = dict(
             _flatten(json.loads(locale_path.read_text(encoding="utf-8")))

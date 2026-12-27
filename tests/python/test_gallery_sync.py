@@ -205,7 +205,7 @@ def test_refresh_reports_settled_incomplete_account_without_worker_failure(tmp_p
     assert failures == []
 
 
-@pytest.mark.parametrize("locale", ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"])
+@pytest.mark.parametrize("locale", ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"])
 def test_incomplete_account_sentinel_resolves_through_translation(monkeypatch, locale):
     import lichtfeld as lf
     from lfs_plugins.gallery_messages import localize_message

@@ -34,6 +34,7 @@ namespace lfs::vis::gui {
                 Labels{"ko", "1 모델", "1 노드", "2 모델", "2 노드"},
                 Labels{"nl", "1 model", "1 knooppunt", "2 modellen", "2 knooppunten"},
                 Labels{"pl", "1 model", "1 węzeł", "2 modele", "2 węzły"},
+                Labels{"tr", "1 model", "1 node", "2 model", "2 node"},
                 Labels{"zh", "1 个模型", "1 个节点", "2 个模型", "2 个节点"},
                 Labels{"en", "1 model", "1 node", "2 models", "2 nodes"}};
             for (const auto& label : labels) {

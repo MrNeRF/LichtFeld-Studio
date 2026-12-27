@@ -208,7 +208,7 @@ def test_storage_strings_exist_in_every_locale():
             "info.storage_retry", "review.upload_size", "review.ssog_levels", "quota.used")
     reference = json.loads((locales / "en.json").read_text())
     placeholders = lambda text: {name for _, name, _, _ in string.Formatter().parse(text) if name}
-    assert len(list(locales.glob("*.json"))) == 10
+    assert len(list(locales.glob("*.json"))) == 11
     for path in locales.glob("*.json"):
         values = json.loads(path.read_text())
         for suffix in keys:

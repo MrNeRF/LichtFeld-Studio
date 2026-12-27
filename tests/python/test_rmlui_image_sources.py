@@ -443,7 +443,7 @@ def test_getting_started_includes_release_055_video_and_translations(panel_modul
 
     locales_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
     locale_files = sorted(locales_dir.glob("*.json"))
-    assert len(locale_files) == 10
+    assert len(locale_files) == 11
     for locale_file in locale_files:
         data = json.loads(locale_file.read_text(encoding="utf-8"))
         value = data["getting_started"].get("video_release_055", "")
