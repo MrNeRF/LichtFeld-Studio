@@ -75,7 +75,7 @@ def capture_modules(monkeypatch, tmp_path):
         )
 
 
-def test_camera_director_yields_to_small_manual_motion(capture_modules, monkeypatch):
+def test_camera_director_ignores_jitter_and_yields_to_manual_motion(capture_modules, monkeypatch):
     controllers = capture_modules.controller
     director_type = importlib.import_module(f"{controllers.__package__}.camera_director").CameraDirector
     camera = SimpleNamespace(eye=(1.0, 2.0, 3.0), target=(0.0, 0.0, 0.0))
@@ -87,6 +87,8 @@ def test_camera_director_yields_to_small_manual_motion(capture_modules, monkeypa
     director.commanded = director._current()
     assert not director.user_moved()
     camera.eye = (1.00001, 2.0, 3.0)
+    assert not director.user_moved()
+    camera.eye = (1.1, 2.0, 3.0)
     assert director.user_moved()
     read_camera.return_value = None
     assert not director.user_moved()
