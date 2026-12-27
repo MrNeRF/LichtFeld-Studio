@@ -2193,6 +2193,50 @@ TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
     EXPECT_EQ(state.observation_links.size(), inc_links);
 }
 
+TEST(SlamPublication, MonoFinalGravityUsesRetainedPosesWithoutOverridingConflictingDirections) {
+    using namespace lfs::slam;
+    for (const double tilt : {0.3, 0.9}) {
+        SCOPED_TRACE(tilt);
+        std::stop_source stop;
+        Options opts;
+        opts.no_dense = true;
+        opts.bulk_publish_interval = 0.0;
+        Tracker tracker(makeSyntheticMonoCalib(), opts, stop.get_token());
+        auto& map = tracker.map();
+        populateSyntheticMap(map, 1, 0, 20, 0);
+        {
+            std::lock_guard lock(map.mutex);
+            engine::SE3 pose;
+            pose.R = Eigen::AngleAxisd(tilt, Eigen::Vector3d::UnitX()).toRotationMatrix();
+            for (uint64_t i = 20; i < 60; ++i) {
+                pose.t = Eigen::Vector3d(-0.01 * double(i), 0.0, 0.0);
+                map.recordTrackedPose(i, double(i) / 30.0, map.keyframe_order.front(), pose, false);
+            }
+        }
+        Snapshot state;
+        tracker.publishSnapshot(state);
+        const auto live = state.gravity_alignment;
+        ASSERT_EQ(live.source, GravitySource::VisualTrajectory);
+        ASSERT_EQ(live.samples, 60u);
+        ASSERT_GT(std::abs(live.down_map.z), 0.1);
+        {
+            std::lock_guard lock(map.mutex);
+            map.truncateTrajectory(20);
+        }
+        tracker.publishSnapshot(state);
+        ASSERT_EQ(state.trajectorySamples().size(), 20u);
+        EXPECT_EQ(state.gravity_alignment.samples, live.samples);
+        tracker.publishSnapshot(state, /*force_bulk=*/true);
+        if (tilt == 0.3) {
+            EXPECT_EQ(state.gravity_alignment.samples, 20u);
+            EXPECT_NEAR(state.gravity_alignment.down_map.y, 1.0, 1e-8);
+        } else {
+            EXPECT_EQ(state.gravity_alignment.samples, live.samples);
+            EXPECT_EQ(state.gravity_alignment.down_map, live.down_map);
+        }
+    }
+}
+
 TEST(SlamQualityPolish, AutoStaticOperatorTripodMaskDetectsBottomOccluderAndIgnoresStationaryCamera) {
     using namespace lfs::slam;
     constexpr int kW = 320;

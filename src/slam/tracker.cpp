@@ -1528,9 +1528,14 @@ namespace lfs::slam {
                            state.gravity_alignment.source != GravitySource::Gps) {
                     const auto visual = estimateVisualGravityFromPoses(traj_samples, nullptr, 0, state.display_rotation);
                     if (visual.available) {
+                        // Pruning can leave fewer poses than the live estimate used. At finalization,
+                        // let the full retained trajectory replace it if the directions still agree.
+                        const bool final_trajectory = force_bulk &&
+                                                      state.gravity_alignment.source == GravitySource::VisualTrajectory &&
+                                                      visual.samples == traj_samples.size();
                         const bool accept_visual =
                             !state.gravity_alignment.available ||
-                            (visual.samples >= state.gravity_alignment.samples &&
+                            ((final_trajectory || visual.samples >= state.gravity_alignment.samples) &&
                              glm::dot(visual.down_map, state.gravity_alignment.down_map) > 0.85);
                         if (accept_visual)
                             state.gravity_alignment = visual;
