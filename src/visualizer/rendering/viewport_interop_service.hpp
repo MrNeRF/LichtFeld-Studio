@@ -121,15 +121,15 @@ namespace lfs::vis {
                                        std::uint64_t generation,
                                        VkSemaphore completion_semaphore = VK_NULL_HANDLE,
                                        std::uint64_t completion_value = 0);
-        void setExternalSceneImage(VkImage image,
-                                   VkImageView image_view,
-                                   VkImageLayout layout,
-                                   glm::ivec2 size,
-                                   bool flip_y,
-                                   std::uint64_t generation,
-                                   VkSemaphore completion_semaphore = VK_NULL_HANDLE,
-                                   std::uint64_t completion_value = 0,
-                                   glm::ivec2 alloc_size = {0, 0});
+        LFS_VIS_API void setExternalSceneImage(VkImage image,
+                                               VkImageView image_view,
+                                               VkImageLayout layout,
+                                               glm::ivec2 size,
+                                               bool flip_y,
+                                               std::uint64_t generation,
+                                               VkSemaphore completion_semaphore = VK_NULL_HANDLE,
+                                               std::uint64_t completion_value = 0,
+                                               glm::ivec2 alloc_size = {0, 0});
         // The scene image keeps its aspect ratio and is cropped to fill the
         // viewport; off, it is stretched over the viewport it was rendered for.
         void setSceneImageCropToFill(bool crop) { scene_image_crop_to_fill_ = crop; }
