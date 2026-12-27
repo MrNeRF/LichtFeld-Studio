@@ -3479,6 +3479,14 @@ namespace lfs::slam {
                                  par.merge_report.submaps_disconnected);
                     }
                     const bool parallel_has_map = par.merged_map && par.merged_map->numKeyframes() > 0;
+                    if (!parallel_has_map && owns_camera_images) {
+                        for (const auto& [id, path] : par.keyframe_image_paths) {
+                            std::error_code ec;
+                            core::native_fs::remove(path, ec);
+                            if (ec)
+                                LOG_WARN("Cannot discard provisional SLAM image {}: {}", core::path_to_utf8(path), ec.message());
+                        }
+                    }
                     if (parallel_has_map || stop.stop_requested()) {
                         state.source_color_matrix = options.color_matrix;
                         populateSnapshotFromMergedMap(par, state);
@@ -3519,14 +3527,6 @@ namespace lfs::slam {
                                                           par.merge_report.landmarks_fused);
                         finish_run();
                         return;
-                    }
-                    if (owns_camera_images) {
-                        for (const auto& [id, path] : par.keyframe_image_paths) {
-                            std::error_code ec;
-                            core::native_fs::remove(path, ec);
-                            if (ec)
-                                LOG_WARN("Cannot discard provisional SLAM image {}: {}", core::path_to_utf8(path), ec.message());
-                        }
                     }
                     clear_parallel_state_fields(/*clear_geometry=*/true);
                     // Parallel progress is provisional. The sequential tracker uses frames as its next frame ID.
