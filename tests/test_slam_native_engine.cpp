@@ -18463,6 +18463,119 @@ TEST(SlamCudaKltSe2, FourLevelLargeDisplacementInitThetaAsyncAndResolutionFloors
     EXPECT_EQ(st, SlamEngine::KltCommitStatus::Accepted);
 }
 
+TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth) {
+    enum class Expected { VisualOnly,
+                          DepthPrior,
+                          RecoverNear };
+    enum class View { Pinhole,
+                      NoisyPinhole,
+                      Fisheye };
+    const auto check = [](const double gauge, const double background_m, const double depth_m,
+                          const double step_m, const Expected expected, const View view = View::Pinhole,
+                          const double scale_drift = 1.0) {
+        SCOPED_TRACE(gauge);
+        SCOPED_TRACE(background_m);
+        SCOPED_TRACE(depth_m);
+        SCOPED_TRACE(step_m);
+        SCOPED_TRACE(static_cast<int>(view));
+        SCOPED_TRACE(scale_drift);
+        const double units_per_meter = gauge > 0.0 ? gauge : 1.0;
+        const auto cam = CameraModel::fromMono(view == View::Fisheye ? makeFisheye(1280, 720) : makePinhole());
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        cfg.final_global_ba_budget_seconds = 5.0;
+        SlamEngine engine(cam, cfg, std::stop_token{});
+        SlamEngineTestAccess::setMonoMetricScaleInit(engine, true);
+        auto& map = engine.map();
+        const auto descs = makeDistinctDescriptors(60, 912);
+        std::vector<std::shared_ptr<Landmark>> points;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const double z = i < 40 ? 6.0 : background_m;
+            const Eigen::Vector3d ray(0.08 * (double(i % 10) - 4.5), 0.08 * (double(i / 10) - 2.5), 1.0);
+            points.push_back(map.createLandmark(units_per_meter * z * ray, 1, {}));
+        }
+        for (int k = 0; k < 5; ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(k);
+            kf->timestamp = 0.25 * k;
+            kf->pose_cw.t.x() = -step_m * k * units_per_meter;
+            kf->map_units_per_meter = gauge;
+            kf->has_mono_depth = true;
+            kf->landmark_ids.resize(points.size());
+            map.addKeyframe(kf);
+            for (size_t i = 0; i < points.size(); ++i) {
+                Observation obs;
+                kf->obs_mono_depth.push_back(float((i < 40 ? 6.0 : depth_m) / scale_drift));
+                ASSERT_TRUE(cam.projectRig(0, kf->pose_cw * points[i]->position, obs.pixel, true));
+                if (view == View::NoisyPinhole) {
+                    // Mix observation precisions and perturb each projection by up to 0.06 px per axis.
+                    obs.sigma_px = (i + k) % 3 == 0 ? 2.0f : 1.0f;
+                    obs.pixel.x() += 0.02 * (int((i * 3 + k * 2) % 7) - 3);
+                    obs.pixel.y() += 0.02 * (int((i * 2 + k * 5) % 7) - 3);
+                }
+                obs.bearing_sensor = cam.unprojectSensor(0, obs.pixel).value();
+                obs.rig_dir = obs.bearing_sensor;
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+                map.addObservation(kf->id, uint32_t(i), points[i]->id);
+            }
+            kf->grids[0].build(kf->observations, 0u, 1280, 720);
+        }
+        for (const auto& lm : points)
+            map.updateLandmarkGeometry(*lm);
+        for (const auto id : map.keyframe_order)
+            map.updateCovisibility(id);
+
+        const auto stats = engine.finish();
+        ASSERT_EQ(map.numKeyframes(), 5u);
+        ASSERT_EQ(map.numLandmarks(), points.size());
+        for (size_t i = 0; i < points.size(); ++i) {
+            ASSERT_EQ(map.getLandmark(points[i]->id), points[i]);
+            const double z_m = points[i]->position.z() / units_per_meter;
+            if (expected == Expected::VisualOnly) {
+                const double target_m = i < 40 ? 6.0 : background_m;
+                EXPECT_NEAR(z_m, target_m, view == View::NoisyPinhole ? 0.025 * target_m : 0.01);
+            } else if (i >= 40) {
+                const double remaining = expected == Expected::RecoverNear ? 0.5 : 0.95;
+                EXPECT_LT(std::abs(z_m - depth_m), remaining * std::abs(background_m - depth_m));
+            }
+        }
+        if (expected == Expected::VisualOnly && view != View::NoisyPinhole)
+            EXPECT_NEAR(stats.initial_cost, 0.0, 1e-8);
+    };
+    // At 0.2 units/m the distant background at 40 m is only 8 map units away.
+    check(1.0, 40.0, 6.0, 0.09, Expected::VisualOnly);
+    check(0.2, 40.0, 6.0, 0.09, Expected::VisualOnly);
+    check(1.0, 40.0, 6.0, 0.09, Expected::VisualOnly, View::Pinhole, 1.3);
+    check(1.0, 40.0, 6.0, 0.09, Expected::VisualOnly, View::NoisyPinhole, 0.8);
+    check(1.0, 40.0, 6.0, 0.09, Expected::VisualOnly, View::Fisheye);
+    check(2.0, 10.0, 6.0, 0.09, Expected::DepthPrior);
+    check(2.0, 10.01, 6.0, 0.09, Expected::VisualOnly);
+    check(0.0, 40.0, 6.0, 0.09, Expected::DepthPrior); // No metric reference.
+
+    // Over 64 mm of motion at 900 px focal length, 9.5 m and 10.01 m differ by
+    // just 0.31 px. Losing this prior causes the final parallax filter to drop points.
+    check(1.0, 10.01, 9.5, 0.016, Expected::RecoverNear);
+    check(0.2, 10.01, 9.5, 0.016, Expected::RecoverNear);
+    check(1.0, 10.01, 9.8, 0.020, Expected::RecoverNear);
+    check(1.0, 11.25, 9.5, 0.016, Expected::RecoverNear); // 0.94 px disparity error.
+    // A coherent scale change must not turn the same noisy near points into outliers.
+    check(1.0, 10.01, 9.5, 0.016, Expected::RecoverNear, View::Pinhole, 1.3);
+    check(1.0, 10.01, 9.5, 0.016, Expected::RecoverNear, View::Fisheye);
+    // At 36 cm the projections differ by 1.74 px across the two views. At 64 cm
+    // the difference exceeds 3 px and the visual geometry is better constrained.
+    check(1.0, 10.01, 9.5, 0.09, Expected::DepthPrior);
+    check(1.0, 10.01, 9.5, 0.16, Expected::VisualOnly);
+    check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear);
+    check(1.0, 10.50, 8.5, 0.025, Expected::RecoverNear);
+    // At very low parallax, even 1.3 to 1.5 px of disparity error can move
+    // the visual estimate several metres. These points need the prior most.
+    check(1.0, 12.1, 9.5, 0.016, Expected::RecoverNear);
+    check(1.0, 12.6, 9.5, 0.016, Expected::RecoverNear);
+    check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear, View::NoisyPinhole);
+}
+
 TEST(SlamNativeEngine, AsyncWarpEpochGuardsLoopAnchorInvalidationAndAsyncNeuralPrior) {
     using Access = lfs::slam::engine::SlamEngineTestAccess;
     const Calibration cal = makePinhole(640, 480, 500.0);

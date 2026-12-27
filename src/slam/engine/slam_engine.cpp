@@ -36,6 +36,10 @@ namespace lfs::slam::engine {
         constexpr double kRigNarrowConeRotDeg = 18.0;
         constexpr double kRigNarrowConeTransRatio = 0.45;
 
+        double relativeDepthUncertainty(const double angular_sigma, const double parallax_rad) {
+            return angular_sigma / std::max(1e-6, parallax_rad);
+        }
+
         double elapsedMs(Clock::time_point t0) {
             return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
@@ -5810,7 +5814,7 @@ namespace lfs::slam::engine {
                 const double ang_sigma = std::max(
                     double(o1.sigma_px) / std::max(100.0, camera_.focal(o1.sensor)),
                     double(o2.sigma_px) / std::max(100.0, camera_.focal(o2.sensor)));
-                if (ang_sigma / std::max(1e-6, parallax_rad) > 0.18)
+                if (relativeDepthUncertainty(ang_sigma, parallax_rad) > 0.18)
                     continue;
                 if (const auto it = best_by_cur.find(ci); it != best_by_cur.end() && parallax_deg <= it->second.first)
                     continue;
@@ -15255,6 +15259,7 @@ namespace lfs::slam::engine {
             if (!(budget_seconds > 0.25) || stop_.stop_requested())
                 return pass_stats;
 
+            constexpr double kNearDepthM = 10.0;
             std::vector<BaPose> ba_poses;
             std::vector<BaPoint> ba_points;
             std::vector<BaEdge> ba_edges;
@@ -15316,14 +15321,11 @@ namespace lfs::slam::engine {
                             continue;
                         }
                         const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
-                        // Preserve monocular metric depth prior ONLY on low-parallax (< 4 deg)
-                        // near-field (<= 10 m) landmarks (pure rotations / slow hovers) where visual
-                        // depth is unobservable; distant road/horizon landmarks and well-triangulated
-                        // multi-view geometry stay 100% pure multi-view MLE.
+                        // Keep the full low-parallax near-field sample for estimating the fallback scale.
                         const double raw_depth_m =
                             (lm->max_parallax_deg < 4.0f && okf->has_mono_depth &&
                              obs_idx < okf->obs_mono_depth.size() &&
-                             okf->obs_mono_depth[obs_idx] <= 10.0f)
+                             okf->obs_mono_depth[obs_idx] <= kNearDepthM)
                                 ? double(okf->obs_mono_depth[obs_idx])
                                 : 0.0;
                         ba_edges.push_back({it->second, pidx, obs_idx, s, obs.pixel, iv, false, raw_depth_m, 0.0});
@@ -15616,12 +15618,15 @@ namespace lfs::slam::engine {
             if (!global_depth_priors_applied && !camera_.isRig() && free_scale_gauge &&
                 loop_closures_.load(std::memory_order_relaxed) == 0 &&
                 mono_metric_scale_initialized_.load(std::memory_order_acquire)) {
+                const auto visual_depth = [&](const BaEdge& e) {
+                    return (ba_poses[size_t(e.pose_idx)].pose_cw * ba_points[size_t(e.point_idx)].pos).z();
+                };
                 std::vector<double> all_ratios;
                 all_ratios.reserve(std::min<size_t>(ba_edges.size(), 4096));
                 for (const auto& e : ba_edges) {
                     if (e.outlier || !(e.depth_prior > 0.20))
                         continue;
-                    const double zc = (ba_poses[size_t(e.pose_idx)].pose_cw * ba_points[size_t(e.point_idx)].pos).z();
+                    const double zc = visual_depth(e);
                     if (std::isfinite(zc) && zc > 0.05) {
                         all_ratios.push_back(zc / e.depth_prior);
                         if (all_ratios.size() >= 4096)
@@ -15631,8 +15636,29 @@ namespace lfs::slam::engine {
                 if (all_ratios.size() >= 30) {
                     const double s_global = medianOf(std::move(all_ratios));
                     if (std::isfinite(s_global) && s_global >= 0.10 && s_global <= 10.0) {
+                        std::lock_guard lock(map_.mutex);
+                        // Reject a distant visual point only if both the keyframe's metric gauge
+                        // and the fitted scale place it beyond the near field. Either can drift.
+                        const auto is_distant = [&](const BaEdge& e) {
+                            const double z = visual_depth(e);
+                            if (!(z > kNearDepthM * s_global))
+                                return false;
+                            const auto kf = map_.getKeyframe(ba_poses[size_t(e.pose_idx)].kf_id);
+                            if (!kf || !(kf->map_units_per_meter > 0.0 && z > kNearDepthM * kf->map_units_per_meter))
+                                return false;
+                            const auto lm = map_.getLandmark(ba_points[size_t(e.point_idx)].lm_id);
+                            if (!lm)
+                                return false;
+                            // Approximate both ends of the disparity with this observation's sigma.
+                            // The map stores the maximum parallax but not the pair that produced it.
+                            // Vanishing parallax makes the lower bound nonpositive and keeps the prior.
+                            const double angular_sigma = 1.0 / (std::sqrt(e.inv_var) * std::max(100.0, camera_.focal(e.sensor)));
+                            const double uncertainty = relativeDepthUncertainty(angular_sigma, lm->max_parallax_deg * kDegToRad);
+                            const double lower_z = z * (1.0 - 2.0 * uncertainty);
+                            return lower_z > e.depth_prior * std::max(kf->map_units_per_meter, s_global);
+                        };
                         for (auto& e : ba_edges) {
-                            if (e.depth_prior > 0.20) {
+                            if (e.depth_prior > 0.20 && !is_distant(e)) {
                                 e.depth_prior *= s_global;
                                 e.depth_inv_var = 1.5;
                             }
