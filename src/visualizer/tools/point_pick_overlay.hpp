@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include "core/export.hpp"
 #include "internal/viewport.hpp"
 #include "operator/operator_id.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "tools/tool_base.hpp"
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace lfs::vis::tools {
@@ -24,6 +27,11 @@ namespace lfs::vis::tools {
     [[nodiscard]] inline lfs::rendering::OverlayColor toOverlay(const lfs::rendering::OverlayColor& c, float alpha) {
         return {c.r, c.g, c.b, alpha};
     }
+
+    // Splits text into lines no wider than width: at spaces, or next to a Chinese or Japanese
+    // character, since those scripts do not separate words.
+    [[nodiscard]] LFS_VIS_API std::vector<std::string> wrapHint(
+        lfs::rendering::ScreenOverlayRenderer& overlay, std::string_view text, float size, float width);
 
     struct PanelProjection {
         lfs::vis::RenderingManager::ViewerPanelInfo info{};

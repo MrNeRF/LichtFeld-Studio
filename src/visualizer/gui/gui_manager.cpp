@@ -32,8 +32,6 @@
 #include "rendering/camera_frustum_style.hpp"
 #include "scene/slam_viewport_overlay.hpp"
 #include "window/vulkan_result.hpp"
-#include <ft2build.h>
-#include FT_FREETYPE_H
 #include "core/legacy_settings_migration.hpp"
 #include "core/persisted_settings.hpp"
 #include "core/tensor.hpp"
@@ -46,6 +44,7 @@
 #include "gui/line_renderer.hpp"
 #include "gui/line_renderer_overlays.hpp"
 #include "gui/native_panels.hpp"
+#include "gui/overlay_font_atlas.hpp"
 #include "gui/panel_input_utils.hpp"
 #include "gui/panel_registry.hpp"
 #include "gui/panels/python_console_panel.hpp"
@@ -1002,168 +1001,80 @@ namespace lfs::vis::gui {
                 {1.0f, 0.0f, 0.0f, 0.0f});
         }
 
-        // FreeType-baked overlay font atlas. Atlas covers ASCII
-        // printable range, baked at a single reference pixel size; runtime font_size scales
-        // glyph quads.
-        struct OverlayGlyph {
-            glm::vec2 uv0{0.0f};
-            glm::vec2 uv1{0.0f};
-            glm::vec2 size_px{0.0f};
-            glm::vec2 bearing_px{0.0f}; // x = bitmap_left, y = bitmap_top (positive up)
-            float advance_px = 0.0f;
-        };
-
-        struct OverlayFontAtlas {
-            VulkanUiTexture texture;
-            std::array<OverlayGlyph, 128> glyphs{};
-            float atlas_px_size = 0.0f;
-            bool valid = false;
-        };
-
         OverlayFontAtlas g_overlay_atlas;
+        VulkanUiTexture g_overlay_atlas_texture;
 
-        bool buildOverlayFontAtlas(const std::filesystem::path& font_path, const float pixel_size) {
-            g_overlay_atlas = {};
-
-            FT_Library ft = nullptr;
-            if (FT_Init_FreeType(&ft) != 0) {
-                LOG_WARN("Overlay font atlas: FT_Init_FreeType failed");
-                return false;
-            }
-            struct FTLib {
-                FT_Library lib;
-                ~FTLib() {
-                    if (lib)
-                        FT_Done_FreeType(lib);
-                }
-            } ft_guard{ft};
-
-            const std::string font_utf8 = lfs::core::path_to_utf8(font_path);
-            FT_Face face = nullptr;
-            if (FT_New_Face(ft, font_utf8.c_str(), 0, &face) != 0) {
-                LOG_WARN("Overlay font atlas: FT_New_Face failed for {}", font_utf8);
-                return false;
-            }
-            struct FTFace {
-                FT_Face face;
-                ~FTFace() {
-                    if (face)
-                        FT_Done_Face(face);
-                }
-            } face_guard{face};
-
-            const FT_UInt px = static_cast<FT_UInt>(std::max(8.0f, pixel_size));
-            FT_Set_Pixel_Sizes(face, 0, px);
-
-            constexpr int kAtlasW = 1024;
-            constexpr int kPad = 1;
-            std::vector<std::uint8_t> rgba(static_cast<std::size_t>(kAtlasW) * kAtlasW * 4, 0);
-
-            int pen_x = kPad;
-            int pen_y = kPad;
-            int row_h = 0;
-
-            for (int code = 32; code < 128; ++code) {
-                if (FT_Load_Char(face, static_cast<FT_ULong>(code), FT_LOAD_RENDER) != 0) {
-                    continue;
-                }
-                const FT_GlyphSlot g = face->glyph;
-                const int w = static_cast<int>(g->bitmap.width);
-                const int h = static_cast<int>(g->bitmap.rows);
-
-                if (pen_x + w + kPad > kAtlasW) {
-                    pen_x = kPad;
-                    pen_y += row_h + kPad;
-                    row_h = 0;
-                }
-                if (pen_y + h + kPad > kAtlasW) {
-                    LOG_WARN("Overlay font atlas: out of space at glyph {}", code);
-                    break;
-                }
-
-                for (int y = 0; y < h; ++y) {
-                    const std::uint8_t* src = g->bitmap.buffer + y * g->bitmap.pitch;
-                    std::uint8_t* dst = rgba.data() + ((pen_y + y) * kAtlasW + pen_x) * 4;
-                    for (int x = 0; x < w; ++x) {
-                        const std::uint8_t a = src[x];
-                        dst[x * 4 + 0] = 255;
-                        dst[x * 4 + 1] = 255;
-                        dst[x * 4 + 2] = 255;
-                        dst[x * 4 + 3] = a;
-                    }
-                }
-
-                OverlayGlyph& og = g_overlay_atlas.glyphs[code];
-                og.uv0 = {static_cast<float>(pen_x) / kAtlasW,
-                          static_cast<float>(pen_y) / kAtlasW};
-                og.uv1 = {static_cast<float>(pen_x + w) / kAtlasW,
-                          static_cast<float>(pen_y + h) / kAtlasW};
-                og.size_px = {static_cast<float>(w), static_cast<float>(h)};
-                og.bearing_px = {static_cast<float>(g->bitmap_left),
-                                 static_cast<float>(g->bitmap_top)};
-                og.advance_px = static_cast<float>(g->advance.x) / 64.0f;
-
-                pen_x += w + kPad;
-                row_h = std::max(row_h, h);
-            }
-
-            if (!g_overlay_atlas.texture.upload(rgba.data(), kAtlasW, kAtlasW, 4)) {
-                LOG_WARN("Overlay font atlas: Vulkan upload failed");
-                return false;
-            }
-
-            g_overlay_atlas.atlas_px_size = static_cast<float>(px);
-            g_overlay_atlas.valid = true;
-            return true;
+        glm::vec2 measureOverlayText(const std::string_view text, const float size_px) {
+            return g_overlay_atlas.measure(text, size_px);
         }
 
-        glm::vec2 measureOverlayText(std::string_view text, float size_px) {
-            if (!g_overlay_atlas.valid || text.empty() || size_px <= 0.0f) {
-                return {0.0f, 0.0f};
+        // Bakes and uploads whatever this frame's text needs before any quad refers to the
+        // atlas. Returns 0 when text cannot be drawn.
+        [[nodiscard]] std::uintptr_t syncOverlayAtlas(const std::span<const lfs::rendering::OverlayCommand> commands) {
+            std::vector<std::string_view> texts;
+            for (const auto& command : commands) {
+                if (command.type == lfs::rendering::OverlayCommandType::Text)
+                    texts.push_back(command.text);
             }
-            const float scale = size_px / g_overlay_atlas.atlas_px_size;
-            float width = 0.0f;
-            for (const char ch : text) {
-                const auto code = static_cast<unsigned char>(ch);
-                if (code < g_overlay_atlas.glyphs.size()) {
-                    width += g_overlay_atlas.glyphs[code].advance_px;
+            if (texts.empty() || !g_overlay_atlas.valid())
+                return 0;
+            g_overlay_atlas.prepare(texts);
+
+            const auto uploads = g_overlay_atlas.takeUploads();
+            const int side = g_overlay_atlas.textureSize();
+            bool uploaded = true;
+            if (uploads.clear_texture) {
+                const std::vector<std::uint8_t> blank(static_cast<std::size_t>(side) * side * 4u, 0);
+                uploaded = g_overlay_atlas_texture.upload(blank.data(), side, side, 4);
+            }
+            if (uploaded && !uploads.glyphs.empty()) {
+                std::vector<VulkanUiTexture::Region> regions;
+                regions.reserve(uploads.glyphs.size());
+                for (const auto& glyph : uploads.glyphs) {
+                    regions.push_back({.pixels = glyph.rgba.data(),
+                                       .texture_width = side,
+                                       .texture_height = side,
+                                       .x = glyph.pos_px.x,
+                                       .y = glyph.pos_px.y,
+                                       .width = glyph.size_px.x,
+                                       .height = glyph.size_px.y,
+                                       .channels = 4});
                 }
+                uploaded = g_overlay_atlas_texture.uploadRegions(regions);
             }
-            return {width * scale, size_px};
+            if (!uploaded) {
+                LOG_WARN("Overlay font atlas: Vulkan upload failed");
+                g_overlay_atlas.restart();
+                return 0;
+            }
+            return g_overlay_atlas_texture.textureId();
         }
 
         void appendTextOverlay(const VulkanViewportPassParams& params,
                                std::vector<VulkanViewportTexturedOverlay>& out,
-                               const lfs::rendering::OverlayCommand& cmd) {
-            if (!g_overlay_atlas.valid || cmd.text.empty() || cmd.font_size <= 0.0f ||
+                               const lfs::rendering::OverlayCommand& cmd,
+                               const std::uintptr_t texture_id) {
+            if (texture_id == 0 || cmd.text.empty() || cmd.font_size <= 0.0f ||
                 cmd.color_premul.a <= 0.0f) {
                 return;
             }
-            const std::uintptr_t texture_id = g_overlay_atlas.texture.textureId();
-            if (texture_id == 0) {
-                return;
-            }
-            const float scale = cmd.font_size / g_overlay_atlas.atlas_px_size;
+            const float scale = cmd.font_size / g_overlay_atlas.pixelSize();
+            const float side = static_cast<float>(g_overlay_atlas.textureSize());
             const float baseline_y = cmd.p0.y + cmd.font_size; // top_left → baseline
             float pen_x = cmd.p0.x;
 
-            for (const char ch : cmd.text) {
-                const auto code = static_cast<unsigned char>(ch);
-                if (code >= g_overlay_atlas.glyphs.size()) {
-                    continue;
-                }
-                const OverlayGlyph& g = g_overlay_atlas.glyphs[code];
-                if (g.size_px.x > 0.0f && g.size_px.y > 0.0f) {
-                    const float x0 = pen_x + g.bearing_px.x * scale;
-                    const float y0 = baseline_y - g.bearing_px.y * scale;
-                    const float x1 = x0 + g.size_px.x * scale;
-                    const float y1 = y0 + g.size_px.y * scale;
+            g_overlay_atlas.forEachGlyph(cmd.text, [&](const OverlayFontAtlas::Glyph& g) {
+                if (!g.unplaced && g.size_px.x > 0 && g.size_px.y > 0) {
+                    const glm::vec2 size(g.size_px);
+                    const glm::vec2 pos(g.pos_px);
+                    const glm::vec2 top_left(pen_x + g.bearing_px.x * scale,
+                                             baseline_y - g.bearing_px.y * scale);
                     appendScreenOverlayTexturedRect(
-                        params, out, texture_id, {x0, y0}, {x1, y1},
-                        g.uv0, g.uv1, cmd.color_premul, cmd.clip);
+                        params, out, texture_id, top_left, top_left + size * scale,
+                        pos / side, (pos + size) / side, cmd.color_premul, cmd.clip);
                 }
                 pen_x += g.advance_px * scale;
-            }
+            });
         }
 
         void appendScreenOverlayCommandOverlays(VulkanViewportPassParams& params,
@@ -1173,6 +1084,7 @@ namespace lfs::vis::gui {
             }
             params.surface_hover = overlay->consumeSurfaceHover();
             const auto commands = overlay->consumeCommands();
+            const std::uintptr_t text_atlas_id = syncOverlayAtlas(commands);
             for (const auto& command : commands) {
                 switch (command.type) {
                 case lfs::rendering::OverlayCommandType::Line:
@@ -1192,7 +1104,7 @@ namespace lfs::vis::gui {
                         params.ui_shape_overlay_triangles, params, command, true);
                     break;
                 case lfs::rendering::OverlayCommandType::Text:
-                    appendTextOverlay(params, params.ui_textured_overlays, command);
+                    appendTextOverlay(params, params.ui_textured_overlays, command, text_atlas_id);
                     break;
                 case lfs::rendering::OverlayCommandType::Image:
                     appendScreenOverlayTexturedRect(
@@ -6445,9 +6357,17 @@ namespace lfs::vis::gui {
 
         const auto& t = theme();
         try {
-            const auto regular_path = lfs::vis::getAssetPath("fonts/" + t.fonts.regular_path);
+            // Same chain as the RmlUi panels, so both show the same characters.
+            std::vector fonts{lfs::vis::getAssetPath("fonts/" + t.fonts.regular_path)};
+            for (const char* const fallback : {"fonts/NotoSansJP-Regular.ttf", "fonts/NotoSansKR-Regular.ttf"}) {
+                try {
+                    fonts.push_back(lfs::vis::getAssetPath(fallback));
+                } catch (const std::exception& e) {
+                    LOG_WARN("Overlay font atlas: fallback font unavailable: {}", e.what());
+                }
+            }
             const float atlas_size_px = std::round(t.fonts.large_size * scale);
-            if (!buildOverlayFontAtlas(regular_path, atlas_size_px)) {
+            if (!g_overlay_atlas.load(fonts, atlas_size_px)) {
                 LOG_WARN("Overlay font atlas not built; selection/tool labels won't render");
             }
         } catch (const std::exception& e) {
@@ -7215,7 +7135,8 @@ namespace lfs::vis::gui {
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             rendering->getScreenOverlayRenderer()->setTextMeasureFn({});
         }
-        g_overlay_atlas = {};
+        g_overlay_atlas.unload();
+        g_overlay_atlas_texture = {};
         // The process-wide camera cache owns device-local atlas pages. Dataset
         // camera thumbnails can span several pages, so release all of them while
         // the Vulkan context and its allocator are still alive.
