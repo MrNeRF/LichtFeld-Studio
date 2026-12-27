@@ -113,6 +113,14 @@ namespace lfs::vis::input {
                       Action::VR_RECENTER);
             EXPECT_EQ(bindings.getActionForKey(ToolMode::VR, KEY_W, MODIFIER_NONE),
                       Action::CAMERA_MOVE_FORWARD);
+            EXPECT_EQ(bindings.getActionForKey(ToolMode::GLOBAL, KEY_E, MODIFIER_NONE),
+                      Action::CAMERA_MOVE_UP);
+            EXPECT_EQ(bindings.getActionForKey(ToolMode::GLOBAL, KEY_Q, MODIFIER_NONE),
+                      Action::CAMERA_MOVE_DOWN);
+            EXPECT_EQ(bindings.getActionForKey(ToolMode::CAPTURE, KEY_E, MODIFIER_NONE),
+                      Action::CAPTURE_MASK_ERASE);
+            EXPECT_EQ(bindings.getActionForKey(ToolMode::CAPTURE, KEY_Q, MODIFIER_NONE),
+                      Action::CAMERA_MOVE_DOWN);
             EXPECT_EQ(bindings.getActionForDrag(ToolMode::SELECTION, MouseButton::LEFT,
                                                 MODIFIER_NONE),
                       Action::SELECTION_REPLACE);

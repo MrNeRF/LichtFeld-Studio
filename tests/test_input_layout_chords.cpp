@@ -244,6 +244,7 @@ namespace lfs::vis {
         TEST_F(InputLayoutChordTest, AltGrModeRejectsAndCtrlRightAltCaptures) {
             auto& bindings = controller_.getBindings();
             const auto scale_before = bindings.getTriggerDescription(input::Action::TOOL_SCALE, input::ToolMode::GLOBAL);
+            const auto up_before = bindings.getTriggerDescription(input::Action::CAMERA_MOVE_UP, input::ToolMode::GLOBAL);
             const auto down_before = bindings.getTriggerDescription(input::Action::CAMERA_MOVE_DOWN, input::ToolMode::GLOBAL);
             const int mode = input::sdlModsToAppMods(SDL_KMOD_MODE);
             const int ctrl_right_alt = input::sdlModsToAppMods(static_cast<SDL_Keymod>(SDL_KMOD_RALT | SDL_KMOD_CTRL));
@@ -270,6 +271,7 @@ namespace lfs::vis {
             bindings.captureKey(input::KEY_E, input::KEY_E, ctrl_right_alt);
             EXPECT_FALSE(bindings.isCapturing());
             EXPECT_FALSE(bindings.takeAltGrCaptureRejection());
+            EXPECT_EQ(bindings.getTriggerDescription(input::Action::CAMERA_MOVE_UP, input::ToolMode::GLOBAL), up_before);
             EXPECT_EQ(bindings.getTriggerDescription(input::Action::CAMERA_MOVE_DOWN, input::ToolMode::GLOBAL), down_before);
             const auto captured = bindings.getTriggerForAction(input::Action::TOOL_SCALE, input::ToolMode::GLOBAL);
             ASSERT_TRUE(captured.has_value());

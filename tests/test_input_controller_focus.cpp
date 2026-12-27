@@ -1736,12 +1736,15 @@ namespace lfs::vis {
         key(input::KEY_RIGHT, input::ACTION_PRESS);
         key(input::KEY_R, input::ACTION_PRESS);
         key(input::KEY_W, input::ACTION_PRESS);
-        key(input::KEY_Q, input::ACTION_PRESS);
+        key(input::KEY_E, input::ACTION_PRESS);
         EXPECT_EQ(turns, (std::vector<int>{-1, 1}));
         EXPECT_EQ(recenters, 1);
         EXPECT_EQ(controller.vrMovement(), glm::vec3(0.0f, 1.0f, -1.0f));
         key(input::KEY_W, input::ACTION_RELEASE);
         EXPECT_EQ(controller.vrMovement(), glm::vec3(0.0f, 1.0f, 0.0f));
+        key(input::KEY_E, input::ACTION_RELEASE);
+        key(input::KEY_Q, input::ACTION_PRESS);
+        EXPECT_EQ(controller.vrMovement(), glm::vec3(0.0f, -1.0f, 0.0f));
         key(input::KEY_ESCAPE, input::ACTION_PRESS);
         EXPECT_EQ(active_requests, std::vector<bool>{false});
 

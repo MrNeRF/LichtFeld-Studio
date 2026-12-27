@@ -78,7 +78,7 @@ namespace lfs::vis::input {
             publishKeymapNotice(lfs::ErrorCode::InvalidArgument, std::move(message));
         }
 
-        constexpr int PROFILE_VERSION = 43; // Alignment pair cycling.
+        constexpr int PROFILE_VERSION = 44; // Swap Q (down) and E (up) camera movement defaults.
 
         [[nodiscard]] std::optional<Binding> parseStoredBinding(const nlohmann::json& value);
         [[nodiscard]] std::string triggerIdentity(const Binding& binding);
@@ -1207,39 +1207,73 @@ namespace lfs::vis::input {
                         stored_keys.insert(bindingKey(b));
                     stored_keys.insert(historical.malformed_default_keys.begin(),
                                        historical.malformed_default_keys.end());
+                    struct HistoricalTarget {
+                        int old_mode = 0;
+                        Action raw_action = Action::NONE;
+                        ToolMode mode = ToolMode::GLOBAL;
+                        Action action = Action::NONE;
+                    };
+                    const auto resolveHistoricalTarget = [&](const nlohmann::json& entry) -> HistoricalTarget {
+                        const int entry_mode = entry.value("mode", 0);
+                        const int entry_action = entry.value("action", 0);
+                        Action raw_action = static_cast<Action>(entry_action);
+                        if (const auto mapped = historical_actions.find(entry_action);
+                            mapped != historical_actions.end())
+                            raw_action = mapped->second;
+                        else if (const auto named = findActionBySymbol(entry.value("action_symbol", "")))
+                            raw_action = *named;
+                        else if (const auto named = findActionByDescription(entry.value("description", "")))
+                            raw_action = *named;
+                        Binding normalized{static_cast<ToolMode>(entry_mode), KeyTrigger{KEY_UNKNOWN},
+                                           raw_action, getActionName(raw_action)};
+                        normalized = normalizeLoadedBinding(std::move(normalized));
+                        return {entry_mode, raw_action, normalized.mode, normalized.action};
+                    };
+                    std::unordered_set<std::string> current_default_keys;
+                    current_default_keys.reserve(bindings_.size());
+                    for (const auto& def : bindings_)
+                        current_default_keys.insert(detail::bindingContentKey(def));
+                    std::set<std::pair<ToolMode, Action>> kept_historical_actions;
                     for (const auto& old : historical_bindings) {
-                        const int old_mode = old.value("mode", 0);
-                        const int old_action = old.value("action", 0);
+                        const auto target = resolveHistoricalTarget(old);
+                        if (stored_keys.contains(bindingKey(old)) ||
+                            stale_default_actions.contains({target.old_mode, static_cast<int>(target.raw_action)})) {
+                            kept_historical_actions.insert({target.mode, target.action});
+                        }
+                    }
+                    for (const auto& old : historical_bindings) {
                         if (stored_keys.contains(bindingKey(old)))
                             continue;
-                        Action action = static_cast<Action>(old_action);
-                        if (const auto mapped = historical_actions.find(old_action);
-                            mapped != historical_actions.end())
-                            action = mapped->second;
-                        else if (const auto named = findActionBySymbol(old.value("action_symbol", "")))
-                            action = *named;
-                        else if (const auto named = findActionByDescription(old.value("description", "")))
-                            action = *named;
-                        if (stale_default_actions.contains({old_mode, static_cast<int>(action)}))
+                        const auto target = resolveHistoricalTarget(old);
+                        if (stale_default_actions.contains({target.old_mode, static_cast<int>(target.raw_action)}))
                             continue;
-                        Binding normalized{static_cast<ToolMode>(old_mode), KeyTrigger{KEY_UNKNOWN},
-                                           action, getActionName(action)};
-                        normalized = normalizeLoadedBinding(std::move(normalized));
                         auto removed_identity = old;
-                        removed_identity["mode"] = static_cast<int>(normalized.mode);
-                        removed_identity["action"] = static_cast<int>(normalized.action);
-                        removed_keys.insert(bindingKey(std::move(removed_identity)));
-                        if (normalized.mode != ToolMode::GLOBAL &&
+                        removed_identity["mode"] = static_cast<int>(target.mode);
+                        removed_identity["action"] = static_cast<int>(target.action);
+                        const auto removed_key = bindingKey(std::move(removed_identity));
+                        removed_keys.insert(removed_key);
+                        // When a default trigger changed in a newer profile version and the
+                        // user removed or rebound every prior default for this (mode, action),
+                        // suppress the replacement default so custom bindings or explicit clears
+                        // are preserved without duplicating or restoring the action.
+                        if (!current_default_keys.contains(removed_key) &&
+                            !kept_historical_actions.contains({target.mode, target.action})) {
+                            for (const auto& def : bindings_) {
+                                if (def.mode == target.mode && def.action == target.action)
+                                    removed_keys.insert(detail::bindingContentKey(def));
+                            }
+                        }
+                        if (target.mode != ToolMode::GLOBAL &&
                             std::ranges::any_of(bindings_, [&](const Binding& def) {
                                 return def.mode == ToolMode::GLOBAL &&
-                                       def.action == normalized.action &&
+                                       def.action == target.action &&
                                        describe(def.action).inherits_from_global;
                             }) &&
                             !std::ranges::any_of(bindings_, [&](const Binding& def) {
-                                return def.mode == normalized.mode &&
-                                       def.action == normalized.action;
+                                return def.mode == target.mode &&
+                                       def.action == target.action;
                             }))
-                            disabled_bindings_.insert({normalized.mode, normalized.action});
+                            disabled_bindings_.insert({target.mode, target.action});
                     }
                 }
                 detail::applyRemovedBindingOverrides(bindings_, removed_keys);
@@ -2044,8 +2078,8 @@ namespace lfs::vis::input {
             {KeyTrigger{KEY_S, MODIFIER_NONE, true}, Action::CAMERA_MOVE_BACKWARD, "Backward"},
             {KeyTrigger{KEY_A, MODIFIER_NONE, true}, Action::CAMERA_MOVE_LEFT, "Left"},
             {KeyTrigger{KEY_D, MODIFIER_NONE, true}, Action::CAMERA_MOVE_RIGHT, "Right"},
-            {KeyTrigger{KEY_Q, MODIFIER_NONE, true}, Action::CAMERA_MOVE_UP, "Up"},
-            {KeyTrigger{KEY_E, MODIFIER_NONE, true}, Action::CAMERA_MOVE_DOWN, "Down"},
+            {KeyTrigger{KEY_E, MODIFIER_NONE, true}, Action::CAMERA_MOVE_UP, "Up"},
+            {KeyTrigger{KEY_Q, MODIFIER_NONE, true}, Action::CAMERA_MOVE_DOWN, "Down"},
             {KeyTrigger{KEY_H, MODIFIER_NONE}, Action::CAMERA_RESET_HOME, "Home"},
             {KeyTrigger{KEY_H, MODIFIER_SHIFT}, Action::CAMERA_SET_HOME, "Set home"},
             {KeyTrigger{KEY_H, MODIFIER_CTRL}, Action::CAMERA_RESTORE_HOME, "Reset home"},

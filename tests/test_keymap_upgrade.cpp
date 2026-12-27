@@ -618,5 +618,184 @@ namespace lfs::vis::input {
             EXPECT_EQ(loaded.getActionForDrag(ToolMode::SELECTION, MouseButton::MIDDLE, 0),
                       Action::CAMERA_ORBIT);
         }
+
+        TEST_F(KeymapTest, V43VerticalMovementUpgradeSwapsUnmodifiedDefaults) {
+            const auto path = fs::temp_directory_path() / "lfs_keymap_v43_qe_unmodified.json";
+            test::writeProfile(path, test::historicalSavedProfile("v43"));
+
+            InputBindings upgraded;
+            ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::CAMERA_MOVE_UP);
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+            EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+            EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::CAPTURE, KEY_E, 0), Action::CAPTURE_MASK_ERASE);
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::CAPTURE, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+
+            ASSERT_TRUE(upgraded.saveProfileToFile(path));
+            const auto saved = json::parse(std::ifstream(path));
+            EXPECT_EQ(saved.at("version"), test::currentProfileVersion());
+            EXPECT_TRUE(saved.at("overrides").at("bindings").empty());
+            EXPECT_TRUE(saved.at("overrides").at("removed").empty());
+
+            InputBindings reloaded;
+            ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+            EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::CAMERA_MOVE_UP);
+            EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+            fs::remove(path);
+        }
+
+        TEST_F(KeymapTest, V43VerticalMovementUpgradePreservesCustomRebindsAndManualSwap) {
+            const auto path = fs::temp_directory_path() / "lfs_keymap_v43_qe_custom.json";
+            const auto rebind_action = [](json& profile, const Action action, const int new_key) {
+                auto it = std::ranges::find_if(profile["bindings"], [&](const json& entry) {
+                    return entry.value("mode", -1) == static_cast<int>(ToolMode::GLOBAL) &&
+                           entry.value("action", -1) == static_cast<int>(action);
+                });
+                ASSERT_NE(it, profile["bindings"].end());
+                (*it)["key"] = new_key;
+            };
+            const auto remove_action = [](json& profile, const Action action) {
+                const auto erased = std::erase_if(profile["bindings"].get_ref<json::array_t&>(), [&](const json& entry) {
+                    return entry.value("mode", -1) == static_cast<int>(ToolMode::GLOBAL) &&
+                           entry.value("action", -1) == static_cast<int>(action);
+                });
+                ASSERT_EQ(erased, 1u);
+            };
+
+            // 1. Custom bindings for both UP (Space) and DOWN (C): preserve both, do not leave Q/E bound.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                remove_action(profile, Action::SEQUENCER_PLAY_PAUSE);
+                rebind_action(profile, Action::CAMERA_MOVE_UP, KEY_SPACE);
+                rebind_action(profile, Action::CAMERA_MOVE_DOWN, KEY_C);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_SPACE);
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_C);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_SPACE, 0), Action::CAMERA_MOVE_UP);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_C, 0), Action::CAMERA_MOVE_DOWN);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                InputBindings reloaded;
+                ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_SPACE);
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_C);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+            }
+
+            // 2. Only UP customized (F8), DOWN left at v43 default (E): UP keeps F8, DOWN upgrades to Q.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                rebind_action(profile, Action::CAMERA_MOVE_UP, KEY_F8);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_F8);
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_F8, 0), Action::CAMERA_MOVE_UP);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                InputBindings reloaded;
+                ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_F8);
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+            }
+
+            // 3. Only DOWN customized (F9), UP left at v43 default (Q): UP upgrades to E, DOWN keeps F9.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                rebind_action(profile, Action::CAMERA_MOVE_DOWN, KEY_F9);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_F9);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::CAMERA_MOVE_UP);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_F9, 0), Action::CAMERA_MOVE_DOWN);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                InputBindings reloaded;
+                ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_F9);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+            }
+
+            // 4. User had already manually swapped Q/E in v43 (E=UP, Q=DOWN): converges cleanly to v44 defaults.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                rebind_action(profile, Action::CAMERA_MOVE_UP, KEY_E);
+                rebind_action(profile, Action::CAMERA_MOVE_DOWN, KEY_Q);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::CAMERA_MOVE_UP);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                const auto saved = json::parse(std::ifstream(path));
+                EXPECT_TRUE(saved.at("overrides").at("bindings").empty());
+                EXPECT_TRUE(saved.at("overrides").at("removed").empty());
+            }
+
+            // 5. User explicitly cleared UP in v43 while keeping DOWN at default (E): UP stays unbound, DOWN upgrades to Q.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                remove_action(profile, Action::CAMERA_MOVE_UP);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_FALSE(upgraded.getTriggerForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::CAMERA_MOVE_DOWN);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                InputBindings reloaded;
+                ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+                EXPECT_FALSE(reloaded.getTriggerForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL));
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_Q);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_E, 0), Action::NONE);
+            }
+
+            // 6. User moved UP to E and DOWN to C in v43: keeps E=UP, C=DOWN, leaves Q unbound.
+            {
+                auto profile = test::historicalSavedProfile("v43");
+                rebind_action(profile, Action::CAMERA_MOVE_UP, KEY_E);
+                rebind_action(profile, Action::CAMERA_MOVE_DOWN, KEY_C);
+                test::writeProfile(path, profile);
+
+                InputBindings upgraded;
+                ASSERT_TRUE(upgraded.loadProfileFromFile(path));
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+                EXPECT_EQ(upgraded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_C);
+                EXPECT_EQ(upgraded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+
+                ASSERT_TRUE(upgraded.saveProfileToFile(path));
+                InputBindings reloaded;
+                ASSERT_TRUE(reloaded.loadProfileFromFile(path));
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_UP, ToolMode::GLOBAL), KEY_E);
+                EXPECT_EQ(reloaded.getKeyForAction(Action::CAMERA_MOVE_DOWN, ToolMode::GLOBAL), KEY_C);
+                EXPECT_EQ(reloaded.getActionForKey(ToolMode::GLOBAL, KEY_Q, 0), Action::NONE);
+            }
+
+            fs::remove(path);
+        }
     } // namespace
 } // namespace lfs::vis::input
