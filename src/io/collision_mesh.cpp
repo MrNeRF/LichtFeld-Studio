@@ -271,7 +271,19 @@ namespace lfs::io {
         // Chunks of cubes that can contain surface. Cube c joins cells c - 1 and c on every axis.
         std::vector<I3> surfaceChunks(const core::CollisionVolume& v, const std::stop_token& stop) {
             std::vector<uint64_t> keys;
+            // A memory budget: the list takes 8 bytes per chunk, and extraction another surface record for each.
+            constexpr size_t max_chunks = size_t(1) << 24;
             size_t compact_at = size_t(1) << 20;
+            const auto require = [&](size_t count) {
+                if (count > max_chunks)
+                    throw core::collisionError("collision.output_limit", "Collision mesh covers too many blocks; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
+            };
+            const auto compact = [&] {
+                std::ranges::sort(keys);
+                keys.erase(std::ranges::unique(keys).begin(), keys.end());
+                require(keys.size());
+                compact_at = std::max(compact_at, keys.size() * 2); // Do not sort again until it doubles.
+            };
             auto visit = [&](auto&& self, uint32_t index, I3 lo, int size) -> void {
                 const auto value = v.words[index];
                 const auto hi = glm::min(lo + size, v.dimensions);
@@ -284,6 +296,8 @@ namespace lfs::io {
                     return;
                 }
                 const auto first = lo / chunk_cells, last = hi / chunk_cells;
+                const auto span = glm::i64vec3(last - first) + int64_t(1), inner = glm::max(span - int64_t(2), int64_t(0));
+                require(size_t(span.x * span.y * span.z - inner.x * inner.y * inner.z)); // Before a large solid node lists them.
                 for (int z = first.z; z <= last.z; ++z)
                     for (int y = first.y; y <= last.y; ++y) {
                         // Chunks strictly inside a solid node have no surface.
@@ -291,15 +305,11 @@ namespace lfs::io {
                         for (int x = first.x; x <= last.x; x += shell ? 1 : std::max(1, last.x - first.x))
                             keys.push_back(uint64_t(z) << 42 | uint64_t(y) << 21 | uint64_t(x));
                     }
-                if (keys.size() > compact_at) {
-                    std::ranges::sort(keys);
-                    keys.erase(std::ranges::unique(keys).begin(), keys.end());
-                    compact_at = std::max(compact_at, keys.size() * 2); // Do not sort again until it doubles.
-                }
+                if (keys.size() > compact_at)
+                    compact();
             };
             visit(visit, 0, {}, v.edge);
-            std::ranges::sort(keys);
-            keys.erase(std::ranges::unique(keys).begin(), keys.end());
+            compact();
             std::vector<I3> chunks;
             chunks.reserve(keys.size());
             for (const auto key : keys)

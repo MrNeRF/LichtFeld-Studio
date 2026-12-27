@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Triángulos objetivo",
   "collision.triangles": "Triángulos",
   "collision.preview": "Vista previa en la escena",
+  "collision.preview_locked": "La vista previa anterior o algún elemento bajo ella está bloqueado. Desbloquéelo e inténtelo de nuevo.",
   "collision.mesh_settings_invalid": "La tolerancia y la pieza más pequeña deben ser finitas y no negativas. Valores (tolerancia; pieza más pequeña; triángulos objetivo):",
   "collision.pieces_empty": "Todas las piezas son más cortas que la pieza más pequeña. Reduce el valor e inténtalo de nuevo.",
   "collision.low_poly_obj": "Una malla low poly necesita una ruta .obj. Ruta de salida:",

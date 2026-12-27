@@ -4231,6 +4231,7 @@ namespace lfs::vis::op {
             }
         }
 
+        scene_.pruneNodeSelection();
         if (desired.selected_node_uuids) {
             restoreNodeSelection(scene_, *desired.selected_node_uuids);
         } else if (desired.selected_node_names) {

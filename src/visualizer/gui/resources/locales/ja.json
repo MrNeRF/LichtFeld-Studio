@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "目標三角形数",
   "collision.triangles": "三角形数",
   "collision.preview": "シーンでプレビュー",
+  "collision.preview_locked": "以前のプレビューまたはその下の項目がロックされています。ロックを解除して再試行してください。",
   "collision.mesh_settings_invalid": "許容誤差と最小パーツサイズは有限の0以上の値にしてください。値（許容誤差; 最小パーツサイズ; 目標三角形数）:",
   "collision.pieces_empty": "すべてのパーツが最小パーツサイズより短くなっています。値を小さくして再試行してください。",
   "collision.low_poly_obj": "ローポリメッシュには .obj のパスが必要です。出力パス:",

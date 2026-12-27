@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Ziel-Dreiecke",
   "collision.triangles": "Dreiecke",
   "collision.preview": "Vorschau in der Szene",
+  "collision.preview_locked": "Die vorherige Vorschau oder ein Element darunter ist gesperrt. Sperre aufheben und erneut versuchen.",
   "collision.mesh_settings_invalid": "Toleranz und kleinstes Teil müssen endlich und dürfen nicht negativ sein. Werte (Toleranz; kleinstes Teil; Ziel-Dreiecke):",
   "collision.pieces_empty": "Alle Teile sind kürzer als das kleinste Teil. Wert verringern und erneut versuchen.",
   "collision.low_poly_obj": "Ein Low-Poly-Netz benötigt einen .obj-Pfad. Ausgabepfad:",

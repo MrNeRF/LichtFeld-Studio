@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Docelowa liczba trójkątów",
   "collision.triangles": "Trójkąty",
   "collision.preview": "Podgląd w scenie",
+  "collision.preview_locked": "Poprzedni podgląd lub element pod nim jest zablokowany. Odblokuj go i spróbuj ponownie.",
   "collision.mesh_settings_invalid": "Tolerancja i najmniejszy fragment muszą być skończone i nieujemne. Wartości (tolerancja; najmniejszy fragment; docelowa liczba trójkątów):",
   "collision.pieces_empty": "Wszystkie fragmenty są krótsze niż najmniejszy fragment. Zmniejsz wartość i spróbuj ponownie.",
   "collision.low_poly_obj": "Siatka low poly wymaga ścieżki .obj. Ścieżka wyjściowa:",

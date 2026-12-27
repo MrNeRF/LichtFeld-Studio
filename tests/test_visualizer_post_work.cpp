@@ -26066,6 +26066,7 @@ namespace lfs::vis::gui {
     protected:
         std::unique_ptr<VisualizerImpl> viewer_;
         std::binary_semaphore release_{0}, dispatched_{0};
+        bool parked_ = false; // A worker waits, or will wait, on release_.
         int batches_ = 0;
         int exit_prompts_ = 0;
         void SetUp() override {
@@ -26095,7 +26096,8 @@ namespace lfs::vis::gui {
             return scene().getNodes() | std::views::filter([](const auto* node) { return node->type == NodeType::COLLISION; }) | std::ranges::to<std::vector>();
         }
         void finish() {
-            release_.release();
+            if (std::exchange(parked_, false))
+                release_.release();
             if (tasks().collision_worker_.valid())
                 tasks().collision_worker_.wait();
             tasks().pollCollision();
@@ -26117,6 +26119,7 @@ namespace lfs::vis::gui {
             for (const bool stale : {false, true}) {
                 SCOPED_TRACE(stale);
                 calls.clear();
+                parked_ = true;
                 tasks().launchCollision([this](std::stop_token, const ProgressCallback&) {
                     release_.acquire();
                     return true;
@@ -26144,6 +26147,7 @@ namespace lfs::vis::gui {
                 viewer_->getSceneManager()->selectNode(source);
                 tasks().collision_source_ = scene().collisionSourceIdentity(source);
                 tasks().collision_resolved_size_ = .25f;
+                parked_ = true;
                 tasks().launchCollision([this, edit](std::stop_token, const ProgressCallback&) {
                     release_.acquire();
                     if (edit == 8)
@@ -26312,19 +26316,7 @@ namespace lfs::vis::gui {
             auto& manager = *viewer_->getSceneManager();
             manager.selectNode(meshes().front()->id);
             // The first mesh cannot be added at all. With the second, a scene observer fails after the old preview is gone.
-            const auto fail = std::make_shared<bool>(false);
-            events::state::SceneChanged::when([this, first, fail](const auto&) {
-                if (*fail && !scene().getNodeByUuid(first)) {
-                    *fail = false;
-                    throw std::bad_alloc();
-                }
-            });
-            for (const bool late : {false, true}) {
-                SCOPED_TRACE(late);
-                *fail = late;
-                EXPECT_ANY_THROW(installPreview(uuid, late ? copyPreview() : nullptr));
-                EXPECT_FALSE(*fail);
-                *fail = false;
+            const auto expectKept = [&] {
                 ASSERT_EQ(meshes().size(), 1);
                 EXPECT_EQ(meshes().front()->uuid, first);
                 EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
@@ -26333,7 +26325,46 @@ namespace lfs::vis::gui {
                 EXPECT_EQ(manager.getSelectedNodeIds(), std::vector{meshes().front()->id});
                 EXPECT_EQ(tasks().collision_previews_.size(), 1);
                 EXPECT_EQ(op::undoHistory().undoCount(), steps + 1);
-            }
+            };
+            EXPECT_THROW(installPreview(uuid, nullptr), lfs::Exception);
+            expectKept();
+
+            // A locked preview is not replaced.
+            scene().getNodeByUuid(first)->locked.setQuiet(true);
+            EXPECT_THROW(tasks().startCollisionMeshPreview(uuid, {}), lfs::Exception);
+            EXPECT_THROW(installPreview(uuid, copyPreview()), lfs::Exception);
+            scene().getNodeByUuid(first)->locked.setQuiet(false);
+            expectKept();
+
+            // An observer that throws while the new mesh is added cancels the replacement.
+            enum class Fail { Never,
+                              WhileAdding,
+                              AfterRemoval };
+            const auto fail = std::make_shared<Fail>(Fail::Never);
+            events::state::SceneChanged::when([this, first, fail](const auto&) {
+                if (*fail != Fail::Never && (*fail == Fail::WhileAdding) == (scene().getNodeByUuid(first) != nullptr)) {
+                    *fail = Fail::Never;
+                    throw std::bad_alloc();
+                }
+            });
+            *fail = Fail::WhileAdding;
+            EXPECT_THROW(installPreview(uuid, copyPreview()), std::bad_alloc);
+            EXPECT_EQ(*fail, Fail::Never);
+            expectKept();
+
+            // Once the old preview is gone, the replacement is completed instead.
+            *fail = Fail::AfterRemoval;
+            EXPECT_NO_THROW(installPreview(uuid, copyPreview()));
+            EXPECT_EQ(*fail, Fail::Never);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
+            EXPECT_EQ(op::undoHistory().undoCount(), steps + 2);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->mesh->face_count(), faces);
         }
 
         void ReplacingMeshPreviewReleasesTheOldMesh() {
@@ -26356,15 +26387,44 @@ namespace lfs::vis::gui {
             draw();
             installPreview(uuid, copyPreview());
             EXPECT_FALSE(rendering->hasVulkanMeshItems());
-            EXPECT_TRUE(manager.getSelectedNodeIds().empty());
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
             ASSERT_EQ(meshes().size(), 1);
             EXPECT_NE(meshes().front()->uuid, first);
             EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
             draw();
+            manager.selectNode(meshes().front()->id);
             ASSERT_TRUE(op::undoHistory().undo().success);
             EXPECT_FALSE(rendering->hasVulkanMeshItems());
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
             ASSERT_EQ(meshes().size(), 1);
             EXPECT_EQ(meshes().front()->uuid, first);
+
+            // The same inside a group, with Undo and Redo.
+            const auto collider = scene().getNodeIdByUuid(uuid);
+            const auto group = scene().addGroup("Group");
+            ASSERT_TRUE(scene().reparent(collider, group));
+            ASSERT_TRUE(scene().reparent(meshes().front()->id, group));
+            const auto last = scene().addGroup("Last", group);
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last}));
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last, meshes().front()->id}));
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            EXPECT_EQ(meshes().front()->parent_id, NULL_NODE);
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last}));
+
+            // Another document starts without them.
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            ASSERT_TRUE(viewer_->clearScene());
+            EXPECT_TRUE(tasks().collision_previews_.empty());
+            EXPECT_FALSE(tasks().collision_mesh_.mesh);
         }
 
         void ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity() {
@@ -26413,6 +26473,7 @@ namespace lfs::vis::gui {
                 EXPECT_EQ(owned.means.size(0), 4);
                 EXPECT_EQ(owned.means.cpu().ptr<float>()[0], 1.f);
                 batches_ = 0;
+                parked_ = true;
                 tasks().launchCollision([this, owned = std::move(owned)](std::stop_token stop, const ProgressCallback& progress) {
                     (void)generateCollision(owned, {.01f, .1f, 0, false, false}, stop, [&](float value, const std::string& stage) {
                         if (stage == collisionStage("new_project.create", "Voxelizing collision") && ++batches_ == 2) {

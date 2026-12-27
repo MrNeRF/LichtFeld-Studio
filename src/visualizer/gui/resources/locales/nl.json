@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Doelaantal driehoeken",
   "collision.triangles": "Driehoeken",
   "collision.preview": "Voorbeeld in scène",
+  "collision.preview_locked": "De vorige voorvertoning of een onderdeel ervan is vergrendeld. Ontgrendel het en probeer het opnieuw.",
   "collision.mesh_settings_invalid": "Tolerantie en kleinste stuk moeten eindig en niet negatief zijn. Waarden (tolerantie; kleinste stuk; doelaantal driehoeken):",
   "collision.pieces_empty": "Alle stukken zijn korter dan het kleinste stuk. Verlaag de waarde en probeer het opnieuw.",
   "collision.low_poly_obj": "Een low-poly mesh heeft een .obj-pad nodig. Uitvoerpad:",

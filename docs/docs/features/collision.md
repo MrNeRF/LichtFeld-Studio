@@ -35,6 +35,7 @@ not follow later edits of the collider. Rendering > Mesh > Wireframe shows its t
   off gives fewer triangles, but thin parts can shrink or vanish.
 - **Smallest piece** drops separate pieces whose longest side is shorter. Scans often contain thousands of
   floating fragments, but small real objects can go with them, so it is off by default.
+  It also fills enclosed cavities shorter than this, which **Keep thin parts** would otherwise keep.
 - **Target triangles** keeps simplifying past the two rules above. The result can stay above the target
   when there are many pieces or holes.
 

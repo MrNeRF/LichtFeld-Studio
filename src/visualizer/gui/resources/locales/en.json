@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Target triangles",
   "collision.triangles": "Triangles",
   "collision.preview": "Preview in scene",
+  "collision.preview_locked": "The previous preview or something under it is locked. Unlock it and try again.",
   "collision.mesh_settings_invalid": "Tolerance and smallest piece must be finite and not negative. Values (tolerance; smallest piece; target triangles):",
   "collision.pieces_empty": "Every piece is shorter than the smallest piece size. Reduce it and try again.",
   "collision.low_poly_obj": "A low-poly mesh needs an .obj path. Output path:",

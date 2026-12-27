@@ -485,7 +485,7 @@ namespace lfs::vis {
             core::CollisionSettings collision_settings_;
             std::atomic<float> collision_resolved_size_{0};
             // The latest low-poly mesh, so that exporting a preview does not build it again. Holding the
-            // volume keeps its address from being reused. Only the viewer thread and the active worker use it.
+            // volume keeps its address from being reused. Only the viewer thread uses it.
             struct CollisionMeshCache {
                 std::shared_ptr<const core::CollisionVolume> volume;
                 core::CollisionMeshSettings settings;
@@ -495,6 +495,7 @@ namespace lfs::vis {
                 core::Uuid collider;
                 std::string name;
                 glm::mat4 transform{1}; // Used only if the collider is gone by the time the mesh is ready.
+                CollisionMeshCache built;
                 std::shared_ptr<core::MeshData> mesh;
             };
             CollisionMeshCache collision_mesh_;
@@ -503,6 +504,7 @@ namespace lfs::vis {
             std::unordered_map<core::Uuid, core::Uuid> collision_previews_;
             [[nodiscard]] std::shared_ptr<const io::CollisionMesh> cachedCollisionMesh(
                 const std::shared_ptr<const core::CollisionVolume>& volume, const core::CollisionMeshSettings& settings) const;
+            [[nodiscard]] std::vector<core::NodeId> replaceableCollisionPreviews(const core::Uuid& collider) const;
             void installCollisionPreview();
             void pollCollision();
             void launchCollision(std::function<bool(std::stop_token, const core::ProgressCallback&)> work);

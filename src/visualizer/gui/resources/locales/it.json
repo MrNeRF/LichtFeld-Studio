@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Triangoli desiderati",
   "collision.triangles": "Triangoli",
   "collision.preview": "Anteprima nella scena",
+  "collision.preview_locked": "L'anteprima precedente o un suo elemento è bloccato. Sbloccarlo e riprovare.",
   "collision.mesh_settings_invalid": "La tolleranza e il pezzo più piccolo devono essere finiti e non negativi. Valori (tolleranza; pezzo più piccolo; triangoli desiderati):",
   "collision.pieces_empty": "Tutti i pezzi sono più corti del pezzo più piccolo. Riduci il valore e riprova.",
   "collision.low_poly_obj": "Una mesh low poly richiede un percorso .obj. Percorso di uscita:",

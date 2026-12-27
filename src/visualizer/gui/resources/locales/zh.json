@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "目标三角形数",
   "collision.triangles": "三角形数",
   "collision.preview": "在场景中预览",
+  "collision.preview_locked": "之前的预览或其下的项目已锁定。请解锁后重试。",
   "collision.mesh_settings_invalid": "容差和最小碎片尺寸必须为有限的非负值。数值（容差; 最小碎片尺寸; 目标三角形数）：",
   "collision.pieces_empty": "所有部分都小于最小碎片尺寸。请减小该值后重试。",
   "collision.low_poly_obj": "低多边形网格需要 .obj 路径。输出路径：",

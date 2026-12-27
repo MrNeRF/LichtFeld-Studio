@@ -4174,6 +4174,7 @@
   "collision.target_triangles": "Triangles visés",
   "collision.triangles": "Triangles",
   "collision.preview": "Aperçu dans la scène",
+  "collision.preview_locked": "L'aperçu précédent ou un de ses éléments est verrouillé. Déverrouillez-le et réessayez.",
   "collision.mesh_settings_invalid": "La tolérance et le plus petit morceau doivent être finis et non négatifs. Valeurs (tolérance ; plus petit morceau ; triangles visés) :",
   "collision.pieces_empty": "Tous les morceaux sont plus courts que le plus petit morceau. Réduisez cette valeur et réessayez.",
   "collision.low_poly_obj": "Un maillage low poly nécessite un chemin .obj. Chemin de sortie :",

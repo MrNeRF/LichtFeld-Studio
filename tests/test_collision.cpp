@@ -970,6 +970,14 @@ namespace {
         for (const auto settings : {CollisionMeshSettings{.tolerance = -1}, {.tolerance = NAN}, {.min_piece = -1}, {.min_piece = INFINITY}, {.target_triangles = UINT64_MAX}})
             collision_test::expectError([&] { lfs::io::buildCollisionMesh(v, settings); }, "collision.mesh_settings_invalid");
     }
+    TEST(CollisionMesh, RejectsAHugeSolidBeforeListingItsBlocks) {
+        CollisionVolume v;
+        v.edge = 1 << 21;
+        v.dimensions = glm::ivec3(v.edge);
+        v.words = {1};
+        v.occupied_count = uint64_t(1) << 63;
+        collision_test::expectError([&] { lfs::io::buildCollisionMesh(v, {}); }, "collision.output_limit");
+    }
     TEST_F(CollisionExportTest, LowPolyObjFacesOutwardForAnyAffineTransform) {
         path = directory / "low.obj";
         glm::mat4 mirrored = glm::scale(glm::translate(glm::mat4(1), {-3, 2, 1}), {-2, 1, 1});
