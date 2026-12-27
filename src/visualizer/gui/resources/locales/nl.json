@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Tracking verloren — houd stil of keer terug naar een in kaart gebracht gebied",
     "hud_following": "Volgend: {label}",
     "loop_arc_hover": "Lus {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Bestandsbeheer-miniaturen",
+  "preferences.thumbnails.licht_enabled": "Miniaturen van .licht-projecten tonen in bestandsbeheer",
+  "preferences.thumbnails.licht_enabled_description": "Registreert de native miniatuurprovider zodat uw bestandsbeheer voorvertoningen uit .licht-projecten weergeeft.",
+  "preferences.thumbnails.status": "Status",
+  "preferences.thumbnails.location": "Provider",
+  "preferences.thumbnails.safe_mode_notice": "Wijzigingen aan de miniatuurprovider zijn niet beschikbaar in de veilige modus. Opgeslagen instellingen blijven ongewijzigd.",
+  "preferences.thumbnails.status_unsupported": "Niet ondersteund op dit platform",
+  "preferences.thumbnails.status_disabled": "Uitgeschakeld",
+  "preferences.thumbnails.status_pending": "Bijwerken…",
+  "preferences.thumbnails.status_enabled": "Actief",
+  "preferences.thumbnails.status_system_install_required": "Systeeminstallatie vereist",
+  "preferences.thumbnails.status_outdated": "Actief (update beschikbaar)",
+  "preferences.thumbnails.status_externally_managed": "Extern beheerd",
+  "preferences.thumbnails.status_failed": "Registratie mislukt",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME voert thumbnailers uit in een sandbox die uw persoonlijke map niet kan lezen. Voer deze opdracht eenmaal uit om de thumbnailer in /usr/local/bin te installeren en klik daarna op Vernieuwen:",
+  "preferences.thumbnails.outdated_hint": "Deze build bevat een nieuwere versie van lichtfeld-thumbnailer. Voer deze opdracht uit om /usr/local/bin/lichtfeld-thumbnailer bij te werken en klik daarna op Vernieuwen:",
+  "preferences.thumbnails.externally_managed_hint": "Een andere registratie buiten uw gebruikersinstellingen verwerkt momenteel miniaturen voor .licht-bestanden.",
+  "preferences.thumbnails.copy_command": "Opdracht kopiëren",
+  "preferences.thumbnails.refresh": "Vernieuwen"
 }

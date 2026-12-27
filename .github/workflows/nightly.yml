@@ -411,7 +411,131 @@ jobs:
 
           $packageName = "LichtFeld-Studio-windows-v$packageVersion.zip"
           cmake --install $env:BUILD_DIR --prefix dist
+          if ($LASTEXITCODE -ne 0) {
+            throw "cmake --install failed with exit code $LASTEXITCODE."
+          }
+
+          $installedThumbDll = Join-Path "dist" "LichtFeldThumbnail.dll"
+          if (-not (Test-Path -LiteralPath $installedThumbDll -PathType Leaf)) {
+            throw "Missing installed Windows thumbnail provider DLL at $installedThumbDll."
+          }
+          if (Test-Path -LiteralPath (Join-Path "dist" "bin\LichtFeldThumbnail.dll")) {
+            throw "Unexpected duplicate LichtFeldThumbnail.dll inside dist\bin."
+          }
+          $thumbDeps = (& cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /dependents `"$installedThumbDll`"") | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed for $installedThumbDll."
+          }
+          Write-Host $thumbDeps
+          $thumbSection = ''
+          $sawThumbDeps = $false
+          $sawThumbDelay = $false
+          $importedThumbDlls = [System.Collections.Generic.List[string]]::new()
+          $delayThumbDlls = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in ($thumbDeps -split '\r?\n')) {
+            $trimmed = $rawLine.Trim()
+            if ($trimmed -match '^Image has the following dependencies:$') {
+              $thumbSection = 'deps'
+              $sawThumbDeps = $true
+              continue
+            }
+            if ($trimmed -match '^Image has the following delay load dependencies:$') {
+              $thumbSection = 'delay'
+              $sawThumbDelay = $true
+              continue
+            }
+            if ($trimmed -match '^Summary$') {
+              break
+            }
+            if ($trimmed -match '^Image has the following\b') {
+              throw "Unexpected section in dumpbin /dependents: $trimmed"
+            }
+            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+              continue
+            }
+            if ($thumbSection -eq '') {
+              if ($trimmed -notmatch '^(Dump of file |File Type:\s+DLL$)') {
+                throw "Unexpected header line in dumpbin /dependents: $trimmed"
+              }
+              continue
+            }
+            if ($thumbSection -eq 'delay') {
+              $delayThumbDlls.Add($trimmed)
+            } elseif ($thumbSection -eq 'deps') {
+              if ($trimmed -notmatch '^[A-Za-z0-9._-]+\.dll$') {
+                throw "Unrecognized line in dumpbin /dependents: $trimmed"
+              }
+              $importedThumbDlls.Add($trimmed)
+            }
+          }
+          if ($sawThumbDelay -or $delayThumbDlls.Count -gt 0) {
+            throw "LichtFeldThumbnail.dll must not declare delay-loaded dependencies: $($delayThumbDlls -join ', ')"
+          }
+          if (-not $sawThumbDeps -or $importedThumbDlls.Count -eq 0) {
+            throw "Could not parse imported DLL list from dumpbin /dependents."
+          }
+          $allowedThumbDeps = '^(kernel32|ole32|gdi32|windowscodecs|advapi32|user32|oleaut32|shlwapi|shell32|bcrypt|rpcrt4|ntdll|combase|api-ms-win-core-[a-z0-9-]+)\.dll$'
+          foreach ($dep in $importedThumbDlls) {
+            if ($dep -notmatch "(?i)$allowedThumbDeps") {
+              throw "Unexpected non-system DLL dependency in LichtFeldThumbnail.dll: $dep"
+            }
+          }
+          $thumbExports = (& cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /exports `"$installedThumbDll`"") | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /exports failed for $installedThumbDll."
+          }
+          Write-Host $thumbExports
+          $thumbNumFunctions = $null
+          $thumbNumNames = $null
+          $inThumbExportTable = $false
+          $thumbExportedNames = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in ($thumbExports -split '\r?\n')) {
+            $trimmed = $rawLine.Trim()
+            if (-not $inThumbExportTable) {
+              if ($trimmed -match '^(\d+)\s+number of functions$') {
+                $thumbNumFunctions = [int]$Matches[1]
+              } elseif ($trimmed -match '^(\d+)\s+number of names$') {
+                $thumbNumNames = [int]$Matches[1]
+              } elseif ($trimmed -match '^ordinal\s+hint\s+RVA\s+name$') {
+                $inThumbExportTable = $true
+              }
+              continue
+            }
+            if ($trimmed -match '^Summary$') {
+              break
+            }
+            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+              continue
+            }
+            if ($trimmed -notmatch '^(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([A-Za-z0-9_@?$]+)(?:\s+=\s+[A-Za-z0-9_@?$.]+)?$') {
+              throw "Unrecognized export row in dumpbin /exports: $trimmed"
+            }
+            $thumbExportedNames.Add($Matches[4])
+          }
+          if (-not $inThumbExportTable) {
+            throw "Could not locate export table in dumpbin /exports output."
+          }
+          if ($thumbNumFunctions -ne 2 -or $thumbNumNames -ne 2) {
+            throw "LichtFeldThumbnail.dll export counts must be 2 functions / 2 names; got $thumbNumFunctions / $thumbNumNames."
+          }
+          $actualThumbExports = @($thumbExportedNames | Sort-Object)
+          $expectedThumbExports = @('DllCanUnloadNow', 'DllGetClassObject')
+          if ($actualThumbExports.Count -ne $expectedThumbExports.Count -or ($actualThumbExports -join ',') -cne ($expectedThumbExports -join ',')) {
+            throw "LichtFeldThumbnail.dll exports must be exactly {DllCanUnloadNow, DllGetClassObject}; got: $($actualThumbExports -join ', ')"
+          }
+
           Compress-Archive -Path dist\* -DestinationPath $packageName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $packageName).Path)
+          try {
+            $hasThumbEntry = $zip.Entries | Where-Object { $_.FullName -ieq 'LichtFeldThumbnail.dll' }
+            if (-not $hasThumbEntry) {
+              throw "Portable package $packageName does not contain LichtFeldThumbnail.dll at the archive root."
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
           "build_channel=$buildChannel" >> $env:GITHUB_OUTPUT
           "package_name=$packageName" >> $env:GITHUB_OUTPUT
           "package_version=$packageVersion" >> $env:GITHUB_OUTPUT

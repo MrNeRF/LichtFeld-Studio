@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Utracono śledzenie — utrzymaj stabilność lub wróć do zmapowanego obszaru",
     "hud_following": "Śledzenie: {label}",
     "loop_arc_hover": "Pętla {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Miniatury w menedżerze plików",
+  "preferences.thumbnails.licht_enabled": "Pokazuj miniatury projektów .licht w menedżerze plików",
+  "preferences.thumbnails.licht_enabled_description": "Rejestruje natywnego dostawcę miniatur, aby menedżer plików wyświetlał podglądy osadzone w projektach .licht.",
+  "preferences.thumbnails.status": "Status",
+  "preferences.thumbnails.location": "Dostawca",
+  "preferences.thumbnails.safe_mode_notice": "Zmiany dostawcy miniatur są niedostępne w trybie awaryjnym. Zapisane ustawienia pozostają bez zmian.",
+  "preferences.thumbnails.status_unsupported": "Nieobsługiwane na tej platformie",
+  "preferences.thumbnails.status_disabled": "Wyłączono",
+  "preferences.thumbnails.status_pending": "Aktualizowanie…",
+  "preferences.thumbnails.status_enabled": "Aktywny",
+  "preferences.thumbnails.status_system_install_required": "Wymagana instalacja systemowa",
+  "preferences.thumbnails.status_outdated": "Aktywny (dostępna aktualizacja)",
+  "preferences.thumbnails.status_externally_managed": "Zarządzane zewnętrznie",
+  "preferences.thumbnails.status_failed": "Rejestracja nie powiodła się",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME uruchamia generatory miniatur w piaskownicy bez dostępu do katalogu domowego. Uruchom to polecenie raz, aby zainstalować generator w /usr/local/bin, a następnie kliknij Odśwież:",
+  "preferences.thumbnails.outdated_hint": "Ta kompilacja zawiera nowszy plik binarny lichtfeld-thumbnailer. Uruchom to polecenie, aby zaktualizować /usr/local/bin/lichtfeld-thumbnailer, a następnie kliknij Odśwież:",
+  "preferences.thumbnails.externally_managed_hint": "Inna rejestracja poza ustawieniami użytkownika obsługuje obecnie miniatury dla plików .licht.",
+  "preferences.thumbnails.copy_command": "Kopiuj polecenie",
+  "preferences.thumbnails.refresh": "Odśwież"
 }

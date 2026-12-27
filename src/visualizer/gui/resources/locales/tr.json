@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Takip kayboldu — sabit tutun veya haritalanmış bir alana dönün",
     "hud_following": "İzlenen: {label}",
     "loop_arc_hover": "Döngü {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Dosya Yöneticisi Küçük Resimleri",
+  "preferences.thumbnails.licht_enabled": "Dosya yöneticisinde .licht proje küçük resimlerini göster",
+  "preferences.thumbnails.licht_enabled_description": "Masaüstü dosya yöneticinizin .licht projelerine gömülü önizlemeleri göstermesi için yerel küçük resim sağlayıcısını kaydeder.",
+  "preferences.thumbnails.status": "Durum",
+  "preferences.thumbnails.location": "Sağlayıcı",
+  "preferences.thumbnails.safe_mode_notice": "Güvenli Modda küçük resim sağlayıcısı değişiklikleri yapılamaz. Kayıtlı ayarlar değiştirilmez.",
+  "preferences.thumbnails.status_unsupported": "Bu platformda desteklenmiyor",
+  "preferences.thumbnails.status_disabled": "Devre dışı",
+  "preferences.thumbnails.status_pending": "Güncelleniyor…",
+  "preferences.thumbnails.status_enabled": "Etkin",
+  "preferences.thumbnails.status_system_install_required": "Sistem kurulumu gerekli",
+  "preferences.thumbnails.status_outdated": "Etkin (güncelleme mevcut)",
+  "preferences.thumbnails.status_externally_managed": "Harici olarak yönetiliyor",
+  "preferences.thumbnails.status_failed": "Kayıt başarısız",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME, dosya yöneticisi küçük resim oluşturucularını ev dizininizi okuyamayan bir korumalı alanda çalıştırır. Küçük resim oluşturucuyu /usr/local/bin dizinine kurmak için bu komutu bir kez çalıştırın ve ardından Yenile'ye tıklayın:",
+  "preferences.thumbnails.outdated_hint": "Bu derleme daha yeni bir lichtfeld-thumbnailer ikili dosyası içerir. /usr/local/bin/lichtfeld-thumbnailer dosyasını güncellemek için bu komutu çalıştırın ve ardından Yenile'ye tıklayın:",
+  "preferences.thumbnails.externally_managed_hint": "Kullanıcı ayarlarınızın dışındaki başka bir kayıt şu anda .licht dosyaları için küçük resimleri işliyor.",
+  "preferences.thumbnails.copy_command": "Komutu kopyala",
+  "preferences.thumbnails.refresh": "Yenile"
 }

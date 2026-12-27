@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Suivi perdu — restez stable ou revenez sur une zone cartographiée",
     "hud_following": "Suivi : {label}",
     "loop_arc_hover": "Boucle {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Miniatures du gestionnaire de fichiers",
+  "preferences.thumbnails.licht_enabled": "Afficher les miniatures des projets .licht dans le gestionnaire de fichiers",
+  "preferences.thumbnails.licht_enabled_description": "Enregistre le fournisseur natif de miniatures afin que votre gestionnaire de fichiers affiche les aperçus intégrés aux projets .licht.",
+  "preferences.thumbnails.status": "Statut",
+  "preferences.thumbnails.location": "Fournisseur",
+  "preferences.thumbnails.safe_mode_notice": "Les modifications du fournisseur de miniatures sont indisponibles en mode sans échec. Les paramètres enregistrés restent inchangés.",
+  "preferences.thumbnails.status_unsupported": "Non pris en charge sur cette plateforme",
+  "preferences.thumbnails.status_disabled": "Désactivé",
+  "preferences.thumbnails.status_pending": "Mise à jour…",
+  "preferences.thumbnails.status_enabled": "Actif",
+  "preferences.thumbnails.status_system_install_required": "Installation système requise",
+  "preferences.thumbnails.status_outdated": "Actif (mise à jour disponible)",
+  "preferences.thumbnails.status_externally_managed": "Géré en externe",
+  "preferences.thumbnails.status_failed": "Échec de l'enregistrement",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME exécute les générateurs de miniatures dans un bac à sable qui ne peut pas lire votre dossier personnel. Exécutez cette commande une fois pour installer le générateur dans /usr/local/bin, puis cliquez sur Actualiser :",
+  "preferences.thumbnails.outdated_hint": "Un binaire lichtfeld-thumbnailer plus récent est inclus dans cette version. Exécutez cette commande pour mettre à jour /usr/local/bin/lichtfeld-thumbnailer, puis cliquez sur Actualiser :",
+  "preferences.thumbnails.externally_managed_hint": "Un autre enregistrement en dehors de vos paramètres utilisateur gère actuellement les miniatures des fichiers .licht.",
+  "preferences.thumbnails.copy_command": "Copier la commande",
+  "preferences.thumbnails.refresh": "Actualiser"
 }

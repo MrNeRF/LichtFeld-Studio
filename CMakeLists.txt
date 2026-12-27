@@ -636,6 +636,7 @@ add_subdirectory(src/slam)       # Native camera tracking
 add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
 add_subdirectory(src/preprocessing) # CLI preprocessing and shared native model cache
+add_subdirectory(src/thumbnail)  # Native file manager thumbnailer (CPU-only)
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
 add_subdirectory(src/tcp)        # TCP event server (ZMQ responder + publisher)
 add_subdirectory(src/geometry)   # Geometry utilities
@@ -1189,6 +1190,50 @@ if(WIN32 AND _exe_is_multi_config)
     )
 endif()
 
+# Keep the native file manager thumbnailer built and placed beside LichtFeld-Studio
+# (getExecutableDir()) in both single-config and multi-config builds.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${RESOURCE_DIR}/linux"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/resources/linux/lichtfeld-studio.xml"
+            "${CMAKE_SOURCE_DIR}/resources/linux/lichtfeld-studio.thumbnailer"
+            "${RESOURCE_DIR}/linux/"
+        COMMENT "Copying Linux thumbnailer metadata"
+    )
+    if(TARGET lichtfeld-thumbnailer)
+        add_dependencies(${PROJECT_NAME} lichtfeld-thumbnailer)
+        if(_exe_is_multi_config)
+            set_target_properties(lichtfeld-thumbnailer PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY                "${CMAKE_BINARY_DIR}/$<CONFIG>"
+                RUNTIME_OUTPUT_DIRECTORY_DEBUG          "${CMAKE_BINARY_DIR}/Debug"
+                RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${CMAKE_BINARY_DIR}/Release"
+                RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/RelWithDebInfo"
+                RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${CMAKE_BINARY_DIR}/MinSizeRel"
+            )
+        else()
+            set_target_properties(lichtfeld-thumbnailer PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+            )
+        endif()
+    endif()
+elseif(WIN32 AND TARGET LichtFeldThumbnail)
+    add_dependencies(${PROJECT_NAME} LichtFeldThumbnail)
+    if(_exe_is_multi_config)
+        set_target_properties(LichtFeldThumbnail PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY                "${CMAKE_BINARY_DIR}/$<CONFIG>"
+            RUNTIME_OUTPUT_DIRECTORY_DEBUG          "${CMAKE_BINARY_DIR}/Debug"
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${CMAKE_BINARY_DIR}/Release"
+            RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/RelWithDebInfo"
+            RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${CMAKE_BINARY_DIR}/MinSizeRel"
+        )
+    else()
+        set_target_properties(LichtFeldThumbnail PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        )
+    endif()
+endif()
+
 # Platform-specific settings
 if(UNIX)
     if(BUILD_PORTABLE)
@@ -1364,14 +1409,26 @@ if(WIN32 AND BUILD_PORTABLE)
         message(FATAL_ERROR "Windows portable packages require CMAKE_INSTALL_BINDIR=bin")
     endif()
     install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION "." COMPONENT runtime)
+    if(TARGET LichtFeldThumbnail)
+        install(TARGETS LichtFeldThumbnail
+            RUNTIME DESTINATION "." COMPONENT runtime
+            ARCHIVE COMPONENT Development EXCLUDE_FROM_ALL)
+    endif()
 else()
     install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(WIN32 AND TARGET LichtFeldThumbnail)
+        install(TARGETS LichtFeldThumbnail
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            ARCHIVE COMPONENT Development EXCLUDE_FROM_ALL)
+    endif()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # File manager thumbnails for .licht projects
     set(_linux_desktop_dir "${CMAKE_SOURCE_DIR}/resources/linux")
-    install(PROGRAMS "${_linux_desktop_dir}/lichtfeld-thumbnailer"
-        DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(TARGET lichtfeld-thumbnailer)
+        install(TARGETS lichtfeld-thumbnailer
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
     install(FILES "${_linux_desktop_dir}/lichtfeld-studio.thumbnailer"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/thumbnailers)
     install(FILES "${_linux_desktop_dir}/lichtfeld-studio.xml"

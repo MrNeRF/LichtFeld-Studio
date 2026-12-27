@@ -32,6 +32,7 @@
 #include "gui/startup_overlay.hpp"
 #include "gui/ui_context.hpp"
 #include "gui/utils/drag_drop_native.hpp"
+#include "gui/utils/native_thumbnailer.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "visualizer/app_store.hpp"
@@ -536,6 +537,11 @@ namespace lfs::vis {
             // File association prompt (Windows only, one-shot)
             bool file_association_checked_ = false;
             void promptFileAssociation();
+
+            // Native file-manager thumbnailer controller (Windows & Linux, serialized worker)
+            std::unique_ptr<NativeThumbnailerController> native_thumbnailer_;
+            bool native_thumbnailer_started_ = false;
+            void syncNativeThumbnailerOnStartup();
 
             // RmlUI integration
             RmlUIManager rmlui_manager_;

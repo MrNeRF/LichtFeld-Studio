@@ -348,10 +348,14 @@ namespace lfs::vis {
             if (scale != values.end() && !scale->is_number() &&
                 !(scale->is_string() && scale->get<std::string>() == "auto"))
                 LOG_WARN("Invalid type for preference 'ui_scale'; using its default");
-            for (const char* key : {"project_manager", "mcp", "scene_upscaler_presets"}) {
+            for (const char* key : {"project_manager", "mcp", "scene_upscaler_presets", "thumbnails"}) {
                 const auto item = values.find(key);
                 if (item != values.end() && !item->is_null() && !item->is_object())
                     LOG_WARN("Invalid type for preference '{}'; using its default", key);
+            }
+            const auto thumbnails = values.find("thumbnails");
+            if (thumbnails != values.end() && thumbnails->is_object()) {
+                (void)field<bool>(*thumbnails, "licht_enabled", true);
             }
             const auto project_manager = values.find("project_manager");
             if (project_manager != values.end() && project_manager->is_object()) {
@@ -506,6 +510,59 @@ namespace lfs::vis {
                              backup_path, error.what());
                 }
                 warned = true;
+            }
+        }
+
+        lfs::Status saveValuesCheckedLocked() {
+            if (!paths || !writable) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::PermissionDenied,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = "User preferences are not writable.",
+                    .detail = "preferences storage is read-only or unavailable",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            try {
+                if (lfs::core::persisted_settings::field<std::uint64_t>(values, "schema_version", 1) <= 1)
+                    values["schema_version"] = 1;
+                auto merged = lfs::core::persisted_settings::mergeForWrite(
+                    paths->preferencesFile(), values, "schema_version", 1,
+                    nullptr, {}, paths->backupDir());
+                if (values.contains("floating_window_geometry"))
+                    merged["floating_window_geometry"] = values["floating_window_geometry"];
+                if (reset_project_manager_on_save) {
+                    auto saved_pm = merged.find("project_manager");
+                    if (saved_pm != merged.end() && saved_pm->is_object()) {
+                        eraseKnownProjectManagerFields(*saved_pm);
+                        if (saved_pm->empty())
+                            merged.erase("project_manager");
+                    }
+                }
+                for (auto previous = persisted_values.begin(); previous != persisted_values.end(); ++previous) {
+                    if (!values.contains(previous.key()))
+                        merged.erase(previous.key());
+                }
+                if (lfs::core::persisted_settings::field<std::uint64_t>(merged, "schema_version", 1) <= 1) {
+                    for (const char* legacy : {"working_directory", "asset_manager_directory"})
+                        if (!values.contains(legacy))
+                            merged.erase(legacy);
+                }
+                auto result = paths->writePreferencesAtomically(merged.dump(2) + '\n');
+                if (!result)
+                    return result;
+                values = std::move(merged);
+                persisted_values = values;
+                reset_project_manager_on_save = false;
+                return {};
+            } catch (const std::exception& error) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::DataLoss,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = "Unable to save user preferences.",
+                    .detail = error.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
             }
         }
 
@@ -1531,6 +1588,77 @@ namespace lfs::vis {
         return result;
     }
 
+    lfs::Status UserPreferences::setThumbnails(const ThumbnailPreferences& state) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        if (!impl_->paths || !impl_->writable) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::PermissionDenied,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = "Thumbnail preferences are not writable.",
+                .detail = "preferences storage is read-only or unavailable",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const json previous = impl_->values;
+        auto& thumbnails = impl_->values["thumbnails"];
+        if (!thumbnails.is_object())
+            thumbnails = json::object();
+        thumbnails["licht_enabled"] = state.licht_enabled;
+        auto status = impl_->saveValuesCheckedLocked();
+        if (!status)
+            impl_->values = previous;
+        return status;
+    }
+
+    ThumbnailPreferences UserPreferences::thumbnails() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        ThumbnailPreferences result;
+        const auto it = impl_->values.find("thumbnails");
+        if (it == impl_->values.end() || !it->is_object())
+            return result;
+        if (const auto enabled = it->find("licht_enabled");
+            enabled != it->end() && enabled->is_boolean())
+            result.licht_enabled = enabled->get<bool>();
+        return result;
+    }
+
+    lfs::Status UserPreferences::ensureThumbnailsPersisted() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        if (!impl_->paths || !impl_->writable) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::PermissionDenied,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = "Thumbnail preferences are not writable.",
+                .detail = "preferences storage is read-only or unavailable",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const auto it = impl_->values.find("thumbnails");
+        if (it != impl_->values.end() && it->is_object() &&
+            it->contains("licht_enabled") && (*it)["licht_enabled"].is_boolean()) {
+            return {};
+        }
+        const json previous = impl_->values;
+        auto& thumbnails = impl_->values["thumbnails"];
+        if (!thumbnails.is_object())
+            thumbnails = json::object();
+        if (!thumbnails.contains("licht_enabled") || !thumbnails["licht_enabled"].is_boolean())
+            thumbnails["licht_enabled"] = true;
+        auto status = impl_->saveValuesCheckedLocked();
+        if (!status)
+            impl_->values = previous;
+        return status;
+    }
+
+    bool UserPreferences::isWritable() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        return impl_->paths.has_value() && impl_->writable && !disabled();
+    }
+
     void UserPreferences::setSceneUpscaler(const std::string& backend_id,
                                            const std::string& preset_id) {
         const auto backend = sceneUpscalerBackendFromId(backend_id)
@@ -1631,6 +1759,14 @@ namespace lfs::vis {
     }
     void saveMcpPreferences(const McpPreferenceState& state) { UserPreferences::instance().setMcp(state); }
     McpPreferenceState loadMcpPreferences() { return UserPreferences::instance().mcp(); }
+    lfs::Status saveThumbnailPreferences(const ThumbnailPreferences& state) {
+        return UserPreferences::instance().setThumbnails(state);
+    }
+    ThumbnailPreferences loadThumbnailPreferences() { return UserPreferences::instance().thumbnails(); }
+    lfs::Status ensureThumbnailPreferencesPersisted() {
+        return UserPreferences::instance().ensureThumbnailsPersisted();
+    }
+    bool canPersistPreferences() { return UserPreferences::instance().isWritable(); }
     void saveSceneUpscalerPreference(const std::string& backend_id,
                                      const std::string& preset_id) {
         UserPreferences::instance().setSceneUpscaler(backend_id, preset_id);

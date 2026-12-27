@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "추적 손실 — 카메라를 안정시키거나 매핑된 영역으로 돌아가세요",
     "hud_following": "추적 중: {label}",
     "loop_arc_hover": "루프 {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "파일 관리자 썸네일",
+  "preferences.thumbnails.licht_enabled": "파일 관리자에서 .licht 프로젝트 썸네일 표시",
+  "preferences.thumbnails.licht_enabled_description": "데스크톱 파일 관리자가 .licht 프로젝트에 포함된 미리 보기를 표시하도록 네이티브 썸네일 공급자를 등록합니다.",
+  "preferences.thumbnails.status": "상태",
+  "preferences.thumbnails.location": "공급자",
+  "preferences.thumbnails.safe_mode_notice": "안전 모드에서는 썸네일 공급자 설정을 변경할 수 없습니다. 저장된 설정은 변경되지 않습니다.",
+  "preferences.thumbnails.status_unsupported": "이 플랫폼에서는 지원되지 않음",
+  "preferences.thumbnails.status_disabled": "비활성화됨",
+  "preferences.thumbnails.status_pending": "업데이트 중…",
+  "preferences.thumbnails.status_enabled": "활성",
+  "preferences.thumbnails.status_system_install_required": "시스템 설치 필요",
+  "preferences.thumbnails.status_outdated": "활성(업데이트 가능)",
+  "preferences.thumbnails.status_externally_managed": "외부에서 관리됨",
+  "preferences.thumbnails.status_failed": "등록 실패",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME은 홈 디렉터리를 읽을 수 없는 샌드박스 내에서 파일 관리자 썸네일 생성기를 실행합니다. 아래 명령을 한 번 실행하여 /usr/local/bin에 설치한 뒤 새로 고침을 클릭하세요:",
+  "preferences.thumbnails.outdated_hint": "이 빌드에 더 최신 버전의 lichtfeld-thumbnailer 바이너리가 포함되어 있습니다. 아래 명령을 실행하여 /usr/local/bin/lichtfeld-thumbnailer를 업데이트한 뒤 새로 고침을 클릭하세요:",
+  "preferences.thumbnails.externally_managed_hint": "현재 사용자 설정 외부의 다른 등록이 .licht 파일의 썸네일을 처리하고 있습니다.",
+  "preferences.thumbnails.copy_command": "명령 복사",
+  "preferences.thumbnails.refresh": "새로 고침"
 }

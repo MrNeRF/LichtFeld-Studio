@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "トラッキングを見失いました — 静止するか既知の領域へ戻ってください",
     "hud_following": "追従中: {label}",
     "loop_arc_hover": "ループ {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "ファイルマネージャーのサムネイル",
+  "preferences.thumbnails.licht_enabled": "ファイルマネージャーで .licht プロジェクトのサムネイルを表示",
+  "preferences.thumbnails.licht_enabled_description": "ネイティブのサムネイルプロバイダーを登録し、デスクトップのファイルマネージャーで .licht プロジェクトに埋め込まれたプレビューを表示します。",
+  "preferences.thumbnails.status": "状態",
+  "preferences.thumbnails.location": "プロバイダー",
+  "preferences.thumbnails.safe_mode_notice": "セーフモードではサムネイルプロバイダーの設定を変更できません。保存済みの設定は変更されません。",
+  "preferences.thumbnails.status_unsupported": "このプラットフォームでは未対応",
+  "preferences.thumbnails.status_disabled": "無効",
+  "preferences.thumbnails.status_pending": "更新中…",
+  "preferences.thumbnails.status_enabled": "有効",
+  "preferences.thumbnails.status_system_install_required": "システムインストールが必要",
+  "preferences.thumbnails.status_outdated": "有効（更新あり）",
+  "preferences.thumbnails.status_externally_managed": "外部で管理中",
+  "preferences.thumbnails.status_failed": "登録に失敗しました",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME はホームディレクトリを読み取れないサンドボックス内でサムネイル生成ツールを実行します。次のコマンドを一度実行して /usr/local/bin にインストールした後、「更新」をクリックしてください:",
+  "preferences.thumbnails.outdated_hint": "このビルドには新しい lichtfeld-thumbnailer バイナリが含まれています。次のコマンドで /usr/local/bin/lichtfeld-thumbnailer を更新した後、「更新」をクリックしてください:",
+  "preferences.thumbnails.externally_managed_hint": "現在、ユーザー設定外の別の登録が .licht ファイルのサムネイルを処理しています。",
+  "preferences.thumbnails.copy_command": "コマンドをコピー",
+  "preferences.thumbnails.refresh": "更新"
 }

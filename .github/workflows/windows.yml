@@ -260,6 +260,125 @@ jobs:
           cmake --build %BUILD_DIR% --target lichtfeld_image_codec_tests -j %NUMBER_OF_PROCESSORS%
           ctest --test-dir %BUILD_DIR% --output-on-failure --no-tests=error -R "^lichtfeld_image_codec_tests$"
 
+      - name: Build and run native thumbnailer tests
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmake --build %BUILD_DIR% --target LichtFeldThumbnail lichtfeld_thumbnail_tests -j %NUMBER_OF_PROCESSORS%
+          if errorlevel 1 exit /b 1
+          ctest --test-dir %BUILD_DIR% --output-on-failure --no-tests=error -R "^lichtfeld_thumbnail"
+
+      - name: Verify Windows thumbnail provider DLL contract
+        if: matrix.build_type == 'Release'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = Join-Path $env:BUILD_DIR 'LichtFeldThumbnail.dll'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw "LichtFeldThumbnail.dll was not built beside LichtFeld-Studio.exe at $dll"
+          }
+          $deps = (& cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /dependents `"$dll`"") | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /dependents failed for $dll"
+          }
+          Write-Host $deps
+          $section = ''
+          $sawDepsSection = $false
+          $sawDelaySection = $false
+          $importedDlls = [System.Collections.Generic.List[string]]::new()
+          $delayDlls = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in ($deps -split '\r?\n')) {
+            $trimmed = $rawLine.Trim()
+            if ($trimmed -match '^Image has the following dependencies:$') {
+              $section = 'deps'
+              $sawDepsSection = $true
+              continue
+            }
+            if ($trimmed -match '^Image has the following delay load dependencies:$') {
+              $section = 'delay'
+              $sawDelaySection = $true
+              continue
+            }
+            if ($trimmed -match '^Summary$') {
+              break
+            }
+            if ($trimmed -match '^Image has the following\b') {
+              throw "Unexpected section in dumpbin /dependents: $trimmed"
+            }
+            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+              continue
+            }
+            if ($section -eq '') {
+              if ($trimmed -notmatch '^(Dump of file |File Type:\s+DLL$)') {
+                throw "Unexpected header line in dumpbin /dependents: $trimmed"
+              }
+              continue
+            }
+            if ($section -eq 'delay') {
+              $delayDlls.Add($trimmed)
+            } elseif ($section -eq 'deps') {
+              if ($trimmed -notmatch '^[A-Za-z0-9._-]+\.dll$') {
+                throw "Unrecognized line in dumpbin /dependents: $trimmed"
+              }
+              $importedDlls.Add($trimmed)
+            }
+          }
+          if ($sawDelaySection -or $delayDlls.Count -gt 0) {
+            throw "LichtFeldThumbnail.dll must not declare delay-loaded dependencies: $($delayDlls -join ', ')"
+          }
+          if (-not $sawDepsSection -or $importedDlls.Count -eq 0) {
+            throw "Could not parse imported DLL list from dumpbin /dependents"
+          }
+          $allowed = '^(kernel32|ole32|gdi32|windowscodecs|advapi32|user32|oleaut32|shlwapi|shell32|bcrypt|rpcrt4|ntdll|combase|api-ms-win-core-[a-z0-9-]+)\.dll$'
+          foreach ($dep in $importedDlls) {
+            if ($dep -notmatch "(?i)$allowed") {
+              throw "Unexpected non-system DLL dependency in LichtFeldThumbnail.dll: $dep"
+            }
+          }
+          $exports = (& cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul && dumpbin /nologo /exports `"$dll`"") | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /exports failed for $dll"
+          }
+          Write-Host $exports
+          $numFunctions = $null
+          $numNames = $null
+          $inExportTable = $false
+          $exportedNames = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in ($exports -split '\r?\n')) {
+            $trimmed = $rawLine.Trim()
+            if (-not $inExportTable) {
+              if ($trimmed -match '^(\d+)\s+number of functions$') {
+                $numFunctions = [int]$Matches[1]
+              } elseif ($trimmed -match '^(\d+)\s+number of names$') {
+                $numNames = [int]$Matches[1]
+              } elseif ($trimmed -match '^ordinal\s+hint\s+RVA\s+name$') {
+                $inExportTable = $true
+              }
+              continue
+            }
+            if ($trimmed -match '^Summary$') {
+              break
+            }
+            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+              continue
+            }
+            if ($trimmed -notmatch '^(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([A-Za-z0-9_@?$]+)(?:\s+=\s+[A-Za-z0-9_@?$.]+)?$') {
+              throw "Unrecognized export row in dumpbin /exports: $trimmed"
+            }
+            $exportedNames.Add($Matches[4])
+          }
+          if (-not $inExportTable) {
+            throw "Could not locate export table in dumpbin /exports output"
+          }
+          if ($numFunctions -ne 2 -or $numNames -ne 2) {
+            throw "LichtFeldThumbnail.dll export counts must be 2 functions / 2 names; got $numFunctions / $numNames"
+          }
+          $actualExports = @($exportedNames | Sort-Object)
+          $expectedExports = @('DllCanUnloadNow', 'DllGetClassObject')
+          if ($actualExports.Count -ne $expectedExports.Count -or ($actualExports -join ',') -cne ($expectedExports -join ',')) {
+            throw "LichtFeldThumbnail.dll exports must be exactly {DllCanUnloadNow, DllGetClassObject}; got: $($actualExports -join ', ')"
+          }
+
       - name: Build and run CPU-only Unicode path tests
         shell: cmd
         env:

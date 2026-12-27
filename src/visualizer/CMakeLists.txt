@@ -222,6 +222,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         gui/utils/splat_export_request.cpp
         gui/utils/drag_drop_native.cpp
         gui/utils/file_association.cpp
+        gui/utils/native_thumbnailer.cpp
 
         # RmlUI integration
         gui/rmlui/rmlui_system_interface.cpp
@@ -515,6 +516,7 @@ endif()
 # Compile definitions
 target_compile_definitions(lfs_visualizer PRIVATE
         LFS_VIS_EXPORTS
+        LFS_STUDIO_VERSION="${PROJECT_VERSION}"
         LFS_VULKAN_VALIDATION_DEFAULT=$<BOOL:${LFS_ENABLE_VULKAN_VALIDATION}>
         PROJECT_ROOT_PATH="${PROJECT_SOURCE_DIR}"
         VISUALIZER_ASSET_PATH="${VISUALIZER_BUILD_RESOURCE_DIR}/assets"

@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Seguimiento perdido — mantén estable o vuelve a una zona mapeada",
     "hud_following": "Siguiendo: {label}",
     "loop_arc_hover": "Bucle {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Miniaturas del gestor de archivos",
+  "preferences.thumbnails.licht_enabled": "Mostrar miniaturas de proyectos .licht en el gestor de archivos",
+  "preferences.thumbnails.licht_enabled_description": "Registra el proveedor nativo de miniaturas para que el gestor de archivos muestre las vistas previas integradas en los proyectos .licht.",
+  "preferences.thumbnails.status": "Estado",
+  "preferences.thumbnails.location": "Proveedor",
+  "preferences.thumbnails.safe_mode_notice": "Los cambios del proveedor de miniaturas no están disponibles en modo seguro. La configuración guardada permanece sin cambios.",
+  "preferences.thumbnails.status_unsupported": "No compatible con esta plataforma",
+  "preferences.thumbnails.status_disabled": "Desactivado",
+  "preferences.thumbnails.status_pending": "Actualizando…",
+  "preferences.thumbnails.status_enabled": "Activo",
+  "preferences.thumbnails.status_system_install_required": "Requiere instalación del sistema",
+  "preferences.thumbnails.status_outdated": "Activo (actualización disponible)",
+  "preferences.thumbnails.status_externally_managed": "Gestionado externamente",
+  "preferences.thumbnails.status_failed": "Error de registro",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME ejecuta los generadores de miniaturas en un entorno aislado que no puede leer su carpeta personal. Ejecute este comando una vez para instalar el generador en /usr/local/bin y luego haga clic en Actualizar:",
+  "preferences.thumbnails.outdated_hint": "Esta compilación incluye un binario lichtfeld-thumbnailer más reciente. Ejecute este comando para actualizar /usr/local/bin/lichtfeld-thumbnailer y luego haga clic en Actualizar:",
+  "preferences.thumbnails.externally_managed_hint": "Otro registro fuera de la configuración del usuario gestiona actualmente las miniaturas de los archivos .licht.",
+  "preferences.thumbnails.copy_command": "Copiar comando",
+  "preferences.thumbnails.refresh": "Actualizar"
 }

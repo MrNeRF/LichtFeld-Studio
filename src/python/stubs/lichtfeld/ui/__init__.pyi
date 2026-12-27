@@ -3015,6 +3015,15 @@ def are_file_associations_registered() -> bool:
     Check if LichtFeld Studio is the default handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz, .licht (Windows only)
     """
 
+def get_thumbnailer_status() -> dict:
+    """Get native file-manager thumbnailer status"""
+
+def set_licht_thumbnails_enabled(enabled: bool) -> bool:
+    """Enable or disable native file-manager thumbnails for .licht project files"""
+
+def refresh_native_thumbnailer() -> bool:
+    """Re-check and refresh native file-manager thumbnailer registration"""
+
 def get_pivot_mode() -> int:
     """Get pivot mode (0=Origin, 1=Bounds)"""
 

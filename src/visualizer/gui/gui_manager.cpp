@@ -5774,6 +5774,8 @@ namespace lfs::vis::gui {
         global_context_menu_ = std::make_unique<GlobalContextMenu>(&rmlui_manager_);
         lfs::python::set_global_context_menu(global_context_menu_.get());
         video_widget_ = lfs::gui::createVideoWidget();
+        native_thumbnailer_ = std::make_unique<NativeThumbnailerController>();
+        setActiveNativeThumbnailerController(native_thumbnailer_.get());
 
         // Initialize window states
         applyDefaultWindowStates(window_states_);
@@ -5841,7 +5843,18 @@ namespace lfs::vis::gui {
 #endif
     }
 
+    void GuiManager::syncNativeThumbnailerOnStartup() {
+        if (native_thumbnailer_started_ || shouldDeferFileAssociationPrompt())
+            return;
+        native_thumbnailer_started_ = true;
+        if (native_thumbnailer_)
+            native_thumbnailer_->scheduleStartupSync();
+    }
+
     GuiManager::~GuiManager() {
+        setActiveNativeThumbnailerController(nullptr);
+        if (native_thumbnailer_)
+            native_thumbnailer_->shutdown();
         SDL_ShowCursor();
     }
 
@@ -7151,6 +7164,10 @@ namespace lfs::vis::gui {
         if (video_widget_)
             video_widget_->shutdown();
 
+        setActiveNativeThumbnailerController(nullptr);
+        if (native_thumbnailer_)
+            native_thumbnailer_->shutdown();
+
         rmlui_manager_.setPreviewMemoryProvider({});
         rmlui_manager_.setPreviewCameraUndistortResolver({});
         async_tasks_.shutdown();
@@ -8188,6 +8205,7 @@ namespace lfs::vis::gui {
         }
 
         promptFileAssociation();
+        syncNativeThumbnailerOnStartup();
 
         drag_drop_.pollEvents();
         drag_drop_hovering_ = drag_drop_.isDragHovering();

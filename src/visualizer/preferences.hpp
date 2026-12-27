@@ -27,6 +27,10 @@ namespace lfs::vis {
         bool request_logging = false;
     };
 
+    struct ThumbnailPreferences {
+        bool licht_enabled = true;
+    };
+
     struct VrPreferences {
         bool enabled = false;               // read at startup
         float resolution_scale = 0.7f;      // 0.25 .. 1.5 of the headset's recommended size
@@ -131,6 +135,11 @@ namespace lfs::vis {
         void setMcp(const McpPreferenceState& state);
         [[nodiscard]] McpPreferenceState mcp();
 
+        [[nodiscard]] lfs::Status setThumbnails(const ThumbnailPreferences& state);
+        [[nodiscard]] ThumbnailPreferences thumbnails();
+        [[nodiscard]] lfs::Status ensureThumbnailsPersisted();
+        [[nodiscard]] bool isWritable();
+
         void setSceneUpscaler(const std::string& backend_id, const std::string& preset_id);
         void clearSceneUpscaler();
         [[nodiscard]] std::string sceneUpscaler();
@@ -178,6 +187,10 @@ namespace lfs::vis {
     [[nodiscard]] LFS_VIS_API float loadViewportToolbarFreeYPreference();
     LFS_VIS_API void saveMcpPreferences(const McpPreferenceState& state);
     [[nodiscard]] LFS_VIS_API McpPreferenceState loadMcpPreferences();
+    [[nodiscard]] LFS_VIS_API lfs::Status saveThumbnailPreferences(const ThumbnailPreferences& state);
+    [[nodiscard]] LFS_VIS_API ThumbnailPreferences loadThumbnailPreferences();
+    [[nodiscard]] LFS_VIS_API lfs::Status ensureThumbnailPreferencesPersisted();
+    [[nodiscard]] LFS_VIS_API bool canPersistPreferences();
     LFS_VIS_API void saveSceneUpscalerPreference(const std::string& backend_id,
                                                  const std::string& preset_id);
     LFS_VIS_API void clearSceneUpscalerPreference();

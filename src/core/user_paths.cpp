@@ -304,6 +304,9 @@ namespace lfs::core {
                                                                     {"port", 45677},
                                                                     {"request_logging", false},
                                                                 }},
+                                                        {"thumbnails", {
+                                                                           {"licht_enabled", true},
+                                                                       }},
                                                     });
         }
 

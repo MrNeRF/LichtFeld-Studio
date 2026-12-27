@@ -26,6 +26,7 @@
 #include "gui/rml_menu_bar.hpp"
 #include "gui/utils/file_association.hpp"
 #include "gui/utils/native_file_dialog.hpp"
+#include "gui/utils/native_thumbnailer.hpp"
 #include "gui/vulkan_ui_texture.hpp"
 #include "input/input_controller.hpp"
 #include "internal/resource_paths.hpp"
@@ -6099,6 +6100,52 @@ namespace lfs::python {
                 return lfs::vis::gui::areFileAssociationsRegistered();
             },
             "Check if LichtFeld Studio is the default handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz, .licht (Windows only)");
+
+        m.def(
+            "get_thumbnailer_status",
+            []() {
+                lfs::vis::gui::NativeThumbnailerStatus status;
+                {
+                    nb::gil_scoped_release release;
+                    status = lfs::vis::gui::queryNativeThumbnailerStatus();
+                }
+                nb::dict out;
+                out["supported"] = status.supported;
+                out["safe_mode"] = status.safe_mode;
+                out["licht_enabled"] = status.licht_enabled;
+                out["installed"] = status.installed;
+                out["working"] = status.working;
+                out["pending"] = status.pending;
+                out["binary_available"] = status.binary_available;
+                out["system_installed"] = status.system_installed;
+                out["system_install_required"] = status.system_install_required;
+                out["outdated"] = status.outdated;
+                out["externally_managed"] = status.externally_managed;
+                out["state"] = std::string(lfs::vis::gui::nativeThumbnailerStateName(status.state));
+                out["status_key"] = status.status_key;
+                out["install_path"] = status.install_path;
+                out["admin_install_command"] = status.admin_install_command;
+                out["detail"] = status.detail;
+                return out;
+            },
+            "Get native file-manager thumbnailer status");
+
+        m.def(
+            "set_licht_thumbnails_enabled",
+            [](const bool enabled) -> bool {
+                nb::gil_scoped_release release;
+                return lfs::vis::gui::setLichtThumbnailsEnabled(enabled);
+            },
+            nb::arg("enabled"),
+            "Enable or disable native file-manager thumbnails for .licht project files");
+
+        m.def(
+            "refresh_native_thumbnailer",
+            []() -> bool {
+                nb::gil_scoped_release release;
+                return lfs::vis::gui::refreshNativeThumbnailer();
+            },
+            "Re-check and refresh native file-manager thumbnailer registration");
 
         m.def("get_pivot_mode", &get_pivot_mode, "Get pivot mode (0=Origin, 1=Bounds)");
 

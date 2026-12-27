@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Tracciamento perso — resta fermo o torna in un'area mappata",
     "hud_following": "Seguendo: {label}",
     "loop_arc_hover": "Loop {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "Miniature del gestore file",
+  "preferences.thumbnails.licht_enabled": "Mostra le miniature dei progetti .licht nel gestore file",
+  "preferences.thumbnails.licht_enabled_description": "Registra il provider nativo di miniature affinché il gestore file mostri le anteprime incorporate nei progetti .licht.",
+  "preferences.thumbnails.status": "Stato",
+  "preferences.thumbnails.location": "Provider",
+  "preferences.thumbnails.safe_mode_notice": "Le modifiche al provider di miniature non sono disponibili in modalità provvisoria. Le impostazioni salvate restano invariate.",
+  "preferences.thumbnails.status_unsupported": "Non supportato su questa piattaforma",
+  "preferences.thumbnails.status_disabled": "Disattivato",
+  "preferences.thumbnails.status_pending": "Aggiornamento…",
+  "preferences.thumbnails.status_enabled": "Attivo",
+  "preferences.thumbnails.status_system_install_required": "Installazione di sistema richiesta",
+  "preferences.thumbnails.status_outdated": "Attivo (aggiornamento disponibile)",
+  "preferences.thumbnails.status_externally_managed": "Gestito esternamente",
+  "preferences.thumbnails.status_failed": "Registrazione non riuscita",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME esegue i generatori di miniature in una sandbox che non può leggere la cartella home. Esegui questo comando una volta per installare il generatore in /usr/local/bin, poi fai clic su Aggiorna:",
+  "preferences.thumbnails.outdated_hint": "Questa build include un eseguibile lichtfeld-thumbnailer più recente. Esegui questo comando per aggiornare /usr/local/bin/lichtfeld-thumbnailer, poi fai clic su Aggiorna:",
+  "preferences.thumbnails.externally_managed_hint": "Un'altra registrazione al di fuori delle impostazioni utente gestisce attualmente le miniature dei file .licht.",
+  "preferences.thumbnails.copy_command": "Copia comando",
+  "preferences.thumbnails.refresh": "Aggiorna"
 }

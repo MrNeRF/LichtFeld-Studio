@@ -1,4 +1,4 @@
 [Thumbnailer Entry]
 TryExec=lichtfeld-thumbnailer
-Exec=lichtfeld-thumbnailer %i %o
+Exec=lichtfeld-thumbnailer %i %o %s
 MimeType=application/x-lichtfeld-project;

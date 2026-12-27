@@ -219,6 +219,48 @@ jobs:
           cmake --build build --target lichtfeld_tls_distrust_tests -j $(nproc)
           ctest --test-dir build --output-on-failure --no-tests=error -R '^lichtfeld_tls_distrust_tests$'
 
+      - name: Build and run native thumbnailer tests
+        run: |
+          cmake --build build --target lichtfeld-thumbnailer lichtfeld_thumbnail_tests lichtfeld_visualizer_tests -j $(nproc)
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^lichtfeld_thumbnail'
+          mkdir -p "$RUNNER_TEMP/cuda-driver-stub"
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/cuda-driver-stub/libcuda.so.1"
+          LD_LIBRARY_PATH="$RUNNER_TEMP/cuda-driver-stub${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^lichtfeld\.native_thumbnailer$'
+
+      - name: Verify Linux thumbnailer runtime independence
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/build/lichtfeld-thumbnailer"
+          test -x "$bin"
+          dynamic="$(readelf -d "$bin")"
+          printf '%s\n' "$dynamic"
+          if printf '%s\n' "$dynamic" | grep -Eq '\((RPATH|RUNPATH)\)'; then
+            echo "FAIL: lichtfeld-thumbnailer must not carry RPATH/RUNPATH entries" >&2
+            exit 1
+          fi
+          needed="$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')"
+          if [ -z "$needed" ]; then
+            echo "FAIL: could not parse DT_NEEDED entries from lichtfeld-thumbnailer" >&2
+            exit 1
+          fi
+          while IFS= read -r lib; do
+            case "$lib" in
+              libc.so.*|libstdc++.so.*|libm.so.*|libgcc_s.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*.so.*)
+                ;;
+              *)
+                echo "FAIL: unexpected shared library dependency in lichtfeld-thumbnailer: $lib" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$needed"
+          if printf '%s\n' "$dynamic" | grep -iEq 'vcpkg|cuda|liblfs|vulkan|sdl'; then
+            echo "FAIL: lichtfeld-thumbnailer references forbidden runtime dependencies" >&2
+            exit 1
+          fi
+          readelf --version-info "$bin"
+
       - name: Install Python test dependencies
         run: |
           build/vcpkg_installed/x64-linux/tools/python3/python3.12 -m ensurepip --user
@@ -233,10 +275,12 @@ jobs:
         run: |
           # github.workspace is the host path; Python runs in the job container.
           export LFS_TEST_BUILD_DIR="$PWD/build"
+          export LFS_THUMBNAILER_BIN="$PWD/build/lichtfeld-thumbnailer"
           mkdir -p "$RUNNER_TEMP/cuda-driver-stub"
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/cuda-driver-stub/libcuda.so.1"
           LD_LIBRARY_PATH="$RUNNER_TEMP/cuda-driver-stub${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             build/vcpkg_installed/x64-linux/tools/python3/python3.12 -m pytest tests/python -m 'not gpu and not slow and not integration' -q
+          build/vcpkg_installed/x64-linux/tools/python3/python3.12 -m pytest tests/python/test_licht_thumbnailer.py -q
 
   idle-e2e:
     name: GPU idle E2E (optional)

@@ -110,6 +110,7 @@ class PreferencesPanel(Panel):
         "project_manager",
         "project_folders",
         "gallery",
+        "thumbnails",
         "appearance",
         "scene_rendering",
         "navigation",
@@ -346,6 +347,22 @@ class PreferencesPanel(Panel):
         model.bind("auto_save_on_close",
                    lf.project_auto_save_on_close_enabled,
                    lf.project_set_auto_save_on_close)
+        model.bind_func("thumbnails_supported", self._thumbnails_supported)
+        model.bind_func("thumbnails_safe_mode", self._thumbnails_safe_mode)
+        model.bind_func("thumbnails_controls_disabled", self._thumbnails_controls_disabled)
+        model.bind("thumbnails_licht_enabled", self._thumbnails_licht_enabled, self._set_thumbnails_licht_enabled)
+        model.bind_func("thumbnails_status_text", self._thumbnails_status_text)
+        model.bind_func("thumbnails_install_path", self._thumbnails_install_path)
+        model.bind_func("thumbnails_has_install_path", lambda: bool(self._thumbnails_install_path()))
+        model.bind_func("thumbnails_externally_managed", self._thumbnails_externally_managed)
+        model.bind_func("thumbnails_has_admin_command", self._thumbnails_has_admin_command)
+        model.bind_func("thumbnails_admin_hint", self._thumbnails_admin_hint)
+        model.bind("thumbnails_admin_command", self._thumbnails_admin_command, lambda _value: None)
+        model.bind_func("thumbnails_has_error", self._thumbnails_has_error)
+        model.bind_func("thumbnails_error", self._thumbnails_error)
+        model.bind_func("thumbnails_refresh_disabled", self._thumbnails_controls_disabled)
+        model.bind_event("refresh_thumbnails", self._on_refresh_thumbnails)
+        model.bind_event("copy_thumbnails_admin_command", self._on_copy_thumbnails_admin_command)
         model.bind_event("open_default_app_settings", self._open_default_app_settings)
         model.bind("mcp_request_logging", lambda: self._mcp_request_logging, self._set_mcp_request_logging)
         model.bind_func("mcp_safe_mode", lambda: self._mcp_safe_mode)
@@ -535,6 +552,7 @@ class PreferencesPanel(Panel):
             lf.ui.remember_camera_navigation(),
             lf.ui.remember_camera_view_snap(),
             self._mcp_status_signature(),
+            self._thumbnailer_status_signature(),
             tuple(vignette_value(name) for name in ("enabled", "intensity", "radius", "softness")),
             tuple(lf.ui.get_vr_preferences().values()),
             lf.ui.get_vr_state()["status"],
@@ -1573,6 +1591,138 @@ class PreferencesPanel(Panel):
             return value.strip().lower() in {"1", "true", "yes", "on"}
         return bool(value)
 
+    @staticmethod
+    def _thumbnailer_status():
+        getter = getattr(lf.ui, "get_thumbnailer_status", None)
+        if not callable(getter):
+            return {
+                "supported": False,
+                "safe_mode": False,
+                "licht_enabled": True,
+                "installed": False,
+                "working": False,
+                "pending": False,
+                "binary_available": False,
+                "system_installed": False,
+                "system_install_required": False,
+                "outdated": False,
+                "externally_managed": False,
+                "state": "unsupported",
+                "status_key": "preferences.thumbnails.status_unsupported",
+                "install_path": "",
+                "admin_install_command": "",
+                "detail": "",
+            }
+        return dict(getter())
+
+    def _thumbnailer_status_signature(self):
+        status = self._thumbnailer_status()
+        return (
+            bool(status.get("supported", False)),
+            bool(status.get("safe_mode", False)),
+            bool(status.get("licht_enabled", True)),
+            bool(status.get("pending", False)),
+            bool(status.get("system_install_required", False)),
+            bool(status.get("outdated", False)),
+            bool(status.get("externally_managed", False)),
+            str(status.get("state", "")),
+            str(status.get("status_key", "")),
+            str(status.get("install_path", "")),
+            str(status.get("admin_install_command", "")),
+            str(status.get("detail", "")),
+        )
+
+    def _thumbnails_supported(self):
+        return bool(self._thumbnailer_status().get("supported", False))
+
+    def _thumbnails_safe_mode(self):
+        return bool(self._thumbnailer_status().get("safe_mode", False)) or self._mcp_safe_mode
+
+    def _thumbnails_controls_disabled(self):
+        status = self._thumbnailer_status()
+        return self._thumbnails_safe_mode() or bool(status.get("pending", False))
+
+    def _thumbnails_licht_enabled(self):
+        return bool(self._thumbnailer_status().get("licht_enabled", True))
+
+    def _set_thumbnails_licht_enabled(self, value):
+        if self._thumbnails_safe_mode():
+            return
+        setter = getattr(lf.ui, "set_licht_thumbnails_enabled", None)
+        if callable(setter):
+            setter(self._coerce_bool(value))
+        self._dirty_thumbnails()
+
+    def _thumbnails_status_text(self):
+        status = self._thumbnailer_status()
+        key = str(status.get("status_key", "") or "preferences.thumbnails.status_unsupported")
+        return lf.ui.tr(key)
+
+    def _thumbnails_install_path(self):
+        return str(self._thumbnailer_status().get("install_path", "") or "")
+
+    def _thumbnails_externally_managed(self):
+        return bool(self._thumbnailer_status().get("externally_managed", False))
+
+    def _thumbnails_admin_command(self):
+        return str(self._thumbnailer_status().get("admin_install_command", "") or "")
+
+    def _thumbnails_has_admin_command(self):
+        status = self._thumbnailer_status()
+        return bool(status.get("admin_install_command", "")) and (
+            bool(status.get("system_install_required", False))
+            or bool(status.get("outdated", False))
+        )
+
+    def _thumbnails_admin_hint(self):
+        status = self._thumbnailer_status()
+        if bool(status.get("outdated", False)):
+            return lf.ui.tr("preferences.thumbnails.outdated_hint")
+        return lf.ui.tr("preferences.thumbnails.gnome_sandbox_hint")
+
+    def _thumbnails_has_error(self):
+        status = self._thumbnailer_status()
+        return str(status.get("state", "")) == "failed" and bool(status.get("detail", ""))
+
+    def _thumbnails_error(self):
+        return str(self._thumbnailer_status().get("detail", "") or "")
+
+    def _on_refresh_thumbnails(self, _handle, _event, _args):
+        if self._thumbnails_controls_disabled():
+            return
+        refresher = getattr(lf.ui, "refresh_native_thumbnailer", None)
+        if callable(refresher):
+            refresher()
+        self._dirty_thumbnails()
+
+    def _on_copy_thumbnails_admin_command(self, _handle, _event, _args):
+        command = self._thumbnails_admin_command()
+        if command:
+            setter = getattr(lf.ui, "set_clipboard_text", None)
+            if callable(setter):
+                setter(command)
+
+    def _dirty_thumbnails(self):
+        if not self._handle:
+            return
+        for name in (
+            "thumbnails_supported",
+            "thumbnails_safe_mode",
+            "thumbnails_controls_disabled",
+            "thumbnails_licht_enabled",
+            "thumbnails_status_text",
+            "thumbnails_install_path",
+            "thumbnails_has_install_path",
+            "thumbnails_externally_managed",
+            "thumbnails_has_admin_command",
+            "thumbnails_admin_hint",
+            "thumbnails_admin_command",
+            "thumbnails_has_error",
+            "thumbnails_error",
+            "thumbnails_refresh_disabled",
+        ):
+            self._handle.dirty(name)
+
     def _file_association_status_rows(self):
         getter = getattr(lf, "file_associations_status", None)
         if not callable(getter):
@@ -1967,6 +2117,10 @@ class PreferencesPanel(Panel):
             setter = getattr(lf.ui, "set_embed_dataset_by_default", None)
             if setter:
                 setter(False)
+            if not self._thumbnails_safe_mode():
+                thumb_setter = getattr(lf.ui, "set_licht_thumbnails_enabled", None)
+                if callable(thumb_setter):
+                    thumb_setter(True)
             reset_project_manager_preferences()
             self._notify_project_manager_preferences_changed()
             self._read_project_location()
@@ -2067,6 +2221,7 @@ class PreferencesPanel(Panel):
             for key in ("format", "sh_degree", "up_axis"):
                 self._handle.dirty("splat_drag_" + key)
             self._dirty_mcp()
+            self._dirty_thumbnails()
             self._dirty_project_location()
             self._handle.dirty("embed_dataset_by_default")
             self._handle.dirty("auto_save_on_close")

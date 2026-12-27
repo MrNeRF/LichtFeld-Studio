@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "Tracking lost — hold steady or revisit mapped area",
     "hud_following": "Following: {label}",
     "loop_arc_hover": "Loop {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "File Manager Thumbnails",
+  "preferences.thumbnails.licht_enabled": "Show .licht project thumbnails in file manager",
+  "preferences.thumbnails.licht_enabled_description": "Register the native thumbnail provider so your desktop file manager displays previews embedded in .licht projects.",
+  "preferences.thumbnails.status": "Status",
+  "preferences.thumbnails.location": "Provider",
+  "preferences.thumbnails.safe_mode_notice": "Thumbnail provider changes are unavailable in Safe Mode. Saved settings are unchanged.",
+  "preferences.thumbnails.status_unsupported": "Not supported on this platform",
+  "preferences.thumbnails.status_disabled": "Disabled",
+  "preferences.thumbnails.status_pending": "Updating…",
+  "preferences.thumbnails.status_enabled": "Active",
+  "preferences.thumbnails.status_system_install_required": "System installation required",
+  "preferences.thumbnails.status_outdated": "Active (update available)",
+  "preferences.thumbnails.status_externally_managed": "Managed externally",
+  "preferences.thumbnails.status_failed": "Registration failed",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME runs file manager thumbnailers inside a sandbox that cannot read your home directory. Run this command once to install the thumbnailer into /usr/local/bin, then click Refresh:",
+  "preferences.thumbnails.outdated_hint": "A newer lichtfeld-thumbnailer binary is bundled with this build. Run this command to update /usr/local/bin/lichtfeld-thumbnailer, then click Refresh:",
+  "preferences.thumbnails.externally_managed_hint": "Another registration outside your user settings is currently handling thumbnails for .licht files.",
+  "preferences.thumbnails.copy_command": "Copy command",
+  "preferences.thumbnails.refresh": "Refresh"
 }

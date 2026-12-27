@@ -75,6 +75,26 @@ def preferences_panel_module(monkeypatch, tmp_path):
         },
         set_mcp_calls=[],
         clipboard_text="",
+        thumbnailer_status={
+            "supported": True,
+            "safe_mode": False,
+            "licht_enabled": True,
+            "installed": True,
+            "working": True,
+            "pending": False,
+            "binary_available": True,
+            "system_installed": False,
+            "system_install_required": False,
+            "outdated": False,
+            "externally_managed": False,
+            "state": "enabled",
+            "status_key": "preferences.thumbnails.status_enabled",
+            "install_path": "/home/tester/.local/bin/lichtfeld-thumbnailer",
+            "admin_install_command": "",
+            "detail": "",
+        },
+        set_licht_thumbnails_calls=[],
+        refresh_thumbnailer_calls=[],
         file_associations=[],
         file_association_set_calls=[],
         panel_enabled_calls=[],
@@ -126,6 +146,22 @@ def preferences_panel_module(monkeypatch, tmp_path):
         state.set_mcp_calls.append(config)
         state.mcp_preferences = dict(config)
         state.mcp_status.update(config)
+        return True
+
+    def set_licht_thumbnails_enabled(enabled):
+        enabled = bool(enabled)
+        state.set_licht_thumbnails_calls.append(enabled)
+        state.thumbnailer_status["licht_enabled"] = enabled
+        state.thumbnailer_status["state"] = "enabled" if enabled else "disabled"
+        state.thumbnailer_status["status_key"] = (
+            "preferences.thumbnails.status_enabled"
+            if enabled
+            else "preferences.thumbnails.status_disabled"
+        )
+        return True
+
+    def refresh_native_thumbnailer():
+        state.refresh_thumbnailer_calls.append(True)
         return True
 
     def take_preferences_section_request():
@@ -184,6 +220,9 @@ def preferences_panel_module(monkeypatch, tmp_path):
         set_clipboard_text=lambda text: setattr(state, "clipboard_text", text),
         set_mcp_preferences=set_mcp_preferences,
         get_mcp_status=lambda: dict(state.mcp_status),
+        get_thumbnailer_status=lambda: dict(state.thumbnailer_status),
+        set_licht_thumbnails_enabled=set_licht_thumbnails_enabled,
+        refresh_native_thumbnailer=refresh_native_thumbnailer,
         get_vr_preferences=lambda: dict(state.vr_preferences),
         set_vr_preferences=lambda *values, persist=True: (
             state.vr_preferences.update(zip(state.vr_preferences, values)),
@@ -2168,3 +2207,81 @@ def test_model_preferences_unchanged_poll_preserves_rows_and_focus(preferences_p
     section.sync(force=True)
     assert len(updates) == 1
     assert dirty == changes
+
+
+def test_thumbnails_section_toggle_refresh_and_safe_mode(preferences_panel_module):
+    module, state = preferences_panel_module
+    panel = module.PreferencesPanel()
+    dirty = []
+    panel._handle = SimpleNamespace(dirty=dirty.append, update_record_list=lambda *_: None)
+
+    assert "thumbnails" in panel.EXPANDABLE_SECTIONS
+    assert panel._thumbnails_supported() is True
+    assert panel._thumbnails_licht_enabled() is True
+    assert panel._thumbnails_status_text() == "preferences.thumbnails.status_enabled"
+    assert panel._thumbnails_install_path() == "/home/tester/.local/bin/lichtfeld-thumbnailer"
+
+    panel._set_thumbnails_licht_enabled(False)
+    assert state.set_licht_thumbnails_calls == [False]
+    assert panel._thumbnails_licht_enabled() is False
+    assert "thumbnails_licht_enabled" in dirty
+
+    panel._on_refresh_thumbnails(None, None, None)
+    assert state.refresh_thumbnailer_calls == [True]
+
+    # Safe mode must block toggle and refresh mutations.
+    state.thumbnailer_status["safe_mode"] = True
+    panel._set_thumbnails_licht_enabled(True)
+    panel._on_refresh_thumbnails(None, None, None)
+    assert state.set_licht_thumbnails_calls == [False]
+    assert state.refresh_thumbnailer_calls == [True]
+
+
+def test_thumbnails_gnome_sandbox_outdated_and_copy_command(preferences_panel_module):
+    module, state = preferences_panel_module
+    panel = module.PreferencesPanel()
+
+    state.thumbnailer_status.update(
+        state="system_install_required",
+        status_key="preferences.thumbnails.status_system_install_required",
+        system_install_required=True,
+        outdated=False,
+        admin_install_command="sudo install -Dm755 '/opt/lfs/lichtfeld-thumbnailer' /usr/local/bin/lichtfeld-thumbnailer",
+    )
+    assert panel._thumbnails_has_admin_command() is True
+    assert panel._thumbnails_admin_hint() == "preferences.thumbnails.gnome_sandbox_hint"
+    panel._on_copy_thumbnails_admin_command(None, None, None)
+    assert state.clipboard_text == state.thumbnailer_status["admin_install_command"]
+
+    state.thumbnailer_status.update(
+        state="outdated",
+        status_key="preferences.thumbnails.status_outdated",
+        system_install_required=False,
+        outdated=True,
+    )
+    assert panel._thumbnails_has_admin_command() is True
+    assert panel._thumbnails_admin_hint() == "preferences.thumbnails.outdated_hint"
+
+    state.thumbnailer_status.update(
+        state="failed",
+        status_key="preferences.thumbnails.status_failed",
+        system_install_required=False,
+        outdated=False,
+        detail="update-mime-database not found",
+    )
+    assert panel._thumbnails_has_error() is True
+    assert panel._thumbnails_error() == "update-mime-database not found"
+
+
+def test_general_reset_reenables_licht_thumbnails_unless_safe_mode(preferences_panel_module):
+    module, state = preferences_panel_module
+    panel = module.PreferencesPanel()
+
+    panel._set_thumbnails_licht_enabled(False)
+    assert state.set_licht_thumbnails_calls == [False]
+    panel._reset_section("general")
+    assert state.set_licht_thumbnails_calls == [False, True]
+
+    state.thumbnailer_status["safe_mode"] = True
+    panel._reset_section("general")
+    assert state.set_licht_thumbnails_calls == [False, True]

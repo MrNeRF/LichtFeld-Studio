@@ -153,8 +153,26 @@ committed data. If the newest head is not valid, use the other one.
 The preview range holds a complete PNG file. The container does not check the
 image, so check its header, dimensions, and chunks before decoding it.
 
-[`lichtfeld-thumbnailer`](../resources/linux/lichtfeld-thumbnailer) is a small
-reader that follows these rules.
+The native C++ thumbnailer in [`src/thumbnail/`](../src/thumbnail/) implements
+these rules across platforms:
+
+- Shared core ([`src/thumbnail/core/`](../src/thumbnail/core/)) validates the
+  superblock and both head slots (rejecting conflicting equal-sequence heads,
+  returning no preview when the newest valid head has no preview, and failing
+  without falling back when the selected head's PNG is invalid), checks IEEE
+  CRC32 on every PNG chunk, strips ancillary metadata, and enforces the
+  admission limits (16 MiB embedded PNG, 32768 max side, 32M max source
+  pixels, 4096 max chunks).
+- Linux CLI [`lichtfeld-thumbnailer`](../src/thumbnail/linux/main.cpp)
+  (`lichtfeld-thumbnailer %i %o %s`) decodes with a bounded allocator,
+  downscales preserving aspect ratio without upscaling (clamped to 16–1024 px,
+  default 512 px), and atomically writes normalized RGBA8 PNG output.
+- Windows COM provider [`LichtFeldThumbnail.dll`](../src/thumbnail/windows/com_provider.cpp)
+  (`IInitializeWithStream` + `IThumbnailProvider`, `ThreadingModel=Apartment`)
+  decodes validated bytes through native WIC (`CLSID_WICPngDecoder`), scales
+  with Fant filtering, and returns a premultiplied 32-bit `HBITMAP`
+  (`WTSAT_ARGB`); LichtFeld Studio stages a SHA-256 verified copy into
+  `%LOCALAPPDATA%\LichtFeld\ThumbnailProvider` and registers it under `HKCU`.
 
 ## Capability bits
 

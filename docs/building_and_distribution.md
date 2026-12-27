@@ -215,43 +215,109 @@ Linux:
 dist/
 ├── bin/
 │   ├── LichtFeld-Studio
-│   ├── lichtfeld-thumbnailer # File manager thumbnails
-│   └── run_lichtfeld.sh    # Use this to launch
-├── lib/                    # Bundled CUDA & runtime libs
-├── share/LichtFeld-Studio/ # Shaders, icons, fonts
-├── share/mime/             # .licht file type
-├── share/thumbnailers/     # .licht thumbnailer entry
-└── LICENSE                 # GPL-3.0
+│   ├── lichtfeld-thumbnailer # Native C++ file manager thumbnailer
+│   └── run_lichtfeld.sh      # Use this to launch
+├── lib/                      # Bundled CUDA & runtime libs
+├── share/LichtFeld-Studio/   # Shaders, icons, fonts, licenses
+├── share/mime/               # .licht file type
+├── share/thumbnailers/       # .licht thumbnailer entry
+└── LICENSE                   # GPL-3.0
 ```
 
-Windows portable packages contain `LichtFeld-Studio.exe` at the root, runtime
-DLLs and `bin.manifest` in `bin/`, Python's standard library in `Lib/`, and
-resources in `share/LichtFeld-Studio/`. Launch the root executable and keep the
-whole package together; `bin/bin.manifest` is required to resolve its DLLs.
+Windows portable packages contain `LichtFeld-Studio.exe` and
+`LichtFeldThumbnail.dll` (the standalone native COM thumbnail provider DLL,
+statically linked against the CRT) at the root, runtime DLLs and
+`bin.manifest` in `bin/`, Python's standard library in `Lib/`, and resources
+in `share/LichtFeld-Studio/`. Launch the root executable and keep the whole
+package together; `bin/bin.manifest` is required to resolve its DLLs.
 Use a full `cmake --install` to assemble the distribution. Packaging requires
 the Windows SDK `mt.exe` selected by CMake to update the installed executable's
 manifest before distribution signing.
 
-### Project thumbnails in Linux file managers
+### Project thumbnails in file managers
 
-File managers that use freedesktop thumbnailers can show the preview stored in a
-`.licht` project. This needs Python 3. A `dist/` folder is not on the desktop's
-search path, so copy the three files to `/usr/local` and update the file type
-database:
+LichtFeld Studio ships native C++ file manager thumbnailers for `.licht`
+projects on both Linux and Windows, with no Python, CUDA, or vcpkg runtime
+dependencies. Configure them in **Preferences → General → File Manager
+Thumbnails**.
 
-```bash
-sudo install -D -m 755 dist/bin/lichtfeld-thumbnailer -t /usr/local/bin
-sudo install -D -m 644 dist/share/thumbnailers/lichtfeld-studio.thumbnailer -t /usr/local/share/thumbnailers
-sudo install -D -m 644 dist/share/mime/packages/lichtfeld-studio.xml -t /usr/local/share/mime/packages
-sudo update-mime-database /usr/local/share/mime
+#### Linux
+
+`lichtfeld-thumbnailer` is a standalone native C++ binary invoked by
+freedesktop thumbnailers as `lichtfeld-thumbnailer %i %o %s` (and supports
+`--version`). It validates the `.licht` container head slots and embedded PNG
+chunks/CRCs, strips ancillary metadata, decodes with bounded memory,
+downscales preserving aspect ratio without upscaling (clamped to 16–1024 px,
+default 512 px), and atomically writes normalized RGBA8 PNG output.
+
+When enabled in Preferences, LichtFeld Studio copies `lichtfeld-thumbnailer`
+to `~/.local/bin/lichtfeld-thumbnailer`, installs the per-user MIME package
+(`$XDG_DATA_HOME/mime/packages/lichtfeld-studio.xml`), and writes a per-user
+thumbnailer descriptor (`$XDG_DATA_HOME/thumbnailers/lichtfeld-studio.thumbnailer`)
+pointing directly at the active binary.
+
+- **GNOME (`bwrap` sandbox)**: GNOME runs thumbnailers inside `bubblewrap`,
+  which binds `/usr` read-only and hides `$HOME`, so a binary in
+  `~/.local/bin` cannot run inside the sandbox. On GNOME hosts, Preferences
+  checks `/usr/local/bin` and `/usr/bin`:
+  - If no system binary is installed, Preferences reports a
+    system-installation-required status instead of writing a broken
+    `~/.local/bin` descriptor.
+  - If a system binary exists whose SHA-256 differs from the packaged binary,
+    Preferences reports an outdated status so you can update it.
+
+  Install or update the binary in `/usr/local/bin` with:
+
+  ```bash
+  sudo install -D -m 755 dist/bin/lichtfeld-thumbnailer -t /usr/local/bin
+  ```
+
+  Then click **Refresh** in **Preferences → General → File Manager
+  Thumbnails** so Studio updates the per-user `.thumbnailer` descriptor to
+  `Exec=/usr/local/bin/lichtfeld-thumbnailer %i %o %s`, and restart the file
+  manager.
+
+- **System-wide install (all users)**: A `dist/` folder is not on the
+  desktop's search path. To install system-wide, copy all three files into
+  `/usr/local` and update the MIME database:
+
+  ```bash
+  sudo install -D -m 755 dist/bin/lichtfeld-thumbnailer -t /usr/local/bin
+  sudo install -D -m 644 dist/share/thumbnailers/lichtfeld-studio.thumbnailer -t /usr/local/share/thumbnailers
+  sudo install -D -m 644 dist/share/mime/packages/lichtfeld-studio.xml -t /usr/local/share/mime/packages
+  sudo update-mime-database /usr/local/share/mime
+  ```
+
+  A system install such as `cmake --install build --prefix /usr/local` already
+  places these files; run only `update-mime-database` for the prefix's
+  `share/mime` directory afterward.
+
+Restart the file manager after installing or updating so it picks up the new
+thumbnailer.
+
+#### Windows
+
+`LichtFeldThumbnail.dll` is a standalone out-of-process COM Shell thumbnail
+provider (`IInitializeWithStream` + `IThumbnailProvider`,
+`ThreadingModel=Apartment`, static `/MT` CRT, native WIC PNG decoding with
+Fant scaling, exporting only `DllGetClassObject` and `DllCanUnloadNow`).
+
+On startup (when enabled in Preferences and not in safe or headless mode),
+LichtFeld Studio copies and SHA-256 verifies `LichtFeldThumbnail.dll` from
+beside `LichtFeld-Studio.exe` into a versioned per-user directory:
+
+```text
+%LOCALAPPDATA%\LichtFeld\ThumbnailProvider\<version>-<sha256_16>\LichtFeldThumbnail.dll
 ```
 
-A system install, such as `cmake --install build --prefix /usr/local`, already puts
-these files in place but does not update the database. Run only the last command
-after it, with the `share/mime` folder of your prefix.
-
-Then restart the file manager. Use `/usr/local` rather than `~/.local`, because
-GNOME runs thumbnailers in a sandbox that cannot see the home directory.
+where `<sha256_16>` is the 16-hex-character prefix of the DLL's SHA-256
+digest. Copying into `%LOCALAPPDATA%` lets portable builds be moved, upgraded,
+or deleted without Explorer locking the distribution folder. Studio registers
+the COM class and extension-level
+`.licht\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}` handler under
+`HKCU\Software\Classes` without touching file-open ProgID associations.
+Disabling thumbnails in Preferences removes the owned `HKCU` registration and
+notifies Explorer.
 
 ## CMake Options
 

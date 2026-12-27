@@ -1,0 +1,54 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include <winver.h>
+
+#ifndef LFS_THUMBNAIL_VERSION_MAJOR
+#define LFS_THUMBNAIL_VERSION_MAJOR 0
+#endif
+#ifndef LFS_THUMBNAIL_VERSION_MINOR
+#define LFS_THUMBNAIL_VERSION_MINOR 5
+#endif
+#ifndef LFS_THUMBNAIL_VERSION_PATCH
+#define LFS_THUMBNAIL_VERSION_PATCH 6
+#endif
+#ifndef LFS_THUMBNAIL_VERSION_STR
+#ifdef LFS_THUMBNAIL_VERSION
+#define LFS_THUMBNAIL_VERSION_STR LFS_THUMBNAIL_VERSION
+#else
+#define LFS_THUMBNAIL_VERSION_STR "0.5.6.0"
+#endif
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION LFS_THUMBNAIL_VERSION_MAJOR,LFS_THUMBNAIL_VERSION_MINOR,LFS_THUMBNAIL_VERSION_PATCH,0
+ PRODUCTVERSION LFS_THUMBNAIL_VERSION_MAJOR,LFS_THUMBNAIL_VERSION_MINOR,LFS_THUMBNAIL_VERSION_PATCH,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "LichtFeld Studio Authors"
+            VALUE "FileDescription",  "LichtFeld Studio Shell Thumbnail Provider"
+            VALUE "FileVersion",      LFS_THUMBNAIL_VERSION_STR
+            VALUE "InternalName",     "LichtFeldThumbnail.dll"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 LichtFeld Studio Authors"
+            VALUE "OriginalFilename", "LichtFeldThumbnail.dll"
+            VALUE "ProductName",      "LichtFeld Studio"
+            VALUE "ProductVersion",   LFS_THUMBNAIL_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

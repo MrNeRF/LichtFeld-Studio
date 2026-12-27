@@ -356,6 +356,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_panel_layout_render_demand.cpp
         test_right_panel_tabs.cpp
         test_preferences_migration.cpp
+        test_native_thumbnailer.cpp
         test_python_editor_input.cpp
         test_startup_overlay_geometry.cpp
         test_vram_hud_geometry.cpp
@@ -483,6 +484,10 @@ if(BUILD_VISUALIZER_TESTS)
     set_tests_properties(lichtfeld.collision_archive PROPERTIES LABELS "cpu;collision" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     set_tests_properties(lichtfeld.collision_jobs_gpu PROPERTIES LABELS "gpu;collision" TIMEOUT 120
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.native_thumbnailer
+        COMMAND lichtfeld_visualizer_tests --gtest_filter=NativeThumbnailerTest.* --gtest_color=no)
+    set_tests_properties(lichtfeld.native_thumbnailer PROPERTIES
+        LABELS "fast;cpu;thumbnail" TIMEOUT 60 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     if(NOT BUILD_TESTS AND NOT BUILD_FORMAT_TESTS AND NOT BUILD_UNICODE_TEST_ONLY AND NOT BUILD_PANEL_LAYOUT_TESTS)
         return()
     endif()
@@ -776,6 +781,47 @@ set_tests_properties(lichtfeld_tls_distrust_tests PROPERTIES
     LABELS "fast;security"
     TIMEOUT 30
 )
+
+if((BUILD_TESTS OR BUILD_FORMAT_TESTS) AND TARGET lfs_thumbnail_core)
+    add_executable(lichtfeld_thumbnail_tests
+        test_thumbnail_core.cpp
+        test_thumbnail_windows.cpp
+    )
+    target_compile_features(lichtfeld_thumbnail_tests PRIVATE cxx_std_20)
+    target_link_libraries(lichtfeld_thumbnail_tests PRIVATE
+        lfs_thumbnail_core
+        GTest::gtest_main
+        Threads::Threads
+    )
+    if(WIN32)
+        target_link_libraries(lichtfeld_thumbnail_tests PRIVATE
+            ole32
+            gdi32
+            uuid
+        )
+        if(TARGET LichtFeldThumbnail)
+            add_dependencies(lichtfeld_thumbnail_tests LichtFeldThumbnail)
+        endif()
+    endif()
+    if(MSVC)
+        target_compile_options(lichtfeld_thumbnail_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_definitions(lichtfeld_thumbnail_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(lichtfeld_thumbnail_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME lichtfeld_thumbnail_tests
+        COMMAND $<TARGET_FILE:lichtfeld_thumbnail_tests> --gtest_color=no
+    )
+    set_tests_properties(lichtfeld_thumbnail_tests PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        LABELS "fast;cpu;thumbnail"
+        TIMEOUT 60
+    )
+    if(WIN32 AND TARGET LichtFeldThumbnail)
+        set_property(TEST lichtfeld_thumbnail_tests APPEND PROPERTY
+            ENVIRONMENT "LFS_THUMBNAIL_DLL_PATH=$<TARGET_FILE:LichtFeldThumbnail>")
+    endif()
+endif()
 
 if(NOT BUILD_TESTS)
     message(STATUS "Building CPU-only format tests (no CUDA); full suite disabled")
@@ -1277,6 +1323,7 @@ if(NOT BUILD_VISUALIZER_TESTS)
     list(APPEND TEST_FILES
         test_camera_frustum_pick.cpp
         test_preferences_migration.cpp
+        test_native_thumbnailer.cpp
     )
 endif()
 list(APPEND TEST_FILES test_vksplat_input_packer.cpp)
@@ -2109,6 +2156,10 @@ set_tests_properties(
     PROPERTIES
     ENVIRONMENT "LFS_EXECUTABLE=$<TARGET_FILE:LichtFeld-Studio>;LFS_TEST_BUILD_DIR=${CMAKE_BINARY_DIR}"
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lichtfeld-thumbnailer)
+    set_property(TEST lichtfeld.python.fast APPEND PROPERTY
+        ENVIRONMENT "LFS_THUMBNAILER_BIN=$<TARGET_FILE:lichtfeld-thumbnailer>")
+endif()
 
 
 # Owns its Xvfb display, GUI process and generated inputs; requires a Linux GPU.
@@ -2299,19 +2350,33 @@ if(UNIX AND NOT APPLE AND TARGET LichtFeld-Studio)
 endif()
 
 # Custom targets for convenience
+set(_lfs_run_tests_deps lichtfeld_tests lichtfeld_format_tests popspa_tests)
+if(TARGET lichtfeld_visualizer_tests)
+    list(APPEND _lfs_run_tests_deps lichtfeld_visualizer_tests)
+endif()
+if(TARGET lichtfeld_thumbnail_tests)
+    list(APPEND _lfs_run_tests_deps lichtfeld_thumbnail_tests)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lichtfeld-thumbnailer)
+    list(APPEND _lfs_run_tests_deps lichtfeld-thumbnailer)
+elseif(WIN32 AND TARGET LichtFeldThumbnail)
+    list(APPEND _lfs_run_tests_deps LichtFeldThumbnail)
+endif()
+
 add_custom_target(run_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -L fast
-    DEPENDS lichtfeld_tests lichtfeld_format_tests popspa_tests
+    DEPENDS ${_lfs_run_tests_deps}
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     COMMENT "Running the fast developer test tier"
 )
 
 add_custom_target(run_full_tests
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -LE nightly
-    DEPENDS lichtfeld_tests lichtfeld_format_tests popspa_tests
+    DEPENDS ${_lfs_run_tests_deps}
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     COMMENT "Running fast and slow tests (excluding nightly)"
 )
+unset(_lfs_run_tests_deps)
 
 foreach(TEST_TARGET lichtfeld_tests popspa_tests)
     add_custom_command(TARGET ${TEST_TARGET} POST_BUILD

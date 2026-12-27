@@ -4897,5 +4897,24 @@
     "hud_tracking_lost": "跟踪丢失 — 请保持稳定或返回已建图区域",
     "hud_following": "正在跟随：{label}",
     "loop_arc_hover": "闭环 {start} ↔ {end}"
-  }
+  },
+  "preferences.thumbnails.title": "文件管理器缩略图",
+  "preferences.thumbnails.licht_enabled": "在文件管理器中显示 .licht 项目缩略图",
+  "preferences.thumbnails.licht_enabled_description": "注册原生缩略图提供程序，使桌面文件管理器显示嵌入在 .licht 项目中的预览图。",
+  "preferences.thumbnails.status": "状态",
+  "preferences.thumbnails.location": "提供程序",
+  "preferences.thumbnails.safe_mode_notice": "安全模式下无法更改缩略图提供程序设置。已保存的设置保持不变。",
+  "preferences.thumbnails.status_unsupported": "此平台不支持",
+  "preferences.thumbnails.status_disabled": "已禁用",
+  "preferences.thumbnails.status_pending": "正在更新…",
+  "preferences.thumbnails.status_enabled": "已启用",
+  "preferences.thumbnails.status_system_install_required": "需要系统安装",
+  "preferences.thumbnails.status_outdated": "已启用（有可用更新）",
+  "preferences.thumbnails.status_externally_managed": "由外部管理",
+  "preferences.thumbnails.status_failed": "注册失败",
+  "preferences.thumbnails.gnome_sandbox_hint": "GNOME 在无法读取主目录的沙箱中运行文件管理器缩略图程序。请运行一次此命令将缩略图程序安装到 /usr/local/bin，然后点击“刷新”：",
+  "preferences.thumbnails.outdated_hint": "此版本附带更新的 lichtfeld-thumbnailer 可执行文件。请运行此命令更新 /usr/local/bin/lichtfeld-thumbnailer，然后点击“刷新”：",
+  "preferences.thumbnails.externally_managed_hint": "当前用户设置之外的其他注册项正在处理 .licht 文件的缩略图。",
+  "preferences.thumbnails.copy_command": "复制命令",
+  "preferences.thumbnails.refresh": "刷新"
 }
