@@ -45,6 +45,14 @@ namespace lfs::training::mrnf_strategy {
             return logf(p / (1.0f - p));
         }
 
+        __device__ __forceinline__ bool is_strong_multiview_conflicted(
+            const signed_evidence::Summary& ev) {
+            return signed_evidence::is_multiview_conflicted(ev) &&
+                   ev.distinct_observers >= 4 &&
+                   ev.neg_observers >= 3 &&
+                   ev.n_eff >= 5.0f;
+        }
+
         // Unsigned bits that order like the float: a larger key has larger bits.
         // Matches cub::Traits<float>::TwiddleIn bit-for-bit.
         __host__ __device__ __forceinline__ uint32_t orderable_bits(const uint32_t bits) {
@@ -485,30 +493,47 @@ namespace lfs::training::mrnf_strategy {
         const bool is_planar_wall =
             (planar_surfel_mask != nullptr && idx < planar_surfel_mask_size && planar_surfel_mask[idx]);
 
-        // SERV-inspired free-space clearance acceleration (Juan Rafael Salas Molina,
-        // https://juanrafaelsalas.github.io/serv/): splats sitting inside a camera's conservative
-        // free-space sphere without strong unanimous multi-view positive support lose reach shelter
-        // and receive accelerated opacity decay so near-camera shells dissolve before filling capacity.
+        signed_evidence::Summary ev{};
+        bool have_ev = false;
+        if (!is_planar_wall && signed_evidence != nullptr) {
+            ev = signed_evidence::evaluate(
+                signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
+            have_ev = true;
+        }
+
+        // SERV-inspired free-space clearance and multiview contradiction acceleration (Juan Rafael Salas Molina,
+        // https://juanrafaelsalas.github.io/serv/): splats sitting inside a camera's conservative free-space
+        // sphere without strong unanimous multi-view positive support, or strongly carved/conflicted across
+        // distinct physical cameras anywhere in the scene, lose reach shelter and receive accelerated opacity
+        // decay so near-camera shells and view-dependent floaters dissolve before filling capacity.
         float clearance_pen = 0.0f;
         if (!is_planar_wall && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 &&
             means != nullptr) {
             const float pen = eval_camera_clearance_penetration(
                 camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
             if (pen > 0.0f) {
-                bool protected_close_surface = false;
-                if (signed_evidence != nullptr) {
-                    const auto ev = signed_evidence::evaluate(
-                        signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
-                    protected_close_surface = signed_evidence::has_strong_positive_consensus(ev);
-                }
+                const bool protected_close_surface =
+                    have_ev && signed_evidence::has_strong_positive_consensus(ev);
                 if (!protected_close_surface)
                     clearance_pen = pen;
             }
         }
 
+        float evidence_decay_boost = 0.0f;
+        if (have_ev) {
+            if (signed_evidence::is_multiview_carved(ev)) {
+                const float strength = fminf(1.0f, (-ev.signed_ratio) * fminf(1.0f, ev.coherence * 1.5f));
+                evidence_decay_boost = 0.5f + 2.0f * strength;
+            } else if (is_strong_multiview_conflicted(ev)) {
+                const float disagree = fmaxf(0.0f, 1.0f - ev.coherence / 0.08f);
+                evidence_decay_boost = 0.5f + 1.0f * disagree;
+            }
+        }
+
         // Both decays scale by the row's reach (1 without one); reach 1 gives exactly the plain decay.
-        const float r = clearance_pen > 0.0f ? 1.0f
-                                             : (reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f);
+        const float r = (clearance_pen > 0.0f || evidence_decay_boost > 0.0f)
+                            ? 1.0f
+                            : (reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f);
         const float t_shrink = (1.0f - train_t) * r;
 
         const float opacity_delta = opacity_decay * t_shrink;
@@ -518,8 +543,9 @@ namespace lfs::training::mrnf_strategy {
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             const float op = d_sigmoid(raw_opacities[idx]);
             float eff_delta = opacity_delta;
-            if (clearance_pen > 0.0f) {
-                eff_delta = opacity_delta * (1.0f + 4.0f * clearance_pen);
+            const float total_boost = fmaxf(4.0f * clearance_pen, evidence_decay_boost);
+            if (total_boost > 0.0f) {
+                eff_delta = opacity_delta * (1.0f + total_boost);
             } else if (is_planar_wall) {
                 // Verified planar LiDAR walls: pure (1 - op)^2 relief stops o ~= 0.999
                 // wall surfels from eroding every refine while translucent haze still decays.

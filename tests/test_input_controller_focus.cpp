@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/editor_context.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -3405,6 +3406,345 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(last_wasd, 30.0f);
         EXPECT_EQ(zoom_events, 2);
         EXPECT_FLOAT_EQ(last_zoom, 55.0f);
+    }
+
+    TEST_F(InputControllerFocusTest, GoToCamViewPreservesFocalForFisheyeAndClampsPinhole) {
+        // core::Camera keeps its transforms on the device; the CPU-only CI runners have none.
+        if (int devices = 0; cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        SceneManager scene_manager;
+        RenderingManager rendering_manager;
+        services().set(&scene_manager);
+        services().set(&rendering_manager);
+
+        auto& scene = scene_manager.getScene();
+        scene_manager.changeContentType(SceneManager::ContentType::Dataset);
+        const auto group = scene.addCameraGroup("Cameras", scene.addGroup("Dataset"), 7);
+
+        const auto add_cam = [&](const int uid, const float fy, const int width, const int height,
+                                 const core::CameraModelType model) {
+            auto camera = std::make_shared<core::Camera>(
+                core::Tensor::eye(3, core::Device::CPU),
+                core::Tensor::zeros({3}, core::Device::CPU),
+                fy, fy, static_cast<float>(width) * 0.5f, static_cast<float>(height) * 0.5f,
+                core::Tensor(), core::Tensor(), model,
+                "cam_" + std::to_string(uid) + ".png",
+                std::filesystem::path{}, std::filesystem::path{},
+                width, height, uid);
+            scene.addCamera(camera->image_name(), group, camera);
+            return camera;
+        };
+
+        const auto make_2x_fisheye_undistort = [](const core::CameraModelType model) {
+            core::UndistortParams params{};
+            params.src_fx = 1058.0f;
+            params.src_fy = 1058.0f;
+            params.src_cx = 1920.0f;
+            params.src_cy = 1920.0f;
+            params.src_width = 3840;
+            params.src_height = 3840;
+            params.dst_fx = 1058.0f;
+            params.dst_fy = 1058.0f;
+            params.dst_cx = 3840.0f;
+            params.dst_cy = 3840.0f;
+            params.dst_width = 7680;
+            params.dst_height = 7680;
+            params.model_type = model;
+            return params;
+        };
+
+        // 1: THIN_PRISM_FISHEYE with precomputed 2x undistort (would compute 3.31mm if treated as pinhole).
+        auto thin_prism = add_cam(1, 1058.0f, 3840, 3840, core::CameraModelType::THIN_PRISM_FISHEYE);
+        thin_prism->adopt_undistortion(make_2x_fisheye_undistort(core::CameraModelType::THIN_PRISM_FISHEYE));
+
+        // 2: OPENCV_FISHEYE (FISHEYE) with precomputed 2x undistort.
+        auto fisheye_precomputed = add_cam(2, 1058.0f, 3840, 3840, core::CameraModelType::FISHEYE);
+        fisheye_precomputed->adopt_undistortion(make_2x_fisheye_undistort(core::CameraModelType::FISHEYE));
+
+        // 3: Raw FISHEYE without precomputed undistort (raw fy/H would still compute ~6.61mm < MIN_FOCAL_LENGTH_MM).
+        add_cam(3, 1058.0f, 3840, 3840, core::CameraModelType::FISHEYE);
+
+        // 4: Normal PINHOLE (24 * 500 / 480 = 25mm).
+        add_cam(4, 500.0f, 640, 480, core::CameraModelType::PINHOLE);
+
+        // 5: Extreme wide PINHOLE (24 * 100 / 1000 = 2.4mm -> clamped to MIN_FOCAL_LENGTH_MM).
+        add_cam(5, 100.0f, 1000, 1000, core::CameraModelType::PINHOLE);
+
+        // 6: Extreme telephoto PINHOLE (24 * 5000 / 480 = 250mm -> clamped to MAX_FOCAL_LENGTH_MM).
+        add_cam(6, 5000.0f, 640, 480, core::CameraModelType::PINHOLE);
+
+        // 7: Distorted PINHOLE with precomputed undistort (24 * 460 / 400 = 27.6mm).
+        auto distorted_pinhole = add_cam(7, 510.0f, 640, 480, core::CameraModelType::PINHOLE);
+        core::UndistortParams pinhole_undistort{};
+        pinhole_undistort.src_fx = 500.0f;
+        pinhole_undistort.src_fy = 510.0f;
+        pinhole_undistort.src_cx = 320.0f;
+        pinhole_undistort.src_cy = 240.0f;
+        pinhole_undistort.src_width = 640;
+        pinhole_undistort.src_height = 480;
+        pinhole_undistort.dst_fx = 450.0f;
+        pinhole_undistort.dst_fy = 460.0f;
+        pinhole_undistort.dst_cx = 300.0f;
+        pinhole_undistort.dst_cy = 200.0f;
+        pinhole_undistort.dst_width = 600;
+        pinhole_undistort.dst_height = 400;
+        pinhole_undistort.model_type = core::CameraModelType::PINHOLE;
+        distorted_pinhole->adopt_undistortion(pinhole_undistort);
+
+        std::optional<float> emitted_focal_mm;
+        std::optional<bool> emitted_equirectangular;
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::ui::RenderSettingsChanged>([&](const auto& event) {
+            emitted_focal_mm = event.focal_length_mm;
+            emitted_equirectangular = event.equirectangular;
+        });
+
+        rendering_manager.setFocalLength(35.0f);
+        ASSERT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 35.0f);
+
+        for (const int fisheye_uid : {1, 2, 3}) {
+            SCOPED_TRACE(fisheye_uid);
+            emitted_focal_mm = -1.0f;
+            emitted_equirectangular.reset();
+            core::events::cmd::GoToCamView{.cam_id = fisheye_uid}.emit();
+            EXPECT_FALSE(emitted_focal_mm.has_value());
+            EXPECT_EQ(emitted_equirectangular, std::optional<bool>(false));
+            EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 35.0f);
+        }
+
+        // Normal pinhole syncs its focal length directly.
+        core::events::cmd::GoToCamView{.cam_id = 4}.emit();
+        ASSERT_TRUE(emitted_focal_mm.has_value());
+        EXPECT_NEAR(*emitted_focal_mm, 25.0f, 1e-4f);
+        EXPECT_NEAR(rendering_manager.getFocalLengthMm(), 25.0f, 1e-4f);
+
+        // Jumping back to THIN_PRISM_FISHEYE preserves the current 25mm focal length intact.
+        emitted_focal_mm = -1.0f;
+        core::events::cmd::GoToCamView{.cam_id = 1}.emit();
+        EXPECT_FALSE(emitted_focal_mm.has_value());
+        EXPECT_NEAR(rendering_manager.getFocalLengthMm(), 25.0f, 1e-4f);
+
+        // Out-of-range pinholes clamp cleanly to [MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM].
+        core::events::cmd::GoToCamView{.cam_id = 5}.emit();
+        ASSERT_TRUE(emitted_focal_mm.has_value());
+        EXPECT_FLOAT_EQ(*emitted_focal_mm, lfs::rendering::MIN_FOCAL_LENGTH_MM);
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), lfs::rendering::MIN_FOCAL_LENGTH_MM);
+
+        core::events::cmd::GoToCamView{.cam_id = 6}.emit();
+        ASSERT_TRUE(emitted_focal_mm.has_value());
+        EXPECT_FLOAT_EQ(*emitted_focal_mm, lfs::rendering::MAX_FOCAL_LENGTH_MM);
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), lfs::rendering::MAX_FOCAL_LENGTH_MM);
+
+        // Distorted pinhole with precomputed undistort uses its undistorted pinhole focal length.
+        core::events::cmd::GoToCamView{.cam_id = 7}.emit();
+        ASSERT_TRUE(emitted_focal_mm.has_value());
+        EXPECT_NEAR(*emitted_focal_mm, 27.6f, 1e-4f);
+        EXPECT_NEAR(rendering_manager.getFocalLengthMm(), 27.6f, 1e-4f);
+
+        // Explicit tangent pinhole view (view_index = 0) of a wide fisheye resolves to PINHOLE and syncs cleanly.
+        core::events::cmd::GoToCamView{.cam_id = 1, .view_index = 0}.emit();
+        ASSERT_TRUE(emitted_focal_mm.has_value());
+        EXPECT_GE(*emitted_focal_mm, lfs::rendering::MIN_FOCAL_LENGTH_MM);
+        EXPECT_LE(*emitted_focal_mm, lfs::rendering::MAX_FOCAL_LENGTH_MM);
+        EXPECT_NEAR(*emitted_focal_mm,
+                    lfs::rendering::vFovToFocalLength(core::kPanoramaViewFovDegrees), 0.1f);
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), *emitted_focal_mm);
+        services().clear();
+    }
+
+    TEST_F(InputControllerFocusTest, GtComparisonAndCameraViewAlwaysRestoreViewportProjection) {
+        // core::Camera keeps its transforms on the device; the CPU-only CI runners have none.
+        if (int devices = 0; cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        using Backend = lfs::rendering::GaussianRasterBackend;
+
+        Viewport viewport(640, 480);
+        InputController controller(nullptr, viewport);
+        controller.updateViewportBounds(0, 0, 640, 480);
+        SceneManager scene_manager;
+        RenderingManager rendering_manager;
+        services().set(&scene_manager);
+        services().set(&rendering_manager);
+
+        const auto orbit_away = [&]() {
+            controller.handleMouseButton(static_cast<int>(input::AppMouseButton::MIDDLE),
+                                         input::ACTION_PRESS, 100.0, 100.0);
+            controller.handleMouseMove(120.0, 110.0);
+            controller.handleMouseButton(static_cast<int>(input::AppMouseButton::MIDDLE),
+                                         input::ACTION_RELEASE, 120.0, 110.0);
+        };
+
+        auto& scene = scene_manager.getScene();
+        scene_manager.changeContentType(SceneManager::ContentType::Dataset);
+        const auto group = scene.addCameraGroup("Cameras", scene.addGroup("Dataset"), 5);
+
+        const auto add_cam = [&](const int uid, const float fy, const int width, const int height,
+                                 const core::CameraModelType model) {
+            const std::string name = "cam_" + std::to_string(uid) + ".png";
+            auto camera = std::make_shared<core::Camera>(
+                core::Tensor::eye(3, core::Device::CPU),
+                core::Tensor::zeros({3}, core::Device::CPU),
+                fy, fy, static_cast<float>(width) * 0.5f, static_cast<float>(height) * 0.5f,
+                core::Tensor(), core::Tensor(), model,
+                name, std::filesystem::path(name), std::filesystem::path{},
+                width, height, uid);
+            scene.addCamera(name, group, camera);
+            return camera;
+        };
+
+        auto thin_prism = add_cam(1, 1058.0f, 3840, 3840, core::CameraModelType::THIN_PRISM_FISHEYE);
+        {
+            core::UndistortParams params{};
+            params.src_fx = params.src_fy = 1058.0f;
+            params.src_cx = params.src_cy = 1920.0f;
+            params.src_width = params.src_height = 3840;
+            params.dst_fx = params.dst_fy = 1058.0f;
+            params.dst_cx = params.dst_cy = 3840.0f;
+            params.dst_width = params.dst_height = 7680;
+            params.model_type = core::CameraModelType::THIN_PRISM_FISHEYE;
+            thin_prism->adopt_undistortion(params);
+        }
+        add_cam(2, 100.0f, 2048, 1024, core::CameraModelType::EQUIRECTANGULAR);
+        add_cam(3, 280.0f, 640, 480, core::CameraModelType::PINHOLE); // 24 * 280 / 480 = 14mm
+        add_cam(4, 160.0f, 640, 480, core::CameraModelType::ORTHO);
+        add_cam(5, 500.0f, 640, 480, core::CameraModelType::PINHOLE); // 24 * 500 / 480 = 25mm
+
+        const auto set_baseline = [&](const float focal_mm, const bool ortho, const float ortho_scale) {
+            auto settings = rendering_manager.getSettings();
+            settings.focal_length_mm = focal_mm;
+            settings.equirectangular = false;
+            settings.orthographic = ortho;
+            settings.ortho_scale = ortho_scale;
+            settings.show_camera_frustums = true;
+            settings.raster_backend = Backend::ThreeDgs;
+            settings.gut = false;
+            rendering_manager.updateSettings(settings);
+        };
+
+        // 1. Entering GT Compare and browsing fisheye, equirectangular, pinhole, and ortho cameras
+        //    restores the exact pre-GT viewport projection on toggle off.
+        set_baseline(50.0f, false, 100.0f);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(rendering_manager.isGTComparisonActive());
+
+        core::events::cmd::GoToCamView{.cam_id = 1}.emit(); // THIN_PRISM_FISHEYE
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 50.0f);
+        EXPECT_FALSE(rendering_manager.getSettings().equirectangular);
+
+        core::events::cmd::GoToCamView{.cam_id = 2}.emit(); // EQUIRECTANGULAR
+        EXPECT_TRUE(rendering_manager.getSettings().equirectangular);
+        EXPECT_EQ(rendering_manager.getSettings().raster_backend, Backend::ThreeDgut);
+
+        core::events::cmd::GoToCamView{.cam_id = 3}.emit(); // 14mm PINHOLE
+        EXPECT_FALSE(rendering_manager.getSettings().equirectangular);
+        EXPECT_NEAR(rendering_manager.getFocalLengthMm(), 14.0f, 1e-4f);
+
+        core::events::cmd::GoToCamView{.cam_id = 4}.emit(); // ORTHO
+        EXPECT_TRUE(rendering_manager.getSettings().orthographic);
+
+        core::events::cmd::ToggleGTComparison{}.emit();
+        EXPECT_FALSE(rendering_manager.isGTComparisonActive());
+        {
+            const auto restored = rendering_manager.getSettings();
+            EXPECT_FLOAT_EQ(restored.focal_length_mm, 50.0f);
+            EXPECT_FALSE(restored.equirectangular);
+            EXPECT_FALSE(restored.orthographic);
+            EXPECT_FLOAT_EQ(restored.ortho_scale, 100.0f);
+            EXPECT_TRUE(restored.show_camera_frustums);
+            EXPECT_EQ(restored.raster_backend, Backend::ThreeDgs);
+            EXPECT_FALSE(restored.gut);
+        }
+
+        // 2. Entering GT Compare from Orthographic mode, viewing an equirectangular camera,
+        //    and orbiting away exits GT Compare and restores Orthographic + ortho_scale + focal.
+        set_baseline(48.0f, true, 85.0f);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(rendering_manager.isGTComparisonActive());
+        core::events::cmd::GoToCamView{.cam_id = 2}.emit();
+        ASSERT_TRUE(rendering_manager.getSettings().equirectangular);
+        ASSERT_FALSE(rendering_manager.getSettings().orthographic);
+
+        orbit_away();
+        EXPECT_FALSE(rendering_manager.isGTComparisonActive());
+        {
+            const auto restored = rendering_manager.getSettings();
+            EXPECT_FLOAT_EQ(restored.focal_length_mm, 48.0f);
+            EXPECT_FALSE(restored.equirectangular);
+            EXPECT_TRUE(restored.orthographic);
+            EXPECT_FLOAT_EQ(restored.ortho_scale, 85.0f);
+            EXPECT_EQ(restored.raster_backend, Backend::ThreeDgs);
+        }
+
+        // 3. Resetting view (goHome) while in GT Compare exits GT Compare and restores pre-GT projection.
+        set_baseline(40.0f, false, 100.0f);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(rendering_manager.isGTComparisonActive());
+        core::events::cmd::GoToCamView{.cam_id = 3}.emit();
+        ASSERT_NEAR(rendering_manager.getFocalLengthMm(), 14.0f, 1e-4f);
+        controller.goHome();
+        EXPECT_FALSE(rendering_manager.isGTComparisonActive());
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 40.0f);
+        EXPECT_FALSE(rendering_manager.getSettings().equirectangular);
+
+        // 4. Jumping to training cameras outside GT Compare (14mm pinhole / equirectangular / ortho)
+        //    restores the original viewport projection as soon as normal navigation resumes.
+        set_baseline(42.0f, false, 100.0f);
+        core::events::cmd::GoToCamView{.cam_id = 3}.emit();
+        EXPECT_NEAR(rendering_manager.getFocalLengthMm(), 14.0f, 1e-4f);
+        core::events::cmd::GoToCamView{.cam_id = 2}.emit();
+        EXPECT_TRUE(rendering_manager.getSettings().equirectangular);
+
+        orbit_away();
+        {
+            const auto restored = rendering_manager.getSettings();
+            EXPECT_FLOAT_EQ(restored.focal_length_mm, 42.0f);
+            EXPECT_FALSE(restored.equirectangular);
+            EXPECT_FALSE(restored.orthographic);
+            EXPECT_EQ(restored.raster_backend, Backend::ThreeDgs);
+            EXPECT_FALSE(restored.gut);
+        }
+
+        // 5. Jumping to a camera outside GT Compare and THEN entering GT Compare inherits the
+        //    pre-camera-view viewport projection so leaving GT Compare still restores 42mm.
+        core::events::cmd::GoToCamView{.cam_id = 5}.emit(); // 25mm pinhole
+        ASSERT_NEAR(rendering_manager.getFocalLengthMm(), 25.0f, 1e-4f);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(rendering_manager.isGTComparisonActive());
+        core::events::cmd::GoToCamView{.cam_id = 2}.emit(); // equirectangular
+        ASSERT_TRUE(rendering_manager.getSettings().equirectangular);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        EXPECT_FALSE(rendering_manager.isGTComparisonActive());
+        {
+            const auto restored = rendering_manager.getSettings();
+            EXPECT_FLOAT_EQ(restored.focal_length_mm, 42.0f);
+            EXPECT_FALSE(restored.equirectangular);
+            EXPECT_EQ(restored.raster_backend, Backend::ThreeDgs);
+        }
+
+        // 6. Explicit user focal-length edit while parked on a camera overrides the saved snapshot.
+        core::events::cmd::GoToCamView{.cam_id = 3}.emit();
+        ASSERT_NEAR(rendering_manager.getFocalLengthMm(), 14.0f, 1e-4f);
+        auto user_settings = rendering_manager.getSettings();
+        user_settings.focal_length_mm = 75.0f;
+        ASSERT_TRUE(rendering_manager.updateSettingsFromUser(user_settings));
+        orbit_away();
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 75.0f);
+
+        // 7. Deleting the active camera during GT Compare exits GT Compare and restores pre-GT projection.
+        set_baseline(55.0f, false, 100.0f);
+        core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(rendering_manager.isGTComparisonActive());
+        core::events::cmd::GoToCamView{.cam_id = 3}.emit();
+        ASSERT_NEAR(rendering_manager.getFocalLengthMm(), 14.0f, 1e-4f);
+        scene.removeNode("cam_3.png");
+        EXPECT_FALSE(rendering_manager.isGTComparisonActive());
+        EXPECT_FLOAT_EQ(rendering_manager.getFocalLengthMm(), 55.0f);
+
+        services().clear();
     }
 
 } // namespace lfs::vis

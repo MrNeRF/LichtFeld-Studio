@@ -12204,6 +12204,24 @@ namespace lfs::training {
                                         lidar_sd_cpu = lidar_solid_depth_buffer_.cpu().contiguous();
                                         lidar_sdp = lidar_sd_cpu.ptr<float>();
                                     }
+                                    lfs::core::Tensor sfm_fg_bwd_cpu;
+                                    const uint8_t* sfm_fg_bwd_p = nullptr;
+                                    lfs::core::Tensor sfm_sd_cpu;
+                                    const float* sfm_sdp = nullptr;
+                                    if (!lidar_solid_labels_valid && sfm_seal_labels_valid) {
+                                        if (sfm_fg_bwd_mask_.is_valid() &&
+                                            sfm_fg_bwd_mask_.dtype() == lfs::core::DataType::UInt8 &&
+                                            sfm_fg_bwd_mask_.numel() == static_cast<size_t>(vw * vh)) {
+                                            sfm_fg_bwd_cpu = sfm_fg_bwd_mask_.cpu().contiguous();
+                                            sfm_fg_bwd_p = sfm_fg_bwd_cpu.ptr<uint8_t>();
+                                        }
+                                        if (sfm_seal_depth_buffer_.is_valid() &&
+                                            sfm_seal_depth_buffer_.dtype() == lfs::core::DataType::Float32 &&
+                                            sfm_seal_depth_buffer_.numel() == static_cast<size_t>(vw * vh)) {
+                                            sfm_sd_cpu = sfm_seal_depth_buffer_.cpu().contiguous();
+                                            sfm_sdp = sfm_sd_cpu.ptr<float>();
+                                        }
+                                    }
                                     const float* dp = depth_cpu.ptr<float>();
                                     const bool gt_is_u8 = (gt_cpu.dtype() == lfs::core::DataType::UInt8);
                                     const float* gp_f32 = gt_is_u8 ? nullptr : gt_cpu.ptr<float>();
@@ -12245,6 +12263,10 @@ namespace lfs::training {
                                         const int x = void_cells[ci].first;
                                         const int y = void_cells[ci].second;
                                         const size_t pidx = static_cast<size_t>(y) * vw + x;
+                                        if ((sfm_fg_bwd_p != nullptr && sfm_fg_bwd_p[pidx] == 0u) ||
+                                            (sfm_sdp != nullptr && sfm_sdp[pidx] < -1.5f)) {
+                                            continue;
+                                        }
                                         float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
                                         float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
                                         float rz = 1.0f;
@@ -12329,11 +12351,14 @@ namespace lfs::training {
                                         };
                                         const std::array<float, 3> rgb{read_gt(0), read_gt(1), read_gt(2)};
                                         const std::array<float, 3> camera_center{Cc[0], Cc[1], Cc[2]};
-                                        // Sealed holes and inferred foreground carry LiDAR labels without a measured
-                                        // depth; only a measured depth vouches for the seed against the sky prior.
+                                        // Sealed holes and inferred foreground carry no measured depth; guard
+                                        // SfM void seeds against the sky prior regardless of neighbor depth so
+                                        // sky voids framed by nearby buildings cannot inject close sky blobs.
+                                        const float void_sky_min_dist =
+                                            lidar_solid_labels_valid ? min_reseed_sky_dist : 0.0f;
                                         if (!has_verified_lidar_depth && skybox_ && skybox_->has_sky_prior() &&
                                             skybox_->is_sky_prior_point(
-                                                pos.data(), rgb.data(), camera_center, min_reseed_sky_dist,
+                                                pos.data(), rgb.data(), camera_center, void_sky_min_dist,
                                                 /*require_prior_agreement=*/true)) {
                                             continue;
                                         }

@@ -2921,7 +2921,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert target == "/tmp/sample.insv"
     fake_lf.slam._validate_work_directory.assert_called_once_with(str(tmp_path))
     assert kwargs["work_directory"] == str(tmp_path)
-    assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
+    assert kwargs["bulk_publish_interval"] == pytest.approx(1.0)
     assert kwargs["videos"] == ctrl.video_paths
     assert kwargs["capture_source"] is ctrl.source
     assert kwargs["capture_range"] is ctrl.capture_range
@@ -5195,12 +5195,50 @@ def test_capture_operator_mask_stage3_flow_live_preview_and_slam_overlay(capture
     ctrl.snap = {"operator_mask": "off"}
     assert "capture.operator_not_found" in rail._result_masks()
 
-    # Changing slam_fps invalidates cached operator masks cleanly.
+    # Stage 3 operator masks survive Stage 4 slam_fps changes (30 -> 15 -> 2 -> 30)
+    # and calibration_path changes, and start_slam() reuses them with zero duplicate runs.
     ctrl.slam_phase = "ready"
-    assert ctrl.operator_mask_has_result()
+    ctrl.stage = 3
     ctrl.set_slam_fps(15.0)
-    assert not ctrl.operator_mask_has_result()
-    assert ctrl.operator_mask_needs_run()
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 80, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.65, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 160, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 1, "progress": 1.0, "operator_status": "masked", "error": ""},
+        ],
+        frames=120,
+    )
+    assert ctrl.start_operator_mask()
+    reused_job = jobs_created[-1][3]
+    # Operator masking plans at native source FPS rather than lowered slam_fps.
+    assert jobs_created[-1][1] == pytest.approx(30.0)
+    reused_job.advance()
+    assert ctrl._poll_operator_mask()
+    assert ctrl.operator_mask_has_result() and ctrl.operator_mask_has_masks()
+    assert not ctrl.operator_mask_needs_run()
+
+    jobs_before = len(jobs_created)
+    start_calls.clear()
+    fake_lf.slam._resolve_rig_calibration = lambda *_a, **_kw: {}
+
+    # Lowering, raising, and restoring slam_fps plus changing calibration_path keep masks intact.
+    ctrl.open_stage(4)
+    for fps in (15.0, 2.0, 30.0, 15.0):
+        ctrl.set_slam_fps(fps)
+        assert ctrl.operator_mask_has_result()
+        assert ctrl.operator_mask_has_masks()
+        assert not ctrl.operator_mask_needs_run()
+        assert ctrl._operator_mask_job is reused_job
+    ctrl.calibration_path = "/tmp/osmo_rig_calib.json"
+    assert ctrl.operator_mask_has_result()
+    assert ctrl.operator_mask_has_masks()
+    assert not ctrl.operator_mask_needs_run()
+
+    ctrl.start_slam()
+    assert len(jobs_created) == jobs_before
+    assert len(start_calls) == 1
+    assert start_calls[0][1]["fps"] == pytest.approx(15.0)
+    assert start_calls[0][1]["operator_mask"] is False
+    assert start_calls[0][1]["capture_masks"].merged_operator_jobs == [reused_job]
 
 
 def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch):
@@ -5470,15 +5508,20 @@ def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch)
     assert ctrl.wells_rev > wells_before_err
     assert ctrl.lanes_rev > lanes_before_err
 
-    # Restore job to verify FPS invalidation bumps wells_rev and lanes_rev and refreshes coverage immediately.
+    # Restore job to verify slam_fps changes preserve cached masks while real range/color changes invalidate them.
     ctrl._operator_mask_job = live_job
     ctrl.operator_mask_status = {"done": True, "cancelled": False, "operator_status": "partial"}
     ctrl.operator_mask_result_status = "partial"
     ctrl._operator_mask_key = ctrl._operator_mask_cache_key()
     ctrl._operator_mask_terminal_handled = True
+    ctrl.set_slam_fps(15.0)
+    assert ctrl.operator_mask_has_masks()
+    assert ctrl._operator_mask_job is live_job
+    assert not ctrl.operator_mask_needs_run()
     wells_before = ctrl.wells_rev
     lanes_before = ctrl.lanes_rev
-    ctrl.set_slam_fps(15.0)
+    ctrl.color_revision += 1
+    ctrl._invalidate_operator_mask_if_stale()
     assert not ctrl.operator_mask_has_masks()
     assert ctrl.wells_rev > wells_before
     assert ctrl.lanes_rev > lanes_before
@@ -5489,6 +5532,290 @@ def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch)
     assert ctrl.can_run_operator_mask()
     ctrl.set_auto_operator_mask(False)
     assert ctrl.auto_operator_mask is False
+
+
+def test_capture_tick_debounce_preserves_redraw_chain_when_busy(capture_modules, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    ctrl = ctrl_mod.CaptureController()
+    fake_now = [100.0]
+    monkeypatch.setattr(ctrl_mod.time, "monotonic", lambda: fake_now[0])
+
+    redraw_args = []
+    monkeypatch.setattr(
+        ctrl_mod.lf.ui,
+        "request_redraw",
+        lambda *args: redraw_args.append(args),
+        raising=False,
+    )
+
+    # Idle rapid ticks (<4ms) do not spin redraws.
+    ctrl._last_tick = fake_now[0]
+    fake_now[0] += 0.001
+    ctrl.tick()
+    assert redraw_args == []
+
+    # Busy rapid ticks (<4ms) reschedule a delayed redraw so live updates never stall.
+    for setup in (
+        lambda: setattr(ctrl, "slam_phase", "finishing"),
+        lambda: (setattr(ctrl, "slam_phase", "ready"), setattr(ctrl, "_operator_mask_job", object()), setattr(ctrl, "_operator_mask_terminal_handled", False)),
+        lambda: (setattr(ctrl, "_operator_mask_job", None), setattr(ctrl, "handoff_phase", "exporting")),
+        lambda: (setattr(ctrl, "handoff_phase", "idle"), setattr(ctrl.camera, "mode", "orbit")),
+    ):
+        redraw_args.clear()
+        setup()
+        ctrl._last_tick = fake_now[0]
+        fake_now[0] += 0.001
+        ctrl.tick()
+        assert len(redraw_args) == 1
+        assert len(redraw_args[0]) == 1
+        assert 0.001 <= redraw_args[0][0] <= 0.004
+
+    # 0-arg request_redraw stubs also work cleanly without raising TypeError.
+    zero_arg_calls = []
+    monkeypatch.setattr(
+        ctrl_mod.lf.ui,
+        "request_redraw",
+        lambda: zero_arg_calls.append(True),
+        raising=False,
+    )
+    ctrl._last_tick = fake_now[0]
+    fake_now[0] += 0.001
+    ctrl.tick()
+    assert zero_arg_calls == [True]
+
+
+def test_capture_operator_mask_preview_applies_to_all_lenses_across_all_modes(capture_modules, monkeypatch):
+    fake_lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+    fake_pal = SimpleNamespace(
+        primary=(0.2, 0.5, 0.9, 1.0), primary_dim=(0.2, 0.5, 0.9, 0.4),
+        success=(0.2, 0.8, 0.4, 1.0), warning=(0.9, 0.7, 0.2, 1.0), error=(0.9, 0.3, 0.3, 1.0),
+        info=(0.3, 0.7, 0.9, 1.0), text=(1.0, 1.0, 1.0, 1.0), text_dim=(0.7, 0.7, 0.7, 1.0),
+        border=(0.3, 0.3, 0.3, 1.0), surface=(0.1, 0.1, 0.1, 1.0),
+        surface_bright=(0.2, 0.2, 0.2, 1.0), background=(0.05, 0.05, 0.05, 1.0),
+    )
+    monkeypatch.setattr(fake_lf.ui, "theme", lambda: SimpleNamespace(palette=fake_pal), raising=False)
+
+    class FakeTensor:
+        def __init__(self, shape, tag="t", nonzero=True):
+            self.shape = shape
+            self.tag = tag
+            self.nonzero = nonzero
+            self.numel = 1
+            for d in shape:
+                self.numel *= d
+
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "valid_to_masked_u8",
+        lambda t, h, w: FakeTensor((h, w), f"inv:{t.tag}", t.nonzero),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "mask_any_nonzero",
+        lambda t: bool(t is not None and getattr(t, "nonzero", True)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "mask_coverage",
+        lambda _h, _w, _c, _o, op, _p=None: {"rim": 0.0, "paint": 0.0, "sam": 0.1 if op else 0.0, "masked": 0.1 if op else 0.0},
+        raising=False,
+    )
+    compose_calls = []
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "compose_mask_well",
+        lambda **kw: (compose_calls.append(kw), FakeTensor((364, 364, 3), f"comp:{kw['sam_masked'].tag if kw['sam_masked'] else 'none'}"))[1],
+        raising=False,
+    )
+
+    raw_l = FakeTensor((364, 364, 3), "raw_l")
+    raw_r = FakeTensor((364, 364, 3), "raw_r")
+    raw_l2 = FakeTensor((364, 364, 3), "raw_l2")
+    mask_l = FakeTensor((364, 364), "mask_l")
+    mask_r = FakeTensor((364, 364), "mask_r")
+    mask_l2 = FakeTensor((364, 364), "mask_l2")
+
+    live_seq = [
+        (raw_l, raw_r, mask_l, mask_r, 1),
+        # Partial one-sided update must preserve the other lens's preview and operator mask.
+        (raw_l2, None, mask_l2, None, 2),
+    ]
+    live_idx = [0]
+    done_flag = [False]
+    job = SimpleNamespace(
+        cancel=Mock(),
+        wait=Mock(),
+        status=lambda: (
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "progress": 1.0, "operator_status": "masked", "error": ""}
+            if done_flag[0]
+            else {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 10, "total": 20, "lens": 1, "progress": 0.65, "operator_status": "off", "error": ""}
+        ),
+        live_preview=lambda: live_seq[live_idx[0]],
+        preview_mask=lambda lens, frame_idx, w=364, h=364: FakeTensor((h, w), f"pm_l{lens}_f{frame_idx}"),
+        frame_count=lambda _l: 10,
+        masked_pair_count=lambda: 10,
+        coverage=lambda _l: [(i, True) for i in range(10)],
+    )
+
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=2,
+        nearest_frame=lambda _lens, t: min(9, max(0, int(round(t)))),
+        clip_index_for_frame=lambda _idx: 0,
+        set_color_options=Mock(),
+        select_frames=lambda _rng: list(range(10)),
+        find_operator_masks=lambda *_a, **_kw: job,
+    )
+    ctrl.capture_path = "/tmp/osmo.osv"
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 10
+    ctrl.duration = 10.0
+    ctrl.frame_times = [float(i) for i in range(10)]
+    ctrl.range_in = 0.0
+    ctrl.range_out = 10.0
+    ctrl.clips = [{"path": "/tmp/osmo.osv", "start_time": 0.0, "duration": 10.0, "start_frame": 0, "frame_count": 10, "fps": 30.0, "projection": "dual_fisheye"}]
+    ctrl.displayed = (4, raw_l, raw_r)
+    ctrl.frame = 4
+    ctrl.playhead = 4.0
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.auto_operator_mask = True
+    ctrl.mask_show = True
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0, out_time=10.0, excluded_spans=[], clip_density=[], clip_density_param=[],
+        normalize=lambda _d: None, is_time_kept=lambda _t: True,
+    )
+
+    tl = capture_modules.timeline.CaptureTimelinePanel()
+
+    # 1. Live operator-mask preview: BOTH Lens 0 AND Lens 1 render with their operator masks applied.
+    assert ctrl.start_operator_mask()
+    assert ctrl._poll_operator_mask()
+    compose_calls.clear()
+    k0, out0, _ = tl._well_image(ctrl, 0)
+    k1, out1, _ = tl._well_image(ctrl, 1)
+    assert k0[0] == "operator-live" and k1[0] == "operator-live"
+    assert out0.tag == "comp:inv:mask_l"
+    assert out1.tag == "comp:inv:mask_r"
+    assert len(compose_calls) == 2
+
+    # 2. One-sided live update preserves Lens 1's RGB frame and operator mask instead of clearing it.
+    live_idx[0] = 1
+    assert ctrl._poll_operator_mask()
+    compose_calls.clear()
+    _k0b, out0b, _ = tl._well_image(ctrl, 0)
+    _k1b, out1b, _ = tl._well_image(ctrl, 1)
+    assert out0b.tag == "comp:inv:mask_l2"
+    assert out1b.tag == "comp:inv:mask_r"
+    assert compose_calls[0]["frame_rgb"] is raw_l2
+    assert compose_calls[1]["frame_rgb"] is raw_r
+
+    # Complete operator masking so cached masks are ready for all preview modes.
+    done_flag[0] = True
+    assert ctrl._poll_operator_mask()
+    assert ctrl.operator_mask_has_masks()
+
+    # 3. Stage 3 settled preview: BOTH lenses apply operator masks.
+    ctrl.timeline_mode = "mask"
+    tl._well_key = [None, None]
+    compose_calls.clear()
+    _km0, m_out0, _ = tl._well_image(ctrl, 0)
+    _km1, m_out1, _ = tl._well_image(ctrl, 1)
+    assert m_out0.tag == "comp:inv:pm_l0_f4"
+    assert m_out1.tag == "comp:inv:pm_l1_f4"
+
+    # 4. Stage 2 ("range") settled, transport playback, and panorama preview ALSO apply operator masks to BOTH lenses.
+    ctrl.timeline_mode = "range"
+    tl._well_key = [None, None]
+    compose_calls.clear()
+    kr0, r_out0, _ = tl._well_image(ctrl, 0)
+    kr1, r_out1, _ = tl._well_image(ctrl, 1)
+    assert kr0[0] == "raw-opmask" and kr1[0] == "raw-opmask"
+    assert r_out0.tag == "comp:inv:pm_l0_f4"
+    assert r_out1.tag == "comp:inv:pm_l1_f4"
+
+    # Panorama surface accepts "raw-opmask" keys for both lenses so 360 preview displays masked textures.
+    panorama = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+    )
+    tl._panorama_active = True
+    tl._well_key = [kr0, kr1]
+    tl._well_src = ["lfs-vk://masked0", "lfs-vk://masked1"]
+    tl._sync_panorama_surface(ctrl, panorama)
+    panorama.set_capture_panorama.assert_called_once_with(source, 0, "lfs-vk://masked0", "lfs-vk://masked1")
+    tl._panorama_active = False
+
+    # Stage 2 transport playback composites operator masks on BOTH lenses.
+    tl._well_key = [None, None]
+    tl._transport = object()
+    tl._transport_clip = 0
+    tl._transport_snapshot = SimpleNamespace(timestamp=6.0, revision=11, lens_count=2, preview=[raw_l, raw_r])
+    tl._playing = True
+    compose_calls.clear()
+    _kt0, t_out0, _ = tl._well_image(ctrl, 0)
+    _kt1, t_out1, _ = tl._well_image(ctrl, 1)
+    assert t_out0.tag == "comp:inv:pm_l0_f6"
+    assert t_out1.tag == "comp:inv:pm_l1_f6"
+    tl._playing = False
+    tl._transport = None
+
+    # Disabling overlay in Stage 2 cleanly falls back to raw frames on both lenses.
+    ctrl.mask_show = False
+    tl._well_key = [None, None]
+    compose_calls.clear()
+    kr0_off, r_off0, _ = tl._well_image(ctrl, 0)
+    kr1_off, r_off1, _ = tl._well_image(ctrl, 1)
+    assert kr0_off[0] == "raw" and r_off0 is raw_l
+    assert kr1_off[0] == "raw" and r_off1 is raw_r
+    assert len(compose_calls) == 0
+    ctrl.mask_show = True
+
+    # 5. Stage 4 ("match") preview overlays operator masks on BOTH lenses during initializing (with exact frames)
+    # and tracking (including swapped rig order), while keeping "opening" unmasked.
+    ctrl.timeline_mode = "match"
+    ctrl.match_images = [raw_l, raw_r]
+    ctrl.match_source_frames = [5, 5]
+    ctrl.match_source_lenses = [1, 0]
+    ctrl.match_lens_rev = [10, 10]
+    tl._well_key = [None, None]
+
+    ctrl.snap = {"phase": "initializing", "timestamp": 5.0}
+    compose_calls.clear()
+    _ki0, init_out0, _ = tl._well_image(ctrl, 0)
+    _ki1, init_out1, _ = tl._well_image(ctrl, 1)
+    assert init_out0.tag == "comp:inv:pm_l1_f5"
+    assert init_out1.tag == "comp:inv:pm_l0_f5"
+
+    # Initializing WITHOUT exact source frames (leftover startup preview) stays unmasked on both lenses.
+    ctrl.match_source_frames = [None, None]
+    ctrl.match_lens_rev = [11, 11]
+    tl._well_key = [None, None]
+    compose_calls.clear()
+    _ki0_none, init_raw0, _ = tl._well_image(ctrl, 0)
+    _ki1_none, init_raw1, _ = tl._well_image(ctrl, 1)
+    assert init_raw0 is raw_l and init_raw1 is raw_r
+    assert len(compose_calls) == 0
+
+    ctrl.snap = {"phase": "tracking", "timestamp": 7.0}
+    ctrl.match_source_frames = [7, 7]
+    ctrl.match_lens_rev = [12, 12]
+    tl._well_key = [None, None]
+    compose_calls.clear()
+    _ks0, trk_out0, _ = tl._well_image(ctrl, 0)
+    _ks1, trk_out1, _ = tl._well_image(ctrl, 1)
+    assert trk_out0.tag == "comp:inv:pm_l1_f7"
+    assert trk_out1.tag == "comp:inv:pm_l0_f7"
 
 
 def test_capture_allows_blank_bound_project_and_marks_preview_and_publisher_transient(

@@ -1752,7 +1752,8 @@ namespace lfs::slam {
                  frame.pair_index, last_keyframe_time, last_depth_time, captured_depth_pairs.contains(frame.pair_index),
                  keyframes.contains(frame.pair_index), live_depth_enabled, tracked.pose_valid},
                 options.rig_display_interval_s);
-            const double effective_bulk_interval = std::max(options.bulk_publish_interval, 4.0 * last_bulk_duration_s);
+            const double adaptive_bulk_interval = std::min(3.0, 2.0 * last_bulk_duration_s);
+            const double effective_bulk_interval = std::max(options.bulk_publish_interval, adaptive_bulk_interval);
             const bool bulk = force || !state.points.is_valid() ||
                               (sparseMapPublishDue(false, state.points.is_valid(), elapsed(last_bulk),
                                                    effective_bulk_interval) &&

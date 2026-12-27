@@ -44,15 +44,29 @@ namespace lfs::slam {
         float masked_sky_fraction = 0.0f;
     };
 
+    // Detects near-black outside-circle / letterbox border regions connected to all 4 image corners
+    // (such as circular-fisheye lenses) from per-pixel max(R, G, B) values and returns a width*height
+    // mask (1 = active lens pixel, 0 = excluded black corner border). Returns an empty vector when no
+    // valid corner border is present or if the frame is predominantly black, leaving full-frame
+    // denominators unchanged on normal rectilinear imagery.
+    [[nodiscard]] std::vector<uint8_t> buildActiveLensPixelMask(
+        const uint8_t* max_rgb,
+        int width,
+        int height);
+
     // Builds a compact CPU uint8 valid mask (255 = non-sky, 0 = sky) from DA3 sky head output,
     // eroding non-sky boundaries by a small margin so cloud-horizon fringes do not spawn SIFT corners.
+    // Optional `active_pixel_mask` (width * height; nonzero = inside active lens domain, 0 = excluded
+    // outside-circle border) restricts sky classification and sky-fraction denominators to active
+    // sensor pixels so black circular-fisheye corners never dilute `raw_sky_fraction`.
     [[nodiscard]] SkyValidMaskResult buildSkyValidMask(
         const float* sky_prob,
         const float* raw_depth,
         int width,
         int height,
         float sky_threshold,
-        float erosion_margin_fraction = 0.025f);
+        float erosion_margin_fraction = 0.025f,
+        const uint8_t* active_pixel_mask = nullptr);
 
     struct SkyFilterResult {
         std::vector<uint8_t> keep; // 1 = keep, 0 = sky-rejected

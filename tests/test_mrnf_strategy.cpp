@@ -5242,3 +5242,207 @@ TEST(MRNFStrategyTest, ServSignedEvidenceInvariantsAndSymmetricRayDepthGuard) {
     ray_depth::commit(r_in, m_in, s_in, cam, 0.2f, true, 100.0f, &gp_cc);
     EXPECT_GT(m_in[2], 3.5f); // outward move allowed!
 }
+
+TEST(MRNFStrategyTest, ServCameraClearanceBuildResistsCloseOutliersAndCoversNearDomes) {
+    using namespace lfs::training::mrnf_strategy;
+
+    // 1. Multi-camera trajectory (cam_extent = 35m) with 4 isolated close outlier landmarks at 0.15m
+    //    around camera 0 and real surface shells at 2.2m and 3.2m. The robust lower quantile (~p10,
+    //    >= 5th nearest) must resist the close outliers and build a radius covering 0.5-1.2m domes
+    //    while staying strictly clear of the 2.2m real surface.
+    std::vector<SupportEnvelopeCameraSample> cams;
+    cams.reserve(8);
+    for (int i = 0; i < 8; ++i) {
+        SupportEnvelopeCameraSample sample{};
+        sample.position = {5.0f * static_cast<float>(i), 0.0f, 0.0f};
+        cams.push_back(sample);
+    }
+
+    std::vector<float> pts;
+    auto push_pt = [&](const float x, const float y, const float z) {
+        pts.push_back(x);
+        pts.push_back(y);
+        pts.push_back(z);
+    };
+    // 4 close noise outliers at 0.15m from camera 0.
+    push_pt(0.15f, 0.0f, 0.0f);
+    push_pt(-0.15f, 0.0f, 0.0f);
+    push_pt(0.0f, 0.15f, 0.0f);
+    push_pt(0.0f, -0.15f, 0.0f);
+    // 20 real landmarks at 2.2m around camera 0.
+    for (int i = 0; i < 20; ++i) {
+        const float a = 6.2831853f * static_cast<float>(i) / 20.0f;
+        push_pt(2.2f * std::cos(a), 0.0f, 2.2f * std::sin(a));
+    }
+    // 40 real landmarks at 3.2m around camera 0.
+    for (int i = 0; i < 40; ++i) {
+        const float a = 6.2831853f * static_cast<float>(i) / 40.0f;
+        const float y = (i % 2 == 0) ? 0.5f : -0.5f;
+        const float rad = std::sqrt(3.2f * 3.2f - y * y);
+        push_pt(rad * std::cos(a), y, rad * std::sin(a));
+    }
+    // Landmarks around the remaining cameras at 2.5m.
+    for (int c = 1; c < 8; ++c) {
+        for (int i = 0; i < 8; ++i) {
+            const float a = 6.2831853f * static_cast<float>(i) / 8.0f;
+            push_pt(5.0f * static_cast<float>(c), 2.5f * std::cos(a), 2.5f * std::sin(a));
+        }
+    }
+
+    const size_t n_pts = pts.size() / 3u;
+    const auto means = Tensor::from_vector(pts, {n_pts, 3}, Device::CPU);
+    CameraClearance cc;
+    ASSERT_TRUE(cc.build(cams, means));
+    ASSERT_TRUE(cc.valid());
+    EXPECT_EQ(cc.num_spheres(), 8);
+
+    const auto hp = cc.host_params();
+    // World-in-world dome zone (0.5m and 1.0m from camera 0) sits well inside clearance.
+    EXPECT_GT(eval_camera_clearance_penetration(hp, 0.0f, 0.5f, 0.0f), 0.50f);
+    EXPECT_GT(eval_camera_clearance_penetration(hp, 0.0f, 1.0f, 0.0f), 0.20f);
+    // Real surface at 2.2m stays completely outside clearance.
+    EXPECT_FLOAT_EQ(eval_camera_clearance_penetration(hp, 0.0f, 2.2f, 0.0f), 0.0f);
+
+    // 2. Existing sanity bound: radius stays capped at kMaxExtentFraction (0.15) * cam_extent.
+    std::vector<SupportEnvelopeCameraSample> small_cams(4);
+    small_cams[0].position = {0.0f, 0.0f, 0.0f};
+    small_cams[1].position = {4.0f, 0.0f, 0.0f};
+    small_cams[2].position = {2.0f, 0.0f, 0.0f};
+    small_cams[3].position = {1.0f, 0.0f, 0.0f};
+    std::vector<float> far_pts;
+    for (int i = 0; i < 80; ++i) {
+        const float a = 6.2831853f * static_cast<float>(i) / 80.0f;
+        far_pts.push_back(2.0f + 20.0f * std::cos(a));
+        far_pts.push_back(20.0f * std::sin(a));
+        far_pts.push_back(0.0f);
+    }
+    CameraClearance capped_cc;
+    ASSERT_TRUE(capped_cc.build(small_cams, Tensor::from_vector(far_pts, {80, 3}, Device::CPU)));
+    const auto hp_cap = capped_cc.host_params();
+    // cam_extent = 4.0 -> max_r_cap = 0.60.
+    EXPECT_NEAR(eval_camera_clearance_penetration(hp_cap, 0.0f, 0.30f, 0.0f), 0.50f, 1e-4f);
+    EXPECT_FLOAT_EQ(eval_camera_clearance_penetration(hp_cap, 0.0f, 0.65f, 0.0f), 0.0f);
+}
+
+TEST(MRNFStrategyTest, ServSignedEvidenceBroadenedDecayRetireAndGlobalGrowthModeration) {
+    using namespace lfs::training::signed_evidence;
+    constexpr size_t N = 5;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+
+    // Build 5 distinct signed-evidence rows (all tested OUTSIDE camera clearance):
+    //   0: clean strong positive consensus (6 pos observers)
+    //   1: multiview carved (6 neg observers)
+    //   2: strongly multiview conflicted (3 pos + 3 neg observers, 10 alternating sightings)
+    //   3: weakly multiview conflicted (1 pos + 2 neg observers -> conflicted, but not strong)
+    //   4: neutral / single observer (1 pos sighting)
+    std::vector<float> se_host(N * static_cast<size_t>(kStateStride), 0.0f);
+    auto row_ptr = [&](const size_t idx) { return se_host.data() + idx * static_cast<size_t>(kStateStride); };
+
+    for (int k = 0; k < 6; ++k)
+        observe_opacity_gradient(row_ptr(0), -1e-3f, k);
+    for (int k = 0; k < 6; ++k)
+        observe_opacity_gradient(row_ptr(1), 1e-3f, k);
+    for (int k = 0; k < 10; ++k)
+        observe_opacity_gradient(row_ptr(2), (k % 2 == 0) ? 1e-3f : -1e-3f, k % 6);
+    for (int k = 0; k < 6; ++k) {
+        observe_opacity_gradient(row_ptr(3), -1e-3f, 0);
+        observe_opacity_gradient(row_ptr(3), 1e-3f, 1 + (k % 2));
+    }
+    observe_opacity_gradient(row_ptr(4), -1e-3f, 0);
+
+    ASSERT_TRUE(has_strong_positive_consensus(evaluate(row_ptr(0))));
+    ASSERT_TRUE(is_multiview_carved(evaluate(row_ptr(1))));
+    ASSERT_TRUE(is_multiview_conflicted(evaluate(row_ptr(2))));
+    ASSERT_GE(evaluate(row_ptr(2)).neg_observers, 3);
+    ASSERT_TRUE(is_multiview_conflicted(evaluate(row_ptr(3))));
+    ASSERT_EQ(evaluate(row_ptr(3)).neg_observers, 2);
+
+    const auto se_dev = Tensor::from_vector(
+        se_host, {N, static_cast<size_t>(kStateStride)}, Device::CUDA);
+
+    // 1. Outside-clearance opacity decay: carved (1) and strongly conflicted (2) receive accelerated
+    //    decay and lose reach/solid-opacity shelter, while clean positive (0), weakly conflicted (3),
+    //    and neutral (4) preserve identical clean-surface decay.
+    {
+        auto op_dev = Tensor::full({N}, raw_of(0.85f), Device::CUDA);
+        auto sc_dev = Tensor::full({N, 3}, std::log(0.2f), Device::CUDA);
+        const auto reach_dev = Tensor::full({N}, 0.1f, Device::CUDA);
+        mrnf_strategy::launch_mrnf_decay(
+            op_dev.ptr<float>(), sc_dev.ptr<float>(), nullptr, 0,
+            /*opacity_decay=*/0.01f, /*scale_decay=*/0.0f, /*train_t=*/0.0f, N, nullptr,
+            /*rendered_count=*/nullptr, reach_dev.ptr<float>(),
+            /*opaque_preserving=*/false, /*scale_decay_rendered_only=*/false,
+            /*max_elongation_ratio=*/0.0f, /*planar_surfel_mask=*/nullptr, 0,
+            /*opacity_decay_solid=*/0.0005f, /*means=*/nullptr, /*camera_clearance=*/nullptr,
+            se_dev.ptr<float>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto raw_after = op_dev.cpu().to_vector();
+        auto sig = [](const float x) { return 1.0f / (1.0f + std::exp(-x)); };
+        EXPECT_FLOAT_EQ(raw_after[0], raw_after[4]);
+        EXPECT_FLOAT_EQ(raw_after[3], raw_after[4]);
+        EXPECT_GT(sig(raw_after[0]), 0.849f);
+        EXPECT_LT(sig(raw_after[1]), 0.830f);
+        EXPECT_LT(sig(raw_after[2]), 0.840f);
+    }
+
+    // 2. Covered factor & retirement eligibility outside clearance: carved (1) and strongly conflicted (2)
+    //    drop `kept` shelter and become retirement-eligible; clean positive (0), weakly conflicted (3),
+    //    and neutral (4) stay kept.
+    {
+        const auto peak_dev = Tensor::full({N}, 0.02f, Device::CUDA);
+        const auto renders_dev = Tensor::full({N}, 100.0f, Device::CUDA);
+        const auto raw_op_dev = Tensor::full({N}, raw_of(0.80f), Device::CUDA);
+        const auto scales_dev = Tensor::full({N, 3}, std::log(7.0f), Device::CUDA);
+        auto factor_dev = Tensor::empty({N}, Device::CUDA);
+        mrnf_strategy::launch_mrnf_covered_factor(
+            peak_dev.ptr<float>(), renders_dev.ptr<float>(), raw_op_dev.ptr<float>(),
+            scales_dev.ptr<float>(), 30.0f, 0.5f, std::log(6.0f), N, factor_dev.ptr<float>(),
+            nullptr, nullptr, nullptr, se_dev.ptr<float>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto f = factor_dev.cpu().to_vector();
+        EXPECT_LT(f[0], 0.05f);
+        EXPECT_FLOAT_EQ(f[1], 1.0f);
+        EXPECT_FLOAT_EQ(f[2], 1.0f);
+        EXPECT_LT(f[3], 0.05f);
+        EXPECT_LT(f[4], 0.05f);
+
+        const auto pre_kept = Tensor::full({N}, 0.025f, Device::CUDA);
+        auto eligible_dev = Tensor::empty({N}, Device::CUDA, DataType::Bool);
+        auto key_dev = Tensor::empty({N}, Device::CUDA, DataType::Float32);
+        mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+        subsurf.signed_evidence = se_dev.ptr<float>();
+        mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+            peak_dev.ptr<float>(), renders_dev.ptr<float>(), raw_op_dev.ptr<float>(),
+            nullptr, nullptr, nullptr, 0, pre_kept.ptr<float>(),
+            30.0f, 0.5f, 0.01f, N, eligible_dev.ptr<bool>(), key_dev.ptr<float>(), nullptr, &subsurf);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto elig = eligible_dev.cpu().to_vector_bool();
+        EXPECT_FALSE(elig[0]);
+        EXPECT_TRUE(elig[1]);
+        EXPECT_TRUE(elig[2]);
+        EXPECT_FALSE(elig[3]);
+        EXPECT_FALSE(elig[4]);
+    }
+
+    // 3. Global signed_evidence growth moderation: non-giant splats outside clearance still receive
+    //    linear NEED capping (w = min(x^3, x) = x) whenever carved (1) or conflicted (2, 3), while
+    //    clean positive (0) and neutral (4) preserve full cubic growth (w = x^3 = 64).
+    {
+        auto err_dev = Tensor::full({N}, 4.0f, Device::CUDA);
+        const auto small_scales_dev = Tensor::full({N, 3}, std::log(0.2f), Device::CUDA);
+        mrnf_strategy::SubsurfaceBurialGrowthArgs burial{};
+        burial.log_scales = small_scales_dev.ptr<float>();
+        burial.signed_evidence = se_dev.ptr<float>();
+        burial.giant_log_size_floor = std::log(6.0f);
+        mrnf_strategy::launch_fold_need(
+            err_dev.ptr<float>(), /*error_scale=*/1.0f, /*error_max=*/10.0f, /*power=*/3.0f,
+            N, nullptr, &burial);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto w = err_dev.cpu().to_vector();
+        EXPECT_NEAR(w[0], 64.0f, 1e-4f);
+        EXPECT_NEAR(w[1], 4.0f, 1e-4f);
+        EXPECT_NEAR(w[2], 4.0f, 1e-4f);
+        EXPECT_NEAR(w[3], 4.0f, 1e-4f);
+        EXPECT_NEAR(w[4], 64.0f, 1e-4f);
+    }
+}

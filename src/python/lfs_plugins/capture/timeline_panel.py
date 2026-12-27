@@ -674,10 +674,12 @@ class CaptureTimelinePanel(Panel):
             revs = getattr(s, "match_ref_rev" if use_ref else "match_lens_rev", None)
             rev = int(revs[lens]) if (revs and lens < len(revs)) else int(s.match_rev)
             snap_phase = str((getattr(s, "snap", None) or {}).get("phase", "")).lower()
+            src_frames = getattr(s, "match_source_frames", None)
+            has_exact_src_frame = bool(src_frames and lens < len(src_frames) and src_frames[lens] is not None)
             show_mask = bool(
                 not use_ref
                 and img is not None
-                and snap_phase not in ("opening", "initializing")
+                and (snap_phase not in ("opening", "initializing") or (snap_phase == "initializing" and has_exact_src_frame))
                 and getattr(s, "visual_opts", {}).get("show_slam_mask", True)
                 and getattr(s, "source", None) is not None
                 and callable(getattr(s, "has_any_mask", None))
@@ -687,8 +689,7 @@ class CaptureTimelinePanel(Panel):
             src_lenses = getattr(s, "match_source_lenses", None)
             mask_lens = int(src_lenses[lens]) if (src_lenses and lens < len(src_lenses)) else lens
             if show_mask:
-                src_frames = getattr(s, "match_source_frames", None)
-                if src_frames and lens < len(src_frames) and src_frames[lens] is not None:
+                if has_exact_src_frame:
                     frame_idx = int(src_frames[lens])
                     if s.frame_count > 0:
                         frame_idx = max(0, min(s.frame_count - 1, frame_idx))
@@ -775,51 +776,86 @@ class CaptureTimelinePanel(Panel):
                     return key, None, aspect
                 return key, live, aspect
 
+        has_range_op_mask = bool(
+            mode == "range"
+            and getattr(s, "mask_show", True)
+            and callable(getattr(s, "operator_mask_has_masks", None))
+            and s.operator_mask_has_masks()
+            and callable(getattr(s, "operator_mask_for", None))
+        )
+
         def _maybe_compose_scrub_mask(raw_frame, frame_idx: int, base_key):
-            if mode != "mask" or not getattr(s, "mask_show", False):
-                return base_key, raw_frame
-            if not (callable(getattr(s, "has_any_mask", None)) and s.has_any_mask()):
+            if mode == "mask":
+                if not getattr(s, "mask_show", False):
+                    return base_key, raw_frame
+                if not (callable(getattr(s, "has_any_mask", None)) and s.has_any_mask()):
+                    return base_key, raw_frame
+                pal = s.palette()
+                error_rgb = controller_mod._rgb255(pal["error"])
+                warning_rgb = controller_mod._rgb255(pal["warning"])
+                ext_sig = (
+                    s.external_static_mask_signature(lens, frame_idx)
+                    if hasattr(s, "external_static_mask_signature")
+                    else ()
+                )
+                key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], ext_sig, error_rgb, warning_rgb)
+                if key == self._well_key[lens]:
+                    return key, None
+                circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
+                occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
+                    s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
+                )
+                op = (
+                    s.tracked_overlay_mask_for(lens, frame_idx)
+                    if hasattr(s, "tracked_overlay_mask_for")
+                    else (s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None)
+                )
+                paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
+                if not any(m is not None for m in (circ, occ, op, paint)):
+                    return key, raw_frame
+                static = (
+                    s.static_overlay_for(lens, frame_idx)
+                    if hasattr(s, "static_overlay_for")
+                    else (s._static_paint_for(frame_idx)[lens] if hasattr(s, "_static_paint_for") else None)
+                )
+                comp = mk.compose_mask_well(
+                    raw_frame,
+                    circ,
+                    occ,
+                    op,
+                    s.mask_alpha,
+                    error_rgb,
+                    warning_rgb,
+                    True,
+                    [],
+                    paint_masked=paint,
+                    static_masked=static,
+                )
+                return key, comp
+            if not has_range_op_mask:
                 return base_key, raw_frame
             pal = s.palette()
             error_rgb = controller_mod._rgb255(pal["error"])
             warning_rgb = controller_mod._rgb255(pal["warning"])
-            ext_sig = (
-                s.external_static_mask_signature(lens, frame_idx)
-                if hasattr(s, "external_static_mask_signature")
-                else ()
-            )
-            key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], ext_sig, error_rgb, warning_rgb)
+            wells_rev = int(getattr(s, "wells_rev", 0))
+            paint_revs = getattr(s, "paint_rev", None)
+            paint_rev = int(paint_revs[lens]) if (paint_revs and lens < len(paint_revs)) else 0
+            key = (*base_key, "opmask", frame_idx, wells_rev, paint_rev, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None
-            circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
-            occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
-                s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
-            )
-            op = (
-                s.tracked_overlay_mask_for(lens, frame_idx)
-                if hasattr(s, "tracked_overlay_mask_for")
-                else (s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None)
-            )
-            paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
-            if not any(m is not None for m in (circ, occ, op, paint)):
+            op = s.operator_mask_for(lens, frame_idx)
+            if op is None:
                 return key, raw_frame
-            static = (
-                s.static_overlay_for(lens, frame_idx)
-                if hasattr(s, "static_overlay_for")
-                else (s._static_paint_for(frame_idx)[lens] if hasattr(s, "_static_paint_for") else None)
-            )
             comp = mk.compose_mask_well(
                 raw_frame,
-                circ,
-                occ,
+                None,
+                None,
                 op,
-                s.mask_alpha,
+                float(getattr(s, "mask_alpha", 0.55)),
                 error_rgb,
                 warning_rgb,
                 True,
                 [],
-                paint_masked=paint,
-                static_masked=static,
             )
             return key, comp
 
@@ -841,7 +877,7 @@ class CaptureTimelinePanel(Panel):
                 aspect = float(tile.shape[1]) / max(1.0, float(tile.shape[0]))
                 tile_idx = s.frame
                 tile_ts = self._last_scrub_tile_ts
-                if tile_ts is not None and mode == "mask" and getattr(s, "source", None) is not None:
+                if tile_ts is not None and (mode == "mask" or has_range_op_mask) and getattr(s, "source", None) is not None:
                     nf = getattr(s.source, "nearest_frame", None)
                     if callable(nf):
                         try:
@@ -858,7 +894,7 @@ class CaptureTimelinePanel(Panel):
             if frame is not None:
                 aspect = float(frame.shape[1]) / max(1.0, float(frame.shape[0]))
                 snap_idx = s.frame
-                if mode == "mask" and getattr(s, "source", None) is not None:
+                if (mode == "mask" or has_range_op_mask) and getattr(s, "source", None) is not None:
                     nf = getattr(s.source, "nearest_frame", None)
                     snap_ts = getattr(snapshot, "timestamp", None)
                     if callable(nf) and snap_ts is not None:
@@ -927,6 +963,31 @@ class CaptureTimelinePanel(Panel):
                 static_masked=static if s.mask_show else None,
             )
             return key, comp, aspect
+        if has_range_op_mask:
+            pal = s.palette()
+            error_rgb = controller_mod._rgb255(pal["error"])
+            warning_rgb = controller_mod._rgb255(pal["warning"])
+            wells_rev = int(getattr(s, "wells_rev", 0))
+            paint_revs = getattr(s, "paint_rev", None)
+            paint_rev = int(paint_revs[lens]) if (paint_revs and lens < len(paint_revs)) else 0
+            key = ("raw-opmask", s.source, idx, lens, s.frame_preview_revision, wells_rev, paint_rev, error_rgb, warning_rgb)
+            if key == self._well_key[lens]:
+                return key, None, aspect
+            op = s.operator_mask_for(lens, idx)
+            if op is None:
+                return key, frame, aspect
+            comp = mk.compose_mask_well(
+                frame,
+                None,
+                None,
+                op,
+                float(getattr(s, "mask_alpha", 0.55)),
+                error_rgb,
+                warning_rgb,
+                True,
+                [],
+            )
+            return key, comp, aspect
         return ("raw", s.source, idx, lens, s.frame_preview_revision), frame, aspect
 
     def _sync_panorama_surface(self, s, panorama):
@@ -943,7 +1004,7 @@ class CaptureTimelinePanel(Panel):
         urls = []
         for frame_key, url in zip(self._well_key, self._well_src):
             if not frame_key or (
-                frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index
+                frame_key[0] in ("raw", "raw-opmask") and s.source.clip_index_for_frame(frame_key[2]) != index
             ):
                 url = ""
             urls.append(url)

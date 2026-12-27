@@ -314,7 +314,7 @@ namespace lfs::core {
             render_handoff_token_ = 0;
         }
         if (current_token != 0 && current_token == render_handoff_token_) {
-            render_handoff_deadline_ = now + std::chrono::milliseconds(kRenderHandoffLeaseMs);
+            render_handoff_deadline_ = now + std::chrono::milliseconds(kRenderHandoffRenewLeaseMs);
             sync_cv_.notify_all();
             return current_token;
         }
@@ -1075,9 +1075,10 @@ namespace lfs::core {
         auto it = frame_contexts_.find(frame_id);
         if (it != frame_contexts_.end()) {
             if (from_rendering) {
-                const double record_ms = std::chrono::duration<double, std::milli>(
-                                             std::chrono::steady_clock::now() - it->second.timestamp)
-                                             .count();
+                const double raw_record_ms = std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() - it->second.timestamp)
+                                                 .count();
+                const double record_ms = std::clamp(raw_record_ms, 0.0, kMaxViewerRecordSampleMs);
                 std::lock_guard<std::mutex> stats_lock(stats_mutex_);
                 viewer_record_ms_ = viewer_record_ms_ == 0.0
                                         ? record_ms

@@ -2127,8 +2127,11 @@ namespace lfs::slam {
                 timeline_infos.reserve(clips.size());
                 std::vector<RigVideoOptions> clip_readers(clips.size());
 
+                double max_clip_fps = 0.0;
                 for (size_t i = 0; i < clips.size() && !stop.stop_requested(); ++i) {
                     const auto& clip = clips[i];
+                    if (std::isfinite(clip.fps) && clip.fps > max_clip_fps)
+                        max_clip_fps = clip.fps;
                     RigVideoOptions reader;
                     reader.decoding.retain_cpu_preview = false;
                     reader.decoding.read_motion_metadata = false;
@@ -2183,10 +2186,14 @@ namespace lfs::slam {
                     return;
                 }
 
+                constexpr double kMinOperatorMaskPlanFps = 4.0;
+                const double plan_fps = std::max(
+                    kMinOperatorMaskPlanFps,
+                    max_clip_fps > 0.0 ? max_clip_fps : fps_eff);
                 const double begin_t = std::max(0.0, range.in_time);
                 const auto planned_spans = planOperatorMaskSpans(
                     timeline_infos, range, source->duration(), begin_t,
-                    fps_eff, 0, src_times.empty() ? nullptr : &src_times);
+                    plan_fps, 0, src_times.empty() ? nullptr : &src_times);
 
                 size_t total_active_clips = 0;
                 for (size_t i = 0; i < clips.size(); ++i) {
@@ -2228,11 +2235,9 @@ namespace lfs::slam {
                             impl_->status.source_frame = update.source_frame;
                             impl_->status.progress = overall;
                             impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
-                            if (update.preview_left.is_valid() || update.preview_right.is_valid()) {
-                                impl_->preview.left = update.preview_left;
-                                impl_->preview.right = update.preview_right;
-                                impl_->preview.mask_left = update.preview_mask_left;
-                                impl_->preview.mask_right = update.preview_mask_right;
+                            if (mergeOperatorPreviewUpdate(impl_->preview.left, impl_->preview.right,
+                                                           impl_->preview.mask_left, impl_->preview.mask_right,
+                                                           update)) {
                                 ++impl_->preview.revision;
                             }
                         });

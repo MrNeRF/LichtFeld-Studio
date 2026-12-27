@@ -51,7 +51,7 @@ namespace lfs::training::mrnf_strategy {
                     burial.camera_clearance,
                     burial.means[i * 3u + 0u], burial.means[i * 3u + 1u], burial.means[i * 3u + 2u]);
             }
-            if (burial.signed_evidence != nullptr && (clearance_pen > 0.0f || is_giant)) {
+            if (burial.signed_evidence != nullptr) {
                 const auto ev = signed_evidence::evaluate(
                     burial.signed_evidence + i * static_cast<size_t>(signed_evidence::kStateStride));
                 if (clearance_pen > 0.0f && !signed_evidence::has_strong_positive_consensus(ev)) {
@@ -62,8 +62,8 @@ namespace lfs::training::mrnf_strategy {
                     w *= keep * keep;
                 }
                 // SERV-inspired moderation (Juan Rafael Salas Molina, https://juanrafaelsalas.github.io/serv/):
-                // prevent oversized or near-camera splats with conflicting or negative multi-view opacity
-                // gradients from hijacking cubic NEED growth budget.
+                // prevent splats with conflicting or negative multi-view opacity gradients from hijacking
+                // cubic NEED growth budget anywhere in the scene.
                 if (signed_evidence::is_multiview_carved(ev) || signed_evidence::is_multiview_conflicted(ev)) {
                     w = fminf(w, x);
                 }

@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <glm/glm.hpp>
 #include <istream>
@@ -1446,14 +1447,17 @@ namespace lfs::training {
             params.model_type = static_cast<lfs::core::CameraModelType>(source.model);
             params.num_distortion = std::clamp(source.num_distortion, 0, 12);
             std::copy_n(source.distortion.begin(), params.num_distortion, params.distortion);
-            params.view = true;
-            std::copy(face.source_from_face.begin(), face.source_from_face.end(), params.view_rotation);
-
             const bool fisheye = source.model == sky::kModelFisheye ||
                                  source.model == sky::kModelThinPrismFisheye;
+            params.view = (source.model != sky::kModelPinhole);
+            if (params.view)
+                std::copy(face.source_from_face.begin(), face.source_from_face.end(), params.view_rotation);
+
             const float radial_limit = source.fisheye_radial_limit > 0.0f
                                            ? source.fisheye_radial_limit
-                                           : static_cast<float>(lfs::core::fisheye_radial_limit(source.distortion.data()));
+                                           : (fisheye
+                                                  ? static_cast<float>(lfs::core::fisheye_radial_limit(source.distortion.data()))
+                                                  : 0.0f);
             const size_t base_offset = rgba_blob.size();
             const size_t pixels = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             constexpr size_t kChannels = kernels::kSfmThumbChannels;
@@ -1462,14 +1466,21 @@ namespace lfs::training {
                 for (int x = 0; x < camera.width; ++x) {
                     const float nx = (static_cast<float>(x) + 0.5f - params.dst_cx) / params.dst_fx;
                     const float ny = (static_cast<float>(y) + 0.5f - params.dst_cy) / params.dst_fy;
-                    const auto* r = params.view_rotation;
-                    const float3 direction{
-                        r[0] * nx + r[1] * ny + r[2],
-                        r[3] * nx + r[4] * ny + r[5],
-                        r[6] * nx + r[7] * ny + r[8],
-                    };
-                    if (fisheye && !(parent::density(params, direction, radial_limit) > 0.0f))
-                        continue;
+                    if (fisheye) {
+                        const auto* r = params.view_rotation;
+                        const float3 direction{
+                            r[0] * nx + r[1] * ny + r[2],
+                            r[3] * nx + r[4] * ny + r[5],
+                            r[6] * nx + r[7] * ny + r[8],
+                        };
+                        if (!(parent::density(params, direction, radial_limit) > 0.0f))
+                            continue;
+                    } else if (source.model == sky::kModelPinhole && source.native_lens_domain && radial_limit > 0.0f) {
+                        float dx_out = 0.0f, dy_out = 0.0f, xx = 0.0f, xy = 0.0f, yy = 0.0f;
+                        if (!(nx * nx + ny * ny < radial_limit * radial_limit) ||
+                            !lfs::core::detail::opencv_lens(params.distortion, nx, ny, dx_out, dy_out, xx, xy, yy))
+                            continue;
+                    }
                     const float2 source_position = lfs::core::detail::source_position(
                         static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, params);
                     std::array<float, 3> rgb{};
@@ -1490,12 +1501,41 @@ namespace lfs::training {
 
     void BackgroundSH::populate_multiview_thumbs(const std::vector<ParallaxViewInput>& views) {
         clear_multiview_thumbs();
+        std::deque<ParallaxThumbnailFace> synthesized_faces;
         std::vector<ThumbnailCandidate> candidates;
+        auto push_virtual_face = [&](const ParallaxViewInput& view,
+                                     const std::array<float, 9>& source_from_face,
+                                     const int width, const int height,
+                                     const double fx, const double fy,
+                                     const double cx, const double cy) {
+            ParallaxThumbnailFace face{};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    double sum = 0.0;
+                    for (int k = 0; k < 3; ++k)
+                        sum += static_cast<double>(source_from_face[static_cast<size_t>(k * 3 + r)]) *
+                               view.rotation_w2c[static_cast<size_t>(k * 3 + c)];
+                    face.rotation_w2c[static_cast<size_t>(r * 3 + c)] = sum;
+                }
+            }
+            face.cam_center = view.cam_center;
+            face.source_from_face = source_from_face;
+            face.fx = fx;
+            face.fy = fy;
+            face.cx = cx;
+            face.cy = cy;
+            face.width = width;
+            face.height = height;
+            synthesized_faces.push_back(face);
+            candidates.push_back({.source = &view, .face = &synthesized_faces.back(), .width = width, .height = height});
+        };
         for (const auto& view : views) {
             const bool valid_source = view.width > 0 && view.height > 0 && view.fx > 0.0 && view.fy > 0.0 &&
                                       view.rgb_hwc.size() >= static_cast<size_t>(view.width) *
                                                                  static_cast<size_t>(view.height) * 3u;
-            if (!view.thumbnail_faces.empty() && valid_source) {
+            if (!valid_source)
+                continue;
+            if (!view.thumbnail_faces.empty()) {
                 for (const auto& face : view.thumbnail_faces) {
                     if (face.width <= 0 || face.height <= 0 || !(face.fx > 0.0) || !(face.fy > 0.0))
                         continue;
@@ -1504,9 +1544,41 @@ namespace lfs::training {
                     if (width >= 8 && height >= 8)
                         candidates.push_back({.source = &view, .face = &face, .width = width, .height = height});
                 }
-            } else if (view.model == sky::kModelPinhole && !view.has_distortion && valid_source &&
+            } else if (view.model == sky::kModelPinhole && !view.has_distortion &&
                        view.width >= 8 && view.height >= 8) {
                 candidates.push_back({.source = &view, .width = view.width, .height = view.height});
+            } else if (view.model == sky::kModelPinhole && view.has_distortion &&
+                       view.width >= 8 && view.height >= 8) {
+                constexpr std::array<float, 9> kIdentity{1.0f, 0.0f, 0.0f,
+                                                         0.0f, 1.0f, 0.0f,
+                                                         0.0f, 0.0f, 1.0f};
+                push_virtual_face(view, kIdentity, view.width, view.height,
+                                  view.fx, view.fy, view.cx, view.cy);
+            } else if ((view.model == sky::kModelFisheye || view.model == sky::kModelThinPrismFisheye) &&
+                       view.width >= 16 && view.height >= 16) {
+                // Synthesize 90-deg tangent pinhole faces so native fisheye lenses participate
+                // identically in multi-view aperture verification without enlarging SfmThumbCamera.
+                const int face_dim = std::clamp(std::min(view.width, view.height) / 2, 16, 96);
+                const double half = 0.5 * static_cast<double>(face_dim);
+                constexpr std::array<float, 9> kFwd{1.0f, 0.0f, 0.0f,
+                                                    0.0f, 1.0f, 0.0f,
+                                                    0.0f, 0.0f, 1.0f};
+                push_virtual_face(view, kFwd, face_dim, face_dim, half, half, half, half);
+                const bool wide_fov = !(view.fisheye_radial_limit > 0.0f && view.fisheye_radial_limit <= 0.95f);
+                if (wide_fov) {
+                    constexpr float kC60 = 0.5f;
+                    constexpr float kS60 = 0.8660254037844386f;
+                    const std::array<std::array<float, 9>, 4> kRing{{
+                        // Yaw -60 deg (left), yaw +60 deg (right)
+                        {kC60, 0.0f, -kS60, 0.0f, 1.0f, 0.0f, kS60, 0.0f, kC60},
+                        {kC60, 0.0f, kS60, 0.0f, 1.0f, 0.0f, -kS60, 0.0f, kC60},
+                        // Pitch +60 deg (up toward -Y), pitch -60 deg (down toward +Y)
+                        {1.0f, 0.0f, 0.0f, 0.0f, kC60, -kS60, 0.0f, kS60, kC60},
+                        {1.0f, 0.0f, 0.0f, 0.0f, kC60, kS60, 0.0f, -kS60, kC60},
+                    }};
+                    for (const auto& s2f : kRing)
+                        push_virtual_face(view, s2f, face_dim, face_dim, half, half, half, half);
+                }
             }
         }
         // Photographs are sampled whole, so every face orientation of a split photograph gets verified.
@@ -2204,15 +2276,17 @@ namespace lfs::training {
             means.shape()[0] < 2048 || means.device() != Device::CUDA || means.dtype() != DataType::Float32)
             return;
 
-        // The support projection uses the actual pinhole training grid, including split, undistorted views, through
-        // ideal pinhole intrinsics: exactly the views the per-view classifier runs on. Fisheyes and the distorted
-        // pinholes FastGS renders through their lenses retain the spherical prior.
+        // Accept all finite pinhole and calibrated native/GUT lens views (distorted pinhole,
+        // OpenCV fisheye, thin-prism fisheye) through the unified geometric SfM sky pipeline.
         std::unordered_set<int> seen;
         std::vector<const lfs::core::Camera*> photographs;
         for (const auto& camera : cameras) {
             if (!camera)
                 return;
-            if (const auto view = sky_camera(*camera); view.model != sky::kModelPinhole || view.calibrated)
+            const auto view = sky_camera(*camera);
+            if ((view.model != sky::kModelPinhole && !view.calibrated) ||
+                !kernels::finite_intrinsics(view) ||
+                (view.calibrated && !(view.radial_limit > 0.0f)))
                 return;
             if (seen.insert(camera->photograph_uid()).second)
                 photographs.push_back(camera.get());
@@ -2405,6 +2479,10 @@ namespace lfs::training {
             return false;
         }
         auto view = sky_camera(camera);
+        if ((view.model != sky::kModelPinhole && !view.calibrated) ||
+            !kernels::finite_intrinsics(view) ||
+            (view.calibrated && !(view.radial_limit > 0.0f)))
+            return false;
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         if (height == 0 || width == 0 || photo_chw.shape()[1] != height || photo_chw.shape()[2] != width)
@@ -2473,148 +2551,116 @@ namespace lfs::training {
         }
         make_home(seal_depth_out, stream);
 
-        // The SfM support field projects landmarks through ideal pinhole intrinsics.
-        if (has_sfm_support() && view.model == sky::kModelPinhole && !view.calibrated) {
-            constexpr size_t side = kernels::kSupportPatch;
-            const size_t cols = (width + side - 1) / side;
-            const size_t rows = (height + side - 1) / side;
-            const size_t patches = cols * rows;
-            if (!sfm_patch_scratch_.is_valid() || sfm_patch_scratch_.numel() < patches * 12)
-                sfm_patch_scratch_ = Tensor::empty({patches * 12}, Device::CUDA, DataType::Float32);
-            make_home(sfm_patch_scratch_, stream);
+        // Unified geometric SfM sky classification across all pinhole and calibrated lens models.
+        constexpr size_t side = kernels::kSupportPatch;
+        const size_t cols = (width + side - 1) / side;
+        const size_t rows = (height + side - 1) / side;
+        const size_t patches = cols * rows;
+        if (!sfm_patch_scratch_.is_valid() || sfm_patch_scratch_.numel() < patches * 12)
+            sfm_patch_scratch_ = Tensor::empty({patches * 12}, Device::CUDA, DataType::Float32);
+        make_home(sfm_patch_scratch_, stream);
 
-            // Resolution-scaled 2x-extent support grid keeps landmark density per support cell
-            // invariant between 1600w and 4K (16px at <=1066p, 32px at 2160p).
-            const int min_dim = static_cast<int>(std::min(width, height));
-            const int sup_scale = std::max(1, static_cast<int>(std::lround(static_cast<float>(min_dim) / 1066.0f)));
-            const int scols = (static_cast<int>(cols) + sup_scale - 1) / sup_scale;
-            const int srows = (static_cast<int>(rows) + sup_scale - 1) / sup_scale;
-            const int off_x = scols / 2;
-            const int off_y = srows / 2;
-            const size_t ex_cells = static_cast<size_t>(scols + 2 * off_x) * static_cast<size_t>(srows + 2 * off_y);
-            const size_t scells = static_cast<size_t>(scols) * static_cast<size_t>(srows);
-            const size_t links_u32 = (patches + 1u) / 2u;
-            const size_t u32_needed = 2u * ex_cells + static_cast<size_t>(2 * scols) + 128u + links_u32;
-            const size_t u8_needed = scells + 2u * patches;
-            if (!sfm_geom_u32_.is_valid() || sfm_geom_u32_.numel() < u32_needed)
-                sfm_geom_u32_ = Tensor::empty({u32_needed}, Device::CUDA, DataType::Int32);
-            if (!sfm_geom_u8_.is_valid() || sfm_geom_u8_.numel() < u8_needed)
-                sfm_geom_u8_ = Tensor::empty({u8_needed}, Device::CUDA, DataType::UInt8);
-            if (!sfm_geom_plane_z_.is_valid() || sfm_geom_plane_z_.numel() < scells)
-                sfm_geom_plane_z_ = Tensor::empty({scells}, Device::CUDA, DataType::Float32);
-            if (!sfm_geom_dome_.is_valid() || sfm_geom_dome_.numel() < patches * 4u)
-                sfm_geom_dome_ = Tensor::empty({patches * 4u}, Device::CUDA, DataType::Float32);
-            if (!sfm_geom_gain_.is_valid() || sfm_geom_gain_.numel() < 2u)
-                sfm_geom_gain_ = Tensor::empty({2u}, Device::CUDA, DataType::Float32);
-            make_home(sfm_geom_u32_, stream);
-            make_home(sfm_geom_u8_, stream);
-            make_home(sfm_geom_plane_z_, stream);
-            make_home(sfm_geom_dome_, stream);
-            make_home(sfm_geom_gain_, stream);
+        // Resolution-scaled 2x-extent support grid keeps landmark density per support cell
+        // invariant between 1600w and 4K (16px at <=1066p, 32px at 2160p).
+        const int min_dim = static_cast<int>(std::min(width, height));
+        const int sup_scale = std::max(1, static_cast<int>(std::lround(static_cast<float>(min_dim) / 1066.0f)));
+        const int scols = (static_cast<int>(cols) + sup_scale - 1) / sup_scale;
+        const int srows = (static_cast<int>(rows) + sup_scale - 1) / sup_scale;
+        const int off_x = scols / 2;
+        const int off_y = srows / 2;
+        const size_t ex_cells = static_cast<size_t>(scols + 2 * off_x) * static_cast<size_t>(srows + 2 * off_y);
+        const size_t scells = static_cast<size_t>(scols) * static_cast<size_t>(srows);
+        const size_t links_u32 = (patches + 1u) / 2u;
+        const size_t u32_needed = 2u * ex_cells + static_cast<size_t>(2 * scols) + 128u + links_u32;
+        const size_t u8_needed = scells + 2u * patches;
+        if (!sfm_geom_u32_.is_valid() || sfm_geom_u32_.numel() < u32_needed)
+            sfm_geom_u32_ = Tensor::empty({u32_needed}, Device::CUDA, DataType::Int32);
+        if (!sfm_geom_u8_.is_valid() || sfm_geom_u8_.numel() < u8_needed)
+            sfm_geom_u8_ = Tensor::empty({u8_needed}, Device::CUDA, DataType::UInt8);
+        if (!sfm_geom_plane_z_.is_valid() || sfm_geom_plane_z_.numel() < scells)
+            sfm_geom_plane_z_ = Tensor::empty({scells}, Device::CUDA, DataType::Float32);
+        if (!sfm_geom_dome_.is_valid() || sfm_geom_dome_.numel() < patches * 4u)
+            sfm_geom_dome_ = Tensor::empty({patches * 4u}, Device::CUDA, DataType::Float32);
+        if (!sfm_geom_gain_.is_valid() || sfm_geom_gain_.numel() < 2u)
+            sfm_geom_gain_ = Tensor::empty({2u}, Device::CUDA, DataType::Float32);
+        make_home(sfm_geom_u32_, stream);
+        make_home(sfm_geom_u8_, stream);
+        make_home(sfm_geom_plane_z_, stream);
+        make_home(sfm_geom_dome_, stream);
+        make_home(sfm_geom_gain_, stream);
 
-            kernels::SfmMultiViewThumbs mv_thumbs{};
-            if (mv_thumb_count_ >= 3 && mv_thumb_cams_.is_valid() && mv_thumb_rgb_.is_valid()) {
-                mv_thumb_cams_.sync_to_stream(stream);
-                mv_thumb_rgb_.sync_to_stream(stream);
-                mv_thumbs = kernels::SfmMultiViewThumbs{
-                    .cams = reinterpret_cast<const kernels::SfmThumbCamera*>(mv_thumb_cams_.ptr<int32_t>()),
-                    .rgb = mv_thumb_rgb_.ptr<uint8_t>(),
-                    .count = mv_thumb_count_};
-            }
-
-            auto* u32_base = reinterpret_cast<uint32_t*>(sfm_geom_u32_.ptr<int32_t>());
-            auto* u8_base = sfm_geom_u8_.ptr<uint8_t>();
-            auto* gain_hist_ptr = u32_base + 2u * ex_cells + static_cast<size_t>(2 * scols);
-            const kernels::SfmSupportGeometry geom{
-                .sup_scale = sup_scale,
-                .scols = scols,
-                .srows = srows,
-                .off_x = off_x,
-                .off_y = off_y,
-                .max_finite_depth = (sfm_capture_radius_ > 0.0f) ? 8.0f * sfm_capture_radius_ : 0.0f,
-                .sup_count = u32_base,
-                .sup_zmin_bits = u32_base + ex_cells,
-                .edge_hits = u32_base + 2u * ex_cells,
-                .cell_flags = u8_base,
-                .cell_plane_z = sfm_geom_plane_z_.ptr<float>(),
-                .patch_dome = reinterpret_cast<float4*>(sfm_geom_dome_.ptr<float>()),
-                .gain_hist = gain_hist_ptr,
-                .photo_gain = sfm_geom_gain_.ptr<float>(),
-                .flood_links = reinterpret_cast<uint16_t*>(gain_hist_ptr + 128u),
-                .flood_a = u8_base + scells,
-                .flood_b = u8_base + scells + patches,
-                .mv_thumbs = mv_thumbs};
-
-            sfm_points_.sync_to_stream(stream);
-            kernels::SfmSkyPriorGrid prior{};
-            const kernels::SfmSkyPriorGrid* prior_ptr = nullptr;
-            if (has_sky_prior()) {
-                sky_prior_p_.sync_to_stream(stream);
-                sky_prior_rgb_.sync_to_stream(stream);
-                prior = kernels::SfmSkyPriorGrid{
-                    .p_sky = sky_prior_p_.ptr<float>(),
-                    .rgb_sky = sky_prior_rgb_.ptr<float>(),
-                    .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-                    .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-                    .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                    .az_bins = kParallaxAzBins,
-                    .el_bins = kParallaxElBins};
-                prior_ptr = &prior;
-            }
-            const float* sh_ptr = (values_.is_valid() && !is_closed_black()) ? values_.ptr<float>() : nullptr;
-            kernels::launch_sfm_ray_labels(
-                view, make_float3(up_axis_[0], up_axis_[1], up_axis_[2]),
-                sfm_points_.ptr<float>(), static_cast<int>(sfm_points_.shape()[0]), sfm_enclosed_,
-                sfm_patch_scratch_.ptr<float>(), photo, sfm_raw_scratch_.ptr<uint8_t>(),
-                sfm_clear_scratch_.ptr<uint8_t>(), fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(),
-                seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f, sh_ptr, degree_, prior_ptr,
-                &geom, valid_ptr);
-            if (sfm_enclosed_) {
-                // The enclosure label conveys no depth. Fit geometry for
-                // one pass before asking it to cover the whole image. An
-                // explicit coverage loss needs no random backdrop here.
-                fg_seal_out.zero_();
-                if (step_ < static_cast<std::int64_t>(sfm_view_count_))
-                    seal_depth_out.zero_();
-            }
-            return true;
+        kernels::SfmMultiViewThumbs mv_thumbs{};
+        if (mv_thumb_count_ >= 3 && mv_thumb_cams_.is_valid() && mv_thumb_rgb_.is_valid()) {
+            mv_thumb_cams_.sync_to_stream(stream);
+            mv_thumb_rgb_.sync_to_stream(stream);
+            mv_thumbs = kernels::SfmMultiViewThumbs{
+                .cams = reinterpret_cast<const kernels::SfmThumbCamera*>(mv_thumb_cams_.ptr<int32_t>()),
+                .rgb = mv_thumb_rgb_.ptr<uint8_t>(),
+                .count = mv_thumb_count_};
         }
-        if (!has_sky_prior())
-            return false;
-        sky_prior_p_.sync_to_stream(stream);
-        sky_prior_rgb_.sync_to_stream(stream);
-        const kernels::SfmSkyPriorGrid prior{
-            .p_sky = sky_prior_p_.ptr<float>(),
-            .rgb_sky = sky_prior_rgb_.ptr<float>(),
-            .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-            .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-            .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-            .az_bins = kParallaxAzBins,
-            .el_bins = kParallaxElBins};
-        kernels::SkyResidualGrid res{};
-        const float strength = residual_strength();
-        const bool use_res = strength > 0.0f && has_residual_map();
-        if (use_res) {
-            render_residual().sync_to_stream(stream);
-            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-            res = kernels::SkyResidualGrid{
-                .res_rgb = render_residual().ptr<float>(),
-                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-                .width = res_width_,
-                .height = res_height_,
-                .el_min = res_el_min_,
-                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-                .prior_el_bins = use_prior ? kParallaxElBins : 0,
+
+        auto* u32_base = reinterpret_cast<uint32_t*>(sfm_geom_u32_.ptr<int32_t>());
+        auto* u8_base = sfm_geom_u8_.ptr<uint8_t>();
+        auto* gain_hist_ptr = u32_base + 2u * ex_cells + static_cast<size_t>(2 * scols);
+        const kernels::SfmSupportGeometry geom{
+            .sup_scale = sup_scale,
+            .scols = scols,
+            .srows = srows,
+            .off_x = off_x,
+            .off_y = off_y,
+            .max_finite_depth = (sfm_capture_radius_ > 0.0f) ? 8.0f * sfm_capture_radius_ : 0.0f,
+            .sup_count = u32_base,
+            .sup_zmin_bits = u32_base + ex_cells,
+            .edge_hits = u32_base + 2u * ex_cells,
+            .cell_flags = u8_base,
+            .cell_plane_z = sfm_geom_plane_z_.ptr<float>(),
+            .patch_dome = reinterpret_cast<float4*>(sfm_geom_dome_.ptr<float>()),
+            .gain_hist = gain_hist_ptr,
+            .photo_gain = sfm_geom_gain_.ptr<float>(),
+            .flood_links = reinterpret_cast<uint16_t*>(gain_hist_ptr + 128u),
+            .flood_a = u8_base + scells,
+            .flood_b = u8_base + scells + patches,
+            .mv_thumbs = mv_thumbs};
+
+        const float* points_ptr = nullptr;
+        int points_count = 0;
+        if (has_sfm_support()) {
+            sfm_points_.sync_to_stream(stream);
+            points_ptr = sfm_points_.ptr<float>();
+            points_count = static_cast<int>(sfm_points_.shape()[0]);
+        }
+        kernels::SfmSkyPriorGrid prior{};
+        const kernels::SfmSkyPriorGrid* prior_ptr = nullptr;
+        if (has_sky_prior()) {
+            sky_prior_p_.sync_to_stream(stream);
+            sky_prior_rgb_.sync_to_stream(stream);
+            prior = kernels::SfmSkyPriorGrid{
+                .p_sky = sky_prior_p_.ptr<float>(),
+                .rgb_sky = sky_prior_rgb_.ptr<float>(),
                 .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
                 .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
                 .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                .strength = strength};
+                .az_bins = kParallaxAzBins,
+                .el_bins = kParallaxElBins};
+            prior_ptr = &prior;
         }
-        kernels::launch_build_sfm_sky_masks(
-            values_.ptr<float>(), degree_, view, prior, photo,
-            sfm_raw_scratch_.ptr<uint8_t>(), sfm_clear_scratch_.ptr<uint8_t>(),
-            fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(), seal_depth_out.ptr<float>(), stream,
-            use_res ? &res : nullptr, valid_ptr);
+        const float* sh_ptr = (values_.is_valid() && !is_closed_black()) ? values_.ptr<float>() : nullptr;
+        const bool enclosed = has_sfm_support() && sfm_enclosed_;
+        kernels::launch_sfm_ray_labels(
+            view, make_float3(up_axis_[0], up_axis_[1], up_axis_[2]),
+            points_ptr, points_count, enclosed,
+            sfm_patch_scratch_.ptr<float>(), photo, sfm_raw_scratch_.ptr<uint8_t>(),
+            sfm_clear_scratch_.ptr<uint8_t>(), fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(),
+            seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f, sh_ptr, degree_, prior_ptr,
+            &geom, valid_ptr);
+        if (enclosed) {
+            // The enclosure label conveys no depth. Fit geometry for
+            // one pass before asking it to cover the whole image. An
+            // explicit coverage loss needs no random backdrop here.
+            fg_seal_out.zero_();
+            if (step_ < static_cast<std::int64_t>(sfm_view_count_))
+                seal_depth_out.zero_();
+        }
         return true;
     }
 

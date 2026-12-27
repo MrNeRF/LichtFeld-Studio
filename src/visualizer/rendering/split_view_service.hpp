@@ -64,6 +64,18 @@ namespace lfs::vis {
 
     class LFS_VIS_API SplitViewService {
     public:
+        struct SavedViewportProjection {
+            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+            bool equirectangular = false;
+            bool orthographic = false;
+            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+        };
+
+        struct ProjectionRestoreResult {
+            bool restored = false;
+            std::optional<bool> restore_equirectangular;
+        };
+
         struct ModeChangeResult {
             SplitViewMode previous_mode = SplitViewMode::Disabled;
             SplitViewMode current_mode = SplitViewMode::Disabled;
@@ -98,6 +110,10 @@ namespace lfs::vis {
         [[nodiscard]] ModeChangeResult handleSceneLoaded(RenderSettings& settings);
         [[nodiscard]] ModeChangeResult handleSceneCleared(RenderSettings& settings);
         [[nodiscard]] ModeChangeResult handleComparableNodesChanged(RenderSettings& settings, SceneManager* scene_manager);
+        void capturePreCameraViewProjection(const RenderSettings& settings);
+        [[nodiscard]] bool hasPreCameraViewProjection() const noexcept { return pre_camera_view_projection_.has_value(); }
+        void clearPreCameraViewProjection() noexcept { pre_camera_view_projection_.reset(); }
+        [[nodiscard]] ProjectionRestoreResult restorePreCameraViewProjection(RenderSettings& settings);
         void advanceSplitOffset(RenderSettings& settings);
         [[nodiscard]] SplitViewInfo getInfo() const;
         [[nodiscard]] std::optional<SplitViewInfo> getInfoIfChanged(std::uint64_t& generation) const;
@@ -128,6 +144,8 @@ namespace lfs::vis {
         SplitViewInfo current_info_;
         std::uint64_t info_generation_ = 0;
         std::optional<GTComparisonContext> gt_context_;
+        std::optional<SavedViewportProjection> pre_gt_projection_;
+        std::optional<SavedViewportProjection> pre_camera_view_projection_;
         bool pre_gt_equirectangular_ = false;
         bool pre_gt_show_camera_frustums_ = false;
         bool gt_forced_camera_frustums_off_ = false;

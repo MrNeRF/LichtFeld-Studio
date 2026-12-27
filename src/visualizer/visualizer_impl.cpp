@@ -3010,7 +3010,7 @@ namespace lfs::vis {
         }
         const bool defer_training_preview = isPreparingTrainingPreview();
         const bool poll_arena_retry = !defer_training_preview && rendering_manager_ &&
-                                      rendering_manager_->hasParkedArenaRetry();
+                                      rendering_manager_->hasParkedTrainingRetry();
         // The window manager ends a wait early for its own work, such as a due swapchain
         // resize, without reporting an event. One frame per display interval picks that up.
         if (poll_arena_retry)
@@ -3062,7 +3062,7 @@ namespace lfs::vis {
         }
 
         if (poll_arena_retry) {
-            // Poll only the arena here. A frame starts once it is ready or another wake is due.
+            // Poll only the arena/lock retry here. A frame starts once it is ready or another wake is due.
             const auto wait_started = std::chrono::steady_clock::now();
             const bool was_closing = window_manager_->shouldClose();
             double remaining = *wait_seconds;
@@ -3071,8 +3071,9 @@ namespace lfs::vis {
                 if (window_manager_->frameInput().had_event || hasPendingWork() ||
                     (!was_closing && window_manager_->shouldClose()))
                     break;
-                rendering_manager_->pollParkedArenaRetry();
-                if (!rendering_manager_->hasParkedArenaRetry()) {
+                rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+                rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
+                if (!rendering_manager_->hasParkedTrainingRetry()) {
                     timeout_source = kArenaReadyWake;
                     break;
                 }
@@ -3560,10 +3561,11 @@ namespace lfs::vis {
                     std::chrono::duration<double>(ready_at - std::chrono::steady_clock::now()).count();
                 if (remaining <= 0.0)
                     break;
-                if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry() &&
+                if (rendering_manager_ && rendering_manager_->hasParkedTrainingRetry() &&
                     !isPreparingTrainingPreview()) {
-                    rendering_manager_->pollParkedArenaRetry();
-                    if (!rendering_manager_->hasParkedArenaRetry())
+                    rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+                    rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
+                    if (!rendering_manager_->hasParkedTrainingRetry())
                         break;
                     remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
                 }
@@ -3717,7 +3719,8 @@ namespace lfs::vis {
             rendering_manager_->pollTrainingRefresh(
                 trainer_manager_ && trainer_manager_->isRunning(),
                 trainer_manager_ ? trainer_manager_->getCurrentIteration() : 0);
-            rendering_manager_->pollParkedArenaRetry();
+            rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+            rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
         auto* const window = window_manager_->getWindow();
@@ -3745,6 +3748,7 @@ namespace lfs::vis {
         if (has_rendered_view_fingerprint_ && !defer_training_preview &&
             current_view_fingerprint != last_rendered_view_fingerprint_ &&
             rendering_manager_->pendingDirtyMask() == 0 &&
+            !rendering_manager_->hasParkedTrainingRetry() &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring) {
             rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::SceneChange, "view_inputs_changed");
         }
@@ -3788,6 +3792,7 @@ namespace lfs::vis {
         }
         if (has_rendered_view_fingerprint_ && !defer_training_preview && ledger_plan.present &&
             ledger_plan.render_views == 0 &&
+            !rendering_manager_->hasParkedTrainingRetry() &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring &&
             current_view_fingerprint != last_rendered_view_fingerprint_) {
             rendering_manager_->frameDemandLedger().countStaleView();
@@ -3878,11 +3883,14 @@ namespace lfs::vis {
                 rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
-            last_rendered_view_fingerprint_ = current_view_fingerprint;
-            has_rendered_view_fingerprint_ = true;
-            // A preview refresh parked until training frees the shared scratch
-            // changed nothing on screen; present once it has rendered.
-            if (preview_refresh_only && rendering_manager_->hasParkedArenaRetry()) {
+            if (vulkan_frame.rendered ||
+                (!vulkan_frame.deferred && !rendering_manager_->hasParkedTrainingRetry())) {
+                last_rendered_view_fingerprint_ = current_view_fingerprint;
+                has_rendered_view_fingerprint_ = true;
+            }
+            // A preview refresh parked until training frees the shared scratch or
+            // model locks changed nothing on screen; present once it has rendered.
+            if (preview_refresh_only && rendering_manager_->hasParkedTrainingRetry()) {
                 if (scene_capture_jobs_.hasActive())
                     scene_capture_jobs_.cancelActive();
                 waitForNextEvent(is_training);

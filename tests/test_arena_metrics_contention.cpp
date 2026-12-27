@@ -1481,7 +1481,13 @@ TEST(ViewerTurnBudget, ReproducesTheShippedScheduleAndBoundsSlowFrames) {
     EXPECT_EQ(trainingTurnsPerViewerFrame(1e6, 1.0), 64u);
     EXPECT_DOUBLE_EQ(idlePreviewIntervalSec(0.0), 0.0);
     EXPECT_NEAR(idlePreviewIntervalSec(23.0), 0.552, 1e-3);
-    EXPECT_NEAR(idlePreviewIntervalSec(2500.0), 60.0, 1e-2);
+    EXPECT_DOUBLE_EQ(idlePreviewIntervalSec(2500.0), kMaxIdlePreviewIntervalSec);
+    EXPECT_FLOAT_EQ(computeTrainingRefreshIntervalSec(0.5f, 0.0, 0.0, false), 0.5f);
+    EXPECT_NEAR(computeTrainingRefreshIntervalSec(0.5f, 23.0, 10.0, false), 0.585f, 1e-3f);
+    EXPECT_FLOAT_EQ(computeTrainingRefreshIntervalSec(0.5f, 2500.0, 100.0, false),
+                    static_cast<float>(kMaxIdlePreviewIntervalSec));
+    // Private scratch must ignore stale shared-scratch timings completely.
+    EXPECT_FLOAT_EQ(computeTrainingRefreshIntervalSec(0.5f, 2500.0, 100.0, true), 0.5f);
     EXPECT_FALSE(navigationRendersOnlyAtRest(499.0));
     EXPECT_TRUE(navigationRendersOnlyAtRest(501.0));
 }
@@ -1825,4 +1831,37 @@ TEST_F(ArenaMetricsContentionTest, ViewerRetainsOwnershipOfItsReleaseStream) {
     EXPECT_EQ(cudaEventSynchronize(probe), cudaSuccess);
     EXPECT_EQ(cudaEventDestroy(probe), cudaSuccess);
     EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST_F(ArenaMetricsContentionTest, RenewedRenderHandoffUsesExtendedClaimLease) {
+    using namespace std::chrono_literals;
+    RasterizerMemoryArena arena;
+    const auto token = arena.request_render_handoff();
+    ASSERT_NE(token, 0u);
+    EXPECT_EQ(arena.request_render_handoff(token), token);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(RasterizerMemoryArena::kRenderHandoffLeaseMs + 15));
+    EXPECT_TRUE(arena.has_render_handoff(token))
+        << "actively renewed handoff expired on the short speculative lease";
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto step = arena.begin_frame(false);
+    const auto remaining = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(remaining, 250ms) << "renewed handoff lease did not expire";
+    EXPECT_FALSE(arena.has_render_handoff(token));
+    arena.end_frame(step, false);
+}
+
+TEST_F(ArenaMetricsContentionTest, ViewerRecordTimeEmaClampsOutlierSpikes) {
+    using namespace std::chrono_literals;
+    RasterizerMemoryArena arena;
+    const auto frame = arena.try_begin_render_frame();
+    ASSERT_TRUE(frame.has_value());
+    std::this_thread::sleep_for(80ms);
+    arena.end_frame(*frame, nullptr, true);
+
+    const double record_ms = arena.turn_stats().viewer_record_ms;
+    EXPECT_GT(record_ms, 0.0);
+    EXPECT_LE(record_ms, RasterizerMemoryArena::kMaxViewerRecordSampleMs + 1e-6)
+        << "a single slow record frame poisoned viewer_record_ms beyond the outlier cap";
 }

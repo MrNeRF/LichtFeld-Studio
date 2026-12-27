@@ -73,6 +73,41 @@ namespace lfs::slam {
     [[nodiscard]] core::Tensor renderOperatorPreviewWithTint(
         const core::Tensor& rgb, const core::Tensor& valid_mask = {});
 
+    // Merges an OperatorMaskProgress preview update into persistent dual-lens preview slots without
+    // clearing the unaffected lens when only one side carries a frame. Returns true if any slot changed.
+    bool mergeOperatorPreviewUpdate(core::Tensor& left, core::Tensor& right,
+                                    core::Tensor& mask_left, core::Tensor& mask_right,
+                                    const OperatorMaskProgress& update);
+
+    struct OperatorWindowPreviewPair {
+        core::Tensor preview_left;
+        core::Tensor preview_right;
+        core::Tensor mask_left;
+        core::Tensor mask_right;
+    };
+
+    // Caches compact downscaled Lens 0 valid masks across a tracking window so Lens 1's pass emits
+    // synchronized dual-lens previews with operator masks applied on both lenses simultaneously.
+    class OperatorWindowPreviewCache {
+    public:
+        explicit OperatorWindowPreviewCache(size_t frame_count = 0) : lens0_masks_(frame_count) {}
+
+        void reset(size_t frame_count) { lens0_masks_.assign(frame_count, {}); }
+        [[nodiscard]] size_t size() const noexcept { return lens0_masks_.size(); }
+        [[nodiscard]] bool hasAnyLens0Mask() const noexcept;
+        [[nodiscard]] size_t lastLens0MaskedIndex(size_t fallback_index) const noexcept;
+
+        void recordLens0Mask(size_t index, const core::Tensor& rgb_left, const core::Tensor& keep_left);
+
+        [[nodiscard]] OperatorWindowPreviewPair buildPreview(
+            size_t index, unsigned active_lens,
+            const core::Tensor& rgb_left, const core::Tensor& rgb_right,
+            const core::Tensor& active_keep = {}) const;
+
+    private:
+        std::vector<core::Tensor> lens0_masks_;
+    };
+
     struct OperatorMaskSpan {
         uint64_t clip_first = 0;
         uint64_t clip_stop = std::numeric_limits<uint64_t>::max();

@@ -13,6 +13,7 @@
 #include "viewport_request_builder.hpp"
 #include "visualizer/app_store.hpp"
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace lfs::vis {
@@ -151,6 +152,7 @@ namespace lfs::vis {
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             result = split_view_service_.toggleMode(settings_, SplitViewMode::GTComparison);
+            syncPreCameraViewProjectionFlagLocked();
             markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
         }
 
@@ -205,6 +207,7 @@ namespace lfs::vis {
                     settings_.split_view_right_node_id = *right_node_id;
                 if (mode == SplitViewMode::IndependentDual)
                     syncGridPlanesLocked(settings_.grid_plane);
+                syncPreCameraViewProjectionFlagLocked();
                 markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
             }
         }
@@ -239,8 +242,10 @@ namespace lfs::vis {
             settings_.sh_degree = *event.sh_degree;
             LOG_TRACE("SH_DEGREE changed to: {}", settings_.sh_degree);
         }
-        if (event.focal_length_mm) {
-            settings_.focal_length_mm = *event.focal_length_mm;
+        if (event.focal_length_mm && std::isfinite(*event.focal_length_mm)) {
+            settings_.focal_length_mm = std::clamp(*event.focal_length_mm,
+                                                   lfs::rendering::MIN_FOCAL_LENGTH_MM,
+                                                   lfs::rendering::MAX_FOCAL_LENGTH_MM);
             LOG_TRACE("Focal length changed to: {} mm", settings_.focal_length_mm);
         }
         if (event.scaling_modifier) {
@@ -323,6 +328,7 @@ namespace lfs::vis {
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             result = split_view_service_.handleSceneLoaded(settings_);
+            syncPreCameraViewProjectionFlagLocked();
             syncGridPlanesLocked(settings_.grid_plane);
         }
         applySplitModeChange(result);
@@ -353,13 +359,38 @@ namespace lfs::vis {
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
+            bool should_exit_gt = false;
+            bool clear_current_camera = false;
+            if (hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED) && isGTComparisonActive()) {
+                const auto* const scene_manager = services().sceneOrNull();
+                const int current_cam_id = camera_interaction_service_.currentCameraId();
+                clear_current_camera =
+                    current_cam_id >= 0 &&
+                    (!scene_manager || !scene_manager->getScene().getCameraByUid(current_cam_id));
+                should_exit_gt = clear_current_camera || !hasGTComparisonAvailable();
+            }
+
             SplitViewService::ModeChangeResult result;
+            bool exited_gt = false;
             {
                 std::lock_guard<std::mutex> lock(settings_mutex_);
-                result = split_view_service_.handleComparableNodesChanged(settings_, services().sceneOrNull());
+                if (should_exit_gt && split_view_service_.isGTComparisonActive(settings_)) {
+                    result = split_view_service_.setMode(settings_, SplitViewMode::Disabled);
+                    syncPreCameraViewProjectionFlagLocked();
+                    exited_gt = splitViewUsesGTComparison(result.previous_mode) &&
+                                !splitViewUsesGTComparison(result.current_mode);
+                } else {
+                    result = split_view_service_.handleComparableNodesChanged(settings_, services().sceneOrNull());
+                }
+            }
+            if (clear_current_camera) {
+                camera_interaction_service_.clearCurrentCamera();
             }
             applySplitModeChange(result);
-            if (result.mode_changed || result.render_settings_changed) {
+            if (exited_gt) {
+                invalidateCameraMetricsRequests(true);
+                dirty |= DirtyFlag::SPLIT_VIEW | DirtyFlag::SPLATS | DirtyFlag::CAMERA;
+            } else if (result.mode_changed || result.render_settings_changed) {
                 dirty |= DirtyFlag::SPLIT_VIEW;
             }
         }
@@ -373,7 +404,6 @@ namespace lfs::vis {
         SplitViewService::ModeChangeResult result;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
-            settings_.raster_backend_before_equirectangular.reset();
             learned_skybox_.reset();
             learned_skybox_visible_ = true;
             learned_skybox_trainer_ = nullptr;
@@ -384,6 +414,8 @@ namespace lfs::vis {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
             }
             result = split_view_service_.handleSceneCleared(settings_);
+            syncPreCameraViewProjectionFlagLocked();
+            settings_.raster_backend_before_equirectangular.reset();
             syncGridPlanesLocked(settings_.grid_plane);
         }
         camera_interaction_service_.clearCurrentCamera();

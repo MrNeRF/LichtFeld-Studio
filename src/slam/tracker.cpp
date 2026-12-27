@@ -342,6 +342,7 @@ namespace lfs::slam {
         // Optional DINOv2-ViT-L (DA3METRIC-LARGE encoder) neural place recognition state.
         std::filesystem::path neural_place_weights;
         SlamGpuService::DepthModelLease neural_place_lease;
+        bool ignore_sky = true;
         SkyMaskTracker sky_tracker;
         uint64_t last_sky_warp_epoch = 0;
 
@@ -374,6 +375,7 @@ namespace lfs::slam {
                   !rig_bodies.empty()
                       ? static_cast<uint8_t>(std::min<size_t>(initial_body, rig_bodies.size() - 1))
                       : uint8_t(0)),
+              ignore_sky(options.ignore_sky),
               sky_tracker(SkyMaskConfig{
                               .enabled = options.ignore_sky,
                               .cache_only = true,
@@ -3599,6 +3601,8 @@ namespace lfs::slam {
                          med_px, rms_px, reproj_errs.size());
             }
         }
+        state.sky_masked_keypoints = p.sky_tracker.totalRejectedKeypoints();
+        state.sky_fraction = p.sky_tracker.lastSkyFraction();
         if (!p.rig_options) {
             const Calibration& refined = p.camera.monoCalibration();
             const bool intr_changed =
@@ -3625,6 +3629,14 @@ namespace lfs::slam {
             }
             p.publishMonoSnapshot(state, true);
         }
+        LOG_INFO("SLAM sky filter: ignore_sky={}, active={}, mode={}, probes={}, "
+                 "sky_masked_keypoints={}, last_sky_fraction={:.1f}%",
+                 p.ignore_sky ? "on" : "off",
+                 p.sky_tracker.enabled() ? "on" : "off",
+                 p.sky_tracker.mode() == SkyMaskTracker::Mode::IndoorSkip ? "indoor_skip" : "active",
+                 p.sky_tracker.probeCount(),
+                 state.sky_masked_keypoints,
+                 100.0f * state.sky_fraction);
         p.drainJpeg();
         p.clearHrLumaCache();
         if (!p.camera_image_directory.empty() && !p.rig_options) {

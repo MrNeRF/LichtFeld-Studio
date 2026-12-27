@@ -29,7 +29,7 @@ SLAM_STEPS = (
     ("Colouring cloud", ("colorizing",)),
 )
 SCENE_PUBLISH_INTERVAL_S = 0.05
-SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
+SLAM_BULK_PUBLISH_INTERVAL_S = 1.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
