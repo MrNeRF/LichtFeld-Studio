@@ -3740,7 +3740,7 @@ namespace lfs::slam {
         std::vector<TrackedSubmap> submaps(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
-        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
+        std::vector<ParallelSubmapResult::ImagePaths> worker_img_paths(chunks.size());
         // Declared before the worker threads so unwinding joins them before cleanup.
         // Never sweep the caller's directory, even when it was empty on entry.
         struct WorkerImages {
@@ -4258,6 +4258,11 @@ namespace lfs::slam {
             }
         };
 
+        auto remember_error = [&] {
+            std::lock_guard lock(err_mutex);
+            if (!first_error)
+                first_error = std::current_exception();
+        };
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
             SkyMaskTracker sky_tracker(
@@ -4275,14 +4280,14 @@ namespace lfs::slam {
                 if (idx >= chunks.size())
                     break;
                 const auto& chunk = chunks[idx];
-                sky_tracker.resetForClip();
-                {
-                    std::lock_guard lock(follow_state->mutex);
-                    follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
-                    follow_state->statuses[idx].progress = 0.01f;
-                }
-                emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                 try {
+                    sky_tracker.resetForClip();
+                    {
+                        std::lock_guard lock(follow_state->mutex);
+                        follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
+                        follow_state->statuses[idx].progress = 0.01f;
+                    }
+                    emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
@@ -4911,6 +4916,7 @@ namespace lfs::slam {
                                     std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(), local_frames));
                     }
                 } catch (const std::exception& e) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}: {}", idx, e.what());
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4921,10 +4927,8 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 } catch (...) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}", idx);
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4935,9 +4939,6 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 }
             }
             sky_tracker.release();
@@ -4946,7 +4947,14 @@ namespace lfs::slam {
         std::vector<std::jthread> threads;
         threads.reserve(workers);
         for (size_t w = 0; w < workers; ++w)
-            threads.emplace_back(worker_fn);
+            threads.emplace_back([&] {
+                try {
+                    worker_fn();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): preserve setup or callback exceptions for rethrow after joining.
+                    remember_error();
+                }
+            });
         threads.clear(); // Join all workers cleanly.
 
         auto populate_chunk_accounting = [&](SubmapMergeReport& rep) {
@@ -5004,8 +5012,13 @@ namespace lfs::slam {
 
         if (first_error) {
             populate_chunk_accounting(out.merge_report);
-            if (live && live->on_merge_report)
-                live->on_merge_report(out.merge_report);
+            if (live && live->on_merge_report) {
+                try {
+                    live->on_merge_report(out.merge_report);
+                } catch (...) {
+                    LOG_WARN("Unable to publish failed submap report");
+                }
+            }
             std::rethrow_exception(first_error);
         }
 
@@ -5054,15 +5067,21 @@ namespace lfs::slam {
         }
         populate_chunk_accounting(out.merge_report);
 
-        if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
-            out.gps_metric_report =
-                engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
-            for (auto& paths : worker_img_paths)
-                out.keyframe_image_paths.merge(paths);
-            if (!out.keyframe_image_paths.empty())
-                images.directory.clear();
-        }
+        out.finishMerge(worker_img_paths, stop);
+        if (!out.keyframe_image_paths.empty())
+            images.directory.clear();
         return out;
+    }
+
+    void ParallelSubmapResult::finishMerge(std::vector<ImagePaths>& worker_images, const std::stop_token stop) {
+        if (!merged_map || merged_map->numKeyframes() == 0)
+            return;
+        if (!stop.stop_requested())
+            gps_metric_report = engine::SlamEngine::applyGpsMetricRescalingToMap(*merged_map, merged_camera);
+
+        // Session publishes a nonempty map even when cancellation interrupted the merge.
+        for (auto& paths : worker_images)
+            keyframe_image_paths.merge(paths);
     }
 
     void populateSnapshotFromMergedMap(const ParallelSubmapResult& result, Snapshot& state) {

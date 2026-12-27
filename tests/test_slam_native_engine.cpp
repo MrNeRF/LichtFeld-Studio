@@ -6117,6 +6117,24 @@ TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
         EXPECT_TRUE(wrote_image);
         checkDiscarded();
     }
+    // The first chunk has written images when the second starts. A callback that
+    // also throws while reporting failure must not mask the original exception.
+    ParallelSubmapLiveCallbacks live;
+    live.preview_enabled = false;
+    bool reported_failure = false;
+    live.on_status = [](const auto& statuses, auto&&...) {
+        if (statuses.at(1).state == SubmapWorkerState::Tracking)
+            throw std::runtime_error("tracking callback failed");
+        if (statuses.at(1).state == SubmapWorkerState::Failed)
+            throw std::logic_error("failure callback failed");
+    };
+    live.on_merge_report = [&](const SubmapMergeReport& report) {
+        reported_failure = report.submaps_failed == 1;
+        throw std::logic_error("report callback failed");
+    };
+    EXPECT_THROW((void)runParallelSubmapTracking(chunks, opts, 1, {}, {}, nullptr, &live), std::runtime_error);
+    EXPECT_TRUE(reported_failure);
+    checkDiscarded();
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
@@ -6324,8 +6342,19 @@ TEST(SubmapMerge, MergeSubmapsRecoversSim3AndFusesLandmarksWithGlobalBA) {
     par.merged_camera = merged_cam;
     par.merge_report = report;
     par.total_frames_processed = poses_a.size() + poses_b.size();
+    // A stop after keyframes were merged skips GPS refinement but retains the
+    // images of the map that Session publishes.
+    std::vector<ParallelSubmapResult::ImagePaths> images(1);
+    const auto first = par.merged_map->getKeyframe(par.merged_map->keyframe_order.front());
+    ASSERT_TRUE(first);
+    images.front()[first->frame_id] = "retained.jpg";
+    std::stop_source late_stop;
+    late_stop.request_stop();
+    par.finishMerge(images, late_stop.get_token());
     Snapshot snap;
     populateSnapshotFromMergedMap(par, snap);
+    ASSERT_FALSE(snap.cameras.empty());
+    EXPECT_EQ(snap.cameras.front().image_path, "retained.jpg");
     EXPECT_EQ(snap.keyframes, poses_a.size() + poses_b.size());
     EXPECT_GE(snap.map_points, 60u);
     EXPECT_TRUE(snap.points.is_valid());

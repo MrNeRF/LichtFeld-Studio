@@ -227,7 +227,10 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
-        std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
+        using ImagePaths = std::unordered_map<uint64_t, std::filesystem::path>;
+        ImagePaths keyframe_image_paths;
+
+        void finishMerge(std::vector<ImagePaths>& worker_images, std::stop_token stop);
 
         void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts) {
             total_frames_processed += frames;
