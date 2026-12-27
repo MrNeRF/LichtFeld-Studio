@@ -741,6 +741,8 @@ class CaptureRailPanel(Panel):
             s = self._existing_controller()
             if s is not None and hasattr(s, "set_hovered_legend_bucket"):
                 s.set_hovered_legend_bucket(None)
+            self._extraction_job_action = None
+            self._extraction_row_focus = None
 
     def on_unmount(self, doc):
         s = self._existing_controller()
@@ -757,11 +759,6 @@ class CaptureRailPanel(Panel):
         self._clip_drag = None
         self._extraction_job_action = None
         self._extraction_stop_focused = False
-
-    def on_visibility_changed(self, visible):
-        if not visible:
-            self._extraction_job_action = None
-            self._extraction_row_focus = None
 
     def _start_extraction(self, action, **kwargs):
         s = self._controller()
@@ -2526,6 +2523,6 @@ class FrameExtractorRailPanel(CaptureRailPanel):
 
     def on_visibility_changed(self, visible):
         super().on_visibility_changed(visible)
-        s = self._controller()
-        if visible and s.source is not None and not s.timeline_is_visible():
+        s = self._controller() if visible else self._existing_controller()
+        if visible and s is not None and s.source is not None and not s.timeline_is_visible():
             s.show_timeline()

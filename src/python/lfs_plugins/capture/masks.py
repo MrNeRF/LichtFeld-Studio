@@ -724,6 +724,9 @@ class SamBridge:
     def close(self) -> None:
         request = self.request
         if not request:
+            if not self._closing and not self._close_pending:
+                self.phase = "idle"
+                self.status_rev += 1
             return
         try:
             state = lf.ui.sam_preview_poll() or {}

@@ -709,7 +709,7 @@ def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch
         old_image = lf.Tensor.full([16, 16, 3], 40, device="cpu", dtype="uint8")
         fresh_image = lf.Tensor.full([16, 16, 3], 80, device="cpu", dtype="uint8")
         studio.displayed = (4, old_image, None)
-    studio.sam.request = 2
+    state["request"] = studio.sam.request = 2
     studio.people_proposal = PeopleProposal(studio.source, studio.frame, {})
 
     studio.cancel_people()
@@ -773,7 +773,7 @@ def test_older_sam_callback_preserves_newer_deferred_frame(lf, tmp_path, monkeyp
 
     from lfs_plugins.capture import controller as capture, masks
 
-    fake_lf, _ = _install_fake_lf(["closing", "idle"] if closing else [])
+    fake_lf, state = _install_fake_lf(["closing", "idle"] if closing else [])
     fake_lf.io = lf.io
     submit = Mock(return_value=7)
     fake_lf.ui.sam_preview_submit = submit
@@ -793,6 +793,7 @@ def test_older_sam_callback_preserves_newer_deferred_frame(lf, tmp_path, monkeyp
     studio.mask_click(0, 0.3, 0.5)
     assert len(studio._posted) == 1
     if closing:
+        studio.sam.request = state["request"]
         studio.sam.close()
     studio.frame = 5
     studio.mask_click(0, 0.8, 0.5)
