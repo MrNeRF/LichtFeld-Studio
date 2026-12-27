@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("language", ["de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"])
+@pytest.mark.parametrize("language", ["de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"])
 def test_apriltag_labels_are_translated(language):
     root = Path(__file__).resolve().parents[2]
     strings = json.loads((root / "src/visualizer/gui/resources/locales" / f"{language}.json").read_text(encoding="utf-8"))

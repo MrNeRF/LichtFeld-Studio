@@ -35,7 +35,7 @@ def test_scale_distance_points_have_array_converter_and_list_stub():
     assert ast.unparse(function.returns) == "list[list[float]]"
 
 
-@pytest.mark.parametrize("locale", ["de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"])
+@pytest.mark.parametrize("locale", ["de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"])
 def test_scale_distance_keymap_action_is_localized(locale):
     path = ROOT / "src/visualizer/gui/resources/locales" / f"{locale}.json"
     data = json.loads(path.read_text(encoding="utf-8"))

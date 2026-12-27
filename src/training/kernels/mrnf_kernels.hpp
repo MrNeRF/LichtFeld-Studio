@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "lfs/training/camera_clearance.cuh"
 #include "support_envelope.cuh"
 #include <cstddef>
 #include <cstdint>
@@ -134,7 +135,10 @@ namespace lfs::training::mrnf_strategy {
         float max_elongation_ratio = 0.0f,
         const bool* planar_surfel_mask = nullptr,
         size_t planar_surfel_mask_size = 0,
-        float opacity_decay_solid = -1.0f);
+        float opacity_decay_solid = -1.0f,
+        const float* means = nullptr,
+        const CameraClearanceParams* camera_clearance = nullptr,
+        const float* signed_evidence = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -298,10 +302,12 @@ namespace lfs::training::mrnf_strategy {
     // buried oversized parents (0 extra persistent bytes/splat, 0 FastGS changes).
     struct SubsurfaceBurialGrowthArgs {
         SupportEnvelopeParams env{};
+        CameraClearanceParams camera_clearance{};
         const float* means = nullptr;           // [N, 3]
         const float* log_scales = nullptr;      // [N, 3]
         const float* raw_opacities = nullptr;   // [N]
         const float* ray_depth_state = nullptr; // [N, 6]
+        const float* signed_evidence = nullptr; // [N, kStateStride] SERV-inspired signed multiview evidence
         float giant_log_size_floor = 0.0f;      // log(6 * median_scale)
         float ray_min_depth = 0.0f;             // 0.5 * floor_margin for DDA crossing
         float ray_min_plunge_tan = 0.20f;       // plunge guard sparing shallow horizons
@@ -353,9 +359,11 @@ namespace lfs::training::mrnf_strategy {
     // All pointers are borrowed from MRNF's existing per-splat buffers (0 persistent bytes/splat).
     struct SubsurfaceEvidenceArgs {
         SupportEnvelopeParams env{};
+        CameraClearanceParams camera_clearance{};
         const float* means = nullptr;           // [N, 3] world positions
         const float* log_scales = nullptr;      // [N, 3] log scales
         const float* ray_depth_state = nullptr; // [N, 6] borrowed observer anchor state
+        const float* signed_evidence = nullptr; // [N, kStateStride] SERV-inspired signed multiview evidence
         const float* rendered_count = nullptr;  // [N] projected views in current window
         const float* window_error = nullptr;    // [N] current-window unaveraged error sum
         const float* opp_error = nullptr;       // [N] persistent-growth error sum (optional)
@@ -391,7 +399,10 @@ namespace lfs::training::mrnf_strategy {
         float log_size_floor,
         size_t N,
         float* factor,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const float* means = nullptr,
+        const CameraClearanceParams* camera_clearance = nullptr,
+        const float* signed_evidence = nullptr);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
     // the reach of every other row, as in launch_mrnf_covered_factor.

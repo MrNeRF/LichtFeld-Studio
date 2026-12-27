@@ -497,7 +497,12 @@ namespace lfs::slam {
                 }
                 c.camera_matrix << lens.fx, 0.0, lens.cx, 0.0, lens.fy, lens.cy, 0.0, 0.0, 1.0;
                 c.theta_polynomial5 = {lens.k1, lens.k2, lens.k3, lens.k4, lens.k5};
-                const auto& tangent = !lens.tangent_coeff.empty() ? lens.tangent_coeff : lens.p;
+                const auto is_all_zero = [](const std::vector<float>& v) {
+                    return std::all_of(v.begin(), v.end(), [](float x) { return x == 0.0f; });
+                };
+                const auto& tangent = (!lens.tangent_coeff.empty() && !is_all_zero(lens.tangent_coeff))
+                                          ? lens.tangent_coeff
+                                          : (!lens.p.empty() ? lens.p : lens.tangent_coeff);
                 if (tangent.size() == 2)
                     c.theta_tangential = {tangent[0], tangent[1]};
                 // Clamp to the strictly monotonic domain covering the illuminated image circle.
@@ -507,7 +512,9 @@ namespace lfs::slam {
                 std::string reason;
                 const bool first_five = std::all_of(lens.distortion_present.begin(), lens.distortion_present.begin() + 5, [](bool v) { return v; });
                 const bool extra_terms = lens.k6 != 0 || lens.k7 != 0 || lens.k8 != 0 || lens.k9 != 0;
-                const bool consistent_tangent = lens.tangent_coeff.empty() || lens.p.empty() || lens.tangent_coeff == lens.p;
+                const bool consistent_tangent = lens.tangent_coeff.empty() || lens.p.empty() ||
+                                                lens.tangent_coeff == lens.p ||
+                                                is_all_zero(lens.tangent_coeff) || is_all_zero(lens.p);
                 p.supported = dimensions && lens.has_intrinsics && lens.lens_model == 8 && first_five &&
                               !extra_terms && tangent.size() == 2 && consistent_tangent && c.valid(&reason);
                 p.status = p.supported ? "Lens parameters imported; model interpretation and physical stream assignment require verification"

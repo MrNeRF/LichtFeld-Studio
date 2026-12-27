@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "lfs/training/camera_clearance.cuh"
 #include <cmath>
 
 #ifdef __CUDACC__
@@ -35,10 +36,24 @@ namespace lfs::training::ray_depth {
     // Sideways shift allowed per step, in units of the row's position learning rate.
     inline constexpr float kSidewaysSteps = 10.0f / 3.0f;
     inline constexpr float kMinCrossVariance = 1e-30f;
-    // Smallest J = B2 / vperp at which an outward move applies. Below it the observers' baseline spread is under
-    // a tenth of the splat's footprint across the ray: the views cannot see a further move, so nothing in the loss
-    // would stop the splat drifting out. Inward moves always apply.
+    // Smallest J = B2 / vperp at which an outward move applies under the legacy asymmetric gate.
     inline constexpr float kMinOutwardResolution = 0.01f;
+    // Symmetric observability smoothstep ramp for J = B2 / vperp: below kMinSymmetricResolution,
+    // observers cannot resolve depth in either direction so both inward and outward steps fade
+    // symmetrically to 0 (eliminating the negative-mean inward drift E[dt1] < 0 that contracts
+    // poor-parallax splats into miniature-world shells around the camera trajectory).
+    inline constexpr float kMinSymmetricResolution = 0.0025f;
+    inline constexpr float kFullSymmetricResolution = 0.04f;
+
+    LFS_RAY_DEPTH_FN float observability_gate(const float resolution) {
+        if (!(resolution > kMinSymmetricResolution))
+            return 0.0f;
+        if (resolution >= kFullSymmetricResolution)
+            return 1.0f;
+        const float t = (resolution - kMinSymmetricResolution) /
+                        (kFullSymmetricResolution - kMinSymmetricResolution);
+        return t * t * (3.0f - 2.0f * t);
+    }
 
     // A proposal that leaves the row alone, as stored between the two halves of an unfused step.
     inline constexpr float kNotObserved = 1e30f;
@@ -68,9 +83,12 @@ namespace lfs::training::ray_depth {
     // Steps 1 to 7 for one splat whose data gradient on its mean, g_x, is nonzero. lr is the
     // coordinate's step bound for this row; step_bound is the row's position learning rate in
     // world units times kSidewaysSteps (both zero for a frozen row). Updates the moments.
+    // When symmetric_observability is true, unresolved splats (small J = B2 / vperp) fade both
+    // inward and outward proposals symmetrically to zero while still updating observer statistics.
     LFS_RAY_DEPTH_FN Proposal propose(float* row, const float* x, const float* log_scale, const float* quat,
                                       const float* camera, const float* g_x, const float lr,
-                                      const float step_bound) {
+                                      const float step_bound,
+                                      const bool symmetric_observability = false) {
         Proposal p;
         if (!(g_x[0] != 0.0f || g_x[1] != 0.0f || g_x[2] != 0.0f) || !(step_bound > 0.0f))
             return p;
@@ -133,10 +151,13 @@ namespace lfs::training::ray_depth {
             vperp += ::expf(2.0f * log_scale[k]) * (cx * cx + cy * cy + cz * cz);
         }
         vperp = ::fmaxf(0.5f * vperp, kMinCrossVariance);
-        // B2 against the footprint: views that cannot tell the depth take the full inward step and
-        // no outward one, a splat the ordinary step already triangulates fades out quadratically.
+        // B2 against the footprint: under symmetric_observability, views that cannot tell the depth
+        // suppress both inward and outward steps cleanly (preventing systematic inward contraction);
+        // otherwise preserve the legacy one-sided gate.
         const float resolution = row[3] / vperp;
-        const float dt1 = dt0 > 0.0f && resolution < kMinOutwardResolution ? 0.0f : dt0 / (1.0f + resolution);
+        const float dt1 = symmetric_observability
+                              ? dt0 * (observability_gate(resolution) / (1.0f + resolution))
+                              : (dt0 > 0.0f && resolution < kMinOutwardResolution ? 0.0f : dt0 / (1.0f + resolution));
         // The typical observer may see the splat shift sideways by at most step_bound.
         const float bmax = ::sqrtf(::fmaxf(row[3], p.bperp2));
         const float q = bmax * dt1 / step_bound;
@@ -161,13 +182,31 @@ namespace lfs::training::ray_depth {
         return d2 <= half * half;
     }
 
+    // An inward move is blocked when it would move the splat deeper into any individual camera's
+    // free-space clearance sphere (SERV-inspired geometric free-space guard).
+    LFS_RAY_DEPTH_FN bool inward_move_allowed(
+        const float* mean, const float* anchor, const float dt,
+        const mrnf_strategy::CameraClearanceParams* clearance) {
+        if (!(dt < 0.0f) || clearance == nullptr || clearance->spheres == nullptr || clearance->num_spheres <= 0)
+            return true;
+        const float e = ::expm1f(dt);
+        const float nx = mean[0] + e * (mean[0] - anchor[0]);
+        const float ny = mean[1] + e * (mean[1] - anchor[1]);
+        const float nz = mean[2] + e * (mean[2] - anchor[2]);
+        return !mrnf_strategy::any_camera_clearance_penetration_increases(
+            *clearance, mean[0], mean[1], mean[2], nx, ny, nz);
+    }
+
     // Steps 8 and 9, after the ordinary step: the move about the current anchor, then this
     // view enters the running anchor. observed: the proposal touched the row's statistics.
     LFS_RAY_DEPTH_FN void commit(float* row, float* mean, float* log_scale, const float* camera,
-                                 const float dt, const bool observed, const float far_limit) {
+                                 const float dt, const bool observed, const float far_limit,
+                                 const mrnf_strategy::CameraClearanceParams* clearance = nullptr) {
         if (!observed)
             return;
-        if (dt != 0.0f && outward_move_allowed(mean, row, camera, dt, far_limit))
+        if (dt != 0.0f &&
+            outward_move_allowed(mean, row, camera, dt, far_limit) &&
+            inward_move_allowed(mean, row, dt, clearance))
             move(mean, log_scale, row, dt);
         for (int k = 0; k < 3; ++k)
             row[k] += (camera[k] - row[k]) * kObserverRate;

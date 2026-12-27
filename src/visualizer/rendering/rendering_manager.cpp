@@ -1057,6 +1057,9 @@ namespace lfs::vis {
             }
             const auto focused_panel_index = splitViewPanelIndex(focusedGridPanelLocked());
             const bool grid_plane_changed = settings_.grid_plane != sanitized_settings.grid_plane;
+            const bool grid_turned_visible =
+                !(settings_.show_grid && settings_.grid_opacity > 0.0f) &&
+                (sanitized_settings.show_grid && sanitized_settings.grid_opacity > 0.0f);
             lod_enabled_turned_on = !settings_.lod_enabled && sanitized_settings.lod_enabled;
             lod_request_changed =
                 settings_.lod_enabled != sanitized_settings.lod_enabled ||
@@ -1144,7 +1147,9 @@ namespace lfs::vis {
             } else {
                 syncGridPlanesLocked(settings_.grid_plane);
             }
-            markDirty(dirty_flags, lfs::vis::FrameReason::SettingsChange);
+            const DirtyMask effective_dirty =
+                grid_turned_visible ? (dirty_flags | DirtyFlag::SPLATS) : dirty_flags;
+            markDirty(effective_dirty, lfs::vis::FrameReason::SettingsChange);
         }
 
         if (lod_request_changed && lod_controller_) {

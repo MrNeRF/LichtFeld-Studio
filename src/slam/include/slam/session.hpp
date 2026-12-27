@@ -24,6 +24,7 @@
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -842,6 +843,7 @@ namespace lfs::slam {
         std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
         // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
         std::optional<glm::dmat4> output_transform;
+        std::stop_token stop;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -914,7 +916,8 @@ namespace lfs::slam {
             const DatasetFrameSelectionOptions& frame_selection = {},
             const DatasetExportProgress& progress = {},
             bool persist_dataset = false,
-            const std::optional<glm::dmat4>& output_transform = std::nullopt) const;
+            const std::optional<glm::dmat4>& output_transform = std::nullopt,
+            std::stop_token stop = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

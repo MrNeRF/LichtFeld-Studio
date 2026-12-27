@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import math
 import os
 import shutil
@@ -12,7 +13,7 @@ import time
 from concurrent.futures import CancelledError
 from itertools import count
 from tempfile import mkdtemp
-from threading import Event
+from threading import Event, Lock
 from _lfs_path_io import Path, TemporaryDirectory
 from typing import Any
 
@@ -32,6 +33,91 @@ SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
+
+
+def _is_cancelled_error(exc: BaseException) -> bool:
+    if isinstance(exc, CancelledError):
+        return True
+    lf_cancelled = getattr(lf, "CancelledError", None)
+    return isinstance(lf_cancelled, type) and issubclass(lf_cancelled, BaseException) and isinstance(exc, lf_cancelled)
+
+
+class _HandoffCancel:
+    """Pairs a Python Event, a native std::stop_source, and a publication commit gate."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._event = Event()
+        self._state = "active"  # active | cancelled | committing | committed
+        self.native = None
+        cap = getattr(lf, "capture", None)
+        factory = getattr(cap, "OpenCancellation", None)
+        if callable(factory):
+            try:
+                self.native = factory()
+            except Exception:
+                self.native = None
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if self._state in ("committing", "committed"):
+                return False
+            self._state = "cancelled"
+            self._event.set()
+        if self.native is not None:
+            try:
+                self.native.cancel()
+            except Exception:
+                pass
+        return True
+
+    def set(self) -> None:
+        self.request_cancel()
+
+    def begin_commit(self) -> bool:
+        with self._lock:
+            if self._state == "cancelled" or self._event.is_set():
+                return False
+            self._state = "committing"
+            return True
+
+    def mark_committed(self) -> None:
+        with self._lock:
+            if self._state == "committing":
+                self._state = "committed"
+
+    def is_committed(self) -> bool:
+        with self._lock:
+            return self._state in ("committing", "committed")
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    side_effect = getattr(fn, "side_effect", None)
+    probe = side_effect if callable(side_effect) else fn
+    try:
+        sig = inspect.signature(probe)
+    except (TypeError, ValueError):
+        # Built-in / nanobind callables without inspectable Python signatures support the kwarg.
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or (
+            param.name == name
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            return True
+    return False
+
+
+def _call_with_optional_cancel(fn, *args, cancel=None, **kwargs):
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    native = getattr(cancel, "native", None)
+    if native is not None and _supports_kwarg(fn, "cancel"):
+        return fn(*args, cancel=native, **kwargs)
+    return fn(*args, **kwargs)
 
 
 class SlamHandoffMixin:
@@ -56,7 +142,7 @@ class SlamHandoffMixin:
                 and self._people_range is None
                 and not (self._active_range_job is not None and self.operator_mask_needs_run())
                 and not self.operator_mask_running()
-                and self.handoff_phase != "exporting")
+                and self.handoff_phase not in ("exporting", "cancelling"))
 
     def slam_work_directory(self) -> str:
         return self.slam_work_directory_override or capture_prefs.slam_work_directory()
@@ -686,7 +772,10 @@ class SlamHandoffMixin:
         if settings is not None:
             if not getattr(self, "_step5_frustums_applied", False):
                 self._step5_frustums_applied = True
-                if hasattr(settings, "show_camera_frustums") and self.visual_opts.get("show_camera_frustum", True):
+                if hasattr(settings, "show_camera_frustums") and (
+                    self.visual_opts.get("show_overlays", True)
+                    and self.visual_opts.get("show_camera_frustum", True)
+                ):
                     settings.show_camera_frustums = True
                 # Auto-scale frustums from scene spacing/extent when still at our tiny live-SLAM default.
                 if hasattr(settings, "camera_frustum_scale") and abs(float(settings.camera_frustum_scale) - 0.045) < 0.01:
@@ -1176,7 +1265,15 @@ class SlamHandoffMixin:
             kwargs = {"progress": progress} if progress is not None else {}
             if output_transform is not None:
                 kwargs["output_transform"] = output_transform
-            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
+            try:
+                _call_with_optional_cancel(
+                    session.export_colmap, str(staging), 4_000_000, frame_sel,
+                    binary=binary, undistort=undistort, cancel=cancel, **kwargs,
+                )
+            except Exception as exc:
+                if _is_cancelled_error(exc) or (cancel is not None and cancel.is_set()):
+                    raise CancelledError()
+                raise
 
         return SlamHandoffMixin._stage_dataset(
             requested, write, cancel=cancel, allow_work_root=allow_work_root,
@@ -1259,8 +1356,12 @@ class SlamHandoffMixin:
             validate(requested)
         if authorize is not None:
             authorize()
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+        if cancel is not None:
+            if hasattr(cancel, "begin_commit"):
+                if not cancel.begin_commit():
+                    raise CancelledError()
+            elif cancel.is_set():
+                raise CancelledError()
         if overwrite and requested.exists():
             if not requested.is_dir():
                 raise FileExistsError(f"Output path exists and is not a directory: {requested}")
@@ -1275,15 +1376,13 @@ class SlamHandoffMixin:
                         existing_entry.rename(backup / name)
                         replaced.append(name)
                 for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError()
                     dest = requested / entry.name
                     if os.path.lexists(dest):
                         dest.rename(backup / entry.name)
                         replaced.append(entry.name)
                     entry.rename(dest)
                     moved_new.append(entry.name)
-            except (OSError, CancelledError):
+            except OSError:
                 restore_error: OSError | None = None
                 for name in reversed(moved_new):
                     try:
@@ -1301,10 +1400,10 @@ class SlamHandoffMixin:
                     raise OSError(lf.ui.tr("capture.export_restore_failed").format(path=backup)) from restore_error
                 SlamHandoffMixin._clean_export_backup(backup)
                 raise
+            if cancel is not None and hasattr(cancel, "mark_committed"):
+                cancel.mark_committed()
             return str(requested), backup
         for index in count(1):
-            if cancel is not None and cancel.is_set():
-                raise CancelledError()
             target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
             if index != 1:
                 if validate is not None:
@@ -1320,12 +1419,12 @@ class SlamHandoffMixin:
             try:
                 # Expose the sparse model only after all of its assets are present.
                 for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError()
                     entry.rename(target / entry.name)
-            except (OSError, CancelledError):
+            except OSError:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
+            if cancel is not None and hasattr(cancel, "mark_committed"):
+                cancel.mark_committed()
             return str(target), None
 
     def _dataset_output_transform(self):
@@ -1337,12 +1436,14 @@ class SlamHandoffMixin:
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False,
         output_transform,
     ) -> None:
-        cancel = Event()
+        cancel = _HandoffCancel()
         progress_state = [None]
         session = self.session
         extra_sources = self._protected_source_paths()
 
         def report(phase, completed, total):
+            if cancel.is_set():
+                return
             progress_state[0] = (phase, completed, total)
             try:
                 lf.ui.request_redraw()
@@ -1363,24 +1464,34 @@ class SlamHandoffMixin:
                     if output_transform is not None:
                         kwargs["output_transform"] = output_transform
                     export_with_masks = getattr(session, "_export_colmap_with_masks", None)
-                    if callable(export_with_masks):
-                        _out_path, raw_masks = export_with_masks(
-                            str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs
+                    try:
+                        if callable(export_with_masks):
+                            _out_path, raw_masks = _call_with_optional_cancel(
+                                export_with_masks,
+                                str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort,
+                                cancel=cancel, **kwargs,
+                            )
+                            rel_masks: list[tuple[str, str]] = []
+                            for item in raw_masks or ():
+                                cam_sel = str(item.get("camera", "") or "")
+                                mask_file = str(item.get("file", "") or "")
+                                if not mask_file:
+                                    continue
+                                try:
+                                    rel_file = os.path.relpath(mask_file, str(staging))
+                                except ValueError:
+                                    rel_file = mask_file
+                                rel_masks.append((cam_sel, rel_file))
+                            return rel_masks
+                        _call_with_optional_cancel(
+                            session.export_colmap, str(staging), 4_000_000, frame_sel,
+                            binary=binary, undistort=undistort, cancel=cancel, **kwargs,
                         )
-                        rel_masks: list[tuple[str, str]] = []
-                        for item in raw_masks or ():
-                            cam_sel = str(item.get("camera", "") or "")
-                            mask_file = str(item.get("file", "") or "")
-                            if not mask_file:
-                                continue
-                            try:
-                                rel_file = os.path.relpath(mask_file, str(staging))
-                            except ValueError:
-                                rel_file = mask_file
-                            rel_masks.append((cam_sel, rel_file))
-                        return rel_masks
-                    session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
-                    return []
+                        return []
+                    except Exception as exc:
+                        if _is_cancelled_error(exc) or cancel.is_set():
+                            raise CancelledError()
+                        raise
 
                 destination, temp, rel_camera_masks = self._prepare_dataset(
                     target, write, cancel=cancel, allow_work_root=allow_work_root,
@@ -1404,15 +1515,19 @@ class SlamHandoffMixin:
         self.touch()
 
     @staticmethod
-    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None):
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         if output_transform is not None:
-            return prepare(frame_sel, scene_generation, progress=progress, output_transform=output_transform)
-        if progress is not None:
-            try:
-                return prepare(frame_sel, scene_generation, progress=progress)
-            except TypeError:
-                pass
-        return prepare(frame_sel, scene_generation)
+            return _call_with_optional_cancel(
+                prepare, frame_sel, scene_generation, progress=progress,
+                output_transform=output_transform, cancel=cancel,
+            )
+        if progress is not None and _supports_kwarg(prepare, "progress"):
+            return _call_with_optional_cancel(
+                prepare, frame_sel, scene_generation, progress=progress, cancel=cancel,
+            )
+        return _call_with_optional_cancel(prepare, frame_sel, scene_generation, cancel=cancel)
 
     @staticmethod
     def _next_available_path(requested: Path) -> Path:
@@ -1482,11 +1597,13 @@ class SlamHandoffMixin:
         self, session, prepare, frame_sel, scene_generation, *, target: Path | None, overwrite: bool,
     ) -> None:
         progress_state = [None]
-        cancel = Event() if target is not None else None
+        cancel = _HandoffCancel()
         output_transform = self._dataset_output_transform()
         transform_kwargs = {"output_transform": output_transform} if output_transform is not None else {}
 
         def report(phase, completed, total):
+            if cancel.is_set():
+                return
             progress_state[0] = (phase, completed, total)
             try:
                 lf.ui.request_redraw()
@@ -1494,12 +1611,36 @@ class SlamHandoffMixin:
                 pass
 
         def run():
+            if cancel.is_set():
+                raise CancelledError()
             if target is None:
-                return self._run_prepare_handoff(prepare, frame_sel, scene_generation, report, output_transform), None
+                try:
+                    apply_dataset = self._run_prepare_handoff(
+                        prepare, frame_sel, scene_generation, report, output_transform, cancel=cancel,
+                    )
+                except Exception as exc:
+                    if _is_cancelled_error(exc) or cancel.is_set():
+                        raise CancelledError()
+                    raise
+                if cancel.is_set():
+                    raise CancelledError()
+                return apply_dataset, None
             extra_sources = self._protected_source_paths()
+
+            def write_persistent(staging):
+                try:
+                    return _call_with_optional_cancel(
+                        prepare, frame_sel, scene_generation, progress=report,
+                        staging_dir=str(staging), cancel=cancel, **transform_kwargs,
+                    )
+                except Exception as exc:
+                    if _is_cancelled_error(exc) or cancel.is_set():
+                        raise CancelledError()
+                    raise
+
             destination, temp, apply_dataset = self._prepare_dataset(
                 target,
-                lambda staging: prepare(frame_sel, scene_generation, progress=report, staging_dir=str(staging), **transform_kwargs),
+                write_persistent,
                 cancel=cancel, exact_path=True, overwrite=overwrite,
                 validate=lambda path: self._validate_destination(session, path, extra_sources),
             )
@@ -1544,6 +1685,82 @@ class SlamHandoffMixin:
         except Exception:
             pass
 
+    def can_cancel_handoff(self) -> bool:
+        if self.handoff_phase not in ("exporting", "loading"):
+            return False
+        future = self.handoff_future if self.handoff_phase == "loading" else self.export_future
+        if future is None or future.done():
+            return False
+        cancel = getattr(self, "dataset_export_cancel", None)
+        if cancel is not None and hasattr(cancel, "is_committed") and cancel.is_committed():
+            return False
+        return True
+
+    def cancel_handoff(self) -> None:
+        if not self.can_cancel_handoff():
+            return
+        cancel = self.dataset_export_cancel
+        if cancel is not None:
+            if hasattr(cancel, "request_cancel"):
+                if not cancel.request_cancel():
+                    self.touch()
+                    return
+            else:
+                cancel.set()
+        self.error = ""
+        self.handoff_phase = "cancelling"
+        self.status[5] = "running"
+        future = self.handoff_future if self.handoff_future is not None else self.export_future
+        if future is not None and future.cancel():
+            self._finish_handoff_cancel()
+            return
+        self.touch()
+
+    @staticmethod
+    def _dispose_apply_dataset(apply_dataset) -> None:
+        if apply_dataset is None:
+            return
+        if type(apply_dataset).__module__ == "nanobind":
+            try:
+                apply_dataset(discard=True)
+            except Exception:
+                pass
+            return
+        try:
+            sig = inspect.signature(apply_dataset)
+        except (TypeError, ValueError):
+            return
+        param = sig.parameters.get("discard")
+        if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            try:
+                apply_dataset(discard=True)
+            except Exception:
+                pass
+
+    def _finish_handoff_cancel(self) -> None:
+        self.handoff_future = None
+        self.export_future = None
+        self.dataset_export_cancel = None
+        self.dataset_export_only = False
+        self.dataset_export_progress = self._shown_export_progress = None
+        self._export_phase_timing = None
+        self._export_has_undistort = False
+        self._handoff_frame_selection = None
+        self._handoff_output_transform = None
+        self._handoff_destination = None
+        self._handoff_scene_generation = None
+        self._handoff_session = None
+        self._handoff_save_exported_dir = False
+        self._handoff_load_epoch = None
+        self._handoff_load_target = None
+        self._handoff_had_scene_cameras = False
+        self._handoff_exported_camera_masks = []
+        self.handoff_phase = self.status[5] = "ready"
+        self.touch()
+
     def _handoff_scene_stale(self) -> bool:
         session_changed = self._handoff_session is not None and self.session is not self._handoff_session
         if getattr(self, "_handoff_load_target", None) is not None:
@@ -1555,7 +1772,7 @@ class SlamHandoffMixin:
         future = getattr(self, "handoff_future", None)
         if future is not None:
             self.handoff_future = None
-            if not future.cancel() and getattr(self, "_handoff_destination", None) is not None:
+            if not future.cancel():
                 future.add_done_callback(self._discard_prepared_handoff)
         export_future = getattr(self, "export_future", None)
         if export_future is not None:
@@ -1566,7 +1783,9 @@ class SlamHandoffMixin:
     def _discard_prepared_handoff(self, future) -> None:
         if future.cancelled() or future.exception() is not None:
             return
-        _, publication = future.result()
+        apply_dataset, publication = future.result()
+        if apply_dataset is not None:
+            self._schedule_handoff_cleanup(self._dispose_apply_dataset, apply_dataset)
         if publication is not None:
             self._schedule_handoff_cleanup(publication[1].cleanup)
 
@@ -1589,24 +1808,20 @@ class SlamHandoffMixin:
             self.dataset_export_cancel.set()
             self.dataset_export_cancel = None
         self._cancel_pending_handoff()
-        self.export_future = None
-        self.dataset_export_progress = self._shown_export_progress = None
-        self._export_phase_timing = None
-        self._export_has_undistort = False
-        self._handoff_frame_selection = None
-        self._handoff_output_transform = None
-        self._handoff_destination = None
-        self._handoff_scene_generation = None
-        self._handoff_session = None
-        self._handoff_save_exported_dir = False
-        self._handoff_load_epoch = None
-        self._handoff_load_target = None
-        self._handoff_had_scene_cameras = False
-        self._handoff_exported_camera_masks = []
-        self.handoff_phase = self.status[5] = "ready"
-        self.touch()
+        self._finish_handoff_cancel()
 
     def _poll_handoff(self) -> None:
+        if self.handoff_phase == "cancelling":
+            hfut = getattr(self, "handoff_future", None)
+            efut = getattr(self, "export_future", None)
+            if (hfut is not None and not hfut.done()) or (efut is not None and not efut.done()):
+                return
+            if hfut is not None:
+                self._discard_prepared_handoff(hfut)
+            if efut is not None and not getattr(self, "dataset_export_only", False):
+                self._discard_prepared_export(efut)
+            self._finish_handoff_cancel()
+            return
         if self._handoff_scene_stale():
             self._discard_stale_handoff()
             return
@@ -1640,8 +1855,15 @@ class SlamHandoffMixin:
             self.dataset_export_progress = self._shown_export_progress = None
             self._export_phase_timing = None
             saved_path = None
+            apply_dataset = None
             try:
                 apply_dataset, publication = future.result()
+                if cancel is not None and cancel.is_set() and not (
+                    hasattr(cancel, "is_committed") and cancel.is_committed()
+                ):
+                    if publication is not None:
+                        self._schedule_handoff_cleanup(publication[1].cleanup)
+                    raise CancelledError()
                 if publication is not None:
                     destination, temp, overwrite, extra_sources = publication
 
@@ -1661,22 +1883,28 @@ class SlamHandoffMixin:
                     self.exported_dataset_dir = saved_path
                     if backup is not None:
                         self._schedule_handoff_cleanup(self._clean_export_backup, backup)
+                if saved_path is None and cancel is not None and cancel.is_set():
+                    raise CancelledError()
                 self._configure_training_params_for_handoff(has_masks=None)
-                result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
+                apply_fn, apply_dataset = apply_dataset, None
+                result = apply_fn(saved_path) if saved_path is not None else apply_fn()
                 if saved_path is not None and result is None:
                     raise CancelledError()
-            except CancelledError:
-                self._discard_stale_handoff()
-                if saved_path is not None:
-                    self.exported_dataset_dir = saved_path
-                return
             except Exception as exc:
+                if apply_dataset is not None:
+                    self._schedule_handoff_cleanup(self._dispose_apply_dataset, apply_dataset)
+                if _is_cancelled_error(exc):
+                    self._discard_stale_handoff()
+                    if saved_path is not None:
+                        self.exported_dataset_dir = saved_path
+                    return
                 # Invalid placement is rejected during native preparation. A disk
                 # retry cannot repair it, but a failure during scene apply may still
                 # be recoverable through the existing fallback.
                 invalid_placement = (output_transform is not None and isinstance(exc, ValueError)
                                      and future.exception() is exc)
                 if persistent or invalid_placement:
+                    self.dataset_export_only = False
                     self._handoff_scene_generation = None
                     self._handoff_session = None
                     self.handoff_phase = self.status[5] = "error"
@@ -1730,6 +1958,7 @@ class SlamHandoffMixin:
             try:
                 raw_result = fut.result()
                 if self.dataset_export_only:
+                    self.dataset_export_only = False
                     self.exported_dataset_dir = str(raw_result)
                     self.handoff_phase = "ready"
                     self.status[5] = "done"
@@ -1787,12 +2016,13 @@ class SlamHandoffMixin:
                 self.handoff_phase = "loading"
                 self.handoff_t = time.monotonic()
                 self.touch()
-            except CancelledError:
-                self._discard_stale_handoff()
-                if saved_path is not None:
-                    self.exported_dataset_dir = saved_path
-                return
             except Exception as error:
+                if _is_cancelled_error(error):
+                    self._discard_stale_handoff()
+                    if saved_path is not None:
+                        self.exported_dataset_dir = saved_path
+                    return
+                self.dataset_export_only = False
                 self._handoff_scene_generation = None
                 self._handoff_session = None
                 self._handoff_save_exported_dir = False
@@ -1930,12 +2160,13 @@ class SlamHandoffMixin:
                 settings.background_color = (0.038, 0.056, 0.088)
             self._configure_lens_params_for_handoff()
             self._set_iteration_budget()
-            if hasattr(self.camera, "check_user_override"):
-                self.camera.check_user_override()
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
             lb = self.loaded_bounds()
             b = lb if lb is not None else self.final_bounds
             st["framed_bounds"] = b
-            if b is not None and not getattr(self.camera, "user_override", False):
+            if b is not None and not getattr(cam, "user_override", False):
                 self._frame_overview(b)
             self.open_training_tab()
             st["framed_at"] = now
@@ -1944,9 +2175,10 @@ class SlamHandoffMixin:
             self.touch()
         elif not st["rechecked"] and now - st["framed_at"] > 2.5:
             st["rechecked"] = True
-            if hasattr(self.camera, "check_user_override"):
-                self.camera.check_user_override()
-            if self.camera.mode == "idle" and not getattr(self.camera, "user_override", False):
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
+            if cam is not None and getattr(cam, "mode", None) == "idle" and not getattr(cam, "user_override", False):
                 lb = self.loaded_bounds()
                 b = lb if lb is not None else self.final_bounds
                 if b is not None and b != st.get("framed_bounds"):

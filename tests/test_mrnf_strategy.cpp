@@ -51,6 +51,7 @@ class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMorton
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "io/formats/ply.hpp"
 #include "io/project_document.hpp"
+#include "lfs/training/camera_clearance.cuh"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/live_model_mutation_guard.hpp"
 #include "lfs/training/mean_step_scale.cuh"
@@ -58,8 +59,10 @@ class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMorton
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "training/checkpoint.hpp"
 #include "training/components/background_sh.hpp"
+#include "training/strategies/camera_clearance.hpp"
 
 #include "training/components/temporal_motion_state.hpp"
 #include "training/dataset.hpp"
@@ -3732,6 +3735,43 @@ TEST(MRNFStrategyTest, CheckpointSectionStaysReadableByOlderBuilds) {
     EXPECT_EQ(restored._retire_first_iter, 1200);
     EXPECT_EQ(restored._blend_peak.cpu().to_vector(), peaks);
     EXPECT_EQ(restored._renders.cpu().to_vector(), renders);
+
+    // Non-zero SERV signed evidence round-trips through trailing state and rebinds to optimizer (P1-3).
+    std::vector<float> se_vals(static_cast<size_t>(n) * lfs::training::signed_evidence::kStateStride, 0.0f);
+    for (int k = 0; k < 5; ++k)
+        lfs::training::signed_evidence::observe_opacity_gradient(se_vals.data(), -1e-3f, k);
+    strategy._signed_evidence = Tensor::from_vector(
+        se_vals, {size_t{n}, static_cast<size_t>(lfs::training::signed_evidence::kStateStride)}, Device::CUDA);
+    std::stringstream trailing_se(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(trailing_se);
+    auto restored_se_splat = create_mrnf_test_splat_data(n, 0);
+    MRNF restored_se(restored_se_splat);
+    restored_se.initialize(opt);
+    std::istringstream trailing_in(trailing_se.str(), std::ios::binary);
+    restored_se.deserialize_trailing_state(trailing_in);
+    ASSERT_TRUE(restored_se._signed_evidence.is_valid());
+    EXPECT_EQ(restored_se._signed_evidence.cpu().to_vector(), se_vals);
+    EXPECT_TRUE(restored_se.get_optimizer().signed_evidence().is_valid());
+
+    // Legacy v1 6-column signed evidence trailer must be ignored cleanly without throwing.
+    {
+        std::stringstream legacy_v1(std::ios::in | std::ios::out | std::ios::binary);
+        strategy._signed_evidence = {};
+        strategy.serialize_trailing_state(legacy_v1);
+        const uint32_t tag = 0x53455631u; // "SEV1"
+        const uint32_t v1 = 1u;
+        const auto legacy_tensor = Tensor::ones({size_t{n}, size_t{6}}, Device::CPU);
+        legacy_v1.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+        legacy_v1.write(reinterpret_cast<const char*>(&v1), sizeof(v1));
+        legacy_v1 << legacy_tensor;
+
+        auto restored_v1_splat = create_mrnf_test_splat_data(n, 0);
+        MRNF restored_v1(restored_v1_splat);
+        restored_v1.initialize(opt);
+        std::istringstream v1_in(legacy_v1.str(), std::ios::binary);
+        EXPECT_NO_THROW(restored_v1.deserialize_trailing_state(v1_in));
+        EXPECT_FALSE(restored_v1._signed_evidence.is_valid());
+    }
 }
 
 TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls) {
@@ -4927,4 +4967,278 @@ TEST(MRNFStrategyTest, SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat) {
     bad.seekg(0);
     SupportEnvelope bad_env;
     EXPECT_THROW(bad_env.read(bad), std::runtime_error);
+}
+
+TEST(MRNFStrategyTest, ServCameraClearanceHashExactnessTranslatedCoordsAndPerCameraMonotonicity) {
+    using namespace lfs::training::mrnf_strategy;
+
+    // 1. Multiscale spatial hash vs brute-force exactness across 180 spheres translated to large
+    //    UTM-like coordinates (P0-2 overflow-safety regression test).
+    constexpr float kOffX = 350000.0f;
+    constexpr float kOffY = -420000.0f;
+    constexpr float kOffZ = 125000.0f;
+    std::vector<CameraClearanceSphere> spheres;
+    spheres.reserve(180);
+    for (int i = 0; i < 180; ++i) {
+        const float angle = 0.19f * static_cast<float>(i);
+        const float rad_orbit = 4.0f + 0.08f * static_cast<float>(i);
+        const float r = 0.25f * std::pow(2.0f, static_cast<float>(i % 5) * 0.85f);
+        spheres.push_back(CameraClearanceSphere{
+            kOffX + rad_orbit * std::cos(angle),
+            kOffY + 0.3f * std::sin(0.5f * static_cast<float>(i)),
+            kOffZ + rad_orbit * std::sin(angle),
+            1.0f / r});
+    }
+
+    CameraClearance cc;
+    ASSERT_TRUE(cc.build_from_spheres(spheres));
+    EXPECT_EQ(cc.num_spheres(), 180);
+    EXPECT_GE(cc.num_levels(), 2);
+
+    const auto hp = cc.host_params();
+    auto brute_pen = [&](const float x, const float y, const float z) {
+        float m = 0.0f;
+        for (const auto& s : spheres) {
+            const float dx = x - s.x, dy = y - s.y, dz = z - s.z;
+            const float nr2 = (dx * dx + dy * dy + dz * dz) * (s.inv_r * s.inv_r);
+            if (nr2 < 1.0f)
+                m = std::max(m, 1.0f - std::sqrt(nr2));
+        }
+        return m;
+    };
+    for (int q = 0; q < 240; ++q) {
+        const float t = 0.13f * static_cast<float>(q);
+        const float qx = kOffX + (2.0f + 0.07f * q) * std::cos(t);
+        const float qy = kOffY + 0.2f * std::sin(t);
+        const float qz = kOffZ + (2.0f + 0.07f * q) * std::sin(t);
+        EXPECT_NEAR(eval_camera_clearance_penetration(hp, qx, qy, qz), brute_pen(qx, qy, qz), 1e-5f);
+    }
+
+    // 2. Checkpoint write/read round-trip preserves exact queries.
+    std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+    cc.write(ss);
+    ss.seekg(0);
+    CameraClearance cc2;
+    cc2.read(ss);
+    ASSERT_TRUE(cc2.valid());
+    EXPECT_EQ(cc2.num_spheres(), 180);
+    EXPECT_NEAR(
+        eval_camera_clearance_penetration(cc2.host_params(), spheres[10].x, spheres[10].y, spheres[10].z),
+        1.0f, 1e-5f);
+
+    // 3. Per-camera monotonicity catches overlapping-sphere entry where global max decreases (P1-8).
+    CameraClearance overlap;
+    ASSERT_TRUE(overlap.build_from_spheres({
+        CameraClearanceSphere{0.0f, 0.0f, 0.0f, 1.0f}, // sphere A: center 0, r=1
+        CameraClearanceSphere{1.2f, 0.0f, 0.0f, 1.0f}, // sphere B: center 1.2, r=1
+    }));
+    const auto op = overlap.host_params();
+    // Old pos x=0.15: pen_A = 0.85, pen_B = 0.0.
+    // New pos x=0.45: pen_A = 0.55, pen_B = 0.25 -> global max dropped (0.85 -> 0.55) but B increased!
+    EXPECT_TRUE(any_camera_clearance_penetration_increases(op, 0.15f, 0.0f, 0.0f, 0.45f, 0.0f, 0.0f));
+    // Moving outward away from both spheres (x=0.15 -> x=-0.50): pen_A drops 0.85->0.50, pen_B stays 0.0.
+    EXPECT_FALSE(any_camera_clearance_penetration_increases(op, 0.15f, 0.0f, 0.0f, -0.50f, 0.0f, 0.0f));
+
+    // 4. Fail-open on too few cameras or landmarks.
+    CameraClearance empty_cc;
+    EXPECT_FALSE(empty_cc.build({}, Tensor::zeros({100, 3}, Device::CPU)));
+    EXPECT_FALSE(empty_cc.valid());
+}
+
+TEST(MRNFStrategyTest, ServSignedEvidenceInvariantsAndSymmetricRayDepthGuard) {
+    using namespace lfs::training::signed_evidence;
+
+    // 1. Single sighting: C == 0, n_eff ~= 1, |v| ~= 1, distinct_observers == 1.
+    float st[kStateStride] = {};
+    const int b0 = compute_observer_bucket(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 10.0f);
+    ASSERT_GE(b0, 0);
+    ASSERT_LT(b0, kNumObserverBuckets);
+    observe_opacity_gradient(st, -1e-3f, b0); // negative grad -> positive vote (+1)
+    auto ev = evaluate(st);
+    EXPECT_GT(ev.signed_ratio, 0.99f);
+    EXPECT_NEAR(ev.coherence, 0.0f, 1e-5f);
+    EXPECT_NEAR(ev.n_eff, 1.0f, 1e-2f);
+    EXPECT_EQ(ev.distinct_observers, 1);
+    EXPECT_FALSE(has_strong_positive_consensus(ev));
+
+    // 1b. Single-camera repetition (and concentric dual-fisheye pair in the same cell):
+    //     even after 10 unanimous sightings from the same physical position (high n_eff & C),
+    //     distinct_observers stays 1 and MUST NOT satisfy any multi-view predicate (P1-2).
+    const int b0_concentric = compute_observer_bucket(0.01f, 0.01f, 0.01f, 0.0f, 0.0f, 0.0f, 10.0f);
+    EXPECT_EQ(b0_concentric, b0);
+    for (int k = 0; k < 10; ++k)
+        observe_opacity_gradient(st, -1e-3f, (k % 2 == 0) ? b0 : b0_concentric);
+    ev = evaluate(st);
+    EXPECT_GT(ev.n_eff, 5.0f);
+    EXPECT_GT(ev.coherence, 0.99f);
+    EXPECT_EQ(ev.distinct_observers, 1);
+    EXPECT_FALSE(has_strong_positive_consensus(ev));
+    EXPECT_FALSE(is_multiview_carved(ev));
+    EXPECT_FALSE(is_multiview_conflicted(ev));
+
+    // 2. Unanimous positive sightings from >= 4 distinct physical observers satisfy consensus & invariants.
+    float st_pos[kStateStride] = {};
+    for (int k = 0; k < 6; ++k)
+        observe_opacity_gradient(st_pos, -1e-3f, k);
+    ev = evaluate(st_pos);
+    EXPECT_LE(std::abs(st_pos[0]), st_pos[1] + 1e-5f);
+    EXPECT_LE(st_pos[2], st_pos[1] * st_pos[1] + 1e-5f);
+    EXPECT_GT(ev.coherence, 0.99f);
+    EXPECT_GT(ev.n_eff, 5.0f);
+    EXPECT_EQ(ev.distinct_observers, 6);
+    EXPECT_TRUE(has_strong_positive_consensus(ev));
+    EXPECT_FALSE(is_multiview_carved(ev));
+
+    // 3. Alternating conflicting sightings across distinct observers (both positive & negative buckets)
+    //    yield low C ~ 0 and multiview conflict, whereas alternating conflict from ONE single observer
+    //    MUST NOT trigger multiview conflict.
+    float st_conf_1cam[kStateStride] = {};
+    for (int k = 0; k < 10; ++k)
+        observe_opacity_gradient(st_conf_1cam, (k % 2 == 0) ? 1e-3f : -1e-3f, b0);
+    EXPECT_FALSE(is_multiview_conflicted(evaluate(st_conf_1cam)));
+
+    float st_conf[kStateStride] = {};
+    for (int k = 0; k < 10; ++k)
+        observe_opacity_gradient(st_conf, (k % 2 == 0) ? 1e-3f : -1e-3f, k % 6);
+    const auto ev_conf = evaluate(st_conf);
+    EXPECT_LT(ev_conf.coherence, 0.05f);
+    EXPECT_EQ(ev_conf.distinct_observers, 6);
+    EXPECT_EQ(ev_conf.pos_observers, 3);
+    EXPECT_EQ(ev_conf.neg_observers, 3);
+    EXPECT_TRUE(is_multiview_conflicted(ev_conf));
+    EXPECT_FALSE(has_strong_positive_consensus(ev_conf));
+    EXPECT_FALSE(is_multiview_carved(ev_conf));
+
+    // 3b. Polarity isolation (Astra P1-1): 3 distinct positive observers followed by 10 negative votes
+    //     from ONE single camera must NOT trigger multiview carve (neg_observers == 1 < 3) or conflict.
+    float st_mixed[kStateStride] = {};
+    for (int k = 0; k < 3; ++k)
+        observe_opacity_gradient(st_mixed, -1e-3f, k);
+    for (int k = 0; k < 10; ++k)
+        observe_opacity_gradient(st_mixed, 1e-3f, 3);
+    const auto ev_mixed = evaluate(st_mixed);
+    EXPECT_EQ(ev_mixed.neg_observers, 1);
+    EXPECT_FALSE(is_multiview_carved(ev_mixed));
+    EXPECT_FALSE(has_strong_positive_consensus(ev_mixed));
+    EXPECT_FALSE(is_multiview_conflicted(ev_mixed));
+
+    // 3c. Stale opposite-polarity AND same-polarity expiry (Astra P1-1):
+    //     (i) Strong positive consensus expires stale negative mask.
+    float st_expire[kStateStride] = {};
+    for (int k = 0; k < 3; ++k)
+        observe_opacity_gradient(st_expire, 1e-3f, k);
+    ASSERT_EQ(evaluate(st_expire).neg_observers, 3);
+    for (int k = 0; k < 16; ++k)
+        observe_opacity_gradient(st_expire, -1e-3f, 4 + (k % 6));
+    EXPECT_EQ(evaluate(st_expire).neg_observers, 0);
+    observe_opacity_gradient(st_expire, 1e-3f, 9);
+    EXPECT_EQ(evaluate(st_expire).neg_observers, 1);
+
+    //     (ii) Same-polarity expiry under Astra's 210-sighting single-camera attack:
+    //          3 early negative observers followed by 200 alternating votes + 10 negative votes
+    //          from one camera MUST expire the 3 old observers so neg_observers == 1 and carved == false!
+    float st_same_exp[kStateStride] = {};
+    for (int k = 0; k < 3; ++k)
+        observe_opacity_gradient(st_same_exp, 1e-3f, k);
+    for (int j = 1; j <= 210; ++j)
+        observe_opacity_gradient(st_same_exp, (j > 200 || j % 2 == 0) ? 1e-3f : -1e-3f, 3);
+    const auto ev_same_exp = evaluate(st_same_exp);
+    EXPECT_EQ(ev_same_exp.neg_observers, 1);
+    EXPECT_FALSE(is_multiview_carved(ev_same_exp));
+
+    // 4. Unanimous negative sightings (positive opacity grad -> loss wants opacity lower) across
+    //    distinct observers trigger carve, while 1 observer does not.
+    float st_neg_1cam[kStateStride] = {};
+    for (int k = 0; k < 6; ++k)
+        observe_opacity_gradient(st_neg_1cam, 1e-3f, b0);
+    EXPECT_FALSE(is_multiview_carved(evaluate(st_neg_1cam)));
+
+    float st_neg[kStateStride] = {};
+    for (int k = 0; k < 6; ++k)
+        observe_opacity_gradient(st_neg, 1e-3f, k + 4); // spans bits 4..9 of obs_neg
+    const auto ev_neg = evaluate(st_neg);
+    EXPECT_EQ(ev_neg.distinct_observers, 6);
+    EXPECT_EQ(ev_neg.neg_observers, 6);
+    EXPECT_TRUE(is_multiview_carved(ev_neg));
+    EXPECT_FALSE(has_strong_positive_consensus(ev_neg));
+
+    // 4b. All 21 observer buckets per polarity remain finite normal floats in {0.0f} U (1.0f, 2.0f)
+    //     and decode exact observer cardinality; a 1-supporting vs 2-carving single-view floater
+    //     is detected as conflicted (while 3-pos + 1-neg above remains protected).
+    float st_all[kStateStride] = {};
+    for (int b = 0; b < kNumObserverBuckets; ++b) {
+        observe_opacity_gradient(st_all, -1e-3f, b);
+        for (int s = 4; s < kStateStride; ++s) {
+            EXPECT_TRUE(std::isfinite(st_all[s]));
+            EXPECT_TRUE(st_all[s] == 0.0f || (st_all[s] > 1.0f && st_all[s] < 2.0f));
+        }
+        EXPECT_EQ(evaluate(st_all).pos_observers, b + 1);
+        EXPECT_EQ(evaluate(st_all).distinct_observers, b + 1);
+    }
+    float st_1v2[kStateStride] = {};
+    for (int k = 0; k < 6; ++k) {
+        observe_opacity_gradient(st_1v2, -1e-3f, 0);          // 1 supporting camera
+        observe_opacity_gradient(st_1v2, 1e-3f, 1 + (k % 2)); // 2 distinct carving cameras
+    }
+    const auto ev_1v2 = evaluate(st_1v2);
+    EXPECT_EQ(ev_1v2.pos_observers, 1);
+    EXPECT_EQ(ev_1v2.neg_observers, 2);
+    EXPECT_EQ(ev_1v2.distinct_observers, 3);
+    EXPECT_TRUE(is_multiview_conflicted(ev_1v2));
+    EXPECT_EQ(compute_observer_bucket(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f), -1);
+    EXPECT_EQ(compute_observer_bucket(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f), -1);
+
+    // 4c. Concentric rig cameras straddling a quantization cell boundary with float32 jitter
+    //     around (0, 0, 1) must cluster order-independently into the exact same observer bucket,
+    //     even when nearby non-concentric cameras at 0.0015 precede them.
+    {
+        auto splat_cc = create_mrnf_test_splat_data(4, 0);
+        MRNF strat_cc(splat_cc);
+        auto opt_cc = vanilla_mrnf_params();
+        opt_cc.max_cap = 8;
+        strat_cc.initialize(opt_cc);
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.push_back(make_hull_camera(-0.0015f, 0.0f, 1.0f, 1));
+        cams.push_back(make_hull_camera(0.0f, -0.0015f, 1.0f, 2));
+        cams.push_back(make_hull_camera(0.0015f, 0.0f, 1.0f, 3));
+        cams.push_back(make_hull_camera(0.0f, 0.0f, 1.0f, 10));
+        cams.push_back(make_hull_camera(-5e-8f, 4e-8f, 1.0f - 6e-8f, 11));
+        cams.push_back(make_hull_camera(5e-8f, -4e-8f, 1.0f + 6e-8f, 12));
+        cams.push_back(make_hull_camera(-3e-8f, -3e-8f, 1.0f - 2e-8f, 13));
+        cams.push_back(make_hull_camera(5.0f, 0.0f, 1.0f, 14));
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        strat_cc.set_training_dataset(std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL));
+        const auto& opt_ref = strat_cc.get_optimizer();
+        const int b10 = opt_ref.signed_evidence_observer_bucket(10);
+        ASSERT_GE(b10, 0);
+        EXPECT_EQ(opt_ref.signed_evidence_observer_bucket(11), b10);
+        EXPECT_EQ(opt_ref.signed_evidence_observer_bucket(12), b10);
+        EXPECT_EQ(opt_ref.signed_evidence_observer_bucket(13), b10);
+    }
+
+    // 5. Symmetric ray_depth::propose gives exact odd symmetry under zero-mean gradient flip,
+    //    and commit blocks inward move deeper into camera clearance while allowing outward move.
+    float row_pos[ray_depth::kStateStride] = {0, 0, 0, 0.5f, 0, 0};
+    float row_neg[ray_depth::kStateStride] = {0, 0, 0, 0.5f, 0, 0};
+    float mean[3] = {0.0f, 0.0f, 4.0f};
+    float scale[3] = {-2.0f, -2.0f, -2.0f};
+    float rot[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float cam[3] = {0.0f, 0.0f, 0.0f};
+    float gp[3] = {0.0f, 0.0f, 0.05f};
+    float gn[3] = {0.0f, 0.0f, -0.05f};
+    const auto pp = ray_depth::propose(row_pos, mean, scale, rot, cam, gp, 0.01f, 0.01f, /*symmetric=*/true);
+    const auto pn = ray_depth::propose(row_neg, mean, scale, rot, cam, gn, 0.01f, 0.01f, /*symmetric=*/true);
+    EXPECT_NEAR(pp.dt, -pn.dt, 1e-6f);
+
+    CameraClearance guard_cc;
+    ASSERT_TRUE(guard_cc.build_from_spheres({mrnf_strategy::CameraClearanceSphere{0.0f, 0.0f, 0.0f, 1.0f / 5.0f}}));
+    const auto gp_cc = guard_cc.host_params();
+    float m_in[3] = {0.0f, 0.0f, 3.0f};
+    float s_in[3] = {-2.0f, -2.0f, -2.0f};
+    float r_in[ray_depth::kStateStride] = {0, 0, 0, 0, 0, 0};
+    ray_depth::commit(r_in, m_in, s_in, cam, -0.2f, true, 100.0f, &gp_cc);
+    EXPECT_NEAR(m_in[2], 3.0f, 1e-6f); // inward move blocked by clearance!
+    ray_depth::commit(r_in, m_in, s_in, cam, 0.2f, true, 100.0f, &gp_cc);
+    EXPECT_GT(m_in[2], 3.5f); // outward move allowed!
 }

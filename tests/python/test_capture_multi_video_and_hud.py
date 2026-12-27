@@ -6236,3 +6236,303 @@ def test_hover_cleanup_on_worker_switch_and_panel_lifecycle(capture_modules, mon
     rpanel.on_unmount(mock_doc)
     assert ctrl._hovered_legend_bucket is None
 
+
+def test_chase_34_view_turns_smoothly_across_180_reversal():
+    import math
+    slam_panel = importlib.import_module("lfs_plugins.slam_panel")
+    # Forward pose along +Z, then direct 180-degree reversal along -Z.
+    pose_fwd = {"center": (0.0, 0.0, 5.0), "forward": (0.0, 0.0, 1.0), "scene_scale_unit": 1.0}
+    eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(None, None, None, None, pose_fwd, 0.25, 0.0)
+    assert fwd[2] > 0.8
+
+    # Reversing directly 180 degrees along -Z must smoothly turn via wrapped yaw instead of locking at +Z.
+    pose_rev = {"center": (0.0, 0.0, 4.0), "forward": (0.0, 0.0, -1.0), "scene_scale_unit": 1.0}
+    for i in range(16):
+        eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(eye, tgt, sc, fwd, pose_rev, 0.25, 0.25 * (i + 1))
+        assert math.isfinite(fwd[0]) and math.isfinite(fwd[2])
+    assert fwd[2] < -0.5
+
+
+def test_step5_handoff_respects_show_overlays_and_frustum_toggle(capture_modules, monkeypatch):
+    handoff_mod = importlib.import_module(f"{capture_modules.controller.__package__}.handoff")
+    settings = SimpleNamespace(
+        show_camera_frustums=False,
+        camera_frustum_scale=0.1,
+    )
+    monkeypatch.setattr(handoff_mod.lf, "get_render_settings", lambda: settings, raising=False)
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.session = object()
+    ctrl.publisher = SimpleNamespace(sync_proposed_cameras=lambda *_a: None)
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = False
+    ctrl.visual_opts["show_camera_frustum"] = True
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is False
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = True
+    ctrl.visual_opts["show_camera_frustum"] = False
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is False
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = True
+    ctrl.visual_opts["show_camera_frustum"] = True
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is True
+
+
+def test_capture_controller_shutdown_drains_pools_and_blocks_unmount_recreation(capture_modules, monkeypatch):
+    cmod = capture_modules.controller
+    ctrl = cmod.CaptureController()
+    session_stopped = []
+    ctrl.session = SimpleNamespace(stop=lambda: session_stopped.append(True))
+    scrub_calls = []
+    pool_calls = []
+    ctrl._scrub_pool = SimpleNamespace(shutdown=lambda **kw: scrub_calls.append(kw))
+    ctrl.pool = SimpleNamespace(shutdown=lambda **kw: pool_calls.append(kw))
+    monkeypatch.setattr(cmod, "_CONTROLLER", ctrl)
+    monkeypatch.setattr(cmod, "_SHUTTING_DOWN", False)
+
+    cmod.shutdown()
+    assert session_stopped == [True]
+    assert scrub_calls == [{"wait": True, "cancel_futures": True}]
+    assert pool_calls == [{"wait": True, "cancel_futures": True}]
+    assert cmod.get_existing() is None
+
+    # Unmounting panels after shutdown must NOT recreate a new controller singleton.
+    mock_doc = SimpleNamespace(get_element_by_id=lambda _id: None, remove_data_model=lambda _m: None)
+    expanded_mod = importlib.import_module(f"{cmod.__package__}.expanded_preview")
+    capture_modules.rail.CaptureRailPanel().on_unmount(mock_doc)
+    capture_modules.timeline.CaptureTimelinePanel().on_unmount(mock_doc)
+    expanded_mod.CaptureExpandedPreview().on_unmount(mock_doc)
+    assert cmod._CONTROLLER is None
+    monkeypatch.setattr(cmod, "_SHUTTING_DOWN", False)
+
+
+def test_step5_cancel_button_present_in_capture_rail_rml():
+    import xml.etree.ElementTree as ET
+
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    container = next(
+        el for el in root.iter("div")
+        if "cs-dataset-export-progress" in el.get("class", "").split()
+    )
+    cancel_btns = [
+        btn for btn in container.iter("button")
+        if btn.get("data-event-click") == "cancel_handoff"
+    ]
+    assert len(cancel_btns) == 1
+    assert cancel_btns[0].get("data-if") == "can_cancel_handoff"
+
+
+def test_step5_cancel_transient_handoff_aborts_without_disk_fallback_or_error(
+    capture_modules, monkeypatch,
+):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.status[5] = "ready"
+
+    native_cancelled = []
+
+    class FakeOpenCancellation:
+        def cancel(self):
+            native_cancelled.append(True)
+
+    monkeypatch.setattr(handoff_mod.lf, "capture", SimpleNamespace(OpenCancellation=FakeOpenCancellation), raising=False)
+    entered = Event()
+    release = Event()
+    export_called = []
+
+    def prepare(_frame_sel, _gen, *, progress=None, cancel=None):
+        assert isinstance(cancel, FakeOpenCancellation)
+        if callable(progress):
+            progress(1, 2, 10)
+        entered.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=prepare,
+        export_colmap=lambda *a, **kw: export_called.append((a, kw)),
+    )
+    try:
+        ctrl.train()
+        assert entered.wait(timeout=5)
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl.can_cancel_handoff() is True
+
+        ctrl.cancel_handoff()
+        assert native_cancelled == [True]
+        assert ctrl.handoff_phase == "cancelling"
+        assert ctrl.status[5] == "running"
+        assert ctrl.can_cancel_handoff() is False
+        assert ctrl.source_change_blocked() is True
+        # While still cancelling, polling keeps cancelling state and blocks new exports.
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "cancelling"
+
+        release.set()
+        ctrl.handoff_future.result(timeout=5) if False else None
+        # Wait for worker completion then poll cleanly.
+        fut = ctrl.handoff_future
+        assert fut is not None
+        with pytest.raises(handoff_mod.CancelledError):
+            fut.result(timeout=5)
+        ctrl._poll_handoff()
+
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.status[5] == "ready"
+        assert ctrl.error == ""
+        assert ctrl.session is not None
+        assert export_called == []
+        assert ctrl.dataset_export_only is False
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_step5_cancel_dataset_export_waits_for_worker_and_protects_destination(
+    capture_modules, monkeypatch, tmp_path,
+):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.status[5] = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+
+    native_cancelled = []
+
+    class FakeOpenCancellation:
+        def cancel(self):
+            native_cancelled.append(True)
+
+    monkeypatch.setattr(handoff_mod.lf, "capture", SimpleNamespace(OpenCancellation=FakeOpenCancellation), raising=False)
+    target = tmp_path / "walk_capture_dataset"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+
+    entered = Event()
+    release = Event()
+
+    def export_colmap(staging, *_args, cancel=None, **_kwargs):
+        assert isinstance(cancel, FakeOpenCancellation)
+        (Path(staging) / "images").mkdir()
+        (Path(staging) / "images" / "0001.jpg").write_bytes(b"partial")
+        entered.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _validate_dataset_destination=Mock(),
+        export_colmap=export_colmap,
+    )
+    try:
+        ctrl.export_dataset()
+        assert entered.wait(timeout=5)
+        assert ctrl.handoff_phase == "exporting"
+        assert ctrl.dataset_export_only is True
+        assert ctrl.can_cancel_handoff() is True
+
+        ctrl.cancel_handoff()
+        assert native_cancelled == [True]
+        assert ctrl.handoff_phase == "cancelling"
+        assert ctrl.can_cancel_handoff() is False
+        # Clicking export again while cancelling must be ignored.
+        old_future = ctrl.export_future
+        ctrl.export_dataset()
+        assert ctrl.export_future is old_future
+
+        release.set()
+        with pytest.raises(handoff_mod.CancelledError):
+            old_future.result(timeout=5)
+        ctrl._poll_handoff()
+
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.status[5] == "ready"
+        assert ctrl.dataset_export_only is False
+        assert ctrl.error == ""
+        assert ctrl.exported_dataset_dir == ""
+        # Staging temp directory cleaned up and destination never created.
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_step5_cancel_after_publication_commit_does_not_hide_or_delete_dataset(
+    capture_modules, monkeypatch, tmp_path,
+):
+    handoff_mod = sys.modules[capture_modules.controller.__package__ + ".handoff"]
+    cancel = handoff_mod._HandoffCancel()
+    staging = tmp_path / "staging"
+    (staging / "images").mkdir(parents=True)
+    (staging / "sparse").mkdir(parents=True)
+    (staging / "images" / "a.jpg").write_bytes(b"img")
+    (staging / "sparse" / "cameras.bin").write_bytes(b"cam")
+    dest = tmp_path / "published"
+
+    # Once commit starts, request_cancel() must return False and publication must succeed intact.
+    assert cancel.begin_commit() is True
+    assert cancel.request_cancel() is False
+    assert cancel.is_committed() is True
+
+    # A second _HandoffCancel where cancel arrives before begin_commit() aborts cleanly before touching dest.
+    cancel2 = handoff_mod._HandoffCancel()
+    assert cancel2.request_cancel() is True
+    assert cancel2.begin_commit() is False
+    with pytest.raises(handoff_mod.CancelledError):
+        handoff_mod.SlamHandoffMixin._publish_dataset(staging, dest, cancel=cancel2, exact_path=True)
+    assert not dest.exists()
+
+    # Publishing with an active cancel completes cleanly and marks committed.
+    cancel3 = handoff_mod._HandoffCancel()
+    published_path, backup = handoff_mod.SlamHandoffMixin._publish_dataset(
+        staging, dest, cancel=cancel3, exact_path=True,
+    )
+    assert published_path == str(dest)
+    assert backup is None
+    assert cancel3.is_committed() is True
+    assert cancel3.request_cancel() is False
+    assert (dest / "sparse" / "cameras.bin").read_bytes() == b"cam"
+
+
+def test_step5_native_lf_cancelled_error_never_triggers_disk_fallback(capture_modules, monkeypatch):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+
+    class FakeLfCancelledError(RuntimeError):
+        pass
+
+    monkeypatch.setattr(handoff_mod.lf, "CancelledError", FakeLfCancelledError, raising=False)
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    export_called = []
+
+    def prepare(*_args, **_kwargs):
+        raise FakeLfCancelledError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=prepare,
+        export_colmap=lambda *a, **kw: export_called.append(True),
+    )
+    try:
+        ctrl.train()
+        with pytest.raises(handoff_mod.CancelledError):
+            ctrl.handoff_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.error == ""
+        assert export_called == []
+    finally:
+        ctrl.pool.shutdown(wait=True)
+

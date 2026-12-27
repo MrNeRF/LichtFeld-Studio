@@ -110,7 +110,8 @@ namespace lfs::training::kernels {
         float conserve_axis_scale,
         bool preserve_opacity,
         const bool* __restrict__ surfel_split_mask,
-        size_t surfel_split_mask_size) {
+        size_t surfel_split_mask_size,
+        const lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance) {
         int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (split_idx >= num_split)
             return;
@@ -205,10 +206,27 @@ namespace lfs::training::kernels {
         global_offset[1] = R[longest_idx + 3] * offset_magnitude;
         global_offset[2] = R[longest_idx + 6] * offset_magnitude;
 
+        float p0[3] = {pos[0] + global_offset[0], pos[1] + global_offset[1], pos[2] + global_offset[2]};
+        float p1[3] = {pos[0] - global_offset[0], pos[1] - global_offset[1], pos[2] - global_offset[2]};
+        if (camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0) {
+            if (lfs::training::mrnf_strategy::any_camera_clearance_penetration_increases(
+                    camera_clearance, pos[0], pos[1], pos[2], p0[0], p0[1], p0[2])) {
+                p0[0] = pos[0];
+                p0[1] = pos[1];
+                p0[2] = pos[2];
+            }
+            if (lfs::training::mrnf_strategy::any_camera_clearance_penetration_increases(
+                    camera_clearance, pos[0], pos[1], pos[2], p1[0], p1[1], p1[2])) {
+                p1[0] = pos[0];
+                p1[1] = pos[1];
+                p1[2] = pos[2];
+            }
+        }
+
         // Write first split result back to original position (in-place)
-        positions[src_idx * 3 + 0] = pos[0] + global_offset[0];
-        positions[src_idx * 3 + 1] = pos[1] + global_offset[1];
-        positions[src_idx * 3 + 2] = pos[2] + global_offset[2];
+        positions[src_idx * 3 + 0] = p0[0];
+        positions[src_idx * 3 + 1] = p0[1];
+        positions[src_idx * 3 + 2] = p0[2];
 
         scales[src_idx * 3 + 0] = new_scale[0];
         scales[src_idx * 3 + 1] = new_scale[1];
@@ -217,9 +235,9 @@ namespace lfs::training::kernels {
         opacities[src_idx] = new_opacity;
 
         // Write second split result to output arrays
-        second_positions[split_idx * 3 + 0] = pos[0] - global_offset[0];
-        second_positions[split_idx * 3 + 1] = pos[1] - global_offset[1];
-        second_positions[split_idx * 3 + 2] = pos[2] - global_offset[2];
+        second_positions[split_idx * 3 + 0] = p1[0];
+        second_positions[split_idx * 3 + 1] = p1[1];
+        second_positions[split_idx * 3 + 2] = p1[2];
 
         second_rotations[split_idx * 4 + 0] = quat[0];
         second_rotations[split_idx * 4 + 1] = quat[1];
@@ -262,20 +280,23 @@ namespace lfs::training::kernels {
         float conserve_axis_scale,
         bool preserve_opacity,
         const bool* surfel_split_mask,
-        size_t surfel_split_mask_size) {
+        size_t surfel_split_mask_size,
+        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance) {
         stream = resolve_stream(stream);
         if (num_split == 0)
             return;
 
         const int block_size = 256;
         const int num_blocks = (num_split + block_size - 1) / block_size;
+        const lfs::training::mrnf_strategy::CameraClearanceParams clearance_arg =
+            camera_clearance ? *camera_clearance : lfs::training::mrnf_strategy::CameraClearanceParams{};
 
         long_axis_split_gaussians_inplace_kernel<<<num_blocks, block_size, 0, stream>>>(
             positions, rotations, scales, sh0, shN, opacities,
             second_positions, second_rotations, second_scales,
             second_sh0, second_shN, second_opacities,
             split_indices, num_split, shN_dim, conserve_axis_scale, preserve_opacity,
-            surfel_split_mask, surfel_split_mask_size);
+            surfel_split_mask, surfel_split_mask_size, clearance_arg);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
     }
 

@@ -106,7 +106,8 @@ namespace lfs::io::video {
             auto settings = dji::field(sample, 2).bytes;
             if (schema == "dvtm_AVATA360.proto" || schema == "dvtm_eagle4_wa530.proto")
                 settings = dji::field(settings, 2).bytes;
-            else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto")
+            else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto" &&
+                     schema != "dvtm_OQ102.proto")
                 return {};
             const uint64_t mode = dji::field(dji::field(settings, 4).bytes, 1).integer;
             return mode == 2 ? "dji-dlog" : mode == 19 ? "dji-dlog-m"

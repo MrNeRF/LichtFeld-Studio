@@ -129,7 +129,8 @@ bool fast_lfs::rasterization::backward(
          fused_adam.mrnf_fold.renders != nullptr);
     const bool record_edge_score = (edge_weight_map != nullptr && edge_score_out != nullptr);
     const bool depth_coherence_active =
-        ((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+        (((depth_coherence.weight > 0.0f || depth_coherence.foreground_spill_weight > 0.0f) &&
+          depth_coherence.depth_map != nullptr) ||
          (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
          (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
          (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr));
@@ -216,8 +217,10 @@ bool fast_lfs::rasterization::backward(
                 depth_coherence.sfm_sky_vote_n,
                 grad_geom_helper,
                 grad_depth_helper,
+                depth_coherence.grad_opacity_spill,
                 primitive_touched,
                 depth_coherence.weight,
+                depth_coherence.foreground_spill_weight,
                 depth_coherence.lidar_los_weight,
                 depth_coherence.lidar_solid_weight,
                 depth_coherence.lidar_band_weight,
@@ -412,6 +415,8 @@ bool fast_lfs::rasterization::backward(
                                        !fused_adam.scale_reg_log &&
                                        !fused_adam.per_splat_mean_step &&
                                        fused_adam.ray_depth_state == nullptr &&
+                                       fused_adam.signed_evidence == nullptr &&
+                                       fused_adam.grad_opacity_spill == nullptr &&
                                        fused_adam.rendered_count == nullptr &&
                                        !fused_adam.reg_rendered_only &&
                                        !fused_adam.elongation.enabled;

@@ -108,6 +108,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._last_mask_key = 0.0
         self._pointer_in_timeline = False
         self._cli_output_path = ""
+        self._shutting_down = False
         self.reset()
 
     def ensure_hooks(self) -> None:
@@ -135,6 +136,118 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             lf.ui.remove_key_handler(self.on_global_key)
         except Exception:
             pass
+
+    def shutdown(self) -> None:
+        """Synchronously stop active SLAM sessions, native mask jobs, SAM, and worker pools before GPU teardown."""
+        def _warn(msg: str) -> None:
+            log = getattr(lf, "log", None)
+            if log is not None and hasattr(log, "warn"):
+                log.warn(msg)
+
+        self._shutting_down = True
+        self._cancel_source_open()
+        export_cancel = getattr(self, "dataset_export_cancel", None)
+        if export_cancel is not None:
+            export_cancel.set()
+        self._cancel_pending_handoff()
+
+        # Collect every active native mask job before clearing references so we can join them.
+        native_mask_jobs: list[Any] = []
+        people_range = getattr(self, "_people_range", None)
+        if people_range is not None:
+            for job in getattr(people_range, "completed", {}).values():
+                if job is not None:
+                    native_mask_jobs.append(job)
+            if getattr(people_range, "job", None) is not None:
+                native_mask_jobs.append(people_range.job)
+        for job in getattr(self, "mask_range_jobs", {}).values():
+            if job is not None:
+                native_mask_jobs.append(job)
+        op_job = getattr(self, "_operator_mask_job", None)
+        if op_job is not None:
+            native_mask_jobs.append(op_job)
+
+        for fn_name in ("cancel_mask_range", "cancel_people", "invalidate_operator_mask"):
+            fn = getattr(self, fn_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception as exc:
+                    _warn(f"Capture shutdown {fn_name} failed: {exc}")
+
+        seen_job_ids: set[int] = set()
+        for job in native_mask_jobs:
+            jid = id(job)
+            if jid in seen_job_ids:
+                continue
+            seen_job_ids.add(jid)
+            if hasattr(job, "cancel"):
+                try:
+                    job.cancel()
+                except Exception as exc:
+                    _warn(f"Capture shutdown native mask job cancel failed: {exc}")
+            if hasattr(job, "wait"):
+                try:
+                    job.wait()
+                except Exception as exc:
+                    _warn(f"Capture shutdown native mask job wait failed: {exc}")
+
+        cloud = getattr(self, "_jobs", {}).get("cloud")
+        if cloud is not None:
+            cloud.cancel()
+        analysis, self._preview_analysis = self._preview_analysis, None
+        if analysis is not None:
+            analysis[1].cancel()
+
+        session, self.session = self.session, None
+        stop_future, self.slam_stop_future = self.slam_stop_future, None
+        if session is not None and hasattr(session, "stop"):
+            try:
+                session.stop()
+            except Exception as exc:
+                _warn(f"Capture shutdown session.stop() failed: {exc}")
+        if stop_future is not None:
+            try:
+                stop_future.result()
+            except Exception as exc:
+                _warn(f"Capture shutdown slam_stop_future failed: {exc}")
+
+        sam = getattr(self, "sam", None)
+        if sam is not None and hasattr(sam, "close"):
+            try:
+                sam.close()
+                poll_fn = getattr(getattr(lf, "ui", None), "sam_preview_poll", None)
+                if callable(poll_fn):
+                    deadline = time.monotonic() + 2.0
+                    while getattr(sam, "_closing", False) and time.monotonic() < deadline:
+                        res = poll_fn()
+                        phase = str((res or {}).get("phase", "idle")).lower() if res else "idle"
+                        if phase == "idle":
+                            sam._closing = False
+                            sam.phase = "idle"
+                            break
+                        time.sleep(0.01)
+            except Exception as exc:
+                _warn(f"Capture shutdown SAM close failed: {exc}")
+
+        self.shutdown_hooks()
+
+        with self._frame_lock:
+            self._pending_frame = None
+            self._ready_frame = None
+        scrub_pool, self._scrub_pool = getattr(self, "_scrub_pool", None), None
+        if scrub_pool is not None:
+            try:
+                scrub_pool.shutdown(wait=True, cancel_futures=True)
+            except Exception as exc:
+                _warn(f"Capture shutdown _scrub_pool failed: {exc}")
+
+        pool, self.pool = getattr(self, "pool", None), None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            except Exception as exc:
+                _warn(f"Capture shutdown pool failed: {exc}")
 
     def reset(self) -> None:
         self._cancel_source_open()
@@ -627,7 +740,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def source_change_blocked(self) -> bool:
         return (self.loading or self._people_range is not None or self.operator_mask_running()
                 or self.slam_in_progress()
-                or self.handoff_phase in ("exporting", "loading", "settling"))
+                or self.handoff_phase in ("exporting", "loading", "settling", "cancelling"))
 
     def _confirm_source_change(self, action, *, has_source_assets: bool = False,
                                warning_key: str = "exit_popup.unsaved_warning") -> None:
@@ -1036,6 +1149,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         self._edit_manual_range(replace)
         self._sync_range_fields()
+        suggestion = getattr(self, "suggestion", None)
+        if getattr(self, "suggestion_accepted", False) and suggestion is not None:
+            a, b = max(0.0, suggestion[0]), min(self.duration, suggestion[1])
+            self.suggestion_accepted = any(
+                s <= a + 1e-6 and e >= b - 1e-6 for s, e in self.excluded
+            )
         self._range_selection = None
         self._range_draft.clear()
         if new and index == self.active_clip_index():
@@ -1084,7 +1203,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_calibration(self, path: str) -> None:
         if (self._people_range is not None or self.slam_in_progress()
-                or self.handoff_phase in ("exporting", "loading", "settling")):
+                or self.handoff_phase in ("exporting", "loading", "settling", "cancelling")):
             self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
@@ -1900,6 +2019,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.touch(timeline=False)
 
     def request_frame_decode(self, idx: int) -> None:
+        if getattr(self, "_shutting_down", False) or getattr(self, "_scrub_pool", None) is None:
+            return
         source = self.source
         if source is None or self.frame_count <= 0:
             return
@@ -1909,11 +2030,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.touch()
         color_rev = getattr(self, "color_revision", 0)
         with self._frame_lock:
+            if getattr(self, "_shutting_down", False) or getattr(self, "_scrub_pool", None) is None:
+                return
             self._pending_frame = (source, idx, self.review_preview_dim, color_rev)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
-        fut = self._scrub_pool.submit(self._drain_frame_decode)
+        scrub_pool = self._scrub_pool
+        if scrub_pool is None:
+            with self._frame_lock:
+                self._frame_worker_busy = False
+            return
+        fut = scrub_pool.submit(self._drain_frame_decode)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
 
     @staticmethod
@@ -5937,7 +6065,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             or self._active_range_job is not None
             or self.operator_mask_running()
             or self.slam_phase in ("starting", "running", "finishing")
-            or self.handoff_phase in ("exporting", "loading", "settling")
+            or self.handoff_phase in ("exporting", "loading", "settling", "cancelling")
             or self._proposal_future is not None
         )
         if busy:
@@ -6006,6 +6134,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
 
 _CONTROLLER: CaptureController | None = None
+_SHUTTING_DOWN: bool = False
 
 
 def get() -> CaptureController:
@@ -6013,3 +6142,25 @@ def get() -> CaptureController:
     if _CONTROLLER is None:
         _CONTROLLER = CaptureController()
     return _CONTROLLER
+
+
+_DEFAULT_GET = get
+
+
+def get_existing() -> CaptureController | None:
+    if _SHUTTING_DOWN:
+        return None
+    if _CONTROLLER is not None:
+        return _CONTROLLER
+    if get is not _DEFAULT_GET:
+        return get()
+    return None
+
+
+def shutdown() -> None:
+    """Called during Python UI cleanup before process GPU teardown."""
+    global _CONTROLLER, _SHUTTING_DOWN
+    _SHUTTING_DOWN = True
+    ctrl, _CONTROLLER = _CONTROLLER, None
+    if ctrl is not None:
+        ctrl.shutdown()

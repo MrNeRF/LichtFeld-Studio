@@ -46,6 +46,15 @@ namespace fast_lfs::rasterization {
     struct DepthCoherenceLoss {
         const float* depth_map = nullptr;
         float weight = 0.0f;
+        // SERV-inspired foreground depth-spill opacity carve weight (0 disables).
+        // Adapted from SERV by Juan Rafael Salas Molina (https://juanrafaelsalas.github.io/serv/):
+        // penalizes broad translucent foreground veils sitting strictly in front of a smooth rear
+        // opaque surface, gated by exact rear composited mass B_i = max(0, T_after - T_final),
+        // base opacity, and projected minor-axis breadth (pure opacity-only gradient).
+        float foreground_spill_weight = 0.0f;
+        // Optional [n_visible] float buffer receiving pure foreground-spill opacity gradients
+        // separately from photometric grad_geom.opacity so SignedEvidence observes only photometric votes.
+        float* grad_opacity_spill = nullptr;
         // Optional LiDAR depth map [H, W] (0 where invalid): when valid at a pixel,
         // replaces the 4-neighbor jump-gated rendered depth target with the 5-tap min LiDAR
         // camera-z depth and adds a direct line-of-sight opacity penalty for splats in front of LiDAR.

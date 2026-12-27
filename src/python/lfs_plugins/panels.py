@@ -87,7 +87,7 @@ PANEL_SPECS = {
     ),
     "capture_rail": _PanelSpec(
         "lfs_plugins.capture.rail_panel", "CaptureRailPanel", "lfs.capture_rail",
-        "Capture", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
+        "capture.panel_title", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
         (360, 0), options=(),
     ),
     "capture_timeline": _PanelSpec(

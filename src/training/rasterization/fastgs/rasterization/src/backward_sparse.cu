@@ -237,6 +237,13 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.ray_depth_lr = args.fused_adam.ray_depth_lr;
             geom_adam.ray_depth_mean_lr = args.fused_adam.ray_depth_mean_lr;
             geom_adam.ray_depth_far_limit = args.fused_adam.ray_depth_far_limit;
+            geom_adam.ray_depth_symmetric = args.fused_adam.ray_depth_symmetric;
+            geom_adam.camera_clearance = args.fused_adam.camera_clearance;
+            geom_adam.signed_evidence = args.fused_adam.signed_evidence;
+            geom_adam.signed_evidence_n = args.fused_adam.signed_evidence_n;
+            geom_adam.signed_evidence_inv_cell = args.fused_adam.signed_evidence_inv_cell;
+            geom_adam.signed_evidence_observer_bucket = args.fused_adam.signed_evidence_observer_bucket;
+            geom_adam.grad_opacity_spill = args.fused_adam.grad_opacity_spill;
             geom_adam.edge_score_out = args.edge_score_out;
             geom_adam.blend_peak_out = args.blend_peak_out;
             geom_adam.blend_dens_weight_out =

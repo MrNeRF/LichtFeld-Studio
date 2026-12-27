@@ -680,6 +680,167 @@ namespace lfs::slam {
             track->max_extrapolation = std::clamp(2.0 * median_dt, 2.0, 4.0);
             return track;
         }
+        Eigen::Matrix3d osmoCam0FromImu(const osmo::OsmoTelemetry& tel) {
+            // Verified against visual rotations + SVD on real Osmo 360 (dvtm_oq101.proto)
+            // and Osmo 360 II (dvtm_OQ102.proto) captures:
+            // Stream 0 is a fixed physical lens independent of rig self-calibration's
+            // master/slave profile assignment (symmetric OQ102 lenses can assign either label):
+            //   dvtm_oq101.proto stream 0: +X_cam = -Y_imu, +Y_cam = +Z_imu (down), +Z_cam = -X_imu
+            //   dvtm_OQ102.proto stream 0: +X_cam = +Y_imu, +Y_cam = +Z_imu (down), +Z_cam = +X_imu
+            const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
+            Eigen::Matrix3d R;
+            if (plus_x) {
+                R << 0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    1.0, 0.0, 0.0;
+            } else {
+                R << 0.0, -1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    -1.0, 0.0, 0.0;
+            }
+            return R;
+        }
+
+        std::shared_ptr<const engine::ImuMeasurements> buildOsmoImuMeasurements(
+            const osmo::OsmoTelemetry& tel,
+            const rig::RigFrontendOptions* rig,
+            const double time_offset) {
+            if (!tel.usableImu())
+                return nullptr;
+            std::vector<engine::ImuSample> samples;
+            samples.reserve(tel.imu.size());
+            std::vector<double> dts, gyro_diffs, accel_diffs;
+            dts.reserve(tel.imu.size());
+            for (const auto& raw : tel.imu) {
+                engine::ImuSample s;
+                s.time = raw.time_s + time_offset;
+                s.angular_velocity = Eigen::Vector3d(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]);
+                s.acceleration = Eigen::Vector3d(raw.accel_mps2[0], raw.accel_mps2[1], raw.accel_mps2[2]);
+                if (!std::isfinite(s.time) || !s.angular_velocity.allFinite() || !s.acceleration.allFinite())
+                    continue;
+                if (!samples.empty() && s.time <= samples.back().time)
+                    continue;
+                if (!samples.empty()) {
+                    const double dt = s.time - samples.back().time;
+                    if (dt > 1e-6 && dt < 0.25)
+                        dts.push_back(dt);
+                    if (dt < 0.025) {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            gyro_diffs.push_back(std::abs(s.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                            accel_diffs.push_back(std::abs(s.acceleration[axis] - samples.back().acceleration[axis]));
+                        }
+                    }
+                }
+                samples.push_back(s);
+            }
+            if (samples.size() < 100 || gyro_diffs.empty())
+                return nullptr;
+            if (tel.has_raw_imu) {
+                const Eigen::Vector3d bg = estimateGpmfStationaryGyroBias(samples);
+                if (bg.squaredNorm() > 0.0) {
+                    for (auto& s : samples)
+                        s.angular_velocity -= bg;
+                }
+            }
+            const double median_dt = dts.empty() ? 0.001 : quantile(std::move(dts), 0.5);
+            const double max_gap = std::clamp(2.5 * median_dt, 0.025, 0.049);
+            const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_diffs), 0.5) / 0.9538725524);
+            const double accel_noise = accel_diffs.empty()
+                                           ? 0.05
+                                           : std::max(0.01, quantile(std::move(accel_diffs), 0.5) / 0.9538725524);
+            const Eigen::Matrix3d R_s0_imu = osmoCam0FromImu(tel);
+            size_t stream0_cam = 0;
+            if (rig &&
+                rig->cameras[0].video_stream_index >= 0 &&
+                rig->cameras[1].video_stream_index >= 0 &&
+                rig->cameras[1].video_stream_index < rig->cameras[0].video_stream_index) {
+                stream0_cam = 1;
+            }
+            const Eigen::Matrix3d R_rig_imu =
+                rig ? Eigen::Matrix3d(rig->cameras[stream0_cam].R_sr.transpose() * R_s0_imu)
+                    : R_s0_imu;
+            const std::string provenance =
+                tel.has_raw_imu
+                    ? ("DJI " + (tel.product.empty() ? std::string("Osmo 360 II") : tel.product) + " 1000 Hz raw IMU")
+                    : ("DJI " + (tel.product.empty() ? std::string("Osmo 360") : tel.product) +
+                       " 1000 Hz attitude-derived gyro + accelerometer");
+            return std::make_shared<engine::ImuMeasurements>(
+                std::move(samples),
+                R_rig_imu,
+                gyro_noise, accel_noise, max_gap,
+                provenance,
+                Eigen::Vector3d::Zero(),
+                true);
+        }
+
+        std::shared_ptr<const engine::GpsTrack> buildOsmoGpsTrack(
+            const osmo::OsmoTelemetry& tel,
+            const double time_offset,
+            std::optional<std::array<double, 3>>& origin_lla) {
+            if (!tel.usableGps())
+                return nullptr;
+            struct Fix {
+                double t_s = 0.0;
+                double lat = 0.0;
+                double lon = 0.0;
+                double alt = 0.0;
+            };
+            std::vector<Fix> valid;
+            valid.reserve(tel.gps.size());
+            for (const auto& s : tel.gps) {
+                if (!std::isfinite(s.time_s) || !std::isfinite(s.lat_deg) ||
+                    !std::isfinite(s.lon_deg) || !std::isfinite(s.alt_m))
+                    continue;
+                if (std::abs(s.lat_deg) > 90.0 || std::abs(s.lon_deg) > 180.0)
+                    continue;
+                if (std::abs(s.lat_deg) <= 1e-6 && std::abs(s.lon_deg) <= 1e-6)
+                    continue;
+                valid.push_back({s.time_s + time_offset, s.lat_deg, s.lon_deg, s.alt_m});
+            }
+            if (valid.size() < 2)
+                return nullptr;
+            std::stable_sort(valid.begin(), valid.end(),
+                             [](const Fix& a, const Fix& b) { return a.t_s < b.t_s; });
+            if (!origin_lla)
+                origin_lla = std::array<double, 3>{valid.front().lat, valid.front().lon, valid.front().alt};
+
+            constexpr double kWgs84A = 6378137.0;
+            constexpr double kWgs84F = 1.0 / 298.257223563;
+            constexpr double kWgs84E2 = kWgs84F * (2.0 - kWgs84F);
+            const double lat0_rad = (*origin_lla)[0] * kDegToRad;
+            const double s_lat = std::sin(lat0_rad);
+            const double c_lat = std::cos(lat0_rad);
+            const double denom = std::sqrt(1.0 - kWgs84E2 * s_lat * s_lat);
+            const double rn = kWgs84A / denom;
+            const double rm = rn * (1.0 - kWgs84E2) / (1.0 - kWgs84E2 * s_lat * s_lat);
+
+            auto track = std::make_shared<engine::GpsTrack>();
+            track->samples.reserve(valid.size());
+            std::vector<double> dts;
+            dts.reserve(valid.size());
+            for (const auto& f : valid) {
+                const double east = wrapLongitudeDiffDeg(f.lon - (*origin_lla)[1]) * kDegToRad * rn * c_lat;
+                const double north = (f.lat - (*origin_lla)[0]) * kDegToRad * rm;
+                const double up = f.alt - (*origin_lla)[2];
+                const Eigen::Vector3d enu(east, north, up);
+                if (!enu.allFinite() || enu.norm() > 1e6)
+                    continue;
+                if (!track->samples.empty()) {
+                    const double dt = f.t_s - track->samples.back().time;
+                    if (!(dt > 1e-6))
+                        continue;
+                    if (dt < 30.0)
+                        dts.push_back(dt);
+                }
+                track->samples.push_back({f.t_s, enu});
+            }
+            if (track->samples.size() < 2)
+                return nullptr;
+            const double median_dt = dts.empty() ? 1.0 : quantile(std::move(dts), 0.5);
+            track->max_gap = std::clamp(2.5 * median_dt, 2.0, 6.0);
+            track->max_extrapolation = std::clamp(median_dt, 1.0, 2.0);
+            return track;
+        }
     } // namespace
 
     CaptureMotion::CaptureMotion(bool enabled, const RecordingMetadata* metadata, const rig::RigFrontendOptions* rig)
@@ -696,6 +857,11 @@ namespace lfs::slam {
         } else if (metadata && metadata->gpmf) {
             std::optional<std::array<double, 3>> origin_lla;
             gps_track_ = buildGpmfGpsTrack(*metadata->gpmf, 0.0, origin_lla);
+            if (origin_lla)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        } else if (metadata && metadata->dji_osmo_telemetry) {
+            std::optional<std::array<double, 3>> origin_lla;
+            gps_track_ = buildOsmoGpsTrack(*metadata->dji_osmo_telemetry, 0.0, origin_lla);
             if (origin_lla)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
@@ -730,6 +896,14 @@ namespace lfs::slam {
                     return;
                 }
             }
+            if (metadata && metadata->dji_osmo_telemetry) {
+                if (auto imu = buildOsmoImuMeasurements(*metadata->dji_osmo_telemetry, nullptr, 0.0)) {
+                    source_ = std::move(imu);
+                    gpmf_imu_ = true;
+                    source_status_ = "Checking DJI Osmo 360 IMU axes and timing against visual motion";
+                    return;
+                }
+            }
             source_status_ = odom_track_
                                  ? "Container metric odometry position prior active"
                                  : (gps_track_ ? "Companion SRT GPS telemetry active" : "Waiting for supported DJI attitude");
@@ -750,6 +924,14 @@ namespace lfs::slam {
             if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, 0.0)) {
                 source_ = std::move(imu);
                 source_status_ = "Checking raw gyro axes and timing against visual motion";
+                return;
+            }
+        }
+        if (metadata && metadata->dji_osmo_telemetry) {
+            if (auto imu = buildOsmoImuMeasurements(*metadata->dji_osmo_telemetry, rig, 0.0)) {
+                source_ = std::move(imu);
+                gpmf_imu_ = true;
+                source_status_ = "Checking DJI Osmo 360 IMU axes and timing against visual motion";
                 return;
             }
         }
@@ -846,6 +1028,13 @@ namespace lfs::slam {
             gps_track_ = buildGpmfGpsTrack(*metadata->gpmf, time_offset, origin_lla);
             if (origin_lla && !gps_origin_)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        } else if (metadata && metadata->dji_osmo_telemetry) {
+            std::optional<std::array<double, 3>> origin_lla;
+            if (gps_origin_)
+                origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+            gps_track_ = buildOsmoGpsTrack(*metadata->dji_osmo_telemetry, time_offset, origin_lla);
+            if (origin_lla && !gps_origin_)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
         if (!gps_track_ && metadata && metadata->srt) {
             std::optional<std::array<double, 3>> origin_lla;
@@ -855,7 +1044,8 @@ namespace lfs::slam {
             if (origin_lla && !gps_origin_)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
-        if (!rig && !gpmf_imu_ && !(metadata && metadata->gpmf) && !(metadata && metadata->vi_mcap)) {
+        if (!rig && !gpmf_imu_ && !(metadata && metadata->gpmf) && !(metadata && metadata->vi_mcap) &&
+            !(metadata && metadata->dji_osmo_telemetry)) {
             if (odom_track_)
                 source_status_ = "Container metric odometry position prior active";
             else if (gps_track_)
@@ -897,6 +1087,14 @@ namespace lfs::slam {
                     return;
                 }
             }
+            if (metadata && metadata->dji_osmo_telemetry) {
+                if (auto imu = buildOsmoImuMeasurements(*metadata->dji_osmo_telemetry, nullptr, time_offset)) {
+                    source_ = std::move(imu);
+                    gpmf_imu_ = true;
+                    source_status_ = "Checking DJI Osmo 360 IMU axes and timing against visual motion";
+                    return;
+                }
+            }
             source_status_ = odom_track_ ? "Container metric odometry position prior active"
                                          : "Waiting for supported DJI attitude";
             return;
@@ -916,6 +1114,14 @@ namespace lfs::slam {
             if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, time_offset)) {
                 source_ = std::move(imu);
                 source_status_ = "Checking raw gyro axes and timing against visual motion";
+                return;
+            }
+        }
+        if (metadata && metadata->dji_osmo_telemetry) {
+            if (auto imu = buildOsmoImuMeasurements(*metadata->dji_osmo_telemetry, rig, time_offset)) {
+                source_ = std::move(imu);
+                gpmf_imu_ = true;
+                source_status_ = "Checking DJI Osmo 360 IMU axes and timing against visual motion";
                 return;
             }
         }

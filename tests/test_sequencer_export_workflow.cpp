@@ -667,7 +667,7 @@ namespace lfs::vis::gui {
     }
 
     TEST_F(SequencerExportWorkflowTest, ExportControlsReserveScrollbarGutterAndFooterFitsScaledWindows) {
-        for (const auto* language : {"en", "it", "de", "es", "fr", "ja", "ko", "nl", "pl", "zh"}) {
+        for (const auto* language : {"en", "it", "de", "es", "fr", "ja", "ko", "nl", "pl", "tr", "zh"}) {
             for (const auto size : {glm::ivec3{800, 600, 1}, glm::ivec3{1280, 720, 2}, glm::ivec3{1040, 720, 2}, glm::ivec3{800, 720, 2}}) {
                 SCOPED_TRACE(std::string(language) + " width=" + std::to_string(size.x));
                 checkExportForm([&](VisualizerImpl&, RmlModalOverlay& modal, Rml::ElementDocument& doc) {

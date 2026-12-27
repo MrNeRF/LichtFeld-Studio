@@ -127,7 +127,7 @@ namespace {
     }
 
     TEST_F(PreferencesHintLayoutTest, ExistingWordWrappingIsUnchanged) {
-        for (const auto* locale : {"de", "en", "es", "fr", "it", "nl", "pl", "ko", "zh"}) {
+        for (const auto* locale : {"de", "en", "es", "fr", "it", "nl", "pl", "tr", "ko", "zh"}) {
             SCOPED_TRACE(locale);
             for (const int width : {560, 760}) {
                 SCOPED_TRACE(width);
@@ -162,7 +162,7 @@ namespace {
         markup = std::regex_replace(markup, std::regex(R"re(data-if="show_(?!viewport")[a-z_]+")re"),
                                     "style=\"display: none;\"");
         markup = std::regex_replace(markup, std::regex(R"re( data-[a-z-]+="[^"]*")re"), "");
-        for (const auto* locale : {"de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"}) {
+        for (const auto* locale : {"de", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"}) {
             SCOPED_TRACE(locale);
             const auto json = nlohmann::json::parse(read(root() / "src/visualizer/gui/resources/locales" / (std::string(locale) + ".json")));
             const auto label = json.at("preferences").at("apply_viewport_defaults").get<std::string>();

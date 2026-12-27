@@ -65,6 +65,21 @@ namespace lfs::training {
             cameras, _splat_data->means(), _splat_data->opacity_raw(), MRNF_SUBSURF_ENV_MAX_SPREAD_MULT);
     }
 
+    bool MRNF::should_build_camera_clearance() const noexcept {
+        return serv_stage1_enabled() && !_camera_clearance_attempted && _params && _params->stop_refine > 0 &&
+               !_temporal_motion && !_params->use_lidar_priors && !surfel_mode() && !_params->random &&
+               !_params->gut && _splat_data && _views && _views->size() >= 4 &&
+               _splat_data->size() >= 64 && _splat_data->means().device() == lfs::core::Device::CUDA;
+    }
+
+    void MRNF::build_camera_clearance(const std::vector<SupportEnvelopeCameraSample>& cameras) {
+        if (!should_build_camera_clearance()) {
+            return;
+        }
+        _camera_clearance_attempted = true;
+        _camera_clearance.build(cameras, _splat_data->means(), _splat_data->opacity_raw());
+    }
+
     bool MRNF::make_subsurface_evidence(
         const size_t n,
         const float max_reach,
@@ -265,13 +280,27 @@ namespace lfs::training {
             static_cast<int>(MRNF_SUBSURF_SHALLOW_STOP_FRAC * static_cast<double>(_params->grow_until_iter));
         const int stop_buried_iter = static_cast<int>(_params->grow_until_iter);
         mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
-        const bool use_subsurf =
+        bool use_subsurf =
             iter >= first_buried_iter && iter < stop_buried_iter &&
             make_subsurface_evidence(n, MRNF_SUBSURF_RETIRE_MAX_REACH, subsurf);
         // After 85% of grow_until_iter, stop shallow local burial so foreground surfaces
         // cleanly re-seal while deep local burial and DDA crossings remain active to grow_until_iter.
         if (use_subsurf && iter >= stop_shallow_iter) {
             subsurf.min_depth = subsurf.deep_local_min_depth;
+        }
+        const bool have_gpu_means =
+            _splat_data->means().device() == Device::CUDA && _splat_data->means().shape()[0] == n;
+        const float* se_ptr = have_gpu_means ? signed_evidence_ptr(n) : nullptr;
+        const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
+        if (have_gpu_means && (use_clearance || se_ptr != nullptr)) {
+            subsurf.means = _splat_data->means().ptr<float>();
+            if (use_clearance)
+                subsurf.camera_clearance = _camera_clearance.kernel_params();
+            if (se_ptr != nullptr) {
+                _signed_evidence.sync_to_stream(getCurrentCUDAStream());
+                subsurf.signed_evidence = se_ptr;
+            }
+            use_subsurf = true;
         }
 
         Tensor eligible = Tensor::empty({n}, Device::CUDA, DataType::Bool);
@@ -400,10 +429,22 @@ namespace lfs::training {
         const Tensor peak =
             _blend_peak_scale == 1.0 ? _blend_peak : _blend_peak.mul(static_cast<float>(_blend_peak_scale));
         Tensor factor = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        mrnf_strategy::launch_mrnf_covered_factor(peak.ptr<float>(), _renders.ptr<float>(),
-                                                  _splat_data->opacity_raw().ptr<float>(),
-                                                  _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE,
-                                                  MRNF_COVERED_REACH, _covered_log_size_floor, n, factor.ptr<float>());
+        const bool have_gpu_means =
+            _splat_data->means().device() == Device::CUDA && _splat_data->means().shape()[0] == n;
+        const float* se_ptr = have_gpu_means ? signed_evidence_ptr(n) : nullptr;
+        const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
+        const auto clearance_params = use_clearance ? _camera_clearance.kernel_params()
+                                                    : mrnf_strategy::CameraClearanceParams{};
+        if (se_ptr != nullptr)
+            _signed_evidence.sync_to_stream(getCurrentCUDAStream());
+        mrnf_strategy::launch_mrnf_covered_factor(
+            peak.ptr<float>(), _renders.ptr<float>(),
+            _splat_data->opacity_raw().ptr<float>(),
+            _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE,
+            MRNF_COVERED_REACH, _covered_log_size_floor, n, factor.ptr<float>(), nullptr,
+            have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
+            use_clearance ? &clearance_params : nullptr,
+            se_ptr);
         if (_opportunity_error.is_valid() && _opportunity_error.numel() == n) {
             factor.masked_fill_(_opportunity_error > _exchange_view_count, 1.0f);
         }

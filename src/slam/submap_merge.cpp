@@ -31,9 +31,11 @@
 #include <core/native_fs.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/path_utils.hpp>
+#include <core/uuid.hpp>
 #include <cstdio>
 #include <format>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numbers>
 #include <numeric>
@@ -877,9 +879,12 @@ namespace lfs::slam {
                                               const int second_pass_iterations,
                                               const std::vector<unsigned>& opt_mono_cam_indices,
                                               const std::stop_token stop,
-                                              std::vector<unsigned>* rejected_cam_indices = nullptr) {
+                                              std::vector<unsigned>* rejected_cam_indices = nullptr,
+                                              bool* solver_ran = nullptr) {
             if (rejected_cam_indices)
                 rejected_cam_indices->clear();
+            if (solver_ran)
+                *solver_ran = false;
             engine::BaStats stats;
             if (!(budget_seconds > 0.2) || stop.stop_requested())
                 return stats;
@@ -1061,6 +1066,8 @@ namespace lfs::slam {
             ba_opts.optimize_distortion = actual_opt_mono;
 
             engine::CameraModel refined_cam = target_camera;
+            if (solver_ran)
+                *solver_ran = true;
             stats = engine::optimizeBundleAdjustment(
                 target_camera, ba_poses, ba_points, ba_edges, {}, ba_opts, stop,
                 actual_opt_mono ? &refined_cam : nullptr, pos_priors, {}, dist_priors);
@@ -2132,6 +2139,131 @@ namespace lfs::slam {
         return std::format("{:02d}:{:02d}", hh, mm);
     }
 
+    // DJI timestamps in original filenames are local civil time. Only trust a zone
+    // when every clip in this stream independently agrees with its MP4 clock.
+    static std::optional<double> recordingZone(const std::vector<TakeGroupClipInput>& clips,
+                                               const std::vector<size_t>& ids) {
+        std::optional<double> zone;
+        for (const size_t i : ids) {
+            const std::string_view name = clips[i].label;
+            if (!name.starts_with("DJI_") || name.size() <= 18 || name[18] != '_' ||
+                name.substr(4, 14).find_first_not_of("0123456789") != std::string_view::npos)
+                return std::nullopt;
+            const auto iso = std::format("{}-{}-{}T{}:{}:{}", name.substr(4, 4), name.substr(8, 2),
+                                         name.substr(10, 2), name.substr(12, 2), name.substr(14, 2), name.substr(16, 2));
+            const double local = parseIso8601EpochSeconds(iso.c_str());
+            // Reject invalid civil dates or times that the container parser normalizes.
+            const std::chrono::sys_seconds time{std::chrono::seconds{static_cast<int64_t>(local)}};
+            if (local <= 0 || std::format("{:%Y%m%d%H%M%S}", time) != name.substr(4, 14))
+                return std::nullopt;
+            const double offset = local - clips[i].start_epoch_s;
+            const double rounded = std::round(offset / 3600.0) * 3600.0;
+            if (rounded < -12 * 3600 || rounded > 14 * 3600 ||
+                std::abs(offset - rounded) > 2.0 || (zone && *zone != rounded))
+                return std::nullopt;
+            zone = rounded;
+        }
+        return zone;
+    }
+
+    std::vector<double> takeClockShifts(const std::vector<TakeGroupClipInput>& clips,
+                                        const std::vector<std::string>& sources) {
+        std::vector<double> shifts(clips.size(), 0.0);
+        if (sources.size() != clips.size())
+            return shifts;
+        std::map<std::string, std::vector<size_t>> streams;
+        for (size_t i = 0; i < clips.size(); ++i) {
+            const auto& c = clips[i];
+            if (sources[i].empty() || !std::isfinite(c.start_epoch_s) || c.start_epoch_s <= 0 ||
+                !std::isfinite(c.duration_s) || c.duration_s <= 0)
+                return shifts;
+            streams[sources[i]].push_back(i);
+        }
+        if (streams.size() < 2)
+            return shifts;
+
+        for (auto& [source, ids] : streams) {
+            std::sort(ids.begin(), ids.end(), [&](size_t i, size_t j) {
+                return clips[i].start_epoch_s < clips[j].start_epoch_s;
+            });
+            for (size_t k = 1; k < ids.size(); ++k) {
+                const auto& prev = clips[ids[k - 1]];
+                if (prev.start_epoch_s + prev.duration_s > clips[ids[k]].start_epoch_s + 1.0)
+                    return shifts; // Multiple cameras or duplicates in a single stream.
+            }
+        }
+
+        // Stable reference independent of selection order. Anchors longer than twice the
+        // search radius cannot have two candidates in a non-overlapping stream.
+        constexpr double radius = 30.0;
+        const auto& reference = streams.begin()->second;
+        for (const auto& [source, ids] : streams) {
+            if (source == streams.begin()->first)
+                continue;
+            std::vector<double> deltas;
+            double shortest = std::numeric_limits<double>::infinity();
+            double longest = 0.0;
+            for (const size_t i : reference) {
+                const auto& a = clips[i];
+                if (a.duration_s <= 2 * radius)
+                    continue;
+                for (const size_t j : ids) {
+                    const auto& b = clips[j];
+                    const double delta = a.start_epoch_s - b.start_epoch_s;
+                    if (b.duration_s <= 2 * radius || std::abs(delta) > radius ||
+                        std::abs(a.duration_s - b.duration_s) > 0.25)
+                        continue;
+                    deltas.push_back(delta);
+                    shortest = std::min(shortest, a.duration_s);
+                    longest = std::max(longest, a.duration_s);
+                }
+            }
+            if (deltas.empty() && streams.size() == 2 && reference.size() == ids.size() && ids.size() >= 2) {
+                // A timezone discrepancy can put the entire shoot outside the search radius.
+                // Require a complete sequence of long, distinct takes in the same order.
+                const auto a_zone = recordingZone(clips, reference);
+                const auto b_zone = recordingZone(clips, ids);
+                if (!a_zone || !b_zone || *a_zone == *b_zone)
+                    return shifts;
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const auto& a = clips[reference[k]];
+                    const auto& b = clips[ids[k]];
+                    const double delta = a.start_epoch_s - b.start_epoch_s;
+                    if (std::min(a.duration_s, b.duration_s) <= 2 * radius ||
+                        std::abs(a.duration_s - b.duration_s) > 2.0 ||
+                        std::abs(delta + *a_zone - *b_zone) > 15 * 60)
+                        return shifts;
+                    for (size_t j = 0; j < ids.size(); ++j) {
+                        const auto& other = clips[ids[j]];
+                        if ((j != k && std::abs(a.duration_s - other.duration_s) <= 2.0) ||
+                            (a.start_epoch_s < other.start_epoch_s + other.duration_s &&
+                             other.start_epoch_s < a.start_epoch_s + a.duration_s))
+                            return shifts;
+                    }
+                    deltas.push_back(delta);
+                }
+                std::sort(deltas.begin(), deltas.end());
+                if (deltas.back() - deltas.front() > 10.0)
+                    return shifts;
+            } else {
+                if (deltas.size() < 3 || longest - shortest < 1.0)
+                    return std::vector<double>(clips.size(), 0.0);
+                std::sort(deltas.begin(), deltas.end());
+                if (deltas.back() - deltas.front() > 1.0 + 1e-3)
+                    return std::vector<double>(clips.size(), 0.0);
+            }
+            const double median = (deltas[(deltas.size() - 1) / 2] + deltas[deltas.size() / 2]) * 0.5;
+            for (const size_t j : ids)
+                shifts[j] = median;
+        }
+        return shifts;
+    }
+
+    // A short clip contained in a much longer take can overlap its entire duration.
+    static bool comparableTakeDurations(const double a, const double b) {
+        return std::min(a, b) >= 0.5 * std::max(a, b);
+    }
+
     TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips) {
         TakeGroupResult result;
         const size_t n = clips.size();
@@ -2144,7 +2276,8 @@ namespace lfs::slam {
                    std::isfinite(clips[i].duration_s) && clips[i].duration_s > 0.0;
         };
         auto overlap_ratio = [&](const size_t i, const size_t j) -> double {
-            if (!has_valid_time(i) || !has_valid_time(j))
+            if (!has_valid_time(i) || !has_valid_time(j) ||
+                !comparableTakeDurations(clips[i].duration_s, clips[j].duration_s))
                 return -1.0;
             const double a0 = clips[i].start_epoch_s;
             const double a1 = a0 + clips[i].duration_s;
@@ -2284,14 +2417,16 @@ namespace lfs::slam {
                     const double b1 = b0 + clips[j].duration_s;
                     const double overlap = std::min(a1, b1) - std::max(a0, b0);
                     const double min_dur = std::min(clips[i].duration_s, clips[j].duration_s);
+                    const double shift = clips[j].take_clock_shift_s - clips[i].take_clock_shift_s;
+                    const double take_overlap = std::min(a1, b1 + shift) - std::max(a0, b0 + shift);
+                    if (take_overlap >= std::min(2.0, 0.25 * min_dur) &&
+                        comparableTakeDurations(clips[i].duration_s, clips[j].duration_s)) {
+                        edge.simultaneous = true;
+                        sim_adj[i].push_back(j);
+                        sim_adj[j].push_back(i);
+                    }
                     if (overlap > 0.0) {
                         edge.temporal_overlap_s = overlap;
-                        const double sim_thresh = std::min(2.0, 0.25 * min_dur);
-                        if (overlap >= sim_thresh) {
-                            edge.simultaneous = true;
-                            sim_adj[i].push_back(j);
-                            sim_adj[j].push_back(i);
-                        }
                         temporal_score = 1.0;
                     } else {
                         const double gap_s = -overlap;
@@ -2473,6 +2608,32 @@ namespace lfs::slam {
             }
         }
         return inputs;
+    }
+
+    constexpr double kSubmapTimestampTolerance = 0.001;
+
+    // Use the same timestamp tolerance for the worker and its frame-budget estimate.
+    [[nodiscard]] static double nextSubmapSampleTime(double timestamp, double target_fps) {
+        return timestamp + 1.0 / std::max(1.0, target_fps) - kSubmapTimestampTolerance;
+    }
+
+    size_t VideoChunkPlan::estimatedSamples(const size_t source_frames, const double target_fps) const {
+        // Count source frame indices, not rounded durations. Interior ends are inclusive,
+        // but even the terminal split cannot sample the frame past EOF.
+        const double fps = clock.fps;
+        const double step = nextSubmapSampleTime(0.0, target_fps);
+        if (!source_frames || !(fps > 0.0 && std::isfinite(fps) && step > 0.0))
+            return std::numeric_limits<size_t>::max();
+        constexpr double decode_tolerance = 1e-6; // Video::next minimum timestamp comparison.
+        const auto bounded = [source_frames](double index) {
+            return index >= double(source_frames) ? source_frames : static_cast<size_t>(index);
+        };
+        const size_t first = bounded(std::ceil(std::max(0.0, local_start_s - decode_tolerance) * fps));
+        const size_t end = local_end_s > 0.0
+                               ? bounded(1.0 + std::floor((local_end_s + kSubmapTimestampTolerance) * fps))
+                               : source_frames;
+        const size_t stride = bounded(std::max(1.0, std::ceil((step - decode_tolerance) * fps)));
+        return first < end ? 1 + (end - first - 1) / stride : 0;
     }
 
     std::vector<VideoChunkPlan> planOverlappingChunks(
@@ -3344,9 +3505,22 @@ namespace lfs::slam {
                                      [&](unsigned a, unsigned b) { return kf_counts[a] > kf_counts[b]; });
                 }
                 std::unordered_set<unsigned> rejected_intr_cams;
+                const bool ba_budget_enabled = total_budget > 0.0;
+
+                struct BaFallbackResult {
+                    engine::BaStats stats;
+                    MergedBaPassOutcome outcome;
+                };
 
                 auto run_ba_with_fallback = [&](double pass_budget, int max_iters, int second_iters,
-                                                const std::vector<unsigned>& try_cams) {
+                                                const std::vector<unsigned>& try_cams) -> BaFallbackResult {
+                    BaFallbackResult res;
+                    if (stop.stop_requested())
+                        return res;
+                    if (!(pass_budget > 0.2)) {
+                        res.outcome.skipped_for_budget = ba_budget_enabled;
+                        return res;
+                    }
                     std::vector<unsigned> filtered;
                     filtered.reserve(try_cams.size());
                     for (const unsigned ci : try_cams) {
@@ -3354,12 +3528,15 @@ namespace lfs::slam {
                             filtered.push_back(ci);
                     }
                     std::vector<unsigned> rejected;
+                    bool solver_ran = false;
                     const auto pass_t0 = std::chrono::steady_clock::now();
-                    auto st = runMergedGlobalBaPass(
+                    res.stats = runMergedGlobalBaPass(
                         target_map, target_camera, options, kf_to_submap,
-                        pass_budget, max_iters, second_iters, filtered, stop, &rejected);
-                    ba_solver_elapsed_s +=
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
+                        pass_budget, max_iters, second_iters, filtered, stop, &rejected, &solver_ran);
+                    if (solver_ran) {
+                        ba_solver_elapsed_s +=
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
+                    }
                     if (!rejected.empty() && !stop.stop_requested()) {
                         for (const unsigned ci : rejected)
                             rejected_intr_cams.insert(ci);
@@ -3370,32 +3547,50 @@ namespace lfs::slam {
                         }
                         const double retry_budget = std::min(pass_budget, remaining_budget());
                         if (retry_budget > 0.2) {
+                            std::vector<unsigned> retry_rejected;
+                            bool retry_solver_ran = false;
                             const auto retry_t0 = std::chrono::steady_clock::now();
-                            st = runMergedGlobalBaPass(
+                            res.stats = runMergedGlobalBaPass(
                                 target_map, target_camera, options, kf_to_submap,
-                                retry_budget, max_iters, second_iters, retry_cams, stop);
-                            ba_solver_elapsed_s +=
-                                std::chrono::duration<double>(std::chrono::steady_clock::now() - retry_t0).count();
+                                retry_budget, max_iters, second_iters, retry_cams, stop, &retry_rejected, &retry_solver_ran);
+                            if (retry_solver_ran) {
+                                ba_solver_elapsed_s +=
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - retry_t0).count();
+                            }
+                            for (const unsigned ci : retry_rejected)
+                                rejected_intr_cams.insert(ci);
+                            res.outcome.ran = retry_solver_ran && retry_rejected.empty();
+                            res.outcome.budget_exhausted = res.outcome.ran && res.stats.budget_exhausted;
+                        } else {
+                            res.outcome.skipped_for_budget = true;
                         }
+                    } else {
+                        res.outcome.ran = solver_ran;
+                        res.outcome.budget_exhausted = solver_ran && res.stats.budget_exhausted;
                     }
-                    return st;
+                    return res;
                 };
 
-                const auto st1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, auto_cam_indices);
-                report.initial_ba_cost = st1.initial_cost;
-                report.final_ba_cost = st1.final_cost;
-                report.ba_applied = st1.applied;
-                report.ba_budget_exhausted = report.ba_budget_exhausted || st1.budget_exhausted;
+                bool enrichment_skipped_for_budget = false;
+
+                const auto pass1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, auto_cam_indices);
+                report.initial_ba_cost = pass1.stats.initial_cost;
+                report.final_ba_cost = pass1.stats.final_cost;
+                report.ba_applied = pass1.stats.applied;
 
                 CrossClipEnrichStats enr1;
-                if (remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    enr1 = enrichCrossClipCovisibility(
-                        target_map, target_camera, options, kf_to_submap,
-                        /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
-                    report.landmarks_fused += enr1.landmarks_fused;
-                    if (enr1.pairs_verified > 0) {
-                        LOG_INFO("Merged multi-video cross-clip enrichment pass 1: {}/{} verified pairs, +{} fused landmarks",
-                                 enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
+                if (!stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        enr1 = enrichCrossClipCovisibility(
+                            target_map, target_camera, options, kf_to_submap,
+                            /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
+                        report.landmarks_fused += enr1.landmarks_fused;
+                        if (enr1.pairs_verified > 0) {
+                            LOG_INFO("Merged multi-video cross-clip enrichment pass 1: {}/{} verified pairs, +{} fused landmarks",
+                                     enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
+                        }
+                    } else if (ba_budget_enabled) {
+                        enrichment_skipped_for_budget = true;
                     }
                 }
 
@@ -3410,34 +3605,50 @@ namespace lfs::slam {
                         break;
                     }
                 }
-                if ((enr1.landmarks_fused > 0 || any_unrejected_pass2) && remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    const auto st2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cams);
-                    if (st2.applied) {
-                        report.final_ba_cost = st2.final_cost;
-                        report.ba_applied = true;
+                BaFallbackResult pass2;
+                if ((enr1.landmarks_fused > 0 || any_unrejected_pass2) && !stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        pass2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cams);
+                        if (pass2.stats.applied) {
+                            report.final_ba_cost = pass2.stats.final_cost;
+                            report.ba_applied = true;
+                        }
+                    } else if (ba_budget_enabled) {
+                        pass2.outcome.skipped_for_budget = true;
                     }
-                    report.ba_budget_exhausted = report.ba_budget_exhausted || st2.budget_exhausted;
                 }
 
-                if (remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    const auto enr2 = enrichCrossClipCovisibility(
-                        target_map, target_camera, options, kf_to_submap,
-                        /*max_pairs=*/400, /*allow_triangulate=*/true, stop);
-                    report.landmarks_fused += enr2.landmarks_fused;
-                    if (enr2.landmarks_fused > 0 || enr2.landmarks_created > 0) {
-                        LOG_INFO("Merged multi-video cross-clip enrichment pass 2: {}/{} verified pairs, +{} fused, +{} triangulated",
-                                 enr2.pairs_verified, enr2.pairs_matched, enr2.landmarks_fused, enr2.landmarks_created);
-                        const double rem = remaining_budget();
-                        if (rem > 0.25 && !stop.stop_requested()) {
-                            const auto st3 = run_ba_with_fallback(rem, 15, 6, {});
-                            if (st3.applied) {
-                                report.final_ba_cost = st3.final_cost;
-                                report.ba_applied = true;
+                BaFallbackResult pass3;
+                if (!stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        const auto enr2 = enrichCrossClipCovisibility(
+                            target_map, target_camera, options, kf_to_submap,
+                            /*max_pairs=*/400, /*allow_triangulate=*/true, stop);
+                        report.landmarks_fused += enr2.landmarks_fused;
+                        if (enr2.landmarks_fused > 0 || enr2.landmarks_created > 0) {
+                            LOG_INFO("Merged multi-video cross-clip enrichment pass 2: {}/{} verified pairs, +{} fused, +{} triangulated",
+                                     enr2.pairs_verified, enr2.pairs_matched, enr2.landmarks_fused, enr2.landmarks_created);
+                            const double rem = remaining_budget();
+                            if (!stop.stop_requested()) {
+                                if (rem > 0.25) {
+                                    pass3 = run_ba_with_fallback(rem, 15, 6, {});
+                                    if (pass3.stats.applied) {
+                                        report.final_ba_cost = pass3.stats.final_cost;
+                                        report.ba_applied = true;
+                                    }
+                                } else if (ba_budget_enabled) {
+                                    pass3.outcome.skipped_for_budget = true;
+                                }
                             }
-                            report.ba_budget_exhausted = report.ba_budget_exhausted || st3.budget_exhausted;
                         }
+                    } else if (ba_budget_enabled) {
+                        enrichment_skipped_for_budget = true;
                     }
                 }
+
+                report.ba_budget_exhausted = summarizeMergedBaBudgetExhausted(
+                    pass1.outcome, pass2.outcome, pass3.outcome,
+                    enrichment_skipped_for_budget, stop.stop_requested());
 
                 if (!stop.stop_requested()) {
                     std::lock_guard lock(target_map.mutex);
@@ -3477,6 +3688,28 @@ namespace lfs::slam {
         return std::min(300.0, std::max(requested_budget_seconds, scaled));
     }
 
+    bool summarizeMergedBaBudgetExhausted(
+        const MergedBaPassOutcome& pass1,
+        const MergedBaPassOutcome& pass2,
+        const MergedBaPassOutcome& pass3,
+        const bool enrichment_skipped_for_budget,
+        const bool cancelled) noexcept {
+        if (cancelled)
+            return false;
+        if (enrichment_skipped_for_budget ||
+            pass1.skipped_for_budget ||
+            pass2.skipped_for_budget ||
+            pass3.skipped_for_budget) {
+            return true;
+        }
+        bool exhausted = false;
+        for (const auto& pass : {pass1, pass2, pass3}) {
+            if (pass.ran)
+                exhausted = pass.budget_exhausted;
+        }
+        return exhausted;
+    }
+
     SubmapMergeReport mergeSubmaps(
         engine::SlamMap& target_map,
         engine::CameraModel& target_camera,
@@ -3507,14 +3740,36 @@ namespace lfs::slam {
         std::vector<TrackedSubmap> submaps(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
-        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
+        std::vector<ParallelSubmapResult::ImagePaths> worker_img_paths(chunks.size());
+        // Declared before the worker threads so unwinding joins them before cleanup.
+        // Never sweep the caller's directory, even when it was empty on entry.
+        struct WorkerImages {
+            std::filesystem::path directory;
+            ~WorkerImages() {
+                if (directory.empty())
+                    return;
+                try {
+                    std::error_code ec;
+                    core::native_fs::remove_all(directory, ec);
+                    if (ec)
+                        LOG_WARN("Cannot discard provisional SLAM images in {}: {}", core::path_to_utf8(directory), ec.message());
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): report to stderr if cleanup or logging throws during unwinding.
+                    (void)std::fputs("Cannot discard provisional SLAM images\n", stderr);
+                }
+            }
+        } images;
         if (!options.camera_image_directory.empty()) {
-            lfs::core::native_fs::create_directories(options.camera_image_directory);
+            core::native_fs::create_directories(options.camera_image_directory);
+            auto dir = options.camera_image_directory / ("parallel-" + core::generate_uuid_v4().to_string());
+            if (!core::native_fs::create_directory(dir))
+                throw std::filesystem::filesystem_error("create_directory", dir, std::make_error_code(std::errc::file_exists));
+            images.directory = std::move(dir);
         }
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
-        std::atomic<size_t> total_frames{0};
+        std::atomic<size_t> frame_attempts{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4003,6 +4258,11 @@ namespace lfs::slam {
             }
         };
 
+        auto remember_error = [&] {
+            std::lock_guard lock(err_mutex);
+            if (!first_error)
+                first_error = std::current_exception();
+        };
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
             SkyMaskTracker sky_tracker(
@@ -4020,14 +4280,14 @@ namespace lfs::slam {
                 if (idx >= chunks.size())
                     break;
                 const auto& chunk = chunks[idx];
-                sky_tracker.resetForClip();
-                {
-                    std::lock_guard lock(follow_state->mutex);
-                    follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
-                    follow_state->statuses[idx].progress = 0.01f;
-                }
-                emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                 try {
+                    sky_tracker.resetForClip();
+                    {
+                        std::lock_guard lock(follow_state->mutex);
+                        follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
+                        follow_state->statuses[idx].progress = 0.01f;
+                    }
+                    emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
@@ -4076,9 +4336,8 @@ namespace lfs::slam {
                     engine::SlamEngine eng(cam_model, ecfg, stop);
 
                     double next_t = chunk.local_start_s;
-                    const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
-                    size_t local_tracked = 0;
+                    SubmapTrackingCounts counts;
                     size_t local_keyframes = 0;
                     size_t local_rot_priors = 0;
                     bool local_has_attitude = false;
@@ -4115,11 +4374,13 @@ namespace lfs::slam {
                     }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
-                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
+                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
                             break;
-                        if (options.maximum_frames > 0 && local_frames >= options.maximum_frames)
+                        // Metadata can underestimate the length. Never merge a race-dependent prefix.
+                        if (options.maximum_frames &&
+                            frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
                             break;
-                        next_t = vf.timestamp + step_s - 0.001;
+                        next_t = nextSubmapSampleTime(vf.timestamp, options.target_fps);
                         if (vf.orientation.has_value())
                             local_has_attitude = true;
 
@@ -4332,8 +4593,7 @@ namespace lfs::slam {
                         clip_motion.observe(
                             fd.motion, tm.pose_cw.R,
                             tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
-                        if (tm.status == engine::TrackingStatus::Tracking)
-                            ++local_tracked;
+                        counts.record(tm.status);
                         if (tm.pose_valid) {
                             has_last_valid_pose = true;
                             last_valid_pose_cw = tm.pose_cw;
@@ -4359,16 +4619,18 @@ namespace lfs::slam {
                             if (has_mask) {
                                 worker_masks[idx][fid] = vf.mask.clone();
                             }
-                            if (!options.camera_image_directory.empty() && vf.rgb.is_valid()) {
+                            if (!images.directory.empty() && vf.rgb.is_valid()) {
                                 const auto full_rgb = vf.rgb.cpu().contiguous();
                                 const auto img_path =
-                                    options.camera_image_directory /
+                                    images.directory /
                                     std::format("clip{:02}_sub{:02}_frame_{:012}.jpg",
                                                 fclip, idx, std::llround(fts * 1e6));
                                 try {
                                     core::save_image_u8(img_path, full_rgb, 92);
                                     worker_img_paths[idx][fid] = img_path;
                                 } catch (const std::exception& e) {
+                                    std::error_code ec;
+                                    core::native_fs::remove(img_path, ec);
                                     LOG_WARN("Parallel submap JPEG write failed for {}: {}",
                                              core::path_to_utf8(img_path), e.what());
                                 }
@@ -4428,7 +4690,7 @@ namespace lfs::slam {
                                     const auto fmeta = makeLivePreviewFrameMeta(fd, kps.size(), source_frame, true);
                                     auto live_snap = buildWorkerLiveSnapshot(
                                         eng, chunk, thumb_rgb, fmeta, tm, local_ref_thumbs, options,
-                                        local_frames, local_tracked,
+                                        local_frames, counts.tracked,
                                         total_sky_rejected.load(std::memory_order_relaxed),
                                         sky_tracker.lastSkyFraction(), exact_kfs, orphans,
                                         chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
@@ -4471,7 +4733,10 @@ namespace lfs::slam {
                             }
                         }
                     }
-                    total_frames.fetch_add(local_frames, std::memory_order_relaxed);
+                    {
+                        std::lock_guard lock(diag_mutex);
+                        out.addChunkCounts(local_frames, counts);
+                    }
 
                     // Polish each submap (loop closure, bounded Global BA, GPS metric alignment)
                     // before moving map data out into multi-video submap merge.
@@ -4499,7 +4764,7 @@ namespace lfs::slam {
                     if (live_preview_enabled && local_frames > 0 && eng.map().numKeyframes() > 0) {
                         completed_snap = buildWorkerLiveSnapshot(
                             eng, chunk, last_thumb_rgb, last_preview_meta, last_tm, local_ref_thumbs, options,
-                            local_frames, local_tracked,
+                            local_frames, counts.tracked,
                             total_sky_rejected.load(std::memory_order_relaxed),
                             sky_tracker.lastSkyFraction(), final_kfs, final_orphans,
                             chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
@@ -4651,6 +4916,7 @@ namespace lfs::slam {
                                     std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(), local_frames));
                     }
                 } catch (const std::exception& e) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}: {}", idx, e.what());
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4661,10 +4927,8 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 } catch (...) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}", idx);
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4675,9 +4939,6 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 }
             }
             sky_tracker.release();
@@ -4686,7 +4947,14 @@ namespace lfs::slam {
         std::vector<std::jthread> threads;
         threads.reserve(workers);
         for (size_t w = 0; w < workers; ++w)
-            threads.emplace_back(worker_fn);
+            threads.emplace_back([&] {
+                try {
+                    worker_fn();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): preserve setup or callback exceptions for rethrow after joining.
+                    remember_error();
+                }
+            });
         threads.clear(); // Join all workers cleanly.
 
         auto populate_chunk_accounting = [&](SubmapMergeReport& rep) {
@@ -4744,12 +5012,16 @@ namespace lfs::slam {
 
         if (first_error) {
             populate_chunk_accounting(out.merge_report);
-            if (live && live->on_merge_report)
-                live->on_merge_report(out.merge_report);
+            if (live && live->on_merge_report) {
+                try {
+                    live->on_merge_report(out.merge_report);
+                } catch (...) {
+                    LOG_WARN("Unable to publish failed submap report");
+                }
+            }
             std::rethrow_exception(first_error);
         }
 
-        out.total_frames_processed = total_frames.load(std::memory_order_relaxed);
         out.total_sky_masked_keypoints = total_sky_rejected.load(std::memory_order_relaxed);
         out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
@@ -4762,9 +5034,11 @@ namespace lfs::slam {
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
             for (auto& [fid, mask] : worker_masks[idx])
                 out.keyframe_masks.emplace(fid, std::move(mask));
-            for (auto& [fid, p] : worker_img_paths[idx])
-                out.keyframe_image_paths.emplace(fid, std::move(p));
         }
+        // An underestimated duration may have exhausted the budget out of order.
+        // Leave the map empty so Session retries in recording order.
+        if (!stop.stop_requested() && options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
+            return out;
         for (const auto& sm : submaps) {
             if (sm.map && sm.map->numKeyframes() > 0) {
                 out.merged_camera = sm.camera;
@@ -4793,11 +5067,21 @@ namespace lfs::slam {
         }
         populate_chunk_accounting(out.merge_report);
 
-        if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
-            out.gps_metric_report =
-                engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
-        }
+        out.finishMerge(worker_img_paths, stop);
+        if (!out.keyframe_image_paths.empty())
+            images.directory.clear();
         return out;
+    }
+
+    void ParallelSubmapResult::finishMerge(std::vector<ImagePaths>& worker_images, const std::stop_token stop) {
+        if (!merged_map || merged_map->numKeyframes() == 0)
+            return;
+        if (!stop.stop_requested())
+            gps_metric_report = engine::SlamEngine::applyGpsMetricRescalingToMap(*merged_map, merged_camera);
+
+        // Session publishes a nonempty map even when cancellation interrupted the merge.
+        for (auto& paths : worker_images)
+            keyframe_image_paths.merge(paths);
     }
 
     void populateSnapshotFromMergedMap(const ParallelSubmapResult& result, Snapshot& state) {
@@ -4831,6 +5115,7 @@ namespace lfs::slam {
         ++state.preview_ref_revision_left;
         state.trajectory_history.reset();
         state.frames = result.total_frames_processed;
+        state.lost_frames = result.total_lost_frames;
         state.sky_masked_keypoints = result.total_sky_masked_keypoints;
         state.submap_merge_summary.valid = true;
         state.submap_merge_summary.submaps_total = result.merge_report.submaps_total;

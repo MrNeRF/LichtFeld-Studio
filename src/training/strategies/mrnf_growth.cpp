@@ -203,13 +203,30 @@ namespace lfs::training {
         mrnf_strategy::SubsurfaceBurialGrowthArgs burial{};
         bool use_burial = false;
         const cudaStream_t s = getCurrentCUDAStream();
-        if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) &&
+        const bool have_gpu_geom =
             _splat_data->means().device() == Device::CUDA &&
             _splat_data->means().shape()[0] == n &&
             _splat_data->scaling_raw().device() == Device::CUDA &&
             _splat_data->scaling_raw().shape()[0] == n &&
             _splat_data->opacity_raw().device() == Device::CUDA &&
-            _splat_data->opacity_raw().numel() == n &&
+            _splat_data->opacity_raw().numel() == n;
+        const float* se_ptr = have_gpu_geom ? signed_evidence_ptr(n) : nullptr;
+        const bool use_clearance = have_gpu_geom && camera_clearance_guard_active();
+        if (have_gpu_geom && (use_clearance || se_ptr != nullptr)) {
+            burial.means = _splat_data->means().ptr<float>();
+            burial.log_scales = _splat_data->scaling_raw().ptr<float>();
+            burial.raw_opacities = _splat_data->opacity_raw().ptr<float>();
+            burial.giant_log_size_floor = _covered_log_size_floor;
+            if (use_clearance)
+                burial.camera_clearance = _camera_clearance.kernel_params();
+            if (se_ptr != nullptr) {
+                _signed_evidence.sync_to_stream(s);
+                burial.signed_evidence = se_ptr;
+            }
+            use_burial = true;
+        }
+        if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) &&
+            have_gpu_geom &&
             _ray_depth_state.is_valid() && _ray_depth_state.ndim() == 2 &&
             _ray_depth_state.device() == Device::CUDA &&
             _ray_depth_state.shape()[0] == n &&

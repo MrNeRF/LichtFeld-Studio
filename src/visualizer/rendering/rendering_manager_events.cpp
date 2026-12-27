@@ -279,9 +279,11 @@ namespace lfs::vis {
 
     void RenderingManager::handleGridSettingsChanged(const ui::GridSettingsChanged& event) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
+        const bool grid_was_visible = settings_.show_grid && settings_.grid_opacity > 0.0f;
         settings_.show_grid = event.enabled;
         settings_.grid_plane = clampGridPlane(event.plane);
         settings_.grid_opacity = event.opacity;
+        const bool grid_is_visible = settings_.show_grid && settings_.grid_opacity > 0.0f;
         if (split_view_service_.isIndependentDualActive(settings_)) {
             panel_grid_planes_[splitViewPanelIndex(focusedGridPanelLocked())] = settings_.grid_plane;
         } else {
@@ -289,7 +291,10 @@ namespace lfs::vis {
         }
         LOG_TRACE("Grid settings updated - enabled: {}, plane: {}, opacity: {}",
                   event.enabled, settings_.grid_plane, event.opacity);
-        markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+        const DirtyMask dirty = (!grid_was_visible && grid_is_visible)
+                                    ? (DirtyFlag::SPLATS | DirtyFlag::OVERLAY)
+                                    : DirtyFlag::OVERLAY;
+        markDirty(dirty, lfs::vis::FrameReason::Overlay);
     }
 
     void RenderingManager::handleTrainingStarted() {

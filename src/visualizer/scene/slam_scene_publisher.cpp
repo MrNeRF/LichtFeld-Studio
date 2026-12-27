@@ -888,50 +888,220 @@ namespace lfs::vis {
             return out;
         }
 
-        const size_t rem = budget - forced_indices.size();
-        const size_t anchor_stride = std::max<size_t>(2, n / std::max<size_t>(1, budget / 4));
-        struct Candidate {
-            float score = 0.0f;
-            size_t index = 0;
+        const auto is_finite_pt = [](const glm::vec3& p) noexcept -> bool {
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
         };
-        std::vector<Candidate> candidates;
-        candidates.reserve(n - forced_indices.size());
+
+        // Stage 1: Reserve up to 25% of remaining budget as spatial coverage anchors.
+        // Stepping by net displacement >= eps filters small stationary jitter clusters
+        // while helping preserve baseline coverage along smooth arcs.
+        const size_t rem = budget - forced_indices.size();
+        const size_t anchor_budget = rem / 4;
+        if (anchor_budget > 0) {
+            glm::dvec3 bmin(std::numeric_limits<double>::infinity());
+            glm::dvec3 bmax(-std::numeric_limits<double>::infinity());
+            bool has_finite = false;
+            for (const glm::vec3& p : points) {
+                if (!is_finite_pt(p))
+                    continue;
+                const glm::dvec3 dp(p);
+                bmin = glm::min(bmin, dp);
+                bmax = glm::max(bmax, dp);
+                has_finite = true;
+            }
+            const double bbox_diag = has_finite ? glm::length(bmax - bmin) : 0.0;
+            if (std::isfinite(bbox_diag) && bbox_diag > 1e-6) {
+                const double eps = bbox_diag * 0.004;
+                const double eps_sq = eps * eps;
+                std::vector<size_t> spatial_steps;
+                spatial_steps.reserve(std::min(n, anchor_budget * 8));
+                for (size_t s = 0; s + 1 < forced_indices.size(); ++s) {
+                    const size_t lo = forced_indices[s];
+                    const size_t hi = forced_indices[s + 1];
+                    if (hi <= lo + 1)
+                        continue;
+                    bool has_ref = is_finite_pt(points[lo]);
+                    glm::dvec3 ref_pt = has_ref ? glm::dvec3(points[lo]) : glm::dvec3(0.0);
+                    for (size_t i = lo + 1; i < hi; ++i) {
+                        if (keep[i] || !is_finite_pt(points[i]))
+                            continue;
+                        const glm::dvec3 cur(points[i]);
+                        if (!has_ref) {
+                            ref_pt = cur;
+                            has_ref = true;
+                            continue;
+                        }
+                        const glm::dvec3 delta = cur - ref_pt;
+                        if (glm::dot(delta, delta) >= eps_sq) {
+                            spatial_steps.push_back(i);
+                            ref_pt = cur;
+                        }
+                    }
+                }
+                if (!spatial_steps.empty()) {
+                    if (spatial_steps.size() <= anchor_budget) {
+                        for (const size_t idx : spatial_steps)
+                            keep[idx] = 1;
+                    } else {
+                        for (size_t k = 0; k < anchor_budget; ++k) {
+                            const size_t pos = ((2 * k + 1) * spatial_steps.size()) / (2 * anchor_budget);
+                            keep[spatial_steps[pos]] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: O(N log N) Visvalingam-Whyatt polyline simplification on remaining collapsible vertices
+        // using an in-place indexed binary min-heap (strict O(N) storage, zero stale duplicates).
+        // Uses finite-segment distance h and quadratic metric h * (chord + h) whose ranking is scale-invariant
+        // in exact arithmetic:
+        // - Equally spaced smooth arcs grow as O(dtheta^3) per halving, resisting starvation into chords.
+        // - 180-degree out-and-back turnarounds (chord ~ 0) retain h^2 rather than collapsing to zero area.
+        // - Small stationary jitter has small h and chord, so jitter vertices collapse early.
+        const auto point_to_segment_dist = [](const glm::dvec3& p,
+                                              const glm::dvec3& a,
+                                              const glm::dvec3& b) noexcept -> double {
+            const glm::dvec3 ab = b - a;
+            const glm::dvec3 ap = p - a;
+            const double ab2 = glm::dot(ab, ab);
+            double t = 0.0;
+            if (ab2 > 1e-18)
+                t = std::clamp(glm::dot(ap, ab) / ab2, 0.0, 1.0);
+            const glm::dvec3 diff = p - (a + t * ab);
+            const double d2 = glm::dot(diff, diff);
+            return (std::isfinite(d2) && d2 > 0.0) ? std::sqrt(d2) : 0.0;
+        };
+
+        const auto vertex_importance = [&](const size_t i, const size_t p, const size_t q) noexcept
+            -> std::pair<double, double> {
+            if (!is_finite_pt(points[i]) || !is_finite_pt(points[p]) || !is_finite_pt(points[q]))
+                return {0.0, 0.0};
+            const glm::dvec3 pi(points[i]);
+            const glm::dvec3 pp(points[p]);
+            const glm::dvec3 pq(points[q]);
+            const double h = point_to_segment_dist(pi, pp, pq);
+            const double chord = glm::length(pq - pp);
+            const double l0 = glm::length(pi - pp);
+            const double l1 = glm::length(pq - pi);
+            const double safe_chord = std::isfinite(chord) ? chord : 0.0;
+            const double span = (std::isfinite(l0) ? l0 : 0.0) + (std::isfinite(l1) ? l1 : 0.0);
+            const double metric = h * (safe_chord + h);
+            return {std::isfinite(metric) ? metric : 0.0, std::isfinite(span) ? span : 0.0};
+        };
+
+        std::vector<size_t> prev(n);
+        std::vector<size_t> next(n);
+        std::vector<uint8_t> alive(n, 1);
+        std::vector<double> metrics(n, 0.0);
+        std::vector<double> spans(n, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            prev[i] = i > 0 ? i - 1 : 0;
+            next[i] = i + 1 < n ? i + 1 : n - 1;
+        }
+
+        constexpr size_t kNotInHeap = std::numeric_limits<size_t>::max();
+        std::vector<size_t> heap_pos(n, kNotInHeap);
+        std::vector<size_t> heap;
+        heap.reserve(n);
+
         for (size_t i = 1; i + 1 < n; ++i) {
             if (keep[i])
                 continue;
-            const glm::vec3 d0 = points[i] - points[i - 1];
-            const glm::vec3 d1 = points[i + 1] - points[i];
-            const glm::vec3 chord = points[i + 1] - points[i - 1];
-            const float l0 = glm::length(d0);
-            const float l1 = glm::length(d1);
-            const float lc = glm::length(chord);
-            float turn = 0.0f;
-            if (l0 > 1e-6f && l1 > 1e-6f) {
-                const float cos_t = std::clamp(glm::dot(d0, d1) / (l0 * l1), -1.0f, 1.0f);
-                turn = 1.0f - cos_t;
-            }
-            const float perp = lc > 1e-6f ? (glm::length(glm::cross(d0, d1)) / lc) : 0.0f;
-            float score = turn * (0.25f + 0.75f * std::min(l0, l1)) + perp * 2.0f;
-            if (i % anchor_stride == 0)
-                score += 1e-4f;
-            candidates.push_back({score, i});
+            const auto [metric, span] = vertex_importance(i, prev[i], next[i]);
+            metrics[i] = metric;
+            spans[i] = span;
+            heap_pos[i] = heap.size();
+            heap.push_back(i);
         }
 
-        if (candidates.size() > rem) {
-            auto nth = candidates.begin() + static_cast<std::ptrdiff_t>(rem);
-            std::nth_element(candidates.begin(), nth, candidates.end(),
-                             [](const Candidate& a, const Candidate& b) {
-                                 return a.score != b.score ? a.score > b.score : a.index < b.index;
-                             });
-            candidates.resize(rem);
+        const auto less_important = [&](const size_t a, const size_t b) noexcept -> bool {
+            if (metrics[a] != metrics[b])
+                return metrics[a] < metrics[b];
+            if (spans[a] != spans[b])
+                return spans[a] < spans[b];
+            return a < b;
+        };
+
+        const auto swap_heap = [&](const size_t pos_a, const size_t pos_b) noexcept {
+            std::swap(heap[pos_a], heap[pos_b]);
+            heap_pos[heap[pos_a]] = pos_a;
+            heap_pos[heap[pos_b]] = pos_b;
+        };
+
+        const auto sift_up = [&](size_t pos) noexcept {
+            while (pos > 0) {
+                const size_t parent = (pos - 1) >> 1;
+                if (!less_important(heap[pos], heap[parent]))
+                    break;
+                swap_heap(pos, parent);
+                pos = parent;
+            }
+        };
+
+        const auto sift_down = [&](size_t pos) noexcept {
+            const size_t sz = heap.size();
+            while (true) {
+                const size_t left = (pos << 1) + 1;
+                if (left >= sz)
+                    break;
+                size_t best = left;
+                const size_t right = left + 1;
+                if (right < sz && less_important(heap[right], heap[left]))
+                    best = right;
+                if (!less_important(heap[best], heap[pos]))
+                    break;
+                swap_heap(pos, best);
+                pos = best;
+            }
+        };
+
+        // O(N) Floyd bottom-up heap build.
+        for (size_t pos = heap.size() / 2; pos-- > 0;)
+            sift_down(pos);
+
+        size_t alive_count = n;
+        while (alive_count > budget && !heap.empty()) {
+            const size_t idx = heap[0];
+            const size_t last = heap.back();
+            heap[0] = last;
+            heap_pos[last] = 0;
+            heap.pop_back();
+            heap_pos[idx] = kNotInHeap;
+            if (!heap.empty())
+                sift_down(0);
+
+            if (!alive[idx] || keep[idx])
+                continue;
+
+            alive[idx] = 0;
+            --alive_count;
+
+            const size_t p = prev[idx];
+            const size_t q = next[idx];
+            next[p] = q;
+            prev[q] = p;
+
+            if (heap_pos[p] != kNotInHeap) {
+                const auto [metric, span] = vertex_importance(p, prev[p], next[p]);
+                metrics[p] = metric;
+                spans[p] = span;
+                sift_up(heap_pos[p]);
+                sift_down(heap_pos[p]);
+            }
+            if (heap_pos[q] != kNotInHeap) {
+                const auto [metric, span] = vertex_importance(q, prev[q], next[q]);
+                metrics[q] = metric;
+                spans[q] = span;
+                sift_up(heap_pos[q]);
+                sift_down(heap_pos[q]);
+            }
         }
-        for (const auto& cand : candidates)
-            keep[cand.index] = 1;
 
         std::vector<size_t> out;
-        out.reserve(budget);
+        out.reserve(std::min(alive_count, budget));
         for (size_t i = 0; i < n; ++i) {
-            if (keep[i])
+            if (alive[i])
                 out.push_back(i);
         }
         return out;
@@ -1108,7 +1278,9 @@ namespace lfs::vis {
         size_t wave_active_begin_ = 0;
         bool wave_needs_settle_pass_ = false;
         bool wave_needs_settle_on_show_ = false;
-        float wave_peak_intensity_ = 0.38f;
+        float wave_peak_intensity_ = 0.58f;
+        uint64_t next_depth_cloud_revision_ = 1;
+        bool overlay_transition_was_active_ = false;
         std::deque<std::pair<size_t, double>> wave_cohorts_;
 
         // One-shot calm desaturated dim state during active loop-closure map warp.
@@ -1152,6 +1324,7 @@ namespace lfs::vis {
             struct SegmentSpec {
                 std::vector<size_t> pose_indices;
                 std::vector<uint8_t> vertex_trouble;
+                std::vector<uint8_t> edge_trouble;
                 int color_bucket = -1;
                 bool is_gap_bridge = false;
             };
@@ -1747,15 +1920,21 @@ namespace lfs::vis {
             std::vector<size_t> valid_orig;
             std::vector<int> valid_buckets;
             std::vector<uint8_t> valid_trouble;
+            std::vector<uint8_t> valid_starts_seg;
             valid_pts.reserve(total);
             valid_orig.reserve(total);
             valid_buckets.reserve(total);
             valid_trouble.reserve(total);
+            valid_starts_seg.reserve(total);
 
+            bool pending_starts_seg = false;
             for (size_t i = 0; i < total; ++i) {
                 const glm::vec3 v(trajectory_poses_[i].center);
-                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+                if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                    if (trajectory_poses_[i].starts_segment)
+                        pending_starts_seg = true;
                     continue;
+                }
                 valid_pts.push_back(v);
                 valid_orig.push_back(i);
                 const int b = merge_color_active
@@ -1769,72 +1948,253 @@ namespace lfs::vis {
                         tr = tit->second;
                 }
                 valid_trouble.push_back(tr);
+                valid_starts_seg.push_back((trajectory_poses_[i].starts_segment || pending_starts_seg) ? 1u : 0u);
+                pending_starts_seg = false;
             }
 
             if (valid_pts.size() < 2)
                 return;
 
+            constexpr size_t kTrajectoryBudget = 900;
+            constexpr size_t kMinGeometryReserve = 225;                          // Guarantee >= 25% for geometry before any soft pins.
+            constexpr size_t kHardOverflowGeoReserve = 100;                      // Even under >400 segments, preserve >= 100 geometry verts.
+            constexpr size_t kMaxTroubleTransitionPins = kTrajectoryBudget / 16; // <= 56 transitions (<= 112 pins).
+
+            // Partition into contiguous logical segments strictly at hard structural breaks first.
+            // Segment identity is preserved independently of decimated indices so gaps can never be fused.
+            struct RawSegment {
+                size_t lo = 0; // inclusive index into valid_*
+                size_t hi = 0; // inclusive index into valid_*
+                int bucket = -1;
+                bool preceded_by_gap = false;
+                size_t gap_prev_orig = 0;
+                double span_length = 0.0;
+            };
+
             const size_t vn = valid_pts.size();
-            std::vector<uint8_t> forced_keep(vn, 0);
-            forced_keep[0] = 1;
-            forced_keep[vn - 1] = 1;
+            std::vector<RawSegment> raw_segments;
+            raw_segments.reserve(32);
+            size_t seg_lo = 0;
+            bool seg_preceded_by_gap = false;
+            size_t seg_gap_prev_orig = 0;
+            auto finalize_raw_seg = [&](const size_t lo, const size_t hi, const bool preceded_gap, const size_t gap_prev) {
+                glm::dvec3 bmin(valid_pts[lo]);
+                glm::dvec3 bmax(valid_pts[lo]);
+                for (size_t j = lo + 1; j <= hi; ++j) {
+                    const glm::dvec3 dp(valid_pts[j]);
+                    bmin = glm::min(bmin, dp);
+                    bmax = glm::max(bmax, dp);
+                }
+                raw_segments.push_back(RawSegment{
+                    .lo = lo,
+                    .hi = hi,
+                    .bucket = valid_buckets[lo],
+                    .preceded_by_gap = preceded_gap,
+                    .gap_prev_orig = gap_prev,
+                    .span_length = glm::length(bmax - bmin),
+                });
+            };
+
             for (size_t i = 1; i < vn; ++i) {
                 const auto& cur_pose = trajectory_poses_[valid_orig[i]];
                 const auto& prev_pose = trajectory_poses_[valid_orig[i - 1]];
                 const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
                 const bool bucket_changed = valid_buckets[i] != valid_buckets[i - 1];
-                const bool trouble_changed = valid_trouble[i] != valid_trouble[i - 1];
-                if (cur_pose.starts_segment || clip_changed || bucket_changed || trouble_changed) {
-                    forced_keep[i - 1] = 1;
-                    forced_keep[i] = 1;
+                const bool starts_seg = valid_starts_seg[i] != 0;
+                if (starts_seg || clip_changed || bucket_changed) {
+                    finalize_raw_seg(seg_lo, i - 1, seg_preceded_by_gap, seg_gap_prev_orig);
+                    seg_lo = i;
+                    seg_preceded_by_gap = starts_seg && !clip_changed;
+                    seg_gap_prev_orig = valid_orig[i - 1];
+                }
+            }
+            finalize_raw_seg(seg_lo, vn - 1, seg_preceded_by_gap, seg_gap_prev_orig);
+
+            const auto pins_for_segment = [](const RawSegment& s) noexcept -> size_t {
+                return (s.hi > s.lo) ? 2u : 1u;
+            };
+
+            size_t total_hard_pins = 0;
+            for (const auto& s : raw_segments)
+                total_hard_pins += pins_for_segment(s);
+
+            // Decide which complete segments are retained. Only degrade by complete segments when hard
+            // structural pins alone leave less than kHardOverflowGeoReserve for geometry.
+            std::vector<uint8_t> seg_selected(raw_segments.size(), 1);
+            size_t selected_hard_pins = total_hard_pins;
+            constexpr size_t kMaxHardPinCap = kTrajectoryBudget - kHardOverflowGeoReserve;
+            if (total_hard_pins > kMaxHardPinCap && raw_segments.size() > 2) {
+                seg_selected.assign(raw_segments.size(), 0);
+                selected_hard_pins = 0;
+
+                auto try_select = [&](const size_t s_idx) {
+                    if (seg_selected[s_idx])
+                        return;
+                    const size_t need = pins_for_segment(raw_segments[s_idx]);
+                    if (selected_hard_pins + need <= kMaxHardPinCap) {
+                        seg_selected[s_idx] = 1;
+                        selected_hard_pins += need;
+                    }
+                };
+                try_select(0);
+                try_select(raw_segments.size() - 1);
+
+                std::vector<size_t> order;
+                order.reserve(raw_segments.size());
+                for (size_t s = 0; s < raw_segments.size(); ++s) {
+                    if (!seg_selected[s])
+                        order.push_back(s);
+                }
+                std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+                    const auto& sa = raw_segments[a];
+                    const auto& sb = raw_segments[b];
+                    const size_t ca = sa.hi - sa.lo + 1;
+                    const size_t cb = sb.hi - sb.lo + 1;
+                    if (sa.span_length != sb.span_length)
+                        return sa.span_length > sb.span_length;
+                    return ca > cb;
+                });
+                for (const size_t s : order)
+                    try_select(s);
+            }
+
+            // Build the compacted vertex list strictly from selected segments, pinning every segment's endpoints.
+            std::vector<glm::vec3> sub_pts;
+            std::vector<size_t> sub_to_valid;
+            std::vector<size_t> sub_seg_id;
+            std::vector<uint8_t> sub_forced;
+            sub_pts.reserve(vn);
+            sub_to_valid.reserve(vn);
+            sub_seg_id.reserve(vn);
+            sub_forced.reserve(vn);
+
+            for (size_t s = 0; s < raw_segments.size(); ++s) {
+                if (!seg_selected[s])
+                    continue;
+                const auto& rs = raw_segments[s];
+                for (size_t vi = rs.lo; vi <= rs.hi; ++vi) {
+                    sub_pts.push_back(valid_pts[vi]);
+                    sub_to_valid.push_back(vi);
+                    sub_seg_id.push_back(s);
+                    sub_forced.push_back((vi == rs.lo || vi == rs.hi) ? 1u : 0u);
                 }
             }
 
-            const auto kept = decimateSlamTrajectoryIndices(valid_pts, forced_keep, 900);
+            if (sub_pts.size() < 2)
+                return;
+
+            // Allocate soft trouble transition pins strictly from surplus headroom above kMinGeometryReserve,
+            // so trouble transitions can never displace structural boundaries or starve smooth arcs.
+            const size_t rem_after_hard =
+                (kTrajectoryBudget > selected_hard_pins) ? (kTrajectoryBudget - selected_hard_pins) : 0u;
+            const size_t soft_transition_cap =
+                (rem_after_hard > kMinGeometryReserve)
+                    ? std::min(kMaxTroubleTransitionPins, (rem_after_hard - kMinGeometryReserve) / 4)
+                    : 0u;
+
+            if (soft_transition_cap > 0) {
+                std::vector<size_t> trouble_transitions;
+                for (size_t si = 1; si < sub_pts.size(); ++si) {
+                    if (sub_seg_id[si] != sub_seg_id[si - 1])
+                        continue;
+                    if (valid_trouble[sub_to_valid[si]] != valid_trouble[sub_to_valid[si - 1]])
+                        trouble_transitions.push_back(si);
+                }
+                if (trouble_transitions.size() <= soft_transition_cap) {
+                    for (const size_t si : trouble_transitions) {
+                        sub_forced[si - 1] = 1;
+                        sub_forced[si] = 1;
+                    }
+                } else {
+                    for (size_t k = 0; k < soft_transition_cap; ++k) {
+                        const size_t pos = ((2 * k + 1) * trouble_transitions.size()) / (2 * soft_transition_cap);
+                        const size_t si = trouble_transitions[pos];
+                        sub_forced[si - 1] = 1;
+                        sub_forced[si] = 1;
+                    }
+                }
+            }
+
+            const auto kept_sub = decimateSlamTrajectoryIndices(sub_pts, sub_forced, kTrajectoryBudget);
+
             TrajectoryOverlayCache::SegmentSpec seg;
+            uint8_t trailing_dup_trouble = 0;
             auto flush_seg = [&]() {
+                if (trailing_dup_trouble != 0 && !seg.edge_trouble.empty())
+                    seg.edge_trouble.back() = 1;
+                trailing_dup_trouble = 0;
                 if (seg.pose_indices.size() >= 2)
                     cache.segments.push_back(std::move(seg));
                 seg = TrajectoryOverlayCache::SegmentSpec{};
             };
 
-            for (size_t k = 0; k < kept.size(); ++k) {
-                const size_t vi = kept[k];
+            constexpr size_t kNoSeg = std::numeric_limits<size_t>::max();
+            size_t cur_seg_id = kNoSeg;
+            size_t prev_emitted_seg_id = kNoSeg;
+            size_t last_emitted_vi = 0;
+            size_t last_scanned_vi = 0;
+
+            for (const size_t sub_i : kept_sub) {
+                const size_t seg_id = sub_seg_id[sub_i];
+                const size_t vi = sub_to_valid[sub_i];
                 const size_t orig_idx = valid_orig[vi];
-                const auto& cur_pose = trajectory_poses_[orig_idx];
-                const int cur_bucket = valid_buckets[vi];
-                bool is_tracking_gap = false;
-                bool is_break = false;
-                size_t gap_prev_orig = 0;
-                if (k > 0) {
-                    const size_t prev_vi = kept[k - 1];
-                    gap_prev_orig = valid_orig[prev_vi];
-                    const auto& prev_pose = trajectory_poses_[gap_prev_orig];
-                    const bool clip_changed = cur_pose.source_video_index != prev_pose.source_video_index;
-                    const bool color_changed = !seg.pose_indices.empty() && (cur_bucket != seg.color_bucket);
-                    is_tracking_gap = cur_pose.starts_segment && !clip_changed;
-                    is_break = cur_pose.starts_segment || clip_changed || color_changed;
-                }
-                if (is_break) {
-                    flush_seg();
-                    if (is_tracking_gap) {
+
+                if (seg_id != cur_seg_id) {
+                    if (cur_seg_id != kNoSeg) {
+                        flush_seg();
+                        prev_emitted_seg_id = cur_seg_id;
+                    }
+                    cur_seg_id = seg_id;
+                    const auto& rs = raw_segments[seg_id];
+                    // Emit a gap bridge strictly between immediately consecutive retained segments.
+                    if (prev_emitted_seg_id != kNoSeg &&
+                        seg_id == prev_emitted_seg_id + 1 &&
+                        rs.preceded_by_gap) {
                         TrajectoryOverlayCache::SegmentSpec gap;
-                        gap.pose_indices = {gap_prev_orig, orig_idx};
+                        gap.pose_indices = {rs.gap_prev_orig, valid_orig[rs.lo]};
                         gap.vertex_trouble = {0u, 0u};
-                        gap.color_bucket = cur_bucket;
+                        gap.edge_trouble = {0u};
+                        gap.color_bucket = rs.bucket;
                         gap.is_gap_bridge = true;
                         cache.segments.push_back(std::move(gap));
                     }
-                }
-                if (seg.pose_indices.empty())
-                    seg.color_bucket = cur_bucket;
-                if (seg.pose_indices.empty() ||
-                    glm::length(valid_pts[vi] - glm::vec3(trajectory_poses_[seg.pose_indices.back()].center)) > 1e-4f) {
+                    seg.color_bucket = rs.bucket;
                     seg.pose_indices.push_back(orig_idx);
                     seg.vertex_trouble.push_back(valid_trouble[vi]);
-                } else if (!seg.vertex_trouble.empty() && valid_trouble[vi] != 0) {
-                    // Preserve stationary tracking trouble when collapsing duplicate vertex positions.
+                    last_emitted_vi = vi;
+                    last_scanned_vi = vi;
+                    trailing_dup_trouble = 0;
+                    continue;
+                }
+
+                // Scan only newly traversed original indices (last_scanned_vi, vi] so total work stays O(N).
+                uint8_t new_trouble = valid_trouble[vi];
+                if (new_trouble == 0 && vi > last_scanned_vi + 1) {
+                    for (size_t mid = last_scanned_vi + 1; mid < vi; ++mid) {
+                        if (valid_trouble[mid] != 0) {
+                            new_trouble = 1;
+                            break;
+                        }
+                    }
+                }
+                last_scanned_vi = vi;
+
+                if (glm::length(valid_pts[vi] - glm::vec3(trajectory_poses_[seg.pose_indices.back()].center)) > 1e-4f) {
+                    // Edge covers the exact inclusive interval [last_emitted_vi, vi], including any
+                    // stationary duplicates folded onto last_emitted_vi (captured in trailing_dup_trouble).
+                    const uint8_t edge_troubled =
+                        (valid_trouble[last_emitted_vi] != 0 || trailing_dup_trouble != 0 || new_trouble != 0) ? 1u : 0u;
+                    seg.pose_indices.push_back(orig_idx);
+                    seg.vertex_trouble.push_back(valid_trouble[vi]);
+                    seg.edge_trouble.push_back(edge_troubled);
+                    last_emitted_vi = vi;
+                    trailing_dup_trouble = 0;
+                } else if (new_trouble != 0) {
+                    // Stationary duplicate at the current emitted vertex: preserve vertex trouble and
+                    // defer edge attribution to the outgoing interval [last_emitted_vi, next_vi]
+                    // (or to the final edge in flush_seg() if this duplicate trails the segment).
                     seg.vertex_trouble.back() = 1;
+                    trailing_dup_trouble = 1;
                 }
             }
             flush_seg();
@@ -1966,6 +2326,7 @@ namespace lfs::vis {
                 overlay.trajectory_segment_colors.reserve(trajectory_overlay_cache_.segments.size());
                 overlay.trajectory_segment_meta.reserve(trajectory_overlay_cache_.segments.size());
                 overlay.trajectory_vertex_trouble.reserve(trajectory_overlay_cache_.segments.size());
+                overlay.trajectory_edge_trouble.reserve(trajectory_overlay_cache_.segments.size());
 
                 for (const auto& spec : trajectory_overlay_cache_.segments) {
                     if (spec.pose_indices.size() < 2)
@@ -1985,6 +2346,7 @@ namespace lfs::vis {
                             .is_gap_bridge = true,
                         });
                         overlay.trajectory_vertex_trouble.push_back({0u, 0u});
+                        overlay.trajectory_edge_trouble.push_back({0u});
                         continue;
                     }
                     std::vector<glm::vec3> pts;
@@ -2001,6 +2363,7 @@ namespace lfs::vis {
                         .is_gap_bridge = false,
                     });
                     overlay.trajectory_vertex_trouble.push_back(spec.vertex_trouble);
+                    overlay.trajectory_edge_trouble.push_back(spec.edge_trouble);
                 }
             }
 
@@ -2014,12 +2377,19 @@ namespace lfs::vis {
                     *timeline_hover_time_);
             }
 
-            // 3. Truthful evidence-driven 3D landmarks + 8-12 spatially distributed, temporally stable sighting rays.
+            // 3. Truthful evidence-driven 3D landmarks + spatially distributed, temporally stable sighting rays.
             if ((visual_options_.show_active_landmarks || visual_options_.show_sighting_rays) &&
-                overlay.running && !overlay.live_frustums.empty()) {
+                overlay.running && !overlay.tracking_lost && !overlay.live_camera_ghost &&
+                !overlay.live_frustums.empty()) {
                 constexpr size_t kMaxActiveLandmarks = 120;
-                constexpr size_t kMaxSightingRays = 10;
+                constexpr size_t kMaxTrackedSightingRays = 10;
+                constexpr size_t kMaxFallbackSightingRays = 24;
                 constexpr int kSectorCount = 12;
+
+                const float max_d = std::clamp(overlay.scale_unit * 8.5f, 2.5f, 45.0f);
+                const float min_d = std::max(0.08f, overlay.scale_unit * 0.14f);
+                const float max_d2 = max_d * max_d;
+                const float min_d2 = min_d * min_d;
 
                 struct CandidateLandmark {
                     glm::vec3 point{0.0f};
@@ -2049,6 +2419,38 @@ namespace lfs::vis {
                     return std::clamp(sec, 0, kSectorCount - 1);
                 };
 
+                const auto point_in_frustum_fov = [&](const glm::vec3& pw, const SlamLiveOverlayData::LiveFrustum& fr,
+                                                      float& out_fwd_cos) -> bool {
+                    const glm::vec3 d = pw - fr.center;
+                    const float d2 = glm::dot(d, d);
+                    if (d2 < min_d2 || d2 > max_d2)
+                        return false;
+                    const float inv_len = 1.0f / std::sqrt(d2);
+                    out_fwd_cos = glm::dot(d, fr.forward) * inv_len;
+                    const auto shape = core::cameraLensShapeForModel(fr.model_type);
+                    if (shape == core::CameraLensShape::Equirectangular)
+                        return true;
+                    if (shape == core::CameraLensShape::Fisheye) {
+                        const float x = glm::dot(d, fr.right) * inv_len;
+                        const float y = -glm::dot(d, fr.down) * inv_len;
+                        const float theta = std::acos(std::clamp(out_fwd_cos, -1.0f, 1.0f));
+                        const float phi = std::atan2(y, x);
+                        const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
+                        const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
+                        const float limit = std::min(core::fisheyeRimTheta(phi, tx, ty) * 1.15f,
+                                                     core::kFisheyeMaxHalfAngleRad);
+                        return theta <= limit;
+                    }
+                    const float z = glm::dot(d, fr.forward);
+                    if (z < min_d)
+                        return false;
+                    const float x = glm::dot(d, fr.right);
+                    const float y = glm::dot(d, fr.down);
+                    return std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
+                           std::abs(y) <= z * (fr.half_h_ratio * 1.35f);
+                };
+
+                bool used_tracked_associations = false;
                 if (latest && !latest->active_tracked_landmarks.empty()) {
                     candidates.reserve(latest->active_tracked_landmarks.size());
                     for (const auto& lm : latest->active_tracked_landmarks) {
@@ -2059,6 +2461,9 @@ namespace lfs::vis {
                         if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
                             continue;
                         const glm::vec3 pw = glm::vec3(root_world * glm::vec4(pt, 1.0f));
+                        float fwd_cos = 0.0f;
+                        if (!point_in_frustum_fov(pw, *fr, fwd_cos))
+                            continue;
                         const float sup = slamLandmarkSupportScore(lm.track_length, lm.parallax_deg);
                         const uint64_t key = (uint64_t{1} << 63) | static_cast<uint64_t>(lm.id);
                         const float stick = prev_selected_landmark_keys_.contains(key) ? 0.35f : 0.0f;
@@ -2072,11 +2477,9 @@ namespace lfs::vis {
                             .score = sup + stick,
                         });
                     }
-                } else if (!cached_sparse_map_pts_.empty()) {
-                    const float max_d = std::clamp(overlay.scale_unit * 8.5f, 2.5f, 45.0f);
-                    const float min_d = std::max(0.08f, overlay.scale_unit * 0.14f);
-                    const float max_d2 = max_d * max_d;
-                    const float min_d2 = min_d * min_d;
+                    used_tracked_associations = !candidates.empty();
+                }
+                if (candidates.empty() && !cached_sparse_map_pts_.empty()) {
                     const float quant_cell = std::max(0.05f, scene_h_cam_ * 0.18f);
 
                     candidates.reserve(256);
@@ -2085,59 +2488,36 @@ namespace lfs::vis {
                     for (size_t i = 0; i < n_sp; i += stride) {
                         const glm::vec3& pm = cached_sparse_map_pts_[i];
                         const glm::vec3 pw = glm::vec3(root_world * glm::vec4(pm, 1.0f));
+                        const SlamLiveOverlayData::LiveFrustum* best_fr = nullptr;
+                        float best_cos = -2.0f;
                         for (const auto& fr : overlay.live_frustums) {
                             if (fr.lens_index >= lens_visible.size() || !lens_visible[fr.lens_index])
                                 continue;
-                            const glm::vec3 d = pw - fr.center;
-                            const float d2 = glm::dot(d, d);
-                            if (d2 < min_d2 || d2 > max_d2)
-                                continue;
-                            bool in_fov = false;
-                            const auto shape = core::cameraLensShapeForModel(fr.model_type);
-                            if (shape == core::CameraLensShape::Equirectangular) {
-                                in_fov = true;
-                            } else if (shape == core::CameraLensShape::Fisheye) {
-                                const float inv_len = 1.0f / std::sqrt(d2);
-                                const float z = glm::dot(d, fr.forward) * inv_len;
-                                const float x = glm::dot(d, fr.right) * inv_len;
-                                const float y = -glm::dot(d, fr.down) * inv_len;
-                                const float theta = std::acos(std::clamp(z, -1.0f, 1.0f));
-                                const float phi = std::atan2(y, x);
-                                const float tx = fr.theta_x_rad > 0.0f ? fr.theta_x_rad : 1.05f;
-                                const float ty = fr.theta_y_rad > 0.0f ? fr.theta_y_rad : 1.05f;
-                                const float limit = std::min(core::fisheyeRimTheta(phi, tx, ty) * 1.15f,
-                                                             core::kFisheyeMaxHalfAngleRad);
-                                in_fov = theta <= limit;
-                            } else {
-                                const float z = glm::dot(d, fr.forward);
-                                if (z >= min_d) {
-                                    const float x = glm::dot(d, fr.right);
-                                    const float y = glm::dot(d, fr.down);
-                                    in_fov = std::abs(x) <= z * (fr.half_w_ratio * 1.45f) &&
-                                             std::abs(y) <= z * (fr.half_h_ratio * 1.35f);
-                                }
+                            float fwd_cos = -2.0f;
+                            if (point_in_frustum_fov(pw, fr, fwd_cos) && fwd_cos > best_cos) {
+                                best_cos = fwd_cos;
+                                best_fr = &fr;
                             }
-                            if (in_fov) {
-                                const float sup = i < cached_sparse_support_.size() ? cached_sparse_support_[i] : 0.75f;
-                                const uint64_t key = quantizeSpatialKey(pm, quant_cell);
-                                const float stick = prev_selected_landmark_keys_.contains(key) ? 0.30f : 0.0f;
-                                candidates.push_back({
-                                    .point = pm,
-                                    .lens_index = fr.lens_index,
-                                    .support = sup,
-                                    .stable_key = key,
-                                    .sector = sector_for_point(pw, fr),
-                                    .tracked_association = false,
-                                    .score = sup + stick,
-                                });
-                                break;
-                            }
+                        }
+                        if (best_fr) {
+                            const float sup = i < cached_sparse_support_.size() ? cached_sparse_support_[i] : 0.75f;
+                            const uint64_t key = quantizeSpatialKey(pm, quant_cell);
+                            const float stick = prev_selected_landmark_keys_.contains(key) ? 0.30f : 0.0f;
+                            candidates.push_back({
+                                .point = pm,
+                                .lens_index = best_fr->lens_index,
+                                .support = sup,
+                                .stable_key = key,
+                                .sector = sector_for_point(pw, *best_fr),
+                                .tracked_association = false,
+                                .score = sup + stick,
+                            });
                         }
                     }
                 }
 
-                // Spatially distributed round-robin selection across (lens, angular sector),
-                // ranking by support + temporal hysteresis so landmarks stay calm and evenly spread.
+                // Spatially distributed round-robin selection interleaving lenses across angular sectors,
+                // ranking by support + temporal hysteresis so both lenses stay balanced and calm.
                 constexpr int kNumBuckets = 2 * kSectorCount;
                 std::array<std::vector<size_t>, kNumBuckets> buckets;
                 for (size_t i = 0; i < candidates.size(); ++i) {
@@ -2158,10 +2538,13 @@ namespace lfs::vis {
                 bool progressed = true;
                 while (selected.size() < kMaxActiveLandmarks && progressed) {
                     progressed = false;
-                    for (int b = 0; b < kNumBuckets && selected.size() < kMaxActiveLandmarks; ++b) {
-                        if (cursors[b] < buckets[b].size()) {
-                            selected.push_back(&candidates[buckets[b][cursors[b]++]]);
-                            progressed = true;
+                    for (int sec = 0; sec < kSectorCount && selected.size() < kMaxActiveLandmarks; ++sec) {
+                        for (int lens = 0; lens < 2 && selected.size() < kMaxActiveLandmarks; ++lens) {
+                            const int b = lens * kSectorCount + sec;
+                            if (cursors[b] < buckets[b].size()) {
+                                selected.push_back(&candidates[buckets[b][cursors[b]++]]);
+                                progressed = true;
+                            }
                         }
                     }
                 }
@@ -2173,6 +2556,8 @@ namespace lfs::vis {
                     overlay.active_landmarks.push_back({item->point, item->support});
                 }
 
+                const size_t kMaxSightingRays =
+                    used_tracked_associations ? kMaxTrackedSightingRays : kMaxFallbackSightingRays;
                 if (visual_options_.show_sighting_rays && !selected.empty()) {
                     std::array<std::vector<const CandidateLandmark*>, kNumBuckets> ray_buckets;
                     for (const auto* item : selected) {
@@ -2193,18 +2578,21 @@ namespace lfs::vis {
                     bool rprog = true;
                     while (overlay.sighting_rays.size() < kMaxSightingRays && rprog) {
                         rprog = false;
-                        for (int b = 0; b < kNumBuckets && overlay.sighting_rays.size() < kMaxSightingRays; ++b) {
-                            if (rcur[b] < ray_buckets[b].size()) {
-                                const auto* item = ray_buckets[b][rcur[b]++];
-                                next_ray_keys.insert(item->stable_key);
-                                overlay.sighting_rays.push_back({
-                                    .target = item->point,
-                                    .lens_index = item->lens_index,
-                                    .origin = glm::vec3(0.0f),
-                                    .support = item->support,
-                                    .tracked_association = item->tracked_association,
-                                });
-                                rprog = true;
+                        for (int sec = 0; sec < kSectorCount && overlay.sighting_rays.size() < kMaxSightingRays; ++sec) {
+                            for (int lens = 0; lens < 2 && overlay.sighting_rays.size() < kMaxSightingRays; ++lens) {
+                                const int b = lens * kSectorCount + sec;
+                                if (rcur[b] < ray_buckets[b].size()) {
+                                    const auto* item = ray_buckets[b][rcur[b]++];
+                                    next_ray_keys.insert(item->stable_key);
+                                    overlay.sighting_rays.push_back({
+                                        .target = item->point,
+                                        .lens_index = item->lens_index,
+                                        .origin = glm::vec3(0.0f),
+                                        .support = item->support,
+                                        .tracked_association = item->tracked_association,
+                                    });
+                                    rprog = true;
+                                }
                             }
                         }
                     }
@@ -2215,6 +2603,9 @@ namespace lfs::vis {
 
                 if (!visual_options_.show_active_landmarks)
                     overlay.active_landmarks.clear();
+            } else {
+                prev_selected_landmark_keys_.clear();
+                prev_selected_ray_keys_.clear();
             }
 
             // 4. Paired emerald loop-closure endpoint cues (live + timeline hover replay).
@@ -2287,12 +2678,18 @@ namespace lfs::vis {
                 active = true;
             }
 
-            // 3. Brief submap switch fade-in & merge clip-color settle.
-            if (now_s < submap_transition_start_sec_ + submap_transition_dur_sec_)
+            // 3. Brief submap switch fade-in & merge clip-color settle (always commit one final settled frame).
+            const bool transition_active =
+                (now_s < submap_transition_start_sec_ + submap_transition_dur_sec_) ||
+                (camera_color_mode_ == SlamCameraColorMode::Default &&
+                 now_s >= merge_reveal_start_sec_ && now_s < merge_reveal_start_sec_ + merge_reveal_dur_sec_);
+            bool transition_settled_now = false;
+            if (transition_active) {
                 active = true;
-            if (camera_color_mode_ == SlamCameraColorMode::Default &&
-                now_s >= merge_reveal_start_sec_ && now_s < merge_reveal_start_sec_ + merge_reveal_dur_sec_) {
-                active = true;
+                overlay_transition_was_active_ = true;
+            } else if (overlay_transition_was_active_) {
+                overlay_transition_was_active_ = false;
+                transition_settled_now = true;
             }
 
             // 4. Smooth live camera pose easing between parallel submap preview updates.
@@ -2336,7 +2733,8 @@ namespace lfs::vis {
                 wave_depth_n > 0 && hasExactFloat32Vec3(depth_colors_source_, wave_depth_n)) {
                 auto* depth_node = scene->getNodeByUuid(depth_);
                 const size_t n = wave_depth_n;
-                const bool depth_visible = depth_node && depth_node->visible && !depth_auto_hidden_;
+                const bool depth_visible =
+                    depth_node && scene->isNodeEffectivelyVisible(depth_node->id) && !depth_auto_hidden_;
                 const bool display_ready =
                     depth_node && depth_node->point_cloud && n > 0 &&
                     isValidFloat32Vec3(depth_display_colors_storage_, n);
@@ -2349,6 +2747,7 @@ namespace lfs::vis {
                     }
                 } else if (wave_needs_settle_on_show_ && display_ready) {
                     const size_t begin = std::min(wave_active_begin_, n);
+                    bool settled_ok = true;
                     if (begin < n) {
                         const auto& src_pts_gpu = cachedGpuTensor(
                             depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
@@ -2359,26 +2758,30 @@ namespace lfs::vis {
                                 ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
                                                   depth_normals_gpu_key_, depth_normals_gpu_count_)
                                 : core::Tensor{};
-                        if (runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n, elapsedSec(),
-                                                    /*allow_scan_wave=*/false, /*surface_dim=*/0.0f,
-                                                    /*write_positions=*/false)) {
-                            if (depth_node->point_cloud->render_cache_revision)
-                                depth_node->point_cloud->recordRenderColorDirtyRange(
-                                    depth_node->point_cloud->render_cache_revision + 1, begin);
+                        settled_ok = runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n,
+                                                             elapsedSec(), /*allow_scan_wave=*/false,
+                                                             /*surface_dim=*/0.0f, /*write_positions=*/false);
+                        if (settled_ok) {
+                            const uint64_t next_rev =
+                                std::max(depth_node->point_cloud->render_cache_revision + 1, ++next_depth_cloud_revision_);
+                            depth_node->point_cloud->recordRenderColorDirtyRange(next_rev, begin);
                             depth_node->payload_diverged = true;
                             scene->setPointCloudModified(true);
                             scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
                         }
                     }
-                    wave_needs_settle_on_show_ = false;
-                    wave_cohorts_.clear();
-                    wave_active_begin_ = n;
-                    wave_active_until_sec_ = 0.0;
-                    wave_needs_settle_pass_ = false;
+                    if (settled_ok) {
+                        wave_needs_settle_on_show_ = false;
+                        wave_cohorts_.clear();
+                        wave_active_begin_ = n;
+                        wave_active_until_sec_ = 0.0;
+                        wave_needs_settle_pass_ = false;
+                    }
                 } else if (wave_animating && display_ready) {
                     const double min_interval = 0.033;
                     if ((now_s - last_wave_tick_sec_) >= min_interval) {
                         const size_t begin = std::min(wave_active_begin_, n);
+                        bool tick_ok = true;
                         if (begin < n) {
                             const auto& src_pts_gpu = cachedGpuTensor(
                                 depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
@@ -2389,23 +2792,26 @@ namespace lfs::vis {
                                     ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
                                                       depth_normals_gpu_key_, depth_normals_gpu_count_)
                                     : core::Tensor{};
-                            if (runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n, elapsedSec(),
-                                                        /*allow_scan_wave=*/true, /*surface_dim=*/0.0f,
-                                                        /*write_positions=*/false)) {
-                                if (depth_node->point_cloud->render_cache_revision)
-                                    depth_node->point_cloud->recordRenderColorDirtyRange(
-                                        depth_node->point_cloud->render_cache_revision + 1, begin);
+                            tick_ok = runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n,
+                                                              elapsedSec(), /*allow_scan_wave=*/true,
+                                                              /*surface_dim=*/0.0f, /*write_positions=*/false);
+                            if (tick_ok) {
+                                const uint64_t next_rev = std::max(
+                                    depth_node->point_cloud->render_cache_revision + 1, ++next_depth_cloud_revision_);
+                                depth_node->point_cloud->recordRenderColorDirtyRange(next_rev, begin);
                                 depth_node->payload_diverged = true;
                                 scene->setPointCloudModified(true);
                                 scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
                             }
                         }
-                        last_wave_tick_sec_ = now_s;
-                        advanceSettledWaveCohorts(now_s, n);
-                        if (now_s > wave_active_until_sec_) {
-                            wave_cohorts_.clear();
-                            wave_active_begin_ = n;
-                            wave_needs_settle_pass_ = false;
+                        if (tick_ok) {
+                            last_wave_tick_sec_ = now_s;
+                            advanceSettledWaveCohorts(now_s, n);
+                            if (now_s > wave_active_until_sec_) {
+                                wave_cohorts_.clear();
+                                wave_active_begin_ = n;
+                                wave_needs_settle_pass_ = false;
+                            }
                         }
                     }
                     if (now_s <= wave_active_until_sec_ || wave_needs_settle_pass_)
@@ -2413,7 +2819,7 @@ namespace lfs::vis {
                 }
             }
 
-            if (active || camera_eased) {
+            if (active || camera_eased || transition_settled_now) {
                 publishOverlaySnapshot(scene, displayed_bulk_.get());
                 if (app_scene)
                     python::request_redraw();
@@ -3531,7 +3937,7 @@ namespace lfs::vis {
                 // true photographic RGB stays clean without washing out the room.
                 const float batch_u = std::clamp(
                     (static_cast<float>(pending_depth_update_points) - 25000.0f) / 125000.0f, 0.0f, 1.0f);
-                wave_peak_intensity_ = 0.38f - 0.12f * batch_u;
+                wave_peak_intensity_ = 0.58f - 0.14f * batch_u;
                 const size_t pending_depth_upload_bytes =
                     s->depth_points.device() == core::Device::CUDA ? 0 : snapshot_depth_count * 6 * sizeof(float);
 
@@ -3571,7 +3977,7 @@ namespace lfs::vis {
 
                     // Non-incremental full replacements without slam.native_dense compute settled display
                     // buffers ONCE synchronously (never starting a 1.88 s 30 Hz full-cloud animation loop).
-                    bool allow_scan_wave = s->running && (can_append || native);
+                    bool allow_scan_wave = visual_options_.scan_wavefront && s->running && (can_append || native);
                     const bool had_active_wave = wave_needs_settle_pass_ || now_s <= wave_active_until_sec_;
                     const size_t dirty_wave_begin =
                         had_active_wave ? std::min(wave_active_begin_, prev_count) : prev_count;
@@ -3722,16 +4128,20 @@ namespace lfs::vis {
                     cloud->prefer_linear_streaming = s->running;
                     if (src_nrms_gpu.is_valid())
                         cloud->normals = src_nrms_gpu;
+                    const uint64_t mono_rev = std::max({
+                        cloud->render_cache_revision + 1,
+                        ++next_depth_cloud_revision_,
+                        (native ? s->depth_updates : s->depth_revision) + 1,
+                    });
+                    next_depth_cloud_revision_ = mono_rev;
                     if (can_append && cloud->render_cache_revision != 0) {
                         if (new_count > prev_count) {
-                            cloud->recordRenderDirtyRange(cloud->render_cache_revision + 1, render_dirty_begin);
+                            cloud->recordRenderDirtyRange(mono_rev, render_dirty_begin);
                         } else {
-                            cloud->recordRenderColorDirtyRange(cloud->render_cache_revision + 1, render_dirty_begin);
+                            cloud->recordRenderColorDirtyRange(mono_rev, render_dirty_begin);
                         }
-                    } else if (!can_append || cloud->render_cache_revision != 0) {
-                        const uint64_t next_rev =
-                            std::max(cloud->render_cache_revision + 1, (native ? s->depth_updates : s->depth_revision) + 1);
-                        cloud->recordRenderDirtyRange(next_rev, 0);
+                    } else {
+                        cloud->recordRenderDirtyRange(mono_rev, 0);
                     }
                     if (!depth_node) {
                         const auto* root_node = scene->getNodeByUuid(root_);

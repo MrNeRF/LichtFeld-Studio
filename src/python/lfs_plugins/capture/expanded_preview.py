@@ -155,7 +155,9 @@ class CaptureExpandedPreview(Panel):
             self._timeline.attach_expanded_preview(self)
             self.sync()
         else:
-            self._timeline._finish_drag(controller_mod.get(), commit=False)
+            s = controller_mod.get_existing()
+            if s is not None:
+                self._timeline._finish_drag(s, commit=False)
             self._timeline.detach_expanded_preview(self)
             self.release_surfaces()
 
@@ -175,8 +177,8 @@ class CaptureExpandedPreview(Panel):
 
     def on_unmount(self, doc):
         self.release_surfaces()
-        s = controller_mod.get()
-        if getattr(s, "preview_handle", None) is self._handle:
+        s = controller_mod.get_existing()
+        if s is not None and getattr(s, "preview_handle", None) is self._handle:
             s.preview_handle = None
         if self._timeline is not None:
             self._timeline.detach_expanded_preview(self)

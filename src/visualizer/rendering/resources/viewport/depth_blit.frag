@@ -80,7 +80,7 @@ void main() {
         }
         ndc = view_depth_to_ndc(d);
     } else {
-        if (d >= 1.0) {
+        if (isnan(d) || isinf(d) || d >= 1.0) {
             discard;
         }
         ndc = d;

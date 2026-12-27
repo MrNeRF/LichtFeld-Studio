@@ -23,6 +23,7 @@ def test_project_folder_remove_label_uses_sentence_case_in_all_locales():
         "ko": "폴더 제거",
         "nl": "Map verwijderen",
         "pl": "Usuń folder",
+        "tr": "Klasörü kaldır",
         "zh": "移除文件夹",
     }
     locales = Path(__file__).resolve().parents[2] / "src/visualizer/gui/resources/locales"
@@ -90,6 +91,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
         camera_browse_repeat=True,
         camera_browse_repeat_rate=5.0,
         zoom_speed=11.0,
+        zoom_to_cursor=False,
         navigation_speed=10.0,
         vr_preferences={"enabled": False, "resolution_scale": 0.7, "scene_units_per_meter": 1.0, "move_speed": 1.5,
                         "show_hands": True},
@@ -255,6 +257,8 @@ def preferences_panel_module(monkeypatch, tmp_path):
         set_camera_browse_repeat_rate=lambda value, persist=True: setattr(state, "camera_browse_repeat_rate", float(value)),
         get_zoom_speed_preference=lambda: state.zoom_speed,
         set_zoom_speed_preference=lambda value, persist=True: set_speed("zoom_speed", value),
+        get_zoom_to_cursor_preference=lambda: state.zoom_to_cursor,
+        set_zoom_to_cursor_preference=lambda value, persist=True: setattr(state, "zoom_to_cursor", bool(value)),
         get_navigation_speed_preference=lambda: state.navigation_speed,
         set_navigation_speed_preference=lambda value, persist=True: set_speed("navigation_speed", value),
         remember_camera_navigation=lambda: False,

@@ -80,6 +80,7 @@ namespace lfs::vis {
     };
 
     struct VulkanViewportGridOverlay {
+        SplitViewPanelId panel = SplitViewPanelId::Left;
         glm::vec2 viewport_pos{0.0f, 0.0f};
         glm::vec2 viewport_size{0.0f, 0.0f};
         glm::ivec2 render_size{0, 0};

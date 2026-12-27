@@ -2539,6 +2539,9 @@ class ModelAlignmentState:
     @property
     def can_undo(self) -> bool: ...
 
+    @property
+    def auto_running(self) -> bool: ...
+
 def get_model_alignment_state() -> ModelAlignmentState:
     """Current model alignment controls with named fields"""
 
@@ -2570,6 +2573,11 @@ def delete_model_alignment_pair() -> None:
 
 def apply_model_alignment() -> bool:
     """Apply the matching-point alignment and end the session"""
+
+def toggle_auto_model_alignment() -> None:
+    """
+    Find the model alignment from the shapes of both models and open the preview, or stop a running search
+    """
 
 def clear_model_alignment_points() -> None:
     """Clear matching points while keeping them available to Undo"""

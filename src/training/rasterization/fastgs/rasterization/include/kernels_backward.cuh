@@ -13,6 +13,7 @@
 #include "lfs/training/effective_rank.cuh"
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/ray_depth_step.cuh"
+#include "lfs/training/signed_evidence.cuh"
 #include "native_projection.cuh"
 #include "rasterization_config.h"
 #include "sh_rest_bounds.cuh"
@@ -1155,7 +1156,31 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             const float raw_op = raw_opacities[primitive_idx];
             const float sigmoid_derivative = lfs::core::sigmoid_derivative_from_logit(raw_op);
-            float op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative +
+            const float photo_op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative;
+            if constexpr (!DISABLED_FEATURES) {
+                if (fused_adam.signed_evidence != nullptr &&
+                    primitive_idx < static_cast<uint>(fused_adam.signed_evidence_n)) {
+                    int obs_bucket = fused_adam.signed_evidence_observer_bucket;
+                    if (obs_bucket < 0) {
+                        const float3 obs_cam = cam_position[0];
+                        const float obs_inv_cell =
+                            (fused_adam.signed_evidence_inv_cell > 0.0f)
+                                ? fused_adam.signed_evidence_inv_cell
+                                : 500.0f;
+                        obs_bucket = lfs::training::signed_evidence::compute_observer_bucket(
+                            obs_cam.x, obs_cam.y, obs_cam.z, 0.0f, 0.0f, 0.0f, obs_inv_cell);
+                    }
+                    lfs::training::signed_evidence::observe_opacity_gradient(
+                        fused_adam.signed_evidence +
+                            static_cast<size_t>(primitive_idx) * lfs::training::signed_evidence::kStateStride,
+                        photo_op_grad, obs_bucket);
+                }
+            }
+            const float spill_op_grad =
+                (fused_adam.grad_opacity_spill != nullptr)
+                    ? (fused_adam.grad_opacity_spill[work_idx] * opacity_compensation * sigmoid_derivative)
+                    : 0.0f;
+            float op_grad = photo_op_grad + spill_op_grad +
                             opacity_extra_grad(fused_adam, fused_adam.opacity, primitive_idx);
             if constexpr (!DISABLED_FEATURES) {
                 if ((fused_adam.vis_opacity_entropy_reg_weight > 0.0f || sky_null_active) &&
@@ -1459,7 +1484,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     fused_adam.rotation.param + primitive_idx * 4u, camera_xyz, mean_grads,
                     fused_adam.ray_depth_lr * lr_scale,
                     lfs::training::ray_depth::kSidewaysSteps * fused_adam.ray_depth_mean_lr * lr_scale *
-                        mean_step_ratio);
+                        mean_step_ratio,
+                    fused_adam.ray_depth_symmetric);
             }
             adam_step_row<3, false>(mean_grads, means_p, primitive_idx, 3,
                                     fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
@@ -1492,10 +1518,13 @@ namespace fast_lfs::rasterization::kernels::backward {
             if (ray_depth_row) {
                 const float3 camera = cam_position[0];
                 const float camera_xyz[3] = {camera.x, camera.y, camera.z};
+                const auto* rd_clearance =
+                    fused_adam.camera_clearance.num_spheres > 0 ? &fused_adam.camera_clearance : nullptr;
                 lfs::training::ray_depth::commit(
                     fused_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
                     fused_adam.means.param + primitive_idx * 3u, fused_adam.scaling.param + primitive_idx * 3u,
-                    camera_xyz, ray_depth.dt, ray_depth.bperp2 >= 0.0f, fused_adam.ray_depth_far_limit);
+                    camera_xyz, ray_depth.dt, ray_depth.bperp2 >= 0.0f, fused_adam.ray_depth_far_limit,
+                    rd_clearance);
             }
             if (in_range && fused_adam.lazy_last_step != nullptr && fused_adam.step_seed > 0u &&
                 primitive_idx < static_cast<uint>(fused_adam.lazy_last_step_n)) {
@@ -1917,6 +1946,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         float ray_depth_lr = 0.0f;
         float ray_depth_mean_lr = 0.0f;
         float ray_depth_far_limit = 0.0f;
+        bool ray_depth_symmetric = false;
+        lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
+        float* signed_evidence = nullptr;
+        int signed_evidence_n = 0;
+        float signed_evidence_inv_cell = 0.0f;
+        int signed_evidence_observer_bucket = -1;
+        const float* grad_opacity_spill = nullptr;
         float* edge_score_out = nullptr;
         float* blend_peak_out = nullptr;
         float* blend_dens_weight_out = nullptr;
@@ -2319,6 +2355,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float3 cam_pos,
         const float3 mean_grads_in,
         const float mean_step_ratio,
+        const bool symmetric_observability,
         const uint primitive_idx) {
         const uint b3 = primitive_idx * 3u;
         const float lr_scale = lfs::training::ray_depth::row_lr_scale(
@@ -2332,7 +2369,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             rotation_param + primitive_idx * 4u, camera_xyz, mg,
             ray_depth_lr * lr_scale,
             lfs::training::ray_depth::kSidewaysSteps * ray_depth_mean_lr * lr_scale *
-                mean_step_ratio);
+                mean_step_ratio,
+            symmetric_observability);
         return RayDepthProposeOut{make_float3(mg[0], mg[1], mg[2]), prop};
     }
 
@@ -2344,12 +2382,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float3 cam_pos,
         const float dt,
         const bool valid_bperp,
+        const lfs::training::mrnf_strategy::CameraClearanceParams* clearance,
         const uint primitive_idx) {
         const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
         lfs::training::ray_depth::commit(
             ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
             means_param + primitive_idx * 3u, scaling_param + primitive_idx * 3u,
-            camera_xyz, dt, valid_bperp, ray_depth_far_limit);
+            camera_xyz, dt, valid_bperp, ray_depth_far_limit, clearance);
     }
 
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
@@ -2683,7 +2722,29 @@ namespace fast_lfs::rasterization::kernels::backward {
                     }
                     const float raw_op = raw_opacities[primitive_idx];
                     const float sigmoid_derivative = lfs::core::sigmoid_derivative_from_logit(raw_op);
-                    op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative;
+                    const float photo_op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative;
+                    if (geom_adam.signed_evidence != nullptr &&
+                        primitive_idx < static_cast<uint>(geom_adam.signed_evidence_n)) {
+                        int obs_bucket = geom_adam.signed_evidence_observer_bucket;
+                        if (obs_bucket < 0) {
+                            const float3 obs_cam = cam_position[0];
+                            const float obs_inv_cell =
+                                (geom_adam.signed_evidence_inv_cell > 0.0f)
+                                    ? geom_adam.signed_evidence_inv_cell
+                                    : 500.0f;
+                            obs_bucket = lfs::training::signed_evidence::compute_observer_bucket(
+                                obs_cam.x, obs_cam.y, obs_cam.z, 0.0f, 0.0f, 0.0f, obs_inv_cell);
+                        }
+                        lfs::training::signed_evidence::observe_opacity_gradient(
+                            geom_adam.signed_evidence +
+                                static_cast<size_t>(primitive_idx) * lfs::training::signed_evidence::kStateStride,
+                            photo_op_grad, obs_bucket);
+                    }
+                    const float spill_op_grad =
+                        (geom_adam.grad_opacity_spill != nullptr)
+                            ? (geom_adam.grad_opacity_spill[work_idx] * opacity_compensation * sigmoid_derivative)
+                            : 0.0f;
+                    op_grad = photo_op_grad + spill_op_grad;
                     if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f || sky_null_active) {
                         op_grad += eval_vis_opacity_reg_noinline(
                             geom_adam.vis_opacity_entropy_reg_weight,
@@ -2769,7 +2830,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     geom_adam.means.crop_damping_mask, geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale,
                     geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
                     cam_position[0], make_float3(mean_grads[0], mean_grads[1], mean_grads[2]),
-                    mean_step_ratio, primitive_idx);
+                    mean_step_ratio, geom_adam.ray_depth_symmetric, primitive_idx);
                 mean_grads[0] = rd_out.mean_grads.x;
                 mean_grads[1] = rd_out.mean_grads.y;
                 mean_grads[2] = rd_out.mean_grads.z;
@@ -2919,10 +2980,12 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
 
             if (__builtin_expect(ray_depth_row, 0)) {
+                const auto* rd_clearance =
+                    geom_adam.camera_clearance.num_spheres > 0 ? &geom_adam.camera_clearance : nullptr;
                 ray_depth_commit_noinline(
                     geom_adam.ray_depth_state, geom_adam.means.param, geom_adam.scaling.param,
                     geom_adam.ray_depth_far_limit, cam_position[0],
-                    ray_depth.dt, ray_depth.bperp2 >= 0.0f, primitive_idx);
+                    ray_depth.dt, ray_depth.bperp2 >= 0.0f, rd_clearance, primitive_idx);
             }
             apply_mrnf_noise_fused(geom_adam.mrnf_noise, geom_adam.means.param, geom_adam.opacity.param, primitive_idx);
         }
@@ -4092,6 +4155,59 @@ namespace fast_lfs::rasterization::kernels::backward {
     // barriers and cutting intra-block straggler idle time 4x. When DEPTH_CHANNEL
     // is enabled, DepthS0/S1/S2 pack into the unused local_y==1..3 slots of
     // out_index==1 with zero additional horizontal shuffles.
+    // SERV-inspired foreground depth-spill opacity carve gradient (dL/d(opacity_s) >= 0).
+    // Adapted from SERV (Signed Evidence Ratio Voting) by Juan Rafael Salas Molina
+    // (https://juanrafaelsalas.github.io/serv/, https://github.com/JuanRafaelSalas/LichtFeld-Studio):
+    // upgrades SERV's T_after foreground veil carve to use exact rear composited mass
+    // B_i = max(0, T_after - final_T) (sparing sky-backed thin structures), base-opacity gate
+    // (sparing solid foreground occluders), minor-axis projected breadth gate from base2 conic
+    // (sparing crisp 1-2 px wires/twigs/foliage), and smooth 5-tap depth interior protection.
+    __device__ __forceinline__ float eval_foreground_spill_opacity_grad(
+        const float fg_spill_weight_inv_hw,
+        const float w,
+        const float opacity_s,
+        const float T_after,
+        const float final_T,
+        const float dz,
+        const float expected_depth,
+        const float3 cb2) {
+        if (!(fg_spill_weight_inv_hw > 0.0f) || !(expected_depth > 1e-3f))
+            return 0.0f;
+        const float front_rel = -dz / expected_depth;
+        if (!(front_rel > 0.15f))
+            return 0.0f;
+        const float rear_mass = fmaxf(T_after - final_T, 0.0f);
+        if (!(rear_mass > 0.10f))
+            return 0.0f;
+        // Require a genuinely opaque rear surface behind this fragment (conditional rear opacity >= 0.80)
+        // so multiple translucent sky/haze layers cannot carve each other without solid rear support.
+        const float rear_opacity = rear_mass / fmaxf(T_after, 1e-6f);
+        if (!(rear_opacity >= 0.80f))
+            return 0.0f;
+        const float veil_gate = fminf(fmaxf((0.80f - opacity_s) * (1.0f / 0.45f), 0.0f), 1.0f);
+        if (!(veil_gate > 0.0f))
+            return 0.0f;
+        // base2_conic() stores (-a/(2*ln2), -b/ln2, -c/(2*ln2)) where Sigma^-1 = [[a, b], [b, c]].
+        // Largest eigenvalue of Sigma^-1 is 1 / sigma_min^2.
+        constexpr float kLn2 = 0.6931471805599453f;
+        const float a = -2.0f * kLn2 * cb2.x;
+        const float b = -kLn2 * cb2.y;
+        const float c = -2.0f * kLn2 * cb2.z;
+        const float half_tr = 0.5f * (a + c);
+        const float half_diff = 0.5f * (a - c);
+        const float lambda_max = half_tr + sqrtf(half_diff * half_diff + b * b);
+        if (!(lambda_max > 0.0f) || !isfinite(lambda_max))
+            return 0.0f;
+        const float sigma_min_sq = 1.0f / lambda_max;
+        const float tb = fminf(fmaxf((sigma_min_sq - 4.0f) * (1.0f / 12.0f), 0.0f), 1.0f);
+        const float breadth_gate = tb * tb * (3.0f - 2.0f * tb);
+        if (!(breadth_gate > 0.0f))
+            return 0.0f;
+        const float fg_frac = fminf((front_rel - 0.15f) * 4.0f, 1.0f);
+        return fg_spill_weight_inv_hw * (w / fmaxf(opacity_s, 1e-4f)) *
+               rear_mass * fg_frac * veil_gate * breadth_gate;
+    }
+
     // ---------------------------------------------------------------------------
     // 20 blocks/SM caps RGB/depth at 48 registers; NORMAL_CHANNEL relaxes to 16 blocks/SM to avoid spilling.
     template <DensificationType DENSIFICATION_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL, bool DEPTH_CHANNEL = false, bool ZCONC_CHANNEL = false, bool NORMAL_CHANNEL = false>
@@ -4132,7 +4248,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ zconc_alpha_map = nullptr,
         const float* __restrict__ zconc_valid_pixel_mask = nullptr,
         float* __restrict__ grad_depth_helper = nullptr,
-        const float zconc_weight_inv_hw = 0.0f) {
+        const float zconc_weight_inv_hw = 0.0f,
+        const float fg_spill_weight_inv_hw = 0.0f,
+        float* __restrict__ grad_opacity_spill = nullptr) {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "subtile layout assumes 16x16 tiles");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
                       "coverage bits address 8x4 regions");
@@ -4185,6 +4303,7 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         const uint last = inside ? tile_n_contributions[pixel_idx] : 0u;
         float T = inside ? tile_final_transmittance[tile_idx * config::block_size_blend + pixel_rank] : 1.0f;
+        const float zconc_final_T = T;
         const float3 grad_c = inside ? make_float3(grad_image[pixel_idx],
                                                    grad_image[n_pixels + pixel_idx],
                                                    grad_image[2u * n_pixels + pixel_idx])
@@ -4223,13 +4342,16 @@ namespace fast_lfs::rasterization::kernels::backward {
             const bool pixel_active =
                 inside && interior &&
                 (zconc_valid_pixel_mask == nullptr || zconc_valid_pixel_mask[pixel_idx] >= 0.5f);
-            if (pixel_active && zconc_depth_map != nullptr && zconc_alpha_map != nullptr && zconc_weight_inv_hw > 0.0f) {
+            if (pixel_active && zconc_depth_map != nullptr && zconc_alpha_map != nullptr &&
+                (zconc_weight_inv_hw > 0.0f || fg_spill_weight_inv_hw > 0.0f)) {
                 const float a_c = zconc_alpha_map[pixel_idx];
                 if (a_c >= 0.5f) {
                     const float e_c = zconc_depth_map[pixel_idx] / a_c;
                     if (e_c > 1e-3f && isfinite(e_c)) {
                         const float max_diff = 0.05f * e_c;
                         const auto nb_ok = [&](const uint q) {
+                            if (zconc_valid_pixel_mask != nullptr && !(zconc_valid_pixel_mask[q] >= 0.5f))
+                                return false;
                             const float a_q = zconc_alpha_map[q];
                             return (a_q >= 0.5f) && (fabsf(zconc_depth_map[q] / a_q - e_c) <= max_diff);
                         };
@@ -4546,6 +4668,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float h = 0.0f;
                 float h_dy = 0.0f;
                 float e = 0.0f;
+                float fg_op_grad = 0.0f;
                 float u[kU];
 #pragma unroll
                 for (int k = 0; k < kU; ++k)
@@ -4598,10 +4721,17 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if constexpr (ZCONC_CHANNEL) {
                         if (zconc_inv_tau > 0.0f) {
                             const float dz = __uint_as_float(s_meta[slot].x) - zconc_expected_depth;
-                            const float uz = dz * zconc_inv_tau;
-                            const float inv_d = 1.0f / (1.0f + uz * uz);
-                            const float inv_tau_sq_scaled = zconc_weight_inv_hw * (zconc_inv_tau * zconc_inv_tau);
-                            u[kUZconc] = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                            if (zconc_weight_inv_hw > 0.0f) {
+                                const float uz = dz * zconc_inv_tau;
+                                const float inv_d = 1.0f / (1.0f + uz * uz);
+                                const float inv_tau_sq_scaled = zconc_weight_inv_hw * (zconc_inv_tau * zconc_inv_tau);
+                                u[kUZconc] = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                            }
+                            if (fg_spill_weight_inv_hw > 0.0f && !saturated) {
+                                fg_op_grad = eval_foreground_spill_opacity_grad(
+                                    fg_spill_weight_inv_hw, w, opacity_s, T, zconc_final_T,
+                                    dz, zconc_expected_depth, cb2);
+                            }
                         }
                     }
                     grad_T = __fmaf_rn(alpha, contrib_dot, grad_T * (1.0f - alpha));
@@ -4614,6 +4744,19 @@ namespace fast_lfs::rasterization::kernels::backward {
                 h += __shfl_xor_sync(0xffffffffu, h, 8);
                 h_dy += __shfl_xor_sync(0xffffffffu, h_dy, 16);
                 h_dy += __shfl_xor_sync(0xffffffffu, h_dy, 8);
+                if constexpr (ZCONC_CHANNEL) {
+                    fg_op_grad += __shfl_xor_sync(0xffffffffu, fg_op_grad, 16);
+                    fg_op_grad += __shfl_xor_sync(0xffffffffu, fg_op_grad, 8);
+                    if (grad_opacity_spill != nullptr) {
+                        fg_op_grad += __shfl_xor_sync(0xffffffffu, fg_op_grad, 4);
+                        fg_op_grad += __shfl_xor_sync(0xffffffffu, fg_op_grad, 2);
+                        fg_op_grad += __shfl_xor_sync(0xffffffffu, fg_op_grad, 1);
+                        if (lane == 0u && fg_op_grad != 0.0f) {
+                            atomicAdd(&grad_opacity_spill[s_meta[slot].y], fg_op_grad);
+                        }
+                    }
+                }
+                const float inline_fg_op_grad = (ZCONC_CHANNEL && grad_opacity_spill == nullptr) ? fg_op_grad : 0.0f;
                 float e_col = e;
                 float e_dv_col = (-dy) * e;
                 if constexpr (DEPTH_CHANNEL) {
@@ -4641,12 +4784,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                 else
                     neg_inv_opacity = __uint_as_float(s_meta[slot].x);
                 if constexpr (DEPTH_CHANNEL) {
-                    values[1] = local_y == 0u   ? h * neg_inv_opacity
+                    values[1] = local_y == 0u   ? h * neg_inv_opacity + inline_fg_op_grad
                                 : local_y == 1u ? e_col
                                 : local_y == 2u ? ((-dx) * e_col)
                                                 : e_dv_col;
                 } else {
-                    values[1] = local_y == 0u ? h * neg_inv_opacity : 0.0f;
+                    values[1] = local_y == 0u ? h * neg_inv_opacity + inline_fg_op_grad : 0.0f;
                 }
 #pragma unroll
                 for (int k = 0; k < kUVertical; ++k)
@@ -4705,8 +4848,10 @@ namespace fast_lfs::rasterization::kernels::backward {
         const int sfm_sky_vote_n,
         GradGeom* __restrict__ grad_geom_helper,
         float* __restrict__ grad_depth_helper,
+        float* __restrict__ grad_opacity_spill,
         std::uint8_t* __restrict__ primitive_touched,
         const float weight,
+        const float foreground_spill_weight,
         const float lidar_los_weight,
         const float lidar_solid_weight,
         const float lidar_band_weight,
@@ -4746,6 +4891,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         float expected_depth = 0.0f;
         float inv_tau = 0.0f;
         float inv_tau_sq_scaled = 0.0f;
+        float fg_spill_scale = 0.0f;
+        float zconc_final_T = 0.0f;
         float los_depth = 0.0f;
         float los_margin = 0.0f;
         float inv_los_sigma = 0.0f;
@@ -4844,7 +4991,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         used_lidar = true;
                     }
                 }
-                if (!used_lidar && weight > 0.0f && grad_depth_helper != nullptr &&
+                if (!used_lidar && (weight > 0.0f || foreground_spill_weight > 0.0f) &&
                     depth_map != nullptr && alpha_map != nullptr) {
                     const float a_c = alpha_map[p];
                     if (a_c >= 0.5f) {
@@ -4852,14 +4999,22 @@ namespace fast_lfs::rasterization::kernels::backward {
                         if (e_c > 1e-3f && isfinite(e_c)) {
                             const float max_diff = 0.05f * e_c;
                             const auto nb_ok = [&](const uint q) {
+                                if (valid_pixel_mask != nullptr && !(valid_pixel_mask[q] >= 0.5f))
+                                    return false;
                                 const float a_q = alpha_map[q];
                                 return (a_q >= 0.5f) && (fabsf(depth_map[q] / a_q - e_c) <= max_diff);
                             };
                             if (nb_ok(p - 1u) && nb_ok(p + 1u) && nb_ok(p - width) && nb_ok(p + width)) {
                                 expected_depth = e_c;
-                                const float tau = 0.035f * e_c;
-                                inv_tau = 1.0f / tau;
-                                inv_tau_sq_scaled = (weight * inv_hw) * inv_tau * inv_tau;
+                                if (weight > 0.0f && grad_depth_helper != nullptr) {
+                                    const float tau = 0.035f * e_c;
+                                    inv_tau = 1.0f / tau;
+                                    inv_tau_sq_scaled = (weight * inv_hw) * inv_tau * inv_tau;
+                                }
+                                if (foreground_spill_weight > 0.0f && grad_geom_helper != nullptr) {
+                                    fg_spill_scale = foreground_spill_weight * inv_hw;
+                                    zconc_final_T = fmaxf(1.0f - a_c, 0.0f);
+                                }
                             }
                         }
                     }
@@ -4922,7 +5077,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
             }
 
-            live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f) || (sky_carve_coef > 0.0f);
+            live = (inv_tau_sq_scaled > 0.0f) || (fg_spill_scale > 0.0f) || (los_scale > 0.0f) ||
+                   (solid_coef > 0.0f) || (sky_carve_coef > 0.0f);
         }
         const bool warp_want_band = __any_sync(0xffffffffu, want_band_scan);
         if (!__any_sync(0xffffffffu, live) && !warp_want_band)
@@ -5101,6 +5257,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const uint slot = warp_base + static_cast<uint>(j);
                 float gz = 0.0f;
                 float go = 0.0f;
+                float go_spill = 0.0f;
                 float gcx = 0.0f;
                 float gcy = 0.0f;
                 float gcz = 0.0f;
@@ -5120,6 +5277,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                             const float u = dz * inv_tau;
                             const float inv_d = 1.0f / (1.0f + u * u);
                             gz = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                        }
+                        if (fg_spill_scale > 0.0f && unclamped < config::max_fragment_alpha) {
+                            const float T_after = transmittance * (1.0f - a);
+                            go_spill += eval_foreground_spill_opacity_grad(
+                                fg_spill_scale, w, co.w, T_after, zconc_final_T,
+                                dz, expected_depth, conic);
                         }
                         const float o_comp = fmaxf(co.w, 1e-4f);
                         if (los_scale > 0.0f && s_no_los[slot] == 0u) {
@@ -5161,11 +5324,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                     }
                 }
                 const bool lane_conic = gcx != 0.0f || gcy != 0.0f || gcz != 0.0f;
-                if (__any_sync(0xffffffffu, gz != 0.0f || go != 0.0f || lane_conic)) {
+                if (__any_sync(0xffffffffu, gz != 0.0f || go != 0.0f || go_spill != 0.0f || lane_conic)) {
 #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) {
                         gz += __shfl_down_sync(0xffffffffu, gz, off);
                         go += __shfl_down_sync(0xffffffffu, go, off);
+                        go_spill += __shfl_down_sync(0xffffffffu, go_spill, off);
                     }
                     if (__any_sync(0xffffffffu, lane_conic)) {
 #pragma unroll
@@ -5175,10 +5339,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                             gcz += __shfl_down_sync(0xffffffffu, gcz, off);
                         }
                     }
-                    if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
+                    if (lane == 0u && (gz != 0.0f || go != 0.0f || go_spill != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
                         const uint w_idx = s_work_idx[slot];
                         if (gz != 0.0f && grad_depth_helper != nullptr)
                             atomicAdd(&grad_depth_helper[w_idx], gz);
+                        if (go_spill != 0.0f) {
+                            if (grad_opacity_spill != nullptr)
+                                atomicAdd(&grad_opacity_spill[w_idx], go_spill);
+                            else if (grad_geom_helper != nullptr)
+                                atomicAdd(&grad_geom_helper[w_idx].opacity, go_spill);
+                        }
                         if (grad_geom_helper != nullptr) {
                             if (go != 0.0f)
                                 atomicAdd(&grad_geom_helper[w_idx].opacity, go);

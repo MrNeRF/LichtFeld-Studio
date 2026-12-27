@@ -2666,7 +2666,7 @@ namespace {
                   row()->GetAbsoluteOffset().y + row()->GetOffsetHeight());
     }
     TEST_F(SequencerToolbarLayoutTest, AllLocalesKeepSemanticGroupsAndOptionsReachable) {
-        for (const auto* language : {"en", "it", "de", "es", "fr", "ja", "ko", "nl", "pl", "zh"}) {
+        for (const auto* language : {"en", "it", "de", "es", "fr", "ja", "ko", "nl", "pl", "tr", "zh"}) {
             for (const auto [width, scale] : {std::pair{600, 1.0f}, {1040, 2.0f}, {2400, 1.0f}}) {
                 SCOPED_TRACE(std::format("{} {} {}", language, width, scale));
                 load(width, scale, language, 640);

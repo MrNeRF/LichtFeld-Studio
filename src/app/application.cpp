@@ -1241,8 +1241,8 @@ namespace lfs::app {
                 if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
                     LOG_ERROR("Training error: {}", manager->getLastError());
                     if (!params->python_scripts.empty()) {
-                        core::teardown_gpu_before_exit();
                         python::finalize();
+                        core::teardown_gpu_before_exit();
                         core::flush_and_exit(1);
                     }
                     return 1;
@@ -1264,13 +1264,13 @@ namespace lfs::app {
                 LOG_INFO("Headless with TCP training completed");
             }
 
-            core::teardown_gpu_before_exit();
-
             const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             if (!params->python_scripts.empty()) {
                 python::finalize();
+                core::teardown_gpu_before_exit();
                 core::flush_and_exit(exit_code);
             }
+            core::teardown_gpu_before_exit();
             return exit_code;
         }
 
@@ -1774,8 +1774,8 @@ namespace lfs::app {
                     if (const auto result = trainer->train(coordinator.stop_token()); !result) {
                         LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
                         if (!params->python_scripts.empty()) {
-                            core::teardown_gpu_before_exit();
                             python::finalize();
+                            core::teardown_gpu_before_exit();
                             core::flush_and_exit(1);
                         }
                         return 1;
@@ -1823,8 +1823,8 @@ namespace lfs::app {
                     if (const auto result = trainer->train(coordinator.stop_token()); !result) {
                         LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
                         if (!params->python_scripts.empty()) {
-                            core::teardown_gpu_before_exit();
                             python::finalize();
+                            core::teardown_gpu_before_exit();
                             core::flush_and_exit(1);
                         }
                         return 1;
@@ -1838,13 +1838,13 @@ namespace lfs::app {
                 core::flush_and_exit(0);
             }
 
-            core::teardown_gpu_before_exit();
-
             const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             if (!params->python_scripts.empty()) {
                 python::finalize();
+                core::teardown_gpu_before_exit();
                 core::flush_and_exit(exit_code);
             }
+            core::teardown_gpu_before_exit();
             return exit_code;
         }
 

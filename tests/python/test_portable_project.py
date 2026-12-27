@@ -365,19 +365,54 @@ def _minimal_vp8l_webp(width, height):
 
 
 def _lossless_rgba_webp(width, height, pixels=None):
-    """Encode a real lossless RGBA WebP image using OpenCV (BGR/BGRA->RGB safe)."""
-    import cv2
-    import numpy as np
-    rgba = np.zeros((height, width, 4), dtype=np.uint8)
-    rgba[:, :, 3] = 255
+    """Encode a real lossless RGBA WebP image using PIL, OpenCV, or libwebp."""
+    rgba = bytearray(width * height * 4)
+    rgba[3::4] = b'\xff' * (width * height)
     if pixels is not None:
         for index, (r, g, b, a) in pixels.items():
-            y, x = divmod(index, width)
-            rgba[y, x] = (r, g, b, a)
-    bgra = rgba[:, :, [2, 1, 0, 3]]
-    ok, buf = cv2.imencode('.webp', bgra, [cv2.IMWRITE_WEBP_QUALITY, 101])
-    assert ok
-    return buf.tobytes()
+            off = index * 4
+            rgba[off:off + 4] = bytes((r, g, b, a))
+    try:
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.frombytes('RGBA', (width, height), bytes(rgba)).save(
+            buf, format='WEBP', lossless=True,
+        )
+        return buf.getvalue()
+    except (ImportError, KeyError, ValueError, OSError):
+        pass
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(rgba, dtype=np.uint8).reshape((height, width, 4))
+        bgra = arr[:, :, [2, 1, 0, 3]]
+        ok, buf = cv2.imencode('.webp', bgra, [cv2.IMWRITE_WEBP_QUALITY, 101])
+        assert ok
+        return buf.tobytes()
+    except (ImportError, KeyError, ValueError, OSError):
+        pass
+    import ctypes
+    import ctypes.util
+    lib_name = ctypes.util.find_library('webp')
+    if lib_name is None:
+        raise RuntimeError('No WebP encoder available (PIL, cv2, or libwebp)')
+    libwebp = ctypes.CDLL(lib_name)
+    libwebp.WebPEncodeLosslessRGBA.argtypes = [
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    libwebp.WebPEncodeLosslessRGBA.restype = ctypes.c_size_t
+    libwebp.WebPFree.argtypes = [ctypes.c_void_p]
+    libwebp.WebPFree.restype = None
+    out_ptr = ctypes.c_void_p()
+    size = libwebp.WebPEncodeLosslessRGBA(
+        bytes(rgba), width, height, width * 4, ctypes.byref(out_ptr),
+    )
+    assert size > 0 and out_ptr.value
+    try:
+        return ctypes.string_at(out_ptr.value, size)
+    finally:
+        libwebp.WebPFree(out_ptr)
 
 
 def _make_sog_zip(meta, textures):

@@ -34,7 +34,6 @@ namespace lfs::training::kernels::blob_seeding {
         constexpr float CANDIDATE_MIN_SCORE = 3.0f;
         constexpr float ACCEPT_MIN_SUPPORT = 5.0f;
         constexpr float ACCEPT_MIN_HIT_RATE = 0.25f;
-        constexpr float MIN_CAMERA_DEPTH = 0.1f;
 
         struct SmoothWeights {
             float w[2 * SMOOTH_RADIUS + 1];
@@ -233,6 +232,10 @@ namespace lfs::training::kernels::blob_seeding {
             const float wx = R[0] * dx + R[3] * dy + R[6];
             const float wy = R[1] * dx + R[4] * dy + R[7];
             const float wz = R[2] * dx + R[5] * dy + R[8];
+            const float inv_w_norm = rsqrtf(fmaxf(wx * wx + wy * wy + wz * wz, 1e-12f));
+            const float rdx = wx * inv_w_norm;
+            const float rdy = wy * inv_w_norm;
+            const float rdz = wz * inv_w_norm;
             const int* own_neighbors = neighbors + static_cast<size_t>(view_index) * neighbor_count;
 
             for (int j = threadIdx.x; j < samples; j += blockDim.x) {
@@ -244,10 +247,21 @@ namespace lfs::training::kernels::blob_seeding {
                     if (n < 0)
                         break;
                     const SweepView& o = views[n];
+                    // Require non-degenerate transverse baseline relative to this feature ray so
+                    // forward-motion off-axis features survive while epipole-aligned rays are skipped.
+                    const float oCx = -(o.R[0] * o.t[0] + o.R[3] * o.t[1] + o.R[6] * o.t[2]);
+                    const float oCy = -(o.R[1] * o.t[0] + o.R[4] * o.t[1] + o.R[7] * o.t[2]);
+                    const float oCz = -(o.R[2] * o.t[0] + o.R[5] * o.t[1] + o.R[8] * o.t[2]);
+                    const float bx = Cx - oCx, by = Cy - oCy, bz = Cz - oCz;
+                    const float along = bx * rdx + by * rdy + bz * rdz;
+                    const float tx = bx - along * rdx, ty = by - along * rdy, tz = bz - along * rdz;
+                    if ((tx * tx + ty * ty + tz * tz) * (o.fx * o.fx) < z * z)
+                        continue;
                     const float X = o.R[0] * px + o.R[1] * py + o.R[2] * pz + o.t[0];
                     const float Y = o.R[3] * px + o.R[4] * py + o.R[5] * pz + o.t[1];
                     const float Z = o.R[6] * px + o.R[7] * py + o.R[8] * pz + o.t[2];
-                    if (Z <= MIN_CAMERA_DEPTH)
+                    const float min_cam_depth = fmaxf(0.25f * o.z_min, 1e-3f);
+                    if (!isfinite(Z) || Z <= min_cam_depth)
                         continue;
                     const int u = __float2int_rn(o.fx * X / Z + o.cx - 0.5f);
                     const int w = __float2int_rn(o.fy * Y / Z + o.cy - 0.5f);

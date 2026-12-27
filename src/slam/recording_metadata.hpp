@@ -35,6 +35,7 @@ namespace lfs::slam {
         std::shared_ptr<const SrtMetadata> srt;
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
+        std::shared_ptr<const osmo::OsmoTelemetry> dji_osmo_telemetry;
         std::optional<DjiRecordingIdentity> dji_identity;
         std::optional<PackedFisheyeSource> packed_fisheye;
         std::filesystem::path split_insv_companion;

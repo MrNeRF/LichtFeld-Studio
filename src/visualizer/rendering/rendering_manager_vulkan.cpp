@@ -3478,11 +3478,13 @@ namespace lfs::vis {
                 if (!layouts || render_size.y <= 0) {
                     return;
                 }
+                const bool wipe = isSplitWipeActive();
                 frame.panels.clear();
                 const auto append_panel =
                     [&](const Viewport& viewport, const std::size_t index) {
                         const auto& layout = (*layouts)[index];
-                        const glm::ivec2 panel_size{std::max(layout.width, 1), render_size.y};
+                        const glm::ivec2 panel_size =
+                            wipe ? render_size : glm::ivec2{std::max(layout.width, 1), render_size.y};
                         const auto panel_view = frame_ctx.makeViewportData(viewport, panel_size);
                         lfs::vis::VulkanMeshViewportPanel panel{
                             .start_position = layout.start_position,
@@ -3490,6 +3492,7 @@ namespace lfs::vis {
                             .view_projection = panel_view.getProjectionMatrix() * panel_view.getViewMatrix(),
                             .camera_position = panel_view.translation,
                             .camera_backward = panel_view.rotation[2],
+                            .full_viewport_projection = wipe,
                             .orthographic = panel_view.orthographic};
                         if (frame_settings.equirectangular) {
                             panel.view = panel_view.getViewMatrix();
@@ -3499,7 +3502,7 @@ namespace lfs::vis {
                         frame.panels.push_back(panel);
                     };
                 append_panel(context.viewport, 0);
-                append_panel(split_view_service_.secondaryViewport(), 1);
+                append_panel(wipe ? context.viewport : split_view_service_.secondaryViewport(), 1);
             };
 
         struct RenderedPanel {
@@ -3603,9 +3606,11 @@ namespace lfs::vis {
             };
         // Meshes draw over this panel after composition.
         const auto mesh_background_panel = [&]() -> RenderedPanel {
-            const glm::vec4 color{
-                frame_settings.background_color,
-                environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox) ? 0.0f : 1.0f};
+            const bool transparent =
+                environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
+            const glm::vec4 color =
+                transparent ? glm::vec4(0.0f, 0.0f, 0.0f, 0.0f)
+                            : glm::vec4(frame_settings.background_color, 1.0f);
             if (!mesh_only_split_background_ ||
                 glm::any(glm::notEqual(mesh_only_split_background_color_, color))) {
                 auto image = lfs::core::Tensor::from_vector(
@@ -5139,7 +5144,8 @@ namespace lfs::vis {
                 split_view_service_.updateInfo(FrameResources{});
 
                 if (!frame_ctx.scene_state.meshes.empty() ||
-                    environmentBackgroundEnabled(frame_settings, has_learned_skybox)) {
+                    environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
+                    render_result->depth_image_view != VK_NULL_HANDLE) {
                     auto mesh_frame = populateMeshFrame(
                         frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
                     populate_split_mesh_panels(mesh_frame);
@@ -5883,11 +5889,18 @@ namespace lfs::vis {
             clearVulkanMeshFrame();
         }
 
+        const bool has_rendered_depth =
+            (rendered_image || pending_split_view.enabled) &&
+            rendered_metadata.depth_panel_count > 0 &&
+            ((rendered_metadata.depth_panels[0].depth && rendered_metadata.depth_panels[0].depth->is_valid()) ||
+             (rendered_metadata.depth_panel_count > 1 &&
+              rendered_metadata.depth_panels[1].depth && rendered_metadata.depth_panels[1].depth->is_valid()));
         const bool publish_gpu_pass =
             (rendered_image || render_error.empty() || pending_split_view.enabled) &&
             (environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
              !frame_ctx.scene_state.meshes.empty() ||
-             pending_split_view.enabled);
+             pending_split_view.enabled ||
+             has_rendered_depth);
         if (publish_gpu_pass) {
             VulkanMeshFrame gpu_mesh_frame = populateMeshFrame(
                 frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);

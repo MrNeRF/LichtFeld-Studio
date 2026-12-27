@@ -32,6 +32,7 @@ namespace lfs::slam {
         std::filesystem::path path;
         double start_epoch_s = -1.0; // Unix epoch start time if known (< 0 if unknown).
         double duration_s = 0.0;
+        double take_clock_shift_s = 0.0;               // Grouping only. Keep ordering on original timestamps.
         std::optional<Eigen::Vector3d> gps_enu_anchor; // Optional ENU position centroid (meters).
         std::vector<engine::PlaceDatabase::Signature> visual_signatures;
     };
@@ -72,7 +73,11 @@ namespace lfs::slam {
         std::vector<int> clip_group_index;
     };
 
-    // Strict complete-linkage simultaneous take grouping (>= 50% overlap of shorter clip,
+    // Estimate constant shifts from repeated, unambiguous simultaneous recordings.
+    [[nodiscard]] std::vector<double> takeClockShifts(const std::vector<TakeGroupClipInput>& clips,
+                                                      const std::vector<std::string>& sources);
+
+    // Strict complete-linkage simultaneous take grouping (>= 50% duration ratio and overlap of shorter clip,
     // without single-link chaining across adjacent takes) for UI display and camera coloring.
     [[nodiscard]] TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips);
 
@@ -105,6 +110,8 @@ namespace lfs::slam {
         int take_group_index = -1;
         std::string take_label;
         std::string clip_label;
+
+        [[nodiscard]] size_t estimatedSamples(size_t source_frames, double target_fps) const;
     };
 
     // Splits a long recording into `worker_count` (clamped to [2, 4]) overlapping time chunks.
@@ -165,6 +172,23 @@ namespace lfs::slam {
     [[nodiscard]] double computeAdaptiveMergedBaBudgetSeconds(size_t total_keyframes,
                                                               double requested_budget_seconds) noexcept;
 
+    struct MergedBaPassOutcome {
+        bool ran = false;
+        bool budget_exhausted = false;
+        bool skipped_for_budget = false;
+    };
+
+    // Aggregates multi-pass merged Global BA outcomes into a single user-facing budget-exhaustion
+    // flag. An earlier sub-budgeted pass hitting its slice is cleared if a later BA pass runs and
+    // finishes within budget, unless any required enrichment/BA stage was skipped for budget.
+    // User cancellation always reports false.
+    [[nodiscard]] bool summarizeMergedBaBudgetExhausted(
+        const MergedBaPassOutcome& pass1,
+        const MergedBaPassOutcome& pass2,
+        const MergedBaPassOutcome& pass3,
+        bool enrichment_skipped_for_budget,
+        bool cancelled) noexcept;
+
     // Aligns and merges `submaps` into `target_map` / `target_camera` using PlaceDB retrieval,
     // batched GPU SIFT matching, RANSAC Sim(3)/SE(3) verification, duplicate landmark fusion,
     // and bounded sparse Global BA.
@@ -175,12 +199,25 @@ namespace lfs::slam {
         const SubmapMergeOptions& options = {},
         std::stop_token stop = {});
 
+    struct SubmapTrackingCounts {
+        size_t tracked = 0;
+        size_t lost = 0;
+
+        void record(const engine::TrackingStatus status) {
+            if (status == engine::TrackingStatus::Tracking)
+                ++tracked;
+            else if (status == engine::TrackingStatus::Lost)
+                ++lost;
+        }
+    };
+
     struct ParallelSubmapResult {
         std::unique_ptr<engine::SlamMap> merged_map;
         engine::CameraModel merged_camera;
         SubmapMergeReport merge_report;
         engine::SlamEngine::GpsMetricReport gps_metric_report;
         size_t total_frames_processed = 0;
+        size_t total_lost_frames = 0;
         size_t total_sky_masked_keypoints = 0;
         size_t workers_used = 0;
         VideoCounterTotals video_counters;
@@ -190,7 +227,15 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
-        std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
+        using ImagePaths = std::unordered_map<uint64_t, std::filesystem::path>;
+        ImagePaths keyframe_image_paths;
+
+        void finishMerge(std::vector<ImagePaths>& worker_images, std::stop_token stop);
+
+        void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts) {
+            total_frames_processed += frames;
+            total_lost_frames += counts.lost;
+        }
     };
 
     // Serializes asynchronous parallel-submap preview and status callbacks under the

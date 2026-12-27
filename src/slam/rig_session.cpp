@@ -1004,6 +1004,46 @@ namespace lfs::slam {
                 gravity.source = "Visual-inertial MCAP calibrated accelerometer";
             }
         }
+        static void appendOsmoGravitySamples(GravityEstimator& gravity,
+                                             const RecordingMetadata& meta,
+                                             const rig::RigFrontendOptions& rig,
+                                             const double time_offset) {
+            if (!meta.dji_osmo_telemetry || !meta.dji_osmo_telemetry->usableImu())
+                return;
+            const auto& tel = *meta.dji_osmo_telemetry;
+            const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
+            Eigen::Matrix3d R_s0_imu;
+            if (plus_x) {
+                R_s0_imu << 0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    1.0, 0.0, 0.0;
+            } else {
+                R_s0_imu << 0.0, -1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    -1.0, 0.0, 0.0;
+            }
+            size_t stream0_cam = 0;
+            if (rig.cameras[0].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index < rig.cameras[0].video_stream_index) {
+                stream0_cam = 1;
+            }
+            const Eigen::Matrix3d R_c0_i =
+                rig.cameras[0].R_sr * rig.cameras[stream0_cam].R_sr.transpose() * R_s0_imu;
+            const size_t stride = std::max<size_t>(1, tel.imu.size() / 20000);
+            for (size_t i = 0; i < tel.imu.size(); i += stride) {
+                const auto& s = tel.imu[i];
+                const Eigen::Vector3d a_imu(s.accel_mps2[0], s.accel_mps2[1], s.accel_mps2[2]);
+                const Eigen::Vector3d down_c0 = -(R_c0_i * a_imu);
+                if (down_c0.allFinite()) {
+                    gravity.down_camera.emplace(
+                        s.time_s + time_offset,
+                        glm::dvec3(down_c0.x(), down_c0.y(), down_c0.z()));
+                }
+            }
+            if (!gravity.down_camera.empty())
+                gravity.source = "DJI Osmo 360 calibrated accelerometer";
+        }
         Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token,
              const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
             if (options.capture_masks && !options.capture_masks->isFrozen())
@@ -1326,6 +1366,14 @@ namespace lfs::slam {
                 remapped->swapped_dual_lens_spans = std::move(swapped_spans);
                 remapped->markFrozen();
                 options.capture_masks = std::move(remapped);
+            }
+
+            for (const auto& entry : clip_entries) {
+                if (entry.metadata && entry.metadata->dji_osmo_telemetry &&
+                    entry.body_index < bodies.size()) {
+                    appendOsmoGravitySamples(gravity, *entry.metadata, bodies[entry.body_index].cameras,
+                                             entry.start_offset);
+                }
             }
 
             if (!self_calibrate_mode && !options.realtime && options.operator_mask)

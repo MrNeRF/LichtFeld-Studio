@@ -4996,7 +4996,8 @@ namespace lfs::python {
             .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
             .def_ro("has_pairs", &vis::op::ModelAlignmentState::has_pairs)
             .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
-            .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
+            .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo)
+            .def_ro("auto_running", &vis::op::ModelAlignmentState::auto_running);
         m.def("get_model_alignment_state", [] {
             if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment)) return vis::op::ModelAlignmentState{};
             return invoke_on_viewer([] {
@@ -5050,6 +5051,7 @@ namespace lfs::python {
                                                   }); }, "Delete the selected matching point pair");
 
         m.def("apply_model_alignment", [] { return dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Apply) == vis::op::OperatorResult::FINISHED; }, "Apply the matching-point alignment and end the session");
+        m.def("toggle_auto_model_alignment", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::AutoAlign); }, "Find the model alignment from the shapes of both models and open the preview, or stop a running search");
         m.def("clear_model_alignment_points", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Clear); }, "Clear matching points while keeping them available to Undo");
         m.def("toggle_model_alignment_preview", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::TogglePreview); }, "Switch between picking matching points and previewing model alignment");
 
@@ -7137,9 +7139,19 @@ namespace lfs::python {
             return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
         };
         bridge.cleanup = []() {
-            auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
-            if (!observer.is_none())
-                observer.attr("shutdown")();
+            auto sys_modules = nb::module_::import_("sys").attr("modules");
+            const auto run_module_shutdown = [&](const char* module_name) {
+                try {
+                    auto mod = sys_modules.attr("get")(module_name);
+                    if (!mod.is_none() && nb::hasattr(mod, "shutdown"))
+                        mod.attr("shutdown")();
+                } catch (const std::exception& e) {
+                    LOG_WARN("Python cleanup shutdown failed for {}: {}", module_name, e.what());
+                }
+            };
+            run_module_shutdown("lfs_plugins.external_training");
+            run_module_shutdown("lfs_plugins.capture.controller");
+            run_module_shutdown("lfs_plugins.slam_panel");
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
             PyTickCallbackRegistry::instance().clear_all();

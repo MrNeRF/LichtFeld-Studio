@@ -50,6 +50,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <numbers>
@@ -524,7 +525,7 @@ TEST(NativeSlamOptimizer, MultiSensorUnitBaselineRigBARecoversTrueScale) {
     }
 }
 
-TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
+namespace {
     struct TempDirGuard {
         std::filesystem::path dir;
         ~TempDirGuard() {
@@ -533,6 +534,9 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
                 lfs::core::native_fs::remove_all(dir, ec);
         }
     };
+} // namespace
+
+TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     const auto base = lfs::core::native_fs::temp_directory_path() / "lfs_test_dual_img_seq_masks";
     TempDirGuard guard{base};
     {
@@ -5880,6 +5884,39 @@ TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras
         EXPECT_GE(res.overlap_edges[i - 1].combined_score, res.overlap_edges[i].combined_score);
 }
 
+TEST(SubmapMerge, CountsLostFramesAcrossChunksAndClearsPreviousLoss) {
+    using lfs::slam::engine::TrackingStatus;
+    SubmapTrackingCounts first;
+    first.record(TrackingStatus::Initializing);
+    first.record(TrackingStatus::Tracking);
+    first.record(TrackingStatus::Lost);
+    EXPECT_EQ(first.tracked, 1u);
+    EXPECT_EQ(first.lost, 1u);
+
+    SubmapTrackingCounts second;
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Tracking);
+    ParallelSubmapResult result;
+    result.merged_map = std::make_unique<lfs::slam::engine::SlamMap>();
+    result.addChunkCounts(3, first);
+    result.addChunkCounts(3, second);
+    Snapshot snap;
+    populateSnapshotFromMergedMap(result, snap);
+    EXPECT_EQ(snap.frames, 6u);
+    EXPECT_EQ(snap.lost_frames, 3u);
+
+    ParallelSubmapResult recovered;
+    SubmapTrackingCounts clean;
+    clean.record(TrackingStatus::Initializing);
+    clean.record(TrackingStatus::Tracking);
+    recovered.merged_map = std::move(result.merged_map);
+    recovered.addChunkCounts(2, clean);
+    populateSnapshotFromMergedMap(recovered, snap);
+    EXPECT_EQ(snap.frames, 2u);
+    EXPECT_EQ(snap.lost_frames, 0u);
+}
+
 TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     using lfs::slam::submapWorkers;
     lfs::io::CaptureRange range;
@@ -5895,6 +5932,209 @@ TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     range.excludeSpan(2.0, 3.0, 20.0);
     EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 0.0), 1);
     EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
+}
+
+static void checkTwoClipFrameCount(const size_t limit, const size_t expected, const bool expect_parallel,
+                                   const char* second_clip = "panorama-open-gop.mp4", const double fps = 1.0,
+                                   const double last_time = -1.0) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    // These small fixtures produce no usable map, exposing the transition back to ordered tracking.
+    const auto fixtures = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    Options opts;
+    opts.videos = {fixtures / "panorama-open-gop-12fps.mp4", fixtures / second_clip};
+    opts.video = opts.videos.front();
+    opts.auto_order_clips = false;
+    opts.target_fps = fps;
+    opts.decoder = "software";
+    opts.no_dense = true;
+    opts.operator_mask = false;
+    opts.maximum_frames = limit;
+    opts.parallel_submap_workers = 2;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0.0;
+
+    std::atomic<bool> parallel{false};
+    std::shared_ptr<const Snapshot> fallback;
+    Session session;
+    opts.on_update = [&] {
+        const auto update = session.snapshot();
+        if (update->parallel_submap_active)
+            parallel = true;
+        else if (parallel.exchange(false))
+            fallback = update;
+    };
+    session.start(opts);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto state = session.snapshot();
+    while (state->running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        state = session.snapshot();
+    }
+    session.stop();
+    ASSERT_FALSE(state->running) << "Timed out waiting for sequential fallback after 20 seconds";
+    ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+    ASSERT_EQ(bool(fallback), expect_parallel);
+    if (expect_parallel) {
+        EXPECT_EQ(fallback->phase, SlamPhase::Opening);
+        EXPECT_EQ(fallback->state, "Opening");
+        EXPECT_EQ(fallback->startup_progress, 0.0);
+        EXPECT_EQ(fallback->frames, 0u);
+        EXPECT_EQ(fallback->timestamp, 0.0);
+        EXPECT_EQ(fallback->image_width, 0);
+        EXPECT_EQ(fallback->fx, 0.0);
+        EXPECT_EQ(fallback->features, 0u);
+        EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
+        EXPECT_EQ(fallback->source_video_paths, opts.videos);
+        EXPECT_GT(fallback->map_version, 0u);
+    }
+    EXPECT_FALSE(state->parallel_submap_active);
+    EXPECT_EQ(state->frames, expected);
+    const auto timings = session.frameTimings();
+    ASSERT_EQ(timings.size(), expected);
+    for (size_t i = 0; i < timings.size(); ++i)
+        EXPECT_EQ(timings[i].frame, i + 1);
+    EXPECT_DOUBLE_EQ(state->timestamp, last_time >= 0.0 ? last_time : double(expected - 1));
+}
+
+TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
+    checkTwoClipFrameCount(0, 10, true);
+}
+
+TEST(SubmapMerge, FrameLimitSelectsOnePrefixAcrossClips) {
+    checkTwoClipFrameCount(7, 7, false);
+}
+
+TEST(SubmapMerge, FrameLimitCoveringBothClipsPreservesParallelTracking) {
+    checkTwoClipFrameCount(50, 10, true);
+}
+
+TEST(SubmapMerge, ExactFrameLimitPreservesParallelTracking) {
+    checkTwoClipFrameCount(10, 10, true);
+}
+
+TEST(SubmapMerge, UnderestimatedVariableFrameRateRetriesInRecordingOrder) {
+    // At 3.5 fps the first clip yields 15 samples. The VFR clip's average rate
+    // predicts one more, but timestamps 0 and 0.3 both qualify. Stop at 5s.
+    checkTwoClipFrameCount(16, 16, true, "panorama-vfr.mp4", 3.5, 5.0);
+}
+
+TEST(SubmapMerge, FrameBudgetCountsInteriorEndButStopsAtEof) {
+    const auto chunks = planOverlappingChunks("clip.mp4", 20.0, 2, 3.0);
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].estimatedSamples(600, 30), 346u);
+    EXPECT_EQ(chunks[1].estimatedSamples(600, 30), 345u);
+    const nlohmann::json clip = {{"duration_seconds", 125.0 / 30}, {"fps", 30.0}};
+    const auto timeline = resolveClipTimeline({{"clips", {clip, clip}}}, {"a.mp4", "b.mp4"}, 30.0, {});
+    ASSERT_EQ(timeline.size(), 2u);
+    for (const auto& entry : timeline)
+        EXPECT_EQ(VideoChunkPlan{}.estimatedSamples(entry.frame_count, 30), 125u);
+}
+
+TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    namespace fs = lfs::core::native_fs;
+    const auto root = fs::temp_directory_path() / ("slam_budget_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{root};
+    const auto input = root / "sequence";
+    fs::create_directories(input);
+    // Translate textured strips at different depths to give the tracker parallax.
+    constexpr int width = 640, height = 480, frames = 24;
+    std::mt19937 rng(42);
+    std::vector<uint8_t> texture(width * (height / 3));
+    for (auto& pixel : texture)
+        pixel = static_cast<uint8_t>(rng());
+    auto image = lfs::core::Tensor::empty_unpinned({height, width, 3}, lfs::core::DataType::UInt8);
+    for (int i = 0; i < frames; ++i) {
+        for (int y = 0; y < height; ++y) {
+            const int shift = i * (2 + y / 80);
+            for (int x = 0; x < width; ++x)
+                std::fill_n(image.ptr<uint8_t>() + (y * width + x) * 3, 3, texture[y / 3 * width + (x + shift) / 3]);
+        }
+        lfs::core::save_image_u8(input / std::format("{:03}.jpg", i), image, 95);
+    }
+    Options opts;
+    opts.video = input;
+    opts.target_fps = 30;
+    opts.no_dense = true;
+    opts.save_camera_images = true;
+    opts.operator_mask = false;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0;
+    opts.camera_image_directory = root / "accepted";
+    opts.maximum_frames = 2 * frames;
+    const std::vector<VideoChunkPlan> chunks = {{.path = input}, {.chunk_index = 1, .clip_index = 1, .path = input, .global_offset_s = frames / 30.0}};
+    const auto accepted = runParallelSubmapTracking(chunks, opts, 2);
+    ASSERT_TRUE(accepted.merged_map);
+    ASSERT_GT(accepted.merged_map->numKeyframes(), 0u);
+    ASSERT_EQ(accepted.total_frames_processed, opts.maximum_frames);
+    ASSERT_FALSE(accepted.keyframe_image_paths.empty());
+    for (const auto& [id, path] : accepted.keyframe_image_paths)
+        EXPECT_GT(fs::file_size(path), 0u);
+
+    opts.camera_image_directory = root / "existing";
+    fs::create_directories(opts.camera_image_directory);
+    const auto sentinel = opts.camera_image_directory / accepted.keyframe_image_paths.begin()->second.filename();
+    std::ofstream(fs::native_path(sentinel)) << "original";
+    const auto checkDiscarded = [&] {
+        std::string contents;
+        std::ifstream(fs::native_path(sentinel)) >> contents;
+        EXPECT_EQ(contents, "original");
+        for (const auto& entry : fs::directory_iterator(opts.camera_image_directory))
+            EXPECT_EQ(entry.path().filename(), sentinel.filename());
+    };
+    // A short duration estimate admits both chunks, but the last sample exceeds the budget.
+    --opts.maximum_frames;
+    ASSERT_LE(2 * chunks.front().estimatedSamples(frames - 1, opts.target_fps), opts.maximum_frames);
+    const auto overflow = runParallelSubmapTracking(chunks, opts, 2);
+    EXPECT_EQ(overflow.total_frames_processed, opts.maximum_frames);
+    EXPECT_TRUE(!overflow.merged_map || overflow.merged_map->numKeyframes() == 0);
+    EXPECT_TRUE(overflow.keyframe_image_paths.empty());
+    checkDiscarded();
+
+    for (bool cancel : {false, true}) {
+        std::stop_source stop;
+        bool wrote_image = false;
+        const auto run = [&] {
+            return runParallelSubmapTracking(chunks, opts, 1, stop.get_token(), [&](size_t, size_t, const std::string&) {
+                for (const auto& entry : fs::recursive_directory_iterator(opts.camera_image_directory))
+                    if (entry.path().extension() == ".jpg" && entry.path().parent_path().filename() != opts.camera_image_directory.filename())
+                        wrote_image = true;
+                if (!cancel)
+                    throw std::runtime_error("worker callback failed");
+                stop.request_stop();
+            });
+        };
+        if (cancel) {
+            EXPECT_TRUE(run().keyframe_image_paths.empty());
+        } else {
+            EXPECT_THROW((void)run(), std::runtime_error);
+        }
+        EXPECT_TRUE(wrote_image);
+        checkDiscarded();
+    }
+    // The first chunk has written images when the second starts. A callback that
+    // also throws while reporting failure must not mask the original exception.
+    ParallelSubmapLiveCallbacks live;
+    live.preview_enabled = false;
+    bool reported_failure = false;
+    live.on_status = [](const auto& statuses, auto&&...) {
+        if (statuses.at(1).state == SubmapWorkerState::Tracking)
+            throw std::runtime_error("tracking callback failed");
+        if (statuses.at(1).state == SubmapWorkerState::Failed)
+            throw std::logic_error("failure callback failed");
+    };
+    live.on_merge_report = [&](const SubmapMergeReport& report) {
+        reported_failure = report.submaps_failed == 1;
+        throw std::logic_error("report callback failed");
+    };
+    EXPECT_THROW((void)runParallelSubmapTracking(chunks, opts, 1, {}, {}, nullptr, &live), std::runtime_error);
+    EXPECT_TRUE(reported_failure);
+    checkDiscarded();
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
@@ -6102,8 +6342,19 @@ TEST(SubmapMerge, MergeSubmapsRecoversSim3AndFusesLandmarksWithGlobalBA) {
     par.merged_camera = merged_cam;
     par.merge_report = report;
     par.total_frames_processed = poses_a.size() + poses_b.size();
+    // A stop after keyframes were merged skips GPS refinement but retains the
+    // images of the map that Session publishes.
+    std::vector<ParallelSubmapResult::ImagePaths> images(1);
+    const auto first = par.merged_map->getKeyframe(par.merged_map->keyframe_order.front());
+    ASSERT_TRUE(first);
+    images.front()[first->frame_id] = "retained.jpg";
+    std::stop_source late_stop;
+    late_stop.request_stop();
+    par.finishMerge(images, late_stop.get_token());
     Snapshot snap;
     populateSnapshotFromMergedMap(par, snap);
+    ASSERT_FALSE(snap.cameras.empty());
+    EXPECT_EQ(snap.cameras.front().image_path, "retained.jpg");
     EXPECT_EQ(snap.keyframes, poses_a.size() + poses_b.size());
     EXPECT_GE(snap.map_points, 60u);
     EXPECT_TRUE(snap.points.is_valid());
@@ -18566,4 +18817,510 @@ TEST(SlamVideoExtract, WorkerPlanCapsConcurrentDecodersAndSpreadsLargeClipSets) 
     EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 88, 11), 55u);
     EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 1), 0u);
     EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 1), 0u);
+}
+
+TEST(SubmapMerge, SummarizeMergedBaBudgetExhaustedOnlyWarnsWhenRefinementCutShort) {
+    using lfs::slam::MergedBaPassOutcome;
+    using lfs::slam::summarizeMergedBaBudgetExhausted;
+
+    const MergedBaPassOutcome not_run{};
+    const MergedBaPassOutcome converged{.ran = true, .budget_exhausted = false, .skipped_for_budget = false};
+    const MergedBaPassOutcome exhausted{.ran = true, .budget_exhausted = true, .skipped_for_budget = false};
+    const MergedBaPassOutcome skipped{.ran = false, .budget_exhausted = false, .skipped_for_budget = true};
+
+    // Pass 1 hits its 35% sub-budget slice, but Passes 2 & 3 (or Pass 2 alone) converge cleanly:
+    // must NOT raise a false-positive time-limit warning.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, converged, false, false));
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, not_run, false, false));
+
+    // Pass 1 hits its slice and no later BA pass runs: refinement WAS left incomplete.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, not_run, not_run, false, false));
+
+    // Pass 2 hits its budget and Pass 3 does not run, or Pass 3 itself hits budget: warn.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, exhausted, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, exhausted, false, false));
+
+    // Any required enrichment or follow-up BA/retry skipped because budget ran out: warn,
+    // even if earlier passes finished within their slices or never ran (e.g. 0.30 s total budget
+    // where Pass 1 and Pass 2 slices both fall below the 0.2 s solver minimum).
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, not_run, true, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, skipped, converged, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, skipped, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(not_run, skipped, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(skipped, skipped, not_run, false, false));
+
+    // Disabled / zero-budget runs (nothing ran, nothing skipped for budget): do not warn.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(not_run, not_run, not_run, false, false));
+
+    // User cancellation never reports a time-limit warning even if a pass flagged exhaustion.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, skipped, not_run, true, true));
+}
+
+TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(424242);
+    std::uniform_real_distribution<double> ux(-3.2, 5.2);
+    std::uniform_real_distribution<double> uy(-2.0, 2.0);
+    std::uniform_real_distribution<double> uz(4.5, 9.5);
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(120);
+    for (size_t i = 0; i < 120; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 998877);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 9; ++k) {
+        const double x = double(k) * 0.45;
+        const double yaw = -0.05 * double(k - 4);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.1 * std::sin(double(k)), 0.0);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    const std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.45;
+    S_sub1_from_world.R = Eigen::AngleAxisd(
+                              22.0 * std::numbers::pi / 180.0,
+                              Eigen::Vector3d(0.3, 0.8, -0.4).normalized())
+                              .toRotationMatrix();
+    S_sub1_from_world.t = Eigen::Vector3d(1.8, -0.9, 2.3);
+
+    auto run_with_budget = [&](const double budget_s) {
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.15, 101));
+        submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1_from_world, 0.15, 202));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = cam;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = false;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = budget_s;
+        return mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    };
+
+    // Positive enabled budgets <= 0.25 s and 0.30 s: Pass 1 and Pass 2 slices fall below the
+    // 0.2 s solver minimum (or enrichment <= 0.25 s threshold) and are skipped for budget ->
+    // must report ba_budget_exhausted = true.
+    for (const double tiny_budget : {0.20, 0.25, 0.30}) {
+        const auto rep_tiny = run_with_budget(tiny_budget);
+        EXPECT_EQ(rep_tiny.submaps_merged, 2u) << "budget=" << tiny_budget;
+        EXPECT_TRUE(rep_tiny.ba_budget_exhausted) << "budget=" << tiny_budget;
+    }
+
+    // 0.0 s disabled budget: BA is intentionally off -> must NOT report ba_budget_exhausted.
+    const auto rep_disabled = run_with_budget(0.0);
+    EXPECT_EQ(rep_disabled.submaps_merged, 2u);
+    EXPECT_FALSE(rep_disabled.ba_applied);
+    EXPECT_FALSE(rep_disabled.ba_budget_exhausted);
+}
+
+TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {
+    auto encodeVarint = [](std::string& out, uint64_t v) {
+        while (v >= 0x80u) {
+            out.push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+            v >>= 7;
+        }
+        out.push_back(static_cast<char>(v));
+    };
+    auto appendTag = [&](std::string& out, unsigned num, unsigned wire) {
+        encodeVarint(out, (uint64_t(num) << 3) | uint64_t(wire));
+    };
+    auto appendVarintField = [&](std::string& out, unsigned num, uint64_t v) {
+        appendTag(out, num, 0);
+        encodeVarint(out, v);
+    };
+    auto appendFloatField = [&](std::string& out, unsigned num, float v) {
+        appendTag(out, num, 5);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendDoubleField = [&](std::string& out, unsigned num, double v) {
+        appendTag(out, num, 1);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendBytesField = [&](std::string& out, unsigned num, const std::string& bytes) {
+        appendTag(out, num, 2);
+        encodeVarint(out, bytes.size());
+        out.append(bytes);
+    };
+    auto makeQuatMsg = [&](float w, float x, float y, float z, bool omit_zeros) {
+        std::string m;
+        if (!omit_zeros || w != 0.0f)
+            appendFloatField(m, 1, w);
+        if (!omit_zeros || x != 0.0f)
+            appendFloatField(m, 2, x);
+        if (!omit_zeros || y != 0.0f)
+            appendFloatField(m, 3, y);
+        if (!omit_zeros || z != 0.0f)
+            appendFloatField(m, 4, z);
+        return m;
+    };
+    auto makeDewarpProfile = [&](bool oq102_zero_tan, float fx, float cx) {
+        std::string dp;
+        appendFloatField(dp, 1, fx);
+        appendFloatField(dp, 2, fx);
+        appendFloatField(dp, 3, cx);
+        appendFloatField(dp, 4, cx);
+        appendFloatField(dp, 5, 0.06f);
+        appendFloatField(dp, 6, -0.01f);
+        appendFloatField(dp, 7, 0.005f);
+        appendFloatField(dp, 8, -0.004f);
+        appendFloatField(dp, 15, 0.0007f);
+        appendFloatField(dp, 10, 3840.0f);
+        appendFloatField(dp, 11, 3840.0f);
+        appendFloatField(dp, 24, 8.0f);
+        appendFloatField(dp, 20, -0.0004f);
+        appendFloatField(dp, 20, 0.0003f);
+        if (oq102_zero_tan) {
+            appendFloatField(dp, 27, 0.0f);
+            appendFloatField(dp, 27, 0.0f);
+        } else {
+            appendFloatField(dp, 27, -0.0004f);
+            appendFloatField(dp, 27, 0.0003f);
+        }
+        // Identity quaternion with proto3 omitted zeros must still parse as present.
+        appendBytesField(dp, 28, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, /*omit_zeros=*/true));
+        return dp;
+    };
+    auto makeGpsMsg = [&](double lat_deg, double lon_deg, double alt_m) {
+        std::string ll;
+        appendDoubleField(ll, 2, lat_deg);
+        appendDoubleField(ll, 3, lon_deg);
+        std::string g;
+        appendBytesField(g, 1, ll);
+        appendVarintField(g, 2, static_cast<uint64_t>(std::llround(alt_m * 1000.0)));
+        return g;
+    };
+
+    // 1. Synthetic Osmo 360 v1 (dvtm_oq101.proto): 1000 Hz frame.3.2.1 attitude + 50 Hz cam.10 accel + GPS.
+    constexpr double kOmegaZ = 0.6; // rad/s around IMU +Z
+    constexpr double kLat0 = 35.0116;
+    constexpr double kLon0 = 135.7681;
+    std::vector<std::string> oq101_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_pkts;
+    for (int f = 0; f < 10; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(false, 1042.0f, 1918.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(false, 1048.0f, 1918.0f));
+            std::string st;
+            appendBytesField(st, 6, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f); // Upright in DJI NED IMU frame -> -1g on Z
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0001 * double(f), kLon0, 50.0 + double(f)));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_raw.size(); ++i)
+        oq101_pkts.push_back({double(i) * 0.02, oq101_raw[i]});
+
+    const auto parsed_v1 = osmo::parse(oq101_raw.front(), 3);
+    EXPECT_EQ(parsed_v1.schema, "dvtm_oq101.proto");
+    EXPECT_EQ(parsed_v1.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v1.dewarp_profiles[0].cam_extri_q.present);
+
+    const auto tel_v1 = osmo::parse_telemetry_packets(oq101_pkts, 3);
+    ASSERT_TRUE(tel_v1.has_value());
+    EXPECT_TRUE(tel_v1->has_attitude_imu);
+    EXPECT_FALSE(tel_v1->has_raw_imu);
+    ASSERT_GE(tel_v1->imu.size(), 180u);
+    EXPECT_NEAR(tel_v1->imu[50].gyro_radps[2], kOmegaZ, 0.01);
+    EXPECT_NEAR(tel_v1->imu[50].accel_mps2[2], -9.80665, 1e-3);
+    ASSERT_EQ(tel_v1->gps.size(), 10u);
+
+    // OQ101 alternating-drop regression: when every second 20 ms packet is missing (40 ms spans),
+    // the attitude fallback must honor the clip header's nominal 1000 Hz rate, avoid stretching
+    // within-batch dt to 2 ms, and avoid finite-differencing across dropped-packet gaps.
+    std::vector<std::string> oq101_alt_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_alt_pkts;
+    for (int f = 0; f < 20; f += 2) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_alt_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_alt_raw.size(); ++i)
+        oq101_alt_pkts.push_back({double(i * 2) * 0.02, oq101_alt_raw[i]});
+    const auto tel_v1_alt = osmo::parse_telemetry_packets(oq101_alt_pkts, 3);
+    ASSERT_TRUE(tel_v1_alt.has_value());
+    EXPECT_TRUE(tel_v1_alt->has_attitude_imu);
+    EXPECT_NEAR(tel_v1_alt->imu_rate_hz, 1000.0, 1.0);
+    EXPECT_EQ(tel_v1_alt->imu.size(), 190u); // 10 packets x 19 within-batch diffs, 0 cross-gap diffs
+    for (const auto& s : tel_v1_alt->imu) {
+        EXPECT_NEAR(s.gyro_radps[2], kOmegaZ, 0.02);
+    }
+
+    // 2. Synthetic Osmo 360 II (dvtm_OQ102.proto): dewarp in stream.5, p!=0 & tangent_coeff==0, raw 1000 Hz frame.3.5 IMU.
+    std::vector<std::string> oq102_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq102_pkts;
+    for (int f = 0; f < 6; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_OQ102.proto");
+            appendBytesField(head, 10, "Osmo 360 II");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 8, imu_hz);
+            std::string fps_m;
+            appendFloatField(fps_m, 1, 29.97f);
+            appendBytesField(clip, 9, fps_m);
+            std::string dim_m;
+            appendVarintField(dim_m, 1, 3840);
+            appendVarintField(dim_m, 2, 3840);
+            appendBytesField(clip, 12, dim_m);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(true, 1055.8f, 1917.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(true, 1056.1f, 1921.4f));
+            std::string st;
+            appendBytesField(st, 5, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        std::string cam;
+        appendBytesField(cam, 22, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        appendBytesField(cam, 23, acc_msg);
+
+        std::string raw_imu;
+        appendVarintField(raw_imu, 1, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 2, -0.20f);
+            appendFloatField(s, 3, 0.30f);
+            appendFloatField(s, 4, 0.0f);
+            appendFloatField(s, 5, 0.0f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        std::string sensor;
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0002 * double(f), kLon0 + 0.0001 * double(f), 55.0));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq102_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq102_raw.size(); ++i)
+        oq102_pkts.push_back({double(i) * 0.033, oq102_raw[i]});
+
+    const auto parsed_v2 = osmo::parse(oq102_raw.front(), 3);
+    EXPECT_EQ(parsed_v2.schema, "dvtm_OQ102.proto");
+    EXPECT_EQ(parsed_v2.product, "Osmo 360 II");
+    EXPECT_EQ(parsed_v2.imu_sampling_rate_hz, 1000u);
+    EXPECT_EQ(parsed_v2.sensor_width, 3840u);
+    ASSERT_EQ(parsed_v2.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v2.dewarp_profiles[0].cam_extri_q.present);
+
+    RecordingMetadata meta_v2;
+    meta_v2.dji_osmo.push_back(parsed_v2);
+    const auto profiles_v2 = recordingLensProfiles(meta_v2);
+    ASSERT_EQ(profiles_v2.size(), 2u);
+    EXPECT_TRUE(profiles_v2[0].supported);
+    EXPECT_TRUE(profiles_v2[1].supported);
+    EXPECT_NEAR(profiles_v2[0].calibration.theta_tangential[0], -0.0004, 1e-6);
+
+    const auto tel_v2 = osmo::parse_telemetry_packets(oq102_pkts, 3);
+    ASSERT_TRUE(tel_v2.has_value());
+    EXPECT_TRUE(tel_v2->has_raw_imu);
+    ASSERT_EQ(tel_v2->imu.size(), 198u);
+    // Forward batch timestamping: frame.3.5.1 is sample 0 of each 33 ms batch (not end of batch).
+    EXPECT_NEAR(tel_v2->imu.front().time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[1].time_s, 0.001, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2->imu.back().time_s, 5.0 * 0.033 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2->imu[50].gyro_radps[0], 0.10, 1e-4);
+    EXPECT_NEAR(tel_v2->imu[50].accel_mps2[2], -9.80665, 1e-3);
+
+    // Dropped batch gap preservation: removing packet 2 (66 ms gap) must keep nominal 1 ms sample dt
+    // in packet 1 instead of stretching its 33 samples across 66 ms.
+    std::vector<osmo::OsmoTelemetryPacket> gapped_pkts;
+    for (size_t i = 0; i < oq102_pkts.size(); ++i) {
+        if (i != 2)
+            gapped_pkts.push_back(oq102_pkts[i]);
+    }
+    const auto tel_v2_gapped = osmo::parse_telemetry_packets(gapped_pkts, 3);
+    ASSERT_TRUE(tel_v2_gapped.has_value());
+    ASSERT_EQ(tel_v2_gapped->imu.size(), 165u);
+    EXPECT_NEAR(tel_v2_gapped->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2_gapped->imu[65].time_s, 0.033 + 0.032, 1e-5); // preserves 33 ms gap before 0.099
+    // Repeated dropped batches (100% of inter-batch spans are 66 ms = 2 ms/sample)
+    // must still honor the clip header's nominal 1000 Hz imu_sampling_rate_hz and preserve gaps.
+    std::string pkt6;
+    {
+        std::string fh, raw_imu, sensor, frame;
+        appendVarintField(fh, 1, 7u);
+        appendVarintField(fh, 2, 2'000'000ULL + 6ULL * 33'000ULL);
+        appendVarintField(raw_imu, 1, 2'000'000ULL + 6ULL * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt6, 3, frame);
+    }
+    const std::vector<osmo::OsmoTelemetryPacket> repeated_gap_pkts = {
+        oq102_pkts[0],
+        oq102_pkts[2],
+        oq102_pkts[4],
+        {6.0 * 0.033, pkt6}};
+    const auto tel_v2_rep = osmo::parse_telemetry_packets(repeated_gap_pkts, 3);
+    ASSERT_TRUE(tel_v2_rep.has_value());
+    ASSERT_EQ(tel_v2_rep->imu.size(), 132u);
+    EXPECT_NEAR(tel_v2_rep->imu[0].time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[32].time_s, 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[33].time_s, 0.066, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[65].time_s, 0.066 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[66].time_s, 0.132, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[98].time_s, 0.132 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[99].time_s, 0.198, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[131].time_s, 0.198 + 0.032, 1e-5);
+
+    // 3. CaptureMotion builds calibrated IMU (with exact master vs slave R_cam0_imu) and shared-origin GPS.
+    RecordingMetadata meta_v1;
+    meta_v1.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v1);
+    meta_v2.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v2);
+
+    rig::RigFrontendOptions slave_rig;
+    slave_rig.cameras[0].provenance = "clip.osv#CAM3.native_refine_slave";
+    CaptureMotion cm_slave(/*enabled=*/true, &meta_v1, &slave_rig);
+    const auto fm_slave = cm_slave.frame(0.10);
+    ASSERT_NE(fm_slave.source, nullptr);
+    EXPECT_TRUE(fm_slave.source->has_calibrated_accel);
+    EXPECT_TRUE(cm_slave.hasGpsTrack());
+    ASSERT_TRUE(fm_slave.position_enu.has_value());
+    EXPECT_GT(fm_slave.position_enu->y(), 40.0); // Moved north
+    // Slave lens: +X_cam = -Y_imu, +Y_cam = +Z_imu, +Z_cam = -X_imu.
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(0, 1), -1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(2, 0), -1.0, 1e-9);
+    const auto up_slave = cm_slave.imageUp(0.15);
+    ASSERT_TRUE(up_slave.has_value());
+    EXPECT_NEAR(up_slave->y(), -1.0, 0.05); // Upright specific force maps to -Y_cam (image up)
+
+    // Multi-clip reset onto Osmo 360 II with slave cam0 (stream 0) preserves clip-0 GPS origin
+    // and applies Osmo 360 II's 180-deg-yawed IMU mounting (+X_cam = +Y_imu, +Y_cam = +Z_imu, +Z_cam = +X_imu).
+    rig::RigFrontendOptions oq102_slave_rig;
+    oq102_slave_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_slave";
+    cm_slave.resetForClip(10.0, &meta_v2, &oq102_slave_rig);
+    const auto fm_oq102 = cm_slave.frame(10.10);
+    ASSERT_NE(fm_oq102.source, nullptr);
+    EXPECT_TRUE(fm_oq102.source->has_calibrated_accel);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(2, 0), 1.0, 1e-9);
+    ASSERT_TRUE(fm_oq102.position_enu.has_value());
+    EXPECT_GT(fm_oq102.position_enu->x(), 10.0); // Moved east relative to shared Clip 0 origin
+
+    // Master-labeled cam0 on Osmo 360 II must KEEP stream 0's physical (+Y_imu, +Z_imu, +X_imu) mounting
+    // regardless of rig self-calibration's master/slave profile assignment.
+    rig::RigFrontendOptions oq102_master_rig;
+    oq102_master_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_master";
+    cm_slave.resetForClip(20.0, &meta_v2, &oq102_master_rig);
+    const auto fm_oq102_m = cm_slave.frame(20.10);
+    ASSERT_NE(fm_oq102_m.source, nullptr);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(2, 0), 1.0, 1e-9);
 }

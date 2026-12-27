@@ -125,14 +125,18 @@ namespace lfs::slam::lidar {
         static constexpr uint32_t kUnemitted = UINT32_MAX;
         static constexpr uint64_t kEmptyKey = UINT64_MAX;
         static constexpr size_t kMaxSparsePoints = 4096;
+        static constexpr size_t kMaxIncrementalSparsePoints = 256;
 
         void emitVoxel(LiveVoxel& v);
         void coarsen();
         void pruneTentative();
-        void uploadRange(size_t dst_offset, const float* pts, const float* cols, const float* nrms, size_t count);
-        void growStorage(size_t min_capacity, size_t keep_count);
+        [[nodiscard]] bool uploadRange(size_t dst_offset, const float* pts, const float* cols, const float* nrms,
+                                       size_t count);
+        [[nodiscard]] bool growStorage(size_t min_capacity, size_t keep_count);
         void attachNativeSnapshot(Snapshot& state, size_t count) const;
-        void writeSparseSnapshot(Snapshot& state, const float* pts, const float* cols, size_t n);
+        void rebuildSparseReservoir(const float* pts, const float* cols, size_t n);
+        void appendSparseReservoir(const float* pts, const float* cols, size_t n);
+        void publishSparseReservoir(Snapshot& state);
 
         double voxel_size_ = 0.08;
         double inv_voxel_ = 12.5;
@@ -147,6 +151,10 @@ namespace lfs::slam::lidar {
         std::vector<float> pending_pts_;
         std::vector<float> pending_cols_;
         std::vector<float> pending_nrms_;
+        std::vector<float> sparse_pts_;
+        std::vector<float> sparse_cols_;
+        std::vector<float> recent_obs_pts_;
+        std::vector<float> recent_obs_cols_;
 
         core::Tensor pts_storage_;
         core::Tensor cols_storage_;

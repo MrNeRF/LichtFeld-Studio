@@ -7,6 +7,7 @@
 #include "core/error_bus.hpp"
 #include "core/error_codes.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/progress.hpp"
 #include "core/source_site.hpp"
 #include "io/loader.hpp"
 #include "python/python_runtime.hpp"
@@ -219,6 +220,14 @@ namespace lfs::python {
                 raise_typed_python_error(lfs::make_error({
                     .code = lfs::ErrorCode::Cancelled,
                     .domain = lfs::ErrorDomain::IO,
+                    .severity = lfs::Severity::Error,
+                    .user_message = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            } catch (const lfs::core::OperationCancelled& e) {
+                raise_typed_python_error(lfs::make_error({
+                    .code = lfs::ErrorCode::Cancelled,
+                    .domain = lfs::ErrorDomain::Core,
                     .severity = lfs::Severity::Error,
                     .user_message = e.what(),
                     .detection = LFS_SOURCE_SITE_CURRENT(),

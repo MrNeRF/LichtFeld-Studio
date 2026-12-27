@@ -7,6 +7,7 @@ struct GridUniform {
     vec4 view_position_plane;
     vec4 opacity_ortho;
     vec4 pivot_radius;
+    vec4 camera_forward;
     vec4 ray_origin;
     vec4 ray_origin_x;
     vec4 ray_origin_y;
@@ -17,8 +18,13 @@ struct GridUniform {
 layout(std430, set = 0, binding = 0) readonly buffer GridUniforms {
     GridUniform grids[];
 } grid_buffer;
+layout(set = 1, binding = 0) uniform sampler2D u_scene_depth;
 layout(push_constant) uniform GridPush {
-    int grid_index;
+    ivec4 index_pad;
+    vec4 viewport_rect;
+    vec4 depth_params;
+    vec4 uv_region;
+    vec4 ndc_to_view_coeffs;
 } push;
 
 const vec4 planes[3] = vec4[3](
@@ -94,13 +100,20 @@ vec4 over(vec4 src, vec4 dst) {
 }
 
 float calcDepth(vec3 p) {
-    GridUniform u = grid_buffer.grids[push.grid_index];
+    GridUniform u = grid_buffer.grids[push.index_pad.x];
     vec4 v = u.view_projection * vec4(p, 1.0);
     return v.z / v.w;
 }
 
+bool validSceneViewDepth(float d, bool orthographic) {
+    if (isnan(d) || isinf(d) || d >= 1.0e9) {
+        return false;
+    }
+    return orthographic ? d > -1.0e9 : d > 0.0;
+}
+
 void main() {
-    GridUniform u = grid_buffer.grids[push.grid_index];
+    GridUniform u = grid_buffer.grids[push.index_pad.x];
     int plane = clamp(int(u.view_position_plane.w), 0, 2);
     bool orthographic = u.opacity_ortho.y > 0.5;
     vec3 p = rayOrigin;
@@ -158,6 +171,43 @@ void main() {
     float depth = calcDepth(worldPos);
     if (depth < 0.0 || depth > 1.0) {
         discard;
+    }
+    // Depth-test against Gaussian splat / point-cloud depth even when no opaque meshes
+    // populate the hardware depth attachment. Hardware depth testing remains active for meshes.
+    if (push.depth_params.x > 0.5) {
+        vec2 vp = max(push.viewport_rect.zw, vec2(1.0));
+        vec2 uv = (gl_FragCoord.xy - push.viewport_rect.xy) / vp;
+        if (push.depth_params.y > 0.5) {
+            uv.y = 1.0 - uv.y;
+        }
+        uv = min(max(uv, vec2(0.0)) * push.uv_region.xy, push.uv_region.zw);
+        float sceneDepth = texture(u_scene_depth, uv).r;
+        bool depthIsNdc = push.depth_params.z > 0.5;
+        bool depthOrtho = push.depth_params.w > 0.5;
+        bool hasNdcToView = abs(push.ndc_to_view_coeffs.z) + abs(push.ndc_to_view_coeffs.w) > 0.0;
+        if (depthIsNdc && !hasNdcToView) {
+            if (!isnan(sceneDepth) && !isinf(sceneDepth) &&
+                sceneDepth >= 0.0 && sceneDepth < 1.0 &&
+                depth >= sceneDepth) {
+                discard;
+            }
+        } else {
+            if (hasNdcToView) {
+                if (isnan(sceneDepth) || isinf(sceneDepth) || sceneDepth < 0.0 || sceneDepth >= 1.0) {
+                    sceneDepth = 1.0e9;
+                } else {
+                    vec4 c = push.ndc_to_view_coeffs;
+                    float denom = c.x - sceneDepth * c.z;
+                    sceneDepth = abs(denom) > 1e-12 ? (c.y - sceneDepth * c.w) / denom : 1.0e9;
+                }
+            }
+            // rayOrigin lies on the eye plane (cam_pos in perspective, perpendicular offset in ortho),
+            // so t * dot(v, camera_forward) matches view-space depth without far-origin cancellation.
+            float gridViewDepth = t * dot(v, u.camera_forward.xyz);
+            if (validSceneViewDepth(sceneDepth, depthOrtho) && gridViewDepth >= sceneDepth) {
+                discard;
+            }
+        }
     }
     FragColor = color;
     gl_FragDepth = depth;

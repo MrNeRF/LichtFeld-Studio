@@ -188,6 +188,14 @@ def test_hardcoded_ui_audit_detects_common_bypasses():
         assert {"Cancel", "Export"} <= rml_texts
 
 
+def test_capture_tab_label_is_localized():
+    source = (ROOT / "src" / "python" / "lfs_plugins" / "panels.py").read_text(encoding="utf-8")
+    spec = source.split('"capture_rail": _PanelSpec(', 1)[1].split("),", 1)[0]
+    assert '"capture.panel_title", "MAIN_PANEL_TAB"' in spec
+    for path in sorted(LOCALES.glob("*.json")):
+        assert _load(path.stem)["capture"]["panel_title"].strip(), path.name
+
+
 def test_formatted_counts_group_their_digits():
     spec = importlib.util.spec_from_file_location(
         "localization_helpers", ROOT / "src" / "python" / "lfs_plugins" / "localization.py"
@@ -217,6 +225,8 @@ def test_counted_messages_use_supported_plural_forms():
     assert helpers.plural_form("pl", 5) == "other"
     assert helpers.plural_form("pl", 22) == "few"
     assert helpers.plural_form("pl", 12) == "other"
+    assert helpers.plural_form("tr", 1) == "one"
+    assert helpers.plural_form("tr", 2) == "other"
 
     keys = dict(_flatten(_load("en")))
     for key in (

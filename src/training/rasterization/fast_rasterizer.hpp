@@ -61,6 +61,7 @@ namespace lfs::training {
 
         const float* w2c_ptr = nullptr;
         const float* cam_position_ptr = nullptr;
+        int camera_uid = -1;
 
         // Forward context (contains buffer pointers, frame_id, etc.)
         fast_lfs::rasterization::ForwardContext forward_ctx = {};
@@ -133,6 +134,7 @@ namespace lfs::training {
             canonical = std::move(other.canonical);
             w2c_ptr = std::exchange(other.w2c_ptr, nullptr);
             cam_position_ptr = std::exchange(other.cam_position_ptr, nullptr);
+            camera_uid = std::exchange(other.camera_uid, -1);
             forward_ctx = std::exchange(other.forward_ctx, {});
             active_sh_bases = std::exchange(other.active_sh_bases, 0);
             width = std::exchange(other.width, 0);
@@ -191,6 +193,7 @@ namespace lfs::training {
         int sky_render_alpha_w = 0;
         int sky_render_alpha_h = 0;
         float depth_coherence_reg_weight = 0.0f;
+        float foreground_spill_reg_weight = 0.0f;
         const float* lidar_depth_map = nullptr;
         const uint8_t* lidar_los_block_mask = nullptr;
         float lidar_los_weight = 0.0f;

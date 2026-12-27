@@ -19,6 +19,7 @@
 #include "lfs/training/lazy_adam.cuh"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -377,6 +378,66 @@ namespace lfs::training {
         ray_depth_far_limit_ = far_limit;
     }
 
+    void AdamOptimizer::set_ray_depth_guard(const bool symmetric_observability,
+                                            const mrnf_strategy::CameraClearanceParams& clearance) noexcept {
+        ray_depth_symmetric_ = symmetric_observability;
+        ray_depth_clearance_ = clearance;
+    }
+
+    void AdamOptimizer::set_signed_evidence(lfs::core::Tensor state) {
+        if (!state.is_valid() || state.numel() == 0) {
+            signed_evidence_state_ = {};
+            return;
+        }
+        if (signed_evidence_state_.is_valid() &&
+            state.device() == lfs::core::Device::CUDA &&
+            state.dtype() == lfs::core::DataType::Float32 &&
+            state.ndim() == 2 &&
+            state.is_contiguous() &&
+            state.data_ptr() == signed_evidence_state_.data_ptr() &&
+            state.shape() == signed_evidence_state_.shape()) {
+            return;
+        }
+        LFS_ASSERT_MSG(state.device() == lfs::core::Device::CUDA &&
+                           state.dtype() == lfs::core::DataType::Float32 && state.ndim() == 2 &&
+                           state.shape()[1] == static_cast<size_t>(signed_evidence::kStateStride) &&
+                           state.is_contiguous(),
+                       "AdamOptimizer signed-evidence state must be contiguous CUDA float32 [N, kStateStride]");
+        signed_evidence_state_ = std::move(state);
+    }
+
+    void AdamOptimizer::set_signed_evidence_observer_buckets(std::vector<std::pair<int, int>> uid_buckets) {
+        std::sort(uid_buckets.begin(), uid_buckets.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        uid_buckets.erase(
+            std::unique(uid_buckets.begin(), uid_buckets.end(),
+                        [](const auto& a, const auto& b) { return a.first == b.first; }),
+            uid_buckets.end());
+        signed_evidence_observer_buckets_ = std::move(uid_buckets);
+    }
+
+    int AdamOptimizer::signed_evidence_observer_bucket(const int camera_uid) const noexcept {
+        if (camera_uid < 0 || signed_evidence_observer_buckets_.empty())
+            return -1;
+        const auto it = std::lower_bound(
+            signed_evidence_observer_buckets_.begin(), signed_evidence_observer_buckets_.end(),
+            camera_uid, [](const auto& entry, const int key) { return entry.first < key; });
+        if (it != signed_evidence_observer_buckets_.end() && it->first == camera_uid)
+            return it->second;
+        return -1;
+    }
+
+    void AdamOptimizer::rebind_transient_serv_state_noexcept(
+        lfs::core::Tensor ray_depth, const float ray_depth_lr,
+        const bool symmetric_observability, const mrnf_strategy::CameraClearanceParams& clearance,
+        lfs::core::Tensor signed_evidence) noexcept {
+        ray_depth_state_ = std::move(ray_depth);
+        ray_depth_lr_ = (ray_depth_state_.is_valid() && ray_depth_lr > 0.0f) ? ray_depth_lr : 0.0f;
+        ray_depth_symmetric_ = symmetric_observability;
+        ray_depth_clearance_ = clearance;
+        signed_evidence_state_ = std::move(signed_evidence);
+    }
+
     bool AdamOptimizer::ray_depth_bound() {
         if (!ray_depth_state_.is_valid())
             return false;
@@ -622,6 +683,8 @@ namespace lfs::training {
                     ray_depth.mean_step_far_mask_n = mean_step_far_mask_n_;
                     ray_depth.mean_step_median_extent = mean_step_median_extent_;
                 }
+                ray_depth.symmetric_observability = ray_depth_symmetric_;
+                ray_depth.camera_clearance = ray_depth_clearance_;
                 fast_lfs::optimizer::ray_depth_propose(ray_depth, batch_stream);
                 ray_depth_proposed = true;
             }
@@ -1781,6 +1844,17 @@ namespace lfs::training {
             fused.ray_depth_n = static_cast<int>(ray_depth_state_.shape()[0]);
             fused.ray_depth_lr = ray_depth_lr_;
             fused.ray_depth_mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
+            fused.ray_depth_symmetric = ray_depth_symmetric_;
+            fused.camera_clearance = ray_depth_clearance_;
+        }
+        if (signed_evidence_state_.is_valid() &&
+            signed_evidence_state_.ndim() == 2 &&
+            signed_evidence_state_.shape()[1] == static_cast<size_t>(signed_evidence::kStateStride) &&
+            signed_evidence_state_.shape()[0] == static_cast<size_t>(splat_data_.size()) &&
+            splat_data_.size() > 0) {
+            signed_evidence_state_.sync_to_stream(execution_stream);
+            fused.signed_evidence = signed_evidence_state_.ptr<float>();
+            fused.signed_evidence_n = static_cast<int>(signed_evidence_state_.shape()[0]);
         }
 
         fused.enabled = fused.means.enabled || fused.sh0.enabled || fused.shN.enabled ||
@@ -2929,6 +3003,14 @@ namespace lfs::training {
         param_lr_set_ = loaded.param_lr_set_;
         states_ = std::move(loaded.states_);
         frozen_lr_scale_ = loaded.frozen_lr_scale_;
+        ray_depth_state_ = std::move(loaded.ray_depth_state_);
+        ray_depth_lr_ = loaded.ray_depth_lr_;
+        ray_depth_symmetric_ = loaded.ray_depth_symmetric_;
+        ray_depth_clearance_ = loaded.ray_depth_clearance_;
+        signed_evidence_state_ = std::move(loaded.signed_evidence_state_);
+        if (!loaded.signed_evidence_observer_buckets_.empty()) {
+            signed_evidence_observer_buckets_ = std::move(loaded.signed_evidence_observer_buckets_);
+        }
         lazy_last_step_ = {};
         geom_last_step_ = {};
         last_shn_committed_step_ = 0u;

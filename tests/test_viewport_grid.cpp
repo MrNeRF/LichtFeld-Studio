@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/tensor.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/render_constants.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -50,8 +52,10 @@ namespace {
 
         // Draws only the XZ grid, seen from `eye` looking at `target` while orbiting `pivot`.
         // A positive `ortho_scale` (pixels per world unit) switches to an orthographic view.
-        VulkanContext::WindowCapture render(const glm::vec3& eye, const glm::vec3& target, const glm::vec3& pivot,
-                                            const float ortho_scale = 0.0f, const float focal_mm = 35.0f) {
+        VulkanContext::WindowCapture renderWithDepth(
+            const glm::vec3& eye, const glm::vec3& target, const glm::vec3& pivot,
+            const lfs::vis::VulkanDepthBlitParams& depth_blit,
+            const float ortho_scale = 0.0f, const float focal_mm = 35.0f) {
             VulkanContext::Frame frame{};
             const VkClearValue clear{};
             EXPECT_TRUE(context->beginFrame(clear, frame)) << context->lastError();
@@ -73,11 +77,17 @@ namespace {
             params.viewport_size = glm::vec2(size);
             params.grid_enabled = true;
             params.grid_overlays = {grid};
+            params.depth_blit = depth_blit;
             pass->prepare(*context, params);
             pass->record(frame.command_buffer, frame.extent, params);
             auto capture = context->captureAndEndActiveFrameRgba();
             EXPECT_TRUE(capture.has_value()) << (capture ? "" : capture.error());
             return capture ? std::move(*capture) : VulkanContext::WindowCapture{};
+        }
+
+        VulkanContext::WindowCapture render(const glm::vec3& eye, const glm::vec3& target, const glm::vec3& pivot,
+                                            const float ortho_scale = 0.0f, const float focal_mm = 35.0f) {
+            return renderWithDepth(eye, target, pivot, lfs::vis::VulkanDepthBlitParams{}, ortho_scale, focal_mm);
         }
     };
 
@@ -199,5 +209,271 @@ namespace {
                 if (const auto* p = pixel(low, x, y); isRed(p, 0))
                     strongest_red = std::max(strongest_red, static_cast<int>(p[0]));
         EXPECT_GT(strongest_red, 180);
+    }
+
+    long boxEnergy(const VulkanContext::WindowCapture& image,
+                   const float x0, const float y0, const float x1, const float y1) {
+        long sum = 0;
+        const int ix0 = std::clamp(static_cast<int>(x0 * image.width), 0, image.width);
+        const int ix1 = std::clamp(static_cast<int>(x1 * image.width), 0, image.width);
+        const int iy0 = std::clamp(static_cast<int>(y0 * image.height), 0, image.height);
+        const int iy1 = std::clamp(static_cast<int>(y1 * image.height), 0, image.height);
+        for (int y = iy0; y < iy1; ++y) {
+            for (int x = ix0; x < ix1; ++x) {
+                const auto* p = pixel(image, x, y);
+                sum += p[0] + p[1] + p[2];
+            }
+        }
+        return sum;
+    }
+
+    std::shared_ptr<const lfs::core::Tensor> makeDepthTensor(
+        const int width, const int height, const std::vector<float>& values) {
+        auto tensor = lfs::core::Tensor::from_vector(
+            values, {1, static_cast<size_t>(height), static_cast<size_t>(width)}, lfs::core::Device::CPU);
+        return std::make_shared<const lfs::core::Tensor>(std::move(tensor));
+    }
+
+    std::shared_ptr<const lfs::core::Tensor> makeBlackPanelTensor() {
+        auto tensor = lfs::core::Tensor::from_vector(
+            {0.0f, 0.0f, 0.0f, 1.0f}, {4, 1, 1}, lfs::core::Device::CPU);
+        return std::make_shared<const lfs::core::Tensor>(std::move(tensor));
+    }
+
+    TEST_F(ViewportGridTest, PerspectiveSplatDepthOccludesRearGridWithoutMeshes) {
+        const glm::vec3 eye{6.0f, 4.0f, 6.0f};
+        const glm::vec3 origin{0.0f, 0.0f, 0.0f};
+        const auto baseline = render(eye, origin, origin);
+        ASSERT_GT(baseline.width, 0);
+        const long baseline_center = boxEnergy(baseline, 0.30f, 0.30f, 0.70f, 0.70f);
+        ASSERT_GT(baseline_center, 5000);
+
+        // Opaque splat surface at z = 2.0 m covering the center box (origin grid is ~9.38 m away).
+        std::vector<float> near_depth(static_cast<size_t>(baseline.width) * baseline.height, 1.0e10f);
+        for (int y = baseline.height / 4; y < (3 * baseline.height) / 4; ++y) {
+            for (int x = baseline.width / 4; x < (3 * baseline.width) / 4; ++x) {
+                near_depth[static_cast<size_t>(y) * baseline.width + x] = 2.0f;
+            }
+        }
+        lfs::vis::VulkanDepthBlitParams near_params{};
+        near_params.depth = makeDepthTensor(baseline.width, baseline.height, near_depth);
+        const auto occluded = renderWithDepth(eye, origin, origin, near_params);
+        EXPECT_EQ(boxEnergy(occluded, 0.30f, 0.30f, 0.70f, 0.70f), 0);
+        EXPECT_GT(boxEnergy(occluded, 0.02f, 0.02f, 0.22f, 0.98f), 1000);
+
+        // Splat surface behind the grid (z = 40.0 m) must leave foreground grid and axes visible.
+        std::vector<float> far_depth(static_cast<size_t>(baseline.width) * baseline.height, 40.0f);
+        lfs::vis::VulkanDepthBlitParams far_params{};
+        far_params.depth = makeDepthTensor(baseline.width, baseline.height, far_depth);
+        const auto foreground = renderWithDepth(eye, origin, origin, far_params);
+        EXPECT_EQ(boxEnergy(foreground, 0.30f, 0.30f, 0.70f, 0.70f), baseline_center);
+    }
+
+    TEST_F(ViewportGridTest, OrthographicSignedSplatDepthOccludesRearGrid) {
+        // Eye on the XZ plane looking down-forward: center intersects the grid at signed view depth = 0.0.
+        const glm::vec3 eye{0.0f, 0.0f, 0.0f};
+        const glm::vec3 target{0.0f, -1.0f, -1.0f};
+        const glm::vec3 pivot{0.0f, 0.0f, 0.0f};
+        constexpr float kOrthoScale = 30.0f;
+        const auto baseline = render(eye, target, pivot, kOrthoScale);
+        ASSERT_GT(baseline.width, 0);
+        const long baseline_center = boxEnergy(baseline, 0.35f, 0.35f, 0.65f, 0.65f);
+        ASSERT_GT(baseline_center, 5000);
+
+        // Negative orthographic view depth (-5.0) lies in front of view_depth == 0.0 and must occlude it.
+        std::vector<float> front_ortho(static_cast<size_t>(baseline.width) * baseline.height, -5.0f);
+        lfs::vis::VulkanDepthBlitParams front_params{};
+        front_params.depth = makeDepthTensor(baseline.width, baseline.height, front_ortho);
+        front_params.orthographic = true;
+        const auto occluded = renderWithDepth(eye, target, pivot, front_params, kOrthoScale);
+        EXPECT_EQ(boxEnergy(occluded, 0.35f, 0.35f, 0.65f, 0.65f), 0);
+
+        // Positive orthographic view depth (+10.0) lies behind the center grid and must keep it visible.
+        std::vector<float> back_ortho(static_cast<size_t>(baseline.width) * baseline.height, 10.0f);
+        lfs::vis::VulkanDepthBlitParams back_params{};
+        back_params.depth = makeDepthTensor(baseline.width, baseline.height, back_ortho);
+        back_params.orthographic = true;
+        const auto visible = renderWithDepth(eye, target, pivot, back_params, kOrthoScale);
+        EXPECT_GT(boxEnergy(visible, 0.35f, 0.35f, 0.65f, 0.65f), baseline_center / 2);
+    }
+
+    TEST_F(ViewportGridTest, HardwareNdcPointCloudDepthOccludesRearGridAndIgnoresClearAndNaN) {
+        const glm::vec3 eye{6.0f, 4.0f, 6.0f};
+        const glm::vec3 origin{0.0f, 0.0f, 0.0f};
+        const auto baseline = render(eye, origin, origin);
+        ASSERT_GT(baseline.width, 0);
+        const glm::ivec2 size{baseline.width, baseline.height};
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrixFromFocal(size, 35.0f, false, 1.0f);
+
+        // Compute Vulkan NDC depth for z = 2.0 m (closer than the ~9.38 m grid center).
+        const glm::vec4 clip = proj * glm::vec4(0.0f, 0.0f, -2.0f, 1.0f);
+        const float near_ndc = clip.z / clip.w;
+        ASSERT_GT(near_ndc, 0.0f);
+        ASSERT_LT(near_ndc, 1.0f);
+
+        std::vector<float> ndc_depth(static_cast<size_t>(size.x) * size.y, 1.0f);
+        for (int y = 0; y < size.y; ++y) {
+            for (int x = 0; x < size.x; ++x) {
+                if (x < size.x / 2) {
+                    ndc_depth[static_cast<size_t>(y) * size.x + x] = near_ndc;
+                } else if (y >= size.y / 2) {
+                    ndc_depth[static_cast<size_t>(y) * size.x + x] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+        }
+        const auto depth_tensor = makeDepthTensor(size.x, size.y, ndc_depth);
+
+        for (const bool with_coeffs : {false, true}) {
+            SCOPED_TRACE(with_coeffs);
+            lfs::vis::VulkanDepthBlitParams params{};
+            params.depth = depth_tensor;
+            params.depth_is_ndc = true;
+            if (with_coeffs) {
+                params.ndc_to_view_coeffs = {proj[2][2], proj[3][2], proj[2][3], proj[3][3]};
+            }
+            const auto image = renderWithDepth(eye, origin, origin, params);
+            // Left half: close NDC point-cloud surface occludes the grid completely.
+            EXPECT_EQ(boxEnergy(image, 0.05f, 0.05f, 0.45f, 0.95f), 0);
+            // Right-top (clear = 1.0) and right-bottom (NaN): grid stays visible.
+            EXPECT_GT(boxEnergy(image, 0.55f, 0.05f, 0.95f, 0.45f), 1000);
+            EXPECT_GT(boxEnergy(image, 0.55f, 0.55f, 0.95f, 0.95f), 1000);
+        }
+    }
+
+    TEST_F(ViewportGridTest, SplitViewIndependentPanelsUsePerPanelDepthWithoutStaleLeak) {
+        const glm::vec3 eye{6.0f, 4.0f, 6.0f};
+        const glm::vec3 origin{0.0f, 0.0f, 0.0f};
+        const auto black_panel = makeBlackPanelTensor();
+        const auto close_depth = makeDepthTensor(160, 240, std::vector<float>(160 * 240, 1.0f));
+
+        const auto render_dual = [&](const std::shared_ptr<const lfs::core::Tensor>& left_depth,
+                                     const std::shared_ptr<const lfs::core::Tensor>& right_depth) {
+            VulkanContext::Frame frame{};
+            const VkClearValue clear{};
+            EXPECT_TRUE(context->beginFrame(clear, frame)) << context->lastError();
+            const glm::ivec2 full_size{static_cast<int>(frame.extent.width), static_cast<int>(frame.extent.height)};
+            const glm::ivec2 half_size{full_size.x / 2, full_size.y};
+            const glm::mat4 view =
+                lfs::rendering::makeViewMatrix(lfs::rendering::makeVisualizerLookAtRotation(eye, origin), eye);
+            const glm::mat4 proj = lfs::rendering::createProjectionMatrixFromFocal(half_size, 35.0f, false, 1.0f);
+
+            auto make_grid = [&](lfs::vis::SplitViewPanelId panel, float x0) {
+                lfs::vis::VulkanViewportGridOverlay grid{};
+                grid.panel = panel;
+                grid.viewport_pos = {x0, 0.0f};
+                grid.viewport_size = glm::vec2(half_size);
+                grid.render_size = half_size;
+                grid.view = view;
+                grid.projection = proj;
+                grid.view_projection = proj * view;
+                grid.view_position = eye;
+                grid.pivot = origin;
+                grid.plane = 1;
+                grid.opacity = 1.0f;
+                return grid;
+            };
+
+            lfs::vis::VulkanViewportPassParams params{};
+            params.frame_slot = frame.frame_slot;
+            params.viewport_size = glm::vec2(full_size);
+            params.grid_enabled = true;
+            params.grid_overlays = {
+                make_grid(lfs::vis::SplitViewPanelId::Left, 0.0f),
+                make_grid(lfs::vis::SplitViewPanelId::Right, static_cast<float>(half_size.x))};
+            params.split_view.enabled = true;
+            params.split_view.split_position = 0.5f;
+            params.split_view.left.image = black_panel;
+            params.split_view.left.start_position = 0.0f;
+            params.split_view.left.end_position = 0.5f;
+            params.split_view.left.normalize_x_to_panel = true;
+            params.split_view.left.depth_blit.depth = left_depth;
+            params.split_view.right.image = black_panel;
+            params.split_view.right.start_position = 0.5f;
+            params.split_view.right.end_position = 1.0f;
+            params.split_view.right.normalize_x_to_panel = true;
+            params.split_view.right.depth_blit.depth = right_depth;
+            pass->prepare(*context, params);
+            pass->record(frame.command_buffer, frame.extent, params);
+            auto capture = context->captureAndEndActiveFrameRgba();
+            EXPECT_TRUE(capture.has_value()) << (capture ? "" : capture.error());
+            return capture ? std::move(*capture) : VulkanContext::WindowCapture{};
+        };
+
+        // Frame 1: left occluded, right has no depth -> right grid stays visible.
+        const auto left_occluded = render_dual(close_depth, nullptr);
+        ASSERT_GT(left_occluded.width, 0);
+        EXPECT_EQ(boxEnergy(left_occluded, 0.05f, 0.15f, 0.45f, 0.85f), 0);
+        EXPECT_GT(boxEnergy(left_occluded, 0.55f, 0.15f, 0.95f, 0.85f), 2000);
+
+        // Frame 2: swap depth to right only -> left must not retain stale occlusion, right is occluded.
+        const auto right_occluded = render_dual(nullptr, close_depth);
+        ASSERT_GT(right_occluded.width, 0);
+        EXPECT_GT(boxEnergy(right_occluded, 0.05f, 0.15f, 0.45f, 0.85f), 2000);
+        EXPECT_EQ(boxEnergy(right_occluded, 0.55f, 0.15f, 0.95f, 0.85f), 0);
+    }
+
+    TEST_F(ViewportGridTest, SplitWipeDepthOcclusionHonorsFullViewportMapping) {
+        const glm::vec3 eye{6.0f, 4.0f, 6.0f};
+        const glm::vec3 origin{0.0f, 0.0f, 0.0f};
+        const auto black_panel = makeBlackPanelTensor();
+
+        VulkanContext::Frame frame{};
+        const VkClearValue clear{};
+        ASSERT_TRUE(context->beginFrame(clear, frame)) << context->lastError();
+        const glm::ivec2 size{static_cast<int>(frame.extent.width), static_cast<int>(frame.extent.height)};
+        const glm::mat4 view =
+            lfs::rendering::makeViewMatrix(lfs::rendering::makeVisualizerLookAtRotation(eye, origin), eye);
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrixFromFocal(size, 35.0f, false, 1.0f);
+
+        // Full-viewport wipe depth: opaque strip only in normalized x in [0.15, 0.35] (inside left 40% panel).
+        std::vector<float> left_depth(static_cast<size_t>(size.x) * size.y, 1.0e10f);
+        for (int y = 0; y < size.y; ++y) {
+            for (int x = static_cast<int>(0.15f * size.x); x < static_cast<int>(0.35f * size.x); ++x) {
+                left_depth[static_cast<size_t>(y) * size.x + x] = 1.0f;
+            }
+        }
+        const auto left_tensor = makeDepthTensor(size.x, size.y, left_depth);
+        const auto right_tensor = makeDepthTensor(size.x, size.y,
+                                                  std::vector<float>(static_cast<size_t>(size.x) * size.y, 1.0e10f));
+
+        lfs::vis::VulkanViewportGridOverlay grid{};
+        grid.viewport_size = glm::vec2(size);
+        grid.render_size = size;
+        grid.view = view;
+        grid.projection = proj;
+        grid.view_projection = proj * view;
+        grid.view_position = eye;
+        grid.pivot = origin;
+        grid.plane = 1;
+        grid.opacity = 1.0f;
+
+        lfs::vis::VulkanViewportPassParams params{};
+        params.frame_slot = frame.frame_slot;
+        params.viewport_size = glm::vec2(size);
+        params.grid_enabled = true;
+        params.grid_overlays = {grid};
+        params.split_view.enabled = true;
+        params.split_view.split_position = 0.40f;
+        params.split_view.left.image = black_panel;
+        params.split_view.left.start_position = 0.0f;
+        params.split_view.left.end_position = 0.40f;
+        params.split_view.left.normalize_x_to_panel = false;
+        params.split_view.left.depth_blit.depth = left_tensor;
+        params.split_view.right.image = black_panel;
+        params.split_view.right.start_position = 0.40f;
+        params.split_view.right.end_position = 1.0f;
+        params.split_view.right.normalize_x_to_panel = false;
+        params.split_view.right.depth_blit.depth = right_tensor;
+
+        pass->prepare(*context, params);
+        pass->record(frame.command_buffer, frame.extent, params);
+        auto capture = context->captureAndEndActiveFrameRgba();
+        ASSERT_TRUE(capture.has_value()) << (capture ? "" : capture.error());
+        // Occluded strip inside left wipe panel: completely blocked.
+        EXPECT_EQ(boxEnergy(*capture, 0.18f, 0.10f, 0.32f, 0.90f), 0);
+        // Unoccluded left margin [0.02, 0.12] stays visible (proving depth wasn't panel-stretched).
+        EXPECT_GT(boxEnergy(*capture, 0.02f, 0.10f, 0.12f, 0.90f), 500);
+        // Right panel [0.45, 0.95] stays visible.
+        EXPECT_GT(boxEnergy(*capture, 0.45f, 0.10f, 0.95f, 0.90f), 2000);
     }
 } // namespace

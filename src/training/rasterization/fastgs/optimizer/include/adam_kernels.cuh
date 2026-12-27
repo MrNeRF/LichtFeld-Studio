@@ -732,7 +732,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                                    args.means + b3, args.log_scales + b3,
                                    args.rotations + static_cast<int64_t>(prim) * 4, args.camera,
                                    g_x, args.lr * lr_scale,
-                                   rd::kSidewaysSteps * row_mean_lr);
+                                   rd::kSidewaysSteps * row_mean_lr,
+                                   args.symmetric_observability);
         args.proposals[prim] = p.bperp2 >= 0.0f ? p.dt : rd::kNotObserved;
     }
 
@@ -745,8 +746,10 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (dt == rd::kNotObserved)
             return;
         const int64_t b3 = static_cast<int64_t>(prim) * 3;
+        const auto* clearance =
+            args.camera_clearance.num_spheres > 0 ? &args.camera_clearance : nullptr;
         rd::commit(args.state + static_cast<int64_t>(prim) * rd::kStateStride, args.means + b3,
-                   args.log_scales + b3, args.camera, dt, true, args.far_limit);
+                   args.log_scales + b3, args.camera, dt, true, args.far_limit, clearance);
     }
 
     __global__ void joint_encode_zero_mark_cu(

@@ -87,6 +87,11 @@ namespace fast_lfs::rasterization::detail {
                         ? (args.depth_coherence.weight /
                            (static_cast<float>(args.width) * static_cast<float>(args.height)))
                         : 0.0f;
+                const float fg_spill_weight_inv_hw =
+                    (ZCONC_CHANNEL && args.width > 0 && args.height > 0)
+                        ? (args.depth_coherence.foreground_spill_weight /
+                           (static_cast<float>(args.width) * static_cast<float>(args.height)))
+                        : 0.0f;
                 kernels::backward::blend_backward_subtile_cu<DENS_TYPE, BLEND_PEAK, EDGE_CHANNEL, DEPTH_CHANNEL, ZCONC_CHANNEL, NORMAL_CHANNEL>
                     <<<static_cast<uint>(args.n_tiles) * 4u, 64u, 0, args.stream>>>(
                         args.per_tile_buffers.instance_ranges,
@@ -125,14 +130,16 @@ namespace fast_lfs::rasterization::detail {
                         ZCONC_CHANNEL ? args.alpha : nullptr,
                         ZCONC_CHANNEL ? args.depth_coherence.valid_pixel_mask : nullptr,
                         ZCONC_CHANNEL ? args.grad_depth_helper : nullptr,
-                        zconc_weight_inv_hw);
+                        zconc_weight_inv_hw,
+                        fg_spill_weight_inv_hw,
+                        ZCONC_CHANNEL ? args.depth_coherence.grad_opacity_spill : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.blend_backward_subtile");
             };
 
         const bool depth_active = args.grad_depth != nullptr && args.grad_depth_plane_helper != nullptr;
         const bool edge_active = args.record_edge_score;
         const bool pure_zconc =
-            args.depth_coherence.weight > 0.0f &&
+            (args.depth_coherence.weight > 0.0f || args.depth_coherence.foreground_spill_weight > 0.0f) &&
             args.depth_coherence.depth_map != nullptr &&
             args.depth_coherence.lidar_depth_map == nullptr &&
             args.depth_coherence.lidar_los_weight <= 0.0f &&

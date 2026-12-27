@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "lfs/training/camera_clearance.cuh"
 #include <cstddef>
 #include <cstdint>
 
@@ -213,6 +214,15 @@ namespace fast_lfs::rasterization {
         float ray_depth_lr = 0.0f;
         float ray_depth_mean_lr = 0.0f;   // position learning rate, world units
         float ray_depth_far_limit = 0.0f; // the rasterizer's far plane, world units
+        bool ray_depth_symmetric = false;
+        lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
+        // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride] float32; null: off.
+        float* signed_evidence = nullptr;
+        int signed_evidence_n = 0;
+        float signed_evidence_inv_cell = 0.0f;
+        int signed_evidence_observer_bucket = -1;
+        // Optional [n_visible] foreground-spill opacity gradient separated from photometric grad_geom.opacity.
+        const float* grad_opacity_spill = nullptr;
 
         FusedAdamParam means;
         FusedAdamParam scaling;
