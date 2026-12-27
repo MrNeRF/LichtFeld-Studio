@@ -4,6 +4,7 @@
 
 #include "core/color_profile.hpp"
 #include "core/image_codecs.hpp"
+#include "core/path_utils.hpp"
 
 #include <gtest/gtest.h>
 #include <png.h>
@@ -11,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -127,7 +129,7 @@ namespace {
                          int width,
                          int height,
                          const std::vector<uint8_t>& icc) {
-        FILE* fp = std::fopen(path.c_str(), "wb");
+        FILE* fp = lfs::core::open_file(path, "wb");
         if (!fp)
             return false;
         png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
