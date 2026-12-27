@@ -776,6 +776,8 @@ namespace lfs::slam {
             EXPECT_EQ(report.submaps_disconnected, 0u);
             EXPECT_TRUE(report.disconnected_clip_ids.empty());
             EXPECT_EQ(report.submaps_cancelled, 2u);
+            EXPECT_NE(submaps[0].map, nullptr);
+            EXPECT_NE(submaps[1].map, nullptr);
         }
 
         TEST(SlamSkyMaskTest, AdaptiveSubmapAndMergedBaBudgetScaling) {

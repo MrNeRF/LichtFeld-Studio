@@ -15529,6 +15529,115 @@ TEST(NativeSlamOptimizer, OptimizeFocalFalseHoldsFocalWhileSolvingDistortion) {
     EXPECT_LT(stats.final_cost, 1e-3 * stats.initial_cost);
 }
 
+TEST(NativeSlamOptimizer, SparseMultiCameraMonoIntrinsicsBaConvergesDirectly) {
+    // n_var = 46 (> 40) forces the sparse Schur Phase 1/Phase 2 path with two jointly
+    // optimized monocular cameras (intr_dim = 10), verifying direct Phase-2 edge_W_ip
+    // accumulation (including fixed-pose observations) without point_W_ip_sum.
+    Calibration gt_cal0;
+    gt_cal0.width = 640;
+    gt_cal0.height = 480;
+    gt_cal0.fx = 600.0;
+    gt_cal0.fy = 600.0;
+    gt_cal0.cx = 320.0;
+    gt_cal0.cy = 240.0;
+    gt_cal0.model = Calibration::Model::RadialTangential;
+    gt_cal0.k = {-0.12, 0.03, 0.0, 0.0};
+
+    Calibration gt_cal1 = gt_cal0;
+    gt_cal1.fx = 640.0;
+    gt_cal1.fy = 640.0;
+    gt_cal1.cx = 316.0;
+    gt_cal1.cy = 244.0;
+    gt_cal1.k = {-0.08, 0.02, 0.0, 0.0};
+
+    auto gt_cam = lfs::slam::engine::CameraModel::fromMono(gt_cal0);
+    const unsigned cam1_idx = gt_cam.addMonoCalibration(gt_cal1);
+    ASSERT_EQ(cam1_idx, 1u);
+
+    Calibration init_cal0 = gt_cal0;
+    init_cal0.fx = 622.0;
+    init_cal0.fy = 622.0;
+    init_cal0.k = {0.0, 0.0, 0.0, 0.0};
+
+    Calibration init_cal1 = gt_cal1;
+    init_cal1.fx = 615.0;
+    init_cal1.fy = 615.0;
+    init_cal1.k = {0.0, 0.0, 0.0, 0.0};
+
+    auto init_cam = lfs::slam::engine::CameraModel::fromMono(init_cal0);
+    ASSERT_EQ(init_cam.addMonoCalibration(init_cal1), 1u);
+
+    constexpr int kNumPoses = 48;
+    std::vector<lfs::slam::engine::SE3> gt_poses(kNumPoses);
+    for (int i = 0; i < kNumPoses; ++i) {
+        const double t = double(i) / double(kNumPoses - 1);
+        const double yaw = -0.22 + 0.44 * t;
+        const double pitch = 0.05 * std::sin(3.0 * t);
+        gt_poses[i].R = (Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()) *
+                         Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()))
+                            .toRotationMatrix();
+        const Eigen::Vector3d center(-2.4 + 4.8 * t, 0.25 * std::sin(4.0 * t), 0.30 * std::cos(5.0 * t));
+        gt_poses[i].t = -(gt_poses[i].R * center);
+    }
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<double> ux(-3.2, 3.2);
+    std::uniform_real_distribution<double> uy(-1.6, 1.6);
+    std::uniform_real_distribution<double> uz(2.4, 6.2);
+    std::vector<Eigen::Vector3d> gt_pts;
+    gt_pts.reserve(180);
+    for (int k = 0; k < 180; ++k)
+        gt_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+
+    std::normal_distribution<double> pos_noise(0.0, 0.015);
+    std::vector<lfs::slam::engine::BaPose> poses(kNumPoses);
+    for (int i = 0; i < kNumPoses; ++i) {
+        poses[i].kf_id = uint32_t(i + 1);
+        poses[i].pose_cw = gt_poses[i];
+        poses[i].fixed = (i == 0 || i == 1);
+        if (!poses[i].fixed) {
+            poses[i].pose_cw.t += Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng));
+        }
+    }
+    std::vector<lfs::slam::engine::BaPoint> points(gt_pts.size());
+    for (size_t k = 0; k < gt_pts.size(); ++k) {
+        points[k].lm_id = uint32_t(k + 1);
+        points[k].pos = gt_pts[k] + Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng));
+    }
+
+    std::vector<lfs::slam::engine::BaEdge> edges;
+    for (int i = 0; i < kNumPoses; ++i) {
+        const unsigned sensor = unsigned(i % 2);
+        for (size_t k = 0; k < gt_pts.size(); ++k) {
+            const Eigen::Vector3d pc = gt_poses[i] * gt_pts[k];
+            Eigen::Vector2d uv;
+            if (!gt_cam.projectRig(sensor, pc, uv, true))
+                continue;
+            edges.push_back({i, int(k), uint32_t(edges.size()), sensor, uv, 1.0, false});
+        }
+    }
+    ASSERT_GT(edges.size(), 2500u);
+
+    lfs::slam::engine::CameraModel refined = init_cam;
+    lfs::slam::engine::BaOptions opts;
+    opts.max_iterations = 35;
+    opts.second_pass_iterations = 10;
+    opts.reject_outliers = false;
+    opts.optimize_mono_intrinsics = true;
+    opts.optimize_mono_camera_indices = {0u, 1u};
+    opts.optimize_focal = true;
+    opts.optimize_principal_point = false;
+    opts.optimize_distortion = true;
+
+    const auto stats = lfs::slam::engine::optimizeBundleAdjustment(init_cam, poses, points, edges, {}, opts, {}, &refined);
+    ASSERT_TRUE(stats.applied);
+    EXPECT_LT(stats.final_cost, 1e-3 * stats.initial_cost);
+    EXPECT_NEAR(refined.monoCalibration(0).fx, gt_cal0.fx, 3.0);
+    EXPECT_NEAR(refined.monoCalibration(1).fx, gt_cal1.fx, 3.0);
+    EXPECT_NEAR(refined.monoCalibration(0).k[0], gt_cal0.k[0], 2e-2);
+    EXPECT_NEAR(refined.monoCalibration(1).k[0], gt_cal1.k[0], 2e-2);
+}
+
 TEST(SlamTrajectoryEpoch, DiscardComponentRemovesProtectedRootsAndReindexesSurvivors) {
     SlamMap map;
     for (uint32_t i = 1; i <= 5; ++i) {
@@ -19158,6 +19267,102 @@ TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
     EXPECT_EQ(rep_disabled.submaps_merged, 2u);
     EXPECT_FALSE(rep_disabled.ba_applied);
     EXPECT_FALSE(rep_disabled.ba_budget_exhausted);
+}
+
+TEST(SubmapMerge, ReleasesMergedSubmapMapsWhilePreservingDisconnectedSubmaps) {
+    Calibration cal;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 520.0;
+    cal.fy = 520.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.model = Calibration::Model::Pinhole;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937 rng(7331);
+    std::uniform_real_distribution<double> ux(-2.5, 4.5);
+    std::uniform_real_distribution<double> uy(-1.4, 1.4);
+    std::uniform_real_distribution<double> uz(2.8, 6.2);
+    std::uniform_int_distribution<int> udesc(0, 255);
+
+    constexpr size_t kNumPts = 140;
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(kNumPts);
+    std::vector<QuantizedDesc> descs(kNumPts);
+    std::vector<QuantizedDesc> disjoint_descs(kNumPts);
+    for (size_t i = 0; i < kNumPts; ++i) {
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+        double norm2_a = 0.0, norm2_b = 0.0;
+        std::array<double, kRootSiftDim> fa{}, fb{};
+        for (size_t d = 0; d < kRootSiftDim; ++d) {
+            fa[d] = (d < kRootSiftDim / 2) ? double(udesc(rng)) : 0.0;
+            fb[d] = (d >= kRootSiftDim / 2) ? double(udesc(rng)) : 0.0;
+            norm2_a += fa[d] * fa[d];
+            norm2_b += fb[d] * fb[d];
+        }
+        const double sa = double(kRootSiftQuantScale) / std::sqrt(std::max(1.0, norm2_a));
+        const double sb = double(kRootSiftQuantScale) / std::sqrt(std::max(1.0, norm2_b));
+        for (size_t d = 0; d < kRootSiftDim; ++d) {
+            descs[i][d] = static_cast<uint8_t>(std::clamp(int(std::lround(fa[d] * sa)), 0, 255));
+            disjoint_descs[i][d] = static_cast<uint8_t>(std::clamp(int(std::lround(fb[d] * sb)), 0, 255));
+        }
+    }
+
+    std::vector<SE3> all_poses;
+    for (int i = 0; i < 8; ++i) {
+        const double x = 0.45 * double(i) - 0.5;
+        const double y = 0.1 * std::sin(0.5 * double(i));
+        const double z = 0.08 * std::cos(0.4 * double(i));
+        const Eigen::Matrix3d R_cw =
+            Eigen::AngleAxisd(0.05 * double(i - 4), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, y, z);
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    const std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.25;
+    S_sub1_from_world.R = Eigen::AngleAxisd(
+                              15.0 * std::numbers::pi / 180.0,
+                              Eigen::Vector3d(0.2, 0.9, -0.3).normalized())
+                              .toRotationMatrix();
+    S_sub1_from_world.t = Eigen::Vector3d(1.2, -0.5, 1.4);
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.10, 11));
+    submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1_from_world, 0.10, 22));
+    submaps.push_back(buildSyntheticSubmap(2, cam, poses_a, true_pts, disjoint_descs, Sim3{}, 0.10, 33));
+    TrackedSubmap empty_sub;
+    empty_sub.submap_id = 3;
+    empty_sub.clip_id = 3;
+    empty_sub.camera = cam;
+    empty_sub.map = std::make_unique<SlamMap>();
+    submaps.push_back(std::move(empty_sub));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 5.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_total, 4u);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 1u);
+    EXPECT_EQ(report.submaps_empty, 1u);
+    ASSERT_EQ(report.disconnected_clip_ids.size(), 1u);
+    EXPECT_EQ(report.disconnected_clip_ids[0], 2u);
+    EXPECT_TRUE(report.ba_applied);
+
+    // Merged submaps must release their source SlamMap before Global BA; disconnected submaps stay intact.
+    EXPECT_EQ(submaps[0].map, nullptr);
+    EXPECT_EQ(submaps[1].map, nullptr);
+    ASSERT_NE(submaps[2].map, nullptr);
+    EXPECT_EQ(submaps[2].map->numKeyframes(), poses_a.size());
 }
 
 TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {

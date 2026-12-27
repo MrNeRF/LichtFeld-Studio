@@ -191,7 +191,9 @@ namespace lfs::slam {
 
     // Aligns and merges `submaps` into `target_map` / `target_camera` using PlaceDB retrieval,
     // batched GPU SIFT matching, RANSAC Sim(3)/SE(3) verification, duplicate landmark fusion,
-    // and bounded sparse Global BA.
+    // and bounded sparse Global BA. Successfully merged `TrackedSubmap::map` instances are
+    // released once fused into `target_map` to avoid holding duplicate maps during Global BA;
+    // unmerged, disconnected, and cancelled submaps retain their maps.
     [[nodiscard]] SubmapMergeReport mergeSubmaps(
         engine::SlamMap& target_map,
         engine::CameraModel& target_camera,
