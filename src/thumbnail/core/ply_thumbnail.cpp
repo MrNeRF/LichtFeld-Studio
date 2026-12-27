@@ -24,6 +24,7 @@ namespace lfs::thumbnail {
                 try {
                     out_error->assign(msg != nullptr ? msg : "");
                 } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): noexcept error-output helper in zero-dep core
                     out_error->clear();
                 }
             }

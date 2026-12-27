@@ -222,6 +222,7 @@ namespace lfs::thumbnail {
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): COM/WIC boundary returns E_FAIL
             return E_FAIL;
         }
     }

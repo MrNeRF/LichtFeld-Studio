@@ -2524,6 +2524,7 @@ namespace lfs::vis::gui {
                 result = reconcile_fn_ ? reconcile_fn_(req, stop)
                                        : inspectPlatformStatusBackground(req.licht_enabled, req.ply_enabled, stop);
             } catch (const std::exception& error) {
+                LOG_WARN("Native thumbnailer background worker failed: {}", error.what());
                 result.supported = platformSupported();
                 result.licht_enabled = req.licht_enabled;
                 result.ply_enabled = req.ply_enabled;

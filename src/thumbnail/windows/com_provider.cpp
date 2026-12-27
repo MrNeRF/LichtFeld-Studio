@@ -114,6 +114,7 @@ namespace lfs::thumbnail {
                     initialized_ = true;
                     return S_OK;
                 } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): COM ABI boundary returns E_FAIL
                     return E_FAIL;
                 }
             }
@@ -145,6 +146,7 @@ namespace lfs::thumbnail {
                     }
                     return E_OUTOFMEMORY;
                 } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): COM ABI boundary clears outputs and returns E_FAIL
                     if (phbmp != nullptr) {
                         *phbmp = nullptr;
                     }
@@ -334,6 +336,7 @@ namespace lfs::thumbnail {
                 } catch (const std::bad_alloc&) {
                     return E_OUTOFMEMORY;
                 } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): COM class factory ABI boundary returns E_FAIL
                     return E_FAIL;
                 }
             }
@@ -352,6 +355,7 @@ namespace lfs::thumbnail {
                     }
                     return S_OK;
                 } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): COM LockServer ABI boundary returns E_FAIL
                     return E_FAIL;
                 }
             }
@@ -402,6 +406,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     } catch (...) {
+        // LFS-CENSUS-OK(empty-catch): COM DllGetClassObject ABI boundary returns E_FAIL
         return E_FAIL;
     }
 }
@@ -413,6 +418,7 @@ STDAPI DllCanUnloadNow(void) {
             lfs::thumbnail::g_server_locks.load(std::memory_order_acquire) == 0;
         return idle ? S_OK : S_FALSE;
     } catch (...) {
+        // LFS-CENSUS-OK(empty-catch): COM DllCanUnloadNow ABI boundary returns S_FALSE
         return S_FALSE;
     }
 }

@@ -376,9 +376,11 @@ int main(const int argc, char** argv) {
 
         return 0;
     } catch (const std::exception& e) {
+        // LFS-CENSUS-OK(empty-catch): CLI top-level boundary prints to stderr and exits 1
         std::fprintf(stderr, "lichtfeld-thumbnailer: %s\n", e.what());
         return 1;
     } catch (...) {
+        // LFS-CENSUS-OK(empty-catch): CLI top-level boundary prints to stderr and exits 1
         std::fprintf(stderr, "lichtfeld-thumbnailer: unexpected internal error\n");
         return 1;
     }

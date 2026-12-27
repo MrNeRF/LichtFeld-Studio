@@ -938,6 +938,7 @@ namespace lfs::thumbnail {
                 appendU32Be(out, adler);
                 return true;
             } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): rollback memory charge and return false in zero-dep encoder
                 releaseVectorAndCharge(out, out_charge);
                 return false;
             }
