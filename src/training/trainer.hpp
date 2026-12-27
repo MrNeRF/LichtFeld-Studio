@@ -1163,7 +1163,7 @@ namespace lfs::training {
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{};         // Reusable buffer for random background
         lfs::core::Tensor solid_penalty_grad_alpha_{}; // Reusable [H, W] buffer for SolidColor penalty
-        lfs::core::Tensor equirect_bg_buffer_{}; // Reusable [3, H, W] panorama background for training views
+        lfs::core::Tensor equirect_bg_buffer_{};       // Reusable [3, H, W] panorama background for training views
         std::atomic<float> equirect_estimated_rotation_{0.0f};
         std::atomic<bool> equirect_rotation_estimated_{false};
         bool equirect_rotation_attempted_ = false; // reset when bg_image_path changes
