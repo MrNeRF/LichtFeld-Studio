@@ -3701,12 +3701,13 @@ namespace lfs::slam {
 
     double computeAdaptiveMergedBaBudgetSeconds(const size_t total_keyframes,
                                                 const double requested_budget_seconds) noexcept {
+        constexpr double kAdaptiveMergedBaCapSeconds = 900.0;
         if (!std::isfinite(requested_budget_seconds) || requested_budget_seconds <= 0.0)
             return 0.0;
         if (total_keyframes <= 400 || requested_budget_seconds < 30.0)
             return requested_budget_seconds;
         const double scaled = requested_budget_seconds + 0.08 * double(total_keyframes - 400);
-        return std::min(300.0, std::max(requested_budget_seconds, scaled));
+        return std::max(requested_budget_seconds, std::min(kAdaptiveMergedBaCapSeconds, scaled));
     }
 
     bool summarizeMergedBaBudgetExhausted(

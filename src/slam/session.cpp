@@ -4606,9 +4606,8 @@ namespace lfs::slam {
         if (options.color_matrix != "legacy" && options.color_matrix != "bt601" && options.color_matrix != "bt709")
             throw std::invalid_argument("Unknown color matrix");
         io::video::validateVideoColorOptions(options.color);
-        if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0 ||
-            options.final_sparse_ba_budget_seconds > 600)
-            throw std::invalid_argument("Final sparse BA budget must be 0-600 seconds");
+        if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0)
+            throw std::invalid_argument("Final sparse BA budget must be finite and nonnegative");
         if (!std::isfinite(options.sparse_publish_interval) || options.sparse_publish_interval < 0)
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)

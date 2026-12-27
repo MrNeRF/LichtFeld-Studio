@@ -168,7 +168,8 @@ namespace lfs::slam {
                                                               double session_budget_seconds) noexcept;
 
     // Computes the unified merged Global BA time budget (seconds) scaled for large multi-video
-    // keyframe graphs while preserving zero (disabled), normal-sized maps, and tight custom caps.
+    // keyframe graphs while preserving zero (disabled), normal-sized maps, tight custom caps,
+    // and explicit caller budgets above the adaptive cap.
     [[nodiscard]] double computeAdaptiveMergedBaBudgetSeconds(size_t total_keyframes,
                                                               double requested_budget_seconds) noexcept;
 

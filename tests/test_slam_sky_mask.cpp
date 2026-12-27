@@ -14,6 +14,7 @@
 #include <core/uuid.hpp>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -781,11 +782,17 @@ namespace lfs::slam {
         }
 
         TEST(SlamSkyMaskTest, AdaptiveSubmapAndMergedBaBudgetScaling) {
-            // Disabled (0 or negative) always returns 0.
+            // Disabled (0, negative, or non-finite) always returns 0.
             EXPECT_DOUBLE_EQ(computeAdaptiveSubmapBaBudgetSeconds(1200, 0.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveSubmapBaBudgetSeconds(1200, -5.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 0.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, -1.0), 0.0);
+            EXPECT_DOUBLE_EQ(
+                computeAdaptiveMergedBaBudgetSeconds(2860, std::numeric_limits<double>::quiet_NaN()),
+                0.0);
+            EXPECT_DOUBLE_EQ(
+                computeAdaptiveMergedBaBudgetSeconds(2860, std::numeric_limits<double>::infinity()),
+                0.0);
 
             // Per-submap budget: small submaps stay at <= 3.5s; tight explicit session caps are respected.
             EXPECT_NEAR(computeAdaptiveSubmapBaBudgetSeconds(100, 85.0), 3.5, 1e-6);
@@ -803,11 +810,23 @@ namespace lfs::slam {
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(300, 85.0), 85.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(400, 85.0), 85.0);
 
-            // Large merged maps scale smoothly up to 300s cap.
+            // Large merged maps scale smoothly up to the 900s adaptive cap.
             EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2000, 85.0), 213.0, 1e-6);
             EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2860, 85.0), 281.8, 1e-6);
-            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 120.0), 300.0);
-            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(5000, 85.0), 300.0);
+            EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2860, 120.0), 316.8, 1e-6);
+            EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(5000, 85.0), 453.0, 1e-6);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 85.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 120.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(20000, 85.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 600.0), 900.0);
+
+            // Explicit caller budgets above the 900s adaptive cap are never clamped down.
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(400, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(5000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(20000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 900.0), 900.0);
         }
 
         TEST(SlamSkyMaskTest, ParallelPreviewPublishGuardRejectsStaleGenerationAndOutOfOrderSeq) {
