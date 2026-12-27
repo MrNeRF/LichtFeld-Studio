@@ -175,6 +175,12 @@
               <span class="preferences-label">@tr:preferences.thumbnails.licht_enabled</span>
               <input type="checkbox" data-checked="thumbnails_licht_enabled" data-attrif-disabled="thumbnails_controls_disabled" />
             </div>
+            <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.thumbnails.ply_enabled_description">
+              <span class="preferences-label">@tr:preferences.thumbnails.ply_enabled</span>
+              <input type="checkbox" data-checked="thumbnails_ply_enabled" data-attrif-disabled="thumbnails_controls_disabled" />
+            </div>
+            <span class="preferences-description" data-if="thumbnails_ply_enabled">@tr:preferences.thumbnails.ply_scope_warning</span>
+            <span class="preferences-description" data-if="thumbnails_ply_externally_managed">@tr:preferences.thumbnails.ply_externally_managed_hint</span>
             <div class="preferences-row">
               <span class="preferences-label">@tr:preferences.thumbnails.status</span>
               <span>{{ thumbnails_status_text }}</span>

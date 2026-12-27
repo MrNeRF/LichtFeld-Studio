@@ -351,10 +351,12 @@ class PreferencesPanel(Panel):
         model.bind_func("thumbnails_safe_mode", self._thumbnails_safe_mode)
         model.bind_func("thumbnails_controls_disabled", self._thumbnails_controls_disabled)
         model.bind("thumbnails_licht_enabled", self._thumbnails_licht_enabled, self._set_thumbnails_licht_enabled)
+        model.bind("thumbnails_ply_enabled", self._thumbnails_ply_enabled, self._set_thumbnails_ply_enabled)
         model.bind_func("thumbnails_status_text", self._thumbnails_status_text)
         model.bind_func("thumbnails_install_path", self._thumbnails_install_path)
         model.bind_func("thumbnails_has_install_path", lambda: bool(self._thumbnails_install_path()))
         model.bind_func("thumbnails_externally_managed", self._thumbnails_externally_managed)
+        model.bind_func("thumbnails_ply_externally_managed", self._thumbnails_ply_externally_managed)
         model.bind_func("thumbnails_has_admin_command", self._thumbnails_has_admin_command)
         model.bind_func("thumbnails_admin_hint", self._thumbnails_admin_hint)
         model.bind("thumbnails_admin_command", self._thumbnails_admin_command, lambda _value: None)
@@ -1607,6 +1609,8 @@ class PreferencesPanel(Panel):
                 "system_install_required": False,
                 "outdated": False,
                 "externally_managed": False,
+                "ply_enabled": False,
+                "ply_externally_managed": False,
                 "state": "unsupported",
                 "status_key": "preferences.thumbnails.status_unsupported",
                 "install_path": "",
@@ -1621,10 +1625,12 @@ class PreferencesPanel(Panel):
             bool(status.get("supported", False)),
             bool(status.get("safe_mode", False)),
             bool(status.get("licht_enabled", True)),
+            bool(status.get("ply_enabled", False)),
             bool(status.get("pending", False)),
             bool(status.get("system_install_required", False)),
             bool(status.get("outdated", False)),
             bool(status.get("externally_managed", False)),
+            bool(status.get("ply_externally_managed", False)),
             str(status.get("state", "")),
             str(status.get("status_key", "")),
             str(status.get("install_path", "")),
@@ -1653,6 +1659,17 @@ class PreferencesPanel(Panel):
             setter(self._coerce_bool(value))
         self._dirty_thumbnails()
 
+    def _thumbnails_ply_enabled(self):
+        return bool(self._thumbnailer_status().get("ply_enabled", False))
+
+    def _set_thumbnails_ply_enabled(self, value):
+        if self._thumbnails_safe_mode():
+            return
+        setter = getattr(lf.ui, "set_ply_thumbnails_enabled", None)
+        if callable(setter):
+            setter(self._coerce_bool(value))
+        self._dirty_thumbnails()
+
     def _thumbnails_status_text(self):
         status = self._thumbnailer_status()
         key = str(status.get("status_key", "") or "preferences.thumbnails.status_unsupported")
@@ -1663,6 +1680,9 @@ class PreferencesPanel(Panel):
 
     def _thumbnails_externally_managed(self):
         return bool(self._thumbnailer_status().get("externally_managed", False))
+
+    def _thumbnails_ply_externally_managed(self):
+        return bool(self._thumbnailer_status().get("ply_externally_managed", False))
 
     def _thumbnails_admin_command(self):
         return str(self._thumbnailer_status().get("admin_install_command", "") or "")
@@ -1710,10 +1730,12 @@ class PreferencesPanel(Panel):
             "thumbnails_safe_mode",
             "thumbnails_controls_disabled",
             "thumbnails_licht_enabled",
+            "thumbnails_ply_enabled",
             "thumbnails_status_text",
             "thumbnails_install_path",
             "thumbnails_has_install_path",
             "thumbnails_externally_managed",
+            "thumbnails_ply_externally_managed",
             "thumbnails_has_admin_command",
             "thumbnails_admin_hint",
             "thumbnails_admin_command",
@@ -2121,6 +2143,9 @@ class PreferencesPanel(Panel):
                 thumb_setter = getattr(lf.ui, "set_licht_thumbnails_enabled", None)
                 if callable(thumb_setter):
                     thumb_setter(True)
+                ply_thumb_setter = getattr(lf.ui, "set_ply_thumbnails_enabled", None)
+                if callable(ply_thumb_setter):
+                    ply_thumb_setter(False)
             reset_project_manager_preferences()
             self._notify_project_manager_preferences_changed()
             self._read_project_location()

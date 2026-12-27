@@ -6113,6 +6113,7 @@ namespace lfs::python {
                 out["supported"] = status.supported;
                 out["safe_mode"] = status.safe_mode;
                 out["licht_enabled"] = status.licht_enabled;
+                out["ply_enabled"] = status.ply_enabled;
                 out["installed"] = status.installed;
                 out["working"] = status.working;
                 out["pending"] = status.pending;
@@ -6121,6 +6122,7 @@ namespace lfs::python {
                 out["system_install_required"] = status.system_install_required;
                 out["outdated"] = status.outdated;
                 out["externally_managed"] = status.externally_managed;
+                out["ply_externally_managed"] = status.ply_externally_managed;
                 out["state"] = std::string(lfs::vis::gui::nativeThumbnailerStateName(status.state));
                 out["status_key"] = status.status_key;
                 out["install_path"] = status.install_path;
@@ -6138,6 +6140,15 @@ namespace lfs::python {
             },
             nb::arg("enabled"),
             "Enable or disable native file-manager thumbnails for .licht project files");
+
+        m.def(
+            "set_ply_thumbnails_enabled",
+            [](const bool enabled) -> bool {
+                nb::gil_scoped_release release;
+                return lfs::vis::gui::setPlyThumbnailsEnabled(enabled);
+            },
+            nb::arg("enabled"),
+            "Enable or disable native file-manager thumbnails for 3D Gaussian .ply files");
 
         m.def(
             "refresh_native_thumbnailer",

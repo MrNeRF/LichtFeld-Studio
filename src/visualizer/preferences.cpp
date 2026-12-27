@@ -356,6 +356,7 @@ namespace lfs::vis {
             const auto thumbnails = values.find("thumbnails");
             if (thumbnails != values.end() && thumbnails->is_object()) {
                 (void)field<bool>(*thumbnails, "licht_enabled", true);
+                (void)field<bool>(*thumbnails, "ply_enabled", false);
             }
             const auto project_manager = values.find("project_manager");
             if (project_manager != values.end() && project_manager->is_object()) {
@@ -1605,6 +1606,7 @@ namespace lfs::vis {
         if (!thumbnails.is_object())
             thumbnails = json::object();
         thumbnails["licht_enabled"] = state.licht_enabled;
+        thumbnails["ply_enabled"] = state.ply_enabled;
         auto status = impl_->saveValuesCheckedLocked();
         if (!status)
             impl_->values = previous;
@@ -1621,6 +1623,9 @@ namespace lfs::vis {
         if (const auto enabled = it->find("licht_enabled");
             enabled != it->end() && enabled->is_boolean())
             result.licht_enabled = enabled->get<bool>();
+        if (const auto ply = it->find("ply_enabled");
+            ply != it->end() && ply->is_boolean())
+            result.ply_enabled = ply->get<bool>();
         return result;
     }
 
@@ -1638,7 +1643,8 @@ namespace lfs::vis {
         }
         const auto it = impl_->values.find("thumbnails");
         if (it != impl_->values.end() && it->is_object() &&
-            it->contains("licht_enabled") && (*it)["licht_enabled"].is_boolean()) {
+            it->contains("licht_enabled") && (*it)["licht_enabled"].is_boolean() &&
+            it->contains("ply_enabled") && (*it)["ply_enabled"].is_boolean()) {
             return {};
         }
         const json previous = impl_->values;
@@ -1647,6 +1653,8 @@ namespace lfs::vis {
             thumbnails = json::object();
         if (!thumbnails.contains("licht_enabled") || !thumbnails["licht_enabled"].is_boolean())
             thumbnails["licht_enabled"] = true;
+        if (!thumbnails.contains("ply_enabled") || !thumbnails["ply_enabled"].is_boolean())
+            thumbnails["ply_enabled"] = false;
         auto status = impl_->saveValuesCheckedLocked();
         if (!status)
             impl_->values = previous;

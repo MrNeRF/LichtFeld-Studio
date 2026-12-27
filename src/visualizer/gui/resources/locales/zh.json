@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "此版本附带更新的 lichtfeld-thumbnailer 可执行文件。请运行此命令更新 /usr/local/bin/lichtfeld-thumbnailer，然后点击“刷新”：",
   "preferences.thumbnails.externally_managed_hint": "当前用户设置之外的其他注册项正在处理 .licht 文件的缩略图。",
   "preferences.thumbnails.copy_command": "复制命令",
-  "preferences.thumbnails.refresh": "刷新"
+  "preferences.thumbnails.refresh": "刷新",
+  "preferences.thumbnails.ply_enabled": "在文件管理器中显示 3D Gaussian .ply 缩略图",
+  "preferences.thumbnails.ply_enabled_description": "可选启用在文件管理器中为 3D Gaussian Splatting 的 .ply 和 .compressed.ply 文件渲染缩略图。普通非高斯网格 .ply 文件将跳过而不生成预览。",
+  "preferences.thumbnails.ply_scope_warning": "适用于文件管理器中的所有 .ply 文件。普通网格 .ply 文件将跳过而不生成预览，其他 .ply 缩略图程序可能不会作为后备运行。关闭此项将恢复您之前的用户级处理程序。",
+  "preferences.thumbnails.ply_externally_managed_hint": "在 LichtFeld Studio 之外还注册了另一个 .ply 文件缩略图处理程序。"
 }

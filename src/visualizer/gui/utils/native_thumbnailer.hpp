@@ -22,6 +22,7 @@
 namespace lfs::vis::gui {
 
     inline constexpr const char* kLichtThumbnailClsidUtf8 = "{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}";
+    inline constexpr const char* kPlyThumbnailClsidUtf8 = "{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}";
     inline constexpr const char* kThumbnailProviderShellExIidUtf8 = "{E357FCCD-A995-4576-B01F-234630154E96}";
 
     enum class NativeThumbnailerState : std::uint8_t {
@@ -39,6 +40,7 @@ namespace lfs::vis::gui {
         bool supported = false;
         bool safe_mode = false;
         bool licht_enabled = true;
+        bool ply_enabled = false;
         bool installed = false;
         bool working = false;
         bool pending = false;
@@ -47,6 +49,7 @@ namespace lfs::vis::gui {
         bool system_install_required = false;
         bool outdated = false;
         bool externally_managed = false;
+        bool ply_externally_managed = false;
         NativeThumbnailerState state = NativeThumbnailerState::Unsupported;
         std::string status_key;
         std::string install_path;
@@ -59,8 +62,11 @@ namespace lfs::vis::gui {
 
     struct NativeThumbnailerRequest {
         bool licht_enabled = true;
+        bool ply_enabled = false;
         bool force_reinstall = false;
         bool is_startup = false;
+        bool explicit_licht_enable = false;
+        bool explicit_ply_enable = false;
     };
 
     class LFS_VIS_API NativeThumbnailerController {
@@ -76,7 +82,11 @@ namespace lfs::vis::gui {
 
         // Zero-I/O on the calling (UI) thread: enqueues startup persistence + reconciliation on the background worker.
         void scheduleStartupSync();
-        bool scheduleReconcile(bool licht_enabled, bool force_reinstall = false);
+        bool scheduleReconcile(bool licht_enabled,
+                               bool ply_enabled = false,
+                               bool force_reinstall = false,
+                               bool explicit_licht_enable = false,
+                               bool explicit_ply_enable = false);
         [[nodiscard]] NativeThumbnailerStatus status() const;
         [[nodiscard]] std::uint64_t appliedGeneration() const;
         [[nodiscard]] bool isShuttingDown() const;
@@ -105,9 +115,62 @@ namespace lfs::vis::gui {
     // UI/Python facade: reads cached immutable snapshot; serializes preference persistence + worker scheduling.
     [[nodiscard]] LFS_VIS_API NativeThumbnailerStatus queryNativeThumbnailerStatus();
     [[nodiscard]] LFS_VIS_API bool setLichtThumbnailsEnabled(bool enabled);
+    [[nodiscard]] LFS_VIS_API bool setPlyThumbnailsEnabled(bool enabled);
     [[nodiscard]] LFS_VIS_API bool refreshNativeThumbnailer();
 
     namespace detail {
+        enum class RegQueryStatus : std::uint8_t {
+            Found,
+            NotFound,
+            Error,
+        };
+
+        struct RegRawValue {
+            std::uint32_t type = 0;
+            std::vector<std::uint8_t> data;
+        };
+
+        // Cross-platform testable HKCU registry abstraction (Win32 implementation uses HKEY_CURRENT_USER).
+        class WindowsRegStore {
+        public:
+            virtual ~WindowsRegStore() = default;
+            [[nodiscard]] virtual RegQueryStatus keyExists(std::wstring_view subkey) const = 0;
+            [[nodiscard]] virtual RegQueryStatus queryString(std::wstring_view subkey,
+                                                             std::wstring_view value_name,
+                                                             std::wstring& out) const = 0;
+            [[nodiscard]] virtual RegQueryStatus queryDword(std::wstring_view subkey,
+                                                            std::wstring_view value_name,
+                                                            std::uint32_t& out) const = 0;
+            [[nodiscard]] virtual RegQueryStatus queryRawValue(std::wstring_view subkey,
+                                                               std::wstring_view value_name,
+                                                               RegRawValue& out) const = 0;
+            [[nodiscard]] virtual bool createKey(std::wstring_view subkey, bool& changed) = 0;
+            [[nodiscard]] virtual bool setStringIfChanged(std::wstring_view subkey,
+                                                          std::wstring_view value_name,
+                                                          const std::wstring& data,
+                                                          bool& changed) = 0;
+            [[nodiscard]] virtual bool setDword(std::wstring_view subkey,
+                                                std::wstring_view value_name,
+                                                std::uint32_t value) = 0;
+            [[nodiscard]] virtual bool setRawValue(std::wstring_view subkey,
+                                                   std::wstring_view value_name,
+                                                   std::uint32_t type,
+                                                   std::span<const std::uint8_t> data,
+                                                   bool& changed) = 0;
+            [[nodiscard]] virtual bool deleteValueIfExists(std::wstring_view subkey,
+                                                           std::wstring_view value_name,
+                                                           bool& changed) = 0;
+            [[nodiscard]] virtual bool deleteTreeIfExists(std::wstring_view subkey, bool& changed) = 0;
+        };
+
+        struct WindowsReconcileEnv {
+            std::filesystem::path packaged_dll;
+            std::filesystem::path provider_root;
+            std::string version;
+            WindowsRegStore* reg = nullptr;
+            std::function<void()> notify_shell_assoc_changed;
+        };
+
         struct LinuxReconcileEnv {
             std::filesystem::path packaged_binary;
             std::filesystem::path user_bin_dir;
@@ -146,7 +209,7 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] LFS_VIS_API bool isSafeDescriptorPath(std::string_view path_utf8);
         [[nodiscard]] LFS_VIS_API std::optional<std::string>
-        formatLinuxThumbnailerDescriptor(std::string_view exec_path_utf8, bool include_ply = false);
+        formatLinuxThumbnailerDescriptor(std::string_view exec_path_utf8, bool include_licht, bool include_ply);
         [[nodiscard]] LFS_VIS_API std::string shellQuoteSingle(std::string_view value);
         [[nodiscard]] LFS_VIS_API std::string formatLinuxAdminInstallCommand(const std::filesystem::path& source_binary);
         [[nodiscard]] LFS_VIS_API bool desktopRequiresSystemBinaryForSandbox(
@@ -159,9 +222,23 @@ namespace lfs::vis::gui {
                                                        bool isolated_profile_without_override);
         [[nodiscard]] LFS_VIS_API bool isNativeLinuxElfFile(const std::filesystem::path& path);
         [[nodiscard]] LFS_VIS_API std::string canonicalLichtMimeXml();
+        [[nodiscard]] LFS_VIS_API std::string buildLinuxMimeXml(std::string_view base_licht_xml, bool include_ply);
+        [[nodiscard]] LFS_VIS_API bool descriptorContainsMimeType(std::string_view descriptor_text,
+                                                                  std::string_view mime_type);
+        [[nodiscard]] LFS_VIS_API NativeThumbnailerStatus inspectWindowsUserLayout(
+            const WindowsReconcileEnv& env,
+            bool licht_enabled,
+            bool ply_enabled,
+            bool safe_mode,
+            std::stop_token stop = {});
+        [[nodiscard]] LFS_VIS_API NativeThumbnailerStatus reconcileWindowsUserLayout(
+            const WindowsReconcileEnv& env,
+            const NativeThumbnailerRequest& req,
+            std::stop_token stop = {});
         [[nodiscard]] LFS_VIS_API NativeThumbnailerStatus reconcileLinuxUserLayout(
             const LinuxReconcileEnv& env,
             bool licht_enabled,
+            bool ply_enabled,
             bool force_reinstall,
             std::stop_token stop = {});
     } // namespace detail

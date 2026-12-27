@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "Deze build bevat een nieuwere versie van lichtfeld-thumbnailer. Voer deze opdracht uit om /usr/local/bin/lichtfeld-thumbnailer bij te werken en klik daarna op Vernieuwen:",
   "preferences.thumbnails.externally_managed_hint": "Een andere registratie buiten uw gebruikersinstellingen verwerkt momenteel miniaturen voor .licht-bestanden.",
   "preferences.thumbnails.copy_command": "Opdracht kopiëren",
-  "preferences.thumbnails.refresh": "Vernieuwen"
+  "preferences.thumbnails.refresh": "Vernieuwen",
+  "preferences.thumbnails.ply_enabled": "3D Gaussian .ply-miniaturen in bestandsbeheer weergeven",
+  "preferences.thumbnails.ply_enabled_description": "Schakel optioneel in om miniaturen in bestandsbeheer te renderen voor 3D Gaussian Splatting .ply- en .compressed.ply-bestanden. Gewone mesh-.ply-bestanden worden zonder voorbeeld overgeslagen.",
+  "preferences.thumbnails.ply_scope_warning": "Geldt voor alle .ply-bestanden in bestandsbeheer. Niet-Gaussische mesh-.ply-bestanden worden zonder voorbeeld overgeslagen en een andere .ply-miniatuurprovider wordt mogelijk niet als terugval gebruikt. Uitschakelen herstelt uw vorige gebruikershandler.",
+  "preferences.thumbnails.ply_externally_managed_hint": "Er is buiten LichtFeld Studio ook een andere miniatuurhandler voor .ply-bestanden geregistreerd."
 }

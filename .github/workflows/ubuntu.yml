@@ -221,7 +221,7 @@ jobs:
 
       - name: Build and run native thumbnailer tests
         run: |
-          cmake --build build --target lichtfeld-thumbnailer lichtfeld_thumbnail_tests lichtfeld_visualizer_tests -j $(nproc)
+          cmake --build build --target lichtfeld-thumbnailer lichtfeld_thumbnail_tests lichtfeld_thumbnail_ply_tests lichtfeld_visualizer_tests -j $(nproc)
           ctest --test-dir build --output-on-failure --no-tests=error -R '^lichtfeld_thumbnail'
           mkdir -p "$RUNNER_TEMP/cuda-driver-stub"
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/cuda-driver-stub/libcuda.so.1"

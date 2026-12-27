@@ -648,3 +648,188 @@ def test_other_files_write_nothing(thumbnailer_bin, tmp_path, project):
         assert result.returncode == 1
         assert result.stderr.startswith("lichtfeld-thumbnailer: ")
         assert png is None
+
+
+def _make_standard_3dgs_ply(splats: list[tuple[float, ...]]) -> bytes:
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        f"element vertex {len(splats)}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    body = b"".join(struct.pack("<14f", *s) for s in splats)
+    return header + body
+
+
+def _make_compressed_3dgs_ply(legacy_12_float: bool = False, sh_coeffs: int = 0) -> bytes:
+    hdr = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "element chunk 1\n"
+        "property float min_x\nproperty float min_y\nproperty float min_z\n"
+        "property float max_x\nproperty float max_y\nproperty float max_z\n"
+        "property float min_scale_x\nproperty float min_scale_y\nproperty float min_scale_z\n"
+        "property float max_scale_x\nproperty float max_scale_y\nproperty float max_scale_z\n"
+    )
+    if not legacy_12_float:
+        hdr += (
+            "property float min_r\nproperty float min_g\nproperty float min_b\n"
+            "property float max_r\nproperty float max_g\nproperty float max_b\n"
+        )
+    hdr += (
+        "element vertex 1\n"
+        "property uint packed_position\n"
+        "property uint packed_rotation\n"
+        "property uint packed_scale\n"
+        "property uint packed_color\n"
+    )
+    if sh_coeffs > 0:
+        hdr += f"element sh 1\n" + "".join(
+            f"property uchar f_rest_{i}\n" for i in range(sh_coeffs)
+        )
+    hdr += "end_header\n"
+
+    chunk_vals = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0, -0.5, -0.5, -0.5, -0.5, -0.5, -0.5]
+    if not legacy_12_float:
+        chunk_vals += [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    chunk_bytes = struct.pack(f"<{len(chunk_vals)}f", *chunk_vals)
+
+    # Center (0,0,0), identity quat (mode=0, a=b=c=0 -> 512), scale=0, linear bright green (0,255,0,255).
+    packed_pos = (1024 << 21) | (512 << 11) | 1024
+    packed_rot = (0 << 30) | (512 << 20) | (512 << 10) | 512
+    packed_scl = 0
+    packed_col = (0 << 24) | (255 << 16) | (0 << 8) | 255
+    vert_bytes = struct.pack("<4I", packed_pos, packed_rot, packed_scl, packed_col)
+    sh_bytes = bytes([128] * sh_coeffs)
+    return hdr.encode("ascii") + chunk_bytes + vert_bytes + sh_bytes
+
+
+def test_standard_3dgs_ply_renders_normalized_png(thumbnailer_bin, tmp_path):
+    sh_c0 = 0.28209479177387814
+    dc_r = (1.0 - 0.5) / sh_c0
+    dc_0 = (0.0 - 0.5) / sh_c0
+    ply_data = _make_standard_3dgs_ply(
+        [(0.0, 0.0, 0.0, dc_r, dc_0, dc_0, 6.0, -0.5, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0)]
+    )
+    result, png = run(
+        thumbnailer_bin, tmp_path, ply_data, output="ply.png", size=128, source_name="scene.ply"
+    )
+    assert result.returncode == 0, result.stderr
+    w, h, pixels, chunks = parse_normalized_rgba_png(png)
+    assert (w, h) == (128, 128)
+    assert set(chunks) == {b"IHDR", b"IDAT", b"IEND"}
+    # Center pixel is bright red from the Gaussian splat.
+    c_off = (64 * 128 + 64) * 4
+    assert pixels[c_off + 0] > 180
+    assert pixels[c_off + 1] < 60
+    assert pixels[c_off + 3] == 255
+
+
+@pytest.mark.parametrize("legacy_12_float,sh_coeffs", [(False, 0), (True, 0), (False, 9)])
+def test_compressed_3dgs_ply_renders_linear_color(
+    thumbnailer_bin, tmp_path, legacy_12_float, sh_coeffs
+):
+    ply_data = _make_compressed_3dgs_ply(legacy_12_float=legacy_12_float, sh_coeffs=sh_coeffs)
+    result, png = run(
+        thumbnailer_bin,
+        tmp_path,
+        ply_data,
+        output="cmp.png",
+        size=64,
+        source_name="scene.compressed.ply",
+    )
+    assert result.returncode == 0, result.stderr
+    w, h, pixels, chunks = parse_normalized_rgba_png(png)
+    assert (w, h) == (64, 64)
+    assert set(chunks) == {b"IHDR", b"IDAT", b"IEND"}
+    # Center pixel must be bright green (linear RGBA, no double SH/sigmoid).
+    c_off = (32 * 64 + 32) * 4
+    assert pixels[c_off + 1] > 180
+    assert pixels[c_off + 0] < 60
+
+
+def test_ply_content_dispatch_ignores_extension(thumbnailer_bin, tmp_path):
+    ply_data = _make_compressed_3dgs_ply()
+    result, png = run(
+        thumbnailer_bin, tmp_path, ply_data, output="any.png", size=64, source_name="renamed.dat"
+    )
+    assert result.returncode == 0, result.stderr
+    w, h, _, _ = parse_normalized_rgba_png(png)
+    assert (w, h) == (64, 64)
+
+
+def test_standard_3dgs_ply_with_long_comments_renders(thumbnailer_bin, tmp_path):
+    sh_c0 = 0.28209479177387814
+    dc_r = (1.0 - 0.5) / sh_c0
+    dc_0 = (0.0 - 0.5) / sh_c0
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "comment Generated by LichtFeld Studio with many space separated metadata words here\n"
+        "obj_info k1 v1 k2 v2 k3 v3 k4 v4 k5 v5\n"
+        "element vertex 1\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        "property float opacity\n"
+        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+        "end_header\n"
+    ).encode("ascii")
+    body = struct.pack(
+        "<14f", 0.0, 0.0, 0.0, dc_r, dc_0, dc_0, 6.0, -0.5, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0
+    )
+    result, png = run(
+        thumbnailer_bin, tmp_path, header + body, output="comment.png", size=64, source_name="c.ply"
+    )
+    assert result.returncode == 0, result.stderr
+    w, h, _, _ = parse_normalized_rgba_png(png)
+    assert (w, h) == (64, 64)
+
+
+def test_all_invisible_opacity_ply_writes_nothing(thumbnailer_bin, tmp_path):
+    ply_data = _make_standard_3dgs_ply(
+        [(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -20.0, -0.5, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0)]
+    )
+    result, png = run(
+        thumbnailer_bin, tmp_path, ply_data, output="inv.png", size=64, source_name="inv.ply"
+    )
+    assert result.returncode == 1
+    assert result.stderr.startswith("lichtfeld-thumbnailer: ")
+    assert png is None
+
+
+@pytest.mark.parametrize(
+    "bad_ply",
+    [
+        # ASCII PLY rejected.
+        b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nend_header\n0\n",
+        # Ordinary triangle mesh rejected.
+        (
+            b"ply\nformat binary_little_endian 1.0\n"
+            b"element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+            b"element face 1\nproperty list uchar int vertex_indices\nend_header\n"
+            + bytes(64)
+        ),
+        # Plain XYZ+RGB point cloud rejected.
+        (
+            b"ply\nformat binary_little_endian 1.0\n"
+            b"element vertex 1\nproperty float x\nproperty float y\nproperty float z\n"
+            b"property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+            + bytes(15)
+        ),
+        # Truncated 3DGS PLY rejected.
+        _make_compressed_3dgs_ply()[:-1],
+    ],
+)
+def test_non_gaussian_and_malformed_ply_writes_nothing(thumbnailer_bin, tmp_path, bad_ply):
+    result, png = run(
+        thumbnailer_bin, tmp_path, bad_ply, output="bad.png", size=64, source_name="bad.ply"
+    )
+    assert result.returncode == 1
+    assert result.stderr.startswith("lichtfeld-thumbnailer: ")
+    assert png is None

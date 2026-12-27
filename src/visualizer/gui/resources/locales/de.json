@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "Dieser Build enthält eine neuere lichtfeld-thumbnailer-Datei. Führen Sie diesen Befehl aus, um /usr/local/bin/lichtfeld-thumbnailer zu aktualisieren, und klicken Sie dann auf Aktualisieren:",
   "preferences.thumbnails.externally_managed_hint": "Eine andere Registrierung außerhalb Ihrer Benutzereinstellungen übernimmt derzeit die Vorschaubilder für .licht-Dateien.",
   "preferences.thumbnails.copy_command": "Befehl kopieren",
-  "preferences.thumbnails.refresh": "Aktualisieren"
+  "preferences.thumbnails.refresh": "Aktualisieren",
+  "preferences.thumbnails.ply_enabled": "3D-Gaussian-.ply-Vorschaubilder im Dateimanager anzeigen",
+  "preferences.thumbnails.ply_enabled_description": "Optional aktivieren, um Vorschaubilder für 3D-Gaussian-Splatting-.ply- und .compressed.ply-Dateien im Dateimanager zu rendern. Normale Mesh-.ply-Dateien werden ohne Vorschau übersprungen.",
+  "preferences.thumbnails.ply_scope_warning": "Gilt für alle .ply-Dateien im Dateimanager. Normale Mesh-.ply-Dateien werden ohne Vorschau übersprungen, und ein anderer .ply-Vorschaudienst wird möglicherweise nicht als Ersatz ausgeführt. Beim Deaktivieren wird Ihr vorheriger benutzerspezifischer Handler wiederhergestellt.",
+  "preferences.thumbnails.ply_externally_managed_hint": "Außerhalb von LichtFeld Studio ist bereits ein weiterer Vorschaudienst für .ply-Dateien registriert."
 }

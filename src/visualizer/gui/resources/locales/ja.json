@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "このビルドには新しい lichtfeld-thumbnailer バイナリが含まれています。次のコマンドで /usr/local/bin/lichtfeld-thumbnailer を更新した後、「更新」をクリックしてください:",
   "preferences.thumbnails.externally_managed_hint": "現在、ユーザー設定外の別の登録が .licht ファイルのサムネイルを処理しています。",
   "preferences.thumbnails.copy_command": "コマンドをコピー",
-  "preferences.thumbnails.refresh": "更新"
+  "preferences.thumbnails.refresh": "更新",
+  "preferences.thumbnails.ply_enabled": "ファイルマネージャーで 3D Gaussian .ply のサムネイルを表示",
+  "preferences.thumbnails.ply_enabled_description": "3D Gaussian Splatting の .ply および .compressed.ply ファイルのサムネイルをファイルマネージャーで生成します（オプトイン）。通常のメッシュ .ply ファイルはプレビューなしでスキップされます。",
+  "preferences.thumbnails.ply_scope_warning": "ファイルマネージャー内のすべての .ply ファイルに適用されます。非ガウシアンメッシュの .ply ファイルはプレビューなしでスキップされ、別の .ply サムネイル生成ツールがフォールバックとして実行されない場合があります。オフにすると以前のユーザー設定ハンドラーが復元されます。",
+  "preferences.thumbnails.ply_externally_managed_hint": "LichtFeld Studio 以外にも .ply ファイル用のサムネイルハンドラーが登録されています。"
 }

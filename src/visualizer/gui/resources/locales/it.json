@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "Questa build include un eseguibile lichtfeld-thumbnailer più recente. Esegui questo comando per aggiornare /usr/local/bin/lichtfeld-thumbnailer, poi fai clic su Aggiorna:",
   "preferences.thumbnails.externally_managed_hint": "Un'altra registrazione al di fuori delle impostazioni utente gestisce attualmente le miniature dei file .licht.",
   "preferences.thumbnails.copy_command": "Copia comando",
-  "preferences.thumbnails.refresh": "Aggiorna"
+  "preferences.thumbnails.refresh": "Aggiorna",
+  "preferences.thumbnails.ply_enabled": "Mostra miniature 3D Gaussian .ply nel file manager",
+  "preferences.thumbnails.ply_enabled_description": "Attiva facoltativamente il rendering delle miniature nel file manager per i file .ply e .compressed.ply di 3D Gaussian Splatting. Le mesh .ply ordinarie vengono saltate senza anteprima.",
+  "preferences.thumbnails.ply_scope_warning": "Si applica a tutti i file .ply nel file manager. Le mesh .ply non gaussiane vengono saltate senza anteprima e un altro generatore di miniature .ply potrebbe non essere eseguito in alternativa. Disattivando questa opzione viene ripristinato il gestore utente precedente.",
+  "preferences.thumbnails.ply_externally_managed_hint": "È registrato anche un altro gestore di miniature per i file .ply al di fuori di LichtFeld Studio."
 }

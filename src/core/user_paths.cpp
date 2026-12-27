@@ -306,6 +306,7 @@ namespace lfs::core {
                                                                 }},
                                                         {"thumbnails", {
                                                                            {"licht_enabled", true},
+                                                                           {"ply_enabled", false},
                                                                        }},
                                                     });
         }

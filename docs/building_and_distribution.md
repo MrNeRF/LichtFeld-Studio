@@ -236,25 +236,49 @@ manifest before distribution signing.
 
 ### Project thumbnails in file managers
 
-LichtFeld Studio ships native C++ file manager thumbnailers for `.licht`
-projects on both Linux and Windows, with no Python, CUDA, or vcpkg runtime
-dependencies. Configure them in **Preferences → General → File Manager
-Thumbnails**.
+LichtFeld Studio ships native C++ file manager thumbnailers on both Linux and
+Windows, with no Python, CUDA, or vcpkg runtime dependencies. Configure them in
+**Preferences → General → File Manager Thumbnails**:
+
+- **`.licht` project thumbnails** (enabled by default): extracts, validates,
+  normalizes, and downscales the embedded PNG preview stored in the project
+  container.
+- **3DGS `.ply` / `.compressed.ply` thumbnails** (opt-in, disabled by default):
+  renders a bounded CPU EWA Gaussian splat preview with heuristic auto-framing
+  (robust percentile bounds, default `-Y` up). Supports
+  `binary_little_endian 1.0` standard 3DGS `.ply` files (`x,y,z`, `scale_0..2`,
+  WXYZ `rot_0..3`, `f_dc_0..2`, and `opacity` or `opacity_linear`) and
+  PlayCanvas `.compressed.ply` files (18-float and legacy 12-float 256-vertex
+  chunks, linear RGBA `packed_color`, and optional trailing `sh` elements).
+  ASCII files, big-endian files, ordinary meshes, and non-Gaussian point clouds
+  are rejected without emitting a thumbnail. Resource limits are enforced per
+  invocation: up to 2,000,000 stratified candidates read through a `<= 1 MiB`
+  streaming buffer, up to 131,072 retained splats, a 96 MiB working-memory
+  budget, and a 3-second cooperative monotonic deadline checked across parsing,
+  selection, projection, batched sorting, and rasterization (blocking OS I/O
+  cannot be preempted by a cooperative deadline).
 
 #### Linux
 
 `lichtfeld-thumbnailer` is a standalone native C++ binary invoked by
 freedesktop thumbnailers as `lichtfeld-thumbnailer %i %o %s` (and supports
-`--version`). It validates the `.licht` container head slots and embedded PNG
-chunks/CRCs, strips ancillary metadata, decodes with bounded memory,
-downscales preserving aspect ratio without upscaling (clamped to 16–1024 px,
-default 512 px), and atomically writes normalized RGBA8 PNG output.
+`--version`). It dispatches by validated file content: for `.licht` files it
+validates the container head slots and embedded PNG chunks/CRCs, strips
+ancillary metadata, decodes with bounded memory, and downscales preserving
+aspect ratio without upscaling (clamped to 16–1024 px, default 512 px); for
+3DGS `.ply` / `.compressed.ply` files it runs the bounded CPU EWA rasterizer.
+Output is always written atomically as normalized RGBA8 PNG.
 
 When enabled in Preferences, LichtFeld Studio copies `lichtfeld-thumbnailer`
 to `~/.local/bin/lichtfeld-thumbnailer`, installs the per-user MIME package
 (`$XDG_DATA_HOME/mime/packages/lichtfeld-studio.xml`), and writes a per-user
 thumbnailer descriptor (`$XDG_DATA_HOME/thumbnailers/lichtfeld-studio.thumbnailer`)
-pointing directly at the active binary.
+pointing directly at the active binary. Opting in to `.ply` thumbnails adds
+`model/x-ply;` to the per-user descriptor (never generic binary or text MIME
+types). Because `model/x-ply` covers all `.ply` files—including ordinary meshes
+for which `lichtfeld-thumbnailer` emits no thumbnail—desktop file managers do
+not guarantee falling back to another `.ply` thumbnailer while `.ply`
+thumbnails are enabled.
 
 - **GNOME (`bwrap` sandbox)**: GNOME runs thumbnailers inside `bubblewrap`,
   which binds `/usr` read-only and hides `$HOME`, so a binary in
@@ -299,8 +323,16 @@ thumbnailer.
 
 `LichtFeldThumbnail.dll` is a standalone out-of-process COM Shell thumbnail
 provider (`IInitializeWithStream` + `IThumbnailProvider`,
-`ThreadingModel=Apartment`, static `/MT` CRT, native WIC PNG decoding with
-Fant scaling, exporting only `DllGetClassObject` and `DllCanUnloadNow`).
+`ThreadingModel=Apartment`, static `/MT` CRT, exporting only
+`DllGetClassObject` and `DllCanUnloadNow`). It hosts two distinct COM classes
+in the same DLL:
+
+- `CLSID_LichtThumbnailProvider` (`{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}`):
+  native WIC PNG decoding (`CLSID_WICPngDecoder`) with Fant scaling for `.licht`
+  projects.
+- `CLSID_PlyThumbnailProvider` (`{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}`):
+  bounded CPU EWA Gaussian splat rendering to a top-down 32-bit premultiplied
+  DIB (`WTSAT_ARGB`) for opt-in `.ply` / `.compressed.ply` thumbnails.
 
 On startup (when enabled in Preferences and not in safe or headless mode),
 LichtFeld Studio copies and SHA-256 verifies `LichtFeldThumbnail.dll` from
@@ -313,11 +345,20 @@ beside `LichtFeld-Studio.exe` into a versioned per-user directory:
 where `<sha256_16>` is the 16-hex-character prefix of the DLL's SHA-256
 digest. Copying into `%LOCALAPPDATA%` lets portable builds be moved, upgraded,
 or deleted without Explorer locking the distribution folder. Studio registers
-the COM class and extension-level
-`.licht\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}` handler under
-`HKCU\Software\Classes` without touching file-open ProgID associations.
-Disabling thumbnails in Preferences removes the owned `HKCU` registration and
-notifies Explorer.
+each enabled COM class and extension-level
+`ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}` handler under
+`HKCU\Software\Classes` without touching `UserChoice`, `HKLM`, or file-open
+ProgID associations.
+
+Before registering `.ply` for the first time, Studio snapshots any pre-existing
+per-user `HKCU` `.ply` thumbnail handler once under
+`HKCU\Software\LichtFeldStudio\ThumbnailProvider\PriorPlyHandler` (never
+overwritten on upgrades or repairs). Opting out of `.ply` thumbnails restores
+that prior handler—or removes Studio's `.ply` ShellEx entry if none existed—only
+when the current registration is still owned by LichtFeld Studio. The staged
+`LichtFeldThumbnail.dll` stays installed as long as either `.licht` or `.ply`
+thumbnails remain enabled; disabling both removes the owned `HKCU`
+registrations and notifies Explorer.
 
 ## CMake Options
 

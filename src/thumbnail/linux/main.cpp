@@ -4,6 +4,7 @@
 
 #include "core/licht_preview.hpp"
 #include "core/limits.hpp"
+#include "core/ply_thumbnail.hpp"
 #include "core/stream.hpp"
 #include "linux/png_codec.hpp"
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <limits>
 #include <string>
@@ -273,66 +275,111 @@ namespace {
 } // namespace
 
 int main(const int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("lichtfeld-thumbnailer %s\n", LFS_THUMBNAIL_VERSION);
-        return 0;
-    }
+    try {
+        if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+            std::printf("lichtfeld-thumbnailer %s\n", LFS_THUMBNAIL_VERSION);
+            return 0;
+        }
 
-    if (argc != 3 && argc != 4) {
-        std::fprintf(stderr, "usage: lichtfeld-thumbnailer INPUT.licht OUTPUT.png [SIZE]\n");
-        return 2;
-    }
-
-    const char* input_path = argv[1];
-    const char* output_path = argv[2];
-    uint32_t target_size = lfs::thumbnail::kDefaultOutputSide;
-    if (argc == 4) {
-        if (!parseSizeArg(argv[3], target_size)) {
-            std::fprintf(stderr, "lichtfeld-thumbnailer: invalid size: %s\n", argv[3]);
+        if (argc != 3 && argc != 4) {
+            std::fprintf(stderr, "usage: lichtfeld-thumbnailer INPUT.{licht,ply} OUTPUT.png [SIZE]\n");
             return 2;
         }
-    }
 
-    UniqueFd in_fd(::open(input_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    if (!in_fd.valid()) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, std::strerror(errno));
+        const char* input_path = argv[1];
+        const char* output_path = argv[2];
+        uint32_t target_size = lfs::thumbnail::kDefaultOutputSide;
+        if (argc == 4) {
+            if (!parseSizeArg(argv[3], target_size)) {
+                std::fprintf(stderr, "lichtfeld-thumbnailer: invalid size: %s\n", argv[3]);
+                return 2;
+            }
+        }
+
+        UniqueFd in_fd(::open(input_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+        if (!in_fd.valid()) {
+            std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, std::strerror(errno));
+            return 1;
+        }
+
+        struct stat in_st {};
+        if (::fstat(in_fd.get(), &in_st) != 0) {
+            std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, std::strerror(errno));
+            return 1;
+        }
+        if (!S_ISREG(in_st.st_mode) || in_st.st_size < 0) {
+            std::fprintf(stderr, "lichtfeld-thumbnailer: %s: input is not a regular file\n", input_path);
+            return 1;
+        }
+
+        auto reader = lfs::thumbnail::FileByteReader::fromFd(
+            in_fd.get(), static_cast<uint64_t>(in_st.st_size), false);
+
+        std::vector<uint8_t> normalized_png;
+        std::string error_msg;
+
+        const auto input_format = lfs::thumbnail::detectThumbnailFormat(reader);
+        if (input_format == lfs::thumbnail::ThumbnailInputFormat::Ply) {
+            lfs::thumbnail::MemoryBudget budget(lfs::thumbnail::kPlyMaxWorkingMemoryBytes);
+            lfs::thumbnail::ScopedMemoryCharge rendered_charge;
+            lfs::thumbnail::RgbaImage rendered{};
+            lfs::thumbnail::PlyRenderOptions opts{};
+            opts.min_side = lfs::thumbnail::kMinOutputSide;
+            opts.max_side_cap = lfs::thumbnail::kMaxOutputSide;
+            const auto ply_status = lfs::thumbnail::renderPlyThumbnail(
+                reader, target_size, rendered, rendered_charge, budget, opts, &error_msg);
+            if (ply_status != lfs::thumbnail::PlyRenderStatus::Ok) {
+                lfs::thumbnail::releaseVectorWithCharge(rendered.rgba, rendered_charge);
+                std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n",
+                             input_path, error_msg.empty() ? "failed to render PLY thumbnail" : error_msg.c_str());
+                return 1;
+            }
+
+            // Preserve continuous memory accounting across render -> PNG encode handoff.
+            const size_t other_live = (budget.liveBytes() > rendered.rgba.size())
+                                          ? (budget.liveBytes() - rendered.rgba.size())
+                                          : 0u;
+            const size_t remaining_live = (budget.maxBytes() > other_live)
+                                              ? (budget.maxBytes() - other_live)
+                                              : 0u;
+            lfs::thumbnail::PngAllocLimits encode_limits{};
+            encode_limits.max_live_bytes = std::min(remaining_live, lfs::thumbnail::kLinuxMaxLiveAllocBytes);
+            encode_limits.max_single_alloc_bytes = lfs::thumbnail::kLinuxMaxSingleAllocBytes;
+            const bool encoded = lfs::thumbnail::encodeRgbaToPng(
+                rendered, normalized_png, &error_msg, encode_limits);
+            lfs::thumbnail::releaseVectorWithCharge(rendered.rgba, rendered_charge);
+            if (!encoded) {
+                std::fprintf(stderr, "lichtfeld-thumbnailer: %s: the preview %s\n",
+                             input_path, error_msg.empty() ? "could not be encoded" : error_msg.c_str());
+                return 1;
+            }
+        } else {
+            std::vector<uint8_t> raw_png;
+            const auto status = lfs::thumbnail::readLichtPreviewBytes(reader, raw_png, &error_msg);
+            if (status != lfs::thumbnail::LichtPreviewStatus::Ok) {
+                std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n",
+                             input_path, error_msg.empty() ? "failed to read preview" : error_msg.c_str());
+                return 1;
+            }
+            if (!lfs::thumbnail::normalizePngThumbnail(
+                    raw_png.data(), raw_png.size(), target_size, normalized_png, &error_msg)) {
+                std::fprintf(stderr, "lichtfeld-thumbnailer: %s: the preview %s\n",
+                             input_path, error_msg.empty() ? "could not be decoded" : error_msg.c_str());
+                return 1;
+            }
+        }
+
+        if (!writeOutputAtomic(output_path, normalized_png, in_st, error_msg)) {
+            std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, error_msg.c_str());
+            return 1;
+        }
+
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "lichtfeld-thumbnailer: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "lichtfeld-thumbnailer: unexpected internal error\n");
         return 1;
     }
-
-    struct stat in_st {};
-    if (::fstat(in_fd.get(), &in_st) != 0) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, std::strerror(errno));
-        return 1;
-    }
-    if (!S_ISREG(in_st.st_mode) || in_st.st_size < 0) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: input is not a regular file\n", input_path);
-        return 1;
-    }
-
-    auto reader = lfs::thumbnail::FileByteReader::fromFd(
-        in_fd.get(), static_cast<uint64_t>(in_st.st_size), false);
-
-    std::vector<uint8_t> raw_png;
-    std::string error_msg;
-    const auto status = lfs::thumbnail::readLichtPreviewBytes(reader, raw_png, &error_msg);
-    if (status != lfs::thumbnail::LichtPreviewStatus::Ok) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n",
-                     input_path, error_msg.empty() ? "failed to read preview" : error_msg.c_str());
-        return 1;
-    }
-
-    std::vector<uint8_t> normalized_png;
-    if (!lfs::thumbnail::normalizePngThumbnail(
-            raw_png.data(), raw_png.size(), target_size, normalized_png, &error_msg)) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: the preview %s\n",
-                     input_path, error_msg.empty() ? "could not be decoded" : error_msg.c_str());
-        return 1;
-    }
-
-    if (!writeOutputAtomic(output_path, normalized_png, in_st, error_msg)) {
-        std::fprintf(stderr, "lichtfeld-thumbnailer: %s: %s\n", input_path, error_msg.c_str());
-        return 1;
-    }
-
-    return 0;
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "../core/limits.hpp"
 #include "../core/stream.hpp"
 
 #ifdef _WIN32
@@ -98,7 +99,8 @@ namespace lfs::thumbnail {
 
     class IStreamByteReader final : public ByteReader {
     public:
-        explicit IStreamByteReader(IStream* stream) noexcept {
+        explicit IStreamByteReader(IStream* stream, const Deadline* deadline = nullptr) noexcept
+            : deadline_(deadline) {
             stream_.copyFrom(stream);
         }
 
@@ -107,9 +109,15 @@ namespace lfs::thumbnail {
         IStreamByteReader(const IStreamByteReader&) = delete;
         IStreamByteReader& operator=(const IStreamByteReader&) = delete;
 
+        [[nodiscard]] bool timedOut() const noexcept { return timed_out_; }
+
         bool size(uint64_t& out) noexcept override {
             out = 0;
             if (!stream_) {
+                return false;
+            }
+            if (deadline_ != nullptr && deadline_->expired()) {
+                timed_out_ = true;
                 return false;
             }
 
@@ -118,6 +126,10 @@ namespace lfs::thumbnail {
 
             STATSTG stat{};
             if (SUCCEEDED(stream_->Stat(&stat, STATFLAG_NONAME))) {
+                if (deadline_ != nullptr && deadline_->expired()) {
+                    timed_out_ = true;
+                    return false;
+                }
                 if (stat.cbSize.QuadPart > kMaxSignedPos) {
                     return false;
                 }
@@ -125,9 +137,17 @@ namespace lfs::thumbnail {
                 return true;
             }
 
+            if (deadline_ != nullptr && deadline_->expired()) {
+                timed_out_ = true;
+                return false;
+            }
             LARGE_INTEGER zero{};
             ULARGE_INTEGER end_pos{};
             if (FAILED(stream_->Seek(zero, STREAM_SEEK_END, &end_pos))) {
+                return false;
+            }
+            if (deadline_ != nullptr && deadline_->expired()) {
+                timed_out_ = true;
                 return false;
             }
             if (end_pos.QuadPart > kMaxSignedPos) {
@@ -139,6 +159,10 @@ namespace lfs::thumbnail {
 
         bool readAt(const uint64_t offset, void* dst, const size_t len) noexcept override {
             if (!stream_) {
+                return false;
+            }
+            if (deadline_ != nullptr && deadline_->expired()) {
+                timed_out_ = true;
                 return false;
             }
 
@@ -174,12 +198,17 @@ namespace lfs::thumbnail {
                 return false;
             }
 
-            // Read in bounded chunks so 64-bit lengths never truncate to ULONG
-            // and short/partial reads from COM stream proxies complete cleanly.
+            // Read in bounded chunks so 64-bit lengths never truncate to ULONG,
+            // short/partial reads from COM stream proxies complete cleanly, and
+            // cooperative deadlines are checked across partial reads.
             constexpr size_t kMaxReadChunk = 1u * 1024u * 1024u;
             auto* out_bytes = static_cast<uint8_t*>(dst);
             size_t total_read = 0;
             while (total_read < len) {
+                if (deadline_ != nullptr && deadline_->expired()) {
+                    timed_out_ = true;
+                    return false;
+                }
                 const ULONG chunk = static_cast<ULONG>(
                     std::min<size_t>(len - total_read, kMaxReadChunk));
                 ULONG bytes_read = 0;
@@ -189,11 +218,17 @@ namespace lfs::thumbnail {
                 }
                 total_read += static_cast<size_t>(bytes_read);
             }
+            if (deadline_ != nullptr && deadline_->expired()) {
+                timed_out_ = true;
+                return false;
+            }
             return true;
         }
 
     private:
         ComPtr<IStream> stream_;
+        const Deadline* deadline_ = nullptr;
+        bool timed_out_ = false;
     };
 
 } // namespace lfs::thumbnail

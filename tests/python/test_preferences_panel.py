@@ -79,6 +79,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
             "supported": True,
             "safe_mode": False,
             "licht_enabled": True,
+            "ply_enabled": False,
             "installed": True,
             "working": True,
             "pending": False,
@@ -87,6 +88,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
             "system_install_required": False,
             "outdated": False,
             "externally_managed": False,
+            "ply_externally_managed": False,
             "state": "enabled",
             "status_key": "preferences.thumbnails.status_enabled",
             "install_path": "/home/tester/.local/bin/lichtfeld-thumbnailer",
@@ -94,6 +96,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
             "detail": "",
         },
         set_licht_thumbnails_calls=[],
+        set_ply_thumbnails_calls=[],
         refresh_thumbnailer_calls=[],
         file_associations=[],
         file_association_set_calls=[],
@@ -152,10 +155,24 @@ def preferences_panel_module(monkeypatch, tmp_path):
         enabled = bool(enabled)
         state.set_licht_thumbnails_calls.append(enabled)
         state.thumbnailer_status["licht_enabled"] = enabled
-        state.thumbnailer_status["state"] = "enabled" if enabled else "disabled"
+        any_enabled = enabled or bool(state.thumbnailer_status["ply_enabled"])
+        state.thumbnailer_status["state"] = "enabled" if any_enabled else "disabled"
         state.thumbnailer_status["status_key"] = (
             "preferences.thumbnails.status_enabled"
-            if enabled
+            if any_enabled
+            else "preferences.thumbnails.status_disabled"
+        )
+        return True
+
+    def set_ply_thumbnails_enabled(enabled):
+        enabled = bool(enabled)
+        state.set_ply_thumbnails_calls.append(enabled)
+        state.thumbnailer_status["ply_enabled"] = enabled
+        any_enabled = bool(state.thumbnailer_status["licht_enabled"]) or enabled
+        state.thumbnailer_status["state"] = "enabled" if any_enabled else "disabled"
+        state.thumbnailer_status["status_key"] = (
+            "preferences.thumbnails.status_enabled"
+            if any_enabled
             else "preferences.thumbnails.status_disabled"
         )
         return True
@@ -222,6 +239,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
         get_mcp_status=lambda: dict(state.mcp_status),
         get_thumbnailer_status=lambda: dict(state.thumbnailer_status),
         set_licht_thumbnails_enabled=set_licht_thumbnails_enabled,
+        set_ply_thumbnails_enabled=set_ply_thumbnails_enabled,
         refresh_native_thumbnailer=refresh_native_thumbnailer,
         get_vr_preferences=lambda: dict(state.vr_preferences),
         set_vr_preferences=lambda *values, persist=True: (
@@ -2218,6 +2236,8 @@ def test_thumbnails_section_toggle_refresh_and_safe_mode(preferences_panel_modul
     assert "thumbnails" in panel.EXPANDABLE_SECTIONS
     assert panel._thumbnails_supported() is True
     assert panel._thumbnails_licht_enabled() is True
+    assert panel._thumbnails_ply_enabled() is False
+    assert panel._thumbnails_ply_externally_managed() is False
     assert panel._thumbnails_status_text() == "preferences.thumbnails.status_enabled"
     assert panel._thumbnails_install_path() == "/home/tester/.local/bin/lichtfeld-thumbnailer"
 
@@ -2226,14 +2246,24 @@ def test_thumbnails_section_toggle_refresh_and_safe_mode(preferences_panel_modul
     assert panel._thumbnails_licht_enabled() is False
     assert "thumbnails_licht_enabled" in dirty
 
+    panel._set_thumbnails_ply_enabled(True)
+    assert state.set_ply_thumbnails_calls == [True]
+    assert panel._thumbnails_ply_enabled() is True
+    assert "thumbnails_ply_enabled" in dirty
+
+    state.thumbnailer_status["ply_externally_managed"] = True
+    assert panel._thumbnails_ply_externally_managed() is True
+
     panel._on_refresh_thumbnails(None, None, None)
     assert state.refresh_thumbnailer_calls == [True]
 
-    # Safe mode must block toggle and refresh mutations.
+    # Safe mode must block .licht, .ply, and refresh mutations.
     state.thumbnailer_status["safe_mode"] = True
     panel._set_thumbnails_licht_enabled(True)
+    panel._set_thumbnails_ply_enabled(False)
     panel._on_refresh_thumbnails(None, None, None)
     assert state.set_licht_thumbnails_calls == [False]
+    assert state.set_ply_thumbnails_calls == [True]
     assert state.refresh_thumbnailer_calls == [True]
 
 
@@ -2273,15 +2303,19 @@ def test_thumbnails_gnome_sandbox_outdated_and_copy_command(preferences_panel_mo
     assert panel._thumbnails_error() == "update-mime-database not found"
 
 
-def test_general_reset_reenables_licht_thumbnails_unless_safe_mode(preferences_panel_module):
+def test_general_reset_restores_thumbnail_defaults_unless_safe_mode(preferences_panel_module):
     module, state = preferences_panel_module
     panel = module.PreferencesPanel()
 
     panel._set_thumbnails_licht_enabled(False)
+    panel._set_thumbnails_ply_enabled(True)
     assert state.set_licht_thumbnails_calls == [False]
+    assert state.set_ply_thumbnails_calls == [True]
     panel._reset_section("general")
     assert state.set_licht_thumbnails_calls == [False, True]
+    assert state.set_ply_thumbnails_calls == [True, False]
 
     state.thumbnailer_status["safe_mode"] = True
     panel._reset_section("general")
     assert state.set_licht_thumbnails_calls == [False, True]
+    assert state.set_ply_thumbnails_calls == [True, False]

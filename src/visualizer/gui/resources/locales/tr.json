@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "Bu derleme daha yeni bir lichtfeld-thumbnailer ikili dosyası içerir. /usr/local/bin/lichtfeld-thumbnailer dosyasını güncellemek için bu komutu çalıştırın ve ardından Yenile'ye tıklayın:",
   "preferences.thumbnails.externally_managed_hint": "Kullanıcı ayarlarınızın dışındaki başka bir kayıt şu anda .licht dosyaları için küçük resimleri işliyor.",
   "preferences.thumbnails.copy_command": "Komutu kopyala",
-  "preferences.thumbnails.refresh": "Yenile"
+  "preferences.thumbnails.refresh": "Yenile",
+  "preferences.thumbnails.ply_enabled": "Dosya yöneticisinde 3D Gaussian .ply küçük resimlerini göster",
+  "preferences.thumbnails.ply_enabled_description": "3D Gaussian Splatting .ply ve .compressed.ply dosyaları için dosya yöneticisinde küçük resim oluşturmayı isteğe bağlı olarak etkinleştirin. Sıradan ağ .ply dosyaları önizleme olmadan atlanır.",
+  "preferences.thumbnails.ply_scope_warning": "Dosya yöneticinizdeki tüm .ply dosyaları için geçerlidir. Gaussian olmayan ağ .ply dosyaları önizleme olmadan atlanır ve başka bir .ply küçük resim sağlayıcısı yedek olarak çalışmayabilir. Bunu kapatmak önceki kullanıcı işleyicinizi geri yükler.",
+  "preferences.thumbnails.ply_externally_managed_hint": "LichtFeld Studio dışında .ply dosyaları için başka bir küçük resim işleyicisi de kayıtlı."
 }

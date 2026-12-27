@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "A newer lichtfeld-thumbnailer binary is bundled with this build. Run this command to update /usr/local/bin/lichtfeld-thumbnailer, then click Refresh:",
   "preferences.thumbnails.externally_managed_hint": "Another registration outside your user settings is currently handling thumbnails for .licht files.",
   "preferences.thumbnails.copy_command": "Copy command",
-  "preferences.thumbnails.refresh": "Refresh"
+  "preferences.thumbnails.refresh": "Refresh",
+  "preferences.thumbnails.ply_enabled": "Show 3D Gaussian .ply thumbnails in file manager",
+  "preferences.thumbnails.ply_enabled_description": "Opt in to render file manager thumbnails for 3D Gaussian Splatting .ply and .compressed.ply files. Ordinary non-Gaussian .ply meshes are skipped without preview.",
+  "preferences.thumbnails.ply_scope_warning": "Applies to all .ply files in your file manager. Non-Gaussian mesh .ply files are skipped without preview, and another .ply thumbnailer may not run as a fallback. Turning this off restores your previous per-user handler.",
+  "preferences.thumbnails.ply_externally_managed_hint": "Another thumbnail handler is also registered for .ply files outside LichtFeld Studio."
 }

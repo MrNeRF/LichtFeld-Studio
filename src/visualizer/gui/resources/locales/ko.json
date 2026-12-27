@@ -4916,5 +4916,9 @@
   "preferences.thumbnails.outdated_hint": "이 빌드에 더 최신 버전의 lichtfeld-thumbnailer 바이너리가 포함되어 있습니다. 아래 명령을 실행하여 /usr/local/bin/lichtfeld-thumbnailer를 업데이트한 뒤 새로 고침을 클릭하세요:",
   "preferences.thumbnails.externally_managed_hint": "현재 사용자 설정 외부의 다른 등록이 .licht 파일의 썸네일을 처리하고 있습니다.",
   "preferences.thumbnails.copy_command": "명령 복사",
-  "preferences.thumbnails.refresh": "새로 고침"
+  "preferences.thumbnails.refresh": "새로 고침",
+  "preferences.thumbnails.ply_enabled": "파일 관리자에서 3D Gaussian .ply 썸네일 표시",
+  "preferences.thumbnails.ply_enabled_description": "3D Gaussian Splatting .ply 및 .compressed.ply 파일의 썸네일을 파일 관리자에서 렌더링하도록 선택적으로 활성화합니다. 일반 메시 .ply 파일은 미리 보기 없이 건너뜁니다.",
+  "preferences.thumbnails.ply_scope_warning": "파일 관리자의 모든 .ply 파일에 적용됩니다. 비가우시안 메시 .ply 파일은 미리 보기 없이 건너뛰며, 다른 .ply 썸네일 생성기가 대체 실행되지 않을 수 있습니다. 이 옵션을 끄면 이전 사용자별 핸들러가 복원됩니다.",
+  "preferences.thumbnails.ply_externally_managed_hint": "LichtFeld Studio 외부에도 .ply 파일용 썸네일 핸들러가 등록되어 있습니다."
 }

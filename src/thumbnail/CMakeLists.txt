@@ -30,6 +30,9 @@ set(LFS_THUMBNAIL_CORE_SOURCES
     core/licht_preview.cpp
     core/png_validator.cpp
     core/image.cpp
+    core/ply_reader.cpp
+    core/splat_rasterizer.cpp
+    core/ply_thumbnail.cpp
 )
 
 set(LFS_THUMBNAIL_CORE_HEADERS
@@ -39,6 +42,9 @@ set(LFS_THUMBNAIL_CORE_HEADERS
     core/licht_preview.hpp
     core/png_validator.hpp
     core/image.hpp
+    core/ply_reader.hpp
+    core/splat_rasterizer.hpp
+    core/ply_thumbnail.hpp
 )
 
 # Dynamic-CRT / default static core library used by tests and the Linux CLI.
@@ -170,13 +176,27 @@ if(_lfs_thumbnail_standalone)
     if(LFS_THUMBNAIL_BUILD_STANDALONE_TESTS)
         enable_testing()
         find_package(GTest REQUIRED)
+        find_package(Threads REQUIRED)
+
         add_executable(lichtfeld_thumbnail_tests
             "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/test_thumbnail_core.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/test_thumbnail_windows.cpp"
         )
         target_link_libraries(lichtfeld_thumbnail_tests PRIVATE
             lfs_thumbnail_core
             GTest::gtest_main
+            Threads::Threads
         )
+        if(WIN32)
+            target_link_libraries(lichtfeld_thumbnail_tests PRIVATE
+                ole32
+                gdi32
+                uuid
+            )
+            if(TARGET LichtFeldThumbnail)
+                add_dependencies(lichtfeld_thumbnail_tests LichtFeldThumbnail)
+            endif()
+        endif()
         set_target_properties(lichtfeld_thumbnail_tests PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
@@ -184,10 +204,36 @@ if(_lfs_thumbnail_standalone)
         )
         if(MSVC)
             target_compile_options(lichtfeld_thumbnail_tests PRIVATE /W4 /permissive- /utf-8)
+            target_compile_definitions(lichtfeld_thumbnail_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         else()
             target_compile_options(lichtfeld_thumbnail_tests PRIVATE -Wall -Wextra -Wpedantic)
         endif()
         add_test(NAME lichtfeld_thumbnail_tests COMMAND lichtfeld_thumbnail_tests)
+        if(WIN32 AND TARGET LichtFeldThumbnail)
+            set_property(TEST lichtfeld_thumbnail_tests APPEND PROPERTY
+                ENVIRONMENT "LFS_THUMBNAIL_DLL_PATH=$<TARGET_FILE:LichtFeldThumbnail>")
+        endif()
+
+        add_executable(lichtfeld_thumbnail_ply_tests
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/test_thumbnail_ply.cpp"
+        )
+        target_link_libraries(lichtfeld_thumbnail_ply_tests PRIVATE
+            lfs_thumbnail_core
+            GTest::gtest_main
+            Threads::Threads
+        )
+        set_target_properties(lichtfeld_thumbnail_ply_tests PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        if(MSVC)
+            target_compile_options(lichtfeld_thumbnail_ply_tests PRIVATE /W4 /permissive- /utf-8)
+            target_compile_definitions(lichtfeld_thumbnail_ply_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        else()
+            target_compile_options(lichtfeld_thumbnail_ply_tests PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        add_test(NAME lichtfeld_thumbnail_ply_tests COMMAND lichtfeld_thumbnail_ply_tests)
     endif()
 endif()
 unset(_lfs_thumbnail_standalone)

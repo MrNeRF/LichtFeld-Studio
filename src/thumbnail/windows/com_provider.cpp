@@ -12,7 +12,9 @@
 
 #include "../core/licht_preview.hpp"
 #include "../core/limits.hpp"
+#include "../core/ply_thumbnail.hpp"
 #include "clsid.hpp"
+#include "dib_convert.hpp"
 #include "istream_reader.hpp"
 #include "wic_decoder.hpp"
 
@@ -21,6 +23,7 @@
 #include <thumbcache.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <new>
@@ -32,6 +35,11 @@ namespace lfs::thumbnail {
 
         std::atomic<long> g_object_count{0};
         std::atomic<long> g_server_locks{0};
+
+        enum class ProviderKind {
+            Licht,
+            Ply,
+        };
 
         class ScopedSrwLock {
         public:
@@ -50,10 +58,10 @@ namespace lfs::thumbnail {
             SRWLOCK& lock_;
         };
 
-        class LichtThumbnailProvider final : public IInitializeWithStream,
-                                             public IThumbnailProvider {
+        class ThumbnailProvider final : public IInitializeWithStream,
+                                        public IThumbnailProvider {
         public:
-            LichtThumbnailProvider() noexcept {
+            explicit ThumbnailProvider(const ProviderKind kind) noexcept : kind_(kind) {
                 g_object_count.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -124,31 +132,10 @@ namespace lfs::thumbnail {
                         return E_INVALIDARG;
                     }
 
-                    std::vector<uint8_t> png_bytes;
-                    LichtPreviewStatus status = LichtPreviewStatus::InvalidFormat;
-                    {
-                        // Serialize seek/read access against the mutable IStream cursor.
-                        ScopedSrwLock guard(lock_);
-                        if (!initialized_ || !stream_) {
-                            return E_UNEXPECTED;
-                        }
-                        IStreamByteReader reader(stream_.get());
-                        status = readLichtPreviewBytes(reader, png_bytes);
+                    if (kind_ == ProviderKind::Ply) {
+                        return getPlyThumbnail(cx, phbmp, pdwAlpha);
                     }
-                    if (status != LichtPreviewStatus::Ok) {
-                        return WTS_E_FAILEDEXTRACTION;
-                    }
-
-                    const HRESULT hr = decodeAndScalePngToDib(png_bytes.data(), png_bytes.size(),
-                                                              cx, phbmp, pdwAlpha);
-                    if (FAILED(hr)) {
-                        *phbmp = nullptr;
-                        *pdwAlpha = WTSAT_UNKNOWN;
-                        return (hr == E_OUTOFMEMORY || hr == E_INVALIDARG)
-                                   ? hr
-                                   : WTS_E_FAILEDEXTRACTION;
-                    }
-                    return S_OK;
+                    return getLichtThumbnail(cx, phbmp, pdwAlpha);
                 } catch (const std::bad_alloc&) {
                     if (phbmp != nullptr) {
                         *phbmp = nullptr;
@@ -169,11 +156,118 @@ namespace lfs::thumbnail {
             }
 
         private:
-            ~LichtThumbnailProvider() noexcept {
+            ~ThumbnailProvider() noexcept {
                 stream_.reset();
                 g_object_count.fetch_sub(1, std::memory_order_acq_rel);
             }
 
+            HRESULT getLichtThumbnail(const UINT cx, HBITMAP* const phbmp,
+                                      WTS_ALPHATYPE* const pdwAlpha) {
+                std::vector<uint8_t> png_bytes;
+                LichtPreviewStatus status = LichtPreviewStatus::InvalidFormat;
+                {
+                    // Serialize seek/read access against the mutable IStream cursor.
+                    ScopedSrwLock guard(lock_);
+                    if (!initialized_ || !stream_) {
+                        return E_UNEXPECTED;
+                    }
+                    IStreamByteReader reader(stream_.get());
+                    status = readLichtPreviewBytes(reader, png_bytes);
+                }
+                if (status != LichtPreviewStatus::Ok) {
+                    return WTS_E_FAILEDEXTRACTION;
+                }
+
+                const HRESULT hr =
+                    decodeAndScalePngToDib(png_bytes.data(), png_bytes.size(), cx, phbmp, pdwAlpha);
+                if (FAILED(hr)) {
+                    *phbmp = nullptr;
+                    *pdwAlpha = WTSAT_UNKNOWN;
+                    return (hr == E_OUTOFMEMORY || hr == E_INVALIDARG) ? hr
+                                                                       : WTS_E_FAILEDEXTRACTION;
+                }
+                return S_OK;
+            }
+
+            HRESULT getPlyThumbnail(const UINT cx, HBITMAP* const phbmp,
+                                    WTS_ALPHATYPE* const pdwAlpha) {
+                PlyRenderOptions options{};
+                options.min_side = 1u;
+                options.max_side_cap = kMaxOutputSide;
+                const Deadline deadline(options.deadline_ms);
+                options.external_deadline = &deadline;
+
+                // Declare MemoryBudget and ScopedMemoryCharge BEFORE rendered so
+                // C++ reverse destruction frees rendered.rgba before releasing charge.
+                MemoryBudget budget(options.max_working_memory_bytes);
+                ScopedMemoryCharge image_charge;
+                RgbaImage rendered;
+                PlyRenderStatus status = PlyRenderStatus::InvalidFormat;
+                bool stream_timed_out = false;
+
+                {
+                    // Serialize seek/read access against the mutable IStream cursor
+                    // and share the exact monotonic deadline across COM reads and
+                    // PLY parsing/rasterization.
+                    ScopedSrwLock guard(lock_);
+                    if (!initialized_ || !stream_) {
+                        return E_UNEXPECTED;
+                    }
+                    IStreamByteReader reader(stream_.get(), &deadline);
+                    status =
+                        renderPlyThumbnail(reader, cx, rendered, image_charge, budget, options);
+                    stream_timed_out = reader.timedOut();
+                }
+
+                if (status == PlyRenderStatus::Timeout || stream_timed_out || deadline.expired()) {
+                    return WTS_E_EXTRACTIONTIMEDOUT;
+                }
+                if (status == PlyRenderStatus::OutOfMemory) {
+                    return E_OUTOFMEMORY;
+                }
+                if (status != PlyRenderStatus::Ok) {
+                    return WTS_E_FAILEDEXTRACTION;
+                }
+
+                const uint32_t max_allowed = std::min<uint32_t>(cx, kMaxOutputSide);
+                if (rendered.width == 0 || rendered.height == 0 ||
+                    rendered.width > max_allowed || rendered.height > max_allowed) {
+                    return WTS_E_FAILEDEXTRACTION;
+                }
+
+                DibLayout dib_layout{};
+                if (!computeDib32Layout(rendered.width, rendered.height, dib_layout, max_allowed)) {
+                    return WTS_E_FAILEDEXTRACTION;
+                }
+                ScopedMemoryCharge dib_charge;
+                if (!dib_charge.acquire(budget, static_cast<size_t>(dib_layout.total_bytes))) {
+                    return E_OUTOFMEMORY;
+                }
+
+                HBITMAP hbmp = nullptr;
+                const HRESULT hr = createTopDownDibFromRgba(rendered.rgba.data(),
+                                                            rendered.rgba.size(), rendered.width,
+                                                            rendered.height, &hbmp);
+                if (FAILED(hr)) {
+                    *phbmp = nullptr;
+                    *pdwAlpha = WTSAT_UNKNOWN;
+                    return (hr == E_OUTOFMEMORY || hr == E_INVALIDARG) ? hr
+                                                                       : WTS_E_FAILEDEXTRACTION;
+                }
+                if (deadline.expired()) {
+                    if (hbmp != nullptr) {
+                        ::DeleteObject(hbmp);
+                    }
+                    *phbmp = nullptr;
+                    *pdwAlpha = WTSAT_UNKNOWN;
+                    return WTS_E_EXTRACTIONTIMEDOUT;
+                }
+                *phbmp = hbmp;
+                *pdwAlpha = WTSAT_ARGB;
+                return S_OK;
+            }
+
+            ProviderKind kind_ = ProviderKind::Licht;
             std::atomic<ULONG> ref_count_{1};
             SRWLOCK lock_ = SRWLOCK_INIT;
             ComPtr<IStream> stream_;
@@ -182,7 +276,7 @@ namespace lfs::thumbnail {
 
         class ClassFactory final : public IClassFactory {
         public:
-            ClassFactory() noexcept {
+            explicit ClassFactory(const ProviderKind kind) noexcept : kind_(kind) {
                 g_object_count.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -229,7 +323,7 @@ namespace lfs::thumbnail {
                         return CLASS_E_NOAGGREGATION;
                     }
 
-                    auto* const provider = new (std::nothrow) LichtThumbnailProvider();
+                    auto* const provider = new (std::nothrow) ThumbnailProvider(kind_);
                     if (provider == nullptr) {
                         return E_OUTOFMEMORY;
                     }
@@ -267,6 +361,7 @@ namespace lfs::thumbnail {
                 g_object_count.fetch_sub(1, std::memory_order_acq_rel);
             }
 
+            ProviderKind kind_ = ProviderKind::Licht;
             std::atomic<ULONG> ref_count_{1};
         };
 
@@ -287,11 +382,16 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
         }
         *ppv = nullptr;
 
-        if (!::IsEqualCLSID(rclsid, lfs::thumbnail::CLSID_LichtThumbnailProvider)) {
+        lfs::thumbnail::ProviderKind kind = lfs::thumbnail::ProviderKind::Licht;
+        if (::IsEqualCLSID(rclsid, lfs::thumbnail::CLSID_LichtThumbnailProvider)) {
+            kind = lfs::thumbnail::ProviderKind::Licht;
+        } else if (::IsEqualCLSID(rclsid, lfs::thumbnail::CLSID_PlyThumbnailProvider)) {
+            kind = lfs::thumbnail::ProviderKind::Ply;
+        } else {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
 
-        auto* const factory = new (std::nothrow) lfs::thumbnail::ClassFactory();
+        auto* const factory = new (std::nothrow) lfs::thumbnail::ClassFactory(kind);
         if (factory == nullptr) {
             return E_OUTOFMEMORY;
         }

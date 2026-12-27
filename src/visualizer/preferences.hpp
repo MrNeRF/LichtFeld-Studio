@@ -29,6 +29,7 @@ namespace lfs::vis {
 
     struct ThumbnailPreferences {
         bool licht_enabled = true;
+        bool ply_enabled = false;
     };
 
     struct VrPreferences {

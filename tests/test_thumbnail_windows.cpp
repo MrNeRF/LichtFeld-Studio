@@ -3,7 +3,9 @@
 
 #include "core/crc.hpp"
 #include "core/limits.hpp"
+#include "core/ply_thumbnail.hpp"
 #include "core/png_validator.hpp"
+#include "core/stream.hpp"
 #include "windows/clsid.hpp"
 #include "windows/dib_convert.hpp"
 #include "windows/wic_decoder.hpp"
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -47,6 +50,14 @@ namespace {
         EXPECT_EQ(formatGuidBracedWide(kLichtThumbnailClsidParts),
                   std::wstring(kLichtThumbnailClsidStr));
 
+        EXPECT_EQ(formatGuidBraced(kPlyThumbnailClsidParts),
+                  "{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}");
+        EXPECT_EQ(formatGuidBraced(kPlyThumbnailClsidParts),
+                  std::string(kPlyThumbnailClsidAscii));
+        EXPECT_EQ(formatGuidBracedWide(kPlyThumbnailClsidParts),
+                  std::wstring(kPlyThumbnailClsidStr));
+        EXPECT_NE(kPlyThumbnailClsidParts, kLichtThumbnailClsidParts);
+
         EXPECT_EQ(formatGuidBraced(kThumbnailProviderShellExIidParts),
                   "{E357FCCD-A995-4576-B01F-234630154E96}");
         EXPECT_EQ(formatGuidBraced(kThumbnailProviderShellExIidParts),
@@ -70,6 +81,14 @@ namespace {
         GuidParts shell_iid{};
         ASSERT_TRUE(parseGuidBraced("{E357FCCD-A995-4576-B01F-234630154E96}", shell_iid));
         EXPECT_EQ(shell_iid, kThumbnailProviderShellExIidParts);
+
+        GuidParts ply_clsid{};
+        ASSERT_TRUE(parseGuidBraced("{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}", ply_clsid));
+        EXPECT_EQ(ply_clsid, kPlyThumbnailClsidParts);
+
+        GuidParts ply_lower{};
+        ASSERT_TRUE(parseGuidBraced("{b8c5e3f2-7d9a-4e4b-8c23-5f9a6b2d4e81}", ply_lower));
+        EXPECT_EQ(ply_lower, kPlyThumbnailClsidParts);
 
         GuidParts bad{};
         EXPECT_FALSE(parseGuidBraced("", bad));
@@ -260,6 +279,225 @@ namespace {
         EXPECT_EQ(computeWindowsThumbnailFitSize(0, 64, 32), (std::pair<uint32_t, uint32_t>{0u, 0u}));
         EXPECT_EQ(computeWindowsThumbnailFitSize(64, 0, 32), (std::pair<uint32_t, uint32_t>{0u, 0u}));
         EXPECT_EQ(computeWindowsThumbnailFitSize(64, 64, 0), (std::pair<uint32_t, uint32_t>{0u, 0u}));
+    }
+
+    void appendLeFloat(std::vector<uint8_t>& out, const float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        out.push_back(static_cast<uint8_t>(bits & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 24u) & 0xFFu));
+    }
+
+    void appendLeU32(std::vector<uint8_t>& out, const uint32_t bits) {
+        out.push_back(static_cast<uint8_t>(bits & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((bits >> 24u) & 0xFFu));
+    }
+
+    std::vector<uint8_t> makeStandard3DgsPly() {
+        const std::string header =
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            "element vertex 27\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property float f_dc_0\n"
+            "property float f_dc_1\n"
+            "property float f_dc_2\n"
+            "property float opacity\n"
+            "property float scale_0\n"
+            "property float scale_1\n"
+            "property float scale_2\n"
+            "property float rot_0\n"
+            "property float rot_1\n"
+            "property float rot_2\n"
+            "property float rot_3\n"
+            "end_header\n";
+
+        std::vector<uint8_t> out(header.begin(), header.end());
+        const float log_scale = std::log(0.18f);
+        for (int ix = -1; ix <= 1; ++ix) {
+            for (int iy = -1; iy <= 1; ++iy) {
+                for (int iz = -1; iz <= 1; ++iz) {
+                    appendLeFloat(out, static_cast<float>(ix) * 0.45f);
+                    appendLeFloat(out, static_cast<float>(iy) * 0.45f);
+                    appendLeFloat(out, static_cast<float>(iz) * 0.45f);
+                    appendLeFloat(out, 1.5f); // bright red-orange SH DC
+                    appendLeFloat(out, 0.25f);
+                    appendLeFloat(out, -1.1f);
+                    appendLeFloat(out, 4.0f); // logit opacity (~0.98)
+                    appendLeFloat(out, log_scale);
+                    appendLeFloat(out, log_scale);
+                    appendLeFloat(out, log_scale);
+                    appendLeFloat(out, 1.0f); // WXYZ identity
+                    appendLeFloat(out, 0.0f);
+                    appendLeFloat(out, 0.0f);
+                    appendLeFloat(out, 0.0f);
+                }
+            }
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> makeCompressed3DgsPly() {
+        const std::string header =
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            "element chunk 1\n"
+            "property float min_x\n"
+            "property float min_y\n"
+            "property float min_z\n"
+            "property float max_x\n"
+            "property float max_y\n"
+            "property float max_z\n"
+            "property float min_scale_x\n"
+            "property float min_scale_y\n"
+            "property float min_scale_z\n"
+            "property float max_scale_x\n"
+            "property float max_scale_y\n"
+            "property float max_scale_z\n"
+            "property float min_r\n"
+            "property float min_g\n"
+            "property float min_b\n"
+            "property float max_r\n"
+            "property float max_g\n"
+            "property float max_b\n"
+            "element vertex 27\n"
+            "property uint packed_position\n"
+            "property uint packed_rotation\n"
+            "property uint packed_scale\n"
+            "property uint packed_color\n"
+            "end_header\n";
+
+        std::vector<uint8_t> out(header.begin(), header.end());
+        const float min_scale = std::log(0.14f);
+        const float max_scale = std::log(0.22f);
+        const std::array<float, 18> chunk = {
+            -0.5f,
+            -0.5f,
+            -0.5f,
+            0.5f,
+            0.5f,
+            0.5f,
+            min_scale,
+            min_scale,
+            min_scale,
+            max_scale,
+            max_scale,
+            max_scale,
+            0.05f,
+            0.10f,
+            0.15f,
+            0.95f,
+            0.90f,
+            0.85f,
+        };
+        for (const float v : chunk) {
+            appendLeFloat(out, v);
+        }
+
+        const uint32_t rot_identity = (0u << 30u) | (512u << 20u) | (512u << 10u) | 512u;
+        const uint32_t scale_mid = (1024u << 21u) | (512u << 11u) | 1024u;
+        const uint32_t color_teal = (40u << 24u) | (230u << 16u) | (210u << 8u) | 250u;
+        const std::array<uint32_t, 3> px11 = {0u, 1024u, 2047u};
+        const std::array<uint32_t, 3> py10 = {0u, 512u, 1023u};
+
+        for (size_t ix = 0; ix < 3; ++ix) {
+            for (size_t iy = 0; iy < 3; ++iy) {
+                for (size_t iz = 0; iz < 3; ++iz) {
+                    const uint32_t pos = (px11[ix] << 21u) | (py10[iy] << 11u) | px11[iz];
+                    appendLeU32(out, pos);
+                    appendLeU32(out, rot_identity);
+                    appendLeU32(out, scale_mid);
+                    appendLeU32(out, color_teal);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Verify rendered PBGRA output contains actual splat foreground pixels far
+    // outside the dark vertical studio gradient backdrop (#1d222b -> #11141a)
+    // plus horizontal within-row variation (a background-only image fails both).
+    bool hasRenderedPlyForegroundPbgra(const uint8_t* pbgra, const uint32_t width,
+                                       const uint32_t height, const bool expect_red_splats) {
+        if (pbgra == nullptr || width == 0 || height == 0) {
+            return false;
+        }
+        bool has_foreground_color = false;
+        bool has_horizontal_variation = false;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* row = pbgra + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint8_t b = row[x * 4u + 0u];
+                const uint8_t g = row[x * 4u + 1u];
+                const uint8_t r = row[x * 4u + 2u];
+                if (x > 0 && (b != row[0] || g != row[1] || r != row[2])) {
+                    has_horizontal_variation = true;
+                }
+                if (expect_red_splats) {
+                    if (r >= 100u && r > static_cast<uint32_t>(b) + 40u) {
+                        has_foreground_color = true;
+                    }
+                } else {
+                    if (g >= 90u && b >= 80u && g > static_cast<uint32_t>(r) + 30u) {
+                        has_foreground_color = true;
+                    }
+                }
+            }
+        }
+        return has_foreground_color && (width == 1u || has_horizontal_variation);
+    }
+
+    TEST(ThumbnailWindowsPortable, PlyRenderToPbgraDibPackingPipeline) {
+        PlyRenderOptions opts{};
+        opts.min_side = 1u;
+
+        auto verify_ply_pack = [&](const std::vector<uint8_t>& ply_bytes, const uint32_t side,
+                                   const bool expect_red_splats) {
+            MemoryByteReader reader(ply_bytes);
+            RgbaImage rendered;
+            ASSERT_EQ(renderPlyThumbnail(reader, side, rendered, opts), PlyRenderStatus::Ok);
+            ASSERT_EQ(rendered.width, side);
+            ASSERT_EQ(rendered.height, side);
+
+            DibLayout layout{};
+            ASSERT_TRUE(computeDib32Layout(rendered.width, rendered.height, layout));
+            std::vector<uint8_t> pbgra(layout.total_bytes, 0);
+            ASSERT_TRUE(packRgbaToPbgra(rendered.rgba.data(), rendered.rgba.size(), rendered.width,
+                                        rendered.height, pbgra.data(), pbgra.size()));
+            EXPECT_TRUE(validatePbgraPremultiplied(pbgra.data(), pbgra.size()));
+            EXPECT_TRUE(hasRenderedPlyForegroundPbgra(pbgra.data(), side, side, expect_red_splats));
+        };
+
+        const std::vector<uint8_t> standard_ply = makeStandard3DgsPly();
+        verify_ply_pack(standard_ply, 32u, true);
+        // Verify Windows small-cx (< 16) upper bound is respected without upscaling to 16.
+        verify_ply_pack(standard_ply, 8u, true);
+
+        const std::vector<uint8_t> compressed_ply = makeCompressed3DgsPly();
+        verify_ply_pack(compressed_ply, 32u, false);
+
+        // Background-only studio vertical gradient must fail the foreground check.
+        std::vector<uint8_t> bg_only(32u * 32u * 4u, 0);
+        for (uint32_t y = 0; y < 32u; ++y) {
+            const uint8_t r = static_cast<uint8_t>(29u - (12u * y) / 31u);
+            const uint8_t g = static_cast<uint8_t>(34u - (14u * y) / 31u);
+            const uint8_t b = static_cast<uint8_t>(43u - (17u * y) / 31u);
+            for (uint32_t x = 0; x < 32u; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * 32u + x) * 4u;
+                bg_only[idx + 0u] = b;
+                bg_only[idx + 1u] = g;
+                bg_only[idx + 2u] = r;
+                bg_only[idx + 3u] = 255u;
+            }
+        }
+        EXPECT_FALSE(hasRenderedPlyForegroundPbgra(bg_only.data(), 32u, 32u, true));
+        EXPECT_FALSE(hasRenderedPlyForegroundPbgra(bg_only.data(), 32u, 32u, false));
     }
 
 #ifdef _WIN32
@@ -735,18 +973,22 @@ namespace {
                 return DllLoadStatus::Loaded;
             }
 
-            ComPtr<IThumbnailProvider> createProvider() const {
+            ComPtr<IThumbnailProvider> createProvider(
+                REFCLSID clsid = CLSID_LichtThumbnailProvider) const {
                 ComPtr<IClassFactory> factory;
                 ComPtr<IThumbnailProvider> provider;
                 if (get_class_object == nullptr) {
                     return provider;
                 }
-                if (FAILED(get_class_object(CLSID_LichtThumbnailProvider,
-                                            IID_PPV_ARGS(factory.put())))) {
+                if (FAILED(get_class_object(clsid, IID_PPV_ARGS(factory.put())))) {
                     return provider;
                 }
                 factory->CreateInstance(nullptr, IID_PPV_ARGS(provider.put()));
                 return provider;
+            }
+
+            ComPtr<IThumbnailProvider> createPlyProvider() const {
+                return createProvider(CLSID_PlyThumbnailProvider);
             }
         };
 
@@ -764,6 +1006,8 @@ namespace {
 
     TEST(ThumbnailWindowsWin32, ClsidAndIidMatchPortableParts) {
         EXPECT_EQ(guidToParts(CLSID_LichtThumbnailProvider), kLichtThumbnailClsidParts);
+        EXPECT_EQ(guidToParts(CLSID_PlyThumbnailProvider), kPlyThumbnailClsidParts);
+        EXPECT_FALSE(::IsEqualCLSID(CLSID_LichtThumbnailProvider, CLSID_PlyThumbnailProvider));
         EXPECT_EQ(guidToParts(__uuidof(IThumbnailProvider)), kThumbnailProviderShellExIidParts);
     }
 
@@ -853,6 +1097,22 @@ namespace {
             std::array<uint8_t, 4> out{};
             EXPECT_FALSE(null_reader.readAt(0, out.data(), out.size()));
         }
+
+        // Cooperative deadline checked before and inside chunked partial-read loops
+        {
+            ComPtr<IStream> stream = createMemoryIStream(payload);
+            ASSERT_TRUE(stream);
+            const Deadline expired(0u);
+            IStreamByteReader reader(stream.get(), &expired);
+            uint64_t sz = 0;
+            EXPECT_FALSE(reader.size(sz));
+            EXPECT_TRUE(reader.timedOut());
+
+            IStreamByteReader reader2(stream.get(), &expired);
+            std::array<uint8_t, 16> out{};
+            EXPECT_FALSE(reader2.readAt(0, out.data(), out.size()));
+            EXPECT_TRUE(reader2.timedOut());
+        }
     }
 
     TEST(ThumbnailWindowsWin32, ComProviderExportsAndLifetime) {
@@ -908,6 +1168,32 @@ namespace {
             // Still locked even after releasing provider.
             EXPECT_EQ(dll.can_unload_now(), S_FALSE);
             ASSERT_HRESULT_SUCCEEDED(factory->LockServer(FALSE));
+        }
+
+        EXPECT_EQ(dll.can_unload_now(), S_OK);
+
+        // Verify PLY CLSID class factory lifetime and COM identity in the same DLL.
+        {
+            ComPtr<IClassFactory> ply_factory;
+            ASSERT_HRESULT_SUCCEEDED(
+                dll.get_class_object(CLSID_PlyThumbnailProvider, IID_PPV_ARGS(ply_factory.put())));
+            EXPECT_EQ(dll.can_unload_now(), S_FALSE);
+
+            ComPtr<IUnknown> agg_result;
+            EXPECT_EQ(
+                ply_factory->CreateInstance(ply_factory.get(), IID_PPV_ARGS(agg_result.put())),
+                CLASS_E_NOAGGREGATION);
+
+            ComPtr<IThumbnailProvider> ply_provider;
+            ASSERT_HRESULT_SUCCEEDED(
+                ply_factory->CreateInstance(nullptr, IID_PPV_ARGS(ply_provider.put())));
+            ComPtr<IInitializeWithStream> ply_init;
+            ASSERT_HRESULT_SUCCEEDED(ply_provider->QueryInterface(IID_PPV_ARGS(ply_init.put())));
+            ComPtr<IUnknown> unk1;
+            ComPtr<IUnknown> unk2;
+            ASSERT_HRESULT_SUCCEEDED(ply_provider->QueryInterface(IID_PPV_ARGS(unk1.put())));
+            ASSERT_HRESULT_SUCCEEDED(ply_init->QueryInterface(IID_PPV_ARGS(unk2.put())));
+            EXPECT_EQ(unk1.get(), unk2.get());
         }
 
         EXPECT_EQ(dll.can_unload_now(), S_OK);
@@ -1169,6 +1455,170 @@ namespace {
             appendPngChunk(bad_deflate, "IEND", {});
             const std::vector<uint8_t> licht = makeLichtContainer(&bad_deflate, 1);
             expect_failure(licht);
+        }
+    }
+
+    TEST(ThumbnailWindowsWin32, ComPlyProviderDoubleInitAndParamValidation) {
+        ScopedProviderDll dll;
+        LOAD_PROVIDER_DLL_OR_SKIP(dll);
+
+        ComPtr<IThumbnailProvider> provider = dll.createPlyProvider();
+        ASSERT_TRUE(provider);
+        ComPtr<IInitializeWithStream> init_iface;
+        ASSERT_HRESULT_SUCCEEDED(provider->QueryInterface(IID_PPV_ARGS(init_iface.put())));
+
+        HBITMAP hbmp = reinterpret_cast<HBITMAP>(static_cast<uintptr_t>(1));
+        WTS_ALPHATYPE alpha = WTSAT_RGB;
+        EXPECT_EQ(provider->GetThumbnail(128, &hbmp, &alpha), E_UNEXPECTED);
+        EXPECT_EQ(hbmp, nullptr);
+        EXPECT_EQ(alpha, WTSAT_UNKNOWN);
+
+        EXPECT_EQ(provider->GetThumbnail(128, nullptr, &alpha), E_POINTER);
+        EXPECT_EQ(provider->GetThumbnail(128, &hbmp, nullptr), E_POINTER);
+        EXPECT_EQ(provider->GetThumbnail(0, &hbmp, &alpha), E_INVALIDARG);
+        EXPECT_EQ(init_iface->Initialize(nullptr, STGM_READ), E_INVALIDARG);
+
+        const std::vector<uint8_t> ply = makeStandard3DgsPly();
+        ComPtr<IStream> s1 = createMemoryIStream(ply);
+        ComPtr<IStream> s2 = createMemoryIStream(ply);
+        ASSERT_TRUE(s1);
+        ASSERT_TRUE(s2);
+        ASSERT_HRESULT_SUCCEEDED(init_iface->Initialize(s1.get(), STGM_READ));
+        EXPECT_EQ(init_iface->Initialize(s2.get(), STGM_READ),
+                  HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED));
+    }
+
+    TEST(ThumbnailWindowsWin32, ComPlyProviderRendersStandardAndCompressedPlyToDib) {
+        ScopedProviderDll dll;
+        LOAD_PROVIDER_DLL_OR_SKIP(dll);
+
+        auto verify_ply_dib = [&](const std::vector<uint8_t>& ply_bytes, const UINT cx,
+                                  const bool use_short_read_stream, const bool expect_red_splats) {
+            ComPtr<IThumbnailProvider> provider = dll.createPlyProvider();
+            ASSERT_TRUE(provider);
+            ComPtr<IInitializeWithStream> init_iface;
+            ASSERT_HRESULT_SUCCEEDED(provider->QueryInterface(IID_PPV_ARGS(init_iface.put())));
+
+            ComPtr<IStream> stream;
+            if (use_short_read_stream) {
+                stream.attach(new MockIStream(ply_bytes, MockIStream::Config{
+                                                             .max_read_chunk = 29,
+                                                             .fail_stat = true,
+                                                             .return_s_false_on_partial = true,
+                                                         }));
+            } else {
+                stream = createMemoryIStream(ply_bytes);
+            }
+            ASSERT_TRUE(stream);
+            ASSERT_HRESULT_SUCCEEDED(init_iface->Initialize(stream.get(), STGM_READ));
+
+            HBITMAP hbmp = nullptr;
+            WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+            ASSERT_HRESULT_SUCCEEDED(provider->GetThumbnail(cx, &hbmp, &alpha));
+            ASSERT_NE(hbmp, nullptr);
+            EXPECT_EQ(alpha, WTSAT_ARGB);
+
+            DIBSECTION ds{};
+            ASSERT_EQ(::GetObjectW(hbmp, sizeof(DIBSECTION), &ds),
+                      static_cast<int>(sizeof(DIBSECTION)));
+            EXPECT_EQ(ds.dsBm.bmWidth, static_cast<LONG>(cx));
+            EXPECT_EQ(ds.dsBm.bmHeight, static_cast<LONG>(cx));
+            EXPECT_EQ(ds.dsBmih.biBitCount, 32);
+            EXPECT_EQ(ds.dsBmih.biCompression, static_cast<DWORD>(BI_RGB));
+            ASSERT_NE(ds.dsBm.bmBits, nullptr);
+
+            const auto* bits = static_cast<const uint8_t*>(ds.dsBm.bmBits);
+            const size_t total_bytes = static_cast<size_t>(cx) * static_cast<size_t>(cx) * 4u;
+            EXPECT_TRUE(validatePbgraPremultiplied(bits, total_bytes));
+            EXPECT_TRUE(hasRenderedPlyForegroundPbgra(bits, cx, cx, expect_red_splats));
+
+            ::DeleteObject(hbmp);
+        };
+
+        const std::vector<uint8_t> standard_ply = makeStandard3DgsPly();
+        verify_ply_dib(standard_ply, 64u, true, true);
+        verify_ply_dib(standard_ply, 8u, false, true);
+
+        const std::vector<uint8_t> compressed_ply = makeCompressed3DgsPly();
+        verify_ply_dib(compressed_ply, 32u, false, false);
+    }
+
+    TEST(ThumbnailWindowsWin32, ComPlyProviderRejectsNonGaussianAsciiMeshAndCrossFormat) {
+        ScopedProviderDll dll;
+        LOAD_PROVIDER_DLL_OR_SKIP(dll);
+
+        auto expect_ply_failure = [&](const std::vector<uint8_t>& bytes) {
+            ComPtr<IThumbnailProvider> provider = dll.createPlyProvider();
+            ASSERT_TRUE(provider);
+            ComPtr<IInitializeWithStream> init_iface;
+            ASSERT_HRESULT_SUCCEEDED(provider->QueryInterface(IID_PPV_ARGS(init_iface.put())));
+            ComPtr<IStream> stream = createMemoryIStream(bytes);
+            ASSERT_TRUE(stream);
+            ASSERT_HRESULT_SUCCEEDED(init_iface->Initialize(stream.get(), STGM_READ));
+
+            HBITMAP hbmp = reinterpret_cast<HBITMAP>(static_cast<uintptr_t>(1));
+            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            const HRESULT hr = provider->GetThumbnail(64, &hbmp, &alpha);
+            EXPECT_TRUE(FAILED(hr));
+            EXPECT_EQ(hbmp, nullptr);
+            EXPECT_EQ(alpha, WTSAT_UNKNOWN);
+        };
+
+        // Empty / garbage
+        expect_ply_failure({});
+        expect_ply_failure({'n', 'o', 't', '-', 'p', 'l', 'y'});
+
+        // ASCII PLY rejected
+        {
+            const std::string ascii =
+                "ply\nformat ascii 1.0\nelement vertex 1\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "end_header\n0 0 0\n";
+            expect_ply_failure(std::vector<uint8_t>(ascii.begin(), ascii.end()));
+        }
+
+        // Ordinary binary mesh PLY (no Gaussian splat properties) rejected
+        {
+            const std::string mesh_hdr =
+                "ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\nproperty list uchar int vertex_indices\n"
+                "end_header\n";
+            std::vector<uint8_t> mesh(mesh_hdr.begin(), mesh_hdr.end());
+            mesh.resize(mesh.size() + 3 * 12 + 13, 0);
+            expect_ply_failure(mesh);
+        }
+
+        // Truncated binary 3DGS PLY rejected
+        {
+            std::vector<uint8_t> truncated = makeStandard3DgsPly();
+            truncated.resize(truncated.size() - 20);
+            expect_ply_failure(truncated);
+        }
+
+        // Cross-format isolation: .licht fails on PLY CLSID and .ply fails on Licht CLSID.
+        {
+            const std::vector<uint8_t> rgba(4 * 4 * 4, 255);
+            const std::vector<uint8_t> png = makeStoredRgbaPng(4, 4, rgba);
+            const std::vector<uint8_t> licht = makeLichtContainer(&png, 1);
+            expect_ply_failure(licht);
+        }
+        {
+            ComPtr<IThumbnailProvider> licht_provider = dll.createProvider();
+            ASSERT_TRUE(licht_provider);
+            ComPtr<IInitializeWithStream> init_iface;
+            ASSERT_HRESULT_SUCCEEDED(
+                licht_provider->QueryInterface(IID_PPV_ARGS(init_iface.put())));
+            const std::vector<uint8_t> ply = makeStandard3DgsPly();
+            ComPtr<IStream> stream = createMemoryIStream(ply);
+            ASSERT_TRUE(stream);
+            ASSERT_HRESULT_SUCCEEDED(init_iface->Initialize(stream.get(), STGM_READ));
+
+            HBITMAP hbmp = reinterpret_cast<HBITMAP>(static_cast<uintptr_t>(1));
+            WTS_ALPHATYPE alpha = WTSAT_RGB;
+            EXPECT_TRUE(FAILED(licht_provider->GetThumbnail(64, &hbmp, &alpha)));
+            EXPECT_EQ(hbmp, nullptr);
+            EXPECT_EQ(alpha, WTSAT_UNKNOWN);
         }
     }
 

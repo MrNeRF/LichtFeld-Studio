@@ -92,6 +92,7 @@ namespace lfs::vis::gui {
             status.supported = platformSupported();
             status.safe_mode = isSafeModeActive();
             status.licht_enabled = true;
+            status.ply_enabled = false;
             status.pending = status.supported && !status.safe_mode;
             status.state = status.supported ? NativeThumbnailerState::Pending : NativeThumbnailerState::Unsupported;
             status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
@@ -99,12 +100,15 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] NativeThumbnailerStatus makeCancelledStatus(const bool licht_enabled,
+                                                                  const bool ply_enabled,
                                                                   const bool safe_mode) noexcept {
             NativeThumbnailerStatus status;
             status.supported = platformSupported();
             status.safe_mode = safe_mode;
             status.licht_enabled = licht_enabled;
-            status.state = licht_enabled ? NativeThumbnailerState::Pending : NativeThumbnailerState::Disabled;
+            status.ply_enabled = ply_enabled;
+            status.state = (licht_enabled || ply_enabled) ? NativeThumbnailerState::Pending
+                                                          : NativeThumbnailerState::Disabled;
             status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
             return status;
         }
@@ -189,22 +193,29 @@ namespace lfs::vis::gui {
             lfs::core::native_fs::remove_all(dir_path, rm_ec);
         }
 
-        // Non-blocking regular-file reader (rejects symlinks, reparse points, and FIFOs; checks stop_token per chunk).
-        [[nodiscard]] bool readAllTextFile(const std::filesystem::path& path,
-                                           std::string& out,
-                                           std::stop_token stop = {}) {
+        enum class FileReadStatus : std::uint8_t {
+            Ok,
+            NotFound,
+            Cancelled,
+            Error,
+        };
+
+        // Non-blocking regular-file reader distinguishing NotFound vs Error (rejects symlinks, reparse points, FIFOs).
+        [[nodiscard]] FileReadStatus readAllTextFileStatus(const std::filesystem::path& path,
+                                                           std::string& out,
+                                                           std::stop_token stop = {}) {
             out.clear();
             if (stop.stop_requested())
-                return false;
+                return FileReadStatus::Cancelled;
 #ifdef __linux__
             const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0)
-                return false;
+                return errno == ENOENT ? FileReadStatus::NotFound : FileReadStatus::Error;
             struct stat st {};
             if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
                 static_cast<std::uint64_t>(st.st_size) > kMaxMetadataFileBytes) {
                 ::close(fd);
-                return false;
+                return FileReadStatus::Error;
             }
             out.reserve(static_cast<std::size_t>(st.st_size));
             std::array<char, 16384> buf{};
@@ -212,7 +223,7 @@ namespace lfs::vis::gui {
                 if (stop.stop_requested()) {
                     ::close(fd);
                     out.clear();
-                    return false;
+                    return FileReadStatus::Cancelled;
                 }
                 const ssize_t n = ::read(fd, buf.data(), buf.size());
                 if (n < 0) {
@@ -220,50 +231,62 @@ namespace lfs::vis::gui {
                         continue;
                     ::close(fd);
                     out.clear();
-                    return false;
+                    return FileReadStatus::Error;
                 }
                 if (n == 0)
                     break;
                 if (out.size() + static_cast<std::size_t>(n) > kMaxMetadataFileBytes) {
                     ::close(fd);
                     out.clear();
-                    return false;
+                    return FileReadStatus::Error;
                 }
                 out.append(buf.data(), static_cast<std::size_t>(n));
             }
             ::close(fd);
-            return true;
+            return FileReadStatus::Ok;
 #else
+            std::error_code sym_ec;
+            const auto sym = lfs::core::native_fs::symlink_status(path, sym_ec);
+            if (sym.type() == std::filesystem::file_type::not_found)
+                return FileReadStatus::NotFound;
+            if (sym_ec)
+                return FileReadStatus::Error;
             if (isReparseOrSymlink(path))
-                return false;
+                return FileReadStatus::Error;
             std::error_code ec;
             if (!lfs::core::native_fs::is_regular_file(path, ec) || ec)
-                return false;
+                return FileReadStatus::Error;
             std::ifstream stream(lfs::core::native_fs::native_path(path), std::ios::binary);
             if (!stream)
-                return false;
+                return FileReadStatus::Error;
             std::array<char, 16384> buf{};
             while (stream) {
                 if (stop.stop_requested()) {
                     out.clear();
-                    return false;
+                    return FileReadStatus::Cancelled;
                 }
                 stream.read(buf.data(), static_cast<std::streamsize>(buf.size()));
                 const auto got = stream.gcount();
                 if (got > 0) {
                     if (out.size() + static_cast<std::size_t>(got) > kMaxMetadataFileBytes) {
                         out.clear();
-                        return false;
+                        return FileReadStatus::Error;
                     }
                     out.append(buf.data(), static_cast<std::size_t>(got));
                 }
             }
             if (!stream.eof()) {
                 out.clear();
-                return false;
+                return FileReadStatus::Error;
             }
-            return true;
+            return FileReadStatus::Ok;
 #endif
+        }
+
+        [[nodiscard]] bool readAllTextFile(const std::filesystem::path& path,
+                                           std::string& out,
+                                           std::stop_token stop = {}) {
+            return readAllTextFileStatus(path, out, stop) == FileReadStatus::Ok;
         }
 
         [[nodiscard]] bool writeBytesAtomically(const std::filesystem::path& destination,
@@ -779,22 +802,639 @@ namespace lfs::vis::gui {
             }
         };
 
-#ifdef _WIN32
+        // Cross-platform Windows HKCU thumbnail provider constants (used by Win32 adapter & portable unit tests).
+        constexpr std::uint32_t kRegTypeSz = 1u;
+        constexpr std::uint32_t kRegTypeExpandSz = 2u;
+        constexpr std::uint32_t kRegTypeBinary = 3u;
+        constexpr std::uint32_t kRegTypeDword = 4u;
+        constexpr std::uint32_t kPriorPlySnapshotVersion = 1u;
+        constexpr std::size_t kMaxRegRawBytes = 65536u;
+
         constexpr wchar_t kLichtClsidW[] = L"{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}";
-        constexpr wchar_t kClsidKeyW[] = L"Software\\Classes\\CLSID\\{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}";
-        constexpr wchar_t kInprocKeyW[] =
+        constexpr wchar_t kLichtClsidKeyW[] =
+            L"Software\\Classes\\CLSID\\{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}";
+        constexpr wchar_t kLichtInprocKeyW[] =
             L"Software\\Classes\\CLSID\\{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}\\InprocServer32";
         constexpr wchar_t kLichtShellExKeyW[] =
             L"Software\\Classes\\.licht\\ShellEx\\{E357FCCD-A995-4576-B01F-234630154E96}";
         constexpr wchar_t kLichtProviderNameW[] = L"LichtFeld Studio Project Thumbnail Provider";
+
+        constexpr wchar_t kPlyClsidW[] = L"{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}";
+        constexpr wchar_t kPlyClsidKeyW[] =
+            L"Software\\Classes\\CLSID\\{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}";
+        constexpr wchar_t kPlyInprocKeyW[] =
+            L"Software\\Classes\\CLSID\\{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}\\InprocServer32";
+        constexpr wchar_t kPlyShellExKeyW[] =
+            L"Software\\Classes\\.ply\\ShellEx\\{E357FCCD-A995-4576-B01F-234630154E96}";
+        constexpr wchar_t kPlyProviderNameW[] = L"LichtFeld Studio 3D Gaussian PLY Thumbnail Provider";
+
+        constexpr wchar_t kPriorPlyHandlerKeyW[] =
+            L"Software\\LichtFeldStudio\\ThumbnailProvider\\PriorPlyHandler";
         constexpr wchar_t kThreadingModelW[] = L"Apartment";
         constexpr char kWindowsDllFilename[] = "LichtFeldThumbnail.dll";
 
-        enum class RegQueryStatus : std::uint8_t {
-            Found,
-            NotFound,
+        [[nodiscard]] wchar_t toLowerAsciiW(const wchar_t ch) noexcept {
+            if (ch >= L'A' && ch <= L'Z')
+                return static_cast<wchar_t>(ch - L'A' + L'a');
+            return ch;
+        }
+
+        [[nodiscard]] bool equalsIgnoreCaseW(std::wstring_view a, std::wstring_view b) noexcept {
+            if (a.size() != b.size())
+                return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (toLowerAsciiW(a[i]) != toLowerAsciiW(b[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        struct PriorWindowsClassReg {
+            bool clsid_key_existed = false;
+            bool inproc_key_existed = false;
+            bool had_clsid_name = false;
+            std::wstring clsid_name;
+            bool had_inproc = false;
+            std::wstring inproc_path;
+            bool had_threading = false;
+            std::wstring threading;
+
+            bool operator==(const PriorWindowsClassReg&) const = default;
+        };
+
+        [[nodiscard]] bool snapshotPriorWindowsClassReg(const detail::WindowsRegStore& reg,
+                                                        std::wstring_view clsid_key,
+                                                        std::wstring_view inproc_key,
+                                                        PriorWindowsClassReg& prior) {
+            prior = {};
+            const auto clsid_exists = reg.keyExists(clsid_key);
+            if (clsid_exists == detail::RegQueryStatus::Error)
+                return false;
+            prior.clsid_key_existed = clsid_exists == detail::RegQueryStatus::Found;
+            if (!prior.clsid_key_existed)
+                return true;
+
+            const auto name_q = reg.queryString(clsid_key, L"", prior.clsid_name);
+            if (name_q == detail::RegQueryStatus::Error)
+                return false;
+            prior.had_clsid_name = name_q == detail::RegQueryStatus::Found;
+
+            const auto inproc_exists = reg.keyExists(inproc_key);
+            if (inproc_exists == detail::RegQueryStatus::Error)
+                return false;
+            prior.inproc_key_existed = inproc_exists == detail::RegQueryStatus::Found;
+            if (!prior.inproc_key_existed)
+                return true;
+
+            const auto inproc_q = reg.queryString(inproc_key, L"", prior.inproc_path);
+            if (inproc_q == detail::RegQueryStatus::Error)
+                return false;
+            prior.had_inproc = inproc_q == detail::RegQueryStatus::Found;
+
+            const auto thread_q = reg.queryString(inproc_key, L"ThreadingModel", prior.threading);
+            if (thread_q == detail::RegQueryStatus::Error)
+                return false;
+            prior.had_threading = thread_q == detail::RegQueryStatus::Found;
+            return true;
+        }
+
+        void restorePriorWindowsClassReg(detail::WindowsRegStore& reg,
+                                         std::wstring_view clsid_key,
+                                         std::wstring_view inproc_key,
+                                         const PriorWindowsClassReg& prior) {
+            bool ignored = false;
+            if (!prior.clsid_key_existed) {
+                (void)reg.deleteTreeIfExists(clsid_key, ignored);
+                return;
+            }
+            if (prior.had_clsid_name)
+                (void)reg.setStringIfChanged(clsid_key, L"", prior.clsid_name, ignored);
+            else
+                (void)reg.deleteValueIfExists(clsid_key, L"", ignored);
+
+            if (!prior.inproc_key_existed) {
+                (void)reg.deleteTreeIfExists(inproc_key, ignored);
+                return;
+            }
+            if (prior.had_inproc)
+                (void)reg.setStringIfChanged(inproc_key, L"", prior.inproc_path, ignored);
+            else
+                (void)reg.deleteValueIfExists(inproc_key, L"", ignored);
+
+            if (prior.had_threading)
+                (void)reg.setStringIfChanged(inproc_key, L"ThreadingModel", prior.threading, ignored);
+            else
+                (void)reg.deleteValueIfExists(inproc_key, L"ThreadingModel", ignored);
+        }
+
+        struct ShellExInspection {
+            bool ok = false;
+            bool key_existed = false;
+            bool had_value = false;
+            bool is_ours = false;
+            bool is_foreign = false;
+            std::wstring handler_string;
+            detail::RegRawValue raw_value;
+        };
+
+        [[nodiscard]] ShellExInspection inspectShellExHandler(const detail::WindowsRegStore& reg,
+                                                              std::wstring_view shellex_key,
+                                                              std::wstring_view expected_clsid) {
+            ShellExInspection info;
+            const auto exists = reg.keyExists(shellex_key);
+            if (exists == detail::RegQueryStatus::Error)
+                return info;
+            info.key_existed = exists == detail::RegQueryStatus::Found;
+            if (!info.key_existed) {
+                info.ok = true;
+                return info;
+            }
+
+            const auto raw_q = reg.queryRawValue(shellex_key, L"", info.raw_value);
+            if (raw_q == detail::RegQueryStatus::Error)
+                return info;
+            if (raw_q == detail::RegQueryStatus::NotFound) {
+                info.ok = true;
+                return info;
+            }
+            info.had_value = true;
+
+            if (info.raw_value.type == kRegTypeSz || info.raw_value.type == kRegTypeExpandSz) {
+                const auto str_q = reg.queryString(shellex_key, L"", info.handler_string);
+                if (str_q != detail::RegQueryStatus::Found)
+                    return info;
+                info.is_ours = equalsIgnoreCaseW(info.handler_string, expected_clsid);
+                info.is_foreign = !info.handler_string.empty() && !info.is_ours;
+                info.ok = true;
+                return info;
+            }
+
+            // Non-string value: treat as external and preserve its raw type/bytes without corrupting it.
+            info.is_ours = false;
+            info.is_foreign = true;
+            info.ok = true;
+            return info;
+        }
+
+        [[nodiscard]] bool shellExStateEqual(const ShellExInspection& a, const ShellExInspection& b) noexcept {
+            if (a.key_existed != b.key_existed || a.had_value != b.had_value)
+                return false;
+            if (!a.had_value)
+                return true;
+            return a.raw_value.type == b.raw_value.type && a.raw_value.data == b.raw_value.data;
+        }
+
+        void restoreShellExSnapshot(detail::WindowsRegStore& reg,
+                                    std::wstring_view shellex_key,
+                                    const ShellExInspection& before) {
+            bool ignored = false;
+            if (!before.key_existed) {
+                (void)reg.deleteTreeIfExists(shellex_key, ignored);
+                return;
+            }
+            if (before.had_value) {
+                (void)reg.setRawValue(shellex_key, L"", before.raw_value.type, before.raw_value.data, ignored);
+                return;
+            }
+            (void)reg.createKey(shellex_key, ignored);
+            (void)reg.deleteValueIfExists(shellex_key, L"", ignored);
+        }
+
+        enum class PriorPlySnapshotState : std::uint8_t {
+            Absent,
+            Incomplete,
+            Retired,
+            ValidV1,
+            UnsupportedVersion,
             Error,
         };
+
+        struct PriorPlySnapshot {
+            PriorPlySnapshotState state = PriorPlySnapshotState::Absent;
+            std::uint32_t version = 0;
+            bool key_existed = false;
+            bool had_value = false;
+            std::uint32_t value_type = 0;
+            std::vector<std::uint8_t> value_data;
+            // Exact captured raw entries for every mutable snapshot state (Incomplete, Retired, ValidV1).
+            std::vector<std::pair<std::wstring, detail::RegRawValue>> raw_entries;
+        };
+
+        [[nodiscard]] PriorPlySnapshot inspectPriorPlySnapshot(const detail::WindowsRegStore& reg) {
+            PriorPlySnapshot snap;
+            const auto exists = reg.keyExists(kPriorPlyHandlerKeyW);
+            if (exists == detail::RegQueryStatus::Error) {
+                snap.state = PriorPlySnapshotState::Error;
+                return snap;
+            }
+            if (exists == detail::RegQueryStatus::NotFound) {
+                snap.state = PriorPlySnapshotState::Absent;
+                return snap;
+            }
+
+            std::uint32_t ver = 0;
+            const auto ver_q = reg.queryDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", ver);
+            if (ver_q == detail::RegQueryStatus::Error) {
+                snap.state = PriorPlySnapshotState::Error;
+                return snap;
+            }
+            if (ver_q == detail::RegQueryStatus::Found && ver > kPriorPlySnapshotVersion) {
+                snap.version = ver;
+                snap.state = PriorPlySnapshotState::UnsupportedVersion;
+                return snap;
+            }
+
+            // Capture exact raw values for all managed PriorPlyHandler fields (SnapshotVersion last).
+            for (const wchar_t* name : {L"KeyExisted", L"HadValue", L"ValueType", L"ValueData", L"SnapshotVersion"}) {
+                detail::RegRawValue rv;
+                const auto rq = reg.queryRawValue(kPriorPlyHandlerKeyW, name, rv);
+                if (rq == detail::RegQueryStatus::Error) {
+                    snap.state = PriorPlySnapshotState::Error;
+                    return snap;
+                }
+                if (rq == detail::RegQueryStatus::Found)
+                    snap.raw_entries.emplace_back(name, std::move(rv));
+            }
+
+            // Re-verify SnapshotVersion after reading raw fields to detect concurrent out-of-lock schema changes.
+            std::uint32_t ver_after = 0;
+            const auto ver_after_q = reg.queryDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", ver_after);
+            if (ver_after_q == detail::RegQueryStatus::Error) {
+                snap.state = PriorPlySnapshotState::Error;
+                return snap;
+            }
+            if (ver_after_q == detail::RegQueryStatus::Found && ver_after > kPriorPlySnapshotVersion) {
+                snap.version = ver_after;
+                snap.state = PriorPlySnapshotState::UnsupportedVersion;
+                return snap;
+            }
+            if (ver_after_q != ver_q || (ver_q == detail::RegQueryStatus::Found && ver_after != ver)) {
+                snap.state = PriorPlySnapshotState::Error;
+                return snap;
+            }
+
+            if (ver_q == detail::RegQueryStatus::NotFound) {
+                snap.state = PriorPlySnapshotState::Incomplete;
+                return snap;
+            }
+            snap.version = ver;
+            if (ver == 0u) {
+                snap.state = PriorPlySnapshotState::Retired;
+                return snap;
+            }
+
+            // Decode ValidV1 fields strictly from already-captured raw_entries (zero extra registry reads after the
+            // final SnapshotVersion recheck above).
+            auto find_raw = [&](std::wstring_view name) -> const detail::RegRawValue* {
+                for (const auto& [k, v] : snap.raw_entries) {
+                    if (k == name)
+                        return &v;
+                }
+                return nullptr;
+            };
+            auto decode_dword = [&](std::wstring_view name, std::uint32_t& out) -> bool {
+                const auto* rv = find_raw(name);
+                if (!rv || rv->type != kRegTypeDword || rv->data.size() != 4u)
+                    return false;
+                out = static_cast<std::uint32_t>(rv->data[0]) | (static_cast<std::uint32_t>(rv->data[1]) << 8) |
+                      (static_cast<std::uint32_t>(rv->data[2]) << 16) |
+                      (static_cast<std::uint32_t>(rv->data[3]) << 24);
+                return true;
+            };
+
+            std::uint32_t raw_ver = 0;
+            std::uint32_t key_existed = 0;
+            std::uint32_t had_value = 0;
+            if (!decode_dword(L"SnapshotVersion", raw_ver) || raw_ver != ver ||
+                !decode_dword(L"KeyExisted", key_existed) || !decode_dword(L"HadValue", had_value)) {
+                snap.state = PriorPlySnapshotState::Error;
+                return snap;
+            }
+            snap.key_existed = key_existed != 0u;
+            snap.had_value = had_value != 0u;
+            if (snap.key_existed && snap.had_value) {
+                std::uint32_t prior_type = 0;
+                const auto* prior_data = find_raw(L"ValueData");
+                if (!decode_dword(L"ValueType", prior_type) || !prior_data || prior_data->type != kRegTypeBinary) {
+                    snap.state = PriorPlySnapshotState::Error;
+                    return snap;
+                }
+                snap.value_type = prior_type;
+                snap.value_data = prior_data->data;
+            }
+            snap.state = PriorPlySnapshotState::ValidV1;
+            return snap;
+        }
+
+        void restorePriorPlySnapshot(detail::WindowsRegStore& reg, const PriorPlySnapshot& before) {
+            // Never overwrite or delete a newer/unsupported schema version or when live state cannot be queried.
+            std::uint32_t live_ver = 0;
+            const auto live_q = reg.queryDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", live_ver);
+            if (live_q == detail::RegQueryStatus::Error ||
+                (live_q == detail::RegQueryStatus::Found && live_ver > kPriorPlySnapshotVersion)) {
+                return;
+            }
+            bool ignored = false;
+            if (before.state == PriorPlySnapshotState::Absent) {
+                (void)reg.deleteTreeIfExists(kPriorPlyHandlerKeyW, ignored);
+                return;
+            }
+            if (before.state == PriorPlySnapshotState::Incomplete || before.state == PriorPlySnapshotState::Retired ||
+                before.state == PriorPlySnapshotState::ValidV1) {
+                (void)reg.deleteTreeIfExists(kPriorPlyHandlerKeyW, ignored);
+                (void)reg.createKey(kPriorPlyHandlerKeyW, ignored);
+                for (const auto& [name, rv] : before.raw_entries)
+                    (void)reg.setRawValue(kPriorPlyHandlerKeyW, name, rv.type, rv.data, ignored);
+            }
+        }
+
+        class WindowsTxRollbackGuard {
+        public:
+            WindowsTxRollbackGuard() = default;
+            ~WindowsTxRollbackGuard() {
+                if (!committed_)
+                    rollback();
+            }
+
+            WindowsTxRollbackGuard(const WindowsTxRollbackGuard&) = delete;
+            WindowsTxRollbackGuard& operator=(const WindowsTxRollbackGuard&) = delete;
+
+            void pushUndo(std::function<void()> fn) { undo_stack_.push_back(std::move(fn)); }
+
+            void commit() noexcept { committed_ = true; }
+
+            void rollback() noexcept {
+                for (auto it = undo_stack_.rbegin(); it != undo_stack_.rend(); ++it) {
+                    try {
+                        (*it)();
+                    } catch (const std::exception&) {
+                        // LFS-CENSUS-OK(empty-catch): rollback must remain noexcept while unwinding all prior writes.
+                    }
+                }
+                undo_stack_.clear();
+                committed_ = true;
+            }
+
+        private:
+            std::vector<std::function<void()>> undo_stack_;
+            bool committed_ = false;
+        };
+
+        [[nodiscard]] bool writeAndVerifyComClass(detail::WindowsRegStore& reg,
+                                                  std::wstring_view clsid_key,
+                                                  std::wstring_view inproc_key,
+                                                  const std::wstring& provider_name,
+                                                  const std::wstring& published_w,
+                                                  bool& reg_changed,
+                                                  std::string& out_error,
+                                                  std::stop_token stop) {
+            if (stop.stop_requested())
+                return false;
+            bool class_ok =
+                !stop.stop_requested() &&
+                reg.setStringIfChanged(clsid_key, L"", provider_name, reg_changed) &&
+                !stop.stop_requested() &&
+                reg.setStringIfChanged(inproc_key, L"", published_w, reg_changed) &&
+                !stop.stop_requested() &&
+                reg.setStringIfChanged(inproc_key, L"ThreadingModel", kThreadingModelW, reg_changed);
+            if (class_ok && !stop.stop_requested()) {
+                std::wstring verify_inproc;
+                std::wstring verify_threading;
+                class_ok =
+                    reg.queryString(inproc_key, L"", verify_inproc) == detail::RegQueryStatus::Found &&
+                    verify_inproc == published_w &&
+                    reg.queryString(inproc_key, L"ThreadingModel", verify_threading) == detail::RegQueryStatus::Found &&
+                    verify_threading == kThreadingModelW;
+            }
+            if (!class_ok && !stop.stop_requested())
+                out_error = "HKCU COM class registration failed";
+            return class_ok && !stop.stop_requested();
+        }
+
+        // Retires commit marker BEFORE deleting PriorPlyHandler, arming undo ONLY AFTER a mutation actually succeeds.
+        [[nodiscard]] bool retireAndDeletePriorPlySnapshot(detail::WindowsRegStore& reg,
+                                                           WindowsTxRollbackGuard& tx,
+                                                           std::string& out_error,
+                                                           std::stop_token stop) {
+            if (stop.stop_requested())
+                return false;
+            const auto snap = inspectPriorPlySnapshot(reg);
+            if (snap.state == PriorPlySnapshotState::Absent)
+                return true;
+            if (snap.state == PriorPlySnapshotState::UnsupportedVersion) {
+                out_error = "unsupported PriorPlyHandler schema version";
+                return false;
+            }
+            if (snap.state == PriorPlySnapshotState::Error) {
+                out_error = "unable to inspect PriorPlyHandler snapshot for cleanup";
+                return false;
+            }
+            bool undo_armed = false;
+            // Invalidate commit marker first so a failed tree delete can never leave a stale ValidV1 snapshot.
+            if (snap.state == PriorPlySnapshotState::ValidV1) {
+                if (!reg.setDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", 0u)) {
+                    out_error = "unable to retire PriorPlyHandler snapshot marker";
+                    return false;
+                }
+                tx.pushUndo([&reg, snap] { restorePriorPlySnapshot(reg, snap); });
+                undo_armed = true;
+            }
+            if (stop.stop_requested())
+                return false;
+            bool deleted = false;
+            if (!reg.deleteTreeIfExists(kPriorPlyHandlerKeyW, deleted)) {
+                out_error = "unable to remove retired PriorPlyHandler snapshot";
+                return false;
+            }
+            if (deleted && !undo_armed)
+                tx.pushUndo([&reg, snap] { restorePriorPlySnapshot(reg, snap); });
+            return true;
+        }
+
+        // Once-only snapshot of HKCU .ply ShellEx before LichtFeld Studio first registers CLSID_PlyThumbnailProvider.
+        [[nodiscard]] bool ensurePriorPlySnapshot(detail::WindowsRegStore& reg,
+                                                  const ShellExInspection& ply_info,
+                                                  const PriorPlySnapshot& /*existing_snap*/,
+                                                  WindowsTxRollbackGuard& tx,
+                                                  std::string& out_error,
+                                                  std::stop_token stop) {
+            if (stop.stop_requested())
+                return false;
+            // Reinspect live PriorPlyHandler immediately before mutating so a concurrent UnsupportedVersion is safe.
+            const auto live_snap = inspectPriorPlySnapshot(reg);
+            if (live_snap.state == PriorPlySnapshotState::Error) {
+                out_error = "unable to inspect prior .ply handler snapshot";
+                return false;
+            }
+            if (live_snap.state == PriorPlySnapshotState::UnsupportedVersion) {
+                out_error = "unsupported PriorPlyHandler schema version";
+                return false;
+            }
+            // Never snapshot our own CLSID as a prior handler (preserves ValidV1 across upgrades/repairs).
+            if (ply_info.is_ours)
+                return true;
+            // Preserve existing ValidV1 during startup repair, but refresh when explicitly reclaiming from a foreign
+            // handler B (reachable only when req.explicit_ply_enable is true) so later opt-out restores B, not stale A.
+            if (live_snap.state == PriorPlySnapshotState::ValidV1 && !ply_info.is_foreign)
+                return true;
+
+            bool undo_armed = false;
+            auto arm_undo = [&] {
+                if (!undo_armed) {
+                    tx.pushUndo([&reg, live_snap] { restorePriorPlySnapshot(reg, live_snap); });
+                    undo_armed = true;
+                }
+            };
+
+            if (live_snap.state != PriorPlySnapshotState::Absent) {
+                bool deleted = false;
+                if (!reg.deleteTreeIfExists(kPriorPlyHandlerKeyW, deleted)) {
+                    out_error = "unable to reset incomplete prior .ply handler snapshot";
+                    return false;
+                }
+                if (deleted)
+                    arm_undo();
+                if (stop.stop_requested())
+                    return false;
+            }
+
+            if (!reg.setDword(kPriorPlyHandlerKeyW, L"KeyExisted", ply_info.key_existed ? 1u : 0u)) {
+                out_error = "unable to save prior .ply handler snapshot";
+                return false;
+            }
+            arm_undo();
+
+            bool ok = !stop.stop_requested() &&
+                      reg.setDword(kPriorPlyHandlerKeyW, L"HadValue", ply_info.had_value ? 1u : 0u) &&
+                      !stop.stop_requested() &&
+                      reg.setDword(kPriorPlyHandlerKeyW, L"ValueType",
+                                   ply_info.had_value ? ply_info.raw_value.type : 0u);
+            if (ok && ply_info.had_value && !stop.stop_requested()) {
+                bool raw_changed = false;
+                ok = reg.setRawValue(kPriorPlyHandlerKeyW, L"ValueData", kRegTypeBinary,
+                                     ply_info.raw_value.data, raw_changed);
+            }
+            // Same-root LichtFeld processes serialize under InterprocessLock; re-check live SnapshotVersion right
+            // before commit to guard against out-of-lock newer schemas cleanly.
+            if (ok && !stop.stop_requested()) {
+                std::uint32_t pre_commit_ver = 0;
+                const auto pre_q = reg.queryDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", pre_commit_ver);
+                if (pre_q == detail::RegQueryStatus::Error) {
+                    out_error = "unable to verify PriorPlyHandler before commit";
+                    return false;
+                }
+                if (pre_q == detail::RegQueryStatus::Found && pre_commit_ver > kPriorPlySnapshotVersion) {
+                    out_error = "unsupported PriorPlyHandler schema version";
+                    return false;
+                }
+                ok = reg.setDword(kPriorPlyHandlerKeyW, L"SnapshotVersion", kPriorPlySnapshotVersion);
+            }
+
+            if (!ok && !stop.stop_requested())
+                out_error = "unable to save prior .ply handler snapshot";
+            return ok && !stop.stop_requested();
+        }
+
+        // ShellEx-first unregister for .ply: restores PriorPlyHandler (or removes ours) BEFORE deleting CLSID,
+        // and retires/deletes PriorPlyHandler only after ShellEx succeeds (surfacing any cleanup failure).
+        [[nodiscard]] bool unregisterPlyHandler(detail::WindowsRegStore& reg,
+                                                const ShellExInspection& ply_info,
+                                                const PriorPlySnapshot& prior_snap,
+                                                WindowsTxRollbackGuard& tx,
+                                                bool& reg_changed,
+                                                NativeThumbnailerStatus& status,
+                                                std::string& out_error,
+                                                std::stop_token stop) {
+            if (stop.stop_requested())
+                return false;
+            if (prior_snap.state == PriorPlySnapshotState::UnsupportedVersion) {
+                out_error = "unsupported PriorPlyHandler schema version";
+                return false;
+            }
+            if (prior_snap.state == PriorPlySnapshotState::Error) {
+                out_error = "unable to read prior .ply handler snapshot";
+                return false;
+            }
+
+            if (ply_info.is_foreign) {
+                // Another application took ownership after us: preserve it, delete only our CLSID, and retire stale backup.
+                status.ply_externally_managed = true;
+                if (!reg.deleteTreeIfExists(kPlyClsidKeyW, reg_changed)) {
+                    out_error = "unable to remove HKCU .ply thumbnailer CLSID registration";
+                    return false;
+                }
+                return retireAndDeletePriorPlySnapshot(reg, tx, out_error, stop);
+            }
+
+            if (ply_info.is_ours) {
+                if (prior_snap.state == PriorPlySnapshotState::ValidV1) {
+                    if (stop.stop_requested())
+                        return false;
+                    if (!prior_snap.key_existed) {
+                        if (!reg.deleteTreeIfExists(kPlyShellExKeyW, reg_changed)) {
+                            out_error = "unable to remove HKCU .ply ShellEx registration";
+                            return false;
+                        }
+                    } else if (prior_snap.had_value) {
+                        if (!reg.setRawValue(kPlyShellExKeyW, L"", prior_snap.value_type, prior_snap.value_data,
+                                             reg_changed)) {
+                            out_error = "unable to restore prior HKCU .ply ShellEx handler";
+                            return false;
+                        }
+                    } else {
+                        if (!reg.createKey(kPlyShellExKeyW, reg_changed) ||
+                            !reg.deleteValueIfExists(kPlyShellExKeyW, L"", reg_changed)) {
+                            out_error = "unable to restore prior empty HKCU .ply ShellEx key";
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!reg.deleteTreeIfExists(kPlyShellExKeyW, reg_changed)) {
+                        out_error = "unable to remove HKCU .ply ShellEx registration";
+                        return false;
+                    }
+                }
+            }
+
+            if (stop.stop_requested())
+                return false;
+            if (!reg.deleteTreeIfExists(kPlyClsidKeyW, reg_changed)) {
+                out_error = "unable to remove HKCU .ply thumbnailer CLSID registration";
+                return false;
+            }
+            return retireAndDeletePriorPlySnapshot(reg, tx, out_error, stop);
+        }
+
+        // ShellEx-first unregister for .licht: removes owned ShellEx BEFORE deleting CLSID.
+        [[nodiscard]] bool unregisterLichtHandler(detail::WindowsRegStore& reg,
+                                                  const ShellExInspection& licht_info,
+                                                  bool& reg_changed,
+                                                  NativeThumbnailerStatus& status,
+                                                  std::string& out_error,
+                                                  std::stop_token stop) {
+            if (stop.stop_requested())
+                return false;
+            if (licht_info.is_foreign) {
+                status.externally_managed = true;
+            } else if (licht_info.is_ours || (licht_info.key_existed && licht_info.had_value &&
+                                              licht_info.handler_string.empty())) {
+                if (!reg.deleteTreeIfExists(kLichtShellExKeyW, reg_changed)) {
+                    out_error = "unable to remove HKCU .licht ShellEx registration";
+                    return false;
+                }
+            }
+            if (stop.stop_requested())
+                return false;
+            if (!reg.deleteTreeIfExists(kLichtClsidKeyW, reg_changed)) {
+                out_error = "unable to remove HKCU thumbnailer CLSID registration";
+                return false;
+            }
+            return true;
+        }
+
+#ifdef _WIN32
+        static_assert(kRegTypeSz == REG_SZ && kRegTypeExpandSz == REG_EXPAND_SZ && kRegTypeBinary == REG_BINARY &&
+                      kRegTypeDword == REG_DWORD);
 
         struct CoTaskMemDeleter {
             void operator()(PWSTR ptr) const noexcept {
@@ -803,114 +1443,260 @@ namespace lfs::vis::gui {
             }
         };
 
-        [[nodiscard]] bool equalsIgnoreCaseW(std::wstring_view a, std::wstring_view b) {
-            if (a.size() != b.size())
-                return false;
-            for (std::size_t i = 0; i < a.size(); ++i) {
-                if (::towlower(a[i]) != ::towlower(b[i]))
-                    return false;
+        class Win32HkcuRegStore final : public detail::WindowsRegStore {
+        public:
+            [[nodiscard]] detail::RegQueryStatus keyExists(std::wstring_view subkey) const override {
+                const std::wstring subkey_z(subkey);
+                HKEY key = nullptr;
+                const LONG res = ::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, KEY_READ, &key);
+                if (res == ERROR_SUCCESS) {
+                    ::RegCloseKey(key);
+                    return detail::RegQueryStatus::Found;
+                }
+                if (res == ERROR_FILE_NOT_FOUND || res == ERROR_PATH_NOT_FOUND)
+                    return detail::RegQueryStatus::NotFound;
+                return detail::RegQueryStatus::Error;
             }
-            return true;
-        }
 
-        [[nodiscard]] RegQueryStatus regKeyExistsW(HKEY parent, const wchar_t* subkey) {
-            HKEY key = nullptr;
-            const LONG res = ::RegOpenKeyExW(parent, subkey, 0, KEY_READ, &key);
-            if (res == ERROR_SUCCESS) {
-                ::RegCloseKey(key);
-                return RegQueryStatus::Found;
-            }
-            if (res == ERROR_FILE_NOT_FOUND || res == ERROR_PATH_NOT_FOUND)
-                return RegQueryStatus::NotFound;
-            return RegQueryStatus::Error;
-        }
-
-        [[nodiscard]] RegQueryStatus queryRegStringW(HKEY parent, const wchar_t* subkey, const wchar_t* value_name,
-                                                     std::wstring& out) {
-            out.clear();
-            HKEY key = nullptr;
-            const LONG open_res = ::RegOpenKeyExW(parent, subkey, 0, KEY_READ, &key);
-            if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
-                return RegQueryStatus::NotFound;
-            if (open_res != ERROR_SUCCESS)
-                return RegQueryStatus::Error;
-
-            DWORD type = 0;
-            DWORD size = 0;
-            const LONG q1 = ::RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &size);
-            if (q1 == ERROR_FILE_NOT_FOUND) {
-                ::RegCloseKey(key);
-                return RegQueryStatus::NotFound;
-            }
-            if (q1 != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || (size % sizeof(wchar_t)) != 0) {
-                ::RegCloseKey(key);
-                return RegQueryStatus::Error;
-            }
-            out.resize(size / sizeof(wchar_t));
-            DWORD type2 = 0;
-            DWORD bytes_read = static_cast<DWORD>(out.size() * sizeof(wchar_t));
-            const LONG q2 = ::RegQueryValueExW(key, value_name, nullptr, &type2,
-                                               reinterpret_cast<BYTE*>(out.data()), &bytes_read);
-            ::RegCloseKey(key);
-            if (q2 != ERROR_SUCCESS || (type2 != REG_SZ && type2 != REG_EXPAND_SZ) ||
-                (bytes_read % sizeof(wchar_t)) != 0) {
+            [[nodiscard]] detail::RegQueryStatus queryString(std::wstring_view subkey,
+                                                             std::wstring_view value_name,
+                                                             std::wstring& out) const override {
                 out.clear();
-                return RegQueryStatus::Error;
-            }
-            out.resize(bytes_read / sizeof(wchar_t));
-            while (!out.empty() && out.back() == L'\0')
-                out.pop_back();
-            return RegQueryStatus::Found;
-        }
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
 
-        [[nodiscard]] bool setRegStringIfChangedW(HKEY parent, const wchar_t* subkey, const wchar_t* value_name,
-                                                  const std::wstring& data, bool& changed) {
-            std::wstring current;
-            const auto q = queryRegStringW(parent, subkey, value_name, current);
-            if (q == RegQueryStatus::Error)
-                return false;
-            if (q == RegQueryStatus::Found && current == data)
-                return true;
-            HKEY key = nullptr;
-            LONG res = ::RegCreateKeyExW(parent, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
-            if (res != ERROR_SUCCESS)
-                return false;
-            res = ::RegSetValueExW(key, value_name, 0, REG_SZ,
-                                   reinterpret_cast<const BYTE*>(data.c_str()),
-                                   static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
-            ::RegCloseKey(key);
-            if (res == ERROR_SUCCESS) {
-                changed = true;
+                HKEY key = nullptr;
+                const LONG open_res = ::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, KEY_READ, &key);
+                if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
+                    return detail::RegQueryStatus::NotFound;
+                if (open_res != ERROR_SUCCESS)
+                    return detail::RegQueryStatus::Error;
+
+                DWORD type = 0;
+                DWORD size = 0;
+                const LONG q1 = ::RegQueryValueExW(key, name_ptr, nullptr, &type, nullptr, &size);
+                if (q1 == ERROR_FILE_NOT_FOUND) {
+                    ::RegCloseKey(key);
+                    return detail::RegQueryStatus::NotFound;
+                }
+                if (q1 != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+                    (size % sizeof(wchar_t)) != 0 || size > kMaxRegRawBytes) {
+                    ::RegCloseKey(key);
+                    return detail::RegQueryStatus::Error;
+                }
+                out.resize(size / sizeof(wchar_t));
+                DWORD type2 = 0;
+                DWORD bytes_read = static_cast<DWORD>(out.size() * sizeof(wchar_t));
+                const LONG q2 = ::RegQueryValueExW(key, name_ptr, nullptr, &type2,
+                                                   reinterpret_cast<BYTE*>(out.data()), &bytes_read);
+                ::RegCloseKey(key);
+                if (q2 != ERROR_SUCCESS || (type2 != REG_SZ && type2 != REG_EXPAND_SZ) ||
+                    (bytes_read % sizeof(wchar_t)) != 0) {
+                    out.clear();
+                    return detail::RegQueryStatus::Error;
+                }
+                out.resize(bytes_read / sizeof(wchar_t));
+                while (!out.empty() && out.back() == L'\0')
+                    out.pop_back();
+                return detail::RegQueryStatus::Found;
+            }
+
+            [[nodiscard]] detail::RegQueryStatus queryDword(std::wstring_view subkey,
+                                                            std::wstring_view value_name,
+                                                            std::uint32_t& out) const override {
+                out = 0;
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+
+                HKEY key = nullptr;
+                const LONG open_res = ::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, KEY_READ, &key);
+                if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
+                    return detail::RegQueryStatus::NotFound;
+                if (open_res != ERROR_SUCCESS)
+                    return detail::RegQueryStatus::Error;
+
+                DWORD type = 0;
+                DWORD value = 0;
+                DWORD size = sizeof(DWORD);
+                const LONG q = ::RegQueryValueExW(key, name_ptr, nullptr, &type,
+                                                  reinterpret_cast<BYTE*>(&value), &size);
+                ::RegCloseKey(key);
+                if (q == ERROR_FILE_NOT_FOUND)
+                    return detail::RegQueryStatus::NotFound;
+                if (q != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(DWORD))
+                    return detail::RegQueryStatus::Error;
+                out = static_cast<std::uint32_t>(value);
+                return detail::RegQueryStatus::Found;
+            }
+
+            [[nodiscard]] detail::RegQueryStatus queryRawValue(std::wstring_view subkey,
+                                                               std::wstring_view value_name,
+                                                               detail::RegRawValue& out) const override {
+                out = {};
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+
+                HKEY key = nullptr;
+                const LONG open_res = ::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, KEY_READ, &key);
+                if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
+                    return detail::RegQueryStatus::NotFound;
+                if (open_res != ERROR_SUCCESS)
+                    return detail::RegQueryStatus::Error;
+
+                DWORD type = 0;
+                DWORD size = 0;
+                const LONG q1 = ::RegQueryValueExW(key, name_ptr, nullptr, &type, nullptr, &size);
+                if (q1 == ERROR_FILE_NOT_FOUND) {
+                    ::RegCloseKey(key);
+                    return detail::RegQueryStatus::NotFound;
+                }
+                if (q1 != ERROR_SUCCESS || size > kMaxRegRawBytes) {
+                    ::RegCloseKey(key);
+                    return detail::RegQueryStatus::Error;
+                }
+                out.data.resize(size);
+                DWORD type2 = 0;
+                DWORD bytes_read = size;
+                BYTE dummy = 0;
+                BYTE* dst = out.data.empty() ? &dummy : out.data.data();
+                const LONG q2 = ::RegQueryValueExW(key, name_ptr, nullptr, &type2, dst, &bytes_read);
+                ::RegCloseKey(key);
+                if (q2 != ERROR_SUCCESS || type2 != type || bytes_read > size) {
+                    out = {};
+                    return detail::RegQueryStatus::Error;
+                }
+                out.type = static_cast<std::uint32_t>(type2);
+                out.data.resize(bytes_read);
+                return detail::RegQueryStatus::Found;
+            }
+
+            [[nodiscard]] bool createKey(std::wstring_view subkey, bool& changed) override {
+                const std::wstring subkey_z(subkey);
+                HKEY key = nullptr;
+                DWORD disposition = 0;
+                const LONG res = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                                   nullptr, &key, &disposition);
+                if (res != ERROR_SUCCESS)
+                    return false;
+                ::RegCloseKey(key);
+                if (disposition == REG_CREATED_NEW_KEY)
+                    changed = true;
                 return true;
             }
-            return false;
-        }
 
-        [[nodiscard]] bool deleteRegValueIfExistsW(HKEY parent, const wchar_t* subkey, const wchar_t* value_name) {
-            HKEY key = nullptr;
-            const LONG open_res = ::RegOpenKeyExW(parent, subkey, 0, KEY_SET_VALUE, &key);
-            if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
-                return true;
-            if (open_res != ERROR_SUCCESS)
+            [[nodiscard]] bool setStringIfChanged(std::wstring_view subkey,
+                                                  std::wstring_view value_name,
+                                                  const std::wstring& data,
+                                                  bool& changed) override {
+                std::wstring current;
+                const auto q = queryString(subkey, value_name, current);
+                if (q == detail::RegQueryStatus::Error)
+                    return false;
+                if (q == detail::RegQueryStatus::Found && current == data)
+                    return true;
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+                HKEY key = nullptr;
+                LONG res = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                             nullptr, &key, nullptr);
+                if (res != ERROR_SUCCESS)
+                    return false;
+                res = ::RegSetValueExW(key, name_ptr, 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(data.c_str()),
+                                       static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
+                ::RegCloseKey(key);
+                if (res == ERROR_SUCCESS) {
+                    changed = true;
+                    return true;
+                }
                 return false;
-            const LONG del_res = ::RegDeleteValueW(key, value_name);
-            ::RegCloseKey(key);
-            return del_res == ERROR_SUCCESS || del_res == ERROR_FILE_NOT_FOUND;
-        }
-
-        [[nodiscard]] bool deleteRegTreeIfExistsW(HKEY parent, const wchar_t* subkey, bool& changed) {
-            const auto exists = regKeyExistsW(parent, subkey);
-            if (exists == RegQueryStatus::NotFound)
-                return true;
-            if (exists == RegQueryStatus::Error)
-                return false;
-            const LONG res = ::RegDeleteTreeW(parent, subkey);
-            if (res == ERROR_SUCCESS) {
-                changed = true;
-                return true;
             }
-            return res == ERROR_FILE_NOT_FOUND || res == ERROR_PATH_NOT_FOUND;
-        }
+
+            [[nodiscard]] bool setDword(std::wstring_view subkey,
+                                        std::wstring_view value_name,
+                                        const std::uint32_t value) override {
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+                HKEY key = nullptr;
+                LONG res = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                             nullptr, &key, nullptr);
+                if (res != ERROR_SUCCESS)
+                    return false;
+                const DWORD dword = static_cast<DWORD>(value);
+                res = ::RegSetValueExW(key, name_ptr, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dword),
+                                       sizeof(DWORD));
+                ::RegCloseKey(key);
+                return res == ERROR_SUCCESS;
+            }
+
+            [[nodiscard]] bool setRawValue(std::wstring_view subkey,
+                                           std::wstring_view value_name,
+                                           const std::uint32_t type,
+                                           const std::span<const std::uint8_t> data,
+                                           bool& changed) override {
+                if (data.size() > kMaxRegRawBytes)
+                    return false;
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+                HKEY key = nullptr;
+                LONG res = ::RegCreateKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                             nullptr, &key, nullptr);
+                if (res != ERROR_SUCCESS)
+                    return false;
+                const BYTE dummy = 0;
+                const BYTE* src = data.empty() ? &dummy : data.data();
+                res = ::RegSetValueExW(key, name_ptr, 0, static_cast<DWORD>(type), src,
+                                       static_cast<DWORD>(data.size()));
+                ::RegCloseKey(key);
+                if (res == ERROR_SUCCESS) {
+                    changed = true;
+                    return true;
+                }
+                return false;
+            }
+
+            [[nodiscard]] bool deleteValueIfExists(std::wstring_view subkey,
+                                                   std::wstring_view value_name,
+                                                   bool& changed) override {
+                const std::wstring subkey_z(subkey);
+                const std::wstring name_z(value_name);
+                const wchar_t* name_ptr = value_name.empty() ? nullptr : name_z.c_str();
+                HKEY key = nullptr;
+                const LONG open_res = ::RegOpenKeyExW(HKEY_CURRENT_USER, subkey_z.c_str(), 0, KEY_SET_VALUE, &key);
+                if (open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND)
+                    return true;
+                if (open_res != ERROR_SUCCESS)
+                    return false;
+                const LONG del_res = ::RegDeleteValueW(key, name_ptr);
+                ::RegCloseKey(key);
+                if (del_res == ERROR_SUCCESS) {
+                    changed = true;
+                    return true;
+                }
+                return del_res == ERROR_FILE_NOT_FOUND;
+            }
+
+            [[nodiscard]] bool deleteTreeIfExists(std::wstring_view subkey, bool& changed) override {
+                const auto exists = keyExists(subkey);
+                if (exists == detail::RegQueryStatus::NotFound)
+                    return true;
+                if (exists == detail::RegQueryStatus::Error)
+                    return false;
+                const std::wstring subkey_z(subkey);
+                const LONG res = ::RegDeleteTreeW(HKEY_CURRENT_USER, subkey_z.c_str());
+                if (res == ERROR_SUCCESS) {
+                    changed = true;
+                    return true;
+                }
+                return res == ERROR_FILE_NOT_FOUND || res == ERROR_PATH_NOT_FOUND;
+            }
+        };
 
         [[nodiscard]] std::optional<std::filesystem::path> resolveWindowsProviderRoot() {
             if (const auto override_dir = lfs::core::environment::value("LFS_THUMBNAIL_PROVIDER_DIR");
@@ -947,172 +1733,32 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] NativeThumbnailerStatus inspectWindowsStatus(const bool licht_enabled,
+                                                                   const bool ply_enabled,
                                                                    const bool safe_mode,
                                                                    std::stop_token stop = {}) {
-            if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
-
-            NativeThumbnailerStatus status;
-            status.supported = true;
-            status.safe_mode = safe_mode;
-            status.licht_enabled = licht_enabled;
-
-            const auto packaged = findPackagedWindowsDll();
-            status.binary_available = !packaged.empty();
-
-            std::wstring handler_clsid;
-            const auto shellex_q = queryRegStringW(HKEY_CURRENT_USER, kLichtShellExKeyW, nullptr, handler_clsid);
-            if (shellex_q == RegQueryStatus::Error) {
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "unable to read HKCU .licht ShellEx registration";
-                return status;
-            }
-            const bool has_shellex = shellex_q == RegQueryStatus::Found;
-
-            std::wstring inproc_path;
-            const auto inproc_q = queryRegStringW(HKEY_CURRENT_USER, kInprocKeyW, nullptr, inproc_path);
-            const bool has_inproc = inproc_q == RegQueryStatus::Found;
-
-            if (!licht_enabled) {
-                if (has_shellex && !handler_clsid.empty() && !equalsIgnoreCaseW(handler_clsid, kLichtClsidW)) {
-                    status.externally_managed = true;
-                    status.state = NativeThumbnailerState::ExternallyManaged;
-                } else {
-                    status.state = NativeThumbnailerState::Disabled;
-                }
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                return status;
-            }
-
-            if (has_shellex && !handler_clsid.empty() && !equalsIgnoreCaseW(handler_clsid, kLichtClsidW)) {
-                status.externally_managed = true;
-                status.state = NativeThumbnailerState::ExternallyManaged;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                return status;
-            }
-
-            if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
-
-            if (has_shellex && has_inproc && !inproc_path.empty()) {
-                const std::filesystem::path installed_dll(inproc_path);
-                std::error_code ec;
-                if (!isReparseOrSymlink(installed_dll) &&
-                    lfs::core::native_fs::is_regular_file(installed_dll, ec) && !ec) {
-                    status.installed = true;
-                    status.working = true;
-                    status.install_path = lfs::core::path_to_utf8(installed_dll);
-                    const auto src_hash = packaged.empty() ? std::nullopt : detail::sha256File(packaged, stop);
-                    if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, safe_mode);
-                    const auto dst_hash = detail::sha256File(installed_dll, stop);
-                    if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, safe_mode);
-                    if (src_hash && dst_hash && *src_hash != *dst_hash) {
-                        status.outdated = true;
-                        status.state = NativeThumbnailerState::Outdated;
-                    } else {
-                        status.state = NativeThumbnailerState::Enabled;
-                    }
-                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    return status;
-                }
-            }
-
-            status.state = status.binary_available ? NativeThumbnailerState::Pending : NativeThumbnailerState::Failed;
-            if (!status.binary_available)
-                status.detail = "LichtFeldThumbnail.dll not found";
-            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-            return status;
-        }
-
-        struct PriorWindowsClassReg {
-            bool clsid_key_existed = false;
-            bool inproc_key_existed = false;
-            bool had_clsid_name = false;
-            std::wstring clsid_name;
-            bool had_inproc = false;
-            std::wstring inproc_path;
-            bool had_threading = false;
-            std::wstring threading;
-        };
-
-        [[nodiscard]] bool snapshotPriorWindowsClassReg(PriorWindowsClassReg& prior) {
-            const auto clsid_exists = regKeyExistsW(HKEY_CURRENT_USER, kClsidKeyW);
-            if (clsid_exists == RegQueryStatus::Error)
-                return false;
-            prior.clsid_key_existed = clsid_exists == RegQueryStatus::Found;
-            if (!prior.clsid_key_existed)
-                return true;
-
-            const auto name_q = queryRegStringW(HKEY_CURRENT_USER, kClsidKeyW, nullptr, prior.clsid_name);
-            if (name_q == RegQueryStatus::Error)
-                return false;
-            prior.had_clsid_name = name_q == RegQueryStatus::Found;
-
-            const auto inproc_exists = regKeyExistsW(HKEY_CURRENT_USER, kInprocKeyW);
-            if (inproc_exists == RegQueryStatus::Error)
-                return false;
-            prior.inproc_key_existed = inproc_exists == RegQueryStatus::Found;
-            if (!prior.inproc_key_existed)
-                return true;
-
-            const auto inproc_q = queryRegStringW(HKEY_CURRENT_USER, kInprocKeyW, nullptr, prior.inproc_path);
-            if (inproc_q == RegQueryStatus::Error)
-                return false;
-            prior.had_inproc = inproc_q == RegQueryStatus::Found;
-
-            const auto thread_q =
-                queryRegStringW(HKEY_CURRENT_USER, kInprocKeyW, L"ThreadingModel", prior.threading);
-            if (thread_q == RegQueryStatus::Error)
-                return false;
-            prior.had_threading = thread_q == RegQueryStatus::Found;
-            return true;
-        }
-
-        void restorePriorWindowsClassReg(const PriorWindowsClassReg& prior) {
-            bool ignored = false;
-            if (!prior.clsid_key_existed) {
-                (void)deleteRegTreeIfExistsW(HKEY_CURRENT_USER, kClsidKeyW, ignored);
-                return;
-            }
-            if (prior.had_clsid_name)
-                (void)setRegStringIfChangedW(HKEY_CURRENT_USER, kClsidKeyW, nullptr, prior.clsid_name, ignored);
-            else
-                (void)deleteRegValueIfExistsW(HKEY_CURRENT_USER, kClsidKeyW, nullptr);
-
-            if (!prior.inproc_key_existed) {
-                (void)deleteRegTreeIfExistsW(HKEY_CURRENT_USER, kInprocKeyW, ignored);
-                return;
-            }
-            if (prior.had_inproc)
-                (void)setRegStringIfChangedW(HKEY_CURRENT_USER, kInprocKeyW, nullptr, prior.inproc_path, ignored);
-            else
-                (void)deleteRegValueIfExistsW(HKEY_CURRENT_USER, kInprocKeyW, nullptr);
-
-            if (prior.had_threading) {
-                (void)setRegStringIfChangedW(HKEY_CURRENT_USER, kInprocKeyW, L"ThreadingModel", prior.threading,
-                                             ignored);
-            } else {
-                (void)deleteRegValueIfExistsW(HKEY_CURRENT_USER, kInprocKeyW, L"ThreadingModel");
-            }
+            Win32HkcuRegStore reg;
+            detail::WindowsReconcileEnv env;
+            env.packaged_dll = findPackagedWindowsDll();
+            env.version = LFS_STUDIO_VERSION;
+            env.reg = &reg;
+            return detail::inspectWindowsUserLayout(env, licht_enabled, ply_enabled, safe_mode, stop);
         }
 
         [[nodiscard]] NativeThumbnailerStatus reconcileWindows(const NativeThumbnailerRequest& req,
                                                                std::stop_token stop) {
             const bool safe_mode = isSafeModeActive();
             if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, safe_mode);
 
             if (!canMutateDesktopIntegration())
-                return inspectWindowsStatus(req.licht_enabled, safe_mode, stop);
+                return inspectWindowsStatus(req.licht_enabled, req.ply_enabled, safe_mode, stop);
 
             const auto provider_root = resolveWindowsProviderRoot();
             if (!provider_root) {
                 NativeThumbnailerStatus failed;
                 failed.supported = true;
                 failed.licht_enabled = req.licht_enabled;
+                failed.ply_enabled = req.ply_enabled;
                 failed.state = NativeThumbnailerState::Failed;
                 failed.status_key = std::string(nativeThumbnailerStatusKey(failed.state));
                 failed.detail = "LocalAppData directory unavailable";
@@ -1123,175 +1769,28 @@ namespace lfs::vis::gui {
             InterprocessLock lock;
             const auto lock_result = lock.acquire(*provider_root / ".lichtfeld-thumbnailer.lock", stop);
             if (lock_result == LockResult::Cancelled || stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, safe_mode);
             if (lock_result != LockResult::Acquired) {
                 NativeThumbnailerStatus failed;
                 failed.supported = true;
                 failed.licht_enabled = req.licht_enabled;
+                failed.ply_enabled = req.ply_enabled;
                 failed.state = NativeThumbnailerState::Failed;
                 failed.status_key = std::string(nativeThumbnailerStatusKey(failed.state));
                 failed.detail = "unable to acquire thumbnailer installation lock";
                 return failed;
             }
 
-            NativeThumbnailerStatus status;
-            status.supported = true;
-            status.safe_mode = false;
-            status.licht_enabled = req.licht_enabled;
-
-            const auto packaged = findPackagedWindowsDll();
-            status.binary_available = !packaged.empty();
-
-            std::wstring current_handler;
-            const auto shellex_q = queryRegStringW(HKEY_CURRENT_USER, kLichtShellExKeyW, nullptr, current_handler);
-            if (shellex_q == RegQueryStatus::Error) {
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "unable to inspect HKCU .licht ShellEx registration";
-                return status;
-            }
-            const bool has_shellex = shellex_q == RegQueryStatus::Found;
-            const bool foreign_handler =
-                has_shellex && !current_handler.empty() && !equalsIgnoreCaseW(current_handler, kLichtClsidW);
-
-            if (!req.licht_enabled) {
-                if (stop.stop_requested())
-                    return makeCancelledStatus(req.licht_enabled, safe_mode);
-                bool reg_changed = false;
-                if (foreign_handler) {
-                    status.externally_managed = true;
-                } else if (has_shellex) {
-                    // Remove owned ShellEx FIRST; never delete CLSID if ShellEx removal fails (avoid dangling CLSID).
-                    if (!deleteRegTreeIfExistsW(HKEY_CURRENT_USER, kLichtShellExKeyW, reg_changed)) {
-                        status.state = NativeThumbnailerState::Failed;
-                        status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                        status.detail = "unable to remove HKCU .licht ShellEx registration";
-                        return status;
-                    }
-                }
-                if (stop.stop_requested()) {
-                    if (reg_changed)
-                        ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-                    return makeCancelledStatus(req.licht_enabled, safe_mode);
-                }
-                if (!deleteRegTreeIfExistsW(HKEY_CURRENT_USER, kClsidKeyW, reg_changed)) {
-                    if (reg_changed)
-                        ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-                    status.state = NativeThumbnailerState::Failed;
-                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = "unable to remove HKCU thumbnailer CLSID registration";
-                    return status;
-                }
-                if (!stop.stop_requested())
-                    detail::pruneInactiveVersionDirs(*provider_root, {}, stop);
-                if (reg_changed)
-                    ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-                status.state = status.externally_managed ? NativeThumbnailerState::ExternallyManaged
-                                                         : NativeThumbnailerState::Disabled;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                return status;
-            }
-
-            // Preserve externally registered .licht thumbnail handlers during automatic startup sync.
-            if (foreign_handler && req.is_startup) {
-                status.externally_managed = true;
-                status.state = NativeThumbnailerState::ExternallyManaged;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                return status;
-            }
-
-            if (packaged.empty()) {
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "LichtFeldThumbnail.dll not found";
-                return status;
-            }
-
-            if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
-
-            std::filesystem::path published_dll;
-            std::string sha256;
-            std::string error;
-            if (!detail::stageAndPublishVersionedBinary(packaged, *provider_root, LFS_STUDIO_VERSION,
-                                                        kWindowsDllFilename, published_dll, sha256, error, stop)) {
-                if (stop.stop_requested())
-                    return makeCancelledStatus(req.licht_enabled, safe_mode);
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = error;
-                LOG_WARN("Failed to stage LichtFeldThumbnail.dll: {}", error);
-                return status;
-            }
-
-            if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
-
-            PriorWindowsClassReg prior;
-            if (!snapshotPriorWindowsClassReg(prior)) {
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "unable to inspect prior HKCU COM class registration";
-                return status;
-            }
-            if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
-
-            // Register CLSID + InprocServer32 + ThreadingModel=Apartment and verify BEFORE publishing ShellEx.
-            bool reg_changed = false;
-            const std::wstring published_w = published_dll.wstring();
-            bool class_ok =
-                !stop.stop_requested() &&
-                setRegStringIfChangedW(HKEY_CURRENT_USER, kClsidKeyW, nullptr, kLichtProviderNameW, reg_changed) &&
-                !stop.stop_requested() &&
-                setRegStringIfChangedW(HKEY_CURRENT_USER, kInprocKeyW, nullptr, published_w, reg_changed) &&
-                !stop.stop_requested() &&
-                setRegStringIfChangedW(HKEY_CURRENT_USER, kInprocKeyW, L"ThreadingModel", kThreadingModelW,
-                                       reg_changed);
-            if (class_ok && !stop.stop_requested()) {
-                std::wstring verify_inproc;
-                std::wstring verify_threading;
-                class_ok = queryRegStringW(HKEY_CURRENT_USER, kInprocKeyW, nullptr, verify_inproc) ==
-                               RegQueryStatus::Found &&
-                           verify_inproc == published_w &&
-                           queryRegStringW(HKEY_CURRENT_USER, kInprocKeyW, L"ThreadingModel", verify_threading) ==
-                               RegQueryStatus::Found &&
-                           verify_threading == kThreadingModelW;
-            }
-            if (!class_ok || stop.stop_requested()) {
-                restorePriorWindowsClassReg(prior);
-                if (stop.stop_requested())
-                    return makeCancelledStatus(req.licht_enabled, safe_mode);
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "HKCU COM class registration failed";
-                LOG_WARN("Failed to register LichtFeldThumbnail.dll COM class in HKCU");
-                return status;
-            }
-
-            if (!setRegStringIfChangedW(HKEY_CURRENT_USER, kLichtShellExKeyW, nullptr, kLichtClsidW, reg_changed)) {
-                restorePriorWindowsClassReg(prior);
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "HKCU ShellEx registration failed";
-                LOG_WARN("Failed to register .licht ShellEx handler in HKCU");
-                return status;
-            }
-
-            const auto active_dir_name = lfs::core::path_to_utf8(published_dll.parent_path().filename());
-            if (!stop.stop_requested())
-                detail::pruneInactiveVersionDirs(*provider_root, active_dir_name, stop);
-
-            // Notify Explorer only when registry state actually changed.
-            if (reg_changed)
+            Win32HkcuRegStore reg;
+            detail::WindowsReconcileEnv env;
+            env.packaged_dll = findPackagedWindowsDll();
+            env.provider_root = *provider_root;
+            env.version = LFS_STUDIO_VERSION;
+            env.reg = &reg;
+            env.notify_shell_assoc_changed = [] {
                 ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-
-            status.installed = true;
-            status.working = true;
-            status.install_path = lfs::core::path_to_utf8(published_dll);
-            status.state = NativeThumbnailerState::Enabled;
-            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-            return status;
+            };
+            return detail::reconcileWindowsUserLayout(env, req, stop);
         }
 #elif defined(__linux__)
         constexpr char kLinuxBinaryFilename[] = "lichtfeld-thumbnailer";
@@ -1446,21 +1945,27 @@ namespace lfs::vis::gui {
             return {};
         }
 
-        [[nodiscard]] std::string loadPackagedLichtMimeXml(std::stop_token stop = {}) {
+        [[nodiscard]] std::string loadPackagedLichtMimeXml(const std::filesystem::path& user_mime_xml_path,
+                                                           std::stop_token stop = {}) {
             if (stop.stop_requested())
                 return detail::canonicalLichtMimeXml();
             try {
                 const auto exe_dir = lfs::core::getExecutableDir();
                 const auto resource_dir = lfs::core::getResourceBaseDir();
+                const auto normalized_user_xml =
+                    user_mime_xml_path.empty() ? std::filesystem::path{} : user_mime_xml_path.lexically_normal();
                 for (const auto& candidate : {
                          exe_dir.parent_path() / "share" / "mime" / "packages" / kLinuxMimeXmlFilename,
                          resource_dir / "linux" / kLinuxMimeXmlFilename,
                      }) {
                     if (stop.stop_requested())
                         break;
+                    // Never alias the managed per-user MIME XML (e.g. when installed under ~/.local/bin) as base XML.
+                    if (!normalized_user_xml.empty() && candidate.lexically_normal() == normalized_user_xml)
+                        continue;
                     std::string xml;
                     if (readAllTextFile(candidate, xml, stop) && !xml.empty())
-                        return xml;
+                        return detail::buildLinuxMimeXml(xml, false);
                 }
             } catch (const std::exception&) {
                 // LFS-CENSUS-OK(empty-catch): resource lookup failure falls back to canonical XML.
@@ -1524,7 +2029,10 @@ namespace lfs::vis::gui {
                 env.xdg_session_desktop = *session;
             env.has_bwrap = findExecutableInPath("bwrap", stop).has_value() ||
                             isUsableSystemTool(std::filesystem::path("/usr/bin/bwrap"));
-            env.mime_xml_content = loadPackagedLichtMimeXml(stop);
+            const auto user_mime_xml = env.xdg_data_home.empty()
+                                           ? std::filesystem::path{}
+                                           : env.xdg_data_home / "mime" / "packages" / kLinuxMimeXmlFilename;
+            env.mime_xml_content = loadPackagedLichtMimeXml(user_mime_xml, stop);
             env.run_mime_updater = runUpdateMimeDatabase;
             return env;
         }
@@ -1590,40 +2098,89 @@ namespace lfs::vis::gui {
             return true;
         }
 
+        struct ExternalLinuxDescriptors {
+            bool licht = false;
+            bool ply = false;
+        };
+
+        [[nodiscard]] ExternalLinuxDescriptors scanExternalLinuxDescriptors(const detail::LinuxReconcileEnv& env,
+                                                                            std::stop_token stop) {
+            ExternalLinuxDescriptors found;
+            auto scan_dir = [&](const std::filesystem::path& thumb_dir, const bool skip_own_file) {
+                if (stop.stop_requested() || thumb_dir.empty() || isReparseOrSymlink(thumb_dir))
+                    return;
+                std::error_code dir_ec;
+                if (!lfs::core::native_fs::is_directory(thumb_dir, dir_ec) || dir_ec)
+                    return;
+                std::error_code it_ec;
+                for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(thumb_dir), it_ec),
+                     end;
+                     !it_ec && it != end; it.increment(it_ec)) {
+                    if (stop.stop_requested())
+                        return;
+                    const auto entry_path = lfs::core::native_fs::entry_path(thumb_dir, it->path());
+                    const auto name = lfs::core::path_to_utf8(entry_path.filename());
+                    if (!name.ends_with(".thumbnailer"))
+                        continue;
+                    if (skip_own_file && name == "lichtfeld-studio.thumbnailer")
+                        continue;
+                    std::error_code file_ec;
+                    if (isReparseOrSymlink(entry_path) ||
+                        !lfs::core::native_fs::is_regular_file(entry_path, file_ec) || file_ec) {
+                        continue;
+                    }
+                    if (!skip_own_file && name == "lichtfeld-studio.thumbnailer")
+                        found.licht = true;
+                    std::string content;
+                    if (readAllTextFile(entry_path, content, stop)) {
+                        if (detail::descriptorContainsMimeType(content, "application/x-lichtfeld-project"))
+                            found.licht = true;
+                        if (detail::descriptorContainsMimeType(content, "model/x-ply"))
+                            found.ply = true;
+                    }
+                }
+            };
+
+            for (const auto& dir : env.system_data_dirs) {
+                if (stop.stop_requested())
+                    return found;
+                if (dir == env.xdg_data_home)
+                    continue;
+                scan_dir(dir / "thumbnailers", false);
+            }
+            if (!stop.stop_requested() && !env.xdg_data_home.empty())
+                scan_dir(env.xdg_data_home / "thumbnailers", true);
+            return found;
+        }
+
         [[nodiscard]] NativeThumbnailerStatus inspectLinuxStatus(const detail::LinuxReconcileEnv& env,
                                                                  const bool licht_enabled,
+                                                                 const bool ply_enabled,
                                                                  const bool safe_mode,
                                                                  std::stop_token stop = {}) {
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
 
             NativeThumbnailerStatus status;
             status.supported = true;
             status.safe_mode = safe_mode;
             status.licht_enabled = licht_enabled;
+            status.ply_enabled = ply_enabled;
             status.binary_available = !env.packaged_binary.empty();
 
             const auto user_descriptor = env.xdg_data_home.empty()
                                              ? std::filesystem::path{}
                                              : env.xdg_data_home / "thumbnailers" / kLinuxThumbnailerFilename;
-            bool external_descriptor = false;
-            for (const auto& dir : env.system_data_dirs) {
-                if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, safe_mode);
-                if (dir == env.xdg_data_home)
-                    continue;
-                std::error_code ec;
-                if (lfs::core::native_fs::is_regular_file(dir / "thumbnailers" / kLinuxThumbnailerFilename, ec) &&
-                    !ec) {
-                    external_descriptor = true;
-                    break;
-                }
-            }
+            const auto external = scanExternalLinuxDescriptors(env, stop);
+            if (stop.stop_requested())
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+            status.ply_externally_managed = external.ply;
 
-            if (!licht_enabled) {
-                if (external_descriptor) {
-                    status.externally_managed = true;
-                    status.installed = true;
+            const bool any_enabled = licht_enabled || ply_enabled;
+            if (!any_enabled) {
+                if (external.licht || external.ply) {
+                    status.externally_managed = external.licht;
+                    status.installed = external.licht;
                     status.state = NativeThumbnailerState::ExternallyManaged;
                 } else {
                     status.state = NativeThumbnailerState::Disabled;
@@ -1633,18 +2190,18 @@ namespace lfs::vis::gui {
             }
 
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
 
             const bool sandbox_needs_system = detail::desktopRequiresSystemBinaryForSandbox(
                 env.xdg_current_desktop, env.xdg_session_desktop, env.has_bwrap);
             const auto packaged_hash =
                 env.packaged_binary.empty() ? std::nullopt : detail::sha256File(env.packaged_binary, stop);
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
 
             const auto selected_sys = selectBestSystemBinary(env.system_bin_candidates, packaged_hash, stop);
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
 
             if (selected_sys.compatible_native) {
                 status.system_installed = true;
@@ -1652,7 +2209,7 @@ namespace lfs::vis::gui {
                 std::error_code ec;
                 const bool has_desc = (!user_descriptor.empty() && !isReparseOrSymlink(user_descriptor) &&
                                        lfs::core::native_fs::is_regular_file(user_descriptor, ec) && !ec) ||
-                                      external_descriptor;
+                                      external.licht;
                 status.installed = has_desc;
                 status.working = has_desc;
                 if (!selected_sys.exact_match) {
@@ -1697,19 +2254,20 @@ namespace lfs::vis::gui {
                                                              std::stop_token stop) {
             const bool safe_mode = isSafeModeActive();
             if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, safe_mode);
 
             const auto env = buildCurrentLinuxEnv(stop);
             if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, safe_mode);
 
             if (!canMutateDesktopIntegration())
-                return inspectLinuxStatus(env, req.licht_enabled, safe_mode, stop);
+                return inspectLinuxStatus(env, req.licht_enabled, req.ply_enabled, safe_mode, stop);
 
             if (env.xdg_data_home.empty()) {
                 NativeThumbnailerStatus failed;
                 failed.supported = true;
                 failed.licht_enabled = req.licht_enabled;
+                failed.ply_enabled = req.ply_enabled;
                 failed.state = NativeThumbnailerState::Failed;
                 failed.status_key = std::string(nativeThumbnailerStatusKey(failed.state));
                 failed.detail = "XDG_DATA_HOME unavailable";
@@ -1720,35 +2278,38 @@ namespace lfs::vis::gui {
             InterprocessLock lock;
             const auto lock_result = lock.acquire(env.xdg_data_home / "lichtfeld-thumbnailer.lock", stop);
             if (lock_result == LockResult::Cancelled || stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, safe_mode);
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, safe_mode);
             if (lock_result != LockResult::Acquired) {
                 NativeThumbnailerStatus failed;
                 failed.supported = true;
                 failed.licht_enabled = req.licht_enabled;
+                failed.ply_enabled = req.ply_enabled;
                 failed.state = NativeThumbnailerState::Failed;
                 failed.status_key = std::string(nativeThumbnailerStatusKey(failed.state));
                 failed.detail = "unable to acquire thumbnailer installation lock";
                 return failed;
             }
 
-            return detail::reconcileLinuxUserLayout(env, req.licht_enabled, req.force_reinstall, stop);
+            return detail::reconcileLinuxUserLayout(env, req.licht_enabled, req.ply_enabled, req.force_reinstall, stop);
         }
 #endif
 
         [[nodiscard]] NativeThumbnailerStatus inspectPlatformStatusBackground(const bool licht_enabled,
+                                                                              const bool ply_enabled,
                                                                               std::stop_token stop) {
             const bool safe_mode = isSafeModeActive();
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, safe_mode);
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
 #ifdef _WIN32
-            return inspectWindowsStatus(licht_enabled, safe_mode, stop);
+            return inspectWindowsStatus(licht_enabled, ply_enabled, safe_mode, stop);
 #elif defined(__linux__)
-            return inspectLinuxStatus(buildCurrentLinuxEnv(stop), licht_enabled, safe_mode, stop);
+            return inspectLinuxStatus(buildCurrentLinuxEnv(stop), licht_enabled, ply_enabled, safe_mode, stop);
 #else
             NativeThumbnailerStatus unsupported;
             unsupported.supported = false;
             unsupported.safe_mode = safe_mode;
             unsupported.licht_enabled = licht_enabled;
+            unsupported.ply_enabled = ply_enabled;
             unsupported.state = NativeThumbnailerState::Unsupported;
             unsupported.status_key = std::string(nativeThumbnailerStatusKey(unsupported.state));
             return unsupported;
@@ -1758,31 +2319,37 @@ namespace lfs::vis::gui {
         [[nodiscard]] NativeThumbnailerStatus defaultReconcile(const NativeThumbnailerRequest& req,
                                                                std::stop_token stop) {
             if (stop.stop_requested())
-                return makeCancelledStatus(req.licht_enabled, isSafeModeActive());
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, isSafeModeActive());
 
             NativeThumbnailerRequest effective = req;
             if (req.is_startup) {
                 const bool can_mutate = canMutateDesktopIntegration();
                 if (stop.stop_requested())
-                    return makeCancelledStatus(req.licht_enabled, isSafeModeActive());
-                if (!can_mutate)
-                    return inspectPlatformStatusBackground(loadThumbnailPreferences().licht_enabled, stop);
+                    return makeCancelledStatus(req.licht_enabled, req.ply_enabled, isSafeModeActive());
+                if (!can_mutate) {
+                    const auto prefs = loadThumbnailPreferences();
+                    return inspectPlatformStatusBackground(prefs.licht_enabled, prefs.ply_enabled, stop);
+                }
                 // Persist default thumbnails preference on the background worker (zero UI-thread I/O).
                 if (const auto persisted = ensureThumbnailPreferencesPersisted(); !persisted) {
                     LOG_WARN("Skipping startup thumbnailer sync because preferences could not be saved: {}",
                              lfs::format_for_developer(persisted.error()));
+                    const auto prefs = loadThumbnailPreferences();
                     NativeThumbnailerStatus failed;
                     failed.supported = platformSupported();
                     failed.safe_mode = isSafeModeActive();
-                    failed.licht_enabled = loadThumbnailPreferences().licht_enabled;
+                    failed.licht_enabled = prefs.licht_enabled;
+                    failed.ply_enabled = prefs.ply_enabled;
                     failed.state = NativeThumbnailerState::Failed;
                     failed.status_key = std::string(nativeThumbnailerStatusKey(failed.state));
                     failed.detail = persisted.error().detail();
                     return failed;
                 }
                 if (stop.stop_requested())
-                    return makeCancelledStatus(effective.licht_enabled, isSafeModeActive());
-                effective.licht_enabled = loadThumbnailPreferences().licht_enabled;
+                    return makeCancelledStatus(effective.licht_enabled, effective.ply_enabled, isSafeModeActive());
+                const auto prefs = loadThumbnailPreferences();
+                effective.licht_enabled = prefs.licht_enabled;
+                effective.ply_enabled = prefs.ply_enabled;
             }
 
 #ifdef _WIN32
@@ -1790,7 +2357,7 @@ namespace lfs::vis::gui {
 #elif defined(__linux__)
             return reconcileLinux(effective, stop);
 #else
-            return inspectPlatformStatusBackground(effective.licht_enabled, stop);
+            return inspectPlatformStatusBackground(effective.licht_enabled, effective.ply_enabled, stop);
 #endif
         }
 
@@ -1856,6 +2423,7 @@ namespace lfs::vis::gui {
         ++desired_generation_;
         pending_request_ = NativeThumbnailerRequest{
             .licht_enabled = status_.licht_enabled,
+            .ply_enabled = status_.ply_enabled,
             .force_reinstall = false,
             .is_startup = true,
         };
@@ -1867,18 +2435,31 @@ namespace lfs::vis::gui {
         cv_.notify_one();
     }
 
-    bool NativeThumbnailerController::scheduleReconcile(const bool licht_enabled, const bool force_reinstall) {
+    bool NativeThumbnailerController::scheduleReconcile(const bool licht_enabled,
+                                                        const bool ply_enabled,
+                                                        const bool force_reinstall,
+                                                        const bool explicit_licht_enable,
+                                                        const bool explicit_ply_enable) {
         std::scoped_lock lock(mutex_);
         if (shutdown_requested_)
             return false;
         ++desired_generation_;
+        // Preserve unconsumed explicit opt-in intent across coalesced sibling toggles while the format remains enabled.
+        const bool merged_explicit_licht =
+            licht_enabled && (explicit_licht_enable || (has_pending_ && pending_request_.explicit_licht_enable));
+        const bool merged_explicit_ply =
+            ply_enabled && (explicit_ply_enable || (has_pending_ && pending_request_.explicit_ply_enable));
         pending_request_ = NativeThumbnailerRequest{
             .licht_enabled = licht_enabled,
-            .force_reinstall = force_reinstall,
+            .ply_enabled = ply_enabled,
+            .force_reinstall = force_reinstall || (has_pending_ && pending_request_.force_reinstall),
             .is_startup = false,
+            .explicit_licht_enable = merged_explicit_licht,
+            .explicit_ply_enable = merged_explicit_ply,
         };
         has_pending_ = true;
         status_.licht_enabled = licht_enabled;
+        status_.ply_enabled = ply_enabled;
         status_.pending = true;
         status_.state = NativeThumbnailerState::Pending;
         status_.status_key = std::string(nativeThumbnailerStatusKey(status_.state));
@@ -1941,10 +2522,11 @@ namespace lfs::vis::gui {
             NativeThumbnailerStatus result;
             try {
                 result = reconcile_fn_ ? reconcile_fn_(req, stop)
-                                       : inspectPlatformStatusBackground(req.licht_enabled, stop);
+                                       : inspectPlatformStatusBackground(req.licht_enabled, req.ply_enabled, stop);
             } catch (const std::exception& error) {
                 result.supported = platformSupported();
                 result.licht_enabled = req.licht_enabled;
+                result.ply_enabled = req.ply_enabled;
                 result.state = NativeThumbnailerState::Failed;
                 result.status_key = std::string(nativeThumbnailerStatusKey(result.state));
                 result.detail = error.what();
@@ -1989,12 +2571,31 @@ namespace lfs::vis::gui {
             return false;
         if (!canMutateDesktopIntegration())
             return false;
-        if (const auto saved = saveThumbnailPreferences(ThumbnailPreferences{.licht_enabled = enabled}); !saved) {
+        auto prefs = loadThumbnailPreferences();
+        prefs.licht_enabled = enabled;
+        if (const auto saved = saveThumbnailPreferences(prefs); !saved) {
             LOG_WARN("Refusing to reconcile native thumbnailer because preferences save failed: {}",
                      lfs::format_for_developer(saved.error()));
             return false;
         }
-        return g_active_controller->scheduleReconcile(enabled, false);
+        return g_active_controller->scheduleReconcile(prefs.licht_enabled, prefs.ply_enabled, false, enabled, false);
+    }
+
+    bool setPlyThumbnailsEnabled(const bool enabled) {
+        // Single mutex serializes eligibility check, preference disk write, and worker enqueue order.
+        std::scoped_lock lock(g_active_controller_mutex);
+        if (!g_active_controller || g_active_controller->isShuttingDown())
+            return false;
+        if (!canMutateDesktopIntegration())
+            return false;
+        auto prefs = loadThumbnailPreferences();
+        prefs.ply_enabled = enabled;
+        if (const auto saved = saveThumbnailPreferences(prefs); !saved) {
+            LOG_WARN("Refusing to reconcile PLY thumbnailer because preferences save failed: {}",
+                     lfs::format_for_developer(saved.error()));
+            return false;
+        }
+        return g_active_controller->scheduleReconcile(prefs.licht_enabled, prefs.ply_enabled, false, false, enabled);
     }
 
     bool refreshNativeThumbnailer() {
@@ -2009,7 +2610,7 @@ namespace lfs::vis::gui {
             return false;
         }
         const auto prefs = loadThumbnailPreferences();
-        return g_active_controller->scheduleReconcile(prefs.licht_enabled, true);
+        return g_active_controller->scheduleReconcile(prefs.licht_enabled, prefs.ply_enabled, true, false, false);
     }
 
     namespace detail {
@@ -2275,26 +2876,70 @@ namespace lfs::vis::gui {
             return true;
         }
 
+        namespace {
+            void pruneInactiveVersionDirsSet(const std::filesystem::path& provider_root,
+                                             const std::vector<std::string>& keep_dir_names,
+                                             std::stop_token stop) {
+                if (stop.stop_requested() || isReparseOrSymlink(provider_root))
+                    return;
+                std::error_code ec;
+                if (!lfs::core::native_fs::is_directory(provider_root, ec) || ec)
+                    return;
+
+                std::vector<std::string> keep_lower;
+                keep_lower.reserve(keep_dir_names.size());
+                for (const auto& k : keep_dir_names) {
+                    if (!k.empty())
+                        keep_lower.push_back(toLowerAscii(k));
+                }
+
+                std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(provider_root), ec);
+                const std::filesystem::directory_iterator end;
+                while (!ec && it != end && !stop.stop_requested()) {
+                    const auto entry_path = lfs::core::native_fs::entry_path(provider_root, it->path());
+                    const auto name = lfs::core::path_to_utf8(entry_path.filename());
+                    const auto name_lower = toLowerAscii(name);
+                    const bool keep =
+                        std::find(keep_lower.begin(), keep_lower.end(), name_lower) != keep_lower.end();
+                    if (!keep && (isRecognizedVersionDirName(name) || name.starts_with(".stale-") ||
+                                  name.starts_with(".stage-"))) {
+                        removeDirectoryIfSafe(entry_path, stop);
+                    }
+                    it.increment(ec);
+                }
+            }
+
+            [[nodiscard]] std::string stripManagedPlyMimeBlock(std::string_view xml) {
+                std::string out(xml);
+                while (true) {
+                    const auto type_pos = out.find("type=\"model/x-ply\"");
+                    if (type_pos == std::string::npos)
+                        break;
+                    const auto open_tag = out.rfind("<mime-type", type_pos);
+                    const auto close_tag = out.find("</mime-type>", type_pos);
+                    if (open_tag == std::string::npos || close_tag == std::string::npos)
+                        break;
+                    std::size_t erase_begin = open_tag;
+                    while (erase_begin > 0 && (out[erase_begin - 1] == ' ' || out[erase_begin - 1] == '\t'))
+                        --erase_begin;
+                    std::size_t erase_end = close_tag + std::string_view("</mime-type>").size();
+                    if (erase_end < out.size() && out[erase_end] == '\r')
+                        ++erase_end;
+                    if (erase_end < out.size() && out[erase_end] == '\n')
+                        ++erase_end;
+                    out.erase(erase_begin, erase_end - erase_begin);
+                }
+                return out;
+            }
+        } // namespace
+
         void pruneInactiveVersionDirs(const std::filesystem::path& provider_root,
                                       const std::string_view active_dir_name,
                                       std::stop_token stop) {
-            if (stop.stop_requested() || isReparseOrSymlink(provider_root))
-                return;
-            std::error_code ec;
-            if (!lfs::core::native_fs::is_directory(provider_root, ec) || ec)
-                return;
-
-            std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(provider_root), ec);
-            const std::filesystem::directory_iterator end;
-            while (!ec && it != end && !stop.stop_requested()) {
-                const auto entry_path = lfs::core::native_fs::entry_path(provider_root, it->path());
-                const auto name = lfs::core::path_to_utf8(entry_path.filename());
-                if (name != active_dir_name &&
-                    (isRecognizedVersionDirName(name) || name.starts_with(".stale-") || name.starts_with(".stage-"))) {
-                    removeDirectoryIfSafe(entry_path, stop);
-                }
-                it.increment(ec);
-            }
+            std::vector<std::string> keep;
+            if (!active_dir_name.empty())
+                keep.emplace_back(active_dir_name);
+            pruneInactiveVersionDirsSet(provider_root, keep, stop);
         }
 
         bool isSafeDescriptorPath(const std::string_view path_utf8) {
@@ -2310,17 +2955,22 @@ namespace lfs::vis::gui {
         }
 
         std::optional<std::string> formatLinuxThumbnailerDescriptor(const std::string_view exec_path_utf8,
+                                                                    const bool include_licht,
                                                                     const bool include_ply) {
-            if (!isSafeDescriptorPath(exec_path_utf8))
+            if ((!include_licht && !include_ply) || !isSafeDescriptorPath(exec_path_utf8))
                 return std::nullopt;
             const std::string try_exec(exec_path_utf8);
             const std::string exec_token =
                 try_exec.find(' ') != std::string::npos ? ("\"" + try_exec + "\"") : try_exec;
+            std::string mime_types;
+            if (include_licht)
+                mime_types += "application/x-lichtfeld-project;";
+            if (include_ply)
+                mime_types += "model/x-ply;";
             std::string out = "[Thumbnailer Entry]\n";
             out += "TryExec=" + try_exec + "\n";
             out += "Exec=" + exec_token + " %i %o %s\n";
-            out += include_ply ? "MimeType=application/x-lichtfeld-project;model/x-ply;\n"
-                               : "MimeType=application/x-lichtfeld-project;\n";
+            out += "MimeType=" + mime_types + "\n";
             return out;
         }
 
@@ -2406,77 +3056,559 @@ namespace lfs::vis::gui {
                    "</mime-info>\n";
         }
 
+        std::string buildLinuxMimeXml(const std::string_view base_licht_xml, const bool include_ply) {
+            // Always strip any managed model/x-ply block from the base XML first (prevents ~/.local/bin self-aliasing).
+            std::string xml = stripManagedPlyMimeBlock(base_licht_xml.empty() ? canonicalLichtMimeXml() : base_licht_xml);
+            if (xml.find("</mime-info>") == std::string::npos)
+                xml = canonicalLichtMimeXml();
+            if (!include_ply)
+                return xml;
+            static constexpr std::string_view kPlyMimeBlock =
+                "  <mime-type type=\"model/x-ply\">\n"
+                "    <comment>Polygon File Format (PLY)</comment>\n"
+                "    <magic priority=\"50\">\n"
+                "      <match type=\"string\" offset=\"0\" value=\"ply\\n\"/>\n"
+                "      <match type=\"string\" offset=\"0\" value=\"ply\\r\\n\"/>\n"
+                "    </magic>\n"
+                "    <glob pattern=\"*.ply\"/>\n"
+                "  </mime-type>\n";
+            const auto close_pos = xml.rfind("</mime-info>");
+            xml.insert(close_pos, kPlyMimeBlock);
+            return xml;
+        }
+
+        bool descriptorContainsMimeType(const std::string_view descriptor_text, const std::string_view mime_type) {
+            if (mime_type.empty())
+                return false;
+            std::size_t pos = 0;
+            while (pos < descriptor_text.size()) {
+                const auto eol = descriptor_text.find('\n', pos);
+                std::string_view line = eol == std::string_view::npos
+                                            ? descriptor_text.substr(pos)
+                                            : descriptor_text.substr(pos, eol - pos);
+                if (!line.empty() && line.back() == '\r')
+                    line.remove_suffix(1);
+                if (line.starts_with("MimeType=")) {
+                    std::string_view rest = line.substr(9);
+                    std::size_t tok_start = 0;
+                    while (tok_start <= rest.size()) {
+                        const auto semi = rest.find(';', tok_start);
+                        std::string_view tok = semi == std::string_view::npos
+                                                   ? rest.substr(tok_start)
+                                                   : rest.substr(tok_start, semi - tok_start);
+                        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+                            tok.remove_prefix(1);
+                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t'))
+                            tok.remove_suffix(1);
+                        if (tok == mime_type)
+                            return true;
+                        if (semi == std::string_view::npos)
+                            break;
+                        tok_start = semi + 1;
+                    }
+                }
+                if (eol == std::string_view::npos)
+                    break;
+                pos = eol + 1;
+            }
+            return false;
+        }
+
+        NativeThumbnailerStatus inspectWindowsUserLayout(const WindowsReconcileEnv& env,
+                                                         const bool licht_enabled,
+                                                         const bool ply_enabled,
+                                                         const bool safe_mode,
+                                                         std::stop_token stop) {
+            if (stop.stop_requested())
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+
+            NativeThumbnailerStatus status;
+            status.supported = true;
+            status.safe_mode = safe_mode;
+            status.licht_enabled = licht_enabled;
+            status.ply_enabled = ply_enabled;
+            status.binary_available = !env.packaged_dll.empty();
+
+            if (!env.reg) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "Windows registry backend unavailable";
+                return status;
+            }
+
+            const auto licht_info = inspectShellExHandler(*env.reg, kLichtShellExKeyW, kLichtClsidW);
+            if (!licht_info.ok) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "unable to read HKCU .licht ShellEx registration";
+                return status;
+            }
+            if (stop.stop_requested())
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+
+            // Isolate unrelated .ply registry errors when PLY is disabled (Tier 1 .licht inspection proceeds).
+            const auto ply_info = inspectShellExHandler(*env.reg, kPlyShellExKeyW, kPlyClsidW);
+            if (!ply_info.ok && ply_enabled) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "unable to read HKCU .ply ShellEx registration";
+                return status;
+            }
+            if (stop.stop_requested())
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+
+            status.externally_managed = licht_info.is_foreign;
+            status.ply_externally_managed = ply_info.ok && ply_info.is_foreign;
+            const std::string ply_diag =
+                (!ply_info.ok && !ply_enabled) ? "HKCU .ply ShellEx registration unreadable" : "";
+
+            const bool any_enabled = licht_enabled || ply_enabled;
+            if (!any_enabled) {
+                status.state = (licht_info.is_foreign || (ply_info.ok && ply_info.is_foreign))
+                                   ? NativeThumbnailerState::ExternallyManaged
+                                   : NativeThumbnailerState::Disabled;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = ply_diag;
+                return status;
+            }
+
+            const bool licht_wanted_ours = licht_enabled && !licht_info.is_foreign;
+            const bool ply_wanted_ours = ply_enabled && ply_info.ok && !ply_info.is_foreign;
+            if (!licht_wanted_ours && !ply_wanted_ours) {
+                status.state = NativeThumbnailerState::ExternallyManaged;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = ply_diag;
+                return status;
+            }
+
+            const auto src_hash = env.packaged_dll.empty() ? std::nullopt : sha256File(env.packaged_dll, stop);
+            if (stop.stop_requested())
+                return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+
+            auto inspect_registered_dll = [&](const ShellExInspection& info, std::wstring_view inproc_key,
+                                              std::filesystem::path& out_dll, bool& out_outdated) -> bool {
+                if (!info.is_ours)
+                    return false;
+                std::wstring inproc_path;
+                if (env.reg->queryString(inproc_key, L"", inproc_path) != RegQueryStatus::Found ||
+                    inproc_path.empty()) {
+                    return false;
+                }
+                const std::filesystem::path installed_dll(inproc_path);
+                std::error_code ec;
+                if (isReparseOrSymlink(installed_dll) ||
+                    !lfs::core::native_fs::is_regular_file(installed_dll, ec) || ec) {
+                    return false;
+                }
+                out_dll = installed_dll;
+                const auto dst_hash = sha256File(installed_dll, stop);
+                if (stop.stop_requested())
+                    return false;
+                if (src_hash && dst_hash && *src_hash != *dst_hash)
+                    out_outdated = true;
+                return true;
+            };
+
+            bool all_ok = true;
+            bool any_outdated = false;
+            std::filesystem::path active_dll;
+            if (licht_wanted_ours) {
+                std::filesystem::path dll;
+                if (!inspect_registered_dll(licht_info, kLichtInprocKeyW, dll, any_outdated))
+                    all_ok = false;
+                else if (active_dll.empty())
+                    active_dll = dll;
+                if (stop.stop_requested())
+                    return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+            }
+            if (ply_wanted_ours) {
+                std::filesystem::path dll;
+                if (!inspect_registered_dll(ply_info, kPlyInprocKeyW, dll, any_outdated))
+                    all_ok = false;
+                else if (active_dll.empty())
+                    active_dll = dll;
+                if (stop.stop_requested())
+                    return makeCancelledStatus(licht_enabled, ply_enabled, safe_mode);
+            }
+
+            if (all_ok && !active_dll.empty()) {
+                status.installed = true;
+                status.working = true;
+                status.install_path = lfs::core::path_to_utf8(active_dll);
+                status.outdated = any_outdated;
+                status.state = any_outdated ? NativeThumbnailerState::Outdated : NativeThumbnailerState::Enabled;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = ply_diag;
+                return status;
+            }
+
+            status.state = status.binary_available ? NativeThumbnailerState::Pending : NativeThumbnailerState::Failed;
+            if (!status.binary_available)
+                status.detail = "LichtFeldThumbnail.dll not found";
+            else
+                status.detail = ply_diag;
+            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+            return status;
+        }
+
+        NativeThumbnailerStatus reconcileWindowsUserLayout(const WindowsReconcileEnv& env,
+                                                           const NativeThumbnailerRequest& req,
+                                                           std::stop_token stop) {
+            if (stop.stop_requested())
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+
+            NativeThumbnailerStatus status;
+            status.supported = true;
+            status.safe_mode = false;
+            status.licht_enabled = req.licht_enabled;
+            status.ply_enabled = req.ply_enabled;
+            status.binary_available = !env.packaged_dll.empty();
+
+            if (!env.reg) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "Windows registry backend unavailable";
+                return status;
+            }
+
+            // 1. Inspect BOTH ShellEx registrations, BOTH COM classes, and PriorPlyHandler BEFORE any mutation.
+            const auto licht_info = inspectShellExHandler(*env.reg, kLichtShellExKeyW, kLichtClsidW);
+            if (!licht_info.ok) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "unable to inspect HKCU .licht ShellEx registration";
+                return status;
+            }
+            if (stop.stop_requested())
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+
+            // Fail-closed for PLY mutations when .ply ShellEx is unreadable, without blocking independent .licht ops.
+            const auto ply_info = inspectShellExHandler(*env.reg, kPlyShellExKeyW, kPlyClsidW);
+            if (!ply_info.ok && req.ply_enabled) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "unable to inspect HKCU .ply ShellEx registration";
+                return status;
+            }
+            const bool ply_reg_accessible = ply_info.ok;
+            const std::string ply_diag =
+                (!ply_reg_accessible && !req.ply_enabled) ? "HKCU .ply ShellEx unreadable; skipped .ply cleanup" : "";
+            if (stop.stop_requested())
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+
+            PriorWindowsClassReg licht_class_before;
+            if (!snapshotPriorWindowsClassReg(*env.reg, kLichtClsidKeyW, kLichtInprocKeyW, licht_class_before)) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "unable to inspect prior HKCU .licht COM class registration";
+                return status;
+            }
+            if (stop.stop_requested())
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+
+            PriorWindowsClassReg ply_class_before;
+            PriorPlySnapshot prior_ply_before;
+            if (ply_reg_accessible) {
+                if (!snapshotPriorWindowsClassReg(*env.reg, kPlyClsidKeyW, kPlyInprocKeyW, ply_class_before)) {
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = "unable to inspect prior HKCU .ply COM class registration";
+                    return status;
+                }
+                if (stop.stop_requested())
+                    return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                prior_ply_before = inspectPriorPlySnapshot(*env.reg);
+                if (prior_ply_before.state == PriorPlySnapshotState::Error ||
+                    prior_ply_before.state == PriorPlySnapshotState::UnsupportedVersion) {
+                    if (req.ply_enabled || ply_info.is_ours || ply_class_before.clsid_key_existed) {
+                        status.state = NativeThumbnailerState::Failed;
+                        status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                        status.detail = prior_ply_before.state == PriorPlySnapshotState::UnsupportedVersion
+                                            ? "unsupported PriorPlyHandler schema version"
+                                            : "unable to inspect PriorPlyHandler snapshot";
+                        return status;
+                    }
+                }
+            }
+
+            // 2. Plan ownership transitions: ONLY explicit per-format opt-in may replace an externally owned handler.
+            const bool skip_licht_foreign = req.licht_enabled && licht_info.is_foreign && !req.explicit_licht_enable;
+            const bool skip_ply_foreign =
+                req.ply_enabled && ply_reg_accessible && ply_info.is_foreign && !req.explicit_ply_enable;
+            if (skip_licht_foreign)
+                status.externally_managed = true;
+            if (skip_ply_foreign)
+                status.ply_externally_managed = true;
+
+            const bool register_licht = req.licht_enabled && !skip_licht_foreign;
+            const bool register_ply = req.ply_enabled && ply_reg_accessible && !skip_ply_foreign;
+            const bool any_enabled = req.licht_enabled || req.ply_enabled;
+
+            // 3. Stage & verify the shared versioned DLL BEFORE any registry mutation.
+            std::filesystem::path published_dll;
+            std::wstring published_w;
+            if (register_licht || register_ply) {
+                if (env.packaged_dll.empty()) {
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = "LichtFeldThumbnail.dll not found";
+                    return status;
+                }
+                if (env.provider_root.empty()) {
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = "LocalAppData directory unavailable";
+                    return status;
+                }
+                std::string sha256;
+                std::string stage_err;
+                const std::string_view version = env.version.empty() ? std::string_view(LFS_STUDIO_VERSION)
+                                                                     : std::string_view(env.version);
+                if (!stageAndPublishVersionedBinary(env.packaged_dll, env.provider_root, version, kWindowsDllFilename,
+                                                    published_dll, sha256, stage_err, stop)) {
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = stage_err;
+                    LOG_WARN("Failed to stage LichtFeldThumbnail.dll: {}", stage_err);
+                    return status;
+                }
+                if (stop.stop_requested())
+                    return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                published_w = published_dll.wstring();
+            }
+
+            // 4. Execute ALL registry mutations inside a single request-wide rollback transaction.
+            // On any failure, stop_token cancellation, or exception, all completed mutations undo in reverse order.
+            WindowsTxRollbackGuard tx;
+            bool any_reg_mutated = false;
+
+            if (register_licht) {
+                tx.pushUndo([&] {
+                    restorePriorWindowsClassReg(*env.reg, kLichtClsidKeyW, kLichtInprocKeyW, licht_class_before);
+                });
+                std::string class_err;
+                if (!writeAndVerifyComClass(*env.reg, kLichtClsidKeyW, kLichtInprocKeyW, kLichtProviderNameW,
+                                            published_w, any_reg_mutated, class_err, stop)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = class_err;
+                    LOG_WARN("Failed to register LichtFeldThumbnail.dll .licht COM class in HKCU");
+                    return status;
+                }
+                tx.pushUndo([&] { restoreShellExSnapshot(*env.reg, kLichtShellExKeyW, licht_info); });
+                if (stop.stop_requested() ||
+                    !env.reg->setStringIfChanged(kLichtShellExKeyW, L"", kLichtClsidW, any_reg_mutated)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = "HKCU .licht ShellEx registration failed";
+                    LOG_WARN("Failed to register .licht ShellEx handler in HKCU");
+                    return status;
+                }
+            }
+
+            if (register_ply) {
+                std::string snap_err;
+                if (!ensurePriorPlySnapshot(*env.reg, ply_info, prior_ply_before, tx, snap_err, stop)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = snap_err;
+                    LOG_WARN("Failed to snapshot prior .ply handler in HKCU: {}", snap_err);
+                    return status;
+                }
+
+                tx.pushUndo([&] {
+                    restorePriorWindowsClassReg(*env.reg, kPlyClsidKeyW, kPlyInprocKeyW, ply_class_before);
+                });
+                std::string class_err;
+                if (!writeAndVerifyComClass(*env.reg, kPlyClsidKeyW, kPlyInprocKeyW, kPlyProviderNameW, published_w,
+                                            any_reg_mutated, class_err, stop)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = class_err;
+                    LOG_WARN("Failed to register LichtFeldThumbnail.dll .ply COM class in HKCU");
+                    return status;
+                }
+                tx.pushUndo([&] { restoreShellExSnapshot(*env.reg, kPlyShellExKeyW, ply_info); });
+                if (stop.stop_requested() ||
+                    !env.reg->setStringIfChanged(kPlyShellExKeyW, L"", kPlyClsidW, any_reg_mutated)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = "HKCU .ply ShellEx registration failed";
+                    LOG_WARN("Failed to register .ply ShellEx handler in HKCU");
+                    return status;
+                }
+            }
+
+            if (!req.licht_enabled) {
+                // Reverse undo order restores CLSID first, then ShellEx, so ShellEx never dangles during rollback.
+                tx.pushUndo([&] { restoreShellExSnapshot(*env.reg, kLichtShellExKeyW, licht_info); });
+                tx.pushUndo([&] {
+                    restorePriorWindowsClassReg(*env.reg, kLichtClsidKeyW, kLichtInprocKeyW, licht_class_before);
+                });
+                std::string unreg_err;
+                if (!unregisterLichtHandler(*env.reg, licht_info, any_reg_mutated, status, unreg_err, stop)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = unreg_err;
+                    return status;
+                }
+            }
+
+            const bool need_ply_unregister =
+                !req.ply_enabled && ply_reg_accessible &&
+                (ply_info.is_ours || ply_class_before.clsid_key_existed ||
+                 (prior_ply_before.state != PriorPlySnapshotState::Absent &&
+                  prior_ply_before.state != PriorPlySnapshotState::UnsupportedVersion &&
+                  prior_ply_before.state != PriorPlySnapshotState::Error));
+            if (!req.ply_enabled && ply_reg_accessible && ply_info.is_foreign)
+                status.ply_externally_managed = true;
+
+            if (need_ply_unregister) {
+                // Reverse undo order restores CLSID first, then ShellEx; PriorPlyHandler undo is pushed ONLY if mutated.
+                tx.pushUndo([&] { restoreShellExSnapshot(*env.reg, kPlyShellExKeyW, ply_info); });
+                tx.pushUndo([&] {
+                    restorePriorWindowsClassReg(*env.reg, kPlyClsidKeyW, kPlyInprocKeyW, ply_class_before);
+                });
+                std::string unreg_err;
+                if (!unregisterPlyHandler(*env.reg, ply_info, prior_ply_before, tx, any_reg_mutated, status, unreg_err,
+                                          stop)) {
+                    tx.rollback();
+                    if (stop.stop_requested())
+                        return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+                    status.state = NativeThumbnailerState::Failed;
+                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                    status.detail = unreg_err;
+                    return status;
+                }
+            }
+
+            if (stop.stop_requested()) {
+                tx.rollback();
+                return makeCancelledStatus(req.licht_enabled, req.ply_enabled, false);
+            }
+
+            // Commit transaction: all format transitions succeeded.
+            tx.commit();
+
+            // 5. Defer pruning until final state is committed; preserve EVERY DLL directory referenced by any
+            // surviving COM registration (or skip pruning if ownership cannot be determined safely).
+            if (!env.provider_root.empty() && ply_reg_accessible && !stop.stop_requested()) {
+                std::vector<std::string> keep_dirs;
+                if (!published_dll.empty())
+                    keep_dirs.push_back(lfs::core::path_to_utf8(published_dll.parent_path().filename()));
+                bool safe_to_prune = true;
+                for (const std::wstring_view inproc_key : {std::wstring_view(kLichtInprocKeyW),
+                                                           std::wstring_view(kPlyInprocKeyW)}) {
+                    std::wstring inproc_val;
+                    const auto iq = env.reg->queryString(inproc_key, L"", inproc_val);
+                    if (iq == RegQueryStatus::Error) {
+                        safe_to_prune = false;
+                        break;
+                    }
+                    if (iq == RegQueryStatus::Found && !inproc_val.empty()) {
+                        const auto dir_name =
+                            lfs::core::path_to_utf8(std::filesystem::path(inproc_val).parent_path().filename());
+                        if (!dir_name.empty())
+                            keep_dirs.push_back(dir_name);
+                    }
+                }
+                if (safe_to_prune)
+                    pruneInactiveVersionDirsSet(env.provider_root, keep_dirs, stop);
+            }
+
+            // 6. Emit SHChangeNotify ONLY on positive evidence that final committed HKCU state differs from initial.
+            bool effective_change = false;
+            bool post_inspect_ok = true;
+            {
+                PriorWindowsClassReg licht_class_after;
+                const bool licht_class_ok =
+                    snapshotPriorWindowsClassReg(*env.reg, kLichtClsidKeyW, kLichtInprocKeyW, licht_class_after);
+                const auto licht_shellex_after = inspectShellExHandler(*env.reg, kLichtShellExKeyW, kLichtClsidW);
+                if (!licht_class_ok || !licht_shellex_after.ok) {
+                    post_inspect_ok = false;
+                } else if (!(licht_class_after == licht_class_before) ||
+                           !shellExStateEqual(licht_shellex_after, licht_info)) {
+                    effective_change = true;
+                }
+                if (!effective_change && ply_reg_accessible) {
+                    PriorWindowsClassReg ply_class_after;
+                    const bool ply_class_ok =
+                        snapshotPriorWindowsClassReg(*env.reg, kPlyClsidKeyW, kPlyInprocKeyW, ply_class_after);
+                    const auto ply_shellex_after = inspectShellExHandler(*env.reg, kPlyShellExKeyW, kPlyClsidW);
+                    if (!ply_class_ok || !ply_shellex_after.ok) {
+                        post_inspect_ok = false;
+                    } else if (!(ply_class_after == ply_class_before) ||
+                               !shellExStateEqual(ply_shellex_after, ply_info)) {
+                        effective_change = true;
+                    }
+                }
+                if (!effective_change && !post_inspect_ok && any_reg_mutated)
+                    effective_change = true;
+            }
+            if (effective_change && env.notify_shell_assoc_changed)
+                env.notify_shell_assoc_changed();
+
+            status.detail = ply_diag;
+            if (!any_enabled) {
+                status.state = (status.externally_managed || status.ply_externally_managed)
+                                   ? NativeThumbnailerState::ExternallyManaged
+                                   : NativeThumbnailerState::Disabled;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                return status;
+            }
+            if (!register_licht && !register_ply) {
+                status.state = NativeThumbnailerState::ExternallyManaged;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                return status;
+            }
+
+            status.installed = true;
+            status.working = true;
+            status.install_path = lfs::core::path_to_utf8(published_dll);
+            status.state = NativeThumbnailerState::Enabled;
+            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+            return status;
+        }
+
         NativeThumbnailerStatus reconcileLinuxUserLayout(const LinuxReconcileEnv& env,
                                                          const bool licht_enabled,
+                                                         const bool ply_enabled,
                                                          const bool force_reinstall,
                                                          std::stop_token stop) {
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
 
             NativeThumbnailerStatus status;
             status.supported = true;
             status.safe_mode = false;
             status.licht_enabled = licht_enabled;
+            status.ply_enabled = ply_enabled;
             status.binary_available = !env.packaged_binary.empty();
 
             const auto mime_dir = env.xdg_data_home / "mime";
             const auto mime_xml_path = mime_dir / "packages" / "lichtfeld-studio.xml";
             const auto mime_marker_path = mime_dir / ".lichtfeld-mime-synced";
             const auto user_descriptor_path = env.xdg_data_home / "thumbnailers" / "lichtfeld-studio.thumbnailer";
-
-            bool external_descriptor = false;
-            for (const auto& dir : env.system_data_dirs) {
-                if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
-                if (dir == env.xdg_data_home)
-                    continue;
-                std::error_code ec;
-                if (lfs::core::native_fs::is_regular_file(dir / "thumbnailers" / "lichtfeld-studio.thumbnailer", ec) &&
-                    !ec) {
-                    external_descriptor = true;
-                    break;
-                }
-            }
-
-            if (!licht_enabled) {
-                if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
-                if (!env.xdg_data_home.empty()) {
-                    std::error_code ec;
-                    const bool exists = lfs::core::native_fs::exists(user_descriptor_path, ec);
-                    if (ec) {
-                        status.state = NativeThumbnailerState::Failed;
-                        status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                        status.detail = ec.message();
-                        return status;
-                    }
-                    if (exists) {
-                        lfs::core::native_fs::remove(user_descriptor_path, ec);
-                        if (ec) {
-                            status.state = NativeThumbnailerState::Failed;
-                            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                            status.detail = ec.message();
-                            return status;
-                        }
-                    }
-                }
-                if (external_descriptor) {
-                    status.externally_managed = true;
-                    status.installed = true;
-                    status.state = NativeThumbnailerState::ExternallyManaged;
-                } else {
-                    status.state = NativeThumbnailerState::Disabled;
-                }
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                return status;
-            }
-
-            if (env.xdg_data_home.empty()) {
-                status.state = NativeThumbnailerState::Failed;
-                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                status.detail = "XDG_DATA_HOME unavailable";
-                return status;
-            }
 
             // Helper to invalidate sync marker cleanly and surface removal failure.
             auto invalidateMimeMarker = [&](std::string& err) -> bool {
@@ -2496,87 +3628,247 @@ namespace lfs::vis::gui {
                 return true;
             };
 
-            // 1. Keep per-user MIME XML up to date and track successful update-mime-database via sync marker.
-            const std::string expected_xml =
-                env.mime_xml_content.empty() ? canonicalLichtMimeXml() : env.mime_xml_content;
-            const std::string expected_xml_hash = sha256Hex(std::span<const std::uint8_t>(
-                reinterpret_cast<const std::uint8_t*>(expected_xml.data()), expected_xml.size()));
+            // Common MIME synchronization routine shared by BOTH enabled and disabled states so stale/failed
+            // MIME cleanup always recovers even when the XML file already matches on retry.
+            enum class MimeSyncResult : std::uint8_t { Ok,
+                                                       Cancelled,
+                                                       Failed };
+            auto syncMimeDatabase = [&](const bool include_ply, const bool force_write,
+                                        std::string& err_out) -> MimeSyncResult {
+                const std::string expected_xml = buildLinuxMimeXml(env.mime_xml_content, include_ply);
+                const std::string expected_xml_hash = sha256Hex(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(expected_xml.data()), expected_xml.size()));
 
-            std::string existing_xml;
-            const bool xml_matches =
-                readAllTextFile(mime_xml_path, existing_xml, stop) && existing_xml == expected_xml;
-            if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                std::string existing_xml;
+                const bool xml_matches =
+                    readAllTextFile(mime_xml_path, existing_xml, stop) && existing_xml == expected_xml;
+                if (stop.stop_requested())
+                    return MimeSyncResult::Cancelled;
 
-            bool mime_changed = false;
-            if (!xml_matches || force_reinstall) {
-                std::string marker_rm_err;
-                if (!invalidateMimeMarker(marker_rm_err)) {
-                    status.state = NativeThumbnailerState::Failed;
-                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = marker_rm_err;
-                    return status;
+                bool mime_changed = false;
+                if (!xml_matches || force_write) {
+                    if (!invalidateMimeMarker(err_out))
+                        return MimeSyncResult::Failed;
+                    if (!writeBytesAtomically(mime_xml_path, expected_xml.data(), expected_xml.size(), false, err_out,
+                                              stop)) {
+                        return stop.stop_requested() ? MimeSyncResult::Cancelled : MimeSyncResult::Failed;
+                    }
+                    mime_changed = true;
                 }
-                std::string write_err;
-                if (!writeBytesAtomically(mime_xml_path, expected_xml.data(), expected_xml.size(), false, write_err,
-                                          stop)) {
-                    if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, false);
-                    status.state = NativeThumbnailerState::Failed;
-                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = write_err;
-                    return status;
-                }
-                mime_changed = true;
-            }
 
-            if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                if (stop.stop_requested())
+                    return MimeSyncResult::Cancelled;
 
 #ifdef __linux__
-            const bool synced = isMimeDatabaseSynced(mime_dir, expected_xml_hash, stop);
+                const bool synced = isMimeDatabaseSynced(mime_dir, expected_xml_hash, stop);
 #else
-            std::string existing_marker;
-            const bool synced =
-                readAllTextFile(mime_marker_path, existing_marker, stop) && existing_marker == expected_xml_hash;
+                std::string existing_marker;
+                const bool synced =
+                    readAllTextFile(mime_marker_path, existing_marker, stop) && existing_marker == expected_xml_hash;
+#endif
+                if (stop.stop_requested())
+                    return MimeSyncResult::Cancelled;
+
+                if ((mime_changed || !synced) && env.run_mime_updater) {
+                    // Invalidate marker before EVERY updater run (including cache-missing/stale retries).
+                    if (!invalidateMimeMarker(err_out))
+                        return MimeSyncResult::Failed;
+                    if (stop.stop_requested())
+                        return MimeSyncResult::Cancelled;
+                    const auto [exit_code, msg] = env.run_mime_updater(mime_dir, stop);
+                    if (stop.stop_requested())
+                        return MimeSyncResult::Cancelled;
+                    if (exit_code != 0) {
+                        err_out = msg.empty() ? "update-mime-database failed" : msg;
+                        return MimeSyncResult::Failed;
+                    }
+                    if (!writeBytesAtomically(mime_marker_path, expected_xml_hash.data(), expected_xml_hash.size(),
+                                              false, err_out, stop)) {
+                        return stop.stop_requested() ? MimeSyncResult::Cancelled : MimeSyncResult::Failed;
+                    }
+                }
+                return stop.stop_requested() ? MimeSyncResult::Cancelled : MimeSyncResult::Ok;
+            };
+
+#ifdef __linux__
+            const auto external = scanExternalLinuxDescriptors(env, stop);
+#else
+            struct PortableExternal {
+                bool licht = false;
+                bool ply = false;
+            } external;
+            for (const auto& dir : env.system_data_dirs) {
+                if (stop.stop_requested())
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                if (dir == env.xdg_data_home)
+                    continue;
+                std::error_code ec;
+                const auto candidate = dir / "thumbnailers" / "lichtfeld-studio.thumbnailer";
+                if (lfs::core::native_fs::is_regular_file(candidate, ec) && !ec)
+                    external.licht = true;
+            }
 #endif
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
+            status.ply_externally_managed = external.ply;
 
-            if ((mime_changed || !synced) && env.run_mime_updater) {
-                // Invalidate marker before EVERY updater run (including cache-missing/stale retries).
-                std::string marker_rm_err;
-                if (!invalidateMimeMarker(marker_rm_err)) {
+            const bool any_enabled = licht_enabled || ply_enabled;
+            if (!any_enabled) {
+                if (stop.stop_requested())
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                if (!env.xdg_data_home.empty()) {
+                    // Use symlink_status so dangling symlinks at user_descriptor_path fail closed instead of looking absent.
+                    std::error_code sym_ec;
+                    const auto sym = lfs::core::native_fs::symlink_status(user_descriptor_path, sym_ec);
+                    if (sym.type() != std::filesystem::file_type::not_found) {
+                        if (sym_ec) {
+                            status.state = NativeThumbnailerState::Failed;
+                            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                            status.detail = sym_ec.message();
+                            return status;
+                        }
+                        if (isReparseOrSymlink(user_descriptor_path) ||
+                            sym.type() != std::filesystem::file_type::regular) {
+                            status.state = NativeThumbnailerState::Failed;
+                            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                            status.detail = "user thumbnailer descriptor is a symlink or non-regular file";
+                            return status;
+                        }
+                        std::error_code rm_ec;
+                        lfs::core::native_fs::remove(user_descriptor_path, rm_ec);
+                        if (rm_ec) {
+                            status.state = NativeThumbnailerState::Failed;
+                            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                            status.detail = rm_ec.message();
+                            return status;
+                        }
+                    }
+                    // Run common MIME cleanup whenever our per-user XML or marker exists, so prior failed/cancelled
+                    // cleanups always retry even when the XML file already had model/x-ply stripped.
+                    std::error_code xml_ec;
+                    const bool has_xml = lfs::core::native_fs::exists(mime_xml_path, xml_ec);
+                    if (xml_ec) {
+                        status.state = NativeThumbnailerState::Failed;
+                        status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                        status.detail = xml_ec.message();
+                        return status;
+                    }
+                    std::error_code marker_ec;
+                    const bool has_marker = lfs::core::native_fs::exists(mime_marker_path, marker_ec);
+                    if (marker_ec) {
+                        status.state = NativeThumbnailerState::Failed;
+                        status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                        status.detail = marker_ec.message();
+                        return status;
+                    }
+                    if (has_xml || has_marker) {
+                        std::string mime_err;
+                        const auto sync_res = syncMimeDatabase(false, false, mime_err);
+                        if (sync_res == MimeSyncResult::Cancelled)
+                            return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                        if (sync_res == MimeSyncResult::Failed) {
+                            status.state = NativeThumbnailerState::Failed;
+                            status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                            status.detail = mime_err;
+                            return status;
+                        }
+                    }
+                }
+                if (external.licht || external.ply) {
+                    status.externally_managed = external.licht;
+                    status.installed = external.licht;
+                    status.state = NativeThumbnailerState::ExternallyManaged;
+                } else {
+                    status.state = NativeThumbnailerState::Disabled;
+                }
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                return status;
+            }
+
+            if (env.xdg_data_home.empty()) {
+                status.state = NativeThumbnailerState::Failed;
+                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                status.detail = "XDG_DATA_HOME unavailable";
+                return status;
+            }
+
+            // 0. Before any fallible MIME/binary work, strip any now-disabled MIME token from our owned descriptor
+            // so a mid-flight failure never leaves an opted-out format advertised in .thumbnailer.
+            {
+                std::string existing_desc;
+                const auto desc_status = readAllTextFileStatus(user_descriptor_path, existing_desc, stop);
+                if (desc_status == FileReadStatus::Cancelled || stop.stop_requested())
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                if (desc_status == FileReadStatus::Error) {
                     status.state = NativeThumbnailerState::Failed;
                     status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = marker_rm_err;
+                    status.detail = "unable to read existing user thumbnailer descriptor";
                     return status;
                 }
-                if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
-                const auto [exit_code, msg] = env.run_mime_updater(mime_dir, stop);
-                if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
-                if (exit_code != 0) {
-                    status.state = NativeThumbnailerState::Failed;
-                    status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = msg.empty() ? "update-mime-database failed" : msg;
-                    return status;
+                if (desc_status == FileReadStatus::Ok) {
+                    const bool has_disabled_ply = !ply_enabled && descriptorContainsMimeType(existing_desc, "model/x-ply");
+                    const bool has_disabled_licht =
+                        !licht_enabled && descriptorContainsMimeType(existing_desc, "application/x-lichtfeld-project");
+                    if (has_disabled_ply || has_disabled_licht) {
+                        std::string existing_try_exec;
+                        std::size_t pos = 0;
+                        while (pos < existing_desc.size()) {
+                            const auto eol = existing_desc.find('\n', pos);
+                            std::string_view line = eol == std::string_view::npos
+                                                        ? std::string_view(existing_desc).substr(pos)
+                                                        : std::string_view(existing_desc).substr(pos, eol - pos);
+                            if (!line.empty() && line.back() == '\r')
+                                line.remove_suffix(1);
+                            if (line.starts_with("TryExec=")) {
+                                existing_try_exec = std::string(line.substr(8));
+                                break;
+                            }
+                            if (eol == std::string_view::npos)
+                                break;
+                            pos = eol + 1;
+                        }
+                        if (const auto stripped =
+                                formatLinuxThumbnailerDescriptor(existing_try_exec, licht_enabled, ply_enabled)) {
+                            std::string write_err;
+                            if (!writeBytesAtomically(user_descriptor_path, stripped->data(), stripped->size(), false,
+                                                      write_err, stop)) {
+                                if (stop.stop_requested())
+                                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                                status.state = NativeThumbnailerState::Failed;
+                                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                                status.detail = write_err;
+                                return status;
+                            }
+                        } else {
+                            std::error_code rm_ec;
+                            lfs::core::native_fs::remove(user_descriptor_path, rm_ec);
+                            if (rm_ec) {
+                                status.state = NativeThumbnailerState::Failed;
+                                status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
+                                status.detail = rm_ec.message();
+                                return status;
+                            }
+                        }
+                    }
                 }
-                std::string marker_err;
-                if (!writeBytesAtomically(mime_marker_path, expected_xml_hash.data(), expected_xml_hash.size(), false,
-                                          marker_err, stop)) {
-                    if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, false);
+            }
+
+            // 1. Keep per-user MIME XML up to date (adding model/x-ply ONLY when ply_enabled is true).
+            {
+                std::string mime_err;
+                const auto sync_res = syncMimeDatabase(ply_enabled, force_reinstall, mime_err);
+                if (sync_res == MimeSyncResult::Cancelled)
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
+                if (sync_res == MimeSyncResult::Failed) {
                     status.state = NativeThumbnailerState::Failed;
                     status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
-                    status.detail = marker_err;
+                    status.detail = mime_err;
                     return status;
                 }
             }
 
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
 
             // 2. Sync user-local ~/.local/bin/lichtfeld-thumbnailer and verify/repair execute permissions.
             std::optional<std::string> packaged_hash;
@@ -2584,7 +3876,7 @@ namespace lfs::vis::gui {
             if (!env.packaged_binary.empty()) {
                 packaged_hash = sha256File(env.packaged_binary, stop);
                 if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
                 if (!packaged_hash) {
                     status.state = NativeThumbnailerState::Failed;
                     status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
@@ -2596,22 +3888,22 @@ namespace lfs::vis::gui {
                     const bool reuse_verified =
                         !force_reinstall && isVerifiedRegularFile(user_bin_path, *packaged_hash, stop);
                     if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, false);
+                        return makeCancelledStatus(licht_enabled, ply_enabled, false);
                     if (!reuse_verified) {
                         std::string copy_err;
                         if (!copyFileBytes(env.packaged_binary, user_bin_path, true, copy_err, stop)) {
                             if (stop.stop_requested())
-                                return makeCancelledStatus(licht_enabled, false);
+                                return makeCancelledStatus(licht_enabled, ply_enabled, false);
                             status.state = NativeThumbnailerState::Failed;
                             status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
                             status.detail = copy_err;
                             return status;
                         }
                         if (stop.stop_requested())
-                            return makeCancelledStatus(licht_enabled, false);
+                            return makeCancelledStatus(licht_enabled, ply_enabled, false);
                         if (!isVerifiedRegularFile(user_bin_path, *packaged_hash, stop)) {
                             if (stop.stop_requested())
-                                return makeCancelledStatus(licht_enabled, false);
+                                return makeCancelledStatus(licht_enabled, ply_enabled, false);
                             status.state = NativeThumbnailerState::Failed;
                             status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
                             status.detail = "user thumbnailer SHA-256 verification failed";
@@ -2619,7 +3911,7 @@ namespace lfs::vis::gui {
                         }
                     }
                     if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, false);
+                        return makeCancelledStatus(licht_enabled, ply_enabled, false);
 #ifdef __linux__
                     if (!isUsableExecutableFile(user_bin_path)) {
                         if (::chmod(user_bin_path.c_str(), 0755) != 0 || !isUsableExecutableFile(user_bin_path)) {
@@ -2634,13 +3926,13 @@ namespace lfs::vis::gui {
             }
 
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
 
                 // 3. Evaluate ALL system binary candidates (prefer exact SHA-256 match, reject symlinks & legacy scripts).
 #ifdef __linux__
             const auto selected_sys = selectBestSystemBinary(env.system_bin_candidates, packaged_hash, stop);
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
 #else
             struct PortableSelected {
                 std::filesystem::path path;
@@ -2649,7 +3941,7 @@ namespace lfs::vis::gui {
             } selected_sys;
             for (const auto& candidate : env.system_bin_candidates) {
                 if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
                 std::error_code ec;
                 if (isReparseOrSymlink(candidate) || !lfs::core::native_fs::is_regular_file(candidate, ec) || ec)
                     continue;
@@ -2657,7 +3949,7 @@ namespace lfs::vis::gui {
                     continue;
                 const auto candidate_hash = sha256File(candidate, stop);
                 if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
                 if (packaged_hash && candidate_hash && *candidate_hash == *packaged_hash) {
                     selected_sys = {candidate, true, true};
                     break;
@@ -2671,8 +3963,8 @@ namespace lfs::vis::gui {
                 env.xdg_current_desktop, env.xdg_session_desktop, env.has_bwrap);
 
             if (selected_sys.compatible_native) {
-                const auto descriptor =
-                    formatLinuxThumbnailerDescriptor(lfs::core::path_to_utf8(selected_sys.path), false);
+                const auto descriptor = formatLinuxThumbnailerDescriptor(
+                    lfs::core::path_to_utf8(selected_sys.path), licht_enabled, ply_enabled);
                 if (!descriptor) {
                     status.state = NativeThumbnailerState::Failed;
                     status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
@@ -2683,13 +3975,13 @@ namespace lfs::vis::gui {
                 const bool desc_matches =
                     readAllTextFile(user_descriptor_path, existing_desc, stop) && existing_desc == *descriptor;
                 if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
                 if (force_reinstall || !desc_matches) {
                     std::string write_err;
                     if (!writeBytesAtomically(user_descriptor_path, descriptor->data(), descriptor->size(), false,
                                               write_err, stop)) {
                         if (stop.stop_requested())
-                            return makeCancelledStatus(licht_enabled, false);
+                            return makeCancelledStatus(licht_enabled, ply_enabled, false);
                         status.state = NativeThumbnailerState::Failed;
                         status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
                         status.detail = write_err;
@@ -2713,7 +4005,7 @@ namespace lfs::vis::gui {
 
             if (sandbox_needs_system) {
                 if (stop.stop_requested())
-                    return makeCancelledStatus(licht_enabled, false);
+                    return makeCancelledStatus(licht_enabled, ply_enabled, false);
                 // Never publish an unusable home-directory descriptor on GNOME + bwrap.
                 std::error_code rm_ec;
                 const bool has_stale = lfs::core::native_fs::exists(user_descriptor_path, rm_ec);
@@ -2749,7 +4041,8 @@ namespace lfs::vis::gui {
                 return status;
             }
 
-            const auto descriptor = formatLinuxThumbnailerDescriptor(lfs::core::path_to_utf8(user_bin_path), false);
+            const auto descriptor = formatLinuxThumbnailerDescriptor(
+                lfs::core::path_to_utf8(user_bin_path), licht_enabled, ply_enabled);
             if (!descriptor) {
                 status.state = NativeThumbnailerState::Failed;
                 status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
@@ -2760,13 +4053,13 @@ namespace lfs::vis::gui {
             const bool desc_matches =
                 readAllTextFile(user_descriptor_path, existing_desc, stop) && existing_desc == *descriptor;
             if (stop.stop_requested())
-                return makeCancelledStatus(licht_enabled, false);
+                return makeCancelledStatus(licht_enabled, ply_enabled, false);
             if (force_reinstall || !desc_matches) {
                 std::string write_err;
                 if (!writeBytesAtomically(user_descriptor_path, descriptor->data(), descriptor->size(), false,
                                           write_err, stop)) {
                     if (stop.stop_requested())
-                        return makeCancelledStatus(licht_enabled, false);
+                        return makeCancelledStatus(licht_enabled, ply_enabled, false);
                     status.state = NativeThumbnailerState::Failed;
                     status.status_key = std::string(nativeThumbnailerStatusKey(status.state));
                     status.detail = write_err;

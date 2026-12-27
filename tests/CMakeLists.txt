@@ -821,6 +821,30 @@ if((BUILD_TESTS OR BUILD_FORMAT_TESTS) AND TARGET lfs_thumbnail_core)
         set_property(TEST lichtfeld_thumbnail_tests APPEND PROPERTY
             ENVIRONMENT "LFS_THUMBNAIL_DLL_PATH=$<TARGET_FILE:LichtFeldThumbnail>")
     endif()
+
+    add_executable(lichtfeld_thumbnail_ply_tests
+        test_thumbnail_ply.cpp
+    )
+    target_compile_features(lichtfeld_thumbnail_ply_tests PRIVATE cxx_std_20)
+    target_link_libraries(lichtfeld_thumbnail_ply_tests PRIVATE
+        lfs_thumbnail_core
+        GTest::gtest_main
+        Threads::Threads
+    )
+    if(MSVC)
+        target_compile_options(lichtfeld_thumbnail_ply_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_definitions(lichtfeld_thumbnail_ply_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(lichtfeld_thumbnail_ply_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME lichtfeld_thumbnail_ply_tests
+        COMMAND $<TARGET_FILE:lichtfeld_thumbnail_ply_tests> --gtest_color=no
+    )
+    set_tests_properties(lichtfeld_thumbnail_ply_tests PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        LABELS "fast;cpu;thumbnail"
+        TIMEOUT 120
+    )
 endif()
 
 if(NOT BUILD_TESTS)
@@ -2356,6 +2380,9 @@ if(TARGET lichtfeld_visualizer_tests)
 endif()
 if(TARGET lichtfeld_thumbnail_tests)
     list(APPEND _lfs_run_tests_deps lichtfeld_thumbnail_tests)
+endif()
+if(TARGET lichtfeld_thumbnail_ply_tests)
+    list(APPEND _lfs_run_tests_deps lichtfeld_thumbnail_ply_tests)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lichtfeld-thumbnailer)
     list(APPEND _lfs_run_tests_deps lichtfeld-thumbnailer)

@@ -44,6 +44,19 @@ namespace lfs::thumbnail {
     inline constexpr char kLichtThumbnailClsidAscii[] =
         "{A7B4F2E1-6C89-4D3A-9B12-4E8F5A1C3D70}";
 
+    // {B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}
+    inline constexpr GuidParts kPlyThumbnailClsidParts{
+        0xB8C5E3F2u,
+        0x7D9Au,
+        0x4E4Bu,
+        {0x8Cu, 0x23u, 0x5Fu, 0x9Au, 0x6Bu, 0x2Du, 0x4Eu, 0x81u},
+    };
+
+    inline constexpr wchar_t kPlyThumbnailClsidStr[] =
+        L"{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}";
+    inline constexpr char kPlyThumbnailClsidAscii[] =
+        "{B8C5E3F2-7D9A-4E4B-8C23-5F9A6B2D4E81}";
+
     // ShellEx IThumbnailProvider handler category IID: {E357FCCD-A995-4576-B01F-234630154E96}
     inline constexpr GuidParts kThumbnailProviderShellExIidParts{
         0xE357FCCDu,
@@ -212,6 +225,24 @@ namespace lfs::thumbnail {
     };
 
     static_assert(sizeof(CLSID_LichtThumbnailProvider) == 16);
+
+    inline constexpr CLSID CLSID_PlyThumbnailProvider = {
+        kPlyThumbnailClsidParts.data1,
+        kPlyThumbnailClsidParts.data2,
+        kPlyThumbnailClsidParts.data3,
+        {
+            kPlyThumbnailClsidParts.data4[0],
+            kPlyThumbnailClsidParts.data4[1],
+            kPlyThumbnailClsidParts.data4[2],
+            kPlyThumbnailClsidParts.data4[3],
+            kPlyThumbnailClsidParts.data4[4],
+            kPlyThumbnailClsidParts.data4[5],
+            kPlyThumbnailClsidParts.data4[6],
+            kPlyThumbnailClsidParts.data4[7],
+        },
+    };
+
+    static_assert(sizeof(CLSID_PlyThumbnailProvider) == 16);
 
     inline constexpr GuidParts guidToParts(const GUID& guid) noexcept {
         return GuidParts{
