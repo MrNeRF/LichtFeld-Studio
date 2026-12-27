@@ -22,7 +22,9 @@
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/common.h>
 #include <libavutil/intreadwrite.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/spherical.h>
 #include <libavutil/stereo3d.h>
 }
@@ -120,16 +122,17 @@ namespace lfs::slam {
             const auto* video = input.streams[report.at("video_tracks").front().at("stream_index").get<unsigned>()];
             if (video->time_base.num <= 0 || video->time_base.den <= 0)
                 return;
-            const double start = video->start_time == AV_NOPTS_VALUE ? 0.0 : video->start_time * av_q2d(video->time_base);
+            const int64_t start = video->start_time == AV_NOPTS_VALUE ? 0 : video->start_time;
+            const int64_t end = av_sat_add64(start, std::max<int64_t>(0, video->duration));
             const auto file_size = avio_size(input.pb);
             // This is the last read on this private context. Avoid filling a full
             // read-ahead buffer for each tiny sample interleaved with video data.
             input.pb->direct = 1;
             nlohmann::json samples = nlohmann::json::array();
             std::array<uint8_t, 1024> packet{};
-            double previous_time = -1.0;
+            int64_t previous_pts = AV_NOPTS_VALUE;
             for (int i = 0; i < count; ++i) {
-                if (budget.interrupted() || (i >= 4 && samples.empty()))
+                if (budget.interrupted() || (i >= 4 && previous_pts == AV_NOPTS_VALUE))
                     return;
                 const auto* entry = avformat_index_get_entry(text, i);
                 if (!entry || entry->pos < 0 || entry->pos > file_size || entry->size > file_size - entry->pos ||
@@ -146,10 +149,15 @@ namespace lfs::slam {
                 const auto sample = parseDjiFlightSample(body.substr(0, body.find('\0')));
                 if (!sample)
                     continue;
-                const double time = entry->timestamp * av_q2d(text->time_base) - start;
-                if (time < 0.0 || time <= previous_time)
+                if (entry->timestamp <= previous_pts)
                     return;
-                previous_time = time;
+                previous_pts = entry->timestamp;
+                // Edited clips may retain cues outside the video presentation interval.
+                if (av_compare_ts(previous_pts, text->time_base, start, video->time_base) < 0)
+                    continue;
+                if (video->duration > 0 && av_compare_ts(previous_pts, text->time_base, end, video->time_base) >= 0)
+                    break;
+                const double time = std::max(0.0, previous_pts * av_q2d(text->time_base) - start * av_q2d(video->time_base));
                 auto& row = samples.emplace_back(nlohmann::json{{"time_s", time}});
                 if (sample->distance_m)
                     row["distance_m"] = *sample->distance_m;
