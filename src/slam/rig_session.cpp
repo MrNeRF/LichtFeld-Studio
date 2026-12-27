@@ -1006,22 +1006,30 @@ namespace lfs::slam {
         }
         static void appendOsmoGravitySamples(GravityEstimator& gravity,
                                              const RecordingMetadata& meta,
-                                             const rig::RigFrontendOptions& /*rig*/,
+                                             const rig::RigFrontendOptions& rig,
                                              const double time_offset) {
             if (!meta.dji_osmo_telemetry || !meta.dji_osmo_telemetry->usableImu())
                 return;
             const auto& tel = *meta.dji_osmo_telemetry;
             const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
-            Eigen::Matrix3d R_c0_i;
+            Eigen::Matrix3d R_s0_imu;
             if (plus_x) {
-                R_c0_i << 0.0, 1.0, 0.0,
+                R_s0_imu << 0.0, 1.0, 0.0,
                     0.0, 0.0, 1.0,
                     1.0, 0.0, 0.0;
             } else {
-                R_c0_i << 0.0, -1.0, 0.0,
+                R_s0_imu << 0.0, -1.0, 0.0,
                     0.0, 0.0, 1.0,
                     -1.0, 0.0, 0.0;
             }
+            size_t stream0_cam = 0;
+            if (rig.cameras[0].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index < rig.cameras[0].video_stream_index) {
+                stream0_cam = 1;
+            }
+            const Eigen::Matrix3d R_c0_i =
+                rig.cameras[0].R_sr * rig.cameras[stream0_cam].R_sr.transpose() * R_s0_imu;
             const size_t stride = std::max<size_t>(1, tel.imu.size() / 20000);
             for (size_t i = 0; i < tel.imu.size(); i += stride) {
                 const auto& s = tel.imu[i];

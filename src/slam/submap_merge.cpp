@@ -2187,7 +2187,7 @@ namespace lfs::slam {
             });
             for (size_t k = 1; k < ids.size(); ++k) {
                 const auto& prev = clips[ids[k - 1]];
-                if (prev.start_epoch_s + prev.duration_s > clips[ids[k]].start_epoch_s)
+                if (prev.start_epoch_s + prev.duration_s > clips[ids[k]].start_epoch_s + 1.0)
                     return shifts; // Multiple cameras or duplicates in a single stream.
             }
         }
@@ -2248,7 +2248,7 @@ namespace lfs::slam {
                 if (deltas.size() < 3 || longest - shortest < 1.0)
                     return std::vector<double>(clips.size(), 0.0);
                 std::sort(deltas.begin(), deltas.end());
-                if (deltas.back() - deltas.front() > 0.5)
+                if (deltas.back() - deltas.front() > 1.0 + 1e-3)
                     return std::vector<double>(clips.size(), 0.0);
             }
             const double median = (deltas[(deltas.size() - 1) / 2] + deltas[deltas.size() / 2]) * 0.5;

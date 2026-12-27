@@ -1199,9 +1199,11 @@ namespace lfs::slam {
         }
         std::vector<std::string> sources;
         sources.reserve(per_clip.size());
-        const bool use_serials = std::any_of(per_clip.begin(), per_clip.end(), [](const auto& clip) {
-            return clip.tracking_calibration && !clip.tracking_calibration->device_serial.empty();
-        });
+        const bool use_serials =
+            !per_clip.empty() &&
+            std::all_of(per_clip.begin(), per_clip.end(), [](const auto& clip) {
+                return clip.tracking_calibration && !clip.tracking_calibration->device_serial.empty();
+            });
         for (size_t i = 0; i < per_clip.size(); ++i) {
             const auto& cal = per_clip[i].tracking_calibration;
             sources.push_back(use_serials

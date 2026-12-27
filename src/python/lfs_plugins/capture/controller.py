@@ -1149,6 +1149,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         self._edit_manual_range(replace)
         self._sync_range_fields()
+        suggestion = getattr(self, "suggestion", None)
+        if getattr(self, "suggestion_accepted", False) and suggestion is not None:
+            a, b = max(0.0, suggestion[0]), min(self.duration, suggestion[1])
+            self.suggestion_accepted = any(
+                s <= a + 1e-6 and e >= b - 1e-6 for s, e in self.excluded
+            )
         self._range_selection = None
         self._range_draft.clear()
         if new and index == self.active_clip_index():

@@ -481,7 +481,10 @@ namespace lfs::slam {
 
             const std::vector<double> none(clips.size(), 0.0);
             EXPECT_EQ(takeClockShifts(clips, std::vector<std::string>(clips.size(), "one")), none);
+            // 1 s spread is tolerated for integer-second MP4 creation-time quantization; 2 s rejects.
             clips[4].start_epoch_s = 321;
+            EXPECT_EQ(takeClockShifts(clips, sources), shifts);
+            clips[4].start_epoch_s = 322;
             EXPECT_EQ(takeClockShifts(clips, sources), none);
             clips[4].start_epoch_s = 0;
             EXPECT_EQ(takeClockShifts(clips, sources), none);

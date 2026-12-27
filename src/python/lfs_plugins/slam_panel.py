@@ -109,6 +109,12 @@ def shutdown():
             stop_future.result()
         except Exception as exc:
             lf.log.warn(f"SLAM panel shutdown _stop_future failed: {exc}")
+    cancel = getattr(panel, "_export_cancel", None)
+    if cancel is not None:
+        try:
+            cancel.cancel()
+        except Exception:
+            pass
     executors = []
     for attr in ("_stop_executor", "_export_executor", "_bounds_executor", "_metadata_executor"):
         executor = getattr(panel, attr, None)
@@ -444,6 +450,7 @@ class SlamPanel(Panel):
         self._stop_future = None
         self._export_executor = None
         self._export_future = None
+        self._export_cancel = None
         self._retiring_executors = []
         self._export_dataset_dir = None
         self._pending_training_dir = None
@@ -1451,9 +1458,31 @@ class SlamPanel(Panel):
             "max_overlap_pct": float(self._fs_max_overlap_pct),
             "target_max_frames": int(max(0, self._fs_max_frames)),
         }
+        cancel = None
+        cap_mod = getattr(lf, "capture", None)
+        factory = getattr(cap_mod, "OpenCancellation", None)
+        if callable(factory):
+            try:
+                cancel = factory()
+            except Exception:
+                cancel = None
+        self._export_cancel = cancel
+        export_kwargs = {"output_transform": self._publisher.dataset_output_transform()}
+        if cancel is not None:
+            import inspect
+            try:
+                sig = inspect.signature(self._session.export_colmap)
+                accepts_cancel = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "cancel"
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_cancel = True
+            if accepts_cancel:
+                export_kwargs["cancel"] = cancel
         self._export_future = self._export_executor.submit(
             self._session.export_colmap, str(dataset_dir), 4000000, frame_sel,
-            output_transform=self._publisher.dataset_output_transform(),
+            **export_kwargs,
         )
         self._export_future.add_done_callback(lambda _: lf.ui.request_redraw())
         self._dirty()

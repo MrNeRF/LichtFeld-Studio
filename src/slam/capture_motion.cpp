@@ -748,9 +748,17 @@ namespace lfs::slam {
             const double accel_noise = accel_diffs.empty()
                                            ? 0.05
                                            : std::max(0.01, quantile(std::move(accel_diffs), 0.5) / 0.9538725524);
-            const Eigen::Matrix3d R_cam0_imu = osmoCam0FromImu(tel);
-            const Eigen::Matrix3d R_rig_imu = rig ? Eigen::Matrix3d(rig->cameras[0].R_sr.transpose() * R_cam0_imu)
-                                                  : R_cam0_imu;
+            const Eigen::Matrix3d R_s0_imu = osmoCam0FromImu(tel);
+            size_t stream0_cam = 0;
+            if (rig &&
+                rig->cameras[0].video_stream_index >= 0 &&
+                rig->cameras[1].video_stream_index >= 0 &&
+                rig->cameras[1].video_stream_index < rig->cameras[0].video_stream_index) {
+                stream0_cam = 1;
+            }
+            const Eigen::Matrix3d R_rig_imu =
+                rig ? Eigen::Matrix3d(rig->cameras[stream0_cam].R_sr.transpose() * R_s0_imu)
+                    : R_s0_imu;
             const std::string provenance =
                 tel.has_raw_imu
                     ? ("DJI " + (tel.product.empty() ? std::string("Osmo 360 II") : tel.product) + " 1000 Hz raw IMU")
