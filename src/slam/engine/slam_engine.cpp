@@ -11,6 +11,7 @@
 #include <cmath>
 #include <core/logger.hpp>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -1780,6 +1781,11 @@ namespace lfs::slam::engine {
 
     TrackingMetrics SlamEngine::processFrame(FrameData& frame) {
         rethrowWorkerErrorIfAny();
+        processed_frames_.fetch_add(1, std::memory_order_relaxed);
+        if (tracking_start_time_ == Clock::time_point{}) {
+            tracking_start_time_ = Clock::now();
+            last_tracking_log_time_ = tracking_start_time_;
+        }
         if (frame.motion.position_enu.has_value() ||
             (frame.motion.gps_track && !frame.motion.gps_track->samples.empty())) {
             has_any_gps_telemetry_.store(true, std::memory_order_release);
@@ -3541,6 +3547,7 @@ namespace lfs::slam::engine {
                 recent_steps_.pop_front();
         }
         ++frames_since_kf_;
+        processed_frames_.fetch_add(1, std::memory_order_relaxed);
 
         metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
         metrics.sensor_inliers[0] = accepted_inliers;
@@ -5172,8 +5179,9 @@ namespace lfs::slam::engine {
         {
             std::lock_guard lock(map_.mutex);
             if (expected_warp_epoch && map_.warp_epoch != *expected_warp_epoch) {
-                LOG_INFO("Keyframe insertion deferred at frame {} (map warp_epoch {} -> {})",
-                         frame.frame_id, *expected_warp_epoch, map_.warp_epoch);
+                deferred_kf_insertions_.fetch_add(1, std::memory_order_relaxed);
+                LOG_DEBUG("Keyframe insertion deferred at frame {} (map warp_epoch {} -> {})",
+                          frame.frame_id, *expected_warp_epoch, map_.warp_epoch);
                 return false;
             }
             if (const auto previous = map_.getKeyframe(last_kf_id_); previous && previous->clip_id == kf->clip_id)
@@ -5297,7 +5305,67 @@ namespace lfs::slam::engine {
                 }
             }
         }
+        maybeLogTrackingProgress(/*force=*/false);
         return true;
+    }
+
+    void SlamEngine::maybeLogTrackingProgress(const bool force) {
+        if (config_.quiet_logs && !force)
+            return;
+
+        size_t num_kfs = 0;
+        size_t num_lms = 0;
+        {
+            std::lock_guard lock(map_.mutex);
+            num_kfs = map_.numKeyframes();
+            num_lms = map_.numLandmarks();
+        }
+        if (num_kfs == 0)
+            return;
+
+        const auto now = Clock::now();
+        if (tracking_start_time_ == Clock::time_point{}) {
+            tracking_start_time_ = now;
+            last_tracking_log_time_ = now;
+        }
+        if (!force) {
+            const double since_last_s = std::chrono::duration<double>(now - last_tracking_log_time_).count();
+            const bool kf_milestone = num_kfs > last_tracking_log_kfs_ && (num_kfs - last_tracking_log_kfs_) >= 250;
+            const bool time_milestone = num_kfs > last_tracking_log_kfs_ && since_last_s >= 30.0;
+            if (!kf_milestone && !time_milestone)
+                return;
+        }
+
+        last_tracking_log_time_ = now;
+        last_tracking_log_kfs_ = num_kfs;
+
+        const double elapsed_s = std::chrono::duration<double>(now - tracking_start_time_).count();
+        const size_t frames = processed_frames_.load(std::memory_order_relaxed);
+        const double fps = elapsed_s > 1e-3 ? static_cast<double>(frames) / elapsed_s : 0.0;
+        const size_t loops_applied = loop_closures_.load(std::memory_order_relaxed);
+        const size_t loops_rejected = loop_rejections_.load(std::memory_order_relaxed);
+        const size_t deferred_kfs = deferred_kf_insertions_.load(std::memory_order_relaxed);
+
+        std::string extra;
+        if (loops_rejected > 0)
+            extra += std::format(", {} rejected", loops_rejected);
+        if (has_loop_scale_.load(std::memory_order_relaxed))
+            extra += std::format(", scale={:.3f}", last_loop_scale_.load(std::memory_order_relaxed));
+        if (deferred_kfs > 0)
+            extra += std::format(", deferred_kfs={}", deferred_kfs);
+
+        if (force) {
+            if (config_.quiet_logs) {
+                LOG_DEBUG("SLAM tracking complete: {} KFs, {} landmarks, {} frames in {:.1f}s ({:.1f} fps), loops={} applied{}",
+                          num_kfs, num_lms, frames, elapsed_s, fps, loops_applied, extra);
+            } else {
+                LOG_INFO("SLAM tracking complete: {} KFs, {} landmarks, {} frames in {:.1f}s ({:.1f} fps), loops={} applied{}",
+                         num_kfs, num_lms, frames, elapsed_s, fps, loops_applied, extra);
+            }
+        } else {
+            LOG_INFO("SLAM tracking: {} KFs, {} landmarks ({} frames, {:.1f} fps, loops={} applied{})",
+                     num_kfs, num_lms, frames, fps, loops_applied, extra);
+        }
     }
 
     void SlamEngine::mappingLoop() {
@@ -8871,8 +8939,9 @@ namespace lfs::slam::engine {
                 const double s_min = short_span ? 0.55 : 0.12;
                 const double s_max = short_span ? 1.80 : 8.00;
                 if (metric_map && (S_cur_from_cand.s < s_min || S_cur_from_cand.s > s_max)) {
-                    LOG_WARN("Loop rejected on metric map (implausible scale s={:.3f}): kf {} <-> kf {}",
-                             S_cur_from_cand.s, kf_id, lc.kf_id);
+                    loop_rejections_.fetch_add(1, std::memory_order_relaxed);
+                    LOG_DEBUG("Loop rejected on metric map (implausible scale s={:.3f}): kf {} <-> kf {}",
+                              S_cur_from_cand.s, kf_id, lc.kf_id);
                     continue;
                 }
 
@@ -8883,8 +8952,9 @@ namespace lfs::slam::engine {
                     warp_rot_deg > kRigNarrowConeRotDeg ||
                     warp_trans_ratio > kRigNarrowConeTransRatio;
                 if (camera_.isRig() && !small_warp && inlier_bearing_rbar > kRigNarrowConeRbar && narrow_cone_suspect) {
-                    LOG_INFO("Loop rejected (narrow 3D bearing cone rbar={:.3f} on large warp rot={:.1f}deg s={:.3f}): kf {} <-> kf {}",
-                             inlier_bearing_rbar, warp_rot_deg, S_cur_from_cand.s, kf_id, lc.kf_id);
+                    loop_rejections_.fetch_add(1, std::memory_order_relaxed);
+                    LOG_DEBUG("Loop rejected (narrow 3D bearing cone rbar={:.3f} on large warp rot={:.1f}deg s={:.3f}): kf {} <-> kf {}",
+                              inlier_bearing_rbar, warp_rot_deg, S_cur_from_cand.s, kf_id, lc.kf_id);
                     continue;
                 }
 
@@ -9351,10 +9421,12 @@ namespace lfs::slam::engine {
                     map_.bumpGeometryVersion();
                     last_loop_kf_id_ = curr_kf_id;
                     loop_closures_.fetch_add(1, std::memory_order_relaxed);
+                    last_loop_scale_.store(S_curr_from_cand.s, std::memory_order_relaxed);
+                    has_loop_scale_.store(true, std::memory_order_relaxed);
                     applied = true;
-                    LOG_INFO("Loop closure applied: kf {} <-> kf {} (anchor={}, scale={:.3f}, inliers={}, proj={}, warp={})",
-                             curr_kf_id, cand_kf_id, effective_anchor, S_curr_from_cand.s,
-                             opt_inliers, proj_matches, correct_poses ? 1 : 0);
+                    LOG_DEBUG("Loop closure applied: kf {} <-> kf {} (anchor={}, scale={:.3f}, inliers={}, proj={}, warp={})",
+                              curr_kf_id, cand_kf_id, effective_anchor, S_curr_from_cand.s,
+                              opt_inliers, proj_matches, correct_poses ? 1 : 0);
                 }
             }
         }
@@ -9756,6 +9828,10 @@ namespace lfs::slam::engine {
             map_.advanceWarpEpoch();
 
             std::unordered_set<uint32_t> seam_kfs;
+            uint32_t min_seed_inliers = UINT32_MAX;
+            uint32_t max_seed_inliers = 0;
+            double min_seed_scale = std::numeric_limits<double>::infinity();
+            double max_seed_scale = 0.0;
             for (const auto& seed : valid_seeds) {
                 const auto curr_kf = map_.getKeyframe(seed.curr_kf_id);
                 const auto cand_kf = map_.getKeyframe(seed.cand_kf_id);
@@ -9832,9 +9908,26 @@ namespace lfs::slam::engine {
                 }
                 new_receipts.push_back(receipt);
                 ++applied_count;
-                LOG_INFO("Joint pre-BA loop seed applied: kf {} <-> kf {} (anchor={}, scale={:.3f}, inliers={})",
-                         seed.curr_kf_id, seed.cand_kf_id, effective_anchor,
-                         seed.S_curr_from_cand.s, seed.opt_inliers);
+                min_seed_inliers = std::min(min_seed_inliers, seed.opt_inliers);
+                max_seed_inliers = std::max(max_seed_inliers, seed.opt_inliers);
+                min_seed_scale = std::min(min_seed_scale, seed.S_curr_from_cand.s);
+                max_seed_scale = std::max(max_seed_scale, seed.S_curr_from_cand.s);
+                LOG_DEBUG("Joint pre-BA loop seed applied: kf {} <-> kf {} (anchor={}, scale={:.3f}, inliers={})",
+                          seed.curr_kf_id, seed.cand_kf_id, effective_anchor,
+                          seed.S_curr_from_cand.s, seed.opt_inliers);
+            }
+            if (applied_count > 0) {
+                const std::string seed_summary =
+                    applied_count == 1
+                        ? std::format("Joint pre-BA loop seeds applied: 1 pair (anchor={}, inliers={}, scale={:.3f})",
+                                      effective_anchor, min_seed_inliers, min_seed_scale)
+                        : std::format("Joint pre-BA loop seeds applied: {} pairs (anchor={}, inliers={}..{}, scale={:.3f}..{:.3f})",
+                                      applied_count, effective_anchor, min_seed_inliers, max_seed_inliers,
+                                      min_seed_scale, max_seed_scale);
+                if (config_.quiet_logs)
+                    LOG_DEBUG("{}", seed_summary);
+                else
+                    LOG_INFO("{}", seed_summary);
             }
 
             constexpr double kDeferredSeamGrossOutlierSq = 20.0 * 20.0;
@@ -10253,6 +10346,13 @@ namespace lfs::slam::engine {
         }
         size_t enriched_links = 0;
         size_t pnp_bridged_pairs = 0;
+        size_t pnp_seed_accepted = 0;
+        size_t pnp_seed_rejected_reproj = 0;
+        size_t pnp_seed_rejected_scale_mode = 0;
+        size_t pnp_seed_min_inliers = std::numeric_limits<size_t>::max();
+        size_t pnp_seed_max_inliers = 0;
+        double pnp_seed_min_scale = std::numeric_limits<double>::infinity();
+        double pnp_seed_max_scale = 0.0;
         std::unordered_set<uint32_t> touched_kfs;
         for (size_t ci = 0; ci < candidates.size(); ++ci) {
             const auto& matches = batch[ci];
@@ -10833,19 +10933,26 @@ namespace lfs::slam::engine {
                             } else if (ev.narrow_cone) {
                                 narrow_cone_rejected = true;
                             } else if (cnt >= 35) {
-                                LOG_INFO("P3P loop seed rejected by bidirectional reproj: kf {} <-> kf {} "
-                                         "(cnt={}, s={:.3f}, mode={}/{}, fwd={}/{}, rev={}/{})",
-                                         kfb->id, kfa->id, cnt, chosen_S.s, mode_cnt, scale_total,
-                                         ev.fwd_cnt, ev.req_fwd, ev.rev_cnt, ev.req_rev);
+                                ++pnp_seed_rejected_reproj;
+                                LOG_DEBUG("P3P loop seed rejected by bidirectional reproj: kf {} <-> kf {} "
+                                          "(cnt={}, s={:.3f}, mode={}/{}, fwd={}/{}, rev={}/{})",
+                                          kfb->id, kfa->id, cnt, chosen_S.s, mode_cnt, scale_total,
+                                          ev.fwd_cnt, ev.req_fwd, ev.rev_cnt, ev.req_rev);
                             }
                         } else if (cnt >= 35 && scale_total >= 6) {
-                            LOG_INFO("P3P loop seed rejected by scale/mode/chain: kf {} <-> kf {} "
-                                     "(cnt={}, s={:.3f}, mode={}/{}, mode_ok={}, chain_ok={})",
-                                     kfb->id, kfa->id, cnt, s_est, mode_cnt, scale_total,
-                                     mode_ok ? 1 : 0, scale_plausible_for_chain(s_est) ? 1 : 0);
+                            ++pnp_seed_rejected_scale_mode;
+                            LOG_DEBUG("P3P loop seed rejected by scale/mode/chain: kf {} <-> kf {} "
+                                      "(cnt={}, s={:.3f}, mode={}/{}, mode_ok={}, chain_ok={})",
+                                      kfb->id, kfa->id, cnt, s_est, mode_cnt, scale_total,
+                                      mode_ok ? 1 : 0, scale_plausible_for_chain(s_est) ? 1 : 0);
                         }
                     }
                     if (seed_ok) {
+                        ++pnp_seed_accepted;
+                        pnp_seed_min_inliers = std::min(pnp_seed_min_inliers, seed_inliers);
+                        pnp_seed_max_inliers = std::max(pnp_seed_max_inliers, seed_inliers);
+                        pnp_seed_min_scale = std::min(pnp_seed_min_scale, S_b_from_a.s);
+                        pnp_seed_max_scale = std::max(pnp_seed_max_scale, S_b_from_a.s);
                         loop_seeds->push_back({kfb->id, kfa->id, S_b_from_a,
                                                uint32_t(matches.size()), uint32_t(seed_inliers)});
                         continue;
@@ -10986,10 +11093,35 @@ namespace lfs::slam::engine {
         }
         for (const uint32_t id : touched_kfs)
             map_.updateCovisibility(id);
+        const size_t pnp_seed_rejected = pnp_seed_rejected_reproj + pnp_seed_rejected_scale_mode;
+        if (pnp_seed_accepted > 0 || pnp_seed_rejected > 0) {
+            std::string pnp_summary = std::format("P3P loop seeds: {} accepted", pnp_seed_accepted);
+            if (pnp_seed_accepted == 1) {
+                pnp_summary += std::format(" (inliers={}, scale={:.3f})",
+                                           pnp_seed_min_inliers, pnp_seed_min_scale);
+            } else if (pnp_seed_accepted > 1) {
+                pnp_summary += std::format(" (inliers={}..{}, scale={:.3f}..{:.3f})",
+                                           pnp_seed_min_inliers, pnp_seed_max_inliers,
+                                           pnp_seed_min_scale, pnp_seed_max_scale);
+            }
+            if (pnp_seed_rejected > 0) {
+                pnp_summary += std::format(", {} rejected (reproj={}, scale/mode={})",
+                                           pnp_seed_rejected, pnp_seed_rejected_reproj, pnp_seed_rejected_scale_mode);
+            }
+            if (config_.quiet_logs)
+                LOG_DEBUG("{}", pnp_summary);
+            else
+                LOG_INFO("{}", pnp_summary);
+        }
         if (enriched_links > 0) {
             map_.bumpGeometryVersion();
-            LOG_INFO("Spatial covisibility enrichment: {} links ({} P3P-bridged pairs) across {} candidates",
-                     enriched_links, pnp_bridged_pairs, candidates.size());
+            if (config_.quiet_logs) {
+                LOG_DEBUG("Spatial covisibility enrichment: {} links ({} P3P-bridged pairs) across {} candidates",
+                          enriched_links, pnp_bridged_pairs, candidates.size());
+            } else {
+                LOG_INFO("Spatial covisibility enrichment: {} links ({} P3P-bridged pairs) across {} candidates",
+                         enriched_links, pnp_bridged_pairs, candidates.size());
+            }
         }
         return enriched_links;
     }
@@ -12050,9 +12182,15 @@ namespace lfs::slam::engine {
             map_.updateCovisibility(id);
         map_.bumpGeometryVersion();
 
-        LOG_INFO("Post-BA filter & retriangulation: pruned {} obs / {} lms, created {} new lms, +{} track obs, merged {} lms (kept {} total lms across {} wide+near pairs)",
-                 part1_removed_obs + part3_removed_obs, part1_erased_lms + part3_erased_lms,
-                 new_lms, added_obs, merged_lms, map_.numLandmarks(), candidates.size());
+        if (config_.quiet_logs) {
+            LOG_DEBUG("Post-BA filter & retriangulation: pruned {} obs / {} lms, created {} new lms, +{} track obs, merged {} lms (kept {} total lms across {} wide+near pairs)",
+                      part1_removed_obs + part3_removed_obs, part1_erased_lms + part3_erased_lms,
+                      new_lms, added_obs, merged_lms, map_.numLandmarks(), candidates.size());
+        } else {
+            LOG_INFO("Post-BA filter & retriangulation: pruned {} obs / {} lms, created {} new lms, +{} track obs, merged {} lms (kept {} total lms across {} wide+near pairs)",
+                     part1_removed_obs + part3_removed_obs, part1_erased_lms + part3_erased_lms,
+                     new_lms, added_obs, merged_lms, map_.numLandmarks(), candidates.size());
+        }
         return new_lms + added_obs + merged_lms;
     }
 
@@ -14997,6 +15135,7 @@ namespace lfs::slam::engine {
         }
         stopWorkers();
         rethrowWorkerErrorIfAny();
+        maybeLogTrackingProgress(/*force=*/true);
 
         BaStats stats;
         if (!(config_.final_global_ba_budget_seconds > 0.0) || stop_.stop_requested()) {
@@ -15415,12 +15554,31 @@ namespace lfs::slam::engine {
             if (ba_poses.size() < 3 || ba_points.size() < 30)
                 return pass_stats;
 
-            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} rot priors, {} IMU triplets, {} GPS priors (med={:.2f}m, s={:.4f}, dt={:+.2f}s), {} gimbal priors (med={:.2f}deg)",
-                     ba_poses.size(), ba_points.size(), ba_edges.size(), pre_ba_outliers.size(),
-                     rot_priors.size(), imu_triplets.size(),
-                     pos_priors.size(), gps_fit.valid ? gps_fit.median_err_m : 0.0, gps_fit.valid ? gps_fit.scale : 0.0,
-                     gps_fit.valid ? gps_fit.time_offset_s : 0.0,
-                     abs_rot_priors.size(), gimbal_fit.valid ? gimbal_fit.median_err_deg : 0.0);
+            std::string ba_pass_msg = std::format(
+                "Global BA pass: {} KFs, {} pts, {} edges",
+                ba_poses.size(), ba_points.size(), ba_edges.size());
+            if (!pre_ba_outliers.empty())
+                ba_pass_msg += std::format(" (pre_ba_out={})", pre_ba_outliers.size());
+            if (!rot_priors.empty())
+                ba_pass_msg += std::format(", {} rot priors", rot_priors.size());
+            if (!imu_triplets.empty())
+                ba_pass_msg += std::format(", {} IMU triplets", imu_triplets.size());
+            if (!pos_priors.empty()) {
+                ba_pass_msg += std::format(", {} GPS priors (med={:.2f}m, s={:.4f}, dt={:+.2f}s)",
+                                           pos_priors.size(),
+                                           gps_fit.valid ? gps_fit.median_err_m : 0.0,
+                                           gps_fit.valid ? gps_fit.scale : 0.0,
+                                           gps_fit.valid ? gps_fit.time_offset_s : 0.0);
+            }
+            if (!abs_rot_priors.empty()) {
+                ba_pass_msg += std::format(", {} gimbal priors (med={:.2f}deg)",
+                                           abs_rot_priors.size(),
+                                           gimbal_fit.valid ? gimbal_fit.median_err_deg : 0.0);
+            }
+            if (config_.quiet_logs)
+                LOG_DEBUG("{}", ba_pass_msg);
+            else
+                LOG_INFO("{}", ba_pass_msg);
 
             // Measure pre-BA median consecutive KF baseline for monocular / concentric-rig scale gauge preservation.
             auto median_baseline = [&](const std::vector<BaPose>& ps) {
@@ -15586,6 +15744,7 @@ namespace lfs::slam::engine {
                 opt_mono && (opt_nominal_embedded ? (ba_poses.size() >= 10 && ba_points.size() >= 80)
                                                   : (ba_poses.size() >= 15 && ba_points.size() >= 500));
             opts.initial_lambda = initial_lambda;
+            opts.quiet_logs = config_.quiet_logs;
 
             CameraModel refined_cam = camera_;
             pass_stats = optimizeBundleAdjustment(
@@ -16839,14 +16998,24 @@ namespace lfs::slam::engine {
                 map_.advanceWarpEpoch();
                 map_.publication_reset = true;
                 map_.bumpGeometryVersion();
-                LOG_INFO("Non-KF trajectory refinement skipped (rolling-shutter deskew active); committed smoothed poses");
+                if (config_.quiet_logs) {
+                    LOG_DEBUG("Non-KF trajectory refinement skipped (rolling-shutter deskew active); committed smoothed poses");
+                } else {
+                    LOG_INFO("Non-KF trajectory refinement skipped (rolling-shutter deskew active); committed smoothed poses");
+                }
             } else {
                 std::lock_guard lock(map_.mutex);
                 const auto rstats = map_.refineTrajectoryAgainstMap(camera_);
                 if (rstats.total_non_kf > 0) {
-                    LOG_INFO("Non-KF trajectory refinement: refined {}/{} (bridged {}, fallback {}), median anchor error {:.2f}px -> {:.2f}px",
-                             rstats.refined, rstats.total_non_kf, rstats.bridged, rstats.fallback,
-                             rstats.median_err_before_px, rstats.median_err_after_px);
+                    if (config_.quiet_logs) {
+                        LOG_DEBUG("Non-KF trajectory refinement: refined {}/{} (bridged {}, fallback {}), median anchor error {:.2f}px -> {:.2f}px",
+                                  rstats.refined, rstats.total_non_kf, rstats.bridged, rstats.fallback,
+                                  rstats.median_err_before_px, rstats.median_err_after_px);
+                    } else {
+                        LOG_INFO("Non-KF trajectory refinement: refined {}/{} (bridged {}, fallback {}), median anchor error {:.2f}px -> {:.2f}px",
+                                 rstats.refined, rstats.total_non_kf, rstats.bridged, rstats.fallback,
+                                 rstats.median_err_before_px, rstats.median_err_after_px);
+                    }
                 }
             }
         }

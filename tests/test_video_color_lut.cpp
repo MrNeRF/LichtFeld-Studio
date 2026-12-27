@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/logger.hpp"
 #include "io/video/cube_lut.cuh"
 #include "io/video/cube_lut.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include "io/video/log_detection.hpp"
 #include "io/video/log_luts.hpp"
 #include "io/video/video_color.hpp"
@@ -11,6 +13,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/frame.h>
+#include <libavutil/log.h>
 }
 
 #include <cuda_runtime.h>
@@ -1017,4 +1020,72 @@ TEST(VideoLutFallback, HonorsChromaSitingOnSubsampledBigEndianYuv) {
         EXPECT_EQ(b_row3, b_row4);
         EXPECT_GT(b_row3 - b_row2, 100);
     }
+}
+
+TEST(FfmpegLogging, ClassifiesBenignChatterAndRealErrors) {
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_WARNING, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x7f1234567890] stream 0, timescale not set"),
+              FfmpegLogRoute::Trace);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_WARNING, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x55abcde01234] Stream #9: not enough frames to estimate rate; consider increasing probesize"),
+              FfmpegLogRoute::Trace);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_WARNING, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x7514e00] All samples in data stream index:id [1:2] have zero duration, stream set to be discarded by default."),
+              FfmpegLogRoute::Trace);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_INFO, "[CUDA @ 0x7fa012345678] Using current CUDA context."),
+              FfmpegLogRoute::Trace);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_WARNING, "[mov @ 0x55123456] Could not find codec parameters for stream 4"),
+              FfmpegLogRoute::Debug);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_INFO, "Input #0, mov,mp4, from 'clip.mp4'"),
+              FfmpegLogRoute::Debug);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_WARNING, "Unexpected decoder warning"),
+              FfmpegLogRoute::Warn);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_ERROR, "[mov @ 0x55123456] moov atom not found"),
+              FfmpegLogRoute::Error);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_FATAL, "Fatal FFmpeg error"),
+              FfmpegLogRoute::Error);
+    EXPECT_EQ(classify_ffmpeg_log(AV_LOG_DEBUG, "verbose debug detail"),
+              FfmpegLogRoute::Drop);
+}
+
+TEST(FfmpegLogging, NormalizesHexPointerAddressesForDedup) {
+    const std::string a = normalize_ffmpeg_log_dedup_key(
+        "  [mov,mp4,m4a,3gp,3g2,mj2 @ 0x7f9a4c001230] moov atom not found  ");
+    const std::string b = normalize_ffmpeg_log_dedup_key(
+        "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x55b0deadbeef] moov atom not found\n");
+    EXPECT_EQ(a, "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x...] moov atom not found");
+    EXPECT_EQ(a, b);
+}
+
+TEST(FfmpegLogging, CallbackRoutesAndDeduplicatesWithoutRawStderrSpam) {
+    auto& logger = lfs::core::Logger::get();
+    if (!logger.is_ready())
+        logger.init(lfs::core::LogLevel::Info);
+    const auto prev_level = logger.level();
+    logger.set_level(lfs::core::LogLevel::Info);
+
+    install_ffmpeg_log_callback();
+
+    std::vector<std::pair<lfs::core::LogLevel, std::string>> captured;
+    const auto token = logger.add_log_handler(
+        [&](const lfs::core::LogLevel level, const lfs::core::SourceSite&, const std::string_view msg) {
+            if (msg.find("[ffmpeg]") != std::string_view::npos)
+                captured.emplace_back(level, std::string(msg));
+        });
+
+    av_log(nullptr, AV_LOG_WARNING, "[mov @ 0x7f0000010000] stream 0, timescale not set\n");
+    av_log(nullptr, AV_LOG_INFO, "[CUDA @ 0x7f0000020000] Using current CUDA context.\n");
+    av_log(nullptr, AV_LOG_ERROR, "[mov @ 0x7f0000030000] synthetic probe failure\n");
+    av_log(nullptr, AV_LOG_ERROR, "[mov @ 0x7f0000040000] synthetic probe failure\n");
+
+    logger.remove_log_handler(token);
+    logger.set_level(prev_level);
+
+    int error_hits = 0;
+    int info_or_warn_hits = 0;
+    for (const auto& [lvl, msg] : captured) {
+        if (lvl == lfs::core::LogLevel::Error && msg.find("synthetic probe failure") != std::string::npos)
+            ++error_hits;
+        if (lvl == lfs::core::LogLevel::Info || lvl == lfs::core::LogLevel::Warn)
+            ++info_or_warn_hits;
+    }
+    EXPECT_EQ(error_hits, 1);
+    EXPECT_EQ(info_or_warn_hits, 0);
 }

@@ -4,6 +4,7 @@
 #include "companion_telemetry.hpp"
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include "io/video/log_detection.hpp"
 #include "io/video/split_insv.hpp"
 #include "io/video/stream_display_rotation.hpp"
@@ -387,6 +388,7 @@ namespace lfs::slam {
         ReadBudget budget{stop};
         if (budget.interrupted())
             throw std::runtime_error("Camera metadata inspection cancelled");
+        io::video::install_ffmpeg_log_callback();
         AVFormatContext* raw = avformat_alloc_context();
         if (!raw)
             throw std::bad_alloc();

@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <iosfwd>
+#include <string>
 #include <vector>
 
 namespace lfs::training {
@@ -42,7 +43,8 @@ namespace lfs::training {
         // valid initial landmarks. Fails open (remains invalid) when cameras < 4 or landmarks < 64.
         bool build(const std::vector<SupportEnvelopeCameraSample>& cameras,
                    const lfs::core::Tensor& initial_means,
-                   const lfs::core::Tensor& initial_opacity_raw = {});
+                   const lfs::core::Tensor& initial_opacity_raw = {},
+                   std::string* last_logged_summary = nullptr);
 
         // Builds directly from explicit spheres (used by unit tests and checkpoint reload).
         bool build_from_spheres(std::vector<mrnf_strategy::CameraClearanceSphere> spheres);

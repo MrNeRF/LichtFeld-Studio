@@ -403,6 +403,29 @@ namespace lfs::vis::input {
             fs::remove_all(dir);
         }
 
+        TEST_F(KeymapTest, UnknownNewerDefaultProfileWarnsOnceOnStartup) {
+            const auto root = fs::temp_directory_path() / "lfs_future_default_keymap_once";
+            test::ScopedKeymapHome environment(root);
+            const auto prev_persistence = InputBindings::isPersistenceEnabled();
+            InputBindings::setPersistenceEnabled(true);
+            const auto config_dir = InputBindings::getConfigDir();
+            ASSERT_TRUE(config_dir.has_value());
+            fs::create_directories(*config_dir);
+            {
+                std::ofstream output(*config_dir / "Default.json");
+                output << R"({"name":"Default","version":999,"bindings":[]})";
+            }
+
+            NewerProfileWarning warnings;
+            auto warning_subscription = lfs::ErrorBus::instance().subscribe(warnings);
+            InputBindings bindings;
+            InputBindings::setPersistenceEnabled(prev_persistence);
+
+            EXPECT_EQ(warnings.count.load(std::memory_order_relaxed), 1);
+            EXPECT_EQ(bindings.getActionForKey(ToolMode::GLOBAL, KEY_4, MODIFIER_NONE),
+                      Action::TOOL_SCALE);
+        }
+
         TEST_F(KeymapTest, EarlyReleaseScaleAndHomeKeepTheirMeaningAfterRebind) {
             namespace fs = std::filesystem;
             const fs::path path = fs::temp_directory_path() / "lfs_early_keymap_rebind.json";

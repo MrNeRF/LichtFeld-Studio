@@ -807,17 +807,36 @@ namespace lfs::training {
                 }
             }
             const auto sec_sp = spread(sec_mm);
-            return std::format(
+            std::string out = std::format(
                 "Pose refinement at {}: rate x{:.3g}, {} of {} pose groups updated ({} coupled rigs); "
-                "move median {:.5f} / p90 {:.5f} / max {:.5f} units, turn median {:.4f} / p90 {:.4f} / max {:.4f} deg; "
-                "shared rot [{:+.4f}, {:+.4f}, {:+.4f}] deg ({:.4f} deg, {:.0f} steps), "
-                "shared trans [{:+.2f}, {:+.2f}, {:+.2f}] mm ({:.2f} mm), sec slack med {:.2f} / p90 {:.2f} mm",
+                "move median {:.5f} / p90 {:.5f} / max {:.5f} units, turn median {:.4f} / p90 {:.4f} / max {:.4f} deg",
                 iteration, rate(iteration), moves.size(), offsets_.groups().size(), offsets_.coupled_rig_count(),
-                move.median, move.p90, move.max, turn.median, turn.p90, turn.max,
-                state.shared_rho[0] * kRadToDeg, state.shared_rho[1] * kRadToDeg, state.shared_rho[2] * kRadToDeg,
-                rho_deg, state.shared_step,
-                state.shared_trans[0] * 1000.0, state.shared_trans[1] * 1000.0, state.shared_trans[2] * 1000.0,
-                do_mm, sec_sp.median, sec_sp.p90);
+                move.median, move.p90, move.max, turn.median, turn.p90, turn.max);
+            std::string extras;
+            if (state.shared_step > 0.0f || rho_deg > 1e-5) {
+                extras += std::format(
+                    "shared rot [{:+.4f}, {:+.4f}, {:+.4f}] deg ({:.4f} deg, {:.0f} steps)",
+                    state.shared_rho[0] * kRadToDeg, state.shared_rho[1] * kRadToDeg, state.shared_rho[2] * kRadToDeg,
+                    rho_deg, state.shared_step);
+            }
+            if (do_mm > 1e-3) {
+                if (!extras.empty())
+                    extras += ", ";
+                extras += std::format(
+                    "shared trans [{:+.2f}, {:+.2f}, {:+.2f}] mm ({:.2f} mm)",
+                    state.shared_trans[0] * 1000.0, state.shared_trans[1] * 1000.0, state.shared_trans[2] * 1000.0,
+                    do_mm);
+            }
+            if (!sec_mm.empty() && sec_sp.p90 > 1e-3) {
+                if (!extras.empty())
+                    extras += ", ";
+                extras += std::format("sec slack med {:.2f} / p90 {:.2f} mm", sec_sp.median, sec_sp.p90);
+            }
+            if (!extras.empty()) {
+                out += "; ";
+                out += extras;
+            }
+            return out;
         }
         return std::format("Pose refinement at {}: rate x{:.3g}, {} of {} cameras updated; move median {:.5f} / p90 {:.5f} / "
                            "max {:.5f} units, turn median {:.4f} / p90 {:.4f} / max {:.4f} deg",

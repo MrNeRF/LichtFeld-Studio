@@ -21,6 +21,7 @@
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "git_version.h"
+#include "io/video/ffmpeg_logging.hpp"
 #include "io/video/video_color.hpp"
 #include "lfs_core_abi_stamp.h"
 #include "preprocessing/preprocess.hpp"
@@ -237,6 +238,7 @@ int main(int argc, char* argv[]) {
     lfs::core::install_crash_handlers();
     lfs::core::record_session_start();
     lfs::core::initialize_cuda_diagnostics();
+    lfs::io::video::install_ffmpeg_log_callback();
 
     lfs::core::param::set_input_lut_check(&lfs::io::video::inputLutProblem);
     auto result = lfs::core::args::parse_args(argc, argv);

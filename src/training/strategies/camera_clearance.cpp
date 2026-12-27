@@ -19,6 +19,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <istream>
 #include <limits>
 #include <ostream>
@@ -140,7 +141,8 @@ namespace lfs::training {
 
     bool CameraClearance::build(const std::vector<SupportEnvelopeCameraSample>& cameras,
                                 const lfs::core::Tensor& initial_means,
-                                const lfs::core::Tensor& initial_opacity_raw) {
+                                const lfs::core::Tensor& initial_opacity_raw,
+                                std::string* const last_logged_summary) {
         clear();
         if (cameras.size() < kMinCameras || !initial_means.is_valid() || initial_means.ndim() != 2 ||
             initial_means.shape()[1] != 3 || initial_means.dtype() != lfs::core::DataType::Float32) {
@@ -299,9 +301,17 @@ namespace lfs::training {
         const float r_p10 = radii_for_log[radii_for_log.size() / 10u];
         const float r_p50 = radii_for_log[radii_for_log.size() / 2u];
         const float r_p90 = radii_for_log[(radii_for_log.size() * 9u) / 10u];
-        LOG_INFO("MRNF CameraClearance: built {} unique camera spheres across {} dyadic levels "
-                 "(r p10/p50/p90 = {:.3f}/{:.3f}/{:.3f}, cam_extent={:.2f})",
-                 _host_spheres.size(), _num_levels, r_p10, r_p50, r_p90, cam_extent);
+        const std::string summary = std::format(
+            "MRNF CameraClearance: built {} unique camera spheres across {} dyadic levels "
+            "(r p10/p50/p90 = {:.3f}/{:.3f}/{:.3f}, cam_extent={:.2f})",
+            _host_spheres.size(), _num_levels, r_p10, r_p50, r_p90, cam_extent);
+        if (last_logged_summary && *last_logged_summary == summary) {
+            LOG_DEBUG("{} (unchanged)", summary);
+        } else {
+            LOG_INFO("{}", summary);
+            if (last_logged_summary)
+                *last_logged_summary = summary;
+        }
         return true;
     }
 

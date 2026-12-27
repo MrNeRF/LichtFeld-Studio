@@ -2748,12 +2748,21 @@ namespace lfs::slam::engine {
         stats.budget_exhausted = over_budget();
         if (n_var >= 80) {
             const double t_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
-            LOG_INFO("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
-                     "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
-                     n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
-                     stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
-                     t_pattern, t_asm, t_schur, t_solve, t_eval,
-                     stats.budget_exhausted ? " [budget_exhausted]" : "");
+            if (options.quiet_logs) {
+                LOG_DEBUG("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
+                          "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
+                          n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
+                          stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
+                          t_pattern, t_asm, t_schur, t_solve, t_eval,
+                          stats.budget_exhausted ? " [budget_exhausted]" : "");
+            } else {
+                LOG_INFO("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
+                         "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
+                         n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
+                         stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
+                         t_pattern, t_asm, t_schur, t_solve, t_eval,
+                         stats.budget_exhausted ? " [budget_exhausted]" : "");
+            }
         }
         return stats;
     }

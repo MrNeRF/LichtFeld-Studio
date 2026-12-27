@@ -3277,6 +3277,72 @@ namespace lfs::slam {
                     }
                 }
                 const bool has_valid_clip_timeline = clip_paths.size() > 1 && total_duration > 0.0;
+                {
+                    std::string device_label = mono_image_sequence ? "Image sequence" : "Monocular capture";
+                    if (!refreshed_metadata.dji_osmo.empty() && !refreshed_metadata.dji_osmo.front().product.empty()) {
+                        device_label = refreshed_metadata.dji_osmo.front().product;
+                    } else if (refreshed_metadata.insta360 && refreshed_metadata.insta360->maker &&
+                               !refreshed_metadata.insta360->maker->camera_type.empty()) {
+                        device_label = refreshed_metadata.insta360->maker->camera_type;
+                    } else if (refreshed_metadata.gpmf && !refreshed_metadata.gpmf->device_name.empty()) {
+                        device_label = refreshed_metadata.gpmf->device_name;
+                    }
+
+                    std::string color_desc;
+                    for (const auto& [_, src_color] : refreshed_metadata.stream_hdr_formats) {
+                        if (!src_color.log_profile.empty()) {
+                            color_desc = src_color.log_profile;
+                            if (options.color.mode != io::video::VideoColorMode::Original)
+                                color_desc += " [LUT]";
+                            break;
+                        }
+                        if (src_color.hdr_format != io::HdrFormat::SDR && src_color.hdr_format != io::HdrFormat::UNKNOWN) {
+                            color_desc = std::string(io::hdrFormatLabel(src_color.hdr_format));
+                            break;
+                        }
+                    }
+
+                    double readout_s = 0.0;
+                    if (refreshed_metadata.dji_osmo_telemetry &&
+                        std::isfinite(refreshed_metadata.dji_osmo_telemetry->sensor_readout_seconds) &&
+                        refreshed_metadata.dji_osmo_telemetry->sensor_readout_seconds > 1e-4 &&
+                        refreshed_metadata.dji_osmo_telemetry->sensor_readout_seconds <= 0.10) {
+                        readout_s = refreshed_metadata.dji_osmo_telemetry->sensor_readout_seconds;
+                    }
+                    for (const auto& om : refreshed_metadata.dji_osmo) {
+                        if (!(readout_s > 0.0) && om.has_sensor_readout_seconds &&
+                            std::isfinite(om.sensor_readout_seconds) &&
+                            om.sensor_readout_seconds > 1e-4 && om.sensor_readout_seconds <= 0.10) {
+                            readout_s = om.sensor_readout_seconds;
+                        }
+                    }
+
+                    std::string meta_parts;
+                    if (!color_desc.empty())
+                        meta_parts += std::format(", color={}", color_desc);
+                    if (refreshed_metadata.dji_osmo_telemetry && refreshed_metadata.dji_osmo_telemetry->usableImu()) {
+                        meta_parts += refreshed_metadata.dji_osmo_telemetry->imu_rate_hz > 1.0
+                                          ? std::format(", IMU={:.0f}Hz", refreshed_metadata.dji_osmo_telemetry->imu_rate_hz)
+                                          : ", IMU=yes";
+                    } else if ((refreshed_metadata.gpmf && (refreshed_metadata.gpmf->usableImu() || refreshed_metadata.gpmf->usableGyro())) ||
+                               (refreshed_metadata.insta360 && !refreshed_metadata.insta360->imu.samples.empty())) {
+                        meta_parts += ", IMU=yes";
+                    }
+                    if (refreshed_metadata.dji_osmo_telemetry && refreshed_metadata.dji_osmo_telemetry->usableExposure()) {
+                        meta_parts += std::format(", EXIF={} frames", refreshed_metadata.dji_osmo_telemetry->exposure.size());
+                    }
+                    if (readout_s > 0.0)
+                        meta_parts += std::format(", readout={:.2f}ms", readout_s * 1000.0);
+
+                    const int first_w = !timeline.empty() ? timeline.front().width : 0;
+                    const int first_h = !timeline.empty() ? timeline.front().height : 0;
+                    const double first_fps = !timeline.empty() ? timeline.front().fps : mono_seq_fps;
+                    LOG_INFO("Capture: {} ({} clip{}, {}x{} @ {:.2f} fps, {:.1f}s{})",
+                             device_label,
+                             clip_paths.size(),
+                             clip_paths.size() == 1 ? "" : "s",
+                             first_w, first_h, first_fps, total_duration, meta_parts);
+                }
 
                 // Parallel submap tracking across 2..4 workers sharing SlamGpuService for offline
                 // multi-video sets or explicitly split long recordings.

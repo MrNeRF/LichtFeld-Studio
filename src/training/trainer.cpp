@@ -3589,13 +3589,132 @@ namespace lfs::training {
                     model.opacity_raw(), votes.vis, votes.sky, votes.fg, /*min_vis=*/refining ? 4 : 5,
                     /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3, frozen_mask);
             }
-            if (killed > 0)
-                LOG_INFO("Sky floater multi-view prune at iter {}: suppressed {} splats ({} views)", iter, killed,
-                         votes.views);
+            if (killed > 0) {
+                sky_floater_pruned_total_ += killed;
+                ++sky_floater_prune_runs_total_;
+                sky_floater_pruned_window_ += killed;
+                ++sky_floater_prune_runs_window_;
+                LOG_DEBUG("Sky floater multi-view prune at iter {}: suppressed {} splats ({} views)", iter, killed,
+                          votes.views);
+            }
             votes.views = 0;
         }
         if (skybox_ && refining && !(lidar_priors_active_ && opt.gut))
             skybox_->sky_votes().views = 0;
+    }
+
+    namespace {
+        [[nodiscard]] std::string format_training_duration(const double seconds) {
+            if (!std::isfinite(seconds) || seconds < 0.0)
+                return "--:--";
+            const int64_t total_s = static_cast<int64_t>(std::llround(seconds));
+            const int64_t hours = total_s / 3600;
+            const int64_t mins = (total_s % 3600) / 60;
+            const int64_t secs = total_s % 60;
+            if (hours > 0)
+                return std::format("{:d}:{:02d}:{:02d}", hours, mins, secs);
+            return std::format("{:02d}:{:02d}", mins, secs);
+        }
+    } // namespace
+
+    void Trainer::reset_training_log_stats() {
+        const auto now = std::chrono::steady_clock::now();
+        train_log_start_ = now;
+        train_log_last_time_ = now;
+        train_log_paused_at_.reset();
+        train_log_paused_total_ = {};
+        train_log_start_iter_ = current_iteration_.load();
+        train_log_last_iter_ = train_log_start_iter_;
+        sky_floater_pruned_total_ = 0;
+        sky_floater_prune_runs_total_ = 0;
+        sky_floater_pruned_window_ = 0;
+        sky_floater_prune_runs_window_ = 0;
+        void_seeds_injected_total_ = 0;
+        void_seed_runs_total_ = 0;
+        void_seeds_injected_window_ = 0;
+        void_seed_runs_window_ = 0;
+    }
+
+    void Trainer::maybe_log_training_progress(const int iter, const int total_iters) {
+        if (iter <= train_log_last_iter_ || total_iters <= 0 || iter >= total_iters)
+            return;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (train_log_start_ == std::chrono::steady_clock::time_point{}) {
+            train_log_start_ = now;
+            train_log_last_time_ = now;
+            train_log_start_iter_ = std::max(0, iter - 1);
+            train_log_last_iter_ = train_log_start_iter_;
+        }
+
+        const int milestone_step = total_iters >= 10000  ? 2500
+                                   : total_iters >= 2000 ? 1000
+                                                         : std::max(1, total_iters / 4);
+        const bool iter_milestone = (iter % milestone_step) == 0;
+        const double since_last_s = std::chrono::duration<double>(now - train_log_last_time_).count();
+        const bool time_milestone = since_last_s >= 60.0;
+        if (!iter_milestone && !time_milestone)
+            return;
+
+        const auto active_elapsed =
+            std::max(std::chrono::steady_clock::duration::zero(),
+                     (now - train_log_start_) - train_log_paused_total_);
+        const double elapsed_s = std::chrono::duration<double>(active_elapsed).count();
+        const int done_iters = std::max(1, iter - train_log_start_iter_);
+        const double it_per_s = elapsed_s > 1e-3 ? static_cast<double>(done_iters) / elapsed_s : 0.0;
+        const double eta_s = it_per_s > 1e-3 ? static_cast<double>(std::max(0, total_iters - iter)) / it_per_s : -1.0;
+        const double pct = 100.0 * static_cast<double>(iter) / static_cast<double>(total_iters);
+        const float loss = current_loss_.load();
+        const size_t splats = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0;
+
+        std::string extra;
+        if (sky_floater_pruned_window_ > 0) {
+            extra += std::format(" | sky_pruned={} ({}x)", sky_floater_pruned_window_, sky_floater_prune_runs_window_);
+            sky_floater_pruned_window_ = 0;
+            sky_floater_prune_runs_window_ = 0;
+        }
+        if (void_seeds_injected_window_ > 0) {
+            extra += std::format(" | void_seeds={} ({}x)", void_seeds_injected_window_, void_seed_runs_window_);
+            void_seeds_injected_window_ = 0;
+            void_seed_runs_window_ = 0;
+        }
+
+        const std::string loss_str = (std::isfinite(loss) && loss > 0.0f) ? std::format("{:.4f}", loss) : "--";
+        LOG_INFO("Training iter {}/{} ({:.1f}%) | loss={} | splats={} | {:.1f} it/s | ETA {}{}",
+                 iter, total_iters, pct, loss_str, splats, it_per_s, format_training_duration(eta_s), extra);
+        train_log_last_time_ = now;
+        train_log_last_iter_ = iter;
+    }
+
+    void Trainer::log_training_summary(const int terminal_iteration, const int total_iters, const bool user_stopped) {
+        const auto now = train_log_paused_at_.value_or(std::chrono::steady_clock::now());
+        const double elapsed_s =
+            train_log_start_ != std::chrono::steady_clock::time_point{}
+                ? std::chrono::duration<double>(
+                      std::max(std::chrono::steady_clock::duration::zero(),
+                               (now - train_log_start_) - train_log_paused_total_))
+                      .count()
+                : 0.0;
+        const int done_iters = std::max(0, terminal_iteration - train_log_start_iter_);
+        const double avg_rate = (elapsed_s > 1e-3 && done_iters > 0) ? static_cast<double>(done_iters) / elapsed_s : 0.0;
+        const float loss = current_loss_.load();
+        const size_t splats = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0;
+
+        std::string extra;
+        if (sky_floater_pruned_total_ > 0) {
+            extra += std::format(", sky_pruned={} ({} runs)",
+                                 sky_floater_pruned_total_, sky_floater_prune_runs_total_);
+        }
+        if (void_seeds_injected_total_ > 0) {
+            extra += std::format(", void_seeds={} ({} runs)",
+                                 void_seeds_injected_total_, void_seed_runs_total_);
+        }
+
+        const std::string loss_str = (std::isfinite(loss) && loss > 0.0f) ? std::format("{:.4f}", loss) : "--";
+        LOG_INFO("Training {} in {} ({}/{} iters, avg {:.1f} it/s, loss={}, splats={}{})",
+                 user_stopped ? "stopped by user" : "completed successfully",
+                 format_training_duration(elapsed_s),
+                 terminal_iteration, total_iters, avg_rate, loss_str, splats, extra);
     }
 
     void Trainer::setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry) {
@@ -4022,6 +4141,7 @@ namespace lfs::training {
         pending_void_means_.clear();
         pending_void_colors_.clear();
         pending_void_log_scales_.clear();
+        reset_training_log_stats();
     }
 
     bool Trainer::lidar_surface_clamp_active(const int iter) const {
@@ -9308,6 +9428,8 @@ namespace lfs::training {
         if (pause_requested_.load() && !is_paused_.load()) {
             publish_settled_model();
             is_paused_ = true;
+            if (!train_log_paused_at_)
+                train_log_paused_at_ = std::chrono::steady_clock::now();
             if (progress_) {
                 progress_->pause();
             }
@@ -9322,6 +9444,10 @@ namespace lfs::training {
             LOG_DEBUG("Click 'Resume Training' to continue.");
         } else if (!pause_requested_.load() && is_paused_.load()) {
             is_paused_ = false;
+            if (train_log_paused_at_) {
+                train_log_paused_total_ += std::chrono::steady_clock::now() - *train_log_paused_at_;
+                train_log_paused_at_.reset();
+            }
             if (progress_) {
                 progress_->resume(
                     iter,
@@ -10994,8 +11120,14 @@ namespace lfs::training {
                         }
                         spend_sky_votes(iter, refining, step_params);
                         if (refining && !pending_void_log_scales_.empty()) {
-                            (void)strategy_->replace_lowest_opacity_with_seeds(
+                            const size_t injected = strategy_->replace_lowest_opacity_with_seeds(
                                 pending_void_means_, pending_void_colors_, pending_void_log_scales_, /*opacity=*/0.25f);
+                            if (injected > 0) {
+                                void_seeds_injected_total_ += injected;
+                                ++void_seed_runs_total_;
+                                void_seeds_injected_window_ += injected;
+                                ++void_seed_runs_window_;
+                            }
                             pending_void_means_.clear();
                             pending_void_colors_.clear();
                             pending_void_log_scales_.clear();
@@ -14871,6 +15003,7 @@ namespace lfs::training {
                         static_cast<int>(reported_gaussian_count(strategy_->get_model())),
                         get_progress_phase(iter, in_controller_phase));
                 }
+                maybe_log_training_progress(iter, get_total_iterations());
 
                 // Loss readback at intervals, async: enqueue the D2H into the
                 // pinned ring and report harvested samples from earlier iterations
@@ -16244,6 +16377,7 @@ namespace lfs::training {
             // refills the queue, producing avoidable startup cancellations.
 
             LOG_DEBUG("Starting training iterations");
+            reset_training_log_stats();
             if (progress_) {
                 const int total = get_total_iterations();
                 const int iter = next_iter < total ? static_cast<int>(next_iter)
@@ -17076,7 +17210,7 @@ namespace lfs::training {
                          nadir[0], nadir[1], nadir[2]);
             }
         }
-        LOG_INFO("Training {}", user_stopped ? "stopped by user" : "completed successfully");
+        log_training_summary(terminal_iteration, get_total_iterations(), user_stopped);
         return {};
     }
 

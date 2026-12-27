@@ -484,9 +484,11 @@ namespace lfs::training {
         SupportEnvelope _support_envelope;                                      // immutable camera-oriented ground envelope
         bool _support_envelope_attempted = false;                               // built or rejected once at init/resume
         bool _support_envelope_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
+        std::string _last_support_envelope_log;                                 // deduplicates identical iter-1 rebuild logs
         CameraClearance _camera_clearance;                                      // immutable multiscale camera free-space clearance
         bool _camera_clearance_attempted = false;                               // built or rejected once at init/resume
         bool _camera_clearance_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
+        std::string _last_camera_clearance_log;                                 // deduplicates identical iter-1 rebuild logs
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise

@@ -153,6 +153,7 @@ namespace lfs::slam::engine {
         bool optimize_focal = true;                         // Refine focal length f when optimize_mono_intrinsics is enabled.
         bool optimize_principal_point = true;               // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
         bool optimize_distortion = true;                    // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
+        bool quiet_logs = false;                            // Demote routine BA summaries to LOG_DEBUG (e.g., bootstrap).
     };
 
     struct BaStats {

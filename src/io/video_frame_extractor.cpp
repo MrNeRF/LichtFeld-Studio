@@ -11,6 +11,7 @@
 #include "hdr_libplacebo.hpp"
 #include "io/hdr_tonemap.hpp"
 #include "io/video/cube_lut.cuh"
+#include "io/video/ffmpeg_logging.hpp"
 #include "io/video/video_color.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
@@ -928,6 +929,7 @@ namespace lfs::io {
             };
 
             try {
+                video::install_ffmpeg_log_callback();
                 const std::string video_path_utf8 = lfs::core::path_to_utf8(params.video_path);
 
                 if (avformat_open_input(&fmt_ctx, video_path_utf8.c_str(), nullptr,

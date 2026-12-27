@@ -5,6 +5,7 @@
 #include "image_sequence.hpp"
 #include "io/hdr_libplacebo.hpp"
 #include "io/video/cube_lut.cuh"
+#include "io/video/ffmpeg_logging.hpp"
 #include "io/video/frame_color_range.hpp"
 #include "io/video/log_detection.hpp"
 #include "io/video/stream_display_rotation.hpp"
@@ -677,6 +678,7 @@ namespace lfs::slam {
         // this remains false unless the header validation below has to reject
         // an incomplete stream.
         d.diagnostics.causal_stream_probe_uncontrolled = false;
+        io::video::install_ffmpeg_log_callback();
         d.format = avformat_alloc_context();
         if (!d.format)
             throw std::bad_alloc();

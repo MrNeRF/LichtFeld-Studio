@@ -1180,6 +1180,10 @@ TEST(CameraPoseOffsetsTest, NativeDualFisheyeRigidSharedOnlyOptimizesSharedAndKe
         auto fit = CameraPoseRefinement::create(std::move(ref_groups), 150, /*couple_rigs=*/true);
         ASSERT_TRUE(fit);
         ASSERT_TRUE((*fit)->is_rig_coupled());
+        const std::string idle_summary = (*fit)->summary(15);
+        EXPECT_EQ(idle_summary.find("shared rot"), std::string::npos);
+        EXPECT_EQ(idle_summary.find("shared trans"), std::string::npos);
+        EXPECT_EQ(idle_summary.find("sec slack"), std::string::npos);
 
         FastGSFusedExtraGradients extra{};
         (*fit)->bind_gradients(extra, 15);
@@ -1195,6 +1199,9 @@ TEST(CameraPoseOffsetsTest, NativeDualFisheyeRigidSharedOnlyOptimizesSharedAndKe
         const auto st = (*fit)->shared_trans();
         EXPECT_GT(std::hypot(rho[0], rho[1], rho[2]), 0.0);
         EXPECT_GT(std::hypot(st[0], st[1], st[2]), 0.0);
+        const std::string active_summary = (*fit)->summary(15);
+        EXPECT_NE(active_summary.find("shared rot"), std::string::npos);
+        EXPECT_EQ(active_summary.find("sec slack"), std::string::npos);
 
         // Direct CameraPoseOffsets test: verify slot 3, per-frame sec_trans == 0, shared_trans cap <= 0.05 m,
         // and strict rigid commit across both frames.

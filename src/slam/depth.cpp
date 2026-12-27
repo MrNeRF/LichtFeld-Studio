@@ -6494,26 +6494,50 @@ namespace lfs::slam {
                         }
                     }
                     const double refine_sup_pct = refine_sup_n > 0 ? (100.0 * refine_sup_sum / double(refine_sup_n)) : 0.0;
-                    LOG_INFO("Final depth consolidation: {} pts from {} views (graph={}, refine_attempts={} [mean_sup={:.1f}%], anchor_dep={}, see_through_rm={}, tube_rm={}, minor_rm={}, free_rm={}, tube_r={:.4f} [{}], clearance={:.4f}, t_infer={:.2f}s, t_affine={:.2f}s, t_graph={:.2f}s, t_mvs={:.2f}s, t_rebuild={:.2f}s, t_cons={:.2f}s)",
+                    const std::string_view graph_reason_sv = diag.graph_reason;
+                    const std::string_view graph_status = [&]() -> std::string_view {
+                        if (graph_reason_sv.empty())
+                            return "none";
+                        const auto sp = graph_reason_sv.find(' ');
+                        return sp == std::string_view::npos ? graph_reason_sv : graph_reason_sv.substr(0, sp);
+                    }();
+                    const double total_depth_seconds =
+                        diag.inference_seconds + diag.affine_seconds + diag.graph_seconds +
+                        diag.validation_seconds + diag.learned_depth_refinement_seconds +
+                        diag.fusion_rebuild_seconds + result.surface_consolidation.seconds;
+                    const size_t carved_removed =
+                        result.surface_consolidation.carving_see_through_removed +
+                        result.surface_consolidation.carving_tube_removed +
+                        result.surface_consolidation.minor_mode_removed;
+                    LOG_INFO("Final depth consolidation: {} pts from {} views in {:.2f}s "
+                             "(graph={}, carved={}, free_space_rm={})",
                              result.points.is_valid() ? result.points.shape()[0] : size_t(0),
                              accepted.size(),
-                             diag.graph_reason.empty() ? "none" : diag.graph_reason,
-                             diag.learned_depth_refinement_attempts,
-                             refine_sup_pct,
-                             diag.fusion_anchor_deposits,
-                             result.surface_consolidation.carving_see_through_removed,
-                             result.surface_consolidation.carving_tube_removed,
-                             result.surface_consolidation.minor_mode_removed,
-                             result.surface_consolidation.free_space_removed,
-                             result.surface_consolidation.carving_tube_radius,
-                             result.surface_consolidation.carving_tube_radius_source,
-                             result.surface_consolidation.carving_clearance,
-                             diag.inference_seconds,
-                             diag.affine_seconds,
-                             diag.graph_seconds + diag.validation_seconds,
-                             diag.learned_depth_refinement_seconds,
-                             diag.fusion_rebuild_seconds,
-                             result.surface_consolidation.seconds);
+                             total_depth_seconds,
+                             graph_status,
+                             carved_removed,
+                             result.surface_consolidation.free_space_removed);
+                    LOG_DEBUG("Final depth consolidation details: graph='{}', refine_attempts={} [mean_sup={:.1f}%], "
+                              "anchor_dep={}, see_through_rm={}, tube_rm={}, minor_rm={}, free_rm={}, "
+                              "tube_r={:.4f} [{}], clearance={:.4f}, t_infer={:.2f}s, t_affine={:.2f}s, "
+                              "t_graph={:.2f}s, t_mvs={:.2f}s, t_rebuild={:.2f}s, t_cons={:.2f}s",
+                              diag.graph_reason.empty() ? "none" : diag.graph_reason,
+                              diag.learned_depth_refinement_attempts,
+                              refine_sup_pct,
+                              diag.fusion_anchor_deposits,
+                              result.surface_consolidation.carving_see_through_removed,
+                              result.surface_consolidation.carving_tube_removed,
+                              result.surface_consolidation.minor_mode_removed,
+                              result.surface_consolidation.free_space_removed,
+                              result.surface_consolidation.carving_tube_radius,
+                              result.surface_consolidation.carving_tube_radius_source,
+                              result.surface_consolidation.carving_clearance,
+                              diag.inference_seconds,
+                              diag.affine_seconds,
+                              diag.graph_seconds + diag.validation_seconds,
+                              diag.learned_depth_refinement_seconds,
+                              diag.fusion_rebuild_seconds,
+                              result.surface_consolidation.seconds);
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         // store_surface clears rebuild and support counters; preserve them across consolidation.
                         const bool fusion_rebuilt = diag.fusion_rebuilt;

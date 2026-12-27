@@ -8,6 +8,7 @@
 #include "hdr_libplacebo.hpp"
 #include "io/hdr_tonemap.hpp"
 #include "io/video/cube_lut.cuh"
+#include "io/video/ffmpeg_logging.hpp"
 #include "video/frame_color_range.hpp"
 #include "video/log_detection.hpp"
 #include "video/probed_stream_rewind.hpp"
@@ -145,6 +146,7 @@ namespace lfs::io {
         ~Impl() { close(); }
 
         bool open(const std::filesystem::path& path, const bool allow_dolby_nvdec = true) {
+            video::install_ffmpeg_log_callback();
             close();
             clearError();
 

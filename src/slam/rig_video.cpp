@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "rig_video.hpp"
 #include "dji_wire.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -59,6 +60,7 @@ namespace lfs::slam {
         }
 
         uint64_t probe_osmo_djmd_streams(const std::filesystem::path& path) {
+            io::video::install_ffmpeg_log_callback();
             std::error_code ec;
             if (path.empty() || !lfs::core::native_fs::is_regular_file(path, ec) || ec)
                 return 0;

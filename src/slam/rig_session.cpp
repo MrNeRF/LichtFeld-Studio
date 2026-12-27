@@ -1148,6 +1148,88 @@ namespace lfs::slam {
                                                                                                                                                     : VideoColorMatrix::SoftwareDefault;
 
             const auto& primary_meta = clip_entries[decode_clip_index].metadata;
+            {
+                std::string device_label = "Dual-fisheye rig";
+                if (primary_meta && !primary_meta->dji_osmo.empty() && !primary_meta->dji_osmo.front().product.empty()) {
+                    device_label = primary_meta->dji_osmo.front().product;
+                } else if (primary_meta && primary_meta->insta360 && primary_meta->insta360->maker &&
+                           !primary_meta->insta360->maker->camera_type.empty()) {
+                    device_label = primary_meta->insta360->maker->camera_type;
+                } else if (primary_meta && primary_meta->vi_mcap) {
+                    device_label = "Visual-Inertial MCAP rig";
+                }
+
+                std::string color_desc;
+                for (const auto& [_, src_color] : rig_stream_formats) {
+                    if (!src_color.log_profile.empty()) {
+                        color_desc = src_color.log_profile;
+                        if (options.color.mode != io::video::VideoColorMode::Original)
+                            color_desc += " [LUT]";
+                        break;
+                    }
+                    if (src_color.hdr_format != io::HdrFormat::SDR && src_color.hdr_format != io::HdrFormat::UNKNOWN) {
+                        color_desc = std::string(io::hdrFormatLabel(src_color.hdr_format));
+                        break;
+                    }
+                }
+
+                bool has_imu = false;
+                double imu_rate_hz = 0.0;
+                size_t exposure_samples = 0;
+                double readout_s = 0.0;
+                for (const auto& entry : clip_entries) {
+                    if (!entry.metadata)
+                        continue;
+                    if (entry.metadata->dji_osmo_telemetry) {
+                        const auto& tel = *entry.metadata->dji_osmo_telemetry;
+                        if (tel.usableImu()) {
+                            has_imu = true;
+                            if (tel.imu_rate_hz > imu_rate_hz)
+                                imu_rate_hz = tel.imu_rate_hz;
+                        }
+                        if (tel.usableExposure())
+                            exposure_samples += tel.exposure.size();
+                        if (!(readout_s > 0.0) && std::isfinite(tel.sensor_readout_seconds) &&
+                            tel.sensor_readout_seconds > 1e-4 && tel.sensor_readout_seconds <= 0.10) {
+                            readout_s = tel.sensor_readout_seconds;
+                        }
+                    }
+                    for (const auto& om : entry.metadata->dji_osmo) {
+                        if (!(readout_s > 0.0) && om.has_sensor_readout_seconds &&
+                            std::isfinite(om.sensor_readout_seconds) &&
+                            om.sensor_readout_seconds > 1e-4 && om.sensor_readout_seconds <= 0.10) {
+                            readout_s = om.sensor_readout_seconds;
+                        }
+                    }
+                    if (entry.metadata->insta360 && !entry.metadata->insta360->imu.samples.empty())
+                        has_imu = true;
+                    if (entry.metadata->vi_mcap && !entry.metadata->vi_mcap->imu.empty())
+                        has_imu = true;
+                }
+
+                std::string meta_parts;
+                if (!color_desc.empty())
+                    meta_parts += std::format(", color={}", color_desc);
+                if (has_imu) {
+                    meta_parts += imu_rate_hz > 1.0
+                                      ? std::format(", IMU={:.0f}Hz", imu_rate_hz)
+                                      : ", IMU=yes";
+                }
+                if (exposure_samples > 0)
+                    meta_parts += std::format(", EXIF={} frames", exposure_samples);
+                if (readout_s > 0.0)
+                    meta_parts += std::format(", readout={:.2f}ms", readout_s * 1000.0);
+
+                const auto& first_clip = clip_entries[decode_clip_index];
+                LOG_INFO("Rig capture: {} ({} clip{}, 2 lenses {}x{} @ {:.2f} fps, {:.1f}s{})",
+                         device_label,
+                         clip_entries.size(),
+                         clip_entries.size() == 1 ? "" : "s",
+                         first_clip.track_width[0], first_clip.track_height[0],
+                         source_frame_rate,
+                         total_duration,
+                         meta_parts);
+            }
             const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
             std::error_code cal_ec;
             const bool has_rig_file = !calibration_path.empty() &&

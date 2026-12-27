@@ -8,6 +8,7 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -141,6 +142,7 @@ namespace lfs::io::video {
                        (render_size_.width != width_ || render_size_.height != height_);
             y_plane_bytes_ = static_cast<size_t>(width_) * static_cast<size_t>(height_);
             uv_plane_bytes_ = y_plane_bytes_ / 4;
+            install_ffmpeg_log_callback();
 
             if (const auto nvenc_error = tryInitNvenc(path, opts); nvenc_error) {
                 cleanup();

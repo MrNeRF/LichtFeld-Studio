@@ -8,6 +8,7 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <limits>
 #include <stdexcept>
 
@@ -94,7 +95,8 @@ namespace lfs::training {
     bool SupportEnvelope::build(const std::vector<SupportEnvelopeCameraSample>& cameras,
                                 const lfs::core::Tensor& initial_means,
                                 const lfs::core::Tensor& initial_opacity_raw,
-                                const double max_spread_mult) {
+                                const double max_spread_mult,
+                                std::string* const last_logged_summary) {
         using namespace lfs::core;
         clear();
         if (cameras.size() < kMinCameras || !initial_means.is_valid() || initial_means.ndim() != 2 ||
@@ -439,8 +441,16 @@ namespace lfs::training {
         _floor_h = static_cast<float>(h_p01);
         _floor_margin = static_cast<float>(std::max(floor_margin, 1e-4));
 
-        LOG_INFO("MRNF: ground support envelope active (grid={}x{} cell={:.3f} cells={}, cam_above={:.1f}%, clearance={:.2f})",
-                 nx, ny, cell, sup_cells, cam_above_frac * 100.0, cam_clr);
+        const std::string summary = std::format(
+            "MRNF: ground support envelope active (grid={}x{} cell={:.3f} cells={}, cam_above={:.1f}%, clearance={:.2f})",
+            nx, ny, cell, sup_cells, cam_above_frac * 100.0, cam_clr);
+        if (last_logged_summary && *last_logged_summary == summary) {
+            LOG_DEBUG("{} (unchanged)", summary);
+        } else {
+            LOG_INFO("{}", summary);
+            if (last_logged_summary)
+                *last_logged_summary = summary;
+        }
         return true;
     }
 

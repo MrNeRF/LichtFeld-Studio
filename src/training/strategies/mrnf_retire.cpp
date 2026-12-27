@@ -62,7 +62,8 @@ namespace lfs::training {
         }
         _support_envelope_attempted = true;
         _support_envelope.build(
-            cameras, _splat_data->means(), _splat_data->opacity_raw(), MRNF_SUBSURF_ENV_MAX_SPREAD_MULT);
+            cameras, _splat_data->means(), _splat_data->opacity_raw(), MRNF_SUBSURF_ENV_MAX_SPREAD_MULT,
+            &_last_support_envelope_log);
     }
 
     bool MRNF::should_build_camera_clearance() const noexcept {
@@ -77,7 +78,8 @@ namespace lfs::training {
             return;
         }
         _camera_clearance_attempted = true;
-        _camera_clearance.build(cameras, _splat_data->means(), _splat_data->opacity_raw());
+        _camera_clearance.build(
+            cameras, _splat_data->means(), _splat_data->opacity_raw(), &_last_camera_clearance_log);
     }
 
     bool MRNF::make_subsurface_evidence(

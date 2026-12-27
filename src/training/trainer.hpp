@@ -1435,9 +1435,28 @@ namespace lfs::training {
         // Retires the splats the votes show as sky when due, and starts a new vote window on refinement, which can
         // replace splats in place. Every step path calls it before refinement changes the splats.
         void spend_sky_votes(int iter, bool refining, const core::param::OptimizationParameters& opt);
+        void reset_training_log_stats();
+        void maybe_log_training_progress(int iter, int total_iters);
+        void log_training_summary(int terminal_iteration, int total_iters, bool user_stopped);
         std::vector<float> pending_void_means_;
         std::vector<float> pending_void_colors_;
         std::vector<float> pending_void_log_scales_;
+
+        // Periodic training progress milestone & accumulated maintenance stats.
+        std::chrono::steady_clock::time_point train_log_start_{};
+        std::chrono::steady_clock::time_point train_log_last_time_{};
+        std::optional<std::chrono::steady_clock::time_point> train_log_paused_at_{};
+        std::chrono::steady_clock::duration train_log_paused_total_{};
+        int train_log_start_iter_ = 0;
+        int train_log_last_iter_ = 0;
+        size_t sky_floater_pruned_total_ = 0;
+        size_t sky_floater_prune_runs_total_ = 0;
+        size_t sky_floater_pruned_window_ = 0;
+        size_t sky_floater_prune_runs_window_ = 0;
+        size_t void_seeds_injected_total_ = 0;
+        size_t void_seed_runs_total_ = 0;
+        size_t void_seeds_injected_window_ = 0;
+        size_t void_seed_runs_window_ = 0;
 
         // Pre-allocated SSIM-map workspace for densification error maps.
         lfs::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;

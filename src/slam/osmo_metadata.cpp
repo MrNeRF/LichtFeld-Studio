@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "osmo_metadata.hpp"
 #include "dji_wire.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -1258,6 +1259,7 @@ namespace lfs::slam::osmo {
     std::optional<OsmoTelemetry> read_telemetry(const std::filesystem::path& video,
                                                 const int metadata_stream_index,
                                                 std::stop_token stop) {
+        io::video::install_ffmpeg_log_callback();
         if (stop.stop_requested())
             return std::nullopt;
         AVFormatContext* raw = avformat_alloc_context();

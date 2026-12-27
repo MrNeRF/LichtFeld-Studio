@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <iosfwd>
+#include <string>
 #include <vector>
 
 namespace lfs::training {
@@ -61,7 +62,8 @@ namespace lfs::training {
         bool build(const std::vector<SupportEnvelopeCameraSample>& cameras,
                    const lfs::core::Tensor& initial_means,
                    const lfs::core::Tensor& initial_opacity_raw = {},
-                   double max_spread_mult = 0.0);
+                   double max_spread_mult = 0.0,
+                   std::string* last_logged_summary = nullptr);
 
         void write(std::ostream& os) const;
         void read(std::istream& is);

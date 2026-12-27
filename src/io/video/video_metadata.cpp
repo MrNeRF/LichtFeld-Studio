@@ -8,6 +8,7 @@
 
 #include "core/include/core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include "video/probed_stream_rewind.hpp"
 
 extern "C" {
@@ -204,6 +205,7 @@ namespace lfs::io::video {
 
     bool probeVideoFileMetadata(const std::filesystem::path& path, VideoMetadata& metadata,
                                 std::string& error) {
+        install_ffmpeg_log_callback();
         AVFormatContext* context = nullptr;
         const std::string path_utf8 = lfs::core::path_to_native_utf8(path);
         const int open_result = avformat_open_input(&context, path_utf8.c_str(), nullptr, nullptr);

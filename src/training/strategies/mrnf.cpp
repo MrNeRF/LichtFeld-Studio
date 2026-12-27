@@ -626,9 +626,11 @@ namespace lfs::training {
         _support_envelope_attempted = false;
         _support_envelope_seed_synced = false;
         _support_envelope.clear();
+        _last_support_envelope_log.clear();
         _camera_clearance_attempted = false;
         _camera_clearance_seed_synced = false;
         _camera_clearance.clear();
+        _last_camera_clearance_log.clear();
         std::vector<SupportEnvelopeCameraSample> env_cameras;
         const bool collect_env = should_build_support_envelope();
         const bool collect_clearance = should_build_camera_clearance();
@@ -657,7 +659,9 @@ namespace lfs::training {
         if (dataset_changed) {
             reset_exchange_state();
             _support_envelope.clear();
+            _last_support_envelope_log.clear();
             _camera_clearance.clear();
+            _last_camera_clearance_log.clear();
             if (_optimizer)
                 _optimizer->set_signed_evidence_observer_buckets({});
             const int64_t steps = _optimizer ? _optimizer->get_step_count(ParamType::Means) : 0;
@@ -3621,7 +3625,7 @@ namespace lfs::training {
         }
         if (total_inserted > 0) {
             ensure_mean_step_far_mask();
-            LOG_INFO("MRNF: injected {} sealed-foreground void seeds", total_inserted);
+            LOG_DEBUG("MRNF: injected {} sealed-foreground void seeds", total_inserted);
         }
         return total_inserted;
     }
@@ -4429,9 +4433,11 @@ namespace lfs::training {
         std::swap(_support_envelope, source._support_envelope);
         std::swap(_support_envelope_attempted, source._support_envelope_attempted);
         std::swap(_support_envelope_seed_synced, source._support_envelope_seed_synced);
+        std::swap(_last_support_envelope_log, source._last_support_envelope_log);
         std::swap(_camera_clearance, source._camera_clearance);
         std::swap(_camera_clearance_attempted, source._camera_clearance_attempted);
         std::swap(_camera_clearance_seed_synced, source._camera_clearance_seed_synced);
+        std::swap(_last_camera_clearance_log, source._last_camera_clearance_log);
         std::swap(_blend_peak_scale, source._blend_peak_scale);
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;

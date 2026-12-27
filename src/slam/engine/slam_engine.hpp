@@ -41,6 +41,7 @@ namespace lfs::slam::engine {
         size_t max_local_ba_keyframes = 14;
         bool enable_soft_rig_refinement = true; // Fixed virtual views share one optical center.
         double sensor_readout_seconds = 0.0;    // Optional hardware rolling-shutter readout upper bound/seed (s).
+        bool quiet_logs = false;                // Demote routine tracking/BA logs to LOG_DEBUG (e.g., bootstrap).
     };
 
     struct LoopReceipt {
@@ -642,6 +643,15 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_checks_{0};
         std::atomic<size_t> loop_candidates_{0};
         std::atomic<size_t> loop_closures_{0};
+        std::atomic<size_t> loop_rejections_{0};
+        std::atomic<size_t> deferred_kf_insertions_{0};
+        std::atomic<double> last_loop_scale_{1.0};
+        std::atomic<bool> has_loop_scale_{false};
+        std::atomic<size_t> processed_frames_{0};
+        std::chrono::steady_clock::time_point tracking_start_time_{};
+        std::chrono::steady_clock::time_point last_tracking_log_time_{};
+        size_t last_tracking_log_kfs_ = 0;
+        void maybeLogTrackingProgress(bool force = false);
         std::atomic<bool> tracking_confident_{false};
         std::atomic<bool> has_any_gps_telemetry_{false};
         size_t last_live_gps_ba_kfs_ = 0;

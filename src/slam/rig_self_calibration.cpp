@@ -641,8 +641,8 @@ namespace lfs::slam {
             for (size_t i = 0; i < std::min<size_t>(4, scored.size()); ++i)
                 result.emplace_back(scored[i].f, scored[i].k1);
             if (!scored.empty()) {
-                LOG_INFO("Stage 0.5 coarse circular-fisheye prior: f={:.1f} px (R/f={:.2f}), k1={:.3f}, 5pt_inliers={}",
-                         scored[0].f, r_nat / scored[0].f, scored[0].k1, scored[0].inliers);
+                LOG_DEBUG("Stage 0.5 coarse circular-fisheye prior: f={:.1f} px (R/f={:.2f}), k1={:.3f}, 5pt_inliers={}",
+                          scored[0].f, r_nat / scored[0].f, scored[0].k1, scored[0].inliers);
             }
             return result;
         }
@@ -683,6 +683,7 @@ namespace lfs::slam {
             cfg.deterministic_ordered_mapping = true;
             cfg.final_global_ba_budget_seconds = 3.0;
             cfg.max_local_ba_keyframes = 18;
+            cfg.quiet_logs = true;
             engine::SlamEngine slam(cam_model, cfg, stop);
 
             std::unordered_map<uint64_t, int> frame_id_to_pair_idx;

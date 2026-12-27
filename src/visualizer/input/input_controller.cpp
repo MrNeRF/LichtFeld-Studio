@@ -4250,10 +4250,10 @@ namespace lfs::vis {
         }
 
         if (auto* trainer_mgr = services().trainerOrNull(); trainer_mgr && trainer_mgr->getTrainer()) {
-            LOG_INFO("Camera {} view: iter={}, last_loss={:.6f}",
-                     event.cam_id,
-                     trainer_mgr->getCurrentIteration(),
-                     trainer_mgr->getCurrentLoss());
+            LOG_DEBUG("Camera {} view: iter={}, last_loss={:.6f}",
+                      event.cam_id,
+                      trainer_mgr->getCurrentIteration(),
+                      trainer_mgr->getCurrentLoss());
         } else if (rendering_manager) {
             rendering_manager->clearLatestCameraMetrics();
         }

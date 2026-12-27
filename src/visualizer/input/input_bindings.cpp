@@ -668,7 +668,11 @@ namespace lfs::vis::input {
                 if (!isValidProfileName(selected))
                     selected = "Default";
             }
-            for (const auto& name : {selected, std::string("Default")}) {
+            std::vector<std::string> candidates;
+            candidates.push_back(selected);
+            if (selected != "Default")
+                candidates.push_back("Default");
+            for (const auto& name : candidates) {
                 const auto saved_path = *config_dir / (name + ".json");
                 if (!lfs::core::native_fs::is_symlink(saved_path) &&
                     lfs::core::native_fs::exists(saved_path) && loadProfileFromFile(saved_path)) {
