@@ -601,14 +601,22 @@ namespace lfs::core {
     }
 
     void Scene::removeNodeById(const NodeId id, const bool keep_children) {
-        if (id != NULL_NODE && hasExternalPreview(id))
-            return;
-        if (cameraRemovalError(id))
-            return;
-        const auto* root_node = getNodeById(id);
-        if (!root_node) {
-            return;
+        removeNodes(std::span(&id, 1), keep_children);
+    }
+
+    void Scene::removeNodesById(const std::span<const NodeId> ids) {
+        removeNodes(ids, false);
+    }
+
+    void Scene::removeNodes(const std::span<const NodeId> requested, const bool keep_children) {
+        std::vector<NodeId> roots;
+        roots.reserve(requested.size());
+        for (const NodeId id : requested) {
+            if (getNodeById(id) && !hasExternalPreview(id) && !cameraRemovalError(id))
+                roots.push_back(id);
         }
+        if (roots.empty())
+            return;
 
         bool removes_splat_range = false;
         bool removes_point_cloud_range = false;
@@ -630,20 +638,17 @@ namespace lfs::core {
                 removes_point_cloud_range = true;
             }
         };
-        if (keep_children || root_node->children.empty()) {
-            inspect_node(root_node);
-        } else {
-            std::vector<NodeId> pending{id};
-            while (!pending.empty()) {
-                const NodeId current_id = pending.back();
-                pending.pop_back();
-                const auto* current = getNodeById(current_id);
-                if (!current) {
-                    continue;
-                }
-                inspect_node(current);
-                pending.insert(pending.end(), current->children.begin(), current->children.end());
+        std::vector<NodeId> pending = roots;
+        while (!pending.empty()) {
+            const NodeId current_id = pending.back();
+            pending.pop_back();
+            const auto* current = getNodeById(current_id);
+            if (!current) {
+                continue;
             }
+            inspect_node(current);
+            if (!keep_children)
+                pending.insert(pending.end(), current->children.begin(), current->children.end());
         }
 
         std::optional<Transaction> transient_tx;
@@ -664,7 +669,7 @@ namespace lfs::core {
                     SelectionDomain::PointCloud);
         }
 
-        removeNodeInternal(id, keep_children);
+        removeNodesInternal(roots, keep_children);
 
         const auto remove_dead_slices =
             [this](PerNodeSelectionSlices& slices) {
@@ -727,86 +732,103 @@ namespace lfs::core {
         return detached;
     }
 
-    void Scene::removeNodeInternal(const NodeId id, const bool keep_children) {
-        if (id == NULL_NODE)
-            return;
-
-        auto idx_it = id_to_index_.find(id);
-        if (idx_it == id_to_index_.end())
-            return;
-        SceneNode* node = nodes_[idx_it->second].get();
-        const NodeId parent_id = node->parent_id;
-
-        if (parent_id != NULL_NODE) {
-            if (auto* parent = getNodeById(parent_id)) {
-                auto& children = parent->children;
-                children.erase(std::remove(children.begin(), children.end(), id), children.end());
-            }
+    void Scene::removeNodesInternal(const std::span<const NodeId> roots, const bool keep_children) {
+        std::unordered_set<NodeId> removed;
+        std::vector<NodeId> pending(roots.begin(), roots.end());
+        while (!pending.empty()) {
+            const NodeId id = pending.back();
+            pending.pop_back();
+            const auto* node = getNodeById(id);
+            if (!node || !removed.insert(id).second)
+                continue;
+            if (!keep_children)
+                pending.insert(pending.end(), node->children.begin(), node->children.end());
         }
+        if (removed.empty())
+            return;
 
-        if (keep_children) {
-            for (const NodeId child_id : node->children) {
-                if (auto* child = getNodeById(child_id)) {
-                    child->parent_id = parent_id;
-                    child->transform_dirty = true;
-                    if (parent_id != NULL_NODE) {
-                        if (auto* new_parent = getNodeById(parent_id)) {
-                            new_parent->children.push_back(child_id);
-                        }
+        // Detach the roots from the parents that stay.
+        std::unordered_set<NodeId> pruned_parents;
+        for (const NodeId id : roots) {
+            auto* node = getNodeById(id);
+            if (!node)
+                continue;
+            const NodeId parent_id = node->parent_id;
+            auto* parent = getNodeById(parent_id);
+            if (keep_children) {
+                if (parent)
+                    std::erase(parent->children, id);
+                for (const NodeId child_id : std::exchange(node->children, {})) {
+                    if (auto* child = getNodeById(child_id)) {
+                        child->parent_id = parent_id;
+                        child->transform_dirty = true;
+                        if (parent)
+                            parent->children.push_back(child_id);
                     }
                 }
-            }
-        } else {
-            const std::vector<NodeId> children_copy = node->children;
-            for (const NodeId child_id : children_copy) {
-                removeNodeInternal(child_id, false);
+            } else if (parent && !removed.contains(parent_id) && pruned_parents.insert(parent_id).second) {
+                std::erase_if(parent->children, [&](const NodeId child_id) { return removed.contains(child_id); });
             }
         }
 
-        idx_it = id_to_index_.find(id);
-        if (idx_it == id_to_index_.end())
-            return;
-        const size_t removed_index = idx_it->second;
-        node = nodes_[removed_index].get();
+        bool all_transient = true;
+        bool removes_point_clouds = false;
+        bool removes_selectable = false;
+        std::unordered_set<std::string> freed_names;
+        for (const NodeId id : removed) {
+            auto* node = getNodeById(id);
+            // A worker may still be reading this model through a captured alias.
+            // Keep it owned by the Scene until pollCombinedModelBuild() has joined
+            // the worker and drained its input aliases.
+            (void)retireCombinedModelIfInFlight(std::move(node->model));
+            removeConsolidatedNodeData(id);
+            all_transient = all_transient && node->transient;
+            removes_point_clouds = removes_point_clouds || node->type == NodeType::POINTCLOUD;
+            removes_selectable = removes_selectable || node->type == NodeType::SPLAT ||
+                                 node->type == NodeType::POINTCLOUD;
+            if (node->type == NodeType::CAMERA && node->camera)
+                unindexCameraNode(id, node->camera->uid());
 
-        // A worker may still be reading this model through a captured alias.
-        // Keep it owned by the Scene until pollCombinedModelBuild() has joined
-        // the worker and drained its input aliases.
-        (void)retireCombinedModelIfInFlight(std::move(node->model));
-
-        const Uuid uuid_copy = node->uuid;
-        const NodeType removed_type = node->type;
-        const bool removed_transient = node->transient;
-        const bool removed_training_model = (training_model_uuid_ == uuid_copy);
-
-        removeConsolidatedNodeData(id);
-
-        auto removed_node = std::move(nodes_[removed_index]);
-        if (removed_node->type == NodeType::CAMERA && removed_node->camera) {
-            unindexCameraNode(id, removed_node->camera->uid());
+            const auto name_it = name_to_id_.find(node->name);
+            assert(name_it != name_to_id_.end() || freed_names.contains(node->name));
+            if (name_it != name_to_id_.end() && name_it->second == id) {
+                name_to_id_.erase(name_it);
+                freed_names.insert(node->name);
+            }
+            const size_t erased_uuids = uuid_to_id_.erase(node->uuid);
+            assert(erased_uuids == 1);
+            static_cast<void>(erased_uuids);
         }
-        std::string name_copy = std::move(removed_node->name);
-        const auto name_it = name_to_id_.find(name_copy);
-        assert(name_it != name_to_id_.end());
-        if (name_it != name_to_id_.end() && name_it->second == id) {
-            name_to_id_.erase(name_it);
+
+        // Close the gaps once, keeping the order of the remaining nodes.
+        std::vector<std::unique_ptr<SceneNode>> removed_nodes;
+        removed_nodes.reserve(removed.size());
+        size_t kept = 0;
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            const NodeId id = nodes_[i]->id;
+            if (removed.contains(id)) {
+                id_to_index_.erase(id);
+                removed_nodes.push_back(std::move(nodes_[i]));
+                continue;
+            }
+            if (kept != i) {
+                id_to_index_[id] = kept;
+                nodes_[kept] = std::move(nodes_[i]);
+            }
+            ++kept;
         }
-        const size_t erased_uuids = uuid_to_id_.erase(uuid_copy);
-        assert(erased_uuids == 1);
-        static_cast<void>(erased_uuids);
-        id_to_index_.erase(id);
-        nodes_.erase(nodes_.begin() + static_cast<ptrdiff_t>(removed_index));
-        removed_node.reset();
-        if (!name_to_id_.contains(name_copy)) {
-            const auto replacement = std::ranges::find(
-                nodes_, name_copy,
-                [](const std::unique_ptr<SceneNode>& candidate) {
-                    return candidate->name;
-                });
-            if (replacement != nodes_.end()) {
-                name_to_id_.emplace(name_copy, (*replacement)->id);
+        nodes_.resize(kept);
+
+        // A freed name goes to the first remaining node that shares it.
+        if (!freed_names.empty()) {
+            for (const auto& node : nodes_) {
+                if (freed_names.contains(node->name))
+                    name_to_id_.try_emplace(node->name, node->id);
             }
         }
+        const std::string first_name = removed_nodes.front()->name;
+        removed_nodes.clear();
+
         invalidateCache();
         single_node_model_ = nullptr;
         if (!consolidated_) {
@@ -814,18 +836,12 @@ namespace lfs::core {
             cached_combined_includes_hidden_ = false;
         }
 
-        for (auto& [node_id, index] : id_to_index_) {
-            if (index > removed_index)
-                --index;
-        }
-
-        if (removed_training_model ||
-            (!training_model_uuid_.is_nil() && getNodeByUuid(training_model_uuid_) == nullptr)) {
+        if (!training_model_uuid_.is_nil() && getNodeByUuid(training_model_uuid_) == nullptr) {
             training_model_uuid_ = {};
             training_model_node_.clear();
         }
 
-        if (removed_type == NodeType::POINTCLOUD && initial_point_cloud_) {
+        if (removes_point_clouds && initial_point_cloud_) {
             const bool has_point_cloud_nodes = std::any_of(
                 nodes_.begin(), nodes_.end(),
                 [](const std::unique_ptr<SceneNode>& n) { return n->type == NodeType::POINTCLOUD && n->point_cloud; });
@@ -834,11 +850,9 @@ namespace lfs::core {
             }
         }
 
-        notifyMutationInternal(MutationType::NODE_REMOVED, removed_transient,
-                               removed_type == NodeType::SPLAT || removed_type == NodeType::POINTCLOUD);
-        if (!name_copy.empty()) {
-            LOG_DEBUG("Removed node '{}'{}", name_copy, keep_children ? " (children kept)" : "");
-        }
+        notifyMutationInternal(MutationType::NODE_REMOVED, all_transient, removes_selectable);
+        LOG_DEBUG("Removed {} node(s), first '{}'{}", removed.size(), first_name,
+                  keep_children ? " (children kept)" : "");
     }
 
     void Scene::replaceNodeModel(const std::string& name, std::unique_ptr<lfs::core::SplatData> model) {
@@ -1091,7 +1105,8 @@ namespace lfs::core {
                 else if (child->type == NodeType::CAMERA_GROUP)
                     updateExternalPreviewCameras(uuid, child->name, cameras);
             }
-            removeNodeInternal(node->id, false);
+            const NodeId root_id = node->id;
+            removeNodesInternal(std::span(&root_id, 1), false);
             std::erase_if(selection, [this](const auto& item) { return getNodeIdByUuid(item.first) == NULL_NODE; });
             if (!selection.empty())
                 applyPerNodeSelectionSlices(selection);
@@ -5630,9 +5645,7 @@ namespace lfs::core {
                 to_remove.push_back(node->id);
             }
         }
-        for (auto it = to_remove.rbegin(); it != to_remove.rend(); ++it) {
-            removeNodeInternal(*it, false);
-        }
+        removeNodesInternal(to_remove, false);
     }
 
     std::string Scene::duplicateNode(const std::string& name,

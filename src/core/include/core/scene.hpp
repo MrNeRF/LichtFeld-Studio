@@ -442,6 +442,9 @@ namespace lfs::core {
         [[nodiscard]] std::optional<std::string_view> cameraRemovalError(NodeId id) const;
         void removeNode(std::string name, bool keep_children = false);
         void removeNodeById(NodeId id, bool keep_children = false);
+        // Removes several subtrees in one pass over the scene. Ids that are gone, or that removeNodeById
+        // would refuse, are skipped.
+        void removeNodesById(std::span<const NodeId> ids);
         [[nodiscard]] std::vector<std::pair<Uuid, std::unique_ptr<lfs::core::SplatData>>> detachSplatModelsForRemoval(
             NodeId id,
             bool keep_children = false);
@@ -1176,7 +1179,8 @@ namespace lfs::core {
         [[nodiscard]] std::span<const NodeId> retainedModelSlotIds() const;
         void rebuildTransformCacheIfNeeded() const;
         void updateWorldTransform(const SceneNode& node) const;
-        void removeNodeInternal(NodeId id, bool keep_children);
+        void removeNodes(std::span<const NodeId> roots, bool keep_children);
+        void removeNodesInternal(std::span<const NodeId> roots, bool keep_children);
         std::unique_ptr<SplatData> swapNodeModelInternal(
             SceneNode& node, std::unique_ptr<SplatData> model, const glm::vec3& centroid);
         void validateConsolidatedSelectionTopology() const;

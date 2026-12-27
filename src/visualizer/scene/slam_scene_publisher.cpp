@@ -3361,17 +3361,17 @@ namespace lfs::vis {
                     wave_active_until_sec_ = 0.0;
                     wave_needs_settle_pass_ = false;
                     wave_needs_settle_on_show_ = false;
-                    for (const auto& [cid, cuuid] : camera_nodes_) {
-                        (void)cid;
-                        if (const auto* cn = scene->getNodeByUuid(cuuid))
-                            scene->removeNodeById(cn->id);
+                    std::vector<core::NodeId> stale_cameras;
+                    stale_cameras.reserve(camera_nodes_.size() + proposed_camera_nodes_.size());
+                    for (const auto* nodes : {&camera_nodes_, &proposed_camera_nodes_}) {
+                        for (const auto& [cid, cuuid] : *nodes) {
+                            (void)cid;
+                            if (const auto* cn = scene->getNodeByUuid(cuuid))
+                                stale_cameras.push_back(cn->id);
+                        }
                     }
+                    scene->removeNodesById(stale_cameras);
                     camera_nodes_.clear();
-                    for (const auto& [cid, cuuid] : proposed_camera_nodes_) {
-                        (void)cid;
-                        if (const auto* cn = scene->getNodeByUuid(cuuid))
-                            scene->removeNodeById(cn->id);
-                    }
                     proposed_camera_nodes_.clear();
                     proposed_camera_clip_indices_.clear();
                     proposed_cameras_snapshot_rev_ = UINT64_MAX;
@@ -4896,10 +4896,11 @@ namespace lfs::vis {
                         if (!is_live(pose.id))
                             valid_ids.insert(pose.id);
                     }
+                    std::vector<core::NodeId> stale_cameras;
                     for (auto it = proposed_camera_nodes_.begin(); it != proposed_camera_nodes_.end();) {
                         if (!valid_ids.contains(it->first)) {
                             if (const auto* stale = scene->getNodeByUuid(it->second)) {
-                                scene->removeNodeById(stale->id);
+                                stale_cameras.push_back(stale->id);
                                 geometry_changed = true;
                             }
                             proposed_camera_clip_indices_.erase(it->first);
@@ -4908,6 +4909,7 @@ namespace lfs::vis {
                             ++it;
                         }
                     }
+                    scene->removeNodesById(stale_cameras);
                     proposed_cameras_all_materialized_ = false;
                 }
 
