@@ -5,6 +5,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/number_format.hpp"
 #include "gui/film_strip_renderer.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
 #include "gui/rmlui/rml_input_utils.hpp"
@@ -1252,7 +1253,9 @@ namespace lfs::vis {
         auto* el = event.GetCurrentElement();
         if (!el)
             return;
-        const auto text = el->GetAttribute<Rml::String>("value", "");
+        const auto text = lfs::core::normalize_decimal_text(
+            el->GetAttribute<Rml::String>("value", ""),
+            lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
         char* end = nullptr;
         const float value = std::strtof(text.c_str(), &end);
         auto clip = *panel->controller_.timeline().revealClip();
@@ -1314,7 +1317,9 @@ namespace lfs::vis {
             return;
 
         if (commit && el_duration_input_) {
-            const auto text = el_duration_input_->GetAttribute<Rml::String>("value", "");
+            const auto text = lfs::core::normalize_decimal_text(
+                el_duration_input_->GetAttribute<Rml::String>("value", ""),
+                lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
             char* end = nullptr;
             const float parsed = std::strtof(text.c_str(), &end);
             if (end != text.c_str())

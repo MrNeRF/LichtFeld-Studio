@@ -12,6 +12,7 @@ import lichtfeld as lf
 from . import rml_widgets
 from .scrub_fields import ScrubFieldController, ScrubFieldSpec
 from .default_reset import LabelDefaultReset, values_match
+from .localization import normalize_decimal_text, normalize_integer_text
 from .types import Panel
 from .panels import panel_class
 from .ui import RuntimeState, native_value as _native_store_value
@@ -279,7 +280,8 @@ class ExportPanel(Panel):
         }
         cast, low, high = bounds[field]
         try:
-            self._ssog_settings[field] = cast(max(low, min(high, float(value))))
+            normalize = normalize_integer_text if cast is int else normalize_decimal_text
+            self._ssog_settings[field] = cast(max(low, min(high, float(normalize(value)))))
         except (ValueError, TypeError, OverflowError):
             return
         self._dirty_model(field)
@@ -607,7 +609,7 @@ class ExportPanel(Panel):
             if not self._show_temporal_setting(field) or not text.strip():
                 continue
             try:
-                value = float(text)
+                value = float(normalize_decimal_text(text))
             except ValueError:
                 return None
             if not math.isfinite(value):

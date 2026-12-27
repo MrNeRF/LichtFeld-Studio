@@ -6,6 +6,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/number_format.hpp"
 #include "gui/gui_focus_state.hpp"
 #include "gui/panel_input_utils.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
@@ -464,7 +465,9 @@ namespace lfs::vis::gui {
         if (!time_edit_active_ || !el_time_input_)
             return;
 
-        const Rml::String val = el_time_input_->GetAttribute<Rml::String>("value", "");
+        const Rml::String val = lfs::core::normalize_decimal_text(
+            el_time_input_->GetAttribute<Rml::String>("value", ""),
+            lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
         const float new_time = std::strtof(val.c_str(), nullptr);
         if (new_time > 0.0f && time_edit_index_ > 0)
             pending_time_edit_ = EditResult{time_edit_index_, new_time};
@@ -480,7 +483,9 @@ namespace lfs::vis::gui {
         if (!focal_edit_active_ || !el_focal_input_)
             return;
 
-        const Rml::String val = el_focal_input_->GetAttribute<Rml::String>("value", "");
+        const Rml::String val = lfs::core::normalize_decimal_text(
+            el_focal_input_->GetAttribute<Rml::String>("value", ""),
+            lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
         const float new_focal = std::strtof(val.c_str(), nullptr);
         if (new_focal > 0.0f)
             pending_focal_edit_ = EditResult{focal_edit_index_, new_focal};

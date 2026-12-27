@@ -976,6 +976,23 @@ def test_temporal_export_requires_valid_explicit_precision_settings(export_panel
     assert "output_fps" not in calls[0]
 
 
+def test_export_settings_accept_a_decimal_comma_in_turkish(export_panel_module):
+    module, state = export_panel_module
+    state.language[0] = "tr"
+    panel = module.ExportPanel()
+    panel._set_ssog_setting("lod_ratio", "0,4")
+    panel._set_ssog_setting("chunk_extent", "12,5")
+    panel._set_ssog_setting("chunk_count_k", "2.048")
+    assert panel._ssog_settings["lod_ratio"] == 0.4
+    assert panel._ssog_settings["chunk_extent"] == 12.5
+    assert panel._ssog_settings["chunk_count_k"] == 2048
+
+    panel._format = module.ExportFormat.ASOG
+    panel._show_temporal_setting = lambda field: field == "opacity_tolerance"
+    panel._set_temporal_setting("opacity_tolerance", "0,05")
+    assert panel._temporal_options() == {"opacity_tolerance": 0.05}
+
+
 def test_temporal_asog_export_uses_recorded_frame_rate_when_available(export_panel_module):
     module, state = export_panel_module
     panel = module.ExportPanel()

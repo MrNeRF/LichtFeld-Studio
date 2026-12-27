@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/scene.hpp"
 #include "gui/rmlui/elements/viewport_select.hpp"
@@ -396,6 +397,32 @@ namespace lfs::vis {
         EXPECT_EQ(select->GetNumOptions(), 2);
         EXPECT_EQ(select->GetValue(), shader_b->to_string());
         EXPECT_EQ(reveal_commits, 1);
+    }
+
+    TEST_P(SequencerKeyframeGestureTest, RevealTimesAcceptADecimalCommaInTurkish) {
+        auto& locale = lfs::event::LocalizationManager::getInstance();
+        ASSERT_TRUE(locale.initialize(std::string(PROJECT_ROOT_PATH) + "/src/visualizer/gui/resources/locales"));
+        const std::string previous = locale.getCurrentLanguage();
+        const sequencer::RevealClip initial_clip{0.0f, 3.0f, 0.1f, sequencer::RevealEffect::Magic, std::nullopt};
+        ASSERT_TRUE(controller_.setRevealClip(initial_clip, false, false).has_value());
+
+        RevealSelectTestEnv env(controller_, revealListener(), scale_);
+        ASSERT_NE(env.document, nullptr);
+        const auto bound_doc = bindPanelDocument(env.document);
+        input(x(1.5f), true, true);
+        input(x(1.5f), false, false);
+        env.context->Update();
+
+        const auto type_end = [&](const char* text) {
+            auto* field = env.document->GetElementById("reveal-end");
+            field->SetAttribute("value", text);
+            field->DispatchEvent(Rml::EventId::Blur, {});
+            return controller_.timeline().revealClip()->end;
+        };
+        ASSERT_TRUE(locale.setLanguage("tr"));
+        EXPECT_FLOAT_EQ(type_end("2,5"), 2.5f);
+        EXPECT_FLOAT_EQ(type_end("2.25"), 2.25f);
+        EXPECT_TRUE(locale.setLanguage(previous.empty() ? "en" : previous));
     }
 
     INSTANTIATE_TEST_SUITE_P(Scale, SequencerKeyframeGestureTest, testing::Values(1.f, 2.f));

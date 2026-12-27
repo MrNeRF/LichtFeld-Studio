@@ -4,6 +4,7 @@
 
 import lichtfeld as lf
 
+from .localization import search_key
 from .rml_widgets import request_model_update
 
 
@@ -250,7 +251,7 @@ class KeymapBindingsSection:
 
     @staticmethod
     def _filter_rows(rows, query):
-        terms = query.casefold().split()
+        terms = search_key(query).split()
         if not terms:
             return rows
         result, heading, emitted = [], None, False
@@ -258,8 +259,8 @@ class KeymapBindingsSection:
             if row["is_section"]:
                 heading, emitted = row, False
                 continue
-            text = " ".join((heading["section_title"] if heading else "",
-                             row.get("action_name", ""), row.get("desc_text", ""))).casefold()
+            text = search_key(" ".join((heading["section_title"] if heading else "",
+                                        row.get("action_name", ""), row.get("desc_text", ""))))
             if all(term in text for term in terms):
                 if heading is not None and not emitted:
                     result.append(heading)

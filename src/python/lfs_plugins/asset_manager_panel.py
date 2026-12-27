@@ -63,7 +63,7 @@ from .asset_watch import (
     scan_asset_folder,
     verify_catalog_projects,
 )
-from .localization import localized_count
+from .localization import localized_count, search_key
 from .rml_keys import KI_A, KI_DELETE, KI_DOWN, KI_ESCAPE, KI_LEFT, KI_RETURN, KI_RIGHT, KI_SPACE, KI_UP
 from .types import Panel
 from .panels import panel_class
@@ -1878,7 +1878,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
     def _asset_matches_query(self, asset: Dict[str, Any], query: str) -> bool:
         if not query:
             return True
-        haystack = " ".join(
+        haystack = search_key(" ".join(
             str(value)
             for value in (
                 asset.get("name"),
@@ -1889,7 +1889,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
                 self._folder_name(asset.get("folder_id")),
                 "licht project",
             )
-        ).casefold()
+        ))
         return query in haystack
 
     def _asset_matches_filter(self, asset: Dict[str, Any]) -> bool:
@@ -2210,7 +2210,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
     def _filtered_assets(self, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
         folder_id = self._selected_folder_id if folder_id is None else folder_id
-        query = self._search_query.strip().casefold()
+        query = search_key(self._search_query.strip())
         cacheable = (folder_id == SCOPE_ALL or folder_id in self._asset_index_folders()) and self._sort_mode != "opened"
         epoch = (self._catalog_snapshot_epoch if self._library_service is not None
                  else self._catalog_epoch())
@@ -2342,7 +2342,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
     def get_folder_list(self) -> List[Dict[str, Any]]:
         counts: Dict[str, int] = {}
-        query = self._search_query.strip().casefold()
+        query = search_key(self._search_query.strip())
         matching_assets = [
             asset
             for asset in self._asset_index_assets().values()
@@ -2370,7 +2370,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         return rows
 
     def get_all_assets_count(self) -> int:
-        query = self._search_query.strip().casefold()
+        query = search_key(self._search_query.strip())
         if not query:
             if self._catalog_snapshot is not None or self._catalog_preview is not None:
                 local_count = len(self._asset_index_assets())
@@ -2384,7 +2384,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         )
 
     def get_local_assets_count(self) -> int:
-        query = self._search_query.strip().casefold()
+        query = search_key(self._search_query.strip())
         if not query:
             if self._catalog_snapshot is not None or self._catalog_preview is not None:
                 return len(self._asset_index_assets())

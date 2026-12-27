@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import lichtfeld as lf
+from .localization import normalize_decimal_text, search_key
 
 
 @dataclass(frozen=True)
@@ -484,13 +485,14 @@ def format_number(value, *, is_int=False, precision=None):
 
 
 def parse_number(value, dtype):
-    """Validate and normalize numeric text without changing comma rules."""
+    """Validate and normalize numeric text; a comma groups digits unless the UI language uses it for decimals."""
     text = str(value).strip()
     if dtype == int:
         if not _INT_INPUT_RE.fullmatch(text):
             raise ValueError(f"invalid integer input: {value!r}")
         return text.replace(",", "")
 
+    text = normalize_decimal_text(text)
     if not _FLOAT_INPUT_RE.fullmatch(text):
         raise ValueError(f"invalid numeric input: {value!r}")
     return text.replace(",", "")
@@ -598,12 +600,10 @@ def resolve_runs(group_info):
 
 
 def row_matches_query(prop_id, localized_label, query):
-    normalized = str(query or "").strip().casefold()
+    normalized = search_key(str(query or "").strip())
     if not normalized:
         return True
-    return normalized in str(prop_id).casefold() or normalized in str(
-        localized_label
-    ).casefold()
+    return normalized in search_key(prop_id) or normalized in search_key(localized_label)
 
 
 def _localized(key, fallback):

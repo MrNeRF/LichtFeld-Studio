@@ -20,3 +20,14 @@ TEST(NumberFormatTest, GroupsDigitsInThrees) {
     EXPECT_EQ(format_count(-1000), "-1,000");
     EXPECT_EQ(format_count(std::numeric_limits<std::int64_t>::min()), "-9,223,372,036,854,775,808");
 }
+
+TEST(NumberFormatTest, ReadsDecimalCommaByLanguage) {
+    using lfs::core::normalize_decimal_text;
+    EXPECT_EQ(normalize_decimal_text("0,5", "tr"), "0.5");
+    EXPECT_EQ(normalize_decimal_text("-2,75", "de"), "-2.75");
+    EXPECT_EQ(normalize_decimal_text("0.5", "tr"), "0.5");
+    EXPECT_EQ(normalize_decimal_text("1.234,5", "tr"), "1.234,5");
+    EXPECT_EQ(normalize_decimal_text("1,234,567", "tr"), "1,234,567");
+    EXPECT_EQ(normalize_decimal_text("0,5", "en"), "0,5");
+    EXPECT_EQ(normalize_decimal_text("0,5", "ja"), "0,5");
+}

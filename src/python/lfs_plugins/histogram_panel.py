@@ -20,6 +20,7 @@ from .types import Panel
 from .panels import panel_class
 from .scrub_fields import ScrubFieldController, ScrubFieldSpec
 from .default_reset import LabelDefaultReset, values_match
+from .localization import normalize_decimal_text
 from .ui import RuntimeState
 
 __lfs_panel_classes__ = ["HistogramPanel"]
@@ -1066,7 +1067,7 @@ class HistogramPanel(Panel):
 
     @staticmethod
     def _parse_range_input(value) -> float | None:
-        text = str(value).strip()
+        text = normalize_decimal_text(value)
         if not text:
             return None
         try:

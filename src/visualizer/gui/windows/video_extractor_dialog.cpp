@@ -359,7 +359,8 @@ namespace lfs::gui {
         [[nodiscard]] float readFloatValue(const Rml::Element* const el, const float fallback) {
             if (!el)
                 return fallback;
-            const std::string value = controlValue(el);
+            const std::string value = lfs::core::normalize_decimal_text(
+                controlValue(el), lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
             char* end = nullptr;
             const float parsed = std::strtof(value.c_str(), &end);
             return end && end != value.c_str() && std::isfinite(parsed) ? parsed : fallback;

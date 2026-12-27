@@ -5,6 +5,7 @@
 #include "rml_im_mode_layout.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
+#include "core/number_format.hpp"
 #include "core/path_utils.hpp"
 #include "py_error.hpp"
 #include "py_ui.hpp"
@@ -1424,7 +1425,9 @@ namespace lfs::python {
         if (slot.events->changed) {
             slot.events->changed = false;
             try {
-                float parsed = std::stof(slot.events->string_value);
+                float parsed = std::stof(lfs::core::normalize_decimal_text(
+                    slot.events->string_value,
+                    lfs::event::LocalizationManager::getInstance().getCurrentLanguage()));
                 return {true, parsed};
             } catch (const std::exception&) {
                 // LFS-CENSUS-OK(empty-catch): pure C++ std::stof parse of widget text (no

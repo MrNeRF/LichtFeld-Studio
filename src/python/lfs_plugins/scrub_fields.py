@@ -9,6 +9,7 @@ import math
 from typing import Callable
 
 from . import rml_widgets as w
+from .localization import normalize_decimal_text, normalize_integer_text
 from .rml_keys import KI_ESCAPE, KI_RETURN, KI_SPACE, KI_TAB
 
 
@@ -420,14 +421,9 @@ class ScrubFieldController:
         if not text:
             return
 
-        if text.count(",") == 1 and "." not in text:
-            try:
-                import lichtfeld as lf
-                language = lf.ui.get_current_language()
-            except (ImportError, AttributeError):
-                language = "en"
-            if language in {"de", "es", "fr", "it", "nl", "pl", "tr"}:
-                text = text.replace(",", ".")
+        if state.spec.data_type is int:
+            text = normalize_integer_text(text)
+        text = normalize_decimal_text(text)
 
         try:
             parsed = float(text)
