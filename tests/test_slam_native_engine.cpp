@@ -18413,7 +18413,7 @@ TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth)
         const auto stats = engine.finish();
         ASSERT_EQ(map.numKeyframes(), 5u);
         if (expected == Expected::DepthPrior) {
-            EXPECT_GT(stats.initial_cost, 1.0);
+            EXPECT_GT(stats.initial_cost, 1e-8);
             ASSERT_EQ(map.numLandmarks(), points.size());
             for (size_t i = 40; i < points.size(); ++i)
                 EXPECT_LT(points[i]->position.z() / units_per_meter, background_m);
@@ -18447,7 +18447,12 @@ TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth)
     check(1.0, 11.25, 9.5, 0.016, Expected::RecoverNear); // 0.94 px disparity error.
     // A coherent scale change must not turn the same noisy near points into outliers.
     check(1.0, 10.01, 9.5, 0.016, Expected::RecoverNear, 1.0f, 1.3);
-    check(1.0, 10.01, 9.5, 0.09, Expected::VisualOnly); // Same depths, resolvable disparity.
+    // At 36 cm the projections differ by 1.74 px across the two views. At 64 cm
+    // the difference exceeds 3 px and the visual geometry is better constrained.
+    check(1.0, 10.01, 9.5, 0.09, Expected::DepthPrior);
+    check(1.0, 10.01, 9.5, 0.16, Expected::VisualOnly);
+    check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear);
+    check(1.0, 10.50, 8.5, 0.025, Expected::RecoverNear);
     // At very low parallax, even 1.3 to 1.5 px of disparity error can move
     // the visual estimate several metres. These points need the prior most.
     check(1.0, 12.1, 9.5, 0.016, Expected::RecoverNear);

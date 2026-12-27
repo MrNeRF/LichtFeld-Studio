@@ -15650,12 +15650,12 @@ namespace lfs::slam::engine {
                             const auto lm = map_.getLandmark(ba_points[size_t(e.point_idx)].lm_id);
                             if (!lm)
                                 return false;
-                            // A disparity error can put a nearby point beyond the cutoff. If the
-                            // visual depth is too uncertain to triangulate, it cannot veto the prior.
+                            // Unreliable triangulation cannot veto the prior. Otherwise allow for
+                            // pixel error at both ends of the disparity before rejecting it.
                             const double angular_sigma = 1.0 / (std::sqrt(e.inv_var) * std::max(100.0, camera_.focal(e.sensor)));
                             const double uncertainty = relativeDepthUncertainty(angular_sigma, lm->max_parallax_deg * kDegToRad);
                             return uncertainty <= kMaxRelativeDepthUncertainty &&
-                                   z * (1.0 - uncertainty) > e.depth_prior * std::max(kf->map_units_per_meter, s_global);
+                                   z * (1.0 - 2.0 * uncertainty) > e.depth_prior * std::max(kf->map_units_per_meter, s_global);
                         };
                         for (auto& e : ba_edges) {
                             if (e.depth_prior > 0.20 && !is_distant(e)) {
