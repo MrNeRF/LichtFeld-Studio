@@ -35,7 +35,7 @@ namespace lfs::vis::op {
         [[nodiscard]] const OperatorDescriptor& descriptor() const override { return DESCRIPTOR; }
         [[nodiscard]] bool poll(const OperatorContext& ctx, const OperatorProperties* props = nullptr) const override;
 
-        // Starts without a point when the "auto_level" property is set.
+        // Starts without a point when the "auto_level" property is set, and only if it finds a level.
         OperatorResult invoke(OperatorContext& ctx, OperatorProperties& props) override;
 
         // The floor found from the scene itself instead of three picked points.
@@ -75,6 +75,8 @@ namespace lfs::vis::op {
         bool pick_orthographic_ = false;
         // Finds the floor and previews it. While it is previewed, goes on to the next direction.
         void autoLevelOrNext(OperatorContext& ctx);
+        // Drops a level that was found for another selection, or for one that has moved since.
+        void dropStaleAutoLevel(OperatorContext& ctx);
         void pointsWillChange() override { auto_level_.reset(); }
         void pointsCleared() override;
         void restorePreview(OperatorContext& ctx);
@@ -88,6 +90,9 @@ namespace lfs::vis::op {
         void handleToolUiAction(OperatorContext& ctx, PointPickState::UiAction action) override;
         OperatorResult handleToolAction(OperatorContext& ctx, input::Action action) override;
     };
+
+    // Whether the selection holds splats, points or photos, which Auto level needs. Meshes alone do not count.
+    [[nodiscard]] LFS_VIS_API bool canAutoLevel(const OperatorContext& ctx);
 
     void registerAlignOperators();
     void unregisterAlignOperators();
@@ -110,11 +115,11 @@ namespace lfs::vis::op {
                                                                   const glm::vec3& p0,
                                                                   const glm::vec3& p1);
 
-    // Rotation that turns a unit direction onto +Y by the shortest way.
+    // Rotation that turns a direction onto +Y by the shortest way. Identity for a zero or non-finite one.
     [[nodiscard]] LFS_VIS_API glm::mat4 rotationToWorldUp(const glm::vec3& up);
 
     // Levels a scene around its center. With a floor height, measured along -down, the floor lands on y = 0;
-    // without one the center stays where it is.
+    // without one the center stays where it is. Identity for input that is not finite or has no direction.
     [[nodiscard]] LFS_VIS_API glm::mat4 computeLevelTransform(const glm::vec3& down, const glm::vec3& center,
                                                               std::optional<float> floor_height);
 

@@ -29,4 +29,5 @@ Photos taken with a phone are often stored lying on their side, with a rotation 
 
 - Without cameras, as for a model that was opened on its own, the floor and the ceiling look alike. The right direction is among the six that the button steps through.
 - A sloping street is leveled as if it were flat.
+- Photos that all look steeply down from one side, about 55 degrees or more, can make the first direction wrong. Another one of the six is right then.
 - A capture of a single bare wall does not fix the tilt toward or away from the wall. Pick three points on the floor with the **Align** tool instead.

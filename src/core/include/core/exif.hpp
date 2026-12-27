@@ -23,6 +23,10 @@ namespace lfs::core {
     /// Tags of this file alone.
     [[nodiscard]] LFS_CORE_API PhotoExif read_photo_exif(const std::filesystem::path& image);
 
+    /// Exif orientation of many images, read in parallel; results follow the input order.
+    [[nodiscard]] LFS_CORE_API std::vector<std::optional<int>>
+    photo_orientations(std::span<const std::filesystem::path> images);
+
     /// Exposure and local capture time from the photograph or its full-resolution copy.
     [[nodiscard]] LFS_CORE_API PhotoExif photo_exif_for_training_image(
         const std::filesystem::path& image, const std::filesystem::path& dataset_root,

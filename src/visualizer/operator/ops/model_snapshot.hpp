@@ -19,6 +19,10 @@ namespace lfs::vis::op {
     // Copies an even share of the splats to the CPU, in the frame of the model.
     [[nodiscard]] std::vector<geometry::RegistrationSplat> snapshotSplats(const core::SplatData& model);
 
+    // Centers of an even share of the splats that are not deleted and more opaque than the limit, in the
+    // frame of the model. Copies nothing else.
+    [[nodiscard]] std::vector<glm::vec3> snapshotCenters(const core::SplatData& model, float min_opacity);
+
     // Keeps a trainer from writing its model for as long as this lives. The render lock holds the topology,
     // the access lock the values, and the read bracket orders GPU copies after the last optimizer step.
     class ModelReadGuard {

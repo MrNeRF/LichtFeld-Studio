@@ -2602,7 +2602,7 @@ def auto_level() -> None:
     """
 
 def can_auto_level() -> bool:
-    """Whether the selection can be leveled"""
+    """Whether the selection holds splats, points or photos to level by"""
 
 def get_auto_level_active() -> bool:
     """Whether the align tool holds a level found by auto_level"""

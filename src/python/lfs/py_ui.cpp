@@ -147,10 +147,9 @@ namespace lfs::python {
                 controller->focusViewportKeyboard();
         }
 
-        bool alignAutoLevelActive() {
-            const auto picker = std::dynamic_pointer_cast<const vis::op::AlignPickPointOperator>(
-                vis::op::operators().activeCppModal(vis::op::BuiltinOp::AlignPickPoint));
-            return picker && picker->autoLevel();
+        bool selectionCanAutoLevel() {
+            auto* const scene = vis::services().sceneOrNull();
+            return scene && vis::op::canAutoLevel(vis::op::OperatorContext(*scene));
         }
 
     } // namespace
@@ -194,6 +193,16 @@ namespace lfs::python {
                     return viewer->postWork(std::move(work));
                 },
                 std::forward<F>(fn), [] {});
+        }
+
+        // The registry lends the operator out while it handles an event, so only the viewer thread sees it reliably.
+        bool alignAutoLevelActive() {
+            return invoke_on_viewer([] {
+                const auto picker = std::dynamic_pointer_cast<const vis::op::AlignPickPointOperator>(
+                    vis::op::operators().activeCppModal(vis::op::BuiltinOp::AlignPickPoint));
+                return picker && picker->autoLevel().has_value();
+            },
+                                    false);
         }
 
         std::optional<vis::op::OperatorResult> dispatchModelAlignmentUiAction(vis::PointPickState::UiAction action) {
@@ -5099,15 +5108,21 @@ namespace lfs::python {
         m.def(
             "auto_level", [] { invoke_on_viewer([] {
                                    returnKeysToViewport();
+                                   // Checked first: starting over would drop points that were picked on a mesh.
+                                   if (!alignAutoLevelActive() && !selectionCanAutoLevel())
+                                       return;
                                    if (dispatchPointPickUiAction(vis::op::BuiltinOp::AlignPickPoint, vis::services().alignPointPick(),
                                                                  vis::PointPickState::UiAction::AutoLevel))
                                        return;
+                                   // Another tool must restore what it previews before this one starts.
+                                   if (vis::op::operators().hasModalOperator())
+                                       vis::op::operators().cancelModalOperator();
                                    vis::op::OperatorProperties props;
                                    props.set("auto_level", true);
                                    (void)vis::op::operators().invoke(vis::op::BuiltinOp::AlignPickPoint, &props);
                                }); },
             "Find the floor of the selection and preview it leveled. While that preview is open, try the next direction");
-        m.def("can_auto_level", [] { return vis::op::operators().poll(vis::op::BuiltinOp::AlignPickPoint); }, "Whether the selection can be leveled");
+        m.def("can_auto_level", [] { return invoke_on_viewer([] { return selectionCanAutoLevel(); }, false); }, "Whether the selection holds splats, points or photos to level by");
         m.def("get_auto_level_active", [] { return alignAutoLevelActive(); }, "Whether the align tool holds a level found by auto_level");
 
         m.def("get_align_preview", [] { return lfs::vis::services().getAlignPreviewEnabled(); }, "Whether the alignment result is being previewed");

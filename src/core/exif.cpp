@@ -471,6 +471,15 @@ namespace lfs::core {
         return parse_jpeg(buffer);
     }
 
+    std::vector<std::optional<int>> photo_orientations(const std::span<const std::filesystem::path> images) {
+        std::vector<std::optional<int>> orientations(images.size());
+        const auto count = static_cast<std::ptrdiff_t>(images.size());
+#pragma omp parallel for schedule(dynamic, 4)
+        for (std::ptrdiff_t i = 0; i < count; ++i)
+            orientations[static_cast<size_t>(i)] = read_photo_exif(images[static_cast<size_t>(i)]).orientation;
+        return orientations;
+    }
+
     std::optional<double> exif_exposure_ev(const std::filesystem::path& image) {
         return read_photo_exif(image).exposure_ev;
     }

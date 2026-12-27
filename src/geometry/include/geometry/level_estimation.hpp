@@ -34,13 +34,23 @@ namespace lfs::geometry {
         LevelConfidence confidence = LevelConfidence::Uncertain;
     };
 
+    // A small flat piece of surface.
+    struct LevelPatch {
+        glm::dvec3 center;
+        glm::dvec3 normal; // Unit length, either side.
+    };
+
+    // Spread evenly over space, so that a richly textured wall does not outweigh a plain floor. This is the
+    // slow part: find the patches once and pass them to both functions below. Empty for too few points.
+    [[nodiscard]] std::vector<LevelPatch> findFlatPatches(std::span<const glm::vec3> points);
+
     // Finds which way is down from flat surfaces (floors, ceilings and walls) and from how the photos
-    // were held. Returns nothing for too few points.
-    [[nodiscard]] std::optional<LevelEstimate> estimateLevel(std::span<const glm::vec3> points,
+    // were held. Returns nothing without enough of either.
+    [[nodiscard]] std::optional<LevelEstimate> estimateLevel(std::span<const LevelPatch> patches,
                                                              std::span<const LevelView> views);
 
     // Height of the floor along -down: the lowest clear level surface below the photos.
-    [[nodiscard]] std::optional<float> estimateFloorHeight(std::span<const glm::vec3> points,
+    [[nodiscard]] std::optional<float> estimateFloorHeight(std::span<const LevelPatch> patches,
                                                            std::span<const LevelView> views,
                                                            const glm::vec3& down);
 
