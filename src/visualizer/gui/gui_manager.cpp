@@ -7155,7 +7155,6 @@ namespace lfs::vis::gui {
         if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr)
             saveWindowState(window_manager->persistentWindowState());
 
-
         setActiveNativeThumbnailerController(nullptr);
         if (native_thumbnailer_)
             native_thumbnailer_->shutdown();
