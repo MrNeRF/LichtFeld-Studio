@@ -18921,6 +18921,63 @@ TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {
     EXPECT_NEAR(tel_v1->imu[50].accel_mps2[2], -9.80665, 1e-3);
     ASSERT_EQ(tel_v1->gps.size(), 10u);
 
+    // OQ101 alternating-drop regression: when every second 20 ms packet is missing (40 ms spans),
+    // the attitude fallback must honor the clip header's nominal 1000 Hz rate, avoid stretching
+    // within-batch dt to 2 ms, and avoid finite-differencing across dropped-packet gaps.
+    std::vector<std::string> oq101_alt_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_alt_pkts;
+    for (int f = 0; f < 20; f += 2) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_alt_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_alt_raw.size(); ++i)
+        oq101_alt_pkts.push_back({double(i * 2) * 0.02, oq101_alt_raw[i]});
+    const auto tel_v1_alt = osmo::parse_telemetry_packets(oq101_alt_pkts, 3);
+    ASSERT_TRUE(tel_v1_alt.has_value());
+    EXPECT_TRUE(tel_v1_alt->has_attitude_imu);
+    EXPECT_NEAR(tel_v1_alt->imu_rate_hz, 1000.0, 1.0);
+    EXPECT_EQ(tel_v1_alt->imu.size(), 190u); // 10 packets x 19 within-batch diffs, 0 cross-gap diffs
+    for (const auto& s : tel_v1_alt->imu) {
+        EXPECT_NEAR(s.gyro_radps[2], kOmegaZ, 0.02);
+    }
+
     // 2. Synthetic Osmo 360 II (dvtm_OQ102.proto): dewarp in stream.5, p!=0 & tangent_coeff==0, raw 1000 Hz frame.3.5 IMU.
     std::vector<std::string> oq102_raw;
     std::vector<osmo::OsmoTelemetryPacket> oq102_pkts;
@@ -19005,9 +19062,62 @@ TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {
     const auto tel_v2 = osmo::parse_telemetry_packets(oq102_pkts, 3);
     ASSERT_TRUE(tel_v2.has_value());
     EXPECT_TRUE(tel_v2->has_raw_imu);
-    ASSERT_GE(tel_v2->imu.size(), 190u);
+    ASSERT_EQ(tel_v2->imu.size(), 198u);
+    // Forward batch timestamping: frame.3.5.1 is sample 0 of each 33 ms batch (not end of batch).
+    EXPECT_NEAR(tel_v2->imu.front().time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[1].time_s, 0.001, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2->imu.back().time_s, 5.0 * 0.033 + 0.032, 1e-5);
     EXPECT_NEAR(tel_v2->imu[50].gyro_radps[0], 0.10, 1e-4);
     EXPECT_NEAR(tel_v2->imu[50].accel_mps2[2], -9.80665, 1e-3);
+
+    // Dropped batch gap preservation: removing packet 2 (66 ms gap) must keep nominal 1 ms sample dt
+    // in packet 1 instead of stretching its 33 samples across 66 ms.
+    std::vector<osmo::OsmoTelemetryPacket> gapped_pkts;
+    for (size_t i = 0; i < oq102_pkts.size(); ++i) {
+        if (i != 2)
+            gapped_pkts.push_back(oq102_pkts[i]);
+    }
+    const auto tel_v2_gapped = osmo::parse_telemetry_packets(gapped_pkts, 3);
+    ASSERT_TRUE(tel_v2_gapped.has_value());
+    ASSERT_EQ(tel_v2_gapped->imu.size(), 165u);
+    EXPECT_NEAR(tel_v2_gapped->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2_gapped->imu[65].time_s, 0.033 + 0.032, 1e-5); // preserves 33 ms gap before 0.099
+    // Repeated dropped batches (100% of inter-batch spans are 66 ms = 2 ms/sample)
+    // must still honor the clip header's nominal 1000 Hz imu_sampling_rate_hz and preserve gaps.
+    std::string pkt6;
+    {
+        std::string fh, raw_imu, sensor, frame;
+        appendVarintField(fh, 1, 7u);
+        appendVarintField(fh, 2, 2'000'000ULL + 6ULL * 33'000ULL);
+        appendVarintField(raw_imu, 1, 2'000'000ULL + 6ULL * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt6, 3, frame);
+    }
+    const std::vector<osmo::OsmoTelemetryPacket> repeated_gap_pkts = {
+        oq102_pkts[0],
+        oq102_pkts[2],
+        oq102_pkts[4],
+        {6.0 * 0.033, pkt6}};
+    const auto tel_v2_rep = osmo::parse_telemetry_packets(repeated_gap_pkts, 3);
+    ASSERT_TRUE(tel_v2_rep.has_value());
+    ASSERT_EQ(tel_v2_rep->imu.size(), 132u);
+    EXPECT_NEAR(tel_v2_rep->imu[0].time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[32].time_s, 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[33].time_s, 0.066, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[65].time_s, 0.066 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[66].time_s, 0.132, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[98].time_s, 0.132 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[99].time_s, 0.198, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[131].time_s, 0.198 + 0.032, 1e-5);
 
     // 3. CaptureMotion builds calibrated IMU (with exact master vs slave R_cam0_imu) and shared-origin GPS.
     RecordingMetadata meta_v1;

@@ -345,7 +345,7 @@ namespace lfs::slam::osmo {
         };
 
         struct RawImuBatch {
-            double end_time_s = 0.0;
+            double first_time_s = 0.0;
             std::vector<RawImuPoint> samples;
         };
 
@@ -432,6 +432,7 @@ namespace lfs::slam::osmo {
             std::string schema;
             std::string product;
             int metadata_stream_index = -1;
+            unsigned nominal_imu_rate_hz = 0;
             bool has_clock_anchor = false;
             double anchor_pts_s = 0.0;
             uint64_t anchor_fts_us = 0;
@@ -468,6 +469,16 @@ namespace lfs::slam::osmo {
                     }
                     if (!is_supported_schema(schema))
                         return;
+
+                    if (nominal_imu_rate_hz == 0 && top_clip.number && top_clip.wire == 2) {
+                        const auto imu_meta =
+                            (schema == "dvtm_OQ102.proto") ? field(top_clip.bytes, 8) : field(top_clip.bytes, 10);
+                        if (imu_meta.number && imu_meta.wire == 2) {
+                            const auto hz_f = field(imu_meta.bytes, 1);
+                            if (hz_f.number && hz_f.wire == 0 && hz_f.integer >= 50 && hz_f.integer <= 5000)
+                                nominal_imu_rate_hz = static_cast<unsigned>(hz_f.integer);
+                        }
+                    }
 
                     const auto frame_field = field(bytes, 3);
                     if (!frame_field.number || frame_field.wire != 2)
@@ -525,7 +536,7 @@ namespace lfs::slam::osmo {
                                     ? resolveHardwareTimeS(ts_f.integer, frame_t_s)
                                     : frame_t_s;
                             RawImuBatch batch;
-                            batch.end_time_s = batch_t_s;
+                            batch.first_time_s = batch_t_s;
                             for (const auto& sf : fields(raw_imu_field.bytes)) {
                                 if (sf.number != 2 || sf.wire != 2)
                                     continue;
@@ -644,16 +655,32 @@ namespace lfs::slam::osmo {
                 }
 
                 // Prefer native 1000 Hz raw gyro + accel (Osmo 360 II: frame.3.5).
+                // Per DJI dvtm_library.proto, frame.3.5.1 is the hardware timestamp of sample 0
+                // (start of the buffered ~33 ms batch), so sample i lies at first_time_s + i * dt.
                 if (!raw_batches.empty()) {
-                    std::vector<double> dts;
-                    dts.reserve(raw_batches.size());
-                    for (size_t b = 1; b < raw_batches.size(); ++b) {
-                        const double span = raw_batches[b].end_time_s - raw_batches[b - 1].end_time_s;
-                        const size_t n = raw_batches[b].samples.size();
-                        if (n > 0 && span > 1e-4 && span < 0.25)
-                            dts.push_back(span / double(n));
+                    double default_dt = (nominal_imu_rate_hz >= 50 && nominal_imu_rate_hz <= 5000)
+                                            ? (1.0 / double(nominal_imu_rate_hz))
+                                            : 0.0;
+                    if (!(default_dt > 0.0)) {
+                        std::vector<double> dts;
+                        dts.reserve(raw_batches.size());
+                        for (size_t b = 0; b + 1 < raw_batches.size(); ++b) {
+                            const double span = raw_batches[b + 1].first_time_s - raw_batches[b].first_time_s;
+                            const size_t n = raw_batches[b].samples.size();
+                            if (n > 0 && span > 1e-4 && span < 0.25) {
+                                const double sample_dt = span / double(n);
+                                if (sample_dt >= 0.0002 && sample_dt <= 0.003)
+                                    dts.push_back(sample_dt);
+                            }
+                        }
+                        if (!dts.empty()) {
+                            std::sort(dts.begin(), dts.end());
+                            // Lower quartile resists upward bias even under repeated dropped batches.
+                            default_dt = dts[dts.size() / 4];
+                        } else {
+                            default_dt = 0.001;
+                        }
                     }
-                    const double default_dt = medianOf(std::move(dts), 0.001);
                     size_t total = 0;
                     for (const auto& b : raw_batches)
                         total += b.samples.size();
@@ -662,13 +689,16 @@ namespace lfs::slam::osmo {
                         const auto& batch = raw_batches[b];
                         const size_t n = batch.samples.size();
                         double dt = default_dt;
-                        if (b > 0) {
-                            const double span = batch.end_time_s - raw_batches[b - 1].end_time_s;
-                            if (span > 1e-4 && span < 0.25)
-                                dt = span / double(n);
+                        if (b + 1 < raw_batches.size()) {
+                            const double span = raw_batches[b + 1].first_time_s - batch.first_time_s;
+                            if (n > 0 && span > 1e-4 && span < 0.25) {
+                                const double sample_dt = span / double(n);
+                                if (sample_dt >= 0.75 * default_dt && sample_dt <= 1.25 * default_dt)
+                                    dt = sample_dt;
+                            }
                         }
                         for (size_t i = 0; i < n; ++i) {
-                            const double t = batch.end_time_s - double(n - 1 - i) * dt;
+                            const double t = batch.first_time_s + double(i) * dt;
                             if (!std::isfinite(t))
                                 continue;
                             if (!out.imu.empty() && t <= out.imu.back().time_s + 1e-7)
@@ -687,15 +717,28 @@ namespace lfs::slam::osmo {
                 // Fallback for Osmo 360 v1 (dvtm_oq101.proto): derive 1000 Hz body angular velocity
                 // from consecutive frame.3.2.1 attitude quaternions paired with cam.10 frame accelerometer.
                 if (out.imu.empty() && !quat_batches.empty() && frame_accels.size() >= 10) {
-                    std::vector<double> dts;
-                    dts.reserve(quat_batches.size());
-                    for (size_t b = 0; b + 1 < quat_batches.size(); ++b) {
-                        const double span = quat_batches[b + 1].start_time_s - quat_batches[b].start_time_s;
-                        const size_t n = quat_batches[b].quats.size();
-                        if (n > 0 && span > 1e-4 && span < 0.25)
-                            dts.push_back(span / double(n));
+                    double default_dt = (nominal_imu_rate_hz >= 50 && nominal_imu_rate_hz <= 5000)
+                                            ? (1.0 / double(nominal_imu_rate_hz))
+                                            : 0.0;
+                    if (!(default_dt > 0.0)) {
+                        std::vector<double> dts;
+                        dts.reserve(quat_batches.size());
+                        for (size_t b = 0; b + 1 < quat_batches.size(); ++b) {
+                            const double span = quat_batches[b + 1].start_time_s - quat_batches[b].start_time_s;
+                            const size_t n = quat_batches[b].quats.size();
+                            if (n > 0 && span > 1e-4 && span < 0.25) {
+                                const double sample_dt = span / double(n);
+                                if (sample_dt >= 0.0002 && sample_dt <= 0.003)
+                                    dts.push_back(sample_dt);
+                            }
+                        }
+                        if (!dts.empty()) {
+                            std::sort(dts.begin(), dts.end());
+                            default_dt = dts[dts.size() / 4];
+                        } else {
+                            default_dt = 0.001;
+                        }
                     }
-                    const double default_dt = medianOf(std::move(dts), 0.001);
                     const double max_acc_gap =
                         out.frame_accel_rate_hz > 1.0 ? std::clamp(2.5 / out.frame_accel_rate_hz, 0.06, 0.15) : 0.10;
 
@@ -714,8 +757,11 @@ namespace lfs::slam::osmo {
                         double dt = default_dt;
                         if (b + 1 < quat_batches.size()) {
                             const double span = quat_batches[b + 1].start_time_s - batch.start_time_s;
-                            if (span > 1e-4 && span < 0.25)
-                                dt = span / double(n);
+                            if (n > 0 && span > 1e-4 && span < 0.25) {
+                                const double sample_dt = span / double(n);
+                                if (sample_dt >= 0.75 * default_dt && sample_dt <= 1.25 * default_dt)
+                                    dt = sample_dt;
+                            }
                         }
                         for (size_t i = 0; i < n; ++i) {
                             const double t = batch.start_time_s + double(i) * dt;
@@ -727,10 +773,11 @@ namespace lfs::slam::osmo {
                         }
                     }
 
+                    const double max_diff_dt = std::min(0.05, 5.0 * default_dt);
                     out.imu.reserve(timed_quats.size());
                     for (size_t i = 1; i < timed_quats.size(); ++i) {
                         const double dt = timed_quats[i].t_s - timed_quats[i - 1].t_s;
-                        if (!(dt > 1e-5 && dt < 0.05))
+                        if (!(dt > 1e-5 && dt <= max_diff_dt))
                             continue;
                         Eigen::Quaterniond q0 = timed_quats[i - 1].q;
                         Eigen::Quaterniond q1 = timed_quats[i].q;

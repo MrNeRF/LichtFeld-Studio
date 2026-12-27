@@ -6085,9 +6085,11 @@ namespace lfs::slam::engine {
         std::vector<BaPosPrior> pos_priors;
         std::vector<BaAbsRotPrior> abs_rot_priors;
         std::vector<BaImuTripletPrior> imu_triplets;
+        uint64_t snapshot_warp_epoch = 0;
 
         {
             std::lock_guard lock(map_.mutex);
+            snapshot_warp_epoch = map_.warp_epoch;
             const auto center_kf = map_.getKeyframe(kf_id);
             if (!center_kf)
                 return;
@@ -6263,7 +6265,8 @@ namespace lfs::slam::engine {
                 std::vector<std::shared_ptr<Keyframe>> vi_chain;
                 vi_chain.reserve(local_by_time.size());
                 for (const auto& k : local_by_time) {
-                    if (k->clip_id != live_vi.clip_id || k->motion.source != live_vi.imu_src)
+                    if (k->clip_id != live_vi.clip_id || k->motion.source != live_vi.imu_src ||
+                        !isKeyframeInTrustedMetricComponentLocked(*k))
                         continue;
                     if (vi_chain.empty() || k->timestamp - vi_chain.back()->timestamp >= 0.45)
                         vi_chain.push_back(k);
@@ -6279,6 +6282,11 @@ namespace lfs::slam::engine {
                     const auto& ka = vi_chain[i];
                     const auto& kb = vi_chain[i + 1];
                     const auto& kc = vi_chain[i + 2];
+                    const uint32_t root_a = ka->spanning_root != 0 ? ka->spanning_root : ka->id;
+                    const uint32_t root_b = kb->spanning_root != 0 ? kb->spanning_root : kb->id;
+                    const uint32_t root_c = kc->spanning_root != 0 ? kc->spanning_root : kc->id;
+                    if (root_a != root_b || root_b != root_c)
+                        continue;
                     const double dt1 = kb->timestamp - ka->timestamp;
                     const double dt2 = kc->timestamp - kb->timestamp;
                     if (dt1 < 0.30 || dt2 < 0.30 || dt1 > 2.2 || dt2 > 2.2)
@@ -6297,7 +6305,8 @@ namespace lfs::slam::engine {
                     const auto pre2 = preintegrateImuInterval(
                         *live_vi.imu_src, kb->timestamp + live_vi.timeshift_s,
                         kc->timestamp + live_vi.timeshift_s, live_vi.gyro_bias, live_vi.accel_bias);
-                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25)
+                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25 ||
+                        std::abs(pre1.dt - dt1) > 1e-6 || std::abs(pre2.dt - dt2) > 1e-6)
                         continue;
                     const double aa = 1.0 / pre1.dt;
                     const double ab = -(1.0 / pre1.dt + 1.0 / pre2.dt);
@@ -6453,10 +6462,13 @@ namespace lfs::slam::engine {
         if (!stats.applied)
             return;
 
-        local_ba_runs_.fetch_add(1, std::memory_order_relaxed);
-
         // Commit optimized poses, points, and outlier pruning under lock.
+        // Discard stale local BA commits if a loop closure or global warp advanced warp_epoch
+        // while the solver ran unlocked.
         std::lock_guard lock(map_.mutex);
+        if (map_.warp_epoch != snapshot_warp_epoch)
+            return;
+        local_ba_runs_.fetch_add(1, std::memory_order_relaxed);
         for (const auto& bp : ba_poses) {
             if (bp.fixed)
                 continue;
@@ -6495,13 +6507,27 @@ namespace lfs::slam::engine {
         std::vector<BaRelRotPrior> rot_priors;
         std::vector<BaPosPrior> pos_priors;
         std::vector<BaAbsRotPrior> abs_rot_priors;
+        std::vector<BaImuTripletPrior> imu_triplets;
         GpsSim3Fit gps_fit;
         GimbalWorldFit gimbal_fit;
+        struct LiveGpsKfSnap {
+            uint32_t clip_id = 0;
+            uint32_t spanning_root = 0;
+            double timestamp = 0.0;
+            bool trusted_metric = false;
+            FrameMotion motion;
+        };
+        std::vector<LiveGpsKfSnap> kf_snaps;
+        LiveViState live_vi{};
+        size_t snapshot_kf_seq = 0;
+        uint64_t snapshot_warp_epoch = 0;
 
         {
             std::lock_guard lock(map_.mutex);
+            snapshot_warp_epoch = map_.warp_epoch;
             const size_t n_kfs = map_.numKeyframes();
             const size_t kf_seq = size_t(map_.next_kf_id);
+            snapshot_kf_seq = kf_seq;
             const size_t gps_ba_interval = std::max<size_t>(35, n_kfs / 10);
             const size_t last_check_kfs = std::max(last_live_gps_ba_kfs_, last_live_gps_ba_attempted_kfs_);
             if (n_kfs < 20 || (kf_seq >= last_check_kfs && kf_seq < last_check_kfs + gps_ba_interval))
@@ -6555,16 +6581,12 @@ namespace lfs::slam::engine {
                 }
             }
 
-            for (size_t i = 1; i < ordered_kfs.size(); ++i) {
-                const auto& ka = ordered_kfs[i - 1];
-                const auto& kb = ordered_kfs[i];
-                if (ka->clip_id != kb->clip_id || !ka->motion.rotation_enabled || !kb->motion.rotation_enabled ||
-                    kb->timestamp - ka->timestamp > 1.5)
-                    continue;
-                if (const auto interval = integrateRelativeRotation(ka->motion, kb->motion)) {
-                    const double sigma = std::max(0.004, interval->sigma_rad);
-                    rot_priors.push_back({int(i - 1), int(i), interval->current_from_previous, 1.0 / (sigma * sigma)});
-                }
+            live_vi = live_vi_state_;
+            kf_snaps.reserve(ordered_kfs.size());
+            for (const auto& k : ordered_kfs) {
+                const uint32_t root = k->spanning_root != 0 ? k->spanning_root : k->id;
+                kf_snaps.push_back({k->clip_id, root, k->timestamp,
+                                    isKeyframeInTrustedMetricComponentLocked(*k), k->motion});
             }
 
             const double eff_sigma_m = effectiveGpsSigmaM(1.5, active_gps.median_err_m, 1.5);
@@ -6606,6 +6628,102 @@ namespace lfs::slam::engine {
         if (ba_poses.size() < 10 || ba_points.size() < 50)
             return;
 
+        // Perform gyro integration and IMU preintegration outside map_.mutex so tracking never stalls.
+        for (size_t i = 1; i < kf_snaps.size(); ++i) {
+            const auto& ka = kf_snaps[i - 1];
+            const auto& kb = kf_snaps[i];
+            if (ka.clip_id != kb.clip_id || !ka.motion.rotation_enabled || !kb.motion.rotation_enabled ||
+                kb.timestamp - ka.timestamp > 1.5)
+                continue;
+            const bool use_cal = live_vi.valid && ka.clip_id == live_vi.clip_id &&
+                                 ka.motion.source == live_vi.imu_src && kb.motion.source == live_vi.imu_src;
+            const auto interval = use_cal
+                                      ? integrateRelativeRotation(ka.motion, kb.motion, live_vi.gyro_bias, 2.0,
+                                                                  live_vi.timeshift_s)
+                                      : integrateRelativeRotation(ka.motion, kb.motion);
+            if (!interval)
+                continue;
+            if (use_cal) {
+                const double cal_sig = std::clamp(live_vi.gyro_med_deg * kDegToRad * 1.8, 0.0035, 0.012);
+                const double sigma = std::hypot(cal_sig, 0.0007 * std::sqrt(interval->dt));
+                constexpr double kLiveRotMult = 12.0;
+                const Eigen::Matrix3d R_vi_delta =
+                    live_vi.R_rig_imu * live_vi.imu_src->rig_from_imu.transpose();
+                const Eigen::Matrix3d R_ji =
+                    R_vi_delta * interval->current_from_previous * R_vi_delta.transpose();
+                rot_priors.push_back({int(i - 1), int(i), R_ji,
+                                      kLiveRotMult / (sigma * sigma), 2.5 * std::sqrt(kLiveRotMult)});
+            } else {
+                const double sigma = std::max(0.004, interval->sigma_rad);
+                rot_priors.push_back({int(i - 1), int(i), interval->current_from_previous, 1.0 / (sigma * sigma)});
+            }
+        }
+        if (live_vi.valid && live_vi.imu_src && ba_edges.size() >= 1500) {
+            std::vector<size_t> vi_chain;
+            vi_chain.reserve(kf_snaps.size());
+            for (size_t i = 0; i < kf_snaps.size(); ++i) {
+                const auto& k = kf_snaps[i];
+                if (!k.trusted_metric || k.clip_id != live_vi.clip_id || k.motion.source != live_vi.imu_src)
+                    continue;
+                if (vi_chain.empty() || k.spanning_root != kf_snaps[vi_chain.back()].spanning_root ||
+                    k.timestamp - kf_snaps[vi_chain.back()].timestamp >= 0.45)
+                    vi_chain.push_back(i);
+            }
+            if (vi_chain.size() >= 3) {
+                // Preintegrate each adjacent chain leg once and reuse across consecutive triplets.
+                using LegPreint = decltype(preintegrateImuInterval(
+                    *live_vi.imu_src, 0.0, 0.0, live_vi.gyro_bias, live_vi.accel_bias));
+                std::vector<LegPreint> legs(vi_chain.size() - 1);
+                for (size_t i = 0; i + 1 < vi_chain.size(); ++i) {
+                    const auto& ka = kf_snaps[vi_chain[i]];
+                    const auto& kb = kf_snaps[vi_chain[i + 1]];
+                    const double dt = kb.timestamp - ka.timestamp;
+                    if (ka.spanning_root == kb.spanning_root && dt >= 0.30 && dt <= 2.2) {
+                        auto pre = preintegrateImuInterval(
+                            *live_vi.imu_src, ka.timestamp + live_vi.timeshift_s,
+                            kb.timestamp + live_vi.timeshift_s, live_vi.gyro_bias, live_vi.accel_bias);
+                        if (pre.valid && std::abs(pre.dt - dt) <= 1e-6)
+                            legs[i] = pre;
+                    }
+                }
+                const double gyro_ratio = std::max(1.0, live_vi.gyro_med_deg / 0.10);
+                const double imu_mult =
+                    std::clamp(double(ba_edges.size()) / 350.0, 6.0, 24.0) / (gyro_ratio * gyro_ratio);
+                const Eigen::Matrix3d& R_ri_live = live_vi.R_rig_imu;
+                for (size_t i = 0; i + 2 < vi_chain.size(); ++i) {
+                    const auto& pre1 = legs[i];
+                    const auto& pre2 = legs[i + 1];
+                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25)
+                        continue;
+                    const int ia = int(vi_chain[i]);
+                    const int ib = int(vi_chain[i + 1]);
+                    const int ic = int(vi_chain[i + 2]);
+                    if (ba_poses[ia].fixed && ba_poses[ib].fixed && ba_poses[ic].fixed)
+                        continue;
+                    const SE3& Ta = ba_poses[size_t(ia)].pose_cw;
+                    const SE3& Tb = ba_poses[size_t(ib)].pose_cw;
+                    const SE3& Tc = ba_poses[size_t(ic)].pose_cw;
+                    const double aa = 1.0 / pre1.dt;
+                    const double ab = -(1.0 / pre1.dt + 1.0 / pre2.dt);
+                    const double ac = 1.0 / pre2.dt;
+                    const Eigen::Vector3d ma = R_ri_live * (pre1.dv - pre1.dp / pre1.dt);
+                    const Eigen::Vector3d mb = R_ri_live * (pre2.dp / pre2.dt);
+                    const Eigen::Vector3d va = aa * live_vi.imu_src->t_rig_imu - ma;
+                    const Eigen::Vector3d vb = ab * live_vi.imu_src->t_rig_imu - mb;
+                    const Eigen::Vector3d vc = ac * live_vi.imu_src->t_rig_imu;
+                    const Eigen::Vector3d g_term = 0.5 * live_vi.gravity_world * (pre1.dt + pre2.dt);
+                    const Eigen::Vector3d r0 = aa * Ta.center() + ab * Tb.center() + ac * Tc.center() +
+                                               Ta.R.transpose() * va + Tb.R.transpose() * vb +
+                                               Tc.R.transpose() * vc - g_term;
+                    if (!r0.allFinite() || r0.norm() > 25.0)
+                        continue;
+                    const double sig = std::max(0.06, 0.08 * std::sqrt(pre1.dt + pre2.dt));
+                    imu_triplets.push_back({ia, ib, ic, aa, ab, ac, va, vb, vc, g_term,
+                                            imu_mult / (sig * sig), 2.5 * std::sqrt(imu_mult)});
+                }
+            }
+        }
+
         BaOptions opts;
         opts.max_iterations = 8;
         opts.second_pass_iterations = 2;
@@ -6616,15 +6734,18 @@ namespace lfs::slam::engine {
         opts.optimize_mono_intrinsics = false;
 
         const auto stats = optimizeBundleAdjustment(
-            camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors);
+            camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors,
+            {}, imu_triplets);
         if (!stats.applied)
             return;
 
-        LOG_INFO("Live GPS Global BA: {} KFs, {} pts, {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors, {} iters",
-                 ba_poses.size(), ba_points.size(), pos_priors.size(), gps_fit.median_err_m, gps_fit.scale,
-                 abs_rot_priors.size(), stats.iterations);
-
         std::lock_guard lock(map_.mutex);
+        if (map_.warp_epoch != snapshot_warp_epoch)
+            return;
+        last_live_gps_ba_kfs_ = snapshot_kf_seq;
+        LOG_INFO("Live GPS Global BA: {} KFs, {} pts, {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors, {} IMU triplets, {} iters",
+                 ba_poses.size(), ba_points.size(), pos_priors.size(), gps_fit.median_err_m, gps_fit.scale,
+                 abs_rot_priors.size(), imu_triplets.size(), stats.iterations);
         for (const auto& bp : ba_poses) {
             if (bp.fixed)
                 continue;
@@ -7461,13 +7582,16 @@ namespace lfs::slam::engine {
                 const Eigen::Vector3d g_world(0.0, 0.0, -9.80665);
                 for (size_t m = 0; m + 2 < chain.size(); ++m) {
                     const int ia = chain[m], ib = chain[m + 1], ic = chain[m + 2];
+                    const double dt1 = ordered[size_t(ib)]->timestamp - ordered[size_t(ia)]->timestamp;
+                    const double dt2 = ordered[size_t(ic)]->timestamp - ordered[size_t(ib)]->timestamp;
                     const auto pre1 = preintegrateImuInterval(
                         *imu_src, ordered[size_t(ia)]->timestamp + aligned.timeshift_cam_imu_s,
                         ordered[size_t(ib)]->timestamp + aligned.timeshift_cam_imu_s, bg, ba);
                     const auto pre2 = preintegrateImuInterval(
                         *imu_src, ordered[size_t(ib)]->timestamp + aligned.timeshift_cam_imu_s,
                         ordered[size_t(ic)]->timestamp + aligned.timeshift_cam_imu_s, bg, ba);
-                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25)
+                    if (!pre1.valid || !pre2.valid || pre1.dt < 0.25 || pre2.dt < 0.25 ||
+                        std::abs(pre1.dt - dt1) > 1e-6 || std::abs(pre2.dt - dt2) > 1e-6)
                         continue;
                     const double aa = 1.0 / pre1.dt;
                     const double ab = -(1.0 / pre1.dt + 1.0 / pre2.dt);
