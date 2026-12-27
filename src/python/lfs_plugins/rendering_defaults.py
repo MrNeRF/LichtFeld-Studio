@@ -7,6 +7,7 @@ import math
 import lichtfeld as lf
 from . import rml_widgets as w
 from .default_reset import LabelDefaultReset
+from .localization import normalize_decimal_text, normalize_integer_text
 
 DEFAULTS = {
     "show_coord_axes": False, "show_pivot": False, "show_grid": True,
@@ -208,7 +209,8 @@ class RenderingDefaultsSection:
             elif isinstance(default, bool):
                 value = bool(value)
             else:
-                value = float(str(value).replace(",", "").strip())
+                normalize = normalize_integer_text if isinstance(default, int) else normalize_decimal_text
+                value = float(normalize(value))
                 low, high = RANGES[prop]
                 if not math.isfinite(value) or not low <= value <= high:
                     raise ValueError("Out of range")

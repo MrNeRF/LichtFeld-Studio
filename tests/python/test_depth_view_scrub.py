@@ -221,6 +221,35 @@ def test_numeric_text_uses_ui_decimal_separator(monkeypatch, language, text, exp
     assert values["scale"] == expected
 
 
+@pytest.mark.parametrize("language,text,expected", [
+    ("tr", "30,000", 30000),
+    ("tr", "30.000", 30000),
+    ("de", "30.000", 30000),
+    ("en", "30,000", 30000),
+    ("en", "30.000", 30),
+    ("tr", "30000", 30000),
+    ("tr", "30,0000", 5),
+    ("tr", "1,5", 5),
+    ("en", "1,5", 5),
+])
+def test_whole_number_text_keeps_its_digit_groups(monkeypatch, language, text, expected):
+    module = import_module("lfs_plugins.scrub_fields")
+    monkeypatch.setitem(sys.modules, "lichtfeld", SimpleNamespace(
+        ui=SimpleNamespace(get_current_language=lambda: language)))
+    values = {"count": 5}
+    scrub = module.ScrubFieldController(
+        {"count": module.ScrubFieldSpec(1, 1_000_000, 1, "%d", data_type=int)},
+        values.__getitem__, values.__setitem__)
+    attach_fields(scrub)
+    state = scrub._fields["count"]
+    state.editing = True
+    state.input_el.set_attribute("value", text)
+
+    scrub._commit_edit_value(state)
+
+    assert values["count"] == expected
+
+
 def test_numeric_text_commits_when_tab_moves_focus():
     module = import_module("lfs_plugins.scrub_fields")
     values = {"scale": 1.0}

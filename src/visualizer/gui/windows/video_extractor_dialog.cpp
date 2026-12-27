@@ -359,10 +359,11 @@ namespace lfs::gui {
         [[nodiscard]] float readFloatValue(const Rml::Element* const el, const float fallback) {
             if (!el)
                 return fallback;
-            const std::string value = controlValue(el);
-            char* end = nullptr;
-            const float parsed = std::strtof(value.c_str(), &end);
-            return end && end != value.c_str() && std::isfinite(parsed) ? parsed : fallback;
+            // RmlUi writes a range value with printf, so its separator follows LC_NUMERIC, not the UI language.
+            const bool is_range = el->GetAttribute<Rml::String>("type", "") == "range";
+            return lfs::core::parse_decimal_text(
+                       controlValue(el), is_range ? "de" : lfs::event::LocalizationManager::getInstance().getCurrentLanguage())
+                .value_or(fallback);
         }
 
         [[nodiscard]] int readIntValue(const Rml::Element* const el, const int fallback) {

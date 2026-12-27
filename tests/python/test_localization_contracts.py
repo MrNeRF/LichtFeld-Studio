@@ -11,6 +11,7 @@ import string
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -208,6 +209,53 @@ def test_formatted_counts_group_their_digits():
     assert helpers.safe_format("{0} of {1}", 999, 30000) == "999 of 30,000"
     assert helpers.safe_format("{size} left", size="1.5 GB") == "1.5 GB left"
     assert helpers.safe_format("{flag}", flag=True) == "True"
+
+
+def _helpers():
+    spec = importlib.util.spec_from_file_location(
+        "localization_helpers", ROOT / "src" / "python" / "lfs_plugins" / "localization.py"
+    )
+    helpers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+    return helpers
+
+
+def test_typed_numbers_follow_the_ui_language(monkeypatch):
+    helpers = _helpers()
+    language = "tr"
+    monkeypatch.setitem(sys.modules, "lichtfeld", SimpleNamespace(
+        ui=SimpleNamespace(get_current_language=lambda: language)))
+
+    assert helpers.normalize_decimal_text(" 0,5 ") == "0.5"
+    assert helpers.normalize_decimal_text("0.5") == "0.5"
+    assert helpers.normalize_decimal_text("1,234,567") == "1,234,567"
+    assert helpers.normalize_integer_text("30.000") == "30000"
+    assert helpers.normalize_integer_text("30,000") == "30000"
+    # Seen while editing a grouped count; not a decimal.
+    assert helpers.normalize_integer_text("30,0000") == "30,0000"
+
+    language = "en"
+    assert helpers.normalize_decimal_text("0,5") == "0,5"
+    assert helpers.normalize_integer_text("30.000") == "30.000"
+    assert helpers.normalize_integer_text("30,000") == "30000"
+
+
+def test_decimal_comma_languages_match_the_native_list():
+    header = (ROOT / "src" / "core" / "include" / "core" / "number_format.hpp").read_text(encoding="utf-8")
+    native = header.split("comma_languages{", 1)[1].split("}", 1)[0]
+    assert set(re.findall(r'"(\w+)"', native)) == _helpers().DECIMAL_COMMA_LANGUAGES
+
+
+def test_search_finds_turkish_labels_in_either_case():
+    helpers = _helpers()
+    labels = [text for _, text in _flatten(_load("tr")) if isinstance(text, str)]
+    assert any("\u0130" in text for text in labels)
+    for text in labels:
+        key = helpers.search_key(text)
+        lower = text.replace("\u0130", "i").replace("I", "\u0131").lower()
+        upper = text.replace("i", "\u0130").replace("\u0131", "I").upper()
+        assert helpers.search_key(lower) == key, text
+        assert helpers.search_key(upper) == key, text
 
 
 def test_counted_messages_use_supported_plural_forms():

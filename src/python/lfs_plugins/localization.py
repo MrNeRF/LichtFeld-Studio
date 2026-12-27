@@ -9,6 +9,57 @@ Polish currently uses its three shipped forms; other shipped languages use the
 boundary values in ``test_localization_contracts.py`` before using it in UI code.
 """
 
+import re
+
+# Shipped languages that write 0,5 for one half.
+DECIMAL_COMMA_LANGUAGES = frozenset({"de", "es", "fr", "it", "nl", "pl", "tr"})
+
+_COMMA_GROUPS_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")
+_DOT_GROUPS_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+")
+
+
+def uses_decimal_comma() -> bool:
+    """Whether the active UI language writes a comma as the decimal separator."""
+    try:
+        import lichtfeld as lf
+
+        return lf.ui.get_current_language() in DECIMAL_COMMA_LANGUAGES
+    except (ImportError, AttributeError):
+        return False
+
+
+def normalize_decimal_text(value: object) -> str:
+    """Return typed decimal text with a dot separator, 0,5 as 0.5 where the UI language writes it so.
+
+    Text with a dot or several commas is returned unchanged for the caller's own rules.
+    """
+    text = str(value).strip()
+    if text.count(",") == 1 and "." not in text and uses_decimal_comma():
+        return text.replace(",", ".")
+    return text
+
+
+def normalize_integer_text(value: object) -> str:
+    """Return typed whole-number text without digit groups.
+
+    30,000 is how the app shows counts in every language; 30.000 is a group only where
+    the comma is the decimal separator. Any other text is returned unchanged.
+    """
+    text = str(value).strip()
+    if _COMMA_GROUPS_RE.fullmatch(text):
+        return text.replace(",", "")
+    if _DOT_GROUPS_RE.fullmatch(text) and uses_decimal_comma():
+        return text.replace(".", "")
+    return text
+
+
+def search_key(value: object) -> str:
+    """Fold text for searching, so that i, I, \u0130 and \u0131 all match each other.
+
+    str.casefold() turns \u0130 into i plus a combining dot and keeps \u0131. Not for paths or ids.
+    """
+    return str(value or "").casefold().replace("i\u0307", "i").replace("\u0131", "i")
+
 
 def plural_form(language: str, count: int) -> str:
     """Return the plural form supported by the shipped locale catalogs."""

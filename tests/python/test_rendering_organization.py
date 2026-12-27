@@ -48,6 +48,36 @@ def test_old_project_chrome_adds_collapsed_advanced_groups(rendering_panel_modul
     assert panel.capture_chrome() == captured
 
 
+@pytest.mark.parametrize("language,typed,expected", [
+    ("tr", "0,5", 0.5), ("de", "0,5", 0.5), ("tr", "0.5", 0.5), ("en", "0.5", 0.5),
+])
+def test_default_sizes_accept_the_ui_decimal_separator(preferences_panel_module, language, typed, expected):
+    module, state = preferences_panel_module
+    state.language = language
+    state.rendering_defaults = {}
+    panel = module.PreferencesPanel()
+    assert panel._rendering_defaults._set("axes_size", typed)
+    assert state.rendering_defaults["axes_size"] == expected
+    assert panel._rendering_defaults._set("lod_page_pool_splats", "5,000,000")
+    assert state.rendering_defaults["lod_page_pool_splats"] == 5_000_000
+
+
+@pytest.mark.parametrize("language,prop,typed", [
+    ("tr", "axes_size", "1.234,5"),
+    ("tr", "axes_size", "1,2,3"),
+    ("en", "axes_size", "0,5"),
+    ("tr", "lod_page_pool_splats", "30,0000"),
+    ("en", "lod_page_pool_splats", "30,0000"),
+])
+def test_default_sizes_reject_malformed_separators(preferences_panel_module, language, prop, typed):
+    module, state = preferences_panel_module
+    state.language = language
+    state.rendering_defaults = {}
+    panel = module.PreferencesPanel()
+    assert not panel._rendering_defaults._set(prop, typed)
+    assert prop not in state.rendering_defaults
+
+
 def test_default_change_preserves_current_project_and_other_defaults(preferences_panel_module):
     module, state = preferences_panel_module
     state.rendering_defaults = {"axes_size": 2.0, "grid_opacity": 0.75, "future_field": 42}

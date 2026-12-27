@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/scene.hpp"
 #include "gui/rmlui/elements/viewport_select.hpp"
@@ -57,6 +58,37 @@ namespace lfs::vis {
             ScopedPanelDocument(RmlSequencerPanel& p, Rml::ElementDocument* doc) : panel(p) { panel.document_ = doc; }
             ~ScopedPanelDocument() { panel.document_ = nullptr; }
         };
+        // Connects the clip duration field of a test document to the panel while it is alive.
+        struct ScopedDurationField {
+            RmlSequencerPanel& panel;
+            Rml::Element* field;
+            Rml::Element* input;
+            ScopedDurationField(RmlSequencerPanel& p, Rml::ElementDocument& doc)
+                : panel(p), field(doc.GetElementById("duration-field")), input(doc.GetElementById("duration-input")) {
+                panel.el_duration_field_ = field;
+                panel.el_duration_input_ = input;
+                Rml::EventListener& listener = panel.duration_listener_;
+                field->AddEventListener(Rml::EventId::Click, &listener);
+                input->AddEventListener(Rml::EventId::Blur, &listener);
+            }
+            ~ScopedDurationField() {
+                Rml::EventListener& listener = panel.duration_listener_;
+                field->RemoveEventListener(Rml::EventId::Click, &listener);
+                input->RemoveEventListener(Rml::EventId::Blur, &listener);
+                panel.el_duration_field_ = nullptr;
+                panel.el_duration_input_ = nullptr;
+                panel.duration_editing_ = false;
+            }
+            void type(const char* text) {
+                field->DispatchEvent(Rml::EventId::Click, {});
+                EXPECT_TRUE(panel.duration_editing_);
+                input->SetAttribute("value", text);
+                input->DispatchEvent(Rml::EventId::Blur, {});
+                EXPECT_FALSE(panel.duration_editing_) << text;
+                EXPECT_FALSE(field->IsClassSet("is-editing")) << text;
+            }
+        };
+        ScopedDurationField bindDurationField(Rml::ElementDocument& doc) { return {panel_, doc}; }
         ScopedPanelDocument bindPanelDocument(Rml::ElementDocument* doc) { return {panel_, doc}; }
         float time() const { return controller_.timeline().getKeyframeById(key_)->time; }
         void input(float mouse_x, bool clicked, bool down, bool ctrl = false, float wheel = 0.f) {
@@ -262,7 +294,9 @@ namespace lfs::vis {
                     "<input id='reveal-end' type='text'/>"
                     "<input id='reveal-softness' type='text'/>"
                     "<select id='reveal-shader' class='hidden'/>"
-                    "</div></body></rml>");
+                    "</div>"
+                    "<div id='duration-field'><input id='duration-input' type='text'/></div>"
+                    "</body></rml>");
                 EXPECT_NE(document, nullptr);
                 if (!document)
                     return;
@@ -396,6 +430,55 @@ namespace lfs::vis {
         EXPECT_EQ(select->GetNumOptions(), 2);
         EXPECT_EQ(select->GetValue(), shader_b->to_string());
         EXPECT_EQ(reveal_commits, 1);
+    }
+
+    namespace {
+        // Switches the UI to Turkish and restores the language that was active before, also after a failed assertion.
+        struct ScopedTurkish {
+            lfs::event::LocalizationManager& locale = lfs::event::LocalizationManager::getInstance();
+            std::string previous = locale.getCurrentLanguage();
+            bool active = locale.initialize(std::string(PROJECT_ROOT_PATH) + "/src/visualizer/gui/resources/locales") &&
+                          locale.setLanguage("tr");
+            ~ScopedTurkish() { EXPECT_TRUE(locale.setLanguage(previous.empty() ? "en" : previous)); }
+        };
+    } // namespace
+
+    TEST_P(SequencerKeyframeGestureTest, ClipDurationIgnoresInvalidTextInTurkish) {
+        const ScopedTurkish turkish;
+        ASSERT_TRUE(turkish.active);
+        RevealSelectTestEnv env(controller_, revealListener(), scale_);
+        ASSERT_NE(env.document, nullptr);
+        auto field = bindDurationField(*env.document);
+        ASSERT_NO_THROW(field.type("12,5"));
+        EXPECT_FLOAT_EQ(controller_.clipDuration(), 12.5f);
+        for (const char* text : {"-0,5", "1,5e99", "1e9", "inf", "nan", "2,5seconds", "1.234,5", ""}) {
+            ASSERT_NO_THROW(field.type(text)) << text;
+            EXPECT_FLOAT_EQ(controller_.clipDuration(), 12.5f) << text;
+        }
+    }
+
+    TEST_P(SequencerKeyframeGestureTest, RevealTimesAcceptADecimalCommaInTurkish) {
+        const ScopedTurkish turkish;
+        ASSERT_TRUE(turkish.active);
+        const sequencer::RevealClip initial_clip{0.0f, 3.0f, 0.1f, sequencer::RevealEffect::Magic, std::nullopt};
+        ASSERT_TRUE(controller_.setRevealClip(initial_clip, false, false).has_value());
+
+        RevealSelectTestEnv env(controller_, revealListener(), scale_);
+        ASSERT_NE(env.document, nullptr);
+        const auto bound_doc = bindPanelDocument(env.document);
+        input(x(1.5f), true, true);
+        input(x(1.5f), false, false);
+        env.context->Update();
+
+        const auto type_end = [&](const char* text) {
+            auto* field = env.document->GetElementById("reveal-end");
+            field->SetAttribute("value", text);
+            field->DispatchEvent(Rml::EventId::Blur, {});
+            return controller_.timeline().revealClip()->end;
+        };
+        EXPECT_FLOAT_EQ(type_end("2,5"), 2.5f);
+        EXPECT_FLOAT_EQ(type_end("2.25"), 2.25f);
+        EXPECT_FLOAT_EQ(type_end("2,5seconds"), 2.25f);
     }
 
     INSTANTIATE_TEST_SUITE_P(Scale, SequencerKeyframeGestureTest, testing::Values(1.f, 2.f));

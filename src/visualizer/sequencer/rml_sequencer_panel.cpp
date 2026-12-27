@@ -5,6 +5,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/number_format.hpp"
 #include "gui/film_strip_renderer.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
 #include "gui/rmlui/rml_input_utils.hpp"
@@ -273,7 +274,8 @@ namespace lfs::vis {
         if (editing_focal_length_) {
             req.active = true;
             req.keyframe_index = editing_focal_index_;
-            req.current_focal_mm = std::stof(focal_edit_buffer_);
+            // The buffer holds text formatted here with a dot, not typed text.
+            req.current_focal_mm = lfs::core::parse_decimal_text(focal_edit_buffer_, "en").value_or(req.current_focal_mm);
             editing_focal_length_ = false;
         }
         return req;
@@ -1252,17 +1254,17 @@ namespace lfs::vis {
         auto* el = event.GetCurrentElement();
         if (!el)
             return;
-        const auto text = el->GetAttribute<Rml::String>("value", "");
-        char* end = nullptr;
-        const float value = std::strtof(text.c_str(), &end);
+        const auto value = lfs::core::parse_decimal_text(
+            el->GetAttribute<Rml::String>("value", ""),
+            lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
         auto clip = *panel->controller_.timeline().revealClip();
-        if (end != text.c_str() && std::isfinite(value)) {
+        if (value) {
             if (el->GetId() == "reveal-start")
-                clip.start = value;
+                clip.start = *value;
             else if (el->GetId() == "reveal-end")
-                clip.end = value;
+                clip.end = *value;
             else if (el->GetId() == "reveal-softness")
-                clip.softness = value;
+                clip.softness = *value;
             try {
                 if (auto changed = panel->controller_.setRevealClip(clip); !changed)
                     LOG_WARN("Reveal edit rejected: {}", changed.error().user_message());
@@ -1314,11 +1316,12 @@ namespace lfs::vis {
             return;
 
         if (commit && el_duration_input_) {
-            const auto text = el_duration_input_->GetAttribute<Rml::String>("value", "");
-            char* end = nullptr;
-            const float parsed = std::strtof(text.c_str(), &end);
-            if (end != text.c_str())
-                controller_.editClipDuration(parsed);
+            const auto parsed = lfs::core::parse_decimal_text(
+                el_duration_input_->GetAttribute<Rml::String>("value", ""),
+                lfs::event::LocalizationManager::getInstance().getCurrentLanguage());
+            // setClipDuration throws outside this range.
+            if (parsed && *parsed >= 0.0f && *parsed <= sequencer::MAX_SEQUENCER_TIME_SECONDS)
+                controller_.editClipDuration(*parsed);
         }
 
         duration_editing_ = false;

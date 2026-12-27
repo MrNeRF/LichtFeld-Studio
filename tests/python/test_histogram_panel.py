@@ -1723,6 +1723,13 @@ def test_range_scientific_text_is_compact_and_parseable(histogram_panel_module, 
     assert len(text) <= 10
 
 
+def test_range_accepts_a_decimal_comma_in_turkish(histogram_panel_module, monkeypatch):
+    monkeypatch.setattr(histogram_panel_module.lf.ui, "get_current_language", lambda: "tr", raising=False)
+    panel = histogram_panel_module.HistogramPanel()
+    assert panel._parse_range_input("0,25") == 0.25
+    assert panel._parse_range_input("0.25") == 0.25
+
+
 # --- Snappiness / elite-UX regressions -------------------------------------------------
 
 def test_wheel_zoom_magnitude_scales_with_delta(histogram_panel_module):
