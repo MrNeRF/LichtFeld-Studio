@@ -820,9 +820,11 @@ namespace lfs::app {
             auto source = io::loadCollisionSource(options.input_path, stop, io::scale_export_progress(progress, 0, .2f));
             // The 24-bit block limit belongs to the voxel pair; a mesh has no such index.
             const auto mixed_blocks = targets.size() > 1 ? std::function<void(uint64_t)>(io::checkCollisionExportMixedBlocks) : nullptr;
-            auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, mixed_blocks);
+            auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, options.low_poly ? .3f : .8f), {}, mixed_blocks);
             source = {};
-            io::exportCollision(volume, options.output_path, glm::mat4(1), stop, io::scale_export_progress(progress, .8f, 1));
+            // Simplifying a large scan takes longer than voxelizing it.
+            const float export_start = options.low_poly ? .3f : .8f;
+            io::exportCollision(volume, options.output_path, glm::mat4(1), stop, io::scale_export_progress(progress, export_start, 1), options.low_poly);
             bar.complete();
             std::println("Saved {} occupied voxels, cell size {} scene units: {}", volume.occupied_count,
                          volume.settings.voxel_size, core::path_to_utf8(options.output_path));

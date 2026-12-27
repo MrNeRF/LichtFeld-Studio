@@ -3153,6 +3153,19 @@ namespace lfs::vis {
         python::invalidate_poll_caches(1);
     }
 
+    void SceneManager::pruneNodeSelection() {
+        std::vector<core::NodeId> gone;
+        {
+            std::shared_lock lock(selection_.mutex());
+            std::ranges::copy_if(selection_.selectedNodeIds(), std::back_inserter(gone), [&](const core::NodeId id) { return !scene_.getNodeById(id); });
+        }
+        for (const auto id : gone)
+            selection_.removeFromSelection(id);
+        selection_.invalidateNodeMask();
+        if (!gone.empty())
+            python::invalidate_poll_caches(1);
+    }
+
     void SceneManager::clearSelection() {
         selection_.clearNodeSelection();
         python::invalidate_poll_caches(1);

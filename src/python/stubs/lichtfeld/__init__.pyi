@@ -32,9 +32,11 @@ from . import (
 )
 from .scene import (
     cancel_collision as cancel_collision,
+    collision_mesh_triangles as collision_mesh_triangles,
     export_collision as export_collision,
     generate_collision as generate_collision,
     get_collision_state as get_collision_state,
+    preview_collision_mesh as preview_collision_mesh,
     set_walk_settings as set_walk_settings
 )
 

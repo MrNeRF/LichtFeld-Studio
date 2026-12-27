@@ -1846,13 +1846,25 @@ namespace lfs::python {
             const core::CollisionSettings settings{.voxel_size = size, .opacity = opacity, .max_gaussian_area = max_area,
                                                     .auto_resolution = automatic, .cleanup = cleanup};
             collision_access([&](auto& tasks, auto*) { tasks.startCollision(settings); }); }, nb::arg("voxel_size") = .05f, nb::arg("opacity") = .1f, nb::arg("auto_resolution") = false, nb::arg("cleanup") = true, nb::arg("max_gaussian_area") = 0.f);
-        m.def("export_collision", [collision_access](const std::string& uuid, const std::string& path) {
+        // Settings are taken by value: waiting for the viewer releases the GIL, and Python can change its object meanwhile.
+        m.def("export_collision", [collision_access](const std::string& uuid, const std::string& path, std::optional<core::CollisionMeshSettings> low_poly) {
             const auto parsed = core::Uuid::from_string(uuid);
             if (!parsed)
                 throw core::collisionError("collision.select_export", "Invalid collision target UUID", ErrorCode::InvalidArgument);
             collision_access([&](auto& tasks, auto*) {
-                tasks.startCollisionExport(*parsed, core::utf8_to_path(path));
-            }); }, nb::arg("uuid"), nb::arg("path"));
+                tasks.startCollisionExport(*parsed, core::utf8_to_path(path), low_poly);
+            }); }, nb::arg("uuid"), nb::arg("path"), nb::arg("low_poly") = nb::none());
+        m.def("preview_collision_mesh", [collision_access](const std::string& uuid, core::CollisionMeshSettings settings) {
+            const auto parsed = core::Uuid::from_string(uuid);
+            if (!parsed)
+                throw core::collisionError("collision.select_export", "Invalid collision target UUID", ErrorCode::InvalidArgument);
+            collision_access([&](auto& tasks, auto*) { tasks.startCollisionMeshPreview(*parsed, settings); }); }, nb::arg("uuid"), nb::arg("settings"), "Add the low-poly mesh of a collider to the scene; a later preview replaces it");
+        m.def("collision_mesh_triangles", [collision_access](const std::string& uuid, core::CollisionMeshSettings settings) {
+            const auto parsed = core::Uuid::from_string(uuid);
+            uint64_t count = 0;
+            if (parsed)
+                collision_access([&](auto& tasks, auto*) { count = tasks.collisionMeshTriangles(*parsed, settings); });
+            return count; }, nb::arg("uuid"), nb::arg("settings"), "Triangles in the latest low-poly mesh of this collider with these settings, or 0");
         m.def("cancel_collision", [collision_access] {
             collision_access([](auto& tasks, auto*) { tasks.cancelCollision(); });
         });

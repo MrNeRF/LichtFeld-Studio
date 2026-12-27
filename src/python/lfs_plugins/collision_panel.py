@@ -14,11 +14,15 @@ __lfs_panel_classes__ = ["CollisionPanel"]
 __lfs_panel_ids__ = ["lfs.collision"]
 
 EXPORT_SUFFIXES = {"voxel": ".voxel.json", "obj": ".obj"}
+MESH_FIELDS = ("tolerance", "min_piece", "target_triangles")
 WALK_FIELDS = ("height", "radius", "step", "speed")
 SPECS = {
     "size": ScrubFieldSpec(.000001, 10, .001, "%.6g"),
     "opacity": ScrubFieldSpec(0, .99, .01, "%.3f"),
     "area": ScrubFieldSpec(0, 1000000, .01, "%.4g"),
+    "tolerance": ScrubFieldSpec(0, 10, .05, "%.2f"),
+    "min_piece": ScrubFieldSpec(0, 1000, .01, "%.4g"),
+    "target_triangles": ScrubFieldSpec(0, 10000000, 1, "%d", int, logarithmic=True),
     "height": ScrubFieldSpec(.0001, 1000, .01, "%.4g"),
     "radius": ScrubFieldSpec(.00001, 500, .01, "%.4g"),
     "step": ScrubFieldSpec(0, 1000, .01, "%.4g"),
@@ -31,8 +35,10 @@ class CollisionPanel(Panel):
     def __init__(self):
         self.export_target = None
         self.handle = None
-        self.values = dict(size=.05, opacity=.1, area=0., automatic=False, cleanup=True, error="")
+        self.values = dict(size=.05, opacity=.1, area=0., automatic=False, cleanup=True, error="",
+                           low_poly=False, tolerance=.5, keep_cells=True, min_piece=0., target_triangles=0)
         self.export_format = "voxel"
+        self.mesh_triangles = 0
         self.path = "collision.voxel.json"
         self.state = {}
         self.scrubs = ScrubFieldController(
@@ -42,7 +48,7 @@ class CollisionPanel(Panel):
 
     def mount(self, doc):
         self.update()
-        for group, keys in (("size", ("size",)), ("generator", ("opacity", "area")), ("walk", WALK_FIELDS)):
+        for group, keys in (("size", ("size",)), ("generator", ("opacity", "area")), ("mesh", MESH_FIELDS), ("walk", WALK_FIELDS)):
             container = doc.get_element_by_id(f"collision-{group}-fields")
             if container is not None:
                 for key in keys:
@@ -76,6 +82,8 @@ class CollisionPanel(Panel):
         invalidate_panel(self.handle, "*")
 
     def commit(self, key, value):
+        if key in MESH_FIELDS:
+            self.update()
         if key in WALK_FIELDS:
             self.run(lambda: lf.set_walk_settings(*(
                 value if field == key else setting for field, setting in
@@ -95,9 +103,13 @@ class CollisionPanel(Panel):
             "export.export" if self.export_target is not None else "collision.title"))
         model.bind_func("export_mode", lambda: self.export_target is not None)
         model.bind("collision_export_format", lambda: self.export_format, self.set_export_format)
-        for key in ("automatic", "cleanup"):
+        model.bind_func("collision_obj", lambda: self.export_format == "obj")
+        model.bind_func("collision_mesh", lambda: self.export_format == "obj" and self.values["low_poly"])
+        model.bind_func("collision_mesh_triangles", lambda: f"{self.mesh_triangles:,}" if self.mesh_triangles else "")
+        model.bind_event("collision_preview", lambda *_: self.run(self.preview))
+        for key in ("automatic", "cleanup", "low_poly", "keep_cells"):
             model.bind(f"collision_{key}", lambda k=key: self.values[k],
-                       lambda value, k=key: self.set_value(k, value))
+                       lambda value, k=key: self.set_flag(k, value))
         model.bind_func("collision_resolved_size", self.resolved_size)
         model.bind_func("collision_target", lambda: self.export_target[1] if self.export_target else "")
         model.bind_func("collision_exportable", lambda: bool(self.export_target and self.export_target[0]) and not self.state.get("active", False))
@@ -107,6 +119,25 @@ class CollisionPanel(Panel):
         model.bind_event("collision_cancel", lambda *_: self.run(lf.cancel_collision))
         model.bind_event("collision_export", lambda *_: self.run(self.export))
         model.bind_event("collision_close", lambda *_: lf.ui.set_panel_enabled("lfs.collision", False))
+
+    def set_flag(self, key, value):
+        self.set_value(key, value)
+        self.update()
+
+    def mesh_settings(self):
+        """Low-poly options, or None when the export writes the voxel faces or a voxel pair."""
+        if self.export_format != "obj" or not self.values["low_poly"]:
+            return None
+        settings = lf.io.CollisionMeshSettings()
+        for key in (*MESH_FIELDS, "keep_cells"):
+            setattr(settings, key, self.values[key])
+        return settings
+
+    def preview(self):
+        uuid = self.export_target[0] if self.export_target else ""
+        settings = self.mesh_settings()
+        if uuid and settings is not None and not self.state.get("active"):
+            lf.preview_collision_mesh(uuid, settings)
 
     def generation_settings(self):
         return tuple(self.values[key] for key in ("size", "opacity", "automatic", "cleanup", "area"))
@@ -126,6 +157,7 @@ class CollisionPanel(Panel):
         old, new = EXPORT_SUFFIXES[self.export_format], EXPORT_SUFFIXES[value]
         self.export_format = value
         self.path = (self.path[:-len(old)] if self.path.lower().endswith(old) else str(Path(self.path).with_suffix(""))) + new
+        self.update()
         invalidate_panel(self.handle, "*")
 
     def run(self, action):
@@ -143,6 +175,8 @@ class CollisionPanel(Panel):
         # Latched like the target: the panel stays live while the picker is open.
         export_format = self.export_format
         mesh = export_format == "obj"
+        settings = self.mesh_settings()
+        options = {} if settings is None else {"low_poly": settings}
         pick = lf.ui.save_obj_file_dialog_with_confirmation if mesh else lf.ui.save_json_file_dialog_with_confirmation
         destination, confirmed = pick(self.path)
         if not destination:
@@ -150,7 +184,7 @@ class CollisionPanel(Panel):
         path = Path(destination)
         if export_format == self.export_format:
             self.path = destination
-        action = lambda: self.run(lambda: lf.export_collision(uuid, str(path)))
+        action = lambda: self.run(lambda: lf.export_collision(uuid, str(path), **options))
         if mesh:
             # Native approval does not cover a suffix appended after the picker closed.
             if confirmed or not path.exists():
@@ -175,6 +209,14 @@ class CollisionPanel(Panel):
         state = lf.get_collision_state()
         changed = state != self.state
         self.state = state
+        settings = self.mesh_settings()
+        triangles = 0
+        if self.export_target and self.export_target[0] and settings is not None and not state.get("active", False):
+            triangles = lf.collision_mesh_triangles(self.export_target[0], settings)
+        if triangles != self.mesh_triangles:
+            self.mesh_triangles = triangles
+            changed = True
+            invalidate_panel(self.handle, "*")
         for key, value in zip(WALK_FIELDS, state.get("walk_settings", ())):
             if self.scrubs._active_prop != key:
                 self.values[key] = value

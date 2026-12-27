@@ -486,20 +486,22 @@ namespace lfs::vis::op {
                           frame.entries.back()->name(),
                           frame.entries.size());
             } else {
-                resetRedoStack();
-                invalidate_poll = true;
                 if (tryMergeBackEntry(undo_stack_, undo_bytes_, entry)) {
+                    resetRedoStack();
+                    invalidate_poll = true;
+                    bumpGenerationLocked();
                     trimUndoStack();
                     refreshResidencyLocked();
-                    bumpGenerationLocked();
                     changed = true;
                     merged = true;
                 } else {
                     undo_stack_.push_back(std::move(entry));
                     undo_bytes_ += entry_bytes;
+                    resetRedoStack();
+                    invalidate_poll = true;
+                    bumpGenerationLocked(); // First, so that a caller can tell after a failure that the entry is in.
                     trimUndoStack();
                     refreshResidencyLocked();
-                    bumpGenerationLocked();
                     changed = true;
                 }
                 if (undo_stack_.empty()) {

@@ -142,7 +142,8 @@ Static resources return current JSON or base64 PNG snapshots; prefix templates a
 | `scene_delete_node` | — | Delete a scene node, optionally keeping its children attached to the parent |
 | `scene_duplicate_node` | `name` (string), `uuid` (string) | Duplicate a scene node and its descendants |
 | `scene_export_cancel` | — | Request cancellation of the managed scene export |
-| `scene_export_collision` | **`path`** (string), **`uuid`** (string) | Export a collision node UUID to a voxel JSON/binary pair; caller approves replacing both files |
+| `scene_export_collision` | **`path`** (string), **`uuid`** (string), `low_poly` (object) | Export a collision node UUID to a voxel JSON/binary pair or an `.obj` mesh; `low_poly` simplifies the mesh. Caller approves replacing existing files |
+| `scene_preview_collision_mesh` | **`uuid`** (string), `low_poly` (object) | Add the low-poly mesh of a collision node to the scene, replacing the previous preview |
 | `scene_export_colmap` | **`path`** (string), `format` (string), `source_path` (string) | Write the current scene camera and sparse point cloud transforms to COLMAP sparse files |
 | `scene_export_html` | **`path`** (string), `include_provenance` (boolean), `node` (string), `nodes` (array), `sh_degree` (integer), `uuid` (string), `uuids` (array) | Export scene nodes to a standalone HTML viewer and return when the file is written |
 | `scene_export_ply` | **`path`** (string), `include_provenance` (boolean), `node` (string), `nodes` (array), `sh_degree` (integer), `uuid` (string), `uuids` (array) | Start an asynchronous export of one or more scene nodes to PLY |

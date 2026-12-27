@@ -14,6 +14,21 @@ namespace lfs::core {
         bool auto_resolution = false, cleanup = true;
         void validate() const;
     };
+    // Lengths are measured in the collider's own grid, before its scene transform.
+    struct LFS_CORE_API CollisionMeshSettings {
+        // Allowed root-mean-square distance to the planes merged into a vertex, in cells. Not a maximum.
+        float tolerance = .5f;
+        // Never move the surface across a cell center, so that every occupied center stays inside and
+        // every empty one outside. Keeps thin walls and narrow gaps, at the cost of more triangles.
+        bool keep_cells = true;
+        // Drop connected pieces whose longest side is shorter than this many scene units; 0 keeps all.
+        float min_piece = 0;
+        // Keep simplifying past the tolerance and keep_cells down to this count; 0 is off. Separate pieces
+        // and holes need a minimum of triangles, so the result can stay above it.
+        uint64_t target_triangles = 0;
+        void validate() const;
+        bool operator==(const CollisionMeshSettings&) const = default;
+    };
     struct LFS_CORE_API CollisionVolume {
         static constexpr uint32_t brick_tag = 0x80000000u;
         static constexpr size_t max_words = brick_tag; // The high pointer bit identifies a brick.

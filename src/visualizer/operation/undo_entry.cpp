@@ -1136,6 +1136,11 @@ namespace lfs::vis::op {
             });
         }
 
+        bool snapshotContainsMesh(const SceneGraphNodeSnapshot& snapshot) {
+            return snapshot.type == lfs::core::NodeType::MESH ||
+                   std::ranges::any_of(snapshot.children, snapshotContainsMesh);
+        }
+
         void validateSnapshotPayload(const SceneGraphNodeSnapshot& snapshot,
                                      const bool require_payload) {
             if (!require_payload) {
@@ -4132,6 +4137,13 @@ namespace lfs::vis::op {
             }
         }
 
+        // The viewport draws from pointers to meshes that this may remove or replace.
+        if (std::ranges::any_of(current.roots, snapshotContainsMesh) ||
+            std::ranges::any_of(desired.roots, snapshotContainsMesh)) {
+            if (auto* const rendering = services().renderingOrNull())
+                rendering->clearVulkanMeshFrame();
+        }
+
         {
             lfs::core::Scene::Transaction txn(scene);
 
@@ -4219,6 +4231,7 @@ namespace lfs::vis::op {
             }
         }
 
+        scene_.pruneNodeSelection();
         if (desired.selected_node_uuids) {
             restoreNodeSelection(scene_, *desired.selected_node_uuids);
         } else if (desired.selected_node_names) {

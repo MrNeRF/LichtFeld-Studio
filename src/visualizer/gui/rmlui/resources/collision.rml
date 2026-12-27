@@ -37,6 +37,21 @@
             </select>
           </div>
         </div>
+        <div data-if="collision_obj" class="setting-row setting-row--aligned" data-tooltip="tooltip.collision.low_poly">
+          <span class="setting-row__label-col">@tr:collision.low_poly</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="collision_low_poly" data-attrif-disabled="collision_active" /></label>
+        </div>
+      </div>
+      <div data-if="collision_exportable &amp;&amp; collision_mesh">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.collision.keep_cells">
+          <span class="setting-row__label-col">@tr:collision.keep_cells</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="collision_keep_cells" /></label>
+        </div>
+        <div id="collision-mesh-fields"></div>
+        <div data-if="collision_mesh_triangles != ''" class="setting-row setting-row--aligned">
+          <span class="setting-row__label-col">@tr:collision.triangles</span>
+          <div class="setting-row__control-col"><span>{{collision_mesh_triangles}}</span></div>
+        </div>
       </div>
     </div>
     <div data-if="collision_active">
@@ -46,6 +61,7 @@
     <div data-if="collision_error != ''" class="text-error"><span>@tr:status.error</span>: {{collision_error}}</div>
     <div class="ep-buttons">
       <button data-if="!export_mode" class="btn btn--primary" data-attrif-disabled="collision_source == '' || collision_active || collision_temporal_blocked" data-event-click="collision_generate">@tr:new_project.create</button>
+      <button data-if="export_mode &amp;&amp; collision_mesh" class="btn btn--secondary ep-action-btn" data-tooltip="tooltip.collision.preview" data-attrif-disabled="!collision_exportable" data-event-click="collision_preview">@tr:collision.preview</button>
       <button data-if="export_mode" class="btn btn--primary ep-action-btn" data-attrif-disabled="!collision_exportable" data-event-click="collision_export">@tr:export.export</button>
       <button data-if="!collision_active" class="btn btn--secondary ep-action-btn" data-event-click="collision_close">@tr:common.cancel</button>
       <button data-if="collision_active" class="btn btn--secondary ep-action-btn" data-event-click="collision_cancel">@tr:common.cancel</button>

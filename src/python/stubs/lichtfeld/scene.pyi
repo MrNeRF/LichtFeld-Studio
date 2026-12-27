@@ -151,7 +151,17 @@ def prepare_external_cameras(rows: lichtfeld.Tensor, transform: Annotated[NDArra
 
 def generate_collision(voxel_size: float = 0.05000000074505806, opacity: float = 0.10000000149011612, auto_resolution: bool = False, cleanup: bool = True, max_gaussian_area: float = 0.0) -> None: ...
 
-def export_collision(uuid: str, path: str) -> None: ...
+def export_collision(uuid: str, path: str, low_poly: lichtfeld.io.CollisionMeshSettings | None = None) -> None: ...
+
+def preview_collision_mesh(uuid: str, settings: lichtfeld.io.CollisionMeshSettings) -> None:
+    """
+    Add the low-poly mesh of a collider to the scene; a later preview replaces it
+    """
+
+def collision_mesh_triangles(uuid: str, settings: lichtfeld.io.CollisionMeshSettings) -> int:
+    """
+    Triangles in the latest low-poly mesh of this collider with these settings, or 0
+    """
 
 def cancel_collision() -> None: ...
 

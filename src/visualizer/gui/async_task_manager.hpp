@@ -20,6 +20,7 @@
 #include "core/splat_simplify.hpp"
 #include "core/uuid.hpp"
 #include "gui/gallery_scene_publication.hpp"
+#include "io/collision_mesh.hpp"
 #include "io/loader.hpp"
 #include "io/video/video_export_options.hpp"
 #include "preprocessing/preprocess.hpp"
@@ -109,7 +110,13 @@ namespace lfs::vis {
 
             void setupEvents();
             void startCollision(core::CollisionSettings settings);
-            void startCollisionExport(core::Uuid uuid, const std::filesystem::path& path);
+            void startCollisionExport(core::Uuid uuid, const std::filesystem::path& path,
+                                      const std::optional<core::CollisionMeshSettings>& low_poly = {});
+            // Adds the low-poly mesh of a collider to the scene, replacing its previous preview, and hides
+            // the collider, whose voxels would cover it.
+            void startCollisionMeshPreview(core::Uuid uuid, core::CollisionMeshSettings settings);
+            // Triangles in the latest low-poly mesh of this collider with these settings, or 0.
+            [[nodiscard]] uint64_t collisionMeshTriangles(core::Uuid uuid, const core::CollisionMeshSettings& settings) const;
             void cancelCollision();
             [[nodiscard]] bool collisionWorkerActive() const;
             void dropSceneReplacement();
@@ -474,9 +481,32 @@ namespace lfs::vis {
             std::move_only_function<bool()> collision_replacement_;
             std::shared_ptr<const core::CollisionVolume> collision_result_;
             uint64_t collision_epoch_ = 0;
+            bool polling_collision_ = false;
             std::optional<core::Scene::CollisionSourceIdentity> collision_source_;
             core::CollisionSettings collision_settings_;
             std::atomic<float> collision_resolved_size_{0};
+            // The latest low-poly mesh, so that exporting a preview does not build it again. Holding the
+            // volume keeps its address from being reused. Only the viewer thread uses it.
+            struct CollisionMeshCache {
+                std::shared_ptr<const core::CollisionVolume> volume;
+                core::CollisionMeshSettings settings;
+                std::shared_ptr<const io::CollisionMesh> mesh;
+            };
+            struct CollisionMeshPreview {
+                core::Uuid collider;
+                std::string name;
+                glm::mat4 transform{1}; // Used only if the collider is gone by the time the mesh is ready.
+                CollisionMeshCache built;
+                std::shared_ptr<core::MeshData> mesh;
+            };
+            CollisionMeshCache collision_mesh_;
+            std::optional<CollisionMeshPreview> collision_preview_;
+            // Preview nodes and their colliders. Undo can bring back an earlier one, so all are kept.
+            std::unordered_map<core::Uuid, core::Uuid> collision_previews_;
+            [[nodiscard]] std::shared_ptr<const io::CollisionMesh> cachedCollisionMesh(
+                const std::shared_ptr<const core::CollisionVolume>& volume, const core::CollisionMeshSettings& settings) const;
+            [[nodiscard]] std::vector<core::NodeId> replaceableCollisionPreviews(const core::Uuid& collider) const;
+            void installCollisionPreview();
             void pollCollision();
             void launchCollision(std::function<bool(std::stop_token, const core::ProgressCallback&)> work);
 

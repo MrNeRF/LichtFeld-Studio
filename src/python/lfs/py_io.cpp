@@ -334,6 +334,12 @@ namespace lfs::python {
             .def_rw("max_gaussian_area", &core::CollisionSettings::max_gaussian_area)
             .def_rw("auto_resolution", &core::CollisionSettings::auto_resolution)
             .def_rw("cleanup", &core::CollisionSettings::cleanup);
+        nb::class_<core::CollisionMeshSettings>(m, "CollisionMeshSettings", "Low-poly collision mesh options")
+            .def(nb::init<>())
+            .def_rw("tolerance", &core::CollisionMeshSettings::tolerance, "Allowed root-mean-square deviation in cells")
+            .def_rw("keep_cells", &core::CollisionMeshSettings::keep_cells, "Never move the surface across a cell center, which keeps thin walls and gaps")
+            .def_rw("min_piece", &core::CollisionMeshSettings::min_piece, "Drop separate pieces shorter than this many scene units; 0 keeps all")
+            .def_rw("target_triangles", &core::CollisionMeshSettings::target_triangles, "Exceed the tolerance to approach this count; 0 is off");
         nb::class_<core::CollisionVolume>(m, "VoxelVolume")
             .def_prop_ro("occupied_count", [](const core::CollisionVolume& v) { return v.occupied_count; })
             .def_prop_ro("voxel_size", [](const core::CollisionVolume& v) { return v.settings.voxel_size; });
@@ -363,7 +369,7 @@ namespace lfs::python {
         m.def(
             "save_voxels",
             [](const core::CollisionVolume& volume, const LogicalPath& path, bool overwrite,
-               const std::vector<float>& matrix, nb::object progress) {
+               const std::vector<float>& matrix, nb::object progress, const std::optional<core::CollisionMeshSettings>& low_poly) {
                 glm::mat4 transform(1);
                 if (!matrix.empty()) {
                     if (matrix.size() != 16)
@@ -374,11 +380,12 @@ namespace lfs::python {
                     throw core::collisionError("collision.replace_required", "Voxel output already exists; approve replacement with overwrite=True", ErrorCode::InvalidArgument, core::path_to_utf8(path));
                 PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
                 nb::gil_scoped_release release;
-                io::exportCollision(volume, path, transform, {}, report);
+                io::exportCollision(volume, path, transform, {}, report, low_poly);
             },
             nb::arg("volume"), nb::arg("path"), nb::arg("overwrite") = false,
-            nb::arg("transform") = std::vector<float>{}, nb::arg("progress") = nb::none(),
-            "Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform.");
+            nb::arg("transform") = std::vector<float>{}, nb::arg("progress") = nb::none(), nb::arg("low_poly") = nb::none(),
+            "Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform. "
+            "Pass CollisionMeshSettings as low_poly to simplify the .obj mesh.");
         m.def("native_path", [](const std::filesystem::path& path, const bool force_extended) { return core::path_to_utf8(core::native_fs::native_path(path, force_extended)); }, nb::arg("path"), nb::arg("force_extended") = false, "Return a filename for filesystem I/O, including extended Windows paths. "
                                                                                                                                                                                                                                       "Use force_extended for recursive operations. Keep the original path for UI, JSON and external commands.");
 

@@ -502,6 +502,14 @@ namespace {
         ASSERT_TRUE(mesh) << mesh.error();
         EXPECT_FLOAT_EQ(std::get<lfs::core::args::VoxelizeMode>(*mesh).settings.voxel_size, .05f);
         EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.obj", "--reject-white"}));
+        EXPECT_FALSE(std::get<lfs::core::args::VoxelizeMode>(*mesh).low_poly);
+        const auto low_poly = parse({"lfs", "voxelize", source, "out.obj", "--low-poly", "--tolerance", "1.5", "--min-piece", ".2", "--target-triangles", "5000", "--allow-thin-loss"});
+        ASSERT_TRUE(low_poly) << low_poly.error();
+        EXPECT_EQ(std::get<lfs::core::args::VoxelizeMode>(*low_poly).low_poly, (CollisionMeshSettings{1.5f, false, .2f, 5000}));
+        EXPECT_EQ(std::get<lfs::core::args::VoxelizeMode>(*parse({"lfs", "voxelize", source, "out.obj", "--low-poly"})).low_poly, CollisionMeshSettings{});
+        EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.voxel.json", "--low-poly"}));
+        EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.obj", "--tolerance", "1"}));
+        EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.obj", "--low-poly", "--tolerance", "-1"}));
     }
     namespace fs = lfs::core::native_fs;
     using namespace lfs::test::licht;
@@ -858,6 +866,179 @@ namespace {
         lfs::io::exportCollision(volume(), path);
         EXPECT_EQ(ObjMesh(read(path)).quads.size(), 6);
         EXPECT_EQ(read(binary), "unrelated");
+    }
+    // Crossings of a ray along +x, slightly off the cell centers so that it misses every edge:
+    // 1 inside a closed, outward-facing mesh and 0 outside.
+    std::vector<int> centerWindings(const CollisionVolume& v, const lfs::io::CollisionMesh& mesh) {
+        const auto dims = v.dimensions;
+        std::vector<int> winding(size_t(dims.x) * dims.y * dims.z);
+        const glm::dvec2 offset(1e-7, 1.7e-7);
+        for (const auto& t : mesh.triangles) {
+            const glm::dvec3 a(mesh.vertices[t[0]]), b(mesh.vertices[t[1]]), c(mesh.vertices[t[2]]);
+            const auto lo = glm::min(a, glm::min(b, c)), hi = glm::max(a, glm::max(b, c));
+            const auto normal = glm::cross(b - a, c - a);
+            if (normal.x == 0)
+                continue;
+            for (int z = std::max(0, int(lo.z) / 2 - 1); z < std::min<int>(dims.z, int(hi.z) / 2 + 1); ++z)
+                for (int y = std::max(0, int(lo.y) / 2 - 1); y < std::min<int>(dims.y, int(hi.y) / 2 + 1); ++y) {
+                    const glm::dvec2 p(2 * y + 1 + offset.x, 2 * z + 1 + offset.y);
+                    const auto side = [&](const glm::dvec3& u, const glm::dvec3& w) { return ((w.y - u.y) * (p.y - u.z) - (w.z - u.z) * (p.x - u.y)) * normal.x > 0; };
+                    if (!side(a, b) || !side(b, c) || !side(c, a))
+                        continue;
+                    const double x = a.x - (normal.y * (p.x - a.y) + normal.z * (p.y - a.z)) / normal.x;
+                    for (int i = 0; i < dims.x && 2 * i + 1 < x; ++i)
+                        winding[i + size_t(dims.x) * (y + size_t(dims.y) * z)] += normal.x > 0 ? 1 : -1;
+                }
+        }
+        return winding;
+    }
+    void expectClosed(const lfs::io::CollisionMesh& mesh) {
+        std::set<std::pair<uint32_t, uint32_t>> edges;
+        size_t repeated = 0;
+        for (const auto& t : mesh.triangles) {
+            const auto a = mesh.vertices.at(t[0]);
+            EXPECT_NE(glm::cross(glm::dvec3(mesh.vertices.at(t[1]) - a), glm::dvec3(mesh.vertices.at(t[2]) - a)), glm::dvec3(0));
+            for (int i = 0; i < 3; ++i)
+                repeated += !edges.insert({t[i], t[(i + 1) % 3]}).second;
+        }
+        EXPECT_EQ(repeated, 0) << "An edge has more than two faces";
+        EXPECT_TRUE(std::ranges::all_of(edges, [&](const auto& edge) { return edges.contains({edge.second, edge.first}); })) << "The mesh has an open edge";
+    }
+    // Noise, diagonal contacts, one-cell walls and gaps, cavities, and cells on every side of the grid.
+    std::vector<CollisionVolume> lowPolyVolumes() {
+        std::mt19937 random(11);
+        std::vector<bool> noise(21 * 13 * 9);
+        for (size_t i = 0; i < noise.size(); ++i)
+            noise[i] = random() % 2;
+        return {
+            octree({5, 6, 7}, [](glm::ivec3) { return true; }),
+            octree({21, 13, 9}, [&](glm::ivec3 p) { return bool(noise[p.x + 21 * (p.y + 13 * p.z)]); }),
+            octree({8, 8, 8}, [](glm::ivec3 p) { return (p.x + p.y + p.z) % 2 == 0; }),
+            octree({90, 70, 20}, [](glm::ivec3 p) { return p.z == p.x / 9 || p.z == p.x / 9 + 2 || (p.y == 35 && p.z > 3) || p.x == 64; }),
+            octree({37, 32, 33}, [](glm::ivec3 p) { return glm::any(glm::lessThan(p, glm::ivec3(8))) || glm::any(glm::greaterThan(p, glm::ivec3(20))); }),
+            octree({140, 40, 40}, [](glm::ivec3 p) { return glm::length(glm::vec3(p) - glm::vec3(66, 20, 20)) < 18 || p.y < 2 || (p.x + 3 * p.z) % 47 == 0; }),
+        };
+    }
+    TEST(CollisionMesh, StaysClosedAndKeepsEveryCellOnItsSide) {
+        size_t index = 0;
+        for (const auto& v : lowPolyVolumes()) {
+            size_t exact = 0;
+            for (const float tolerance : {0.f, .5f, 100.f}) {
+                SCOPED_TRACE(::testing::Message() << index << " " << tolerance);
+                const auto mesh = lfs::io::buildCollisionMesh(v, {.tolerance = tolerance});
+                expectClosed(mesh);
+                const auto winding = centerWindings(v, mesh);
+                size_t wrong = 0;
+                for (const auto p : cells(v.dimensions))
+                    wrong += winding[p.x + size_t(v.dimensions.x) * (p.y + size_t(v.dimensions.y) * p.z)] != int(v.occupied(p));
+                EXPECT_EQ(wrong, 0);
+                if (tolerance == 0)
+                    exact = mesh.triangles.size();
+                EXPECT_LE(mesh.triangles.size(), exact);
+            }
+            // Without the guard the mesh is smaller and still closed.
+            const auto loose = lfs::io::buildCollisionMesh(v, {.tolerance = 1, .keep_cells = false});
+            expectClosed(loose);
+            ++index;
+        }
+    }
+    TEST(CollisionMesh, IsTheSameOnEveryRun) {
+        const auto v = lowPolyVolumes().back();
+        const auto first = lfs::io::buildCollisionMesh(v, {}), second = lfs::io::buildCollisionMesh(v, {});
+        EXPECT_EQ(first.vertices, second.vertices);
+        EXPECT_EQ(first.triangles, second.triangles);
+        // Spans chunks and exceeds the single-pass threshold (100k triangles) to exercise parallel group passes.
+        const auto multi_group = octree({72, 48, 8}, [](glm::ivec3 p) { return (p.x + p.y + p.z) % 2 == 0; });
+        const auto a = lfs::io::buildCollisionMesh(multi_group, {}), b = lfs::io::buildCollisionMesh(multi_group, {});
+        EXPECT_GT(a.triangles.size(), 100000u);
+        EXPECT_EQ(a.vertices, b.vertices);
+        EXPECT_EQ(a.triangles, b.triangles);
+        expectClosed(a);
+    }
+    TEST(CollisionMesh, PieceAndTriangleLimits) {
+        // A 20-cell slab, a 3-cell cube and a single cell; cells are .25 units wide.
+        const auto v = octree({40, 24, 8}, [](glm::ivec3 p) {
+            return (p.x < 20 && p.y < 20 && p.z < 2) || (glm::all(glm::greaterThanEqual(p, glm::ivec3(30, 4, 2))) && glm::all(glm::lessThan(p, glm::ivec3(33, 7, 5)))) || p == glm::ivec3(36, 20, 6);
+        });
+        const auto inside = [&](const lfs::io::CollisionMeshSettings& settings) {
+            const auto winding = centerWindings(v, lfs::io::buildCollisionMesh(v, settings));
+            return std::ranges::count(winding, 1);
+        };
+        EXPECT_EQ(inside({}), 800 + 27 + 1);
+        EXPECT_EQ(inside({.min_piece = .5f}), 800 + 27);
+        EXPECT_EQ(inside({.min_piece = .75f}), 800 + 27); // Exactly as long as the limit: kept.
+        EXPECT_EQ(inside({.min_piece = 1}), 800);
+        collision_test::expectError([&] { lfs::io::buildCollisionMesh(v, {.min_piece = 6}); }, "collision.pieces_empty");
+        const auto ball = octree({40, 40, 40}, [](glm::ivec3 p) { return glm::length(glm::vec3(p) - 19.5f) < 18; });
+        EXPECT_GT(lfs::io::buildCollisionMesh(ball, {}).triangles.size(), 100);
+        const auto limited = lfs::io::buildCollisionMesh(ball, {.target_triangles = 100});
+        EXPECT_LE(limited.triangles.size(), 100);
+        expectClosed(limited);
+        for (const auto settings : {CollisionMeshSettings{.tolerance = -1}, {.tolerance = NAN}, {.min_piece = -1}, {.min_piece = INFINITY}, {.target_triangles = UINT64_MAX}})
+            collision_test::expectError([&] { lfs::io::buildCollisionMesh(v, settings); }, "collision.mesh_settings_invalid");
+    }
+    TEST(CollisionMesh, RejectsAHugeSolidBeforeListingItsBlocks) {
+        CollisionVolume v;
+        v.edge = 1 << 21;
+        v.dimensions = glm::ivec3(v.edge);
+        v.words = {1};
+        v.occupied_count = uint64_t(1) << 63;
+        collision_test::expectError([&] { lfs::io::buildCollisionMesh(v, {}); }, "collision.output_limit");
+    }
+    TEST_F(CollisionExportTest, LowPolyObjFacesOutwardForAnyAffineTransform) {
+        path = directory / "low.obj";
+        glm::mat4 mirrored = glm::scale(glm::translate(glm::mat4(1), {-3, 2, 1}), {-2, 1, 1});
+        auto sheared = glm::rotate(glm::translate(glm::mat4(1), {3, 4, 5}), .7f, glm::normalize(glm::vec3(1, 2, 3)));
+        sheared = glm::scale(sheared, {1, 2, .5f});
+        sheared[1] += .3f * sheared[0];
+        const auto v = volume({21, 13, 9});
+        const auto mesh = lfs::io::buildCollisionMesh(v, {});
+        for (const auto& world : {glm::mat4(1), mirrored, sheared}) {
+            lfs::io::exportCollision(v, path, world, {}, {}, CollisionMeshSettings{});
+            std::istringstream lines(read(path));
+            std::vector<glm::dvec3> vertices;
+            double volume = 0;
+            size_t faces = 0;
+            for (std::string line; std::getline(lines, line);) {
+                std::istringstream fields(line);
+                std::string kind;
+                fields >> kind;
+                if (kind == "v") {
+                    auto& p = vertices.emplace_back();
+                    fields >> p.x >> p.y >> p.z;
+                } else if (kind == "f") {
+                    std::array<size_t, 3> t{};
+                    fields >> t[0] >> t[1] >> t[2];
+                    volume += glm::dot(vertices.at(t[0] - 1), glm::cross(vertices.at(t[1] - 1), vertices.at(t[2] - 1))) / 6;
+                    ++faces;
+                }
+                ASSERT_TRUE(fields);
+            }
+            EXPECT_EQ(vertices.size(), mesh.vertices.size());
+            EXPECT_EQ(faces, mesh.triangles.size());
+            const auto expected = glm::dvec3(glm::dmat4(world) * glm::dvec4(lfs::io::collisionMeshPosition(v, mesh.vertices[0]), 1));
+            EXPECT_LT(glm::length(vertices.at(0) - expected), 1e-6);
+            // Cut corners make the mesh slightly smaller than the voxels.
+            const double cells = double(v.occupied_count) * std::pow(double(v.settings.voxel_size), 3) * std::abs(glm::determinant(glm::dmat3(world)));
+            EXPECT_GT(volume, .85 * cells);
+            EXPECT_LE(volume, 1.0001 * cells);
+        }
+    }
+    TEST_F(CollisionExportTest, LowPolyFailuresPreserveTheDestination) {
+        path = directory / "scene.obj";
+        write(path, "old-obj");
+        const auto pair = directory / "scene.voxel.json";
+        collision_test::expectError([&] { lfs::io::exportCollision(volume(), pair, glm::mat4(1), {}, {}, CollisionMeshSettings{}); }, "collision.low_poly_obj");
+        EXPECT_FALSE(fs::exists(pair));
+        const auto v = lowPolyVolumes().back();
+        for (const float limit : {0.f, .3f, .6f, .95f}) {
+            EXPECT_THROW(lfs::io::exportCollision(v, path, glm::mat4(1), {}, [&](float p, const std::string&) { return p < limit; }, CollisionMeshSettings{}), OperationCancelled);
+            EXPECT_EQ(read(path), "old-obj");
+        }
+        std::stop_source stop;
+        stop.request_stop();
+        EXPECT_THROW(lfs::io::buildCollisionMesh(v, {}, stop.get_token()), OperationCancelled);
+        EXPECT_EQ(std::distance(fs::directory_iterator(directory), std::filesystem::directory_iterator{}), 1);
     }
     TEST_F(CollisionExportTest, DatasetSourceCarriesLocaleKey) {
         const auto dataset = directory / "transforms.json";

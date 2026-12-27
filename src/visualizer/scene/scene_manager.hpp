@@ -221,6 +221,8 @@ namespace lfs::vis {
         void removeFromSelection(const std::string& name);
         void removeFromSelection(core::NodeId id);
         void clearSelection();
+        // Drops selected ids whose nodes are gone.
+        void pruneNodeSelection();
         [[nodiscard]] std::string getSelectedNodeName() const;
         [[nodiscard]] std::vector<std::string> getSelectedNodeNames() const;
         [[nodiscard]] std::vector<core::NodeId> getSelectedNodeIds() const;
