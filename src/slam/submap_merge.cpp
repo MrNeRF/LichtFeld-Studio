@@ -31,6 +31,7 @@
 #include <core/native_fs.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/path_utils.hpp>
+#include <core/uuid.hpp>
 #include <cstdio>
 #include <format>
 #include <limits>
@@ -2609,6 +2610,32 @@ namespace lfs::slam {
         return inputs;
     }
 
+    constexpr double kSubmapTimestampTolerance = 0.001;
+
+    // Use the same timestamp tolerance for the worker and its frame-budget estimate.
+    [[nodiscard]] static double nextSubmapSampleTime(double timestamp, double target_fps) {
+        return timestamp + 1.0 / std::max(1.0, target_fps) - kSubmapTimestampTolerance;
+    }
+
+    size_t VideoChunkPlan::estimatedSamples(const size_t source_frames, const double target_fps) const {
+        // Count source frame indices, not rounded durations. Interior ends are inclusive,
+        // but even the terminal split cannot sample the frame past EOF.
+        const double fps = clock.fps;
+        const double step = nextSubmapSampleTime(0.0, target_fps);
+        if (!source_frames || !(fps > 0.0 && std::isfinite(fps) && step > 0.0))
+            return std::numeric_limits<size_t>::max();
+        constexpr double decode_tolerance = 1e-6; // Video::next minimum timestamp comparison.
+        const auto bounded = [source_frames](double index) {
+            return index >= double(source_frames) ? source_frames : static_cast<size_t>(index);
+        };
+        const size_t first = bounded(std::ceil(std::max(0.0, local_start_s - decode_tolerance) * fps));
+        const size_t end = local_end_s > 0.0
+                               ? bounded(1.0 + std::floor((local_end_s + kSubmapTimestampTolerance) * fps))
+                               : source_frames;
+        const size_t stride = bounded(std::max(1.0, std::ceil((step - decode_tolerance) * fps)));
+        return first < end ? 1 + (end - first - 1) / stride : 0;
+    }
+
     std::vector<VideoChunkPlan> planOverlappingChunks(
         const std::filesystem::path& video_path,
         const double total_duration_s,
@@ -3713,13 +3740,36 @@ namespace lfs::slam {
         std::vector<TrackedSubmap> submaps(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
-        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
+        std::vector<ParallelSubmapResult::ImagePaths> worker_img_paths(chunks.size());
+        // Declared before the worker threads so unwinding joins them before cleanup.
+        // Never sweep the caller's directory, even when it was empty on entry.
+        struct WorkerImages {
+            std::filesystem::path directory;
+            ~WorkerImages() {
+                if (directory.empty())
+                    return;
+                try {
+                    std::error_code ec;
+                    core::native_fs::remove_all(directory, ec);
+                    if (ec)
+                        LOG_WARN("Cannot discard provisional SLAM images in {}: {}", core::path_to_utf8(directory), ec.message());
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): report to stderr if cleanup or logging throws during unwinding.
+                    (void)std::fputs("Cannot discard provisional SLAM images\n", stderr);
+                }
+            }
+        } images;
         if (!options.camera_image_directory.empty()) {
-            lfs::core::native_fs::create_directories(options.camera_image_directory);
+            core::native_fs::create_directories(options.camera_image_directory);
+            auto dir = options.camera_image_directory / ("parallel-" + core::generate_uuid_v4().to_string());
+            if (!core::native_fs::create_directory(dir))
+                throw std::filesystem::filesystem_error("create_directory", dir, std::make_error_code(std::errc::file_exists));
+            images.directory = std::move(dir);
         }
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
+        std::atomic<size_t> frame_attempts{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4208,6 +4258,11 @@ namespace lfs::slam {
             }
         };
 
+        auto remember_error = [&] {
+            std::lock_guard lock(err_mutex);
+            if (!first_error)
+                first_error = std::current_exception();
+        };
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
             SkyMaskTracker sky_tracker(
@@ -4225,14 +4280,14 @@ namespace lfs::slam {
                 if (idx >= chunks.size())
                     break;
                 const auto& chunk = chunks[idx];
-                sky_tracker.resetForClip();
-                {
-                    std::lock_guard lock(follow_state->mutex);
-                    follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
-                    follow_state->statuses[idx].progress = 0.01f;
-                }
-                emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                 try {
+                    sky_tracker.resetForClip();
+                    {
+                        std::lock_guard lock(follow_state->mutex);
+                        follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
+                        follow_state->statuses[idx].progress = 0.01f;
+                    }
+                    emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
@@ -4281,7 +4336,6 @@ namespace lfs::slam {
                     engine::SlamEngine eng(cam_model, ecfg, stop);
 
                     double next_t = chunk.local_start_s;
-                    const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
                     SubmapTrackingCounts counts;
                     size_t local_keyframes = 0;
@@ -4320,11 +4374,13 @@ namespace lfs::slam {
                     }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
-                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
+                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
                             break;
-                        if (options.maximum_frames > 0 && local_frames >= options.maximum_frames)
+                        // Metadata can underestimate the length. Never merge a race-dependent prefix.
+                        if (options.maximum_frames &&
+                            frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
                             break;
-                        next_t = vf.timestamp + step_s - 0.001;
+                        next_t = nextSubmapSampleTime(vf.timestamp, options.target_fps);
                         if (vf.orientation.has_value())
                             local_has_attitude = true;
 
@@ -4563,16 +4619,18 @@ namespace lfs::slam {
                             if (has_mask) {
                                 worker_masks[idx][fid] = vf.mask.clone();
                             }
-                            if (!options.camera_image_directory.empty() && vf.rgb.is_valid()) {
+                            if (!images.directory.empty() && vf.rgb.is_valid()) {
                                 const auto full_rgb = vf.rgb.cpu().contiguous();
                                 const auto img_path =
-                                    options.camera_image_directory /
+                                    images.directory /
                                     std::format("clip{:02}_sub{:02}_frame_{:012}.jpg",
                                                 fclip, idx, std::llround(fts * 1e6));
                                 try {
                                     core::save_image_u8(img_path, full_rgb, 92);
                                     worker_img_paths[idx][fid] = img_path;
                                 } catch (const std::exception& e) {
+                                    std::error_code ec;
+                                    core::native_fs::remove(img_path, ec);
                                     LOG_WARN("Parallel submap JPEG write failed for {}: {}",
                                              core::path_to_utf8(img_path), e.what());
                                 }
@@ -4858,6 +4916,7 @@ namespace lfs::slam {
                                     std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(), local_frames));
                     }
                 } catch (const std::exception& e) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}: {}", idx, e.what());
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4868,10 +4927,8 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 } catch (...) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}", idx);
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4882,9 +4939,6 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 }
             }
             sky_tracker.release();
@@ -4893,7 +4947,14 @@ namespace lfs::slam {
         std::vector<std::jthread> threads;
         threads.reserve(workers);
         for (size_t w = 0; w < workers; ++w)
-            threads.emplace_back(worker_fn);
+            threads.emplace_back([&] {
+                try {
+                    worker_fn();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): preserve setup or callback exceptions for rethrow after joining.
+                    remember_error();
+                }
+            });
         threads.clear(); // Join all workers cleanly.
 
         auto populate_chunk_accounting = [&](SubmapMergeReport& rep) {
@@ -4951,8 +5012,13 @@ namespace lfs::slam {
 
         if (first_error) {
             populate_chunk_accounting(out.merge_report);
-            if (live && live->on_merge_report)
-                live->on_merge_report(out.merge_report);
+            if (live && live->on_merge_report) {
+                try {
+                    live->on_merge_report(out.merge_report);
+                } catch (...) {
+                    LOG_WARN("Unable to publish failed submap report");
+                }
+            }
             std::rethrow_exception(first_error);
         }
 
@@ -4968,9 +5034,11 @@ namespace lfs::slam {
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
             for (auto& [fid, mask] : worker_masks[idx])
                 out.keyframe_masks.emplace(fid, std::move(mask));
-            for (auto& [fid, p] : worker_img_paths[idx])
-                out.keyframe_image_paths.emplace(fid, std::move(p));
         }
+        // An underestimated duration may have exhausted the budget out of order.
+        // Leave the map empty so Session retries in recording order.
+        if (!stop.stop_requested() && options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
+            return out;
         for (const auto& sm : submaps) {
             if (sm.map && sm.map->numKeyframes() > 0) {
                 out.merged_camera = sm.camera;
@@ -4999,11 +5067,21 @@ namespace lfs::slam {
         }
         populate_chunk_accounting(out.merge_report);
 
-        if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
-            out.gps_metric_report =
-                engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
-        }
+        out.finishMerge(worker_img_paths, stop);
+        if (!out.keyframe_image_paths.empty())
+            images.directory.clear();
         return out;
+    }
+
+    void ParallelSubmapResult::finishMerge(std::vector<ImagePaths>& worker_images, const std::stop_token stop) {
+        if (!merged_map || merged_map->numKeyframes() == 0)
+            return;
+        if (!stop.stop_requested())
+            gps_metric_report = engine::SlamEngine::applyGpsMetricRescalingToMap(*merged_map, merged_camera);
+
+        // Session publishes a nonempty map even when cancellation interrupted the merge.
+        for (auto& paths : worker_images)
+            keyframe_image_paths.merge(paths);
     }
 
     void populateSnapshotFromMergedMap(const ParallelSubmapResult& result, Snapshot& state) {

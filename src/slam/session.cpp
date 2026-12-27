@@ -3283,8 +3283,8 @@ namespace lfs::slam {
                 const int requested_parallel_workers = submapWorkers(
                     clip_paths.size(), total_duration, options.range, options.realtime,
                     options.parallel_submap_workers, options.start_timestamp);
+                std::vector<VideoChunkPlan> chunks;
                 if (requested_parallel_workers >= 2 && !stop.stop_requested()) {
-                    std::vector<VideoChunkPlan> chunks;
                     if (clip_paths.size() >= 2) {
                         chunks.reserve(clip_paths.size());
                         for (size_t i = 0; i < clip_paths.size(); ++i) {
@@ -3303,8 +3303,21 @@ namespace lfs::slam {
                             chunks[i].clip_label = std::format("Segment {}", i + 1);
                         }
                     }
-                    for (auto& chunk : chunks)
+                    size_t remaining = options.maximum_frames;
+                    for (auto& chunk : chunks) {
                         chunk.clock = clip_clocks[chunk.clip_index];
+                        if (!options.maximum_frames)
+                            continue;
+                        const size_t samples = chunk.estimatedSamples(timeline[chunk.clip_index].frame_count, options.target_fps);
+                        if (samples > remaining) {
+                            LOG_INFO("Tracking in recording order to respect the {} frame limit", options.maximum_frames);
+                            chunks.clear();
+                            break;
+                        }
+                        remaining -= samples;
+                    }
+                }
+                if (!chunks.empty() && !stop.stop_requested()) {
                     parallel_submap_entered = true;
                     state.duration = total_duration;
                     state.phase = SlamPhase::Tracking;
@@ -3541,7 +3554,7 @@ namespace lfs::slam {
                     state.preview_source_lens_left = 0;
                     parallel_submap_entered = false;
                     publish(state);
-                    LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");
+                    LOG_WARN("Parallel submap tracking produced no usable map; falling back to sequential tracking");
                 }
 
                 const double initial_seek_time =
