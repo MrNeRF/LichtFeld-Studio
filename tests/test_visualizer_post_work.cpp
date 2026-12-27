@@ -26345,6 +26345,8 @@ namespace lfs::vis::gui {
             ASSERT_EQ(meshes().size(), 1);
             const auto first = meshes().front()->uuid;
             const auto faces = meshes().front()->mesh->face_count();
+            const auto cached_mesh = tasks().collision_mesh_.mesh;
+            ASSERT_NE(cached_mesh, nullptr);
             auto& manager = *viewer_->getSceneManager();
             manager.selectNode(meshes().front()->id);
             // The first mesh cannot be added at all. With the second, a scene observer fails after the old preview is gone.
@@ -26356,6 +26358,7 @@ namespace lfs::vis::gui {
                 EXPECT_FALSE(bool(scene().getNodeByUuid(uuid)->visible));
                 EXPECT_EQ(manager.getSelectedNodeIds(), std::vector{meshes().front()->id});
                 EXPECT_EQ(tasks().collision_previews_.size(), 1);
+                EXPECT_EQ(tasks().collision_mesh_.mesh, cached_mesh);
                 EXPECT_EQ(op::undoHistory().undoCount(), steps + 1);
             };
             EXPECT_THROW(installPreview(uuid, nullptr), lfs::Exception);
@@ -26368,13 +26371,33 @@ namespace lfs::vis::gui {
             scene().getNodeByUuid(first)->locked.setQuiet(false);
             expectKept();
 
-            // An observer that throws while the new mesh is added cancels the replacement.
+            // An observer that throws or locks the previous preview while adding cancels the replacement.
             enum class Fail { Never,
                               WhileAdding,
+                              LockWhileAdding,
+                              ReentrantStart,
                               AfterRemoval };
             const auto fail = std::make_shared<Fail>(Fail::Never);
-            events::state::SceneChanged::when([this, first, fail](const auto&) {
-                if (*fail != Fail::Never && (*fail == Fail::WhileAdding) == (scene().getNodeByUuid(first) != nullptr)) {
+            const auto reentrant_blocked = std::make_shared<bool>(false);
+            events::state::SceneChanged::when([this, uuid, first, fail, reentrant_blocked](const auto&) {
+                if (*fail == Fail::Never)
+                    return;
+                if (*fail == Fail::LockWhileAdding && scene().getNodeByUuid(first) != nullptr) {
+                    *fail = Fail::Never;
+                    scene().getNodeByUuid(first)->locked.setQuiet(true);
+                    return;
+                }
+                if (*fail == Fail::ReentrantStart && scene().getNodeByUuid(first) != nullptr) {
+                    *fail = Fail::Never;
+                    tasks().pollCollision();
+                    try {
+                        tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+                    } catch (const lfs::Exception&) {
+                        *reentrant_blocked = true;
+                    }
+                    return;
+                }
+                if ((*fail == Fail::WhileAdding) == (scene().getNodeByUuid(first) != nullptr)) {
                     *fail = Fail::Never;
                     throw std::bad_alloc();
                 }
@@ -26382,6 +26405,14 @@ namespace lfs::vis::gui {
             *fail = Fail::WhileAdding;
             EXPECT_THROW(installPreview(uuid, copyPreview()), std::bad_alloc);
             EXPECT_EQ(*fail, Fail::Never);
+            expectKept();
+
+            // A reentrant observer locking the previous preview during add aborts replacement before history commits.
+            *fail = Fail::LockWhileAdding;
+            EXPECT_THROW(installPreview(uuid, copyPreview()), lfs::Exception);
+            EXPECT_EQ(*fail, Fail::Never);
+            EXPECT_TRUE(scene().getNodeByUuid(first)->locked);
+            scene().getNodeByUuid(first)->locked.setQuiet(false);
             expectKept();
 
             // Once the old preview is gone, the replacement is completed instead.
@@ -26397,6 +26428,17 @@ namespace lfs::vis::gui {
             ASSERT_EQ(meshes().size(), 1);
             EXPECT_EQ(meshes().front()->uuid, first);
             EXPECT_EQ(meshes().front()->mesh->face_count(), faces);
+
+            // Reentrant pollCollision()/startCollisionMeshPreview() during completion does not double-consume the worker.
+            *fail = Fail::ReentrantStart;
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            ASSERT_NO_THROW(finish());
+            EXPECT_EQ(*fail, Fail::Never);
+            EXPECT_TRUE(*reentrant_blocked);
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
         }
 
         void ReplacingMeshPreviewReleasesTheOldMesh() {
@@ -26451,7 +26493,19 @@ namespace lfs::vis::gui {
             EXPECT_EQ(meshes().front()->parent_id, NULL_NODE);
             EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last}));
 
-            // Another document starts without them.
+            // History clear preserves preview mappings for Redo; non-history clear (e.g. replace-first import) drops them.
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            events::state::SceneCleared{.from_history = true}.emit();
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            events::state::SceneCleared{.from_history = false}.emit();
+            EXPECT_TRUE(tasks().collision_previews_.empty());
+            EXPECT_FALSE(tasks().collision_mesh_.mesh);
+
+            // Another document starts without them via clearScene too.
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            finish();
             EXPECT_FALSE(tasks().collision_previews_.empty());
             EXPECT_TRUE(tasks().collision_mesh_.mesh);
             ASSERT_TRUE(viewer_->clearScene());

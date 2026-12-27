@@ -2967,14 +2967,42 @@ namespace lfs::app {
              {{"tolerance", {{"type", "number"}, {"description", "Allowed root-mean-square deviation in cells; default 0.5"}}},
               {"keep_cells", {{"type", "boolean"}, {"description", "Never move the surface across a cell center, which keeps thin walls and gaps; default true"}}},
               {"min_piece", {{"type", "number"}, {"description", "Drop separate pieces shorter than this many scene units; default 0 keeps all"}}},
-              {"target_triangles", {{"type", "integer"}, {"description", "Exceed the tolerance to approach this count; default 0 is off"}}}}}};
+              {"target_triangles", {{"type", "integer"}, {"description", "Exceed the tolerance and keep_cells to approach this count; default 0 is off"}}}}}};
         const auto collision_mesh_settings = [](const json& args) {
-            const core::CollisionMeshSettings defaults;
-            return core::CollisionMeshSettings{
-                .tolerance = args.value("tolerance", defaults.tolerance),
-                .keep_cells = args.value("keep_cells", defaults.keep_cells),
-                .min_piece = args.value("min_piece", defaults.min_piece),
-                .target_triangles = args.value("target_triangles", defaults.target_triangles)};
+            if (!args.is_object())
+                throw std::invalid_argument("Parameter 'low_poly' must be an object");
+            core::CollisionMeshSettings settings;
+            const auto read_number = [&](const char* key, float& out) {
+                if (const auto it = args.find(key); it != args.end() && !it->is_null()) {
+                    if (!it->is_number())
+                        throw std::invalid_argument(std::format("Parameter 'low_poly.{}' must be a number", key));
+                    const double v = it->get<double>();
+                    if (!std::isfinite(v) || v < 0.0 || v > double(std::numeric_limits<float>::max()))
+                        throw std::invalid_argument(std::format("Parameter 'low_poly.{}' must be a finite non-negative number", key));
+                    out = static_cast<float>(v);
+                }
+            };
+            read_number("tolerance", settings.tolerance);
+            read_number("min_piece", settings.min_piece);
+            if (const auto it = args.find("keep_cells"); it != args.end() && !it->is_null()) {
+                if (!it->is_boolean())
+                    throw std::invalid_argument("Parameter 'low_poly.keep_cells' must be a boolean");
+                settings.keep_cells = it->get<bool>();
+            }
+            if (const auto it = args.find("target_triangles"); it != args.end() && !it->is_null()) {
+                if (it->is_number_unsigned()) {
+                    settings.target_triangles = it->get<uint64_t>();
+                } else if (it->is_number_integer()) {
+                    const int64_t v = it->get<int64_t>();
+                    if (v < 0)
+                        throw std::invalid_argument("Parameter 'low_poly.target_triangles' must be a non-negative integer");
+                    settings.target_triangles = static_cast<uint64_t>(v);
+                } else {
+                    throw std::invalid_argument("Parameter 'low_poly.target_triangles' must be an integer");
+                }
+            }
+            settings.validate();
+            return settings;
         };
         registry.register_tool(
             McpTool{.name = "scene.export_collision",
@@ -3003,7 +3031,10 @@ namespace lfs::app {
                     const auto uuid = core::Uuid::from_string(args.at("uuid").get<std::string>());
                     if (!uuid || !viewer_impl->getGuiManager())
                         throw std::invalid_argument("Invalid collision UUID or unavailable GUI");
-                    viewer_impl->getGuiManager()->asyncTasks().startCollisionMeshPreview(*uuid, collision_mesh_settings(args.value("low_poly", json::object())));
+                    core::CollisionMeshSettings settings;
+                    if (args.contains("low_poly") && !args.at("low_poly").is_null())
+                        settings = collision_mesh_settings(args.at("low_poly"));
+                    viewer_impl->getGuiManager()->asyncTasks().startCollisionMeshPreview(*uuid, settings);
                     return json{{"job_id", "collision.main"}};
                 });
             });

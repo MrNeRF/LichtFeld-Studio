@@ -481,6 +481,7 @@ namespace lfs::vis {
             std::move_only_function<bool()> collision_replacement_;
             std::shared_ptr<const core::CollisionVolume> collision_result_;
             uint64_t collision_epoch_ = 0;
+            bool polling_collision_ = false;
             std::optional<core::Scene::CollisionSourceIdentity> collision_source_;
             core::CollisionSettings collision_settings_;
             std::atomic<float> collision_resolved_size_{0};

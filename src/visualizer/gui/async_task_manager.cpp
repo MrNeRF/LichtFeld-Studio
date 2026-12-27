@@ -2023,6 +2023,12 @@ namespace lfs::vis::gui {
                 cancelImport(false);
         });
         state::SceneCleared::when([this](const auto& event) {
+            // Replace-first splat imports clear via replaceScene(internal_import=true),
+            // which suppresses SceneReplacing and notifies through SceneCleared.
+            if (!event.from_history) {
+                collision_mesh_ = {};
+                collision_previews_.clear();
+            }
             // Normal import replacement emits SceneCleared too; only history
             // restoration is a new explicit boundary here. Gallery retains
             // master's epoch invalidation on all scene clears.
@@ -4745,7 +4751,6 @@ namespace lfs::vis::gui {
         auto* scene_manager = viewer_->getSceneManager();
         if (!scene_manager)
             throw core::collisionError("runtime.no_scene_manager", "No scene manager");
-        collision_mesh_ = std::move(preview.built);
         auto& scene = scene_manager->getScene();
         const op::SceneGraphCaptureOptions options{.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true};
         // Replace this collider's previous preview unless it was deleted, so that trying settings does not pile up nodes.
@@ -4768,6 +4773,8 @@ namespace lfs::vis::gui {
             }
         };
         const auto remove = [&](const core::NodeId node) {
+            if (node == core::NULL_NODE)
+                return;
             // The viewport draws from a pointer to the mesh.
             if (auto* rendering = viewer_->getRenderingManager())
                 rendering->clearVulkanMeshFrame();
@@ -4795,6 +4802,11 @@ namespace lfs::vis::gui {
             const auto added = std::ranges::find(after.roots, uuid, &op::SceneGraphNodeSnapshot::uuid);
             if (added == after.roots.end() || !added->mesh)
                 throw core::collisionError("selection.operation_failed_generic", "The collision mesh node was removed while it was added");
+            // Re-check locks after synchronous scene notifications during addMesh/visibility updates.
+            for (const auto node : previous) {
+                if (const auto removable = scene_manager->canRemoveNode(node); !removable)
+                    throw core::collisionError("collision.preview_locked", removable.error());
+            }
             // The new node takes over the name once the previous preview is gone.
             if (std::ranges::contains(previous, scene.getNodeIdByName(preview.name)))
                 added->name = preview.name;
@@ -4814,9 +4826,22 @@ namespace lfs::vis::gui {
             }
             attempt([] { throw; });
         }
-        for (const auto node : previous)
+        bool replacement_incomplete = false;
+        for (const auto node : previous) {
             remove(node);
-        attempt([&] { scene.renameNode(scene.getNodeIdByUuid(uuid), name); });
+            if (scene.getNodeById(node))
+                replacement_incomplete = true;
+        }
+        if (const auto added_id = scene.getNodeIdByUuid(uuid); added_id != core::NULL_NODE) {
+            if (const auto* added_node = scene.getNodeById(added_id); added_node && added_node->name != name) {
+                attempt([&] { scene.renameNode(added_id, name); });
+                if (const auto* renamed = scene.getNodeById(added_id); !renamed || renamed->name != name)
+                    replacement_incomplete = true;
+            }
+        }
+        if (replacement_incomplete)
+            throw core::collisionError("selection.operation_failed_generic", "Failed to finalize collision preview replacement");
+        collision_mesh_ = std::move(preview.built);
     }
 
     void AsyncTaskManager::startCollisionExport(core::Uuid uuid, const std::filesystem::path& path,
@@ -4843,7 +4868,7 @@ namespace lfs::vis::gui {
     }
 
     void AsyncTaskManager::launchCollision(std::function<bool(std::stop_token, const core::ProgressCallback&)> work) {
-        if (collisionWorkerActive() || collision_replacement_)
+        if (polling_collision_ || collisionWorkerActive() || collision_replacement_)
             throw core::collisionError("projects.gallery.eligibility.busy", "A collision worker or scene replacement is still pending");
         pollCollision();
         if (!beginJob(collision_job_, JobType::Collision, LOC("gallery.transfer.phase.preparing")))
@@ -4889,6 +4914,8 @@ namespace lfs::vis::gui {
     }
 
     void AsyncTaskManager::pollCollision() {
+        if (polling_collision_)
+            return;
         const auto state = collisionJob();
         if (!state || state->status != JobStatus::CompletionPending)
             return;
@@ -4896,58 +4923,63 @@ namespace lfs::vis::gui {
             wakeMainThreadForAsyncWork();
             return;
         }
-        auto result = std::move(collision_result_);
-        if ((result || collision_preview_) && (state->cancel_requested ||
-                                               !viewer_->project_lifecycle_ ||
-                                               collision_epoch_ != viewer_->project_lifecycle_->documentEpoch())) {
-            jobs_.canceled(collision_job_);
-            collision_preview_.reset();
-        } else if (collision_preview_ && !state->worker_canceled && state->error.empty()) {
-            try {
-                installCollisionPreview();
-            } catch (const std::exception& e) {
-                LOG_ERROR("Collision preview failed: {}", e.what());
-                jobs_.failed(collision_job_, core::localizedCollisionError(e));
+        {
+            polling_collision_ = true;
+            const ScopeExit finish_poll([this] { polling_collision_ = false; });
+            if (collision_worker_.valid())
+                collision_worker_.get();
+            auto result = std::move(collision_result_);
+            if ((result || collision_preview_) && (state->cancel_requested ||
+                                                   !viewer_->project_lifecycle_ ||
+                                                   collision_epoch_ != viewer_->project_lifecycle_->documentEpoch())) {
+                jobs_.canceled(collision_job_);
+                collision_preview_.reset();
+            } else if (collision_preview_ && !state->worker_canceled && state->error.empty()) {
+                try {
+                    installCollisionPreview();
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Collision preview failed: {}", e.what());
+                    jobs_.failed(collision_job_, core::localizedCollisionError(e));
+                }
+            } else if (result && !state->worker_canceled && state->error.empty()) {
+                try {
+                    auto* scene_manager = viewer_->getSceneManager();
+                    if (!scene_manager || !collision_source_)
+                        throw core::collisionError("collision.source_unavailable", "Collision source is no longer available");
+                    auto& manager = *scene_manager;
+                    auto& scene = manager.getScene();
+                    std::optional<std::shared_lock<std::shared_mutex>> lock;
+                    if (auto* mutex = scene.liveModelMutex(); mutex && core::Scene::live_model_lock_depth() == 0)
+                        lock.emplace(*mutex);
+                    scene.noteLiveModelLockAcquired();
+                    const ScopeExit release_depth([&scene] { scene.noteLiveModelLockReleased(); });
+                    if (scene.collisionSourceIdentity(collision_source_->id) != collision_source_)
+                        throw core::collisionError("collision.source_unavailable", "Collision source changed during generation; generate it again");
+                    const op::SceneGraphCaptureOptions options{.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true};
+                    auto before = op::SceneGraphPatchEntry::captureStateByIds(manager, {}, options);
+                    const auto id = scene.addCollision("Collision", std::move(result), collision_source_->id);
+                    if (id == core::NULL_NODE)
+                        throw core::collisionError("selection.operation_failed_generic", "Cannot add collision node");
+                    bool installed = false;
+                    const ScopeExit rollback([&] {
+                        if (!installed)
+                            scene.removeNodeById(id);
+                    });
+                    // The owned grid is world-space; keep its initial world frame
+                    // while inheriting subsequent source/ancestor edits.
+                    scene.getNodeById(id)->local_transform.set(glm::inverse(collision_source_->world_transform), false);
+                    op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                        manager, LOC("collision.title"), std::move(before),
+                        op::SceneGraphPatchEntry::captureStateByIds(manager, {id}, options)));
+                    installed = true;
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Collision completion failed: {}", e.what());
+                    jobs_.failed(collision_job_, core::localizedCollisionError(e));
+                }
             }
-        } else if (result && !state->worker_canceled && state->error.empty()) {
-            try {
-                auto* scene_manager = viewer_->getSceneManager();
-                if (!scene_manager || !collision_source_)
-                    throw core::collisionError("collision.source_unavailable", "Collision source is no longer available");
-                auto& manager = *scene_manager;
-                auto& scene = manager.getScene();
-                std::optional<std::shared_lock<std::shared_mutex>> lock;
-                if (auto* mutex = scene.liveModelMutex(); mutex && core::Scene::live_model_lock_depth() == 0)
-                    lock.emplace(*mutex);
-                scene.noteLiveModelLockAcquired();
-                const ScopeExit release_depth([&scene] { scene.noteLiveModelLockReleased(); });
-                if (scene.collisionSourceIdentity(collision_source_->id) != collision_source_)
-                    throw core::collisionError("collision.source_unavailable", "Collision source changed during generation; generate it again");
-                const op::SceneGraphCaptureOptions options{.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true};
-                auto before = op::SceneGraphPatchEntry::captureStateByIds(manager, {}, options);
-                const auto id = scene.addCollision("Collision", std::move(result), collision_source_->id);
-                if (id == core::NULL_NODE)
-                    throw core::collisionError("selection.operation_failed_generic", "Cannot add collision node");
-                bool installed = false;
-                const ScopeExit rollback([&] {
-                    if (!installed)
-                        scene.removeNodeById(id);
-                });
-                // The owned grid is world-space; keep its initial world frame
-                // while inheriting subsequent source/ancestor edits.
-                scene.getNodeById(id)->local_transform.set(glm::inverse(collision_source_->world_transform), false);
-                op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-                    manager, LOC("collision.title"), std::move(before),
-                    op::SceneGraphPatchEntry::captureStateByIds(manager, {id}, options)));
-                installed = true;
-            } catch (const std::exception& e) {
-                LOG_ERROR("Collision completion failed: {}", e.what());
-                jobs_.failed(collision_job_, core::localizedCollisionError(e));
-            }
+            settlePendingJobs();
+            publish_viewport_toolbar_generation();
         }
-        collision_worker_.get();
-        settlePendingJobs();
-        publish_viewport_toolbar_generation();
         if (auto replacement = std::exchange(collision_replacement_, {}))
             replacement();
     }

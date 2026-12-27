@@ -947,6 +947,13 @@ namespace {
         const auto first = lfs::io::buildCollisionMesh(v, {}), second = lfs::io::buildCollisionMesh(v, {});
         EXPECT_EQ(first.vertices, second.vertices);
         EXPECT_EQ(first.triangles, second.triangles);
+        // Spans chunks and exceeds the single-pass threshold (100k triangles) to exercise parallel group passes.
+        const auto multi_group = octree({72, 48, 8}, [](glm::ivec3 p) { return (p.x + p.y + p.z) % 2 == 0; });
+        const auto a = lfs::io::buildCollisionMesh(multi_group, {}), b = lfs::io::buildCollisionMesh(multi_group, {});
+        EXPECT_GT(a.triangles.size(), 100000u);
+        EXPECT_EQ(a.vertices, b.vertices);
+        EXPECT_EQ(a.triangles, b.triangles);
+        expectClosed(a);
     }
     TEST(CollisionMesh, PieceAndTriangleLimits) {
         // A 20-cell slab, a 3-cell cube and a single cell; cells are .25 units wide.

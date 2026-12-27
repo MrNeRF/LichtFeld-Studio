@@ -501,20 +501,17 @@ namespace lfs::core {
             return;
         if (cameraRemovalError(id))
             return;
-        if (!getNodeById(id)) {
+        const auto* root_node = getNodeById(id);
+        if (!root_node) {
             return;
         }
 
         bool removes_splat_range = false;
         bool removes_point_cloud_range = false;
         bool all_removed_transient = true;
-        std::vector<NodeId> pending{id};
-        while (!pending.empty()) {
-            const NodeId current_id = pending.back();
-            pending.pop_back();
-            const auto* current = getNodeById(current_id);
+        const auto inspect_node = [&](const SceneNode* current) {
             if (!current) {
-                continue;
+                return;
             }
             if (!current->transient) {
                 all_removed_transient = false;
@@ -528,7 +525,19 @@ namespace lfs::core {
                 current->point_cloud->size() > 0) {
                 removes_point_cloud_range = true;
             }
-            if (!keep_children) {
+        };
+        if (keep_children || root_node->children.empty()) {
+            inspect_node(root_node);
+        } else {
+            std::vector<NodeId> pending{id};
+            while (!pending.empty()) {
+                const NodeId current_id = pending.back();
+                pending.pop_back();
+                const auto* current = getNodeById(current_id);
+                if (!current) {
+                    continue;
+                }
+                inspect_node(current);
                 pending.insert(pending.end(), current->children.begin(), current->children.end());
             }
         }
@@ -661,13 +670,14 @@ namespace lfs::core {
         // the worker and drained its input aliases.
         (void)retireCombinedModelIfInFlight(std::move(node->model));
 
-        const std::string name_copy = node->name;
         const Uuid uuid_copy = node->uuid;
         const bool removed_transient = node->transient;
         const bool removed_training_model = (training_model_uuid_ == uuid_copy);
 
         removeConsolidatedNodeData(id);
 
+        auto removed_node = std::move(nodes_[removed_index]);
+        std::string name_copy = std::move(removed_node->name);
         const auto name_it = name_to_id_.find(name_copy);
         assert(name_it != name_to_id_.end());
         if (name_it != name_to_id_.end() && name_it->second == id) {
@@ -678,6 +688,7 @@ namespace lfs::core {
         static_cast<void>(erased_uuids);
         id_to_index_.erase(id);
         nodes_.erase(nodes_.begin() + static_cast<ptrdiff_t>(removed_index));
+        removed_node.reset();
         if (!name_to_id_.contains(name_copy)) {
             const auto replacement = std::ranges::find(
                 nodes_, name_copy,
@@ -813,6 +824,11 @@ namespace lfs::core {
     bool Scene::hasExternalPreview(const NodeId root) const {
         if (root == NULL_NODE)
             return std::ranges::any_of(nodes_, [](const auto& node) { return node->isExternalPreview(); });
+        const auto* root_node = getNodeById(root);
+        if (!root_node)
+            return false;
+        if (root_node->children.empty())
+            return root_node->isExternalPreview();
         std::vector<NodeId> pending{root};
         while (!pending.empty()) {
             const auto* node = getNodeById(pending.back());

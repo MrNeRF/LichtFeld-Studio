@@ -227,8 +227,15 @@ namespace lfs::io {
             void notify(size_t collapses) override { notify_(collapses); }
             std::function<void(size_t)> notify_;
         };
+        // OpenMesh stores vertex, edge, face, and halfedge handles as signed 32-bit ints, with two
+        // halfedges per edge and up to three edges per triangle on open partial surfaces.
+        constexpr size_t max_openmesh_vertices = size_t(std::numeric_limits<int>::max());
+        constexpr size_t max_openmesh_triangles = size_t(std::numeric_limits<int>::max()) / 6;
+
         // Simplifies in place. Vertices on an open edge never move; vertices keep their indices, used or not.
         void simplify(Surface& surface, const SimplifyOptions& options, const std::function<void(size_t)>& notify) {
+            if (surface.vertices.size() >= max_openmesh_vertices || surface.triangles.size() > max_openmesh_triangles)
+                throw core::collisionError("collision.output_limit", "Collision mesh exceeds the OpenMesh handle limit; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
             surface.border.assign(surface.vertices.size(), 0);
             HalfEdgeMesh mesh;
             mesh.request_vertex_status();
@@ -401,7 +408,7 @@ namespace lfs::io {
                             const auto next = uint32_t(result.vertices.size());
                             slot = part.border[i] ? border.try_emplace(part.vertices[i], next).first->second : next;
                             if (slot == next) {
-                                if (result.vertices.size() >= size_t(std::numeric_limits<int>::max()) / 6)
+                                if (result.vertices.size() >= max_openmesh_triangles)
                                     throw core::collisionError("collision.output_limit", "Collision mesh exceeds the vertex limit; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
                                 result.vertices.push_back(part.vertices[i]);
                                 result.quadrics.push_back(part.quadrics[i]);
@@ -413,6 +420,8 @@ namespace lfs::io {
                         }
                         i = slot;
                     }
+                    if (result.triangles.size() >= max_openmesh_triangles)
+                        throw core::collisionError("collision.output_limit", "Collision mesh exceeds the triangle limit; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
                     result.triangles.push_back(t);
                 }
                 part = {};
