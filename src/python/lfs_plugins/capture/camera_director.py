@@ -238,8 +238,12 @@ class CameraDirector:
         if self.commanded is None:
             return False
         cur = self._current()
-        # Compare camera readbacks so even a small drag takes control.
-        return cur is not None and cur != self.commanded
+        if cur is None:
+            return False
+        eye, tgt = cur
+        ce, ct = self.commanded
+        eps = max(0.02, 0.004 * math.dist(ce, ct))
+        return math.dist(eye, ce) > eps or math.dist(tgt, ct) > eps
 
     def check_user_override(self) -> bool:
         if self.user_override:

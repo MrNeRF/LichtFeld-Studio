@@ -17,17 +17,14 @@ namespace lfs::vis::gui {
         std::vector<core::ModalButtonSpec> buttons;
     };
 
-    // The first button is also the one Enter presses. Capture leads, unless the
-    // separate Video Frame Extractor and Camera Tracking windows are preferred.
-    [[nodiscard]] inline VideoDropChoice makeVideoDropChoice(const bool legacy_windows) {
+    // The first button is also the one Enter presses.
+    [[nodiscard]] inline VideoDropChoice makeVideoDropChoice() {
         VideoDropChoice choice{
             .extract_label = LOC("video_extractor.title"),
-            .capture_label = legacy_windows ? LOC("slam.panel_title") : LOC("capture.panel_title"),
+            .capture_label = LOC("capture.panel_title"),
             .buttons = {},
         };
-        const auto& first = legacy_windows ? choice.extract_label : choice.capture_label;
-        const auto& second = legacy_windows ? choice.capture_label : choice.extract_label;
-        choice.buttons = {{first, "primary"}, {second, "secondary"}, {LOC("common.cancel"), "secondary"}};
+        choice.buttons = {{choice.capture_label, "primary"}, {choice.extract_label, "secondary"}, {LOC("common.cancel"), "secondary"}};
         return choice;
     }
 

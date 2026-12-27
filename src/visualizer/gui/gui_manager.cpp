@@ -10692,7 +10692,7 @@ namespace lfs::vis::gui {
                 !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
             if (video_paths.empty() || video_paths.front().empty())
                 return;
-            VideoDropChoice choice = makeVideoDropChoice(false);
+            VideoDropChoice choice = makeVideoDropChoice();
             core::ModalRequest request;
             request.title = video_paths.size() > 1
                                 ? LOCF("file_drop.open_videos", video_paths.size())

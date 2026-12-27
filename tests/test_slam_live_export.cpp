@@ -1484,7 +1484,7 @@ TEST(SlamCapturePath, VideoOnlyBundleClassification) {
     fs::create_directories(single_dir);
     std::ofstream(single_dir / "clip_1.mp4", std::ios::binary) << "ftypmp42";
     const auto single_bundle = lfs::core::classify_slam_capture_drop({single_dir});
-    EXPECT_TRUE(single_bundle.is_video_only());
+    EXPECT_TRUE(single_bundle.is_plain_video_only());
     ASSERT_EQ(single_bundle.videos.size(), 1u);
 
     // 2. Folder with multiple plain videos -> plain-video-only bundle in natural order.
@@ -1493,7 +1493,7 @@ TEST(SlamCapturePath, VideoOnlyBundleClassification) {
     std::ofstream(multi_dir / "clip_10.MOV", std::ios::binary) << "ftypqt  ";
     std::ofstream(multi_dir / "clip_2.mp4", std::ios::binary) << "ftypmp42";
     const auto multi_bundle = lfs::core::classify_slam_capture_drop({multi_dir});
-    EXPECT_TRUE(multi_bundle.is_video_only());
+    EXPECT_TRUE(multi_bundle.is_plain_video_only());
     ASSERT_EQ(multi_bundle.videos.size(), 2u);
     EXPECT_EQ(multi_bundle.videos[0].filename(), "clip_2.mp4");
     EXPECT_EQ(multi_bundle.videos[1].filename(), "clip_10.MOV");
@@ -1503,6 +1503,7 @@ TEST(SlamCapturePath, VideoOnlyBundleClassification) {
     fs::create_directories(rig_dir);
     std::ofstream(rig_dir / "VID_1.insv", std::ios::binary) << "ftypmp42";
     EXPECT_TRUE(lfs::core::classify_slam_capture_drop({rig_dir}).is_video_only());
+    EXPECT_FALSE(lfs::core::classify_slam_capture_drop({rig_dir}).is_plain_video_only());
 
     // 4. Auxiliary calibration or masks route the bundle to Capture.
     const auto cal_dir = root / "with_cal";

@@ -7290,7 +7290,6 @@ namespace lfs::python {
             };
             run_module_shutdown("lfs_plugins.external_training");
             run_module_shutdown("lfs_plugins.capture.controller");
-            run_module_shutdown("lfs_plugins.slam_panel");
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
             PyTickCallbackRegistry::instance().clear_all();

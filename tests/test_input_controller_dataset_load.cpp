@@ -384,17 +384,12 @@ namespace lfs::vis {
             return result;
         };
 
-        const auto capture = gui::makeVideoDropChoice(false);
+        const auto capture = gui::makeVideoDropChoice();
         EXPECT_EQ(labels(capture), (std::vector<std::string>{"Capture", "Extract Frames from Video", "Cancel"}));
         EXPECT_EQ(capture.capture_label, "Capture");
-        const auto legacy = gui::makeVideoDropChoice(true);
-        EXPECT_EQ(labels(legacy), (std::vector<std::string>{"Extract Frames from Video", "Camera Tracking", "Cancel"}));
-        EXPECT_EQ(legacy.capture_label, "Camera Tracking");
-        for (const auto& choice : {capture, legacy}) {
-            EXPECT_EQ(choice.buttons[0].style, "primary");
-            EXPECT_EQ(choice.buttons[1].style, "secondary");
-            EXPECT_EQ(choice.buttons[2].style, "secondary");
-        }
+        EXPECT_EQ(capture.buttons[0].style, "primary");
+        EXPECT_EQ(capture.buttons[1].style, "secondary");
+        EXPECT_EQ(capture.buttons[2].style, "secondary");
     }
 
     TEST_F(InputControllerDatasetLoadTest, VideoMixedWithOtherDropDoesNotRequestActionChoice) {

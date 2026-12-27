@@ -67,7 +67,7 @@ def _viewport_bottom_inset(layout, base_inset):
 
 def _empty_state_visible(import_visible):
     capture = sys.modules.get("lfs_plugins.capture.controller")
-    controller = getattr(capture, "_CONTROLLER", None)
+    controller = capture.get_existing() if capture is not None else None
     return (
         (controller is None or not controller.slam_in_progress())
         and not import_visible

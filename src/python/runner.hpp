@@ -261,7 +261,7 @@ namespace lfs::python {
      */
 
     /**
-     * @brief Open the Camera Tracking panel with a local capture loaded.
+     * @brief Open Capture with a local recording loaded.
      * @param path Capture file or directory (.mp4, .mov, .insv, .osv, .mcap, or folder).
      * @param auto_start If true, start tracking once metadata inspection completes.
      * @param output_path Optional COLMAP export destination passed via -o.
