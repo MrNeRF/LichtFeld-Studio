@@ -15,6 +15,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/coarse_downsample.cuh"
 #include "training/kernels/multiview.hpp"
@@ -160,6 +161,14 @@ namespace lfs::training {
             fused_adam.ray_depth_n = std::min(optimizer_fused.ray_depth_n, optimizer_fused.means.n_primitives);
             fused_adam.ray_depth_lr = optimizer_fused.ray_depth_lr;
             fused_adam.ray_depth_mean_lr = optimizer_fused.ray_depth_mean_lr;
+            fused_adam.ray_depth_symmetric = optimizer_fused.ray_depth_symmetric;
+            fused_adam.camera_clearance = optimizer_fused.camera_clearance;
+        }
+        if (optimizer_fused.signed_evidence != nullptr && optimizer_fused.signed_evidence_n > 0 &&
+            optimizer_fused.means.n_primitives > 0) {
+            fused_adam.signed_evidence = optimizer_fused.signed_evidence;
+            fused_adam.signed_evidence_n =
+                std::min(optimizer_fused.signed_evidence_n, optimizer_fused.means.n_primitives);
         }
         return fused_adam;
     }
@@ -1194,6 +1203,7 @@ namespace lfs::training {
         // Store camera pointers directly (tensors are managed by camera, already contiguous)
         ctx.w2c_ptr = w2c_ptr;
         ctx.cam_position_ptr = cam_position_ptr;
+        ctx.camera_uid = viewpoint_camera.uid();
 
         ctx.active_sh_bases = active_sh_bases;
         ctx.width = width;
@@ -1384,6 +1394,23 @@ namespace lfs::training {
         }
         const auto optimizer_fused = deferred ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
         auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, fused_extra_gradients);
+        if (deferred && !ctx.temporal) {
+            const auto& se = optimizer.signed_evidence();
+            if (se.is_valid() && se.device() == core::Device::CUDA &&
+                se.dtype() == core::DataType::Float32 && se.ndim() == 2 &&
+                se.shape()[1] == signed_evidence::kStateStride &&
+                se.shape()[0] >= static_cast<size_t>(n_primitives)) {
+                fused_adam.signed_evidence = const_cast<float*>(se.ptr<float>());
+                fused_adam.signed_evidence_n = n_primitives;
+            }
+        }
+        if (fused_adam.signed_evidence != nullptr) {
+            const float raw_scale = gaussian_model.get_scene_scale();
+            const float scene_scale = (std::isfinite(raw_scale) && raw_scale > 1e-4f) ? raw_scale : 1.0f;
+            fused_adam.signed_evidence_inv_cell = 1.0f / std::max(1e-3f, 2e-3f * scene_scale);
+            fused_adam.signed_evidence_observer_bucket =
+                optimizer.signed_evidence_observer_bucket(ctx.camera_uid);
+        }
         fused_adam.sky_mask_x_offset = ctx.tile_x_offset;
         fused_adam.sky_mask_y_offset = ctx.tile_y_offset;
         if (deferred) {
@@ -1442,6 +1469,10 @@ namespace lfs::training {
             fused_extra_gradients.depth_coherence_reg_weight < 0.0f) {
             throw std::runtime_error("Depth coherence weight must be finite and nonnegative");
         }
+        if (!std::isfinite(fused_extra_gradients.foreground_spill_reg_weight) ||
+            fused_extra_gradients.foreground_spill_reg_weight < 0.0f) {
+            throw std::runtime_error("Foreground spill weight must be finite and nonnegative");
+        }
         if (!std::isfinite(fused_extra_gradients.lidar_solid_weight) ||
             fused_extra_gradients.lidar_solid_weight < 0.0f) {
             throw std::runtime_error("LiDAR solid opacity weight must be finite and nonnegative");
@@ -1454,7 +1485,9 @@ namespace lfs::training {
             fused_extra_gradients.lidar_band_conic_scale < 0.0f) {
             throw std::runtime_error("LiDAR band conic scale must be finite and nonnegative");
         }
-        const bool want_depth_coherence = fused_extra_gradients.depth_coherence_reg_weight > 0.0f;
+        const bool want_depth_coherence =
+            fused_extra_gradients.depth_coherence_reg_weight > 0.0f ||
+            fused_extra_gradients.foreground_spill_reg_weight > 0.0f;
         const bool want_lidar_los =
             fused_extra_gradients.lidar_los_weight > 0.0f && fused_extra_gradients.lidar_depth_map != nullptr;
         const bool want_lidar_solid =
@@ -1473,6 +1506,7 @@ namespace lfs::training {
                 core::pin_operands({&grad_image, &ctx.alpha});
             }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
+            depth_coherence.foreground_spill_weight = fused_extra_gradients.foreground_spill_reg_weight;
             depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
             depth_coherence.lidar_los_block_mask = fused_extra_gradients.lidar_los_block_mask;
             depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
@@ -1506,6 +1540,16 @@ namespace lfs::training {
         if (ctx.temporal && densification_rows.weight && fused_extra_gradients.vis_opacity_entropy_reg_weight > 0.0f) {
             const core::CUDAStreamGuard guard(backward_stream);
             view_coverage = core::Tensor::zeros({static_cast<size_t>(n_primitives)}, core::Device::CUDA);
+        }
+        // Keep foreground-spill opacity gradient in a separate [n_visible] buffer so SignedEvidence
+        // observes strictly pure photometric opacity gradients and fused/standalone spill match.
+        core::Tensor grad_opacity_spill_buf;
+        if (depth_coherence.foreground_spill_weight > 0.0f && ctx.forward_ctx.n_visible > 0) {
+            const core::CUDAStreamGuard guard(backward_stream);
+            grad_opacity_spill_buf = core::Tensor::zeros(
+                {static_cast<size_t>(ctx.forward_ctx.n_visible)}, core::Device::CUDA, core::DataType::Float32);
+            depth_coherence.grad_opacity_spill = grad_opacity_spill_buf.ptr<float>();
+            fused_adam.grad_opacity_spill = grad_opacity_spill_buf.ptr<float>();
         }
         auto backward_result = fast_lfs::rasterization::backward_raw(
             view_coverage.is_valid() ? view_coverage.ptr<float>() : densification_rows.weight,

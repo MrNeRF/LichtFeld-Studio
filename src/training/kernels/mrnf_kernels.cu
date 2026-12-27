@@ -8,6 +8,7 @@
 #include "core/tensor/internal/tensor_generic_ops.cuh"
 #include "lfs/cuda_scratch.hpp"
 #include "lfs/training/ray_depth_step.cuh"
+#include "lfs/training/signed_evidence.cuh"
 #include "mrnf_kernels.hpp"
 #include <algorithm>
 #include <climits>
@@ -470,7 +471,10 @@ namespace lfs::training::mrnf_strategy {
         float log_soft_elongation,
         const bool* __restrict__ planar_surfel_mask,
         size_t planar_surfel_mask_size,
-        float opacity_decay_solid) {
+        float opacity_decay_solid,
+        const float* __restrict__ means,
+        const CameraClearanceParams camera_clearance,
+        const float* __restrict__ signed_evidence) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -481,18 +485,42 @@ namespace lfs::training::mrnf_strategy {
         const bool is_planar_wall =
             (planar_surfel_mask != nullptr && idx < planar_surfel_mask_size && planar_surfel_mask[idx]);
 
+        // SERV-inspired free-space clearance acceleration (Juan Rafael Salas Molina,
+        // https://juanrafaelsalas.github.io/serv/): splats sitting inside a camera's conservative
+        // free-space sphere without strong unanimous multi-view positive support lose reach shelter
+        // and receive accelerated opacity decay so near-camera shells dissolve before filling capacity.
+        float clearance_pen = 0.0f;
+        if (!is_planar_wall && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 &&
+            means != nullptr) {
+            const float pen = eval_camera_clearance_penetration(
+                camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
+            if (pen > 0.0f) {
+                bool protected_close_surface = false;
+                if (signed_evidence != nullptr) {
+                    const auto ev = signed_evidence::evaluate(
+                        signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
+                    protected_close_surface = signed_evidence::has_strong_positive_consensus(ev);
+                }
+                if (!protected_close_surface)
+                    clearance_pen = pen;
+            }
+        }
+
         // Both decays scale by the row's reach (1 without one); reach 1 gives exactly the plain decay.
-        const float r = reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f;
+        const float r = clearance_pen > 0.0f ? 1.0f
+                                             : (reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f);
         const float t_shrink = (1.0f - train_t) * r;
 
         const float opacity_delta = opacity_decay * t_shrink;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
-        if ((!RenderedOnly || rendered_count[idx] > 0.0f) &&
+        if ((clearance_pen > 0.0f || !RenderedOnly || rendered_count[idx] > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             const float op = d_sigmoid(raw_opacities[idx]);
             float eff_delta = opacity_delta;
-            if (is_planar_wall) {
+            if (clearance_pen > 0.0f) {
+                eff_delta = opacity_delta * (1.0f + 4.0f * clearance_pen);
+            } else if (is_planar_wall) {
                 // Verified planar LiDAR walls: pure (1 - op)^2 relief stops o ~= 0.999
                 // wall surfels from eroding every refine while translucent haze still decays.
                 const float one_minus = fmaxf(1.0f - op, 0.0f);
@@ -593,7 +621,10 @@ namespace lfs::training::mrnf_strategy {
         const float max_elongation_ratio,
         const bool* planar_surfel_mask,
         size_t planar_surfel_mask_size,
-        const float opacity_decay_solid) {
+        const float opacity_decay_solid,
+        const float* means,
+        const CameraClearanceParams* camera_clearance,
+        const float* signed_evidence) {
 
         if (N == 0)
             return;
@@ -608,6 +639,8 @@ namespace lfs::training::mrnf_strategy {
             log_soft_elongation = std::log(soft_ratio);
         }
 
+        const CameraClearanceParams clearance_arg =
+            camera_clearance ? *camera_clearance : CameraClearanceParams{};
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
@@ -618,13 +651,15 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, true, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                        means, clearance_arg, signed_evidence);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                        means, clearance_arg, signed_evidence);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -632,13 +667,15 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, false, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                        means, clearance_arg, signed_evidence);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                        means, clearance_arg, signed_evidence);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -647,13 +684,15 @@ namespace lfs::training::mrnf_strategy {
                 mrnf_decay_kernel<false, true, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                    means, clearance_arg, signed_evidence);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
+                    means, clearance_arg, signed_evidence);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

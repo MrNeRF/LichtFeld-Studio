@@ -11263,6 +11263,23 @@ namespace lfs::training {
                             fused_extra_gradients.depth_coherence_reg_weight =
                                 step_params.depth_coherence_reg * static_cast<float>(kDepthCoherenceStride) *
                                 dc_post_scale * regularizer_weight;
+                            // SERV-inspired foreground depth-spill opacity regularization (adapted from
+                            // Juan Rafael Salas Molina's SERV, https://juanrafaelsalas.github.io/serv/):
+                            // gently carves broad translucent foreground veils floating strictly in front
+                            // of smooth opaque rear surfaces without touching thin wires/twigs or sky edges.
+                            if (!lidar_priors_active_) {
+                                static const float fg_spill_mult = []() {
+                                    if (const char* v = std::getenv("LFS_FG_SPILL_MULT"); v && *v) {
+                                        char* end = nullptr;
+                                        const float parsed = std::strtof(v, &end);
+                                        if (end != v && std::isfinite(parsed) && parsed >= 0.0f)
+                                            return parsed;
+                                    }
+                                    return 0.5f;
+                                }();
+                                fused_extra_gradients.foreground_spill_reg_weight =
+                                    fg_spill_mult * fused_extra_gradients.depth_coherence_reg_weight;
+                            }
                         }
                         // Temporal opacity is regularized on the canonical model.
                         fused_extra_gradients.opacity_reg_weight =

@@ -4,6 +4,7 @@
 
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "mrnf_kernels.hpp"
 #include <algorithm>
 #include <cmath>
@@ -172,7 +173,10 @@ namespace lfs::training::mrnf_strategy {
         float keep_reach,
         float log_size_floor,
         size_t N,
-        float* __restrict__ factor) {
+        float* __restrict__ factor,
+        const float* __restrict__ means,
+        const CameraClearanceParams camera_clearance,
+        const float* __restrict__ signed_evidence) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -181,7 +185,25 @@ namespace lfs::training::mrnf_strategy {
         const float op = 1.0f / (1.0f + expf(-raw_opacities[idx]));
         const float r = renders[idx] >= grace ? row_reach(peak[idx], raw_opacities[idx]) : 1.0f;
         const float largest = fmaxf(fmaxf(log_scales[idx * 3 + 0], log_scales[idx * 3 + 1]), log_scales[idx * 3 + 2]);
-        const bool keep = (op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor);
+        bool keep = (op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor);
+        if (keep) {
+            bool revoke = false;
+            signed_evidence::Summary ev{};
+            if (signed_evidence != nullptr) {
+                ev = signed_evidence::evaluate(
+                    signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
+                if (signed_evidence::is_multiview_carved(ev))
+                    revoke = true;
+            }
+            if (!revoke && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 && means != nullptr) {
+                const float pen = eval_camera_clearance_penetration(
+                    camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
+                if (pen > 0.0f && !signed_evidence::has_strong_positive_consensus(ev))
+                    revoke = true;
+            }
+            if (revoke)
+                keep = false;
+        }
         factor[idx] = keep ? r : 1.0f;
     }
     void launch_mrnf_covered_factor(
@@ -194,15 +216,21 @@ namespace lfs::training::mrnf_strategy {
         float log_size_floor,
         size_t N,
         float* factor,
-        void* stream) {
+        void* stream,
+        const float* means,
+        const CameraClearanceParams* camera_clearance,
+        const float* signed_evidence) {
 
         if (N == 0)
             return;
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(peak, renders, raw_opacities, log_scales, grace,
-                                                              keep_reach, log_size_floor, N, factor);
+        const CameraClearanceParams clearance_arg =
+            camera_clearance ? *camera_clearance : CameraClearanceParams{};
+        mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(
+            peak, renders, raw_opacities, log_scales, grace, keep_reach, log_size_floor, N, factor,
+            means, clearance_arg, signed_evidence);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 
@@ -266,6 +294,28 @@ namespace lfs::training::mrnf_strategy {
         const float ren = renders[idx];
         const float raw_op = raw_opacities[idx];
         bool kept = (covered_factor != nullptr && covered_factor[idx] < keep_reach);
+        float clearance_pen = 0.0f;
+        signed_evidence::Summary ev{};
+        bool have_ev = false;
+        if (subsurf.camera_clearance.spheres != nullptr && subsurf.camera_clearance.num_spheres > 0 &&
+            subsurf.means != nullptr) {
+            clearance_pen = eval_camera_clearance_penetration(
+                subsurf.camera_clearance,
+                subsurf.means[idx * 3u + 0u], subsurf.means[idx * 3u + 1u], subsurf.means[idx * 3u + 2u]);
+        }
+        if (subsurf.signed_evidence != nullptr && (kept || clearance_pen > 0.0f)) {
+            ev = signed_evidence::evaluate(
+                subsurf.signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
+            have_ev = true;
+        }
+        const bool clearance_retire =
+            clearance_pen > 0.15f && ren >= grace &&
+            !(have_ev && signed_evidence::has_strong_positive_consensus(ev));
+        if (clearance_retire) {
+            kept = false;
+        } else if (kept && have_ev && signed_evidence::is_multiview_carved(ev)) {
+            kept = false;
+        }
         uint8_t burial_cat = 0u;
         if ((kept || !subsurf.kept_only) && subsurf.env.grid != nullptr) {
             burial_cat = classify_conservative_burial_dev(subsurf, p, ren, raw_op, grace, dead_peak, idx);
@@ -279,6 +329,12 @@ namespace lfs::training::mrnf_strategy {
         // Dead rows ALWAYS rank first in [-1.00, -1.00 + dead_peak), never displaced.
         if (p < dead_peak) {
             key_out[idx] = p - 1.0f;
+            return;
+        }
+        // SERV-inspired free-space contradiction band [-0.90, -0.60]: strictly behind dead rows,
+        // strictly ahead of subsurface burial [-0.50, -0.01] and normal reach [0, 1].
+        if (clearance_retire) {
+            key_out[idx] = -0.90f + 0.30f * fmaxf(0.0f, 1.0f - clearance_pen);
             return;
         }
         const float denom = fmaxf(1.0f / (1.0f + expf(-raw_op)), MRNF_RETIRE_REACH_OPACITY_FLOOR);

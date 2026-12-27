@@ -79,6 +79,8 @@ namespace lfs::training {
     std::vector<int> select_sweep_neighbors(const std::span<const bs::SweepView> views,
                                             const std::span<const uint64_t> visible, const size_t words,
                                             const int count) {
+        if (count <= 0)
+            return {};
         const size_t view_count = views.size();
         std::vector<std::array<float, 3>> centres(view_count);
         for (size_t i = 0; i < view_count; ++i)
@@ -93,9 +95,9 @@ namespace lfs::training {
                 const float* axis_j = views[j].R + 6;
                 if (j == i || axis_i[0] * axis_j[0] + axis_i[1] * axis_j[1] + axis_i[2] * axis_j[2] < 0.0f)
                     continue;
-                // Views cut from one photograph share its centre: a point on a ray of one lands on the same pixel of
-                // the other at every depth and supports them all alike. A neighbour must move a point at the nearest
-                // swept depth by at least one of its pixels.
+                // Views cut from one photograph share its centre; require non-zero 3D baseline so
+                // a point at the nearest swept depth can exhibit >= 1 px parallax (per-ray transverse
+                // parallax is checked inside the sweep kernel so forward-motion off-axis features survive).
                 const float dx = centres[i][0] - centres[j][0];
                 const float dy = centres[i][1] - centres[j][1];
                 const float dz = centres[i][2] - centres[j][2];
@@ -107,11 +109,44 @@ namespace lfs::training {
                 if (overlap > 0)
                     shared.emplace_back(overlap, static_cast<int>(j));
             }
-            const size_t keep = std::min<size_t>(shared.size(), static_cast<size_t>(count));
-            std::partial_sort(shared.begin(), shared.begin() + static_cast<std::ptrdiff_t>(keep), shared.end(),
-                              [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-            for (size_t k = 0; k < keep; ++k)
-                neighbors[i * count + k] = shared[k].second;
+            std::sort(shared.begin(), shared.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+            // Prioritize distinct physical camera centres BEFORE filling remaining neighbor slots so
+            // concentric 360° cubemap/dual-fisheye splits never starve distinct viewpoints when
+            // shared.size() > count, while preserving rotated co-located views when fewer distinct
+            // centres exist.
+            const float center_eps = std::max(1e-3f, 1e-3f * views[i].z_min);
+            const float center_eps2 = center_eps * center_eps;
+            std::vector<int> kept;
+            std::vector<int> deferred;
+            kept.reserve(static_cast<size_t>(count));
+            for (const auto& [ov, j] : shared) {
+                (void)ov;
+                bool dup_center = false;
+                for (const int prev : kept) {
+                    const float ex = centres[j][0] - centres[prev][0];
+                    const float ey = centres[j][1] - centres[prev][1];
+                    const float ez = centres[j][2] - centres[prev][2];
+                    if (ex * ex + ey * ey + ez * ez <= center_eps2) {
+                        dup_center = true;
+                        break;
+                    }
+                }
+                if (!dup_center) {
+                    kept.push_back(j);
+                    if (static_cast<int>(kept.size()) >= count)
+                        break;
+                } else {
+                    deferred.push_back(j);
+                }
+            }
+            for (const int j : deferred) {
+                if (static_cast<int>(kept.size()) >= count)
+                    break;
+                kept.push_back(j);
+            }
+            for (size_t k = 0; k < kept.size(); ++k)
+                neighbors[i * count + k] = kept[k];
         }
         return neighbors;
     }
@@ -260,6 +295,7 @@ namespace lfs::training {
 
         struct Detection {
             float position[3];
+            float cam_center[3];
             float depth;
             float fx;
             size_t peak;
@@ -276,8 +312,10 @@ namespace lfs::training {
             const float dy = (row[bs::PeakY] + 0.5f - g.cy) / g.fy * z;
             const float c[3] = {dx - g.t[0], dy - g.t[1], z - g.t[2]};
             Detection d{};
-            for (int a = 0; a < 3; ++a)
+            for (int a = 0; a < 3; ++a) {
                 d.position[a] = g.R[a] * c[0] + g.R[3 + a] * c[1] + g.R[6 + a] * c[2];
+                d.cam_center[a] = -(g.R[a] * g.t[0] + g.R[3 + a] * g.t[1] + g.R[6 + a] * g.t[2]);
+            }
             d.depth = z;
             d.fx = g.fx;
             d.peak = p;
@@ -319,13 +357,30 @@ namespace lfs::training {
                 continue;
             const float radius = MERGE_RADIUS_DEPTH_FRACTION * detections[i].depth;
             detection_tree.radiusSearch(detections[i].position, radius * radius, nearby);
-            int members = 0;
-            for (const auto& item : nearby)
+            // Count distinct physical observer centers so concentric split views from a single
+            // photograph cannot satisfy MIN_VIEWS_PER_SEED without real parallax.
+            const float cam_sep = std::max(1e-4f, 1e-3f * detections[i].depth);
+            const float cam_sep2 = cam_sep * cam_sep;
+            std::vector<std::array<float, 3>> distinct_cams;
+            for (const auto& item : nearby) {
                 if (cluster[item.first] < 0) {
                     cluster[item.first] = static_cast<int>(representatives.size());
-                    ++members;
+                    const float* cc = detections[item.first].cam_center;
+                    bool same_cam = false;
+                    for (const auto& existing : distinct_cams) {
+                        const float ex = cc[0] - existing[0];
+                        const float ey = cc[1] - existing[1];
+                        const float ez = cc[2] - existing[2];
+                        if (ex * ex + ey * ey + ez * ez <= cam_sep2) {
+                            same_cam = true;
+                            break;
+                        }
+                    }
+                    if (!same_cam)
+                        distinct_cams.push_back({cc[0], cc[1], cc[2]});
                 }
-            representatives.emplace_back(members, i);
+            }
+            representatives.emplace_back(static_cast<int>(distinct_cams.size()), i);
         }
         std::erase_if(representatives, [](const auto& r) { return r.first < MIN_VIEWS_PER_SEED; });
         std::stable_sort(representatives.begin(), representatives.end(),

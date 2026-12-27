@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/splat_data.hpp"
+#include "lfs/training/camera_clearance.cuh"
 #include "lfs/training/fastgs_phase_memory.hpp"
 #include <array>
 #include <atomic>
@@ -145,6 +146,11 @@ namespace lfs::training {
         int ray_depth_n = 0;
         float ray_depth_lr = 0.0f;
         float ray_depth_mean_lr = 0.0f;
+        bool ray_depth_symmetric = false;
+        mrnf_strategy::CameraClearanceParams camera_clearance{};
+        // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride]; null when off.
+        float* signed_evidence = nullptr;
+        int signed_evidence_n = 0;
     };
 
     class AdamOptimizer {
@@ -190,6 +196,23 @@ namespace lfs::training {
         // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
         // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
         void set_ray_depth(lfs::core::Tensor state, float lr);
+        // Optional symmetric observability gate and camera free-space clearance guard for ray-depth moves.
+        void set_ray_depth_guard(bool symmetric_observability,
+                                 const mrnf_strategy::CameraClearanceParams& clearance) noexcept;
+        // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride] float32; empty disables.
+        void set_signed_evidence(lfs::core::Tensor state);
+        [[nodiscard]] const lfs::core::Tensor& signed_evidence() const noexcept { return signed_evidence_state_; }
+        // Immutable per-camera physical observer buckets precomputed from initial camera centers.
+        void set_signed_evidence_observer_buckets(std::vector<std::pair<int, int>> uid_buckets);
+        [[nodiscard]] int signed_evidence_observer_bucket(int camera_uid) const noexcept;
+        [[nodiscard]] bool has_signed_evidence_observer_buckets() const noexcept {
+            return !signed_evidence_observer_buckets_.empty();
+        }
+        // Non-allocating transient binding used by noexcept checkpoint adoption.
+        void rebind_transient_serv_state_noexcept(
+            lfs::core::Tensor ray_depth, float ray_depth_lr,
+            bool symmetric_observability, const mrnf_strategy::CameraClearanceParams& clearance,
+            lfs::core::Tensor signed_evidence) noexcept;
         // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
         void set_ray_depth_view(const float* camera_position, float far_limit) noexcept;
         // The next step's loss compares rendered depth with an external depth target, which a move along the
@@ -348,6 +371,10 @@ namespace lfs::training {
         const float* ray_depth_camera_ = nullptr;
         float ray_depth_far_limit_ = 0.0f;
         bool ray_depth_skip_ = false;
+        bool ray_depth_symmetric_ = false;
+        mrnf_strategy::CameraClearanceParams ray_depth_clearance_{};
+        lfs::core::Tensor signed_evidence_state_;
+        std::vector<std::pair<int, int>> signed_evidence_observer_buckets_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "lfs/training/camera_clearance.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -48,6 +49,8 @@ namespace fast_lfs::optimizer {
         const bool* mean_step_far_mask = nullptr;
         int mean_step_far_mask_n = 0;
         float mean_step_median_extent = 0.0f;
+        bool symmetric_observability = false;
+        lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
     };
 
     // Before the step: steps 1-7 from the rendered parameters into proposals.

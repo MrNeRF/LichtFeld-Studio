@@ -24,6 +24,7 @@
 #include "lfs/training/perf_bench.hpp"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "noise_infill.hpp"
 #include "rasterization/fast_rasterizer.hpp"
 #include "strategy_utils.hpp"
@@ -488,6 +489,13 @@ namespace lfs::training {
         _strategy_required_peak_bytes = 0;
         _strategy_allocated_peak_bytes = 0;
         _topology_frozen = false;
+        _signed_evidence = {};
+        _ray_depth_state = {};
+        if (_optimizer) {
+            _optimizer->set_signed_evidence({});
+            _optimizer->set_ray_depth({}, 0.0f);
+            _optimizer->set_ray_depth_guard(false, {});
+        }
         _initial_active = _splat_data->size();
         reset_exchange_state();
         _densify_n_required_peak_bytes = 0;
@@ -618,11 +626,18 @@ namespace lfs::training {
         _support_envelope_attempted = false;
         _support_envelope_seed_synced = false;
         _support_envelope.clear();
+        _camera_clearance_attempted = false;
+        _camera_clearance_seed_synced = false;
+        _camera_clearance.clear();
         std::vector<SupportEnvelopeCameraSample> env_cameras;
         const bool collect_env = should_build_support_envelope();
-        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        const bool collect_clearance = should_build_camera_clearance();
+        refresh_camera_hull((collect_env || collect_clearance) ? &env_cameras : nullptr);
         if (collect_env) {
             build_support_envelope(env_cameras);
+        }
+        if (collect_clearance) {
+            build_camera_clearance(env_cameras);
         }
         sync_ray_depth();
 
@@ -642,17 +657,27 @@ namespace lfs::training {
         if (dataset_changed) {
             reset_exchange_state();
             _support_envelope.clear();
+            _camera_clearance.clear();
+            if (_optimizer)
+                _optimizer->set_signed_evidence_observer_buckets({});
             const int64_t steps = _optimizer ? _optimizer->get_step_count(ParamType::Means) : 0;
             _support_envelope_attempted = (steps > 0);
             _support_envelope_seed_synced = (steps > 0);
+            _camera_clearance_attempted = (steps > 0);
+            _camera_clearance_seed_synced = (steps > 0);
         }
         _views = std::move(views);
         std::vector<SupportEnvelopeCameraSample> env_cameras;
         const bool collect_env = should_build_support_envelope();
-        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        const bool collect_clearance = should_build_camera_clearance();
+        refresh_camera_hull((collect_env || collect_clearance) ? &env_cameras : nullptr);
         if (collect_env) {
             build_support_envelope(env_cameras);
         }
+        if (collect_clearance) {
+            build_camera_clearance(env_cameras);
+        }
+        sync_ray_depth();
     }
 
     lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
@@ -1106,6 +1131,7 @@ namespace lfs::training {
             account_tensor("edge.view_scores", _edge_view_scores);
             account_tensor("far_field_mask", _far_field_mask);
             account_tensor("ray_depth_state", _ray_depth_state);
+            account_tensor("signed_evidence", _signed_evidence);
 
             _strategy_required_peak_bytes =
                 std::max(_strategy_required_peak_bytes, strategy_required);
@@ -1143,16 +1169,24 @@ namespace lfs::training {
     }
 
     void MRNF::post_render(int iter, RenderOutput& render_output) {
-        if (iter == 1 && !_support_envelope_seed_synced && _params &&
+        if (iter == 1 && (!_support_envelope_seed_synced || !_camera_clearance_seed_synced) && _params &&
             _params->bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             _support_envelope_seed_synced = true;
             _support_envelope_attempted = false;
             _support_envelope.clear();
+            _camera_clearance_seed_synced = true;
+            _camera_clearance_attempted = false;
+            _camera_clearance.clear();
             std::vector<SupportEnvelopeCameraSample> env_cameras;
             const bool collect_env = should_build_support_envelope();
-            if (collect_env) {
+            const bool collect_clearance = should_build_camera_clearance();
+            if (collect_env || collect_clearance) {
                 refresh_camera_hull(&env_cameras);
-                build_support_envelope(env_cameras);
+                if (collect_env)
+                    build_support_envelope(env_cameras);
+                if (collect_clearance)
+                    build_camera_clearance(env_cameras);
+                sync_ray_depth();
             }
         }
         const auto& seed_image = render_output.stable_target_image.is_valid() ? render_output.stable_target_image
@@ -1180,7 +1214,8 @@ namespace lfs::training {
         const bool refining_this_iter = is_refining(iter);
         const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
-        if (iter == static_cast<int>(_params->stop_refine)) {
+        if (!_topology_frozen && _params->stop_refine > 0 &&
+            iter == static_cast<int>(_params->stop_refine)) {
             const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
             SizeBucketedPool::instance().trim_exact_cache();
             flush_blend_peak_scale();
@@ -1252,6 +1287,9 @@ namespace lfs::training {
             _blend_peak = Tensor();
             _step_blend_peak = Tensor();
             _renders = Tensor();
+            _signed_evidence = Tensor();
+            if (_optimizer)
+                _optimizer->set_signed_evidence({});
             _topology_frozen = true;
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
@@ -1260,7 +1298,8 @@ namespace lfs::training {
         }
 
         if (iter >= static_cast<int>(_params->stop_refine)) {
-            if (iter == static_cast<int>(_params->iterations) &&
+            if (_params->stop_refine > 0 &&
+                iter == static_cast<int>(_params->iterations) &&
                 iter > static_cast<int>(_params->stop_refine)) {
                 prune_at_step(iter, /*flush_peaks=*/false);
             }
@@ -1316,7 +1355,8 @@ namespace lfs::training {
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
                            &_free_mask, &_opportunity_error, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
-                           &_planar_surfel_mask, &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
+                           &_planar_surfel_mask, &_ray_depth_state, &_signed_evidence,
+                           &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
         }
         if (_temporal_motion)
@@ -1325,8 +1365,9 @@ namespace lfs::training {
 
     bool MRNF::is_refining(int iter) const {
         const int stop_refine = static_cast<int>(_params->stop_refine);
-        if (iter == stop_refine ||
-            (iter == static_cast<int>(_params->iterations) && iter > stop_refine)) {
+        if (stop_refine > 0 &&
+            (iter == stop_refine ||
+             (iter == static_cast<int>(_params->iterations) && iter > stop_refine))) {
             return true;
         }
         return (iter < stop_refine &&
@@ -1662,6 +1703,26 @@ namespace lfs::training {
         positions.reserve(n_cam * 3);
         std::vector<float> focals;
         focals.reserve(n_cam);
+        const bool build_observer_buckets =
+            _optimizer != nullptr && !_optimizer->has_signed_evidence_observer_buckets();
+        struct ObserverCam {
+            int uid = -1;
+            float x = 0.0f;
+            float y = 0.0f;
+            float z = 0.0f;
+        };
+        std::vector<ObserverCam> observer_cams;
+        float observer_cell = 2e-3f;
+        float observer_inv_cell = 500.0f;
+        float concentric_r = 1e-4f;
+        if (build_observer_buckets) {
+            observer_cams.reserve(n_cam);
+            const float raw_scale = _splat_data ? _splat_data->get_scene_scale() : 1.0f;
+            const float scene_scale = (std::isfinite(raw_scale) && raw_scale > 1e-4f) ? raw_scale : 1.0f;
+            observer_cell = std::max(1e-3f, 2e-3f * scene_scale);
+            observer_inv_cell = 1.0f / observer_cell;
+            concentric_r = 1e-4f * scene_scale;
+        }
         size_t counted = 0;
         for (size_t i = 0; i < n_cam; ++i) {
             lfs::core::Camera* cam = _views->get_camera(i);
@@ -1678,6 +1739,9 @@ namespace lfs::training {
             const float* p = pos.ptr<float>();
             if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
                 continue;
+            }
+            if (build_observer_buckets && cam->uid() >= 0) {
+                observer_cams.push_back({cam->uid(), p[0], p[1], p[2]});
             }
             sum_x += p[0];
             sum_y += p[1];
@@ -1698,6 +1762,118 @@ namespace lfs::training {
                 out_samples->push_back(sample);
             }
             ++counted;
+        }
+        if (build_observer_buckets && !observer_cams.empty()) {
+            // Order-independent concentric-rig collapse: union cameras within concentric_r
+            // (tight tolerance >> float32 jitter, << observer_cell so moving tracks never chain),
+            // then hash each component's canonical mean center into [0, kNumObserverBuckets).
+            struct CellKey {
+                int64_t x = 0;
+                int64_t y = 0;
+                int64_t z = 0;
+                bool operator==(const CellKey&) const = default;
+            };
+            struct CellKeyHash {
+                size_t operator()(const CellKey& k) const noexcept {
+                    uint64_t h = (static_cast<uint64_t>(k.x) * 0x9E3779B97F4A7C15ULL) ^
+                                 (static_cast<uint64_t>(k.y) * 0xBF58476D1CE4E5B9ULL) ^
+                                 (static_cast<uint64_t>(k.z) * 0x94D049BB133111EBULL);
+                    h ^= (h >> 30);
+                    h *= 0xBF58476D1CE4E5B9ULL;
+                    h ^= (h >> 27);
+                    return static_cast<size_t>(h);
+                }
+            };
+            const size_t m = observer_cams.size();
+            std::sort(observer_cams.begin(), observer_cams.end(), [](const ObserverCam& a, const ObserverCam& b) {
+                if (a.x != b.x)
+                    return a.x < b.x;
+                if (a.y != b.y)
+                    return a.y < b.y;
+                if (a.z != b.z)
+                    return a.z < b.z;
+                return a.uid < b.uid;
+            });
+            const float inv_conc = 1.0f / concentric_r;
+            const float conc_r2 = concentric_r * concentric_r;
+            const auto quant_conc = [&](const float v) -> int64_t {
+                return static_cast<int64_t>(std::clamp(std::floor(v * inv_conc), -1.0e9f, 1.0e9f));
+            };
+            std::vector<size_t> parent(m);
+            std::iota(parent.begin(), parent.end(), size_t{0});
+            auto find_root = [&](size_t idx) -> size_t {
+                while (parent[idx] != idx) {
+                    parent[idx] = parent[parent[idx]];
+                    idx = parent[idx];
+                }
+                return idx;
+            };
+            auto unite = [&](size_t a, size_t b) {
+                a = find_root(a);
+                b = find_root(b);
+                if (a != b)
+                    parent[std::max(a, b)] = std::min(a, b);
+            };
+            std::unordered_map<CellKey, std::vector<size_t>, CellKeyHash> conc_grid;
+            conc_grid.reserve(m);
+            for (size_t i = 0; i < m; ++i) {
+                const auto& c = observer_cams[i];
+                const CellKey ck{quant_conc(c.x), quant_conc(c.y), quant_conc(c.z)};
+                for (int64_t dx = -1; dx <= 1; ++dx) {
+                    for (int64_t dy = -1; dy <= 1; ++dy) {
+                        for (int64_t dz = -1; dz <= 1; ++dz) {
+                            const auto it = conc_grid.find({ck.x + dx, ck.y + dy, ck.z + dz});
+                            if (it == conc_grid.end())
+                                continue;
+                            for (const size_t j : it->second) {
+                                const auto& o = observer_cams[j];
+                                const float ex = c.x - o.x;
+                                const float ey = c.y - o.y;
+                                const float ez = c.z - o.z;
+                                if (ex * ex + ey * ey + ez * ez <= conc_r2)
+                                    unite(i, j);
+                            }
+                        }
+                    }
+                }
+                conc_grid[ck].push_back(i);
+            }
+            struct CompSum {
+                double x = 0.0;
+                double y = 0.0;
+                double z = 0.0;
+                size_t count = 0;
+            };
+            std::unordered_map<size_t, CompSum> comp_sums;
+            comp_sums.reserve(m);
+            for (size_t i = 0; i < m; ++i) {
+                auto& s = comp_sums[find_root(i)];
+                s.x += observer_cams[i].x;
+                s.y += observer_cams[i].y;
+                s.z += observer_cams[i].z;
+                ++s.count;
+            }
+            std::unordered_map<size_t, int> comp_bucket;
+            comp_bucket.reserve(comp_sums.size());
+            for (const auto& [root, s] : comp_sums) {
+                const double inv_n = 1.0 / static_cast<double>(s.count);
+                const int b = signed_evidence::compute_observer_bucket(
+                    static_cast<float>(s.x * inv_n),
+                    static_cast<float>(s.y * inv_n),
+                    static_cast<float>(s.z * inv_n),
+                    0.0f, 0.0f, 0.0f, observer_inv_cell);
+                comp_bucket.emplace(root, b);
+            }
+            std::vector<std::pair<int, int>> observer_buckets;
+            observer_buckets.reserve(m);
+            for (size_t i = 0; i < m; ++i) {
+                const int b = comp_bucket[find_root(i)];
+                if (b >= 0)
+                    observer_buckets.emplace_back(observer_cams[i].uid, b);
+            }
+            if (!observer_buckets.empty()) {
+                _optimizer->set_signed_evidence_observer_buckets(std::move(observer_buckets));
+            }
         }
         if (!focals.empty()) {
             // Approximate one pixel of perspective linearization error by
@@ -2186,6 +2362,9 @@ namespace lfs::training {
                 _flat_class_mask.device() == lfs::core::Device::CUDA &&
                 _flat_class_mask.dtype() == lfs::core::DataType::Bool &&
                 _flat_class_mask.numel() == static_cast<size_t>(_splat_data->size());
+            const bool use_split_clearance = camera_clearance_guard_active();
+            const auto split_clearance =
+                use_split_clearance ? _camera_clearance.kernel_params() : mrnf_strategy::CameraClearanceParams{};
             kernels::launch_long_axis_split_gaussians_inplace(
                 _splat_data->means().ptr<float>(),
                 _splat_data->rotation_raw().ptr<float>(),
@@ -2206,7 +2385,8 @@ namespace lfs::training {
                 conserve_axis_scale,
                 surfel_mode(),
                 has_flat_mask ? _flat_class_mask.ptr<bool>() : nullptr,
-                has_flat_mask ? _flat_class_mask.numel() : 0);
+                has_flat_mask ? _flat_class_mask.numel() : 0,
+                use_split_clearance ? &split_clearance : nullptr);
 
             if (use_shN) {
                 lfs::training::sh_value::gather_shN_to_canonical(
@@ -2267,6 +2447,12 @@ namespace lfs::training {
                 mrnf_strategy::launch_ray_depth_inherit(
                     _ray_depth_state.ptr<float>(), parents.ptr<int64_t>(), child_rows.ptr<int64_t>(),
                     inherited);
+            }
+            if (_signed_evidence.is_valid()) {
+                reset_signed_evidence_rows(chunk_indices);
+                if (append_start + appended > 0) {
+                    reset_signed_evidence_rows(split_child_rows(filled, rows_before_append, appended));
+                }
             }
             clear_rendered_support(chunk_indices);
             shn_batch.flush();
@@ -2556,6 +2742,10 @@ namespace lfs::training {
             compact(_ray_depth_state);
         else
             _ray_depth_state = Tensor();
+        if (_signed_evidence.is_valid() && _signed_evidence.shape()[0] == old_size)
+            compact(_signed_evidence);
+        else
+            _signed_evidence = Tensor();
         if (_rendered_count.is_valid() && _rendered_count.numel() > new_size)
             compact(_rendered_count);
         if (_planar_surfel_mask.is_valid() && _planar_surfel_mask.numel() == old_size)
@@ -2717,6 +2907,16 @@ namespace lfs::training {
         }
         const float rate_scale = static_cast<float>(_schedule.refine_rate);
         const auto opacity_scales = _schedule.opacity_decay;
+        const bool have_gpu_means =
+            _splat_data->means().device() == lfs::core::Device::CUDA &&
+            _splat_data->means().shape()[0] == n;
+        const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
+        const auto clearance_params =
+            use_clearance ? _camera_clearance.kernel_params() : mrnf_strategy::CameraClearanceParams{};
+        const float* se_ptr = have_gpu_means ? signed_evidence_ptr(n) : nullptr;
+        if (se_ptr != nullptr) {
+            _signed_evidence.sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2733,7 +2933,10 @@ namespace lfs::training {
             _params->max_elongation_ratio,
             use_planar_decay_mask ? _planar_surfel_mask.ptr<bool>() : nullptr,
             use_planar_decay_mask ? _planar_surfel_mask.numel() : 0,
-            _params->opacity_decay * opacity_scales.solid);
+            _params->opacity_decay * opacity_scales.solid,
+            have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
+            use_clearance ? &clearance_params : nullptr,
+            se_ptr);
     }
 
     void MRNF::enforce_max_cap() {
@@ -2954,6 +3157,7 @@ namespace lfs::training {
                 target_indices,
                 Tensor::full({static_cast<size_t>(slots_to_fill), static_cast<size_t>(ray_depth::kStateStride)},
                              ray_depth::kUnobserved, Device::CUDA));
+        reset_signed_evidence_rows(target_indices);
 
         clear_rendered_support(target_indices);
         clear_planar_surfel_mask(target_indices);
@@ -3077,6 +3281,8 @@ namespace lfs::training {
             ensure(_planar_surfel_mask, DataType::Bool);
         if (_ray_depth_state.is_valid())
             ensure_ray_depth_rows(target_size);
+        if (_signed_evidence.is_valid())
+            ensure_signed_evidence_rows(target_size);
     }
 
     void MRNF::start_blob_seeding() {
@@ -3141,25 +3347,54 @@ namespace lfs::training {
                                                    const std::vector<float>& log_scales,
                                                    const float opacity) {
         using namespace lfs::core;
-        const size_t req = log_scales.size();
-        if (req == 0 || means.size() < req * 3 || colors.size() < req * 3 || !_splat_data || !_optimizer)
+        const size_t raw_req = log_scales.size();
+        if (raw_req == 0 || means.size() < raw_req * 3 || colors.size() < raw_req * 3 || !_splat_data || !_optimizer)
             return 0;
         const size_t n = static_cast<size_t>(_splat_data->size());
         if (n == 0)
             return 0;
         _optimizer->flush_lazy_adam(getCurrentCUDAStream());
 
-        std::vector<float> pos_v(means.begin(), means.begin() + static_cast<std::ptrdiff_t>(req * 3));
-        std::vector<float> sh0_v(req * 3);
-        std::vector<float> scl_v(req * 3);
-        std::vector<float> rot_v(req * 4, 0.0f);
-        for (size_t i = 0; i < req; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                sh0_v[i * 3 + c] = (colors[i * 3 + c] - 0.5f) / MRNF_SH_C0;
-                scl_v[i * 3 + c] = log_scales[i];
+        std::vector<float> pos_v;
+        std::vector<float> sh0_v;
+        std::vector<float> scl_v;
+        std::vector<float> rot_v;
+        pos_v.reserve(raw_req * 3);
+        sh0_v.reserve(raw_req * 3);
+        scl_v.reserve(raw_req * 3);
+        rot_v.reserve(raw_req * 4);
+        const bool filter_clearance = camera_clearance_guard_active();
+        const auto host_clearance =
+            filter_clearance ? _camera_clearance.host_params() : mrnf_strategy::CameraClearanceParams{};
+        size_t clearance_rejected = 0;
+        for (size_t i = 0; i < raw_req; ++i) {
+            const float px = means[i * 3 + 0];
+            const float py = means[i * 3 + 1];
+            const float pz = means[i * 3 + 2];
+            if (filter_clearance &&
+                mrnf_strategy::is_inside_camera_clearance(host_clearance, px, py, pz)) {
+                ++clearance_rejected;
+                continue;
             }
-            rot_v[i * 4] = 1.0f;
+            pos_v.push_back(px);
+            pos_v.push_back(py);
+            pos_v.push_back(pz);
+            for (int c = 0; c < 3; ++c) {
+                sh0_v.push_back((colors[i * 3 + c] - 0.5f) / MRNF_SH_C0);
+                scl_v.push_back(log_scales[i]);
+            }
+            rot_v.push_back(1.0f);
+            rot_v.push_back(0.0f);
+            rot_v.push_back(0.0f);
+            rot_v.push_back(0.0f);
         }
+        const size_t req = pos_v.size() / 3;
+        if (clearance_rejected > 0) {
+            LOG_INFO("MRNF: filtered {} / {} void seeds inside camera clearance before injection",
+                     clearance_rejected, raw_req);
+        }
+        if (req == 0)
+            return 0;
         const float op_logit = logit_clamped(std::clamp(opacity, 0.05f, 0.90f));
         const auto dev = _splat_data->means().device();
         auto pos_all = Tensor::from_vector(pos_v, TensorShape({req, 3}), dev);
@@ -3284,6 +3519,7 @@ namespace lfs::training {
                         Tensor::full({count, static_cast<size_t>(ray_depth::kStateStride)},
                                      ray_depth::kUnobserved, dev));
                 }
+                reset_signed_evidence_rows(target_idx);
                 clear_rendered_support(target_idx);
                 clear_planar_surfel_mask(target_idx);
                 reset_seed_row_state(target_idx);
@@ -3300,27 +3536,38 @@ namespace lfs::training {
     size_t MRNF::append_blob_seeds(BlobSeeds seeds) {
         using namespace lfs::core;
         LOG_TIMER("MRNF::append_blob_seeds");
-        if (_blob_seed_reject_fn && !seeds.log_scales.empty()) {
+        const bool filter_clearance = camera_clearance_guard_active();
+        if ((_blob_seed_reject_fn || filter_clearance) && !seeds.log_scales.empty()) {
             const size_t total_in = seeds.size();
             if (seeds.means.size() < total_in * 3 || seeds.colors.size() < total_in * 3) {
                 return 0;
             }
+            const auto host_clearance =
+                filter_clearance ? _camera_clearance.host_params() : mrnf_strategy::CameraClearanceParams{};
             BlobSeeds kept;
             kept.means.reserve(seeds.means.size());
             kept.colors.reserve(seeds.colors.size());
             kept.log_scales.reserve(seeds.log_scales.size());
-            size_t rejected = 0;
+            size_t rejected_sky = 0;
+            size_t rejected_clearance = 0;
             for (size_t i = 0; i < total_in; ++i) {
-                if (_blob_seed_reject_fn(&seeds.means[i * 3], &seeds.colors[i * 3])) {
-                    ++rejected;
+                if (_blob_seed_reject_fn && _blob_seed_reject_fn(&seeds.means[i * 3], &seeds.colors[i * 3])) {
+                    ++rejected_sky;
+                    continue;
+                }
+                if (filter_clearance &&
+                    mrnf_strategy::is_inside_camera_clearance(
+                        host_clearance, seeds.means[i * 3], seeds.means[i * 3 + 1], seeds.means[i * 3 + 2])) {
+                    ++rejected_clearance;
                     continue;
                 }
                 kept.means.insert(kept.means.end(), &seeds.means[i * 3], &seeds.means[i * 3 + 3]);
                 kept.colors.insert(kept.colors.end(), &seeds.colors[i * 3], &seeds.colors[i * 3 + 3]);
                 kept.log_scales.push_back(seeds.log_scales[i]);
             }
-            if (rejected > 0) {
-                LOG_INFO("MRNF: filtered {} / {} sky-triangulated blob seeds before injection", rejected, total_in);
+            if (rejected_sky > 0 || rejected_clearance > 0) {
+                LOG_INFO("MRNF: filtered {} sky + {} camera-clearance / {} blob seeds before injection",
+                         rejected_sky, rejected_clearance, total_in);
             }
             seeds = std::move(kept);
         }
@@ -3463,15 +3710,77 @@ namespace lfs::training {
     void MRNF::sync_ray_depth() {
         if (!_optimizer || !_splat_data)
             return;
+        const bool stage1_enabled = serv_stage1_enabled();
         // Ray-depth moves canonical means along a single camera's ray, which is
         // ill-posed for synchronized multi-view temporal batches.
         const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
+            _optimizer->set_ray_depth_guard(false, {});
+            sync_signed_evidence();
             return;
         }
         ensure_ray_depth_rows(static_cast<size_t>(_splat_data->size()));
+        const auto clearance_params =
+            camera_clearance_guard_active()
+                ? _camera_clearance.kernel_params()
+                : mrnf_strategy::CameraClearanceParams{};
+        _optimizer->set_ray_depth_guard(stage1_enabled, clearance_params);
+        sync_signed_evidence();
+    }
+
+    void MRNF::sync_signed_evidence() {
+        if (!_optimizer || !_splat_data)
+            return;
+        const bool on = serv_stage2_enabled() && !_temporal_motion && !_topology_frozen &&
+                        _params && _params->stop_refine > 0 && !_params->gut &&
+                        !_params->use_lidar_priors && !surfel_mode() &&
+                        _splat_data->means().device() == lfs::core::Device::CUDA;
+        if (!on) {
+            _signed_evidence = lfs::core::Tensor();
+            _optimizer->set_signed_evidence({});
+            return;
+        }
+        ensure_signed_evidence_rows(static_cast<size_t>(_splat_data->size()));
+    }
+
+    void MRNF::ensure_signed_evidence_rows(const size_t n) {
+        using namespace lfs::core;
+        constexpr size_t stride = static_cast<size_t>(signed_evidence::kStateStride);
+        const size_t reserved = std::max(n, splat_reserved_capacity(*_splat_data));
+        auto& state = _signed_evidence;
+        if (!state.is_valid() || state.ndim() != 2 || state.shape()[1] != stride ||
+            state.device() != Device::CUDA || state.shape()[0] > n) {
+            state = Tensor::zeros_direct(TensorShape({n, stride}), reserved, Device::CUDA, DataType::Float32);
+        } else if (const size_t rows = state.shape()[0]; rows < n) {
+            if (state.capacity() < reserved)
+                grow_tensor_preserving_prefix(state, reserved);
+            state.append_zeros(n - rows);
+        }
+        if (_optimizer)
+            _optimizer->set_signed_evidence(state);
+    }
+
+    void MRNF::reset_signed_evidence_rows(const lfs::core::Tensor& indices) {
+        using namespace lfs::core;
+        if (!_signed_evidence.is_valid() || !indices.is_valid() || indices.numel() == 0)
+            return;
+        const size_t count = static_cast<size_t>(indices.numel());
+        constexpr size_t stride = static_cast<size_t>(signed_evidence::kStateStride);
+        _signed_evidence.index_put_(
+            indices,
+            Tensor::zeros({count, stride}, _signed_evidence.device(), DataType::Float32));
+    }
+
+    const float* MRNF::signed_evidence_ptr(const size_t n) const noexcept {
+        if (!_signed_evidence.is_valid() || _signed_evidence.ndim() != 2 ||
+            _signed_evidence.device() != lfs::core::Device::CUDA ||
+            _signed_evidence.shape()[0] != n ||
+            _signed_evidence.shape()[1] != static_cast<size_t>(signed_evidence::kStateStride)) {
+            return nullptr;
+        }
+        return _signed_evidence.ptr<float>();
     }
 
     // Sizes the rows to n (new rows unobserved) and hands them to the optimizer with the
@@ -3626,8 +3935,12 @@ namespace lfs::training {
         constexpr uint32_t LFS_MAX_VERSION = 4;
         // Later versions may append fields; a reader takes the ones it knows.
         constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
-        // Optional append-only tag written after the v1/v2 trailing payload so older readers ignore it.
+        // Optional append-only tags written after the v1/v2 trailing payload so older readers ignore them.
         constexpr uint32_t SUPPORT_ENVELOPE_TRAILER_TAG = 0x53454E56u; // "SENV"
+        constexpr uint32_t CAMERA_CLEARANCE_TRAILER_TAG = 0x43434C52u; // "CCLR"
+        constexpr uint32_t SIGNED_EVIDENCE_TRAILER_TAG = 0x53455631u;  // "SEV1"
+        constexpr uint32_t SIGNED_EVIDENCE_TRAILER_VERSION_LEGACY_V1 = 1u;
+        constexpr uint32_t SIGNED_EVIDENCE_TRAILER_VERSION = 2u;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3677,6 +3990,24 @@ namespace lfs::training {
             os.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
             _support_envelope.write(os);
         }
+        if (_camera_clearance.valid()) {
+            const uint32_t tag = CAMERA_CLEARANCE_TRAILER_TAG;
+            os.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            _camera_clearance.write(os);
+        }
+        if (!_topology_frozen && _signed_evidence.is_valid() &&
+            _signed_evidence.ndim() == 2 &&
+            _signed_evidence.shape()[0] == _splat_data->size() &&
+            _signed_evidence.shape()[1] == static_cast<size_t>(signed_evidence::kStateStride) &&
+            _signed_evidence.dtype() == lfs::core::DataType::Float32 &&
+            _signed_evidence.numel() > 0 &&
+            _signed_evidence.abs().max().item<float>() > 0.0f) {
+            const uint32_t tag = SIGNED_EVIDENCE_TRAILER_TAG;
+            const uint32_t ev_ver = SIGNED_EVIDENCE_TRAILER_VERSION;
+            os.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            os.write(reinterpret_cast<const char*>(&ev_ver), sizeof(ev_ver));
+            os << _signed_evidence;
+        }
     }
 
     void MRNF::deserialize_trailing_state(std::istream& is) {
@@ -3705,13 +4036,68 @@ namespace lfs::training {
         _support_envelope.clear();
         _support_envelope_attempted = true;
         _support_envelope_seed_synced = true;
-        uint32_t trailer_tag = 0u;
-        is.read(reinterpret_cast<char*>(&trailer_tag), sizeof(trailer_tag));
-        if (is.gcount() == static_cast<std::streamsize>(sizeof(trailer_tag)) &&
-            trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
-            _support_envelope.read(is);
-        } else if (is.gcount() == 0 && is.eof()) {
-            is.clear();
+        _camera_clearance.clear();
+        _camera_clearance_attempted = true;
+        _camera_clearance_seed_synced = true;
+        while (true) {
+            uint32_t trailer_tag = 0u;
+            is.read(reinterpret_cast<char*>(&trailer_tag), sizeof(trailer_tag));
+            if (is.gcount() == 0 && is.eof()) {
+                is.clear();
+                break;
+            }
+            if (is.gcount() != static_cast<std::streamsize>(sizeof(trailer_tag)))
+                break;
+            if (trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
+                _support_envelope.read(is);
+            } else if (trailer_tag == CAMERA_CLEARANCE_TRAILER_TAG) {
+                _camera_clearance.read(is);
+            } else if (trailer_tag == SIGNED_EVIDENCE_TRAILER_TAG) {
+                uint32_t ev_ver = 0u;
+                lfs::core::serialization_detail::read_exact(
+                    is, &ev_ver, sizeof(ev_ver), "MRNF signed evidence version");
+                if (ev_ver == SIGNED_EVIDENCE_TRAILER_VERSION_LEGACY_V1) {
+                    lfs::core::Tensor legacy_se;
+                    is >> legacy_se;
+                    if (!legacy_se.is_valid() || legacy_se.dtype() != lfs::core::DataType::Float32 ||
+                        legacy_se.ndim() != 2 || legacy_se.shape()[0] != _splat_data->size() ||
+                        legacy_se.shape()[1] != 6) {
+                        throw std::runtime_error("Invalid legacy MRNF checkpoint: v1 signed evidence tensor malformed");
+                    }
+                    LOG_DEBUG("MRNF: ignoring legacy v1 6-column signed evidence trailer on resume");
+                    _signed_evidence = {};
+                } else if (ev_ver == SIGNED_EVIDENCE_TRAILER_VERSION) {
+                    lfs::core::Tensor se;
+                    is >> se;
+                    if (!se.is_valid() || se.dtype() != lfs::core::DataType::Float32 ||
+                        se.ndim() != 2 || se.shape()[0] != _splat_data->size() ||
+                        se.shape()[1] != static_cast<size_t>(signed_evidence::kStateStride)) {
+                        throw std::runtime_error("Invalid MRNF checkpoint: signed evidence tensor has incompatible schema");
+                    }
+                    const auto dev = _splat_data->means().device();
+                    if (se.device() != dev)
+                        se = se.to(dev);
+                    _signed_evidence = std::move(se);
+                } else {
+                    throw std::runtime_error("Unsupported MRNF signed evidence trailer version");
+                }
+            } else {
+                break;
+            }
+        }
+        if (_optimizer) {
+            if (_ray_depth_state.is_valid()) {
+                const auto clearance_params =
+                    camera_clearance_guard_active()
+                        ? _camera_clearance.kernel_params()
+                        : mrnf_strategy::CameraClearanceParams{};
+                _optimizer->set_ray_depth_guard(serv_stage1_enabled(), clearance_params);
+            }
+            if (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid()) {
+                _optimizer->set_signed_evidence(_signed_evidence);
+            } else {
+                _optimizer->set_signed_evidence({});
+            }
         }
     }
 
@@ -3783,6 +4169,7 @@ namespace lfs::training {
     void MRNF::deserialize(std::istream& is) {
         cancel_blob_seeding();
         _ray_depth_state = lfs::core::Tensor();
+        _signed_evidence = lfs::core::Tensor();
         _blend_peak = lfs::core::Tensor();
         _step_blend_peak = lfs::core::Tensor();
         _renders = lfs::core::Tensor();
@@ -3893,6 +4280,9 @@ namespace lfs::training {
         _support_envelope.clear();
         _support_envelope_attempted = true;
         _support_envelope_seed_synced = true;
+        _camera_clearance.clear();
+        _camera_clearance_attempted = true;
+        _camera_clearance_seed_synced = true;
 
         if (_splat_data->size() == 0 || active_count() == 0) {
             _bounds_valid = false;
@@ -3910,7 +4300,11 @@ namespace lfs::training {
             _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current);
             sync_mean_learning_rate();
         }
+        const int64_t completed_steps = _optimizer ? _optimizer->get_step_count(ParamType::Means) : 0;
+        _topology_frozen = _params && _params->stop_refine > 0 &&
+                           completed_steps >= static_cast<int64_t>(_params->stop_refine);
         ensure_mean_step_far_mask();
+        sync_ray_depth();
         publish_vram_attribution();
     }
 
@@ -3942,6 +4336,9 @@ namespace lfs::training {
         std::swap(_support_envelope, source._support_envelope);
         std::swap(_support_envelope_attempted, source._support_envelope_attempted);
         std::swap(_support_envelope_seed_synced, source._support_envelope_seed_synced);
+        std::swap(_camera_clearance, source._camera_clearance);
+        std::swap(_camera_clearance_attempted, source._camera_clearance_attempted);
+        std::swap(_camera_clearance_seed_synced, source._camera_clearance_seed_synced);
         std::swap(_blend_peak_scale, source._blend_peak_scale);
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;
@@ -3980,8 +4377,27 @@ namespace lfs::training {
         std::swap(_coarse_resolution_cap, source._coarse_resolution_cap);
         std::swap(_full_res_blob_views_seen, source._full_res_blob_views_seen);
         std::swap(_full_res_blob_view_uids, source._full_res_blob_view_uids);
-        _ray_depth_state = lfs::core::Tensor();
-        sync_ray_depth();
+        std::swap(_topology_frozen, source._topology_frozen);
+        std::swap(_ray_depth_state, source._ray_depth_state);
+        std::swap(_signed_evidence, source._signed_evidence);
+        if (_optimizer) {
+            const bool ray_depth_on =
+                !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f &&
+                _ray_depth_state.is_valid();
+            const bool stage1_on = serv_stage1_enabled();
+            const auto clearance_params =
+                (ray_depth_on && camera_clearance_guard_active())
+                    ? _camera_clearance.kernel_params()
+                    : mrnf_strategy::CameraClearanceParams{};
+            _optimizer->rebind_transient_serv_state_noexcept(
+                ray_depth_on ? _ray_depth_state : lfs::core::Tensor(),
+                ray_depth_on ? _params->ray_depth_lr : 0.0f,
+                ray_depth_on && stage1_on,
+                clearance_params,
+                (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid())
+                    ? _signed_evidence
+                    : lfs::core::Tensor());
+        }
         publish_vram_attribution();
     }
 

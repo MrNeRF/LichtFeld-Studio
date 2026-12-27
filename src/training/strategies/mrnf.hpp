@@ -5,6 +5,7 @@
 #pragma once
 
 #include "blob_seeding.hpp"
+#include "camera_clearance.hpp"
 #include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -281,6 +282,31 @@ namespace lfs::training {
         }
         [[nodiscard]] bool should_build_support_envelope() const noexcept;
         void build_support_envelope(const std::vector<SupportEnvelopeCameraSample>& cameras);
+        [[nodiscard]] static bool serv_stage1_enabled() noexcept {
+            static const bool enabled = []() {
+                const char* v = std::getenv("LFS_SERV_STAGE1");
+                return !(v && v[0] == '0' && v[1] == '\0');
+            }();
+            return enabled;
+        }
+        [[nodiscard]] static bool serv_stage2_enabled() noexcept {
+            static const bool enabled = []() {
+                const char* v = std::getenv("LFS_SERV_STAGE2");
+                return !(v && v[0] == '0' && v[1] == '\0');
+            }();
+            return enabled;
+        }
+        [[nodiscard]] bool camera_clearance_guard_active() const noexcept {
+            return serv_stage1_enabled() && _camera_clearance.valid() && _params &&
+                   _params->stop_refine > 0 && !_temporal_motion && !_params->use_lidar_priors &&
+                   !surfel_mode() && !_params->random && !_params->gut && !_topology_frozen;
+        }
+        [[nodiscard]] bool should_build_camera_clearance() const noexcept;
+        void build_camera_clearance(const std::vector<SupportEnvelopeCameraSample>& cameras);
+        void sync_signed_evidence();
+        void ensure_signed_evidence_rows(size_t n);
+        void reset_signed_evidence_rows(const lfs::core::Tensor& indices);
+        [[nodiscard]] const float* signed_evidence_ptr(size_t n) const noexcept;
         [[nodiscard]] bool make_subsurface_evidence(
             size_t n,
             float max_reach,
@@ -432,6 +458,8 @@ namespace lfs::training {
         lfs::core::Tensor _far_field_mask;
         // [N, ray_depth::kStateStride] ray-depth rows; transient (fresh after a resume).
         lfs::core::Tensor _ray_depth_state;
+        // [N, signed_evidence::kStateStride] SERV-inspired signed multiview opacity-gradient evidence; transient.
+        lfs::core::Tensor _signed_evidence;
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
         float _projection_limit = 1.0f;
@@ -456,6 +484,9 @@ namespace lfs::training {
         SupportEnvelope _support_envelope;                                      // immutable camera-oriented ground envelope
         bool _support_envelope_attempted = false;                               // built or rejected once at init/resume
         bool _support_envelope_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
+        CameraClearance _camera_clearance;                                      // immutable multiscale camera free-space clearance
+        bool _camera_clearance_attempted = false;                               // built or rejected once at init/resume
+        bool _camera_clearance_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise

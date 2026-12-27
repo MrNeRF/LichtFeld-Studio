@@ -6,6 +6,7 @@
 #include "core/cuda/radix_sort.cuh"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "mrnf_kernels.hpp"
 #include <algorithm>
 #include <cfloat>
@@ -36,34 +37,65 @@ namespace lfs::training::mrnf_strategy {
                 return 0.0f;
             const float x = fminf(e / error_scale, error_max);
             float w = powf(x, power);
-            if (burial.env.grid != nullptr && burial.means != nullptr && burial.log_scales != nullptr &&
-                burial.raw_opacities != nullptr && burial.ray_depth_state != nullptr) {
-                const float largest = fmaxf(
-                    fmaxf(burial.log_scales[i * 3u + 0u], burial.log_scales[i * 3u + 1u]),
-                    burial.log_scales[i * 3u + 2u]);
-                if (largest >= burial.giant_log_size_floor) {
-                    const float* row = burial.ray_depth_state + i * 6u;
-                    if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
-                        const float mx = burial.means[i * 3u + 0u];
-                        const float my = burial.means[i * 3u + 1u];
-                        const float mz = burial.means[i * 3u + 2u];
-                        if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
-                            const SupportEnvelopeParams& env = burial.env;
-                            const float u_a = row[0] * env.e1_x + row[1] * env.e1_y + row[2] * env.e1_z;
-                            const float v_a = row[0] * env.e2_x + row[1] * env.e2_y + row[2] * env.e2_z;
-                            const float h_a = row[0] * env.n_x + row[1] * env.n_y + row[2] * env.n_z;
-                            const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
-                            const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
-                            const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
-                            const bool buried =
-                                eval_local_burial_dev(env, u_m, v_m, h_m, h_a, 0.0f) ||
-                                eval_observer_ray_crossing_dda_dev(
-                                    env, u_a, v_a, h_a, u_m, v_m, h_m,
-                                    burial.ray_min_depth, burial.ray_min_plunge_tan);
-                            if (buried) {
-                                const float op = 1.0f / (1.0f + expf(-burial.raw_opacities[i]));
-                                w = (op < burial.faint_opacity_cutoff) ? 0.0f : fminf(w, x);
-                            }
+            const bool have_means = burial.means != nullptr;
+            const bool have_scales = burial.log_scales != nullptr;
+            const float largest = have_scales
+                                      ? fmaxf(fmaxf(burial.log_scales[i * 3u + 0u], burial.log_scales[i * 3u + 1u]),
+                                              burial.log_scales[i * 3u + 2u])
+                                      : -1e30f;
+            const bool is_giant = have_scales && isfinite(burial.giant_log_size_floor) &&
+                                  (largest >= burial.giant_log_size_floor);
+            float clearance_pen = 0.0f;
+            if (burial.camera_clearance.spheres != nullptr && burial.camera_clearance.num_spheres > 0 && have_means) {
+                clearance_pen = eval_camera_clearance_penetration(
+                    burial.camera_clearance,
+                    burial.means[i * 3u + 0u], burial.means[i * 3u + 1u], burial.means[i * 3u + 2u]);
+            }
+            if (burial.signed_evidence != nullptr && (clearance_pen > 0.0f || is_giant)) {
+                const auto ev = signed_evidence::evaluate(
+                    burial.signed_evidence + i * static_cast<size_t>(signed_evidence::kStateStride));
+                if (clearance_pen > 0.0f && !signed_evidence::has_strong_positive_consensus(ev)) {
+                    if (clearance_pen > 0.35f) {
+                        return 0.0f;
+                    }
+                    const float keep = 1.0f - clearance_pen;
+                    w *= keep * keep;
+                }
+                // SERV-inspired moderation (Juan Rafael Salas Molina, https://juanrafaelsalas.github.io/serv/):
+                // prevent oversized or near-camera splats with conflicting or negative multi-view opacity
+                // gradients from hijacking cubic NEED growth budget.
+                if (signed_evidence::is_multiview_carved(ev) || signed_evidence::is_multiview_conflicted(ev)) {
+                    w = fminf(w, x);
+                }
+            } else if (clearance_pen > 0.0f) {
+                if (clearance_pen > 0.35f)
+                    return 0.0f;
+                const float keep = 1.0f - clearance_pen;
+                w *= keep * keep;
+            }
+            if (burial.env.grid != nullptr && have_means && have_scales &&
+                burial.raw_opacities != nullptr && burial.ray_depth_state != nullptr && is_giant) {
+                const float* row = burial.ray_depth_state + i * 6u;
+                if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
+                    const float mx = burial.means[i * 3u + 0u];
+                    const float my = burial.means[i * 3u + 1u];
+                    const float mz = burial.means[i * 3u + 2u];
+                    if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
+                        const SupportEnvelopeParams& env = burial.env;
+                        const float u_a = row[0] * env.e1_x + row[1] * env.e1_y + row[2] * env.e1_z;
+                        const float v_a = row[0] * env.e2_x + row[1] * env.e2_y + row[2] * env.e2_z;
+                        const float h_a = row[0] * env.n_x + row[1] * env.n_y + row[2] * env.n_z;
+                        const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
+                        const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
+                        const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
+                        const bool buried =
+                            eval_local_burial_dev(env, u_m, v_m, h_m, h_a, 0.0f) ||
+                            eval_observer_ray_crossing_dda_dev(
+                                env, u_a, v_a, h_a, u_m, v_m, h_m,
+                                burial.ray_min_depth, burial.ray_min_plunge_tan);
+                        if (buried) {
+                            const float op = 1.0f / (1.0f + expf(-burial.raw_opacities[i]));
+                            w = (op < burial.faint_opacity_cutoff) ? 0.0f : fminf(w, x);
                         }
                     }
                 }

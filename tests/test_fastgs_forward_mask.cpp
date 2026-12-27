@@ -9,6 +9,7 @@
 #include "core/tensor.hpp"
 #include "forward.h"
 #include "lfs/training/sh_value_storage.hpp"
+#include "lfs/training/signed_evidence.cuh"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
 #include <algorithm>
@@ -1313,6 +1314,183 @@ namespace {
         EXPECT_EQ(gt.means.ptr<float>()[0], 0.0f);
         EXPECT_EQ(gt.means.ptr<float>()[1], 0.0f);
         EXPECT_EQ(gt.means.ptr<float>()[2], 0.0f);
+    }
+
+    TEST(FastGSForwardMask, ForegroundSpillCarvesBroadVeilAndSparesThinSolidAndTranslucentRear) {
+        constexpr int W = 64, H = 64;
+        constexpr float fx = 64.0f, fy = 64.0f, cx = 32.0f, cy = 32.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "fgspill", "", {}, W, H, 0);
+
+        FastGSFusedExtraGradients ex;
+        ex.foreground_spill_reg_weight = 0.25f;
+
+        // 1. Broad translucent foreground veil (sigma ~ 10 px, op = 0.30) strictly in front (z=3.0)
+        //    of a smooth opaque rear wall (z=6.0, op=0.98): MUST receive strictly positive opacity carve grad
+        //    and ZERO mean/scale/rotation/sh0 gradients!
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.50f), std::log(4.0f)},
+                {logit_f(0.30f), logit_f(0.98f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            EXPECT_GT(g.opacity.ptr<float>()[0], 1e-4f);
+            EXPECT_NEAR(g.opacity.ptr<float>()[1], 0.0f, 1e-6f);
+            for (const Tensor* non_op : {&g.means, &g.scaling, &g.rotation, &g.sh0})
+                for (size_t i = 0; i < non_op->numel(); ++i)
+                    EXPECT_EQ(non_op->ptr<float>()[i], 0.0f);
+        }
+
+        // 2. Thin foreground wire/twig (sigma ~ 1.0 px at z=3.0 -> world radius 3/64 = 0.047)
+        //    in front of opaque wall: MUST receive exact 0.0f opacity carve grad (P0-1 regression test).
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.045f), std::log(4.0f)},
+                {logit_f(0.30f), logit_f(0.98f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
+        }
+
+        // 3. Solid foreground occluder (op = 0.90 >= 0.80) in front of opaque wall: MUST receive exact 0.0f.
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.50f), std::log(4.0f)},
+                {logit_f(0.90f), logit_f(0.98f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
+        }
+
+        // 4. Broad translucent veil backed ONLY by translucent haze (rear_opacity = 0.55 < 0.80):
+        //    MUST receive exact 0.0f (P1-11 sky/haze guard regression test).
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.50f), std::log(4.0f)},
+                {logit_f(0.30f), logit_f(0.55f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
+        }
+
+        // 5. Spill-to-SignedEvidence isolation (P1-1 regression test): with zero photometric image
+        //    gradient and foreground_spill_reg_weight > 0, spill MUST carve veil opacity without
+        //    polluting signed_evidence (which must observe strictly pure photometric gradients).
+        {
+            for (const bool defer : {true, false}) {
+                SCOPED_TRACE(defer ? "deferred" : "fused");
+                auto model = make_test_splats(
+                    {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                    {std::log(0.50f), std::log(4.0f)},
+                    {logit_f(0.30f), logit_f(0.98f)},
+                    {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+                const float init_op0 = model.opacity_raw().cpu().to_vector()[0];
+                model._densification_info = Tensor::zeros({4, model.size()}, Device::CUDA);
+                Tensor bg = Tensor::zeros({3}, Device::CUDA);
+                auto fwd = fast_rasterize_forward(cam, model, bg, 0, 0, 0, 0, false, {}, false, true);
+                ASSERT_TRUE(fwd.has_value());
+                AdamOptimizer opt(model, {.lr = 1e-2f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .sh_warmup = false});
+                opt.allocate_gradients();
+                for (const auto type : AdamOptimizer::all_param_types())
+                    (void)opt.get_grad(type);
+                opt.zero_grad(0);
+                Tensor se = Tensor::zeros(
+                    {model.size(), static_cast<size_t>(lfs::training::signed_evidence::kStateStride)},
+                    Device::CUDA);
+                opt.set_signed_evidence(se);
+                fast_rasterize_backward(fwd->second, Tensor::zeros({3, size_t{H}, size_t{W}}, Device::CUDA), model, opt,
+                                        {}, Tensor::ones({size_t{H}, size_t{W}}, Device::CUDA), DensificationType::MRNF,
+                                        1, ex, {}, {}, defer);
+                if (!defer)
+                    fast_rasterize_flush_lazy_adam(model, opt);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+                const auto se_cpu = se.cpu().to_vector();
+                for (size_t i = 0; i < se_cpu.size(); ++i)
+                    EXPECT_EQ(se_cpu[i], 0.0f) << "signed_evidence[" << i << "] polluted by spill";
+                if (defer) {
+                    const auto op_grad = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+                    EXPECT_GT(op_grad[0], 1e-4f);
+                } else {
+                    const float new_op0 = model.opacity_raw().cpu().to_vector()[0];
+                    EXPECT_LT(new_op0, init_op0 - 1e-4f);
+                }
+            }
+        }
+
+        // 6. Masked-neighbor boundary guard (P1-11 regression test): a 4-neighbor masked out by
+        //    valid_pixel_mask (e.g., sky/operator/aperture mask) MUST reject the 5-tap smoothness
+        //    check so foreground spill does not carve across masked boundaries.
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.50f), std::log(4.0f)},
+                {logit_f(0.30f), logit_f(0.98f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            // Checkerboard valid_pixel_mask with 0.0f and NaN masked neighbors: every valid pixel
+            // has all 4 cardinal neighbors masked out (0.0f or NaN) and must not carve!
+            std::vector<float> mask_host(size_t{H} * size_t{W}, 0.0f);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    mask_host[size_t(y) * size_t(W) + size_t(x)] =
+                        ((x + y) % 2 == 0) ? 1.0f : ((x % 2 == 0) ? 0.0f : std::numeric_limits<float>::quiet_NaN());
+            Tensor mask_gpu = Tensor::from_vector(mask_host, {size_t{H}, size_t{W}}, Device::CUDA);
+
+            Tensor bg = Tensor::zeros({3}, Device::CUDA);
+            auto fwd = fast_rasterize_forward(cam, model, bg, 0, 0, 0, 0, false, {}, false, true);
+            ASSERT_TRUE(fwd.has_value());
+            AdamOptimizer opt(model, {.lr = 1e-2f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .sh_warmup = false});
+            opt.allocate_gradients();
+            for (const auto type : AdamOptimizer::all_param_types())
+                (void)opt.get_grad(type);
+            opt.zero_grad(0);
+            FastGSFusedExtraGradients ex_masked = ex;
+            ex_masked.valid_pixel_mask = mask_gpu.ptr<float>();
+            fast_rasterize_backward(fwd->second, Tensor::zeros({3, size_t{H}, size_t{W}}, Device::CUDA), model, opt,
+                                    {}, Tensor::ones({size_t{H}, size_t{W}}, Device::CUDA), DensificationType::MRNF,
+                                    1, ex_masked, {}, {}, /*defer=*/true);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto op_grad = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+            EXPECT_EQ(op_grad[0], 0.0f);
+        }
+
+        // 7. Single-camera photometric backward records distinct_observers == 1 on GPU (P1-2 end-to-end).
+        {
+            auto model = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, 6.0f}},
+                {std::log(0.50f), std::log(4.0f)},
+                {logit_f(0.30f), logit_f(0.98f)},
+                {{0.8f, 0.8f, 0.8f}, {0.1f, 0.1f, 0.1f}});
+            model._densification_info = Tensor::zeros({4, model.size()}, Device::CUDA);
+            Tensor bg = Tensor::zeros({3}, Device::CUDA);
+            AdamOptimizer opt(model, {.lr = 1e-2f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .sh_warmup = false});
+            opt.allocate_gradients();
+            for (const auto type : AdamOptimizer::all_param_types())
+                (void)opt.get_grad(type);
+            Tensor se = Tensor::zeros(
+                {model.size(), static_cast<size_t>(lfs::training::signed_evidence::kStateStride)},
+                Device::CUDA);
+            opt.set_signed_evidence(se);
+            FastGSFusedExtraGradients no_ex;
+            for (int step = 1; step <= 6; ++step) {
+                opt.zero_grad(0);
+                auto fwd = fast_rasterize_forward(cam, model, bg, 0, 0, 0, 0, false, {}, false, true);
+                ASSERT_TRUE(fwd.has_value());
+                fast_rasterize_backward(fwd->second, Tensor::full({3, size_t{H}, size_t{W}}, -0.05f, Device::CUDA),
+                                        model, opt, {}, {}, DensificationType::MRNF, step, no_ex, {}, {}, /*defer=*/true);
+            }
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto se_cpu = se.cpu().to_vector();
+            const auto ev0 = lfs::training::signed_evidence::evaluate(se_cpu.data());
+            EXPECT_GT(ev0.n_eff, 4.0f);
+            EXPECT_EQ(ev0.distinct_observers, 1);
+            EXPECT_FALSE(lfs::training::signed_evidence::has_strong_positive_consensus(ev0));
+        }
     }
 
     TEST(FastGSForwardMaskTest, LidarLosRadialDepthConvertsToZAndCarvesOnlyFrontFloaters) {
