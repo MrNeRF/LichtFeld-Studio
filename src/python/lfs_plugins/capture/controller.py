@@ -2743,7 +2743,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if abs(clamped - self.slam_fps) < 1e-6:
             return
         self.slam_fps = clamped
-        self._invalidate_operator_mask_if_stale()
         self.touch(timeline=False)
 
     EXPORT_FPS_STOPS: tuple[float, ...] = (0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0)
@@ -3427,8 +3426,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             clip_density,
             clip_density_param,
             getattr(self, "color_revision", 0),
-            round(float(getattr(self, "slam_fps", 30.0) or 30.0), 2),
-            str(getattr(self, "calibration_path", "") or ""),
         )
 
     def operator_mask_running(self) -> bool:
@@ -3594,10 +3591,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.operator_mask_result_status = ""
         self._operator_mask_terminal_handled = False
         cache_key = self._operator_mask_cache_key()
+        mask_fps = float(self.source_video_fps() or self.slam_fps_max() or 30.0)
         try:
             job = self.source.find_operator_masks(
                 self.capture_range,
-                fps=float(getattr(self, "slam_fps", 30.0) or 30.0),
+                fps=mask_fps,
                 **self.color_arguments(),
             )
         except Exception as error:
@@ -3672,8 +3670,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                         rev = 0
                     rev_i = int(rev or 0)
                     if rev_i > 0 and rev_i != getattr(self, "_operator_mask_job_preview_rev", 0):
-                        self._operator_mask_preview = [left, right]
-                        self._operator_mask_preview_masks = [mleft, mright]
+                        if left is not None:
+                            self._operator_mask_preview[0] = left
+                            self._operator_mask_preview_masks[0] = mleft
+                        if right is not None:
+                            self._operator_mask_preview[1] = right
+                            self._operator_mask_preview_masks[1] = mright
                         self._operator_mask_job_preview_rev = rev_i
                         self._operator_mask_preview_rev += 1
                         self.wells_rev += 1
@@ -6015,6 +6017,28 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._posted.append(fn)
         lf.ui.request_redraw()
 
+    def _is_tick_busy(self) -> bool:
+        return bool(
+            self.loading
+            or self.camera.mode in ("tween", "orbit", "chase")
+            or self.sam.busy
+            or self._active_range_job is not None
+            or self.operator_mask_running()
+            or self.slam_phase in ("starting", "running", "finishing")
+            or self.handoff_phase in ("exporting", "loading", "settling", "cancelling")
+            or self._proposal_future is not None
+        )
+
+    @staticmethod
+    def _request_redraw(delay: float = 0.0) -> None:
+        if delay > 0.0:
+            try:
+                lf.ui.request_redraw(delay)
+                return
+            except TypeError:
+                pass
+        lf.ui.request_redraw()
+
     def tick(self) -> None:
         while self._posted:
             fn = self._posted.pop(0)
@@ -6024,10 +6048,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.error = str(error)
 
         now = time.monotonic()
-        if now - self._last_tick < 0.004:
+        elapsed = now - self._last_tick
+        if elapsed < 0.004:
             # A settled frame may be the only update that wakes an idle viewport.
             if self._poll_frame_decode():
                 self.touch()
+            if self._is_tick_busy():
+                self._request_redraw(min(0.004, max(0.001, 0.004 - elapsed)))
             return
         self._last_tick = now
 
@@ -6058,17 +6085,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if changed:
             self.touch()
 
-        busy = (
-            self.loading
-            or self.camera.mode in ("tween", "orbit", "chase")
-            or self.sam.busy
-            or self._active_range_job is not None
-            or self.operator_mask_running()
-            or self.slam_phase in ("starting", "running", "finishing")
-            or self.handoff_phase in ("exporting", "loading", "settling", "cancelling")
-            or self._proposal_future is not None
-        )
-        if busy:
+        if self._is_tick_busy():
             lf.ui.request_redraw()
 
     def state(self) -> dict[str, Any]:

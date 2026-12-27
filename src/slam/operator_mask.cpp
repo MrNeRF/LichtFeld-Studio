@@ -50,16 +50,9 @@ namespace lfs::slam {
         constexpr int kPreviewMaxDim = 364;
         constexpr auto kPreviewMinInterval = std::chrono::milliseconds(120);
 
-        // Downscales a lens RGB frame to a compact CPU uint8 [H, W, 3] preview (<= kPreviewMaxDim).
-        [[nodiscard]] Tensor downscalePreviewRgb(const Tensor& rgb) {
-            if (!rgb.is_valid() || rgb.ndim() != 3 || rgb.size(2) != 3 || rgb.dtype() != DataType::UInt8)
-                return {};
-            const Tensor rgb_cpu = rgb.device() == Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
-            const int sh = int(rgb_cpu.size(0));
-            const int sw = int(rgb_cpu.size(1));
+        [[nodiscard]] std::pair<int, int> previewDimensions(const int sw, const int sh) noexcept {
             if (sw <= 0 || sh <= 0)
-                return {};
-
+                return {0, 0};
             int dw = sw, dh = sh;
             if (std::max(sw, sh) > kPreviewMaxDim) {
                 if (sw >= sh) {
@@ -70,6 +63,19 @@ namespace lfs::slam {
                     dw = std::max(1, int(std::lround(double(sw) * double(kPreviewMaxDim) / double(sh))));
                 }
             }
+            return {dw, dh};
+        }
+
+        // Downscales a lens RGB frame to a compact CPU uint8 [H, W, 3] preview (<= kPreviewMaxDim).
+        [[nodiscard]] Tensor downscalePreviewRgb(const Tensor& rgb) {
+            if (!rgb.is_valid() || rgb.ndim() != 3 || rgb.size(2) != 3 || rgb.dtype() != DataType::UInt8)
+                return {};
+            const Tensor rgb_cpu = rgb.device() == Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
+            const int sh = int(rgb_cpu.size(0));
+            const int sw = int(rgb_cpu.size(1));
+            const auto [dw, dh] = previewDimensions(sw, sh);
+            if (dw <= 0 || dh <= 0)
+                return {};
 
             auto out = Tensor::empty_unpinned({size_t(dh), size_t(dw), 3}, DataType::UInt8);
             const uint8_t* sptr = rgb_cpu.ptr<uint8_t>();
@@ -386,14 +392,21 @@ namespace lfs::slam {
                     return window;
                 };
                 auto pending = std::async(std::launch::async, decode);
+                const bool pair_lenses = lenses_[0] && lenses_[1];
+                OperatorWindowPreviewCache window_previews;
                 while (!stop_.stop_requested()) {
                     const auto window = pending.get();
                     if (window.empty())
                         break;
                     pending = std::async(std::launch::async, decode);
-                    for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens)
-                        if (lenses_[lens])
-                            trackWindow(model, window, lens, tracked_frames, total_lens_frames);
+                    window_previews.reset((pair_lenses && progress_) ? window.size() : 0);
+                    for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens) {
+                        if (lenses_[lens]) {
+                            trackWindow(model, window, lens, tracked_frames, total_lens_frames,
+                                        pair_lenses ? &window_previews : nullptr,
+                                        pair_lenses && lens == 0);
+                        }
+                    }
                 }
                 if (pending.valid())
                     pending.wait();
@@ -513,7 +526,9 @@ namespace lfs::slam {
             }
 
             void trackWindow(models::Sam2& model, const std::vector<RigVideoFrame>& window, const unsigned lens,
-                             size_t& tracked_frames, const size_t total_lens_frames) {
+                             size_t& tracked_frames, const size_t total_lens_frames,
+                             OperatorWindowPreviewCache* const window_previews = nullptr,
+                             const bool defer_preview = false) {
                 const size_t count = window.size();
                 const size_t window_base = tracked_frames;
                 Tensor seed;
@@ -529,21 +544,31 @@ namespace lfs::slam {
                 if (!seed.is_valid() || stop_.stop_requested()) {
                     if (!stop_.stop_requested()) {
                         tracked_frames = std::min(total_lens_frames, window_base + count);
-                        Tensor p0, p1;
+                        OperatorWindowPreviewPair pair;
+                        size_t preview_idx = window.empty() ? 0 : (window.size() - 1);
                         bool want_preview = false;
-                        {
+                        if (!defer_preview && !window.empty()) {
+                            const bool force_paired =
+                                (lens == 1 && window_previews != nullptr && window_previews->hasAnyLens0Mask());
                             const std::lock_guard lock(progress_mutex_);
-                            want_preview = shouldPublishPreviewLocked(false);
+                            want_preview = shouldPublishPreviewLocked(force_paired);
                         }
                         if (want_preview && !window.empty()) {
-                            p0 = downscalePreviewRgb(window.back().cameras[0].rgb);
-                            p1 = downscalePreviewRgb(window.back().cameras[1].rgb);
+                            if (lens == 1 && window_previews != nullptr)
+                                preview_idx = std::min(window.size() - 1, window_previews->lastLens0MaskedIndex(preview_idx));
+                            const OperatorWindowPreviewCache empty_cache;
+                            const auto& cache = window_previews ? *window_previews : empty_cache;
+                            pair = cache.buildPreview(
+                                preview_idx, lens,
+                                window[preview_idx].cameras[0].rgb,
+                                window[preview_idx].cameras[1].rgb);
                         }
                         emitProgress(OperatorMaskPhase::Tracking,
                                      0.3 + 0.7 * double(tracked_frames) / double(total_lens_frames),
                                      tracked_frames, total_lens_frames, lens,
-                                     window.empty() ? span_.clip_first : sourceFrame(window.back()),
-                                     std::move(p0), std::move(p1), {}, {});
+                                     window.empty() ? span_.clip_first : sourceFrame(window[preview_idx]),
+                                     std::move(pair.preview_left), std::move(pair.preview_right),
+                                     std::move(pair.mask_left), std::move(pair.mask_right));
                     }
                     return;
                 }
@@ -575,38 +600,39 @@ namespace lfs::slam {
                     const bool absent = !hasMaskedBit(mask);
                     const bool keep_mask = absent || (reliable && zone_.touches(lens, pixels, width, height));
                     size_t done_now = 0;
-                    bool want_preview = false;
                     {
                         const std::lock_guard lock(mutex);
                         if (keep_mask)
                             tracked.push_back(std::move(mask));
+                        if (progress_ && lens == 0 && defer_preview && keep_mask && !absent && window_previews != nullptr)
+                            window_previews->recordLens0Mask(index, window[index].cameras[0].rgb, keep);
                         ++window_done;
                         done_now = std::min(total_lens_frames, window_base + window_done);
                         tracked_frames = std::max(tracked_frames, done_now);
                     }
                     if (!progress_)
                         return;
-                    {
+                    bool want_preview = false;
+                    if (!defer_preview) {
                         const std::lock_guard lock(progress_mutex_);
                         want_preview = shouldPublishPreviewLocked(done_now == window_base + 1 || done_now == window_base + count);
                     }
-                    Tensor p0, p1, m0, m1;
+                    OperatorWindowPreviewPair pair;
                     if (want_preview) {
-                        p0 = downscalePreviewRgb(window[index].cameras[0].rgb);
-                        p1 = downscalePreviewRgb(window[index].cameras[1].rgb);
-                        const Tensor& active_p = lens == 0 ? p0 : p1;
-                        if (keep_mask && !absent && active_p.is_valid()) {
-                            Tensor m = downscaleValidMask(keep, int(active_p.size(1)), int(active_p.size(0)));
-                            if (lens == 0)
-                                m0 = std::move(m);
-                            else
-                                m1 = std::move(m);
-                        }
+                        const Tensor active_keep = (keep_mask && !absent) ? keep : Tensor{};
+                        const OperatorWindowPreviewCache empty_cache;
+                        const auto& cache = window_previews ? *window_previews : empty_cache;
+                        pair = cache.buildPreview(
+                            index, lens,
+                            window[index].cameras[0].rgb,
+                            window[index].cameras[1].rgb,
+                            active_keep);
                     }
                     emitProgress(OperatorMaskPhase::Tracking,
                                  0.3 + 0.7 * double(done_now) / double(total_lens_frames),
                                  done_now, total_lens_frames, lens, src_frame,
-                                 std::move(p0), std::move(p1), std::move(m0), std::move(m1));
+                                 std::move(pair.preview_left), std::move(pair.preview_right),
+                                 std::move(pair.mask_left), std::move(pair.mask_right));
                 };
                 const auto propagated = pre::mask_video_sequence(
                     frames,
@@ -864,6 +890,72 @@ namespace lfs::slam {
                 return false;
         }
         return true;
+    }
+
+    bool mergeOperatorPreviewUpdate(core::Tensor& left, core::Tensor& right,
+                                    core::Tensor& mask_left, core::Tensor& mask_right,
+                                    const OperatorMaskProgress& update) {
+        const bool has_left = update.preview_left.is_valid();
+        const bool has_right = update.preview_right.is_valid();
+        if (!has_left && !has_right)
+            return false;
+        if (has_left) {
+            left = update.preview_left;
+            mask_left = update.preview_mask_left;
+        }
+        if (has_right) {
+            right = update.preview_right;
+            mask_right = update.preview_mask_right;
+        }
+        return true;
+    }
+
+    bool OperatorWindowPreviewCache::hasAnyLens0Mask() const noexcept {
+        return std::ranges::any_of(lens0_masks_, [](const core::Tensor& t) { return t.is_valid(); });
+    }
+
+    size_t OperatorWindowPreviewCache::lastLens0MaskedIndex(const size_t fallback_index) const noexcept {
+        for (size_t k = lens0_masks_.size(); k > 0; --k) {
+            if (lens0_masks_[k - 1].is_valid())
+                return k - 1;
+        }
+        return fallback_index;
+    }
+
+    void OperatorWindowPreviewCache::recordLens0Mask(const size_t index,
+                                                     const core::Tensor& rgb_left,
+                                                     const core::Tensor& keep_left) {
+        if (index >= lens0_masks_.size() || !keep_left.is_valid() ||
+            !rgb_left.is_valid() || rgb_left.ndim() != 3 || rgb_left.size(2) != 3) {
+            return;
+        }
+        const auto [dw, dh] = previewDimensions(int(rgb_left.size(1)), int(rgb_left.size(0)));
+        if (dw <= 0 || dh <= 0)
+            return;
+        lens0_masks_[index] = downscaleValidMask(keep_left, dw, dh);
+    }
+
+    OperatorWindowPreviewPair OperatorWindowPreviewCache::buildPreview(
+        const size_t index, const unsigned active_lens,
+        const core::Tensor& rgb_left, const core::Tensor& rgb_right,
+        const core::Tensor& active_keep) const {
+        OperatorWindowPreviewPair out;
+        out.preview_left = downscalePreviewRgb(rgb_left);
+        out.preview_right = downscalePreviewRgb(rgb_right);
+        if (active_lens == 0) {
+            if (active_keep.is_valid() && out.preview_left.is_valid()) {
+                out.mask_left = downscaleValidMask(
+                    active_keep, int(out.preview_left.size(1)), int(out.preview_left.size(0)));
+            }
+        } else {
+            if (index < lens0_masks_.size() && lens0_masks_[index].is_valid())
+                out.mask_left = lens0_masks_[index];
+            if (active_keep.is_valid() && out.preview_right.is_valid()) {
+                out.mask_right = downscaleValidMask(
+                    active_keep, int(out.preview_right.size(1)), int(out.preview_right.size(0)));
+            }
+        }
+        return out;
     }
 
     core::Tensor renderOperatorPreviewWithTint(const core::Tensor& rgb, const core::Tensor& valid_mask) {

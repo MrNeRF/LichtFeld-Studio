@@ -242,8 +242,37 @@ namespace lfs::vis {
         return makeSplitViewPanelLayouts(total_width, settings.split_position);
     }
 
+    namespace {
+        [[nodiscard]] SplitViewService::SavedViewportProjection captureViewportProjection(
+            const RenderSettings& settings) {
+            return SplitViewService::SavedViewportProjection{
+                .focal_length_mm = settings.focal_length_mm,
+                .equirectangular = settings.equirectangular,
+                .orthographic = settings.orthographic,
+                .ortho_scale = settings.ortho_scale,
+            };
+        }
+
+        void applyViewportProjection(RenderSettings& settings,
+                                     const SplitViewService::SavedViewportProjection& saved) {
+            settings.focal_length_mm = std::isfinite(saved.focal_length_mm)
+                                           ? std::clamp(saved.focal_length_mm,
+                                                        lfs::rendering::MIN_FOCAL_LENGTH_MM,
+                                                        lfs::rendering::MAX_FOCAL_LENGTH_MM)
+                                           : lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+            settings.equirectangular = saved.equirectangular;
+            settings.orthographic = saved.equirectangular ? false : saved.orthographic;
+            if (lfs::rendering::isValidOrthoScale(saved.ortho_scale)) {
+                settings.ortho_scale = saved.ortho_scale;
+            }
+            enforceProjectionBackend(settings, true);
+        }
+    } // namespace
+
     void SplitViewService::clear() {
         clearGTContext();
+        pre_gt_projection_.reset();
+        pre_camera_view_projection_.reset();
         pre_gt_equirectangular_ = false;
         pre_gt_show_camera_frustums_ = false;
         gt_forced_camera_frustums_off_ = false;
@@ -254,6 +283,28 @@ namespace lfs::vis {
             current_info_ = empty_info;
             ++info_generation_;
         }
+    }
+
+    void SplitViewService::capturePreCameraViewProjection(const RenderSettings& settings) {
+        if (isGTComparisonActive(settings) || pre_camera_view_projection_.has_value()) {
+            return;
+        }
+        pre_camera_view_projection_ = captureViewportProjection(settings);
+    }
+
+    SplitViewService::ProjectionRestoreResult SplitViewService::restorePreCameraViewProjection(
+        RenderSettings& settings) {
+        if (isGTComparisonActive(settings) || !pre_camera_view_projection_.has_value()) {
+            return {};
+        }
+        const auto saved = *pre_camera_view_projection_;
+        pre_camera_view_projection_.reset();
+        const bool equirect_changed = settings.equirectangular != saved.equirectangular;
+        applyViewportProjection(settings, saved);
+        return ProjectionRestoreResult{
+            .restored = true,
+            .restore_equirectangular = equirect_changed ? std::optional<bool>(settings.equirectangular) : std::nullopt,
+        };
     }
 
     void SplitViewService::clearGTContext() {
@@ -281,7 +332,11 @@ namespace lfs::vis {
         const bool previous_gt = splitViewUsesGTComparison(previous_mode);
         const bool target_gt = splitViewUsesGTComparison(target_mode);
         if (!previous_gt && target_gt) {
-            pre_gt_equirectangular_ = settings.equirectangular;
+            const SavedViewportProjection baseline =
+                pre_camera_view_projection_.value_or(captureViewportProjection(settings));
+            pre_camera_view_projection_.reset();
+            pre_gt_projection_ = baseline;
+            pre_gt_equirectangular_ = baseline.equirectangular;
             pre_gt_show_camera_frustums_ = settings.show_camera_frustums;
             gt_forced_camera_frustums_off_ = settings.show_camera_frustums;
             if (gt_forced_camera_frustums_off_) {
@@ -290,8 +345,15 @@ namespace lfs::vis {
             }
         } else if (previous_gt && !target_gt) {
             if (gt_exit_behavior == GTExitBehavior::RestorePrevious) {
-                settings.equirectangular = pre_gt_equirectangular_;
-                result.restore_equirectangular = pre_gt_equirectangular_;
+                const SavedViewportProjection restore = pre_gt_projection_.value_or(
+                    SavedViewportProjection{
+                        .focal_length_mm = settings.focal_length_mm,
+                        .equirectangular = pre_gt_equirectangular_,
+                        .orthographic = settings.orthographic,
+                        .ortho_scale = settings.ortho_scale,
+                    });
+                applyViewportProjection(settings, restore);
+                result.restore_equirectangular = settings.equirectangular;
                 result.render_settings_changed = true;
 
                 if (gt_forced_camera_frustums_off_ &&
@@ -300,6 +362,7 @@ namespace lfs::vis {
                     result.render_settings_changed = true;
                 }
             }
+            pre_gt_projection_.reset();
             gt_forced_camera_frustums_off_ = false;
         }
 
@@ -454,7 +517,14 @@ namespace lfs::vis {
             settings,
             isGTComparisonActive(settings) ? SplitViewMode::Disabled : settings.split_view_mode,
             nullptr,
-            GTExitBehavior::PreserveCurrent);
+            GTExitBehavior::RestorePrevious);
+        if (!result.mode_changed && pre_camera_view_projection_.has_value()) {
+            const auto restored = restorePreCameraViewProjection(settings);
+            if (restored.restored) {
+                result.render_settings_changed = true;
+                result.restore_equirectangular = restored.restore_equirectangular;
+            }
+        }
         settings.split_view_left_node_id.reset();
         settings.split_view_right_node_id.reset();
         {
@@ -474,7 +544,14 @@ namespace lfs::vis {
             settings,
             SplitViewMode::Disabled,
             nullptr,
-            GTExitBehavior::PreserveCurrent);
+            GTExitBehavior::RestorePrevious);
+        if (!result.mode_changed && pre_camera_view_projection_.has_value()) {
+            const auto restored = restorePreCameraViewProjection(settings);
+            if (restored.restored) {
+                result.render_settings_changed = true;
+                result.restore_equirectangular = restored.restore_equirectangular;
+            }
+        }
         clear();
         settings.split_view_offset = 0;
         settings.split_view_left_node_id.reset();

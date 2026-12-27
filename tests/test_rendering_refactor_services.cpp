@@ -1123,6 +1123,94 @@ namespace lfs::vis {
         EXPECT_EQ(settings.split_view_mode, SplitViewMode::Disabled);
     }
 
+    TEST(SplitViewServiceTest, GtComparisonRestoresProjectionAndFocalAcrossAllExits) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+
+        const auto simulate_gt_mutations = [](RenderSettings& settings) {
+            settings.focal_length_mm = 14.0f;
+            settings.equirectangular = true;
+            settings.orthographic = false;
+            settings.ortho_scale = 420.0f;
+            enforceProjectionBackend(settings, true);
+        };
+
+        // 1. Toggle off restores orthographic + ortho_scale + focal + raster backend + frustums.
+        {
+            SplitViewService service;
+            RenderSettings settings;
+            settings.focal_length_mm = 50.0f;
+            settings.equirectangular = false;
+            settings.orthographic = true;
+            settings.ortho_scale = 85.0f;
+            settings.show_camera_frustums = true;
+            settings.raster_backend = Backend::ThreeDgs;
+            settings.gut = false;
+
+            const auto enter = service.toggleMode(settings, SplitViewMode::GTComparison);
+            ASSERT_TRUE(enter.mode_changed);
+            EXPECT_FALSE(settings.show_camera_frustums);
+
+            simulate_gt_mutations(settings);
+            EXPECT_EQ(settings.raster_backend, Backend::ThreeDgut);
+
+            const auto exit = service.toggleMode(settings, SplitViewMode::GTComparison);
+            ASSERT_TRUE(exit.mode_changed);
+            EXPECT_EQ(settings.split_view_mode, SplitViewMode::Disabled);
+            EXPECT_FLOAT_EQ(settings.focal_length_mm, 50.0f);
+            EXPECT_FALSE(settings.equirectangular);
+            EXPECT_TRUE(settings.orthographic);
+            EXPECT_FLOAT_EQ(settings.ortho_scale, 85.0f);
+            EXPECT_TRUE(settings.show_camera_frustums);
+            EXPECT_EQ(settings.raster_backend, Backend::ThreeDgs);
+            EXPECT_FALSE(settings.gut);
+        }
+
+        // 2. Switching split mode, SceneLoaded, and SceneCleared all restore pre-GT projection/focal.
+        for (const int exit_kind : {0, 1, 2}) {
+            SCOPED_TRACE(exit_kind);
+            SplitViewService service;
+            RenderSettings settings;
+            settings.focal_length_mm = 42.0f;
+            settings.equirectangular = false;
+            settings.orthographic = false;
+            settings.ortho_scale = 110.0f;
+            settings.raster_backend = Backend::ThreeDgs;
+            settings.gut = false;
+
+            // Pre-camera-view snapshot taken before GT entry is inherited by GT Comparison.
+            service.capturePreCameraViewProjection(settings);
+            settings.focal_length_mm = 18.0f;
+            settings.equirectangular = true;
+            enforceProjectionBackend(settings, true);
+
+            const auto enter = service.toggleMode(settings, SplitViewMode::GTComparison);
+            ASSERT_TRUE(enter.mode_changed);
+            EXPECT_FALSE(service.hasPreCameraViewProjection());
+
+            simulate_gt_mutations(settings);
+
+            Viewport primary(640, 480);
+            SplitViewService::ModeChangeResult exit{};
+            if (exit_kind == 0) {
+                exit = service.setMode(settings, SplitViewMode::IndependentDual, &primary);
+                EXPECT_EQ(settings.split_view_mode, SplitViewMode::IndependentDual);
+            } else if (exit_kind == 1) {
+                exit = service.handleSceneLoaded(settings);
+                EXPECT_EQ(settings.split_view_mode, SplitViewMode::Disabled);
+            } else {
+                exit = service.handleSceneCleared(settings);
+                EXPECT_EQ(settings.split_view_mode, SplitViewMode::Disabled);
+            }
+            EXPECT_TRUE(exit.mode_changed);
+            EXPECT_FLOAT_EQ(settings.focal_length_mm, 42.0f);
+            EXPECT_FALSE(settings.equirectangular);
+            EXPECT_FALSE(settings.orthographic);
+            EXPECT_FLOAT_EQ(settings.ortho_scale, 110.0f);
+            EXPECT_EQ(settings.raster_backend, Backend::ThreeDgs);
+            EXPECT_FALSE(settings.gut);
+        }
+    }
+
     TEST(GTComparisonCache, UInt8PreviewAccountingKeepsCurrentAndNeighbor) {
         constexpr std::size_t budget = 128ULL * 1024ULL * 1024ULL;
         const auto current = gt_comparison_detail::previewBytes({3840, 2160});
@@ -6359,6 +6447,93 @@ namespace lfs::vis {
         EXPECT_TRUE(settings.equirectangular);
         EXPECT_EQ(settings.raster_backend, Backend::ThreeDgut);
         EXPECT_TRUE(settings.gut);
+    }
+
+    TEST_F(RenderingManagerEventsTest, RenderSettingsChangedClampsFocalLengthToValidRange) {
+        RenderingManager manager;
+        manager.setFocalLength(35.0f);
+        ASSERT_FLOAT_EQ(manager.getFocalLengthMm(), 35.0f);
+
+        auto too_wide = lfs::core::events::ui::RenderSettingsChanged{};
+        too_wide.focal_length_mm = 3.31f;
+        too_wide.emit();
+        EXPECT_FLOAT_EQ(manager.getFocalLengthMm(), lfs::rendering::MIN_FOCAL_LENGTH_MM);
+
+        auto too_long = lfs::core::events::ui::RenderSettingsChanged{};
+        too_long.focal_length_mm = 500.0f;
+        too_long.emit();
+        EXPECT_FLOAT_EQ(manager.getFocalLengthMm(), lfs::rendering::MAX_FOCAL_LENGTH_MM);
+
+        auto in_range = lfs::core::events::ui::RenderSettingsChanged{};
+        in_range.focal_length_mm = 50.0f;
+        in_range.emit();
+        EXPECT_FLOAT_EQ(manager.getFocalLengthMm(), 50.0f);
+
+        auto non_finite = lfs::core::events::ui::RenderSettingsChanged{};
+        non_finite.focal_length_mm = std::numeric_limits<float>::quiet_NaN();
+        non_finite.emit();
+        EXPECT_FLOAT_EQ(manager.getFocalLengthMm(), 50.0f);
+    }
+
+    TEST_F(RenderingManagerEventsTest, GtComparisonRestoresProjectionOnToggleSwitchSceneAndCameraDelete) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+
+        // 1. Toggle off, SceneLoaded, SceneCleared, and deleting the active GT camera all restore settings.
+        for (const int exit_kind : {0, 1, 2, 3}) {
+            SCOPED_TRACE(exit_kind);
+            SceneManager scene_manager;
+            addDatasetCameraWithImage(scene_manager);
+            services().set(&scene_manager);
+            RenderingManager manager;
+            auto initial = manager.getSettings();
+            initial.focal_length_mm = 50.0f;
+            initial.equirectangular = false;
+            initial.orthographic = true;
+            initial.ortho_scale = 85.0f;
+            initial.show_camera_frustums = true;
+            initial.raster_backend = Backend::ThreeDgs;
+            initial.gut = false;
+            manager.updateSettings(initial);
+            manager.setCurrentCameraId(1);
+
+            lfs::core::events::cmd::ToggleGTComparison{}.emit();
+            ASSERT_TRUE(manager.isGTComparisonActive());
+
+            auto gt_mut = lfs::core::events::ui::RenderSettingsChanged{};
+            gt_mut.focal_length_mm = 16.0f;
+            gt_mut.equirectangular = true;
+            gt_mut.emit();
+            ASSERT_TRUE(manager.getSettings().equirectangular);
+            ASSERT_FALSE(manager.getSettings().orthographic);
+            ASSERT_FLOAT_EQ(manager.getFocalLengthMm(), 16.0f);
+            ASSERT_EQ(manager.getSettings().raster_backend, Backend::ThreeDgut);
+
+            if (exit_kind == 0) {
+                lfs::core::events::cmd::ToggleGTComparison{}.emit();
+            } else if (exit_kind == 1) {
+                lfs::core::events::state::SceneLoaded{
+                    .scene = nullptr,
+                    .path = std::filesystem::path{},
+                    .type = lfs::core::events::state::SceneLoaded::Type::PLY,
+                    .num_gaussians = 0}
+                    .emit();
+            } else if (exit_kind == 2) {
+                lfs::core::events::state::SceneCleared{}.emit();
+            } else {
+                scene_manager.getScene().removeNode("source");
+            }
+
+            const auto restored = manager.getSettings();
+            EXPECT_FALSE(manager.isGTComparisonActive());
+            EXPECT_FLOAT_EQ(restored.focal_length_mm, 50.0f);
+            EXPECT_FALSE(restored.equirectangular);
+            EXPECT_TRUE(restored.orthographic);
+            EXPECT_FLOAT_EQ(restored.ortho_scale, 85.0f);
+            EXPECT_TRUE(restored.show_camera_frustums);
+            EXPECT_EQ(restored.raster_backend, Backend::ThreeDgs);
+            EXPECT_FALSE(restored.gut);
+            services().clear();
+        }
     }
 
     TEST_F(GTComparisonAsyncTest, EmptyIndependentSplitSkipsMeshPanels) {

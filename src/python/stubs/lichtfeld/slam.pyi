@@ -1,6 +1,5 @@
 """Native calibrated camera tracking"""
 
-import lichtfeld.capture
 from collections.abc import Callable, Mapping, Sequence
 from typing import overload
 

@@ -575,6 +575,7 @@ namespace lfs::vis {
             cmd::GoToCamView::when([this](const auto& e) { handleGoToCamView(e); });
 
         reset_camera_handler_id_ = cmd::ResetCamera::when([this](const auto&) {
+            exitCameraMatchedViewForNavigation();
             resetViewportToHome(viewport_, viewport_);
             publishCameraMove();
             if (auto* const viewer = lfs::python::get_visualizer()) {
@@ -4153,25 +4154,46 @@ namespace lfs::vis {
         // An orthographic camera has no field of view: its focal length is a pixel density.
         const bool is_orthographic_camera =
             cam_data->camera_model_type() == lfs::core::CameraModelType::ORTHO;
+        // Fisheye cameras do not follow a rectilinear pinhole FOV, and their precomputed
+        // undistortion can expand dst_height up to 2x; leave viewport focal length untouched.
+        const bool is_fisheye_camera =
+            cam_data->camera_model_type() == lfs::core::CameraModelType::FISHEYE ||
+            cam_data->camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE;
 
-        // Calculate vertical FOV using the actual focal length
-        float fov_focal_y = focal_y;
-        float fov_height = height;
-        if (!is_equirectangular && !is_orthographic_camera && cam_data->is_undistort_precomputed()) {
-            // GT comparison shows the undistorted photograph, so the viewport takes the same pinhole.
-            const auto& undistort = cam_data->undistort_params();
-            if (std::isfinite(undistort.dst_fy) && undistort.dst_fy > 0.0f && undistort.dst_height > 0) {
-                fov_focal_y = undistort.dst_fy;
-                fov_height = static_cast<float>(undistort.dst_height);
+        std::optional<float> synced_focal_mm;
+        if (!is_equirectangular && !is_orthographic_camera && !is_fisheye_camera) {
+            // Calculate vertical FOV using the actual pinhole focal length
+            float fov_focal_y = focal_y;
+            float fov_height = height;
+            if (cam_data->is_undistort_precomputed()) {
+                // GT comparison shows the undistorted photograph, so the viewport takes the same pinhole.
+                const auto& undistort = cam_data->undistort_params();
+                if (!undistort.crop_solve_failed &&
+                    std::isfinite(undistort.dst_fy) && undistort.dst_fy > 0.0f &&
+                    undistort.dst_height > 0) {
+                    fov_focal_y = undistort.dst_fy;
+                    fov_height = static_cast<float>(undistort.dst_height);
+                }
+            }
+            if (std::isfinite(fov_focal_y) && fov_focal_y > 0.0f &&
+                std::isfinite(fov_height) && fov_height > 0.0f) {
+                const float fov_y_rad = 2.0f * std::atan(fov_height / (2.0f * fov_focal_y));
+                const float fov_y_deg = glm::degrees(fov_y_rad);
+                const float focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
+                if (std::isfinite(focal_mm)) {
+                    synced_focal_mm = std::clamp(focal_mm,
+                                                 lfs::rendering::MIN_FOCAL_LENGTH_MM,
+                                                 lfs::rendering::MAX_FOCAL_LENGTH_MM);
+                }
             }
         }
-        const float fov_y_rad = 2.0f * std::atan(fov_height / (2.0f * fov_focal_y));
-        const float fov_y_deg = glm::degrees(fov_y_rad);
 
-        const auto focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
+        if (auto* const rm = services().renderingOrNull(); rm && !rm->isGTComparisonActive()) {
+            rm->capturePreCameraViewProjection();
+        }
+
         auto render_settings_event = ui::RenderSettingsChanged{};
-        render_settings_event.focal_length_mm =
-            is_equirectangular || is_orthographic_camera ? std::nullopt : std::optional(focal_mm);
+        render_settings_event.focal_length_mm = synced_focal_mm;
         render_settings_event.equirectangular = is_equirectangular;
         render_settings_event.emit();
 
@@ -4180,7 +4202,7 @@ namespace lfs::vis {
             const int reference_height = viewport_.windowSize.y;
             if (is_orthographic_camera) {
                 if (!rm->getCameraProjectionSettings().orthographic)
-                    rm->setOrthographic(true, viewport_);
+                    rm->setOrthographic(true, viewport_, true);
                 // The camera is calibrated in pixels per world unit of its own image, so
                 // the panel shows the world extent that image covers.
                 if (height > 0.0f && focal_y > 0.0f && reference_height > 0) {
@@ -4325,6 +4347,7 @@ namespace lfs::vis {
         }
 
         if (has_bounds) {
+            exitCameraMatchedViewForNavigation();
             frameBoundsInPanel(target_viewport, viewport_,
                                {viewport_bounds_.x, viewport_bounds_.y},
                                {viewport_bounds_.width, viewport_bounds_.height},
@@ -4405,6 +4428,7 @@ namespace lfs::vis {
     }
 
     void InputController::goHome() {
+        exitCameraMatchedViewForNavigation();
         auto& target = activeKeyboardViewport();
         resetViewportToHome(target, viewport_);
         publishCameraMove(&target);
@@ -4431,6 +4455,7 @@ namespace lfs::vis {
     }
 
     void InputController::resetHome() {
+        exitCameraMatchedViewForNavigation();
         auto& target = activeKeyboardViewport();
         target.camera.resetHomePosition();
         resetViewportToHome(target, viewport_);
@@ -4878,13 +4903,13 @@ namespace lfs::vis {
                     return;
                 }
                 if (action == "open_in_gt_compare") {
+                    auto* const rm = services().renderingOrNull();
+                    if (!rm || !rm->isGTComparisonActive())
+                        cmd::ToggleGTComparison{}.emit();
                     cmd::GoToCamView{.cam_id = hovered_camera_uid}.emit();
                     if (auto* const viewer = lfs::python::get_visualizer()) {
                         viewer->projectMarkSessionChapterCommitted("VIEW");
                     }
-                    auto* const rm = services().renderingOrNull();
-                    if (!rm || !rm->isGTComparisonActive())
-                        cmd::ToggleGTComparison{}.emit();
                     return;
                 }
                 if (action == "show_in_file_manager") {
@@ -5000,16 +5025,22 @@ namespace lfs::vis {
         }
     }
 
+    void InputController::exitCameraMatchedViewForNavigation() {
+        if (auto* const rendering = services().renderingOrNull()) {
+            if (rendering->isGTComparisonActive()) {
+                cmd::ToggleGTComparison{}.emit();
+            } else {
+                rendering->restorePreCameraViewProjection();
+            }
+        }
+    }
+
     void InputController::onCameraMovementStart() {
         const auto now = std::chrono::steady_clock::now();
+        exitCameraMatchedViewForNavigation();
         if (!camera_is_moving_) {
             camera_is_moving_ = true;
             last_camera_movement_time_ = now;
-
-            if (auto* const rendering = services().renderingOrNull();
-                rendering && rendering->isGTComparisonActive()) {
-                cmd::ToggleGTComparison{}.emit();
-            }
             // Training continues during camera motion. Viewer re-renders zero-copy
             // bindings per frame (try-lock skip-and-retain on refine exclusive).
         } else {

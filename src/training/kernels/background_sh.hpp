@@ -1175,10 +1175,11 @@ namespace lfs::training::kernels {
         int count = 0;
     };
 
-    // Optional geometry-aware workspace for launch_sfm_ray_labels. When provided, enables
-    // resolution-scaled 2x-frustum depth-buffered support, planar finite-interior detection F,
-    // multi-view plane consistency to separate solid walls from open apertures (lattices/arches),
-    // self-calibrated per-photo sky gain, and topological open-sky flood O from verified anchors.
+    // Geometry-aware workspace for launch_sfm_ray_labels: enables resolution-scaled 2x-frustum
+    // depth-buffered support, planar finite-interior detection F, multi-view plane consistency
+    // to separate solid walls from open apertures (lattices/arches), self-calibrated per-photo
+    // sky gain, and topological open-sky flood O from verified anchors across all pinhole and
+    // calibrated lens models.
     struct SfmSupportGeometry {
         int sup_scale = 1;                 // support cell size = kSupportPatch * sup_scale
         int scols = 0;                     // ceil(cols / sup_scale)
@@ -1212,23 +1213,6 @@ namespace lfs::training::kernels {
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
                                   float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream,
                                   const float* support = nullptr, float carve_weight = 1.0f);
-
-    // Builds 3-state per-pixel SfM foreground/sky masks directly on GPU using the multi-view
-    // parallax sky prior + SH3 (+ optional R_sky) radiance + smoothness + mountain-occlusion column scan.
-    void launch_build_sfm_sky_masks(
-        const float* coeffs,
-        int degree,
-        const BackgroundShCamera& camera,
-        const SfmSkyPriorGrid& prior,
-        PhotoCHW photo_chw,
-        uint8_t* raw_scratch,
-        uint8_t* clear_scratch,
-        uint8_t* fg_seal_out,
-        uint8_t* fg_bwd_out,
-        float* seal_depth_out,
-        cudaStream_t stream = nullptr,
-        const SkyResidualGrid* residual = nullptr,
-        const uint8_t* valid = nullptr);
 
     // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
     void launch_accumulate_sky_floater_votes(
@@ -1273,10 +1257,11 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     // Accumulates occlusion-culled multi-view free-space sky vs verified-surface evidence:
-    // - Sky ray (above horizon, eroded OPEN_SKY): counted only when the pre-PPISP 3DGS render
-    //   does not beat the unsealed skysphere S(w) by more than 5% RMS (exposure-invariant).
-    // - Surface support (above or below horizon): counted only when the splat lies on the
-    //   rendered surface (|z - rd| <= 0.25*rd + 0.5) and the post-PPISP render matches the photo.
+    // - Sky ray (above horizon, eroded OPEN_SKY): counted when neither the pre-PPISP 3DGS render
+    //   nor the post-PPISP render beats the exposure-matched skysphere S(w) by more than 5% RMS.
+    // - Surface support (above or below horizon): counted when the splat lies on the rendered
+    //   surface (|z - rd| <= 0.25*rd + 0.5) and the post-PPISP render matches the photo, while
+    //   blocking sky-colored renders inside verified open sky from earning foreground support.
     // Universal occlusion culling behind nearer opaque surfaces prevents misclassified walls
     // from voting against real geometry behind them.
     void launch_accumulate_sfm_sky_evidence(

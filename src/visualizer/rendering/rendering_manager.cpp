@@ -853,6 +853,13 @@ namespace lfs::vis {
             if (settings_.environment_mode != new_settings.environment_mode) {
                 project_environment_mode_explicit_ = true;
             }
+            if (settings_.focal_length_mm != new_settings.focal_length_mm ||
+                settings_.equirectangular != new_settings.equirectangular ||
+                settings_.orthographic != new_settings.orthographic ||
+                settings_.ortho_scale != new_settings.ortho_scale) {
+                split_view_service_.clearPreCameraViewProjection();
+                syncPreCameraViewProjectionFlagLocked();
+            }
             skybox_auto_enabled_on_open_ = false;
         }
         if (new_settings.orthographic && new_settings.equirectangular) {
@@ -876,6 +883,8 @@ namespace lfs::vis {
         RenderSettings restored = settings;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
+            split_view_service_.clearPreCameraViewProjection();
+            syncPreCameraViewProjectionFlagLocked();
             project_environment_mode_explicit_ = explicit_environment_mode;
             if (!explicit_environment_mode &&
                 restored.environment_mode == EnvironmentBackgroundMode::SolidColor &&
@@ -1028,6 +1037,11 @@ namespace lfs::vis {
         const auto lens_value = [](float value, float fallback, float low, float high) {
             return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
         };
+        sanitized_settings.focal_length_mm = lens_value(
+            sanitized_settings.focal_length_mm,
+            lfs::rendering::DEFAULT_FOCAL_LENGTH_MM,
+            lfs::rendering::MIN_FOCAL_LENGTH_MM,
+            lfs::rendering::MAX_FOCAL_LENGTH_MM);
         sanitized_settings.focus_distance = lens_value(sanitized_settings.focus_distance, 5.0f, 0.01f, 100000.0f);
         sanitized_settings.aperture_fstop = lens_value(sanitized_settings.aperture_fstop, 4.0f, 0.7f, 64.0f);
         sanitized_settings.lens_scene_units_per_meter =
@@ -1207,8 +1221,15 @@ namespace lfs::vis {
         return scene_upscaler_runtime_selection_;
     }
 
-    void RenderingManager::setOrthographic(const bool enabled, const float viewport_height, const float distance_to_pivot) {
+    void RenderingManager::setOrthographic(const bool enabled, const float viewport_height,
+                                           const float distance_to_pivot,
+                                           const bool preserve_camera_view_projection) {
         std::unique_lock<std::mutex> lock(settings_mutex_);
+
+        if (!preserve_camera_view_projection) {
+            split_view_service_.clearPreCameraViewProjection();
+            syncPreCameraViewProjectionFlagLocked();
+        }
 
         const bool projection_changed = enabled && settings_.equirectangular;
         if (projection_changed) {
@@ -1241,7 +1262,8 @@ namespace lfs::vis {
         }
     }
 
-    void RenderingManager::setOrthographic(const bool enabled, Viewport& primary_viewport) {
+    void RenderingManager::setOrthographic(const bool enabled, Viewport& primary_viewport,
+                                           const bool preserve_camera_view_projection) {
         constexpr float MIN_DISTANCE = 0.01f;
         const auto pivot_depth = [](const Viewport& viewport) {
             const float axial = viewport.camera.pivotViewDepth();
@@ -1258,12 +1280,14 @@ namespace lfs::vis {
         const bool valid_lens = viewport_height > 0.0f && std::isfinite(half_tan_fov) && half_tan_fov > 0.0f;
 
         if (enabled == before.orthographic) {
-            setOrthographic(enabled, viewport_height, pivot_depth(primary_viewport));
+            setOrthographic(enabled, viewport_height, pivot_depth(primary_viewport),
+                            preserve_camera_view_projection);
             return;
         }
 
         if (enabled) {
-            setOrthographic(true, viewport_height, pivot_depth(primary_viewport));
+            setOrthographic(true, viewport_height, pivot_depth(primary_viewport),
+                            preserve_camera_view_projection);
             primary_viewport.ortho_scale_override.reset();
             if (independent) {
                 auto& secondary = split_view_service_.secondaryViewport();
@@ -1286,8 +1310,42 @@ namespace lfs::vis {
         dolly_to_match(primary_viewport);
         if (independent)
             dolly_to_match(split_view_service_.secondaryViewport());
-        setOrthographic(false, viewport_height, pivot_depth(primary_viewport));
+        setOrthographic(false, viewport_height, pivot_depth(primary_viewport),
+                        preserve_camera_view_projection);
         primary_viewport.ortho_scale_override.reset();
+    }
+
+    void RenderingManager::capturePreCameraViewProjection() {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        split_view_service_.capturePreCameraViewProjection(settings_);
+        syncPreCameraViewProjectionFlagLocked();
+    }
+
+    void RenderingManager::restorePreCameraViewProjection() {
+        if (!has_pre_camera_view_projection_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        SplitViewService::ProjectionRestoreResult restored;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            restored = split_view_service_.restorePreCameraViewProjection(settings_);
+            syncPreCameraViewProjectionFlagLocked();
+            if (restored.restored) {
+                markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND | DirtyFlag::OVERLAY,
+                          lfs::vis::FrameReason::SettingsChange);
+            }
+        }
+        if (!restored.restored) {
+            return;
+        }
+        if (restored.restore_equirectangular) {
+            auto event = lfs::core::events::ui::RenderSettingsChanged{};
+            event.equirectangular = *restored.restore_equirectangular;
+            event.emit();
+        }
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
     }
 
     float RenderingManager::getFovDegrees() const {
@@ -1302,6 +1360,8 @@ namespace lfs::vis {
 
     void RenderingManager::setFocalLength(const float focal_mm) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
+        split_view_service_.clearPreCameraViewProjection();
+        syncPreCameraViewProjectionFlagLocked();
         settings_.focal_length_mm = std::clamp(focal_mm,
                                                lfs::rendering::MIN_FOCAL_LENGTH_MM,
                                                lfs::rendering::MAX_FOCAL_LENGTH_MM);
@@ -1396,6 +1456,7 @@ namespace lfs::vis {
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             result = split_view_service_.setMode(settings_, mode, primary_viewport);
+            syncPreCameraViewProjectionFlagLocked();
             if (result.current_mode == SplitViewMode::IndependentDual &&
                 (result.mode_changed || result.render_settings_changed)) {
                 syncGridPlanesLocked(settings_.grid_plane);
@@ -1819,15 +1880,16 @@ namespace lfs::vis {
     }
 
     void RenderingManager::applySplitModeChange(const SplitViewService::ModeChangeResult& result) {
-        if (!result.mode_changed) {
+        if (!result.mode_changed && !result.render_settings_changed && !result.restore_equirectangular) {
             return;
         }
 
         if (result.clear_viewport_output) {
             viewport_artifact_service_.clearViewportOutput();
         }
-        if (splitViewUsesGTComparison(result.previous_mode) &&
-            !splitViewUsesGTComparison(result.current_mode)) {
+        const bool exited_gt = splitViewUsesGTComparison(result.previous_mode) &&
+                               !splitViewUsesGTComparison(result.current_mode);
+        if (exited_gt) {
             invalidateGTComparisonImageCache();
         }
 
@@ -1837,7 +1899,11 @@ namespace lfs::vis {
             event.emit();
         }
         if (result.render_settings_changed) {
-            markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+            const DirtyMask dirty = (exited_gt || result.restore_equirectangular.has_value())
+                                        ? (DirtyFlag::SPLATS | DirtyFlag::CAMERA |
+                                           DirtyFlag::BACKGROUND | DirtyFlag::OVERLAY)
+                                        : DirtyFlag::OVERLAY;
+            markDirty(dirty, lfs::vis::FrameReason::SettingsChange);
         }
         auto& render_settings_generation = app_store().render_settings_generation;
         render_settings_generation.set(render_settings_generation.get() + 1);

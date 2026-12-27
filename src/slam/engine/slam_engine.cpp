@@ -16335,11 +16335,14 @@ namespace lfs::slam::engine {
                         updateCameraModel(refined);
                 }
                 const bool need_settle = did_post3a_rescale || stage3a_lock_scale || vi_state.deskewed;
-                if (need_settle) {
+                if (need_settle && !stop_.stop_requested()) {
                     const double elapsed_vi =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
                     const double rem_vi = std::max(0.0, total_budget - elapsed_vi);
-                    const double vi_budget = std::min(14.0, rem_vi * 0.40);
+                    const bool guarantee_settle = vi_state.deskewed || did_post3a_rescale;
+                    const double min_settle =
+                        guarantee_settle ? (std::isfinite(total_budget) ? std::min(12.0, total_budget) : 12.0) : 0.0;
+                    const double vi_budget = std::max(std::min(14.0, rem_vi * 0.40), min_settle);
                     if (vi_budget > 0.5) {
                         const bool lock_fb = need_fallback_rescale && std::abs(vi_state.last_rescale - 1.0) > 0.06;
                         const auto pass_vi = run_global_ba_pass(

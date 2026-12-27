@@ -2758,6 +2758,38 @@ namespace lfs::vis {
         EXPECT_NE(training_plan.view_flags[0] & DirtyFlag::SPLATS, 0u);
     }
 
+    TEST_F(SceneGenerationRenderPublicationTest, TrainingPreviewCadenceCoalescesPendingAndCommitsOnRender) {
+        VisualizerImpl viewer(projectOptions());
+        auto* const rendering = viewer.getRenderingManager();
+        ASSERT_NE(rendering, nullptr);
+        auto& ledger = rendering->frameDemandLedger();
+
+        const auto consume_plan = [&] {
+            static_cast<void>(app_store().store().drain_dirty_into_frame());
+            return ledger.plan(FrameClock::now());
+        };
+        static_cast<void>(consume_plan());
+
+        // Initial due refresh queues SPLATS without committing the iteration yet.
+        rendering->pollTrainingRefresh(true, 10);
+        EXPECT_NE(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Polling again while that SPLATS refresh is still unrendered coalesces cleanly.
+        rendering->pollTrainingRefresh(true, 12);
+        EXPECT_EQ(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Committing the render restarts the refresh cadence and records the iteration.
+        rendering->commitTrainingPreview(12, /*restart_clock=*/true);
+        EXPECT_GT(rendering->secondsUntilTrainingRefresh(), 0.0);
+        rendering->pollTrainingRefresh(true, 12);
+        EXPECT_EQ(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Stopping training flushes one final SPLATS refresh.
+        rendering->pollTrainingRefresh(false, 12);
+        EXPECT_NE(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+        EXPECT_FALSE(rendering->hasParkedTrainingRetry());
+    }
+
     TEST_F(VisualizerImplResetTest, AddKeyframeJustPastClipEndPreservesEndpoint) {
         VisualizerImpl viewer(projectOptions());
         auto& controller = viewer.getGuiManager()->sequencerUI().controller();

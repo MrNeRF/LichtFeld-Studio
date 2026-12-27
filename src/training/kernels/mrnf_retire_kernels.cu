@@ -26,6 +26,13 @@ namespace lfs::training::mrnf_strategy {
         return peak >= opacity ? 1.0f : fminf(fmaxf(peak / opacity, 0.0f), 1.0f);
     }
 
+    __device__ __forceinline__ bool is_strong_multiview_conflicted(const signed_evidence::Summary& ev) {
+        return signed_evidence::is_multiview_conflicted(ev) &&
+               ev.distinct_observers >= 4 &&
+               ev.neg_observers >= 3 &&
+               ev.n_eff >= 5.0f;
+    }
+
     // Evaluates the conservative retirement-only keep-covered override for a row currently shielded
     // by keep-covered. Requires: sufficient observations, visually inactive (peak < dead_peak and
     // reach < max_reach), oversized (>= giant_log_size_floor), quiet in the current refine window
@@ -192,7 +199,7 @@ namespace lfs::training::mrnf_strategy {
             if (signed_evidence != nullptr) {
                 ev = signed_evidence::evaluate(
                     signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
-                if (signed_evidence::is_multiview_carved(ev))
+                if (signed_evidence::is_multiview_carved(ev) || is_strong_multiview_conflicted(ev))
                     revoke = true;
             }
             if (!revoke && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 && means != nullptr) {
@@ -313,7 +320,8 @@ namespace lfs::training::mrnf_strategy {
             !(have_ev && signed_evidence::has_strong_positive_consensus(ev));
         if (clearance_retire) {
             kept = false;
-        } else if (kept && have_ev && signed_evidence::is_multiview_carved(ev)) {
+        } else if (kept && have_ev &&
+                   (signed_evidence::is_multiview_carved(ev) || is_strong_multiview_conflicted(ev))) {
             kept = false;
         }
         uint8_t burial_cat = 0u;

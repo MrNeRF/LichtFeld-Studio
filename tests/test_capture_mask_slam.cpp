@@ -576,6 +576,72 @@ namespace {
         EXPECT_TRUE(job.coverage(0).empty());
     }
 
+    TEST(CaptureMaskSlamTest, OperatorWindowPreviewCachePairsBothLensesAndPreservesMasks) {
+        auto rgb0 = lfs::core::Tensor::full({16, 16, 3}, 100.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto rgb1 = lfs::core::Tensor::full({16, 16, 3}, 110.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto keep0 = lfs::core::Tensor::full({16, 16}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto keep1 = lfs::core::Tensor::full({16, 16}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        const size_t center = 8u * 16u + 8u;
+        keep0.ptr<uint8_t>()[center] = 0;
+        keep1.ptr<uint8_t>()[center] = 0;
+
+        OperatorWindowPreviewCache cache(3);
+        EXPECT_FALSE(cache.hasAnyLens0Mask());
+        EXPECT_EQ(cache.lastLens0MaskedIndex(2), 2u);
+
+        // Pass 1 (Lens 0) caches its per-frame mask; Pass 2 (Lens 1) publishes BOTH masks together.
+        cache.recordLens0Mask(1, rgb0, keep0);
+        EXPECT_TRUE(cache.hasAnyLens0Mask());
+        EXPECT_EQ(cache.lastLens0MaskedIndex(2), 1u);
+
+        const auto both = cache.buildPreview(1, 1, rgb0, rgb1, keep1);
+        ASSERT_TRUE(both.preview_left.is_valid());
+        ASSERT_TRUE(both.preview_right.is_valid());
+        ASSERT_TRUE(both.mask_left.is_valid());
+        ASSERT_TRUE(both.mask_right.is_valid());
+        EXPECT_EQ(both.mask_left.ptr<uint8_t>()[center], 0u);
+        EXPECT_EQ(both.mask_right.ptr<uint8_t>()[center], 0u);
+        EXPECT_EQ(both.mask_left.ptr<uint8_t>()[center + 1], 255u);
+        EXPECT_EQ(both.mask_right.ptr<uint8_t>()[center + 1], 255u);
+
+        // Rendering both paired previews tints the masked operator pixels on both lenses.
+        const auto tinted_l = renderOperatorPreviewWithTint(both.preview_left, both.mask_left);
+        const auto tinted_r = renderOperatorPreviewWithTint(both.preview_right, both.mask_right);
+        EXPECT_GT(tinted_l.ptr<uint8_t>()[center * 3], 140u);
+        EXPECT_GT(tinted_r.ptr<uint8_t>()[center * 3], 140u);
+
+        // When Lens 1 has no operator on a window frame, Lens 0's cached mask is still preserved.
+        const auto lens0_only = cache.buildPreview(1, 1, rgb0, rgb1);
+        ASSERT_TRUE(lens0_only.mask_left.is_valid());
+        EXPECT_FALSE(lens0_only.mask_right.is_valid());
+        EXPECT_EQ(lens0_only.mask_left.ptr<uint8_t>()[center], 0u);
+
+        // Persistent live preview merge updates both lenses atomically and ignores progress-only updates.
+        lfs::core::Tensor left, right, mleft, mright;
+        OperatorMaskProgress paired_update;
+        paired_update.preview_left = both.preview_left;
+        paired_update.preview_right = both.preview_right;
+        paired_update.preview_mask_left = both.mask_left;
+        paired_update.preview_mask_right = both.mask_right;
+        EXPECT_TRUE(mergeOperatorPreviewUpdate(left, right, mleft, mright, paired_update));
+        ASSERT_TRUE(left.is_valid() && right.is_valid() && mleft.is_valid() && mright.is_valid());
+
+        OperatorMaskProgress progress_only;
+        EXPECT_FALSE(mergeOperatorPreviewUpdate(left, right, mleft, mright, progress_only));
+        EXPECT_TRUE(left.is_valid() && right.is_valid() && mleft.is_valid() && mright.is_valid());
+
+        // Single-sided updates must not clear the other lens's RGB frame or operator mask.
+        auto rgb0_next = lfs::core::Tensor::full({16, 16, 3}, 120.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        OperatorMaskProgress left_only;
+        left_only.preview_left = rgb0_next;
+        left_only.preview_mask_left = both.mask_left;
+        EXPECT_TRUE(mergeOperatorPreviewUpdate(left, right, mleft, mright, left_only));
+        EXPECT_EQ(left.ptr<uint8_t>()[0], 120u);
+        EXPECT_EQ(right.ptr<uint8_t>()[0], 110u);
+        ASSERT_TRUE(mleft.is_valid() && mright.is_valid());
+        EXPECT_EQ(mright.ptr<uint8_t>()[center], 0u);
+    }
+
     lfs::preprocessing::OperatorView lensView(const float x, const float y) {
         return lfs::preprocessing::make_operator_view(1024, 1024, x, y, {0.5f, 0.5f, 0.5f, 0.5f}, 200, 110, 800);
     }

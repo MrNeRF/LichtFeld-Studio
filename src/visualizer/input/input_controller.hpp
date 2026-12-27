@@ -274,6 +274,7 @@ namespace lfs::vis {
         };
 
         void handleGoToCamView(const lfs::core::events::cmd::GoToCamView& event);
+        void exitCameraMatchedViewForNavigation();
         bool handleFocusSelection(Viewport& target_viewport);
         bool computeWholeSceneBounds(glm::vec3& out_min, glm::vec3& out_max,
                                      bool use_percentile = false) const;

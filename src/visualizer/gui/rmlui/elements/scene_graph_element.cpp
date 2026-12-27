@@ -3967,13 +3967,13 @@ namespace lfs::vis::gui {
         } else if (kind == "open_in_gt_compare" && parts.size() >= 2) {
             const int cam_uid = std::stoi(parts[1]);
             const int view_index = parts.size() >= 3 ? std::stoi(parts[2]) : cmd::kDefaultCameraViewIndex;
+            auto* const rm = services().renderingOrNull();
+            if (!rm || !rm->isGTComparisonActive())
+                cmd::ToggleGTComparison{}.emit();
             cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
             if (auto* const viewer = lfs::python::get_visualizer()) {
                 viewer->projectMarkSessionChapterCommitted("VIEW");
             }
-            auto* const rm = services().renderingOrNull();
-            if (!rm || !rm->isGTComparisonActive())
-                cmd::ToggleGTComparison{}.emit();
             Blur();
         } else if ((kind == "compare_left" || kind == "compare_right") && parts.size() >= 2) {
             core::NodeId node_id = core::NULL_NODE;

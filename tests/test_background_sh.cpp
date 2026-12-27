@@ -789,34 +789,34 @@ TEST(BackgroundShTest, SfmSkyMasksUint8Float32ParityAndSealBelowMountains) {
     BackgroundSH sky(3);
     ASSERT_FALSE(sky.fit_parallax_prior_from_views(views).closed_scene);
 
-    constexpr int W = 48, H = 48;
+    constexpr int W = 96, H = 96;
     const auto R_horiz = look_at_w2c(glm::dvec3(0.0, -1.0, 0.0), glm::dvec3(0.0, -1.0, 5.0));
     std::array<float, 9> r_f{};
     for (int i = 0; i < 9; ++i)
         r_f[i] = static_cast<float>(R_horiz[i]);
-    // Use narrower vertical FOV (fy=60) so y=0..20 spans el_sin in [0.06, 0.37], well inside
-    // make_outdoor_views' parallax-verified sky band [0.08, 0.40].
+    // Narrower vertical FOV (fy=120) so y=0..32 spans el_sin in [0.13, 0.37], inside
+    // make_outdoor_views' parallax-verified sky band [0.08, 0.40], and y>=64 sits well below horizon.
     auto rot_t = Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU);
     auto t_t = Tensor::from_vector(std::vector<float>{0.0f, 1.0f, 0.0f}, {3}, Device::CPU);
-    const auto cam = std::make_unique<Camera>(rot_t, t_t, 60.0f, 60.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
+    const auto cam = std::make_unique<Camera>(rot_t, t_t, 120.0f, 120.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
                                               CameraModelType::PINHOLE, "sfm_mask", std::filesystem::path{},
                                               std::filesystem::path{}, W, H, 0);
 
     // Construct synthetic photo:
-    // - Top rows (y < 16): smooth bright sky matching outdoor prior (0.78, 0.84, 0.92)
-    // - Middle band (16 <= y < 32): dark textured mountain ridge (16 rows so consec_fg >= 16 triggers)
-    // - Lower band (32 <= y < H): bright white valley cloud sea (0.90, 0.90, 0.92) BELOW the mountain!
-    //   seal_below_mountains_column_kernel MUST seal the valley cloud sea as FG (-1.0f), never OPEN_SKY (-2.0f).
+    // - Top band (y < 32): smooth bright sky matching outdoor prior (0.78, 0.84, 0.92)
+    // - Middle band (32 <= y < 64): dark textured mountain ridge
+    // - Lower band (64 <= y < H): bright white valley cloud sea (0.90, 0.90, 0.92) well below horizon!
+    //   The unified geometric SfM mask pipeline MUST seal the valley cloud sea as FG (255), never OPEN_SKY (-2.0f).
     std::vector<float> photo_f(static_cast<size_t>(3 * H * W));
     std::vector<uint8_t> photo_u8(static_cast<size_t>(3 * H * W));
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float r, g, b;
-            if (y < 16) {
+            if (y < 32) {
                 r = 0.78f;
                 g = 0.84f;
                 b = 0.92f;
-            } else if (y < 32) {
+            } else if (y < 64) {
                 const float tex = (((x ^ y) & 1) ? 0.12f : -0.10f);
                 r = 0.24f + tex;
                 g = 0.26f + tex;
@@ -860,9 +860,9 @@ TEST(BackgroundShTest, SfmSkyMasksUint8Float32ParityAndSealBelowMountains) {
             const size_t idx = static_cast<size_t>(y * W + x);
             if (fs_f.ptr<uint8_t>()[idx] == fs_u8.ptr<uint8_t>()[idx])
                 ++parity_matches;
-            if (y >= 4 && y <= 11 && x >= 6 && x < W - 6 && sd_u8[idx] < -1.5f)
+            if (y >= 8 && y <= 24 && x >= 8 && x < W - 8 && sd_u8[idx] < -1.5f)
                 ++sky_carve_top;
-            if (y >= 36 && y < H - 4 && x >= 6 && x < W - 6) {
+            if (y >= 70 && y < H - 4 && x >= 8 && x < W - 8) {
                 if (sd_u8[idx] < -1.5f)
                     ++valley_misclassified_sky;
                 if (fs_u8.ptr<uint8_t>()[idx] == 255u)
@@ -1418,7 +1418,36 @@ TEST(BackgroundShTest, SfmRayLabelsVetoSupportedPaleWallAndDownwardStripes) {
 
     auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
     auto pts_t = Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA);
-    auto scratch = Tensor::zeros({static_cast<size_t>(9 * cols * rows)}, Device::CUDA, DataType::Float32);
+    constexpr size_t patches = static_cast<size_t>(cols * rows);
+    constexpr size_t off_x = cols / 2, off_y = rows / 2;
+    constexpr size_t ex = (cols + 2 * off_x) * (rows + 2 * off_y);
+    constexpr size_t links_u32 = (patches + 1u) / 2u;
+    auto scratch = Tensor::zeros({12u * patches}, Device::CUDA, DataType::Float32);
+    auto geom_u32 = Tensor::zeros({2u * ex + 2u * cols + 128u + links_u32}, Device::CUDA, DataType::Int32);
+    auto geom_u8 = Tensor::zeros({patches + 2u * patches}, Device::CUDA, DataType::UInt8);
+    auto geom_plane_z = Tensor::zeros({patches}, Device::CUDA, DataType::Float32);
+    auto geom_dome = Tensor::zeros({4u * patches}, Device::CUDA, DataType::Float32);
+    auto geom_gain = Tensor::zeros({2u}, Device::CUDA, DataType::Float32);
+    auto* u32_base = reinterpret_cast<uint32_t*>(geom_u32.ptr<int32_t>());
+    auto* u8_base = geom_u8.ptr<uint8_t>();
+    auto* gain_hist_ptr = u32_base + 2u * ex + 2u * cols;
+    const bsh_kernels::SfmSupportGeometry geom{
+        .sup_scale = 1,
+        .scols = cols,
+        .srows = rows,
+        .off_x = static_cast<int>(off_x),
+        .off_y = static_cast<int>(off_y),
+        .sup_count = u32_base,
+        .sup_zmin_bits = u32_base + ex,
+        .edge_hits = u32_base + 2u * ex,
+        .cell_flags = u8_base,
+        .cell_plane_z = geom_plane_z.ptr<float>(),
+        .patch_dome = reinterpret_cast<float4*>(geom_dome.ptr<float>()),
+        .gain_hist = gain_hist_ptr,
+        .photo_gain = geom_gain.ptr<float>(),
+        .flood_links = reinterpret_cast<uint16_t*>(gain_hist_ptr + 128u),
+        .flood_a = u8_base + patches,
+        .flood_b = u8_base + 2u * patches};
     auto raw = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
     auto clear = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
     auto seal = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
@@ -1428,7 +1457,8 @@ TEST(BackgroundShTest, SfmRayLabelsVetoSupportedPaleWallAndDownwardStripes) {
     bsh_kernels::launch_sfm_ray_labels(
         cam, make_float3(0.0f, -1.0f, 0.0f), pts_t.ptr<float>(), static_cast<int>(points.size() / 3),
         /*enclosed=*/false, scratch.ptr<float>(), photo_t.ptr<float>(), raw.ptr<uint8_t>(), clear.ptr<uint8_t>(),
-        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true);
+        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true,
+        nullptr, 0, nullptr, &geom);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     const auto labels_cpu = labels.cpu().to_vector();
@@ -1486,12 +1516,11 @@ TEST(BackgroundShTest, SfmRayLabelsVetoSupportedPaleWallAndDownwardStripes) {
         }
     }
     auto photo2_t = Tensor::from_vector(photo_two_tone, {3, H, W}, Device::CUDA);
-    // Keep one dummy point behind camera so project_support runs cleanly with zero hits.
-    auto dummy_pt = Tensor::from_vector(std::vector<float>{0.0f, 0.0f, -10.0f}, {1, 3}, Device::CUDA);
     bsh_kernels::launch_sfm_ray_labels(
-        cam, make_float3(0.0f, -1.0f, 0.0f), dummy_pt.ptr<float>(), 1,
+        cam, make_float3(0.0f, -1.0f, 0.0f), nullptr, 0,
         /*enclosed=*/false, scratch.ptr<float>(), photo2_t.ptr<float>(), raw.ptr<uint8_t>(), clear.ptr<uint8_t>(),
-        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true);
+        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true,
+        nullptr, 0, nullptr, &geom);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto labels2_cpu = labels.cpu().to_vector();
     const auto blocked2_cpu = blocked.cpu().to_vector_uint8();
@@ -2498,13 +2527,18 @@ TEST(BackgroundShTest, SfmSupportBootstrapEnclosurePruneAndInitFilter) {
     room.prune_sfm_support_by_opacity(Tensor::from_vector(op_vec, {op_vec.size(), 1}, Device::CUDA), &single);
     EXPECT_FALSE(room.has_sfm_support() || room.is_sfm_enclosed());
     ASSERT_TRUE(lfs::training::renders_through_calibrated_lens(*native.front()));
+    const std::vector<std::shared_ptr<Camera>> fisheye{native_fisheye(CameraModelType::FISHEYE)},
+        thin_prism{native_fisheye(CameraModelType::THIN_PRISM_FISHEYE)},
+        ortho{make_eye_cam(CameraModelType::ORTHO, 64, 64, 48.f, 0)};
     const auto has_sup = [&](const std::vector<std::shared_ptr<Camera>>& cs, bool gut) {
         BackgroundSH bg(3);
         bg.set_gut_lens_domain(gut);
         set_sphere(bg, cs, false);
         return bg.has_sfm_support();
     };
-    EXPECT_TRUE(!has_sup(native, false) && !has_sup(mixed, false) && has_sup(plain, false) && has_sup(native, true));
+    EXPECT_TRUE(has_sup(native, false) && has_sup(mixed, false) && has_sup(plain, false) && has_sup(native, true) &&
+                has_sup(fisheye, false) && has_sup(fisheye, true) &&
+                has_sup(thin_prism, false) && has_sup(thin_prism, true) && !has_sup(ortho, false));
 
     // 3) Sky-init filter: prior-agreement mode disables brightness-only fallback; nearest camera + skips suppressed rows.
     const float pos[3] = {0, -10, 0}, pale[3] = {0.9f, 0.9f, 0.9f}, near_p[3] = {0, -1.71f, 4.70f};
@@ -3279,4 +3313,220 @@ TEST(BackgroundShTest, GutFisheyeNearInflectionMonotonicPixelRemainsValid) {
     gx_no_view.cx = 1023.9078369140625f;
     gx_no_view.cy = 1024.5f;
     EXPECT_FALSE(sky_kernels::gut_fisheye_unproject(gx_no_view, 1460, 1024, gx_dir));
+}
+
+TEST(BackgroundShTest, UnifiedFisheyeSfmSupportMasksAndResidual) {
+    constexpr int W = 256, H = 256;
+    constexpr float kF = 95.0f;
+    constexpr float kK1 = -0.10f; // fold at ~104.6 deg (> 90 deg), max radius ~115.6 px inside 256x256
+    constexpr float kShC0 = 0.28209479177387814f;
+    constexpr std::array<float, 3> kSkyRgb{0.50f, 0.68f, 0.92f};
+
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        const std::vector<float> rad =
+            (model == CameraModelType::THIN_PRISM_FISHEYE)
+                ? std::vector<float>{kK1, 0.0f, 0.0f, 0.0f}
+                : std::vector<float>{kK1, 0.0f, 0.0f, 0.0f};
+        const std::vector<float> tang =
+            (model == CameraModelType::THIN_PRISM_FISHEYE)
+                ? std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f}
+                : std::vector<float>{};
+        auto cam = make_eye_cam(model, W, H, kF, 7, rad, tang);
+        const std::vector<std::shared_ptr<Camera>> cams{cam};
+
+        // 1) Virtual tangent pinhole thumbnails are synthesized for native fisheye without split faces.
+        BackgroundSH thumb_bg(3);
+        ParallaxViewInput pv{};
+        pv.rotation_w2c = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        pv.cam_center = {0, 0, 0};
+        pv.fx = kF * 0.25;
+        pv.fy = kF * 0.25;
+        pv.cx = 32.0;
+        pv.cy = 32.0;
+        pv.model = static_cast<int>(model);
+        pv.has_distortion = true;
+        pv.width = 64;
+        pv.height = 64;
+        pv.rgb_hwc.assign(64u * 64u * 3u, 0.6f);
+        pv.distortion[0] = kK1;
+        pv.num_distortion = (model == CameraModelType::THIN_PRISM_FISHEYE) ? 8 : 4;
+        pv.fisheye_radial_limit = static_cast<float>(lfs::core::fisheye_radial_limit(pv.distortion.data()));
+        pv.photograph_uid = 7;
+        const auto ths = BackgroundSHTestAccess::populate_thumbnails(thumb_bg, {pv});
+        ASSERT_EQ(ths.cameras.size(), 5u);
+        for (const auto& tc : ths.cameras)
+            EXPECT_EQ(tc.pad, 8u);
+        size_t valid_texels = 0;
+        for (size_t p = 3; p < ths.rgb.size(); p += sky_kernels::kSfmThumbChannels)
+            valid_texels += (ths.rgb[p] == sky_kernels::kSfmThumbValid) ? 1u : 0u;
+        EXPECT_GT(valid_texels, 256u);
+
+        // 2) Unified SfM support + geometric sky masks + 1024x512 complete-sphere residual under both
+        //    FastGS native (gut=false) and GUT (gut=true), including theta > 90 deg (z < 0) support.
+        for (const bool gut : {false, true}) {
+            BackgroundSH sky(3);
+            sky.set_gut_lens_domain(gut);
+            std::vector<float> c_sky(3u * static_cast<size_t>(sky.num_coeffs()), 0.0f);
+            c_sky[0] = (kSkyRgb[0] - sky::kColorOffset) / kShC0;
+            c_sky[1] = (kSkyRgb[1] - sky::kColorOffset) / kShC0;
+            c_sky[2] = (kSkyRgb[2] - sky::kColorOffset) / kShC0;
+            sky.set_prior_anchor(c_sky, {0.0f, -1.0f, 0.0f});
+            sky.set_coefficient_values(c_sky);
+
+            // Lower-hemisphere ground landmarks (>= 2048 pts, strictly below horizon so upper sky stays
+            // open) plus a sky-colored right-side vertical wall spanning theta up to 96 deg (z < 0).
+            std::vector<float> pts;
+            pts.reserve(3000u * 3u);
+            for (int row = 0; row < 20; ++row) {
+                const double se = -0.95 + 0.87 * (static_cast<double>(row) + 0.5) / 20.0; // [-0.95, -0.08]
+                const double ce = std::sqrt(1.0 - se * se);
+                for (int col = 0; col < 64; ++col) {
+                    const double az = 2.0 * kPi * (static_cast<double>(col) + 0.5) / 64.0 - kPi;
+                    for (const double r : {5.0, 6.0}) {
+                        pts.push_back(static_cast<float>(r * ce * std::cos(az)));
+                        pts.push_back(static_cast<float>(-r * se)); // +Y is down when up_axis = (0, -1, 0)
+                        pts.push_back(static_cast<float>(r * ce * std::sin(az)));
+                    }
+                }
+            }
+            const auto view = BackgroundSHTestAccess::sky_camera(sky, *cam);
+            ASSERT_TRUE(view.calibrated && view.radial_limit > 1.7f);
+            std::vector<std::pair<int, int>> wall_pixels_past_90;
+            for (int deg = 45; deg <= 96; deg += 3) {
+                const float th = static_cast<float>(deg) * static_cast<float>(kPi / 180.0);
+                for (int ey = -24; ey <= -4; ey += 3) {
+                    const float el = static_cast<float>(ey) * static_cast<float>(kPi / 180.0);
+                    const float d = 10.0f;
+                    const float px = d * std::cos(el) * std::sin(th);
+                    const float py = d * std::sin(el); // negative Y is up
+                    const float pz = d * std::cos(el) * std::cos(th);
+                    pts.insert(pts.end(), {px, py, pz, px, py, pz});
+                    if (deg >= 92 && ey <= -8 && ey >= -16) {
+                        float2 uv{};
+                        float proj_d = 0.0f;
+                        if (sky_kernels::project_camera_point(view, make_float3(px, py, pz), uv, proj_d) &&
+                            uv.x >= 4.0f && uv.x < static_cast<float>(W - 4) &&
+                            uv.y >= 4.0f && uv.y < static_cast<float>(H - 4)) {
+                            wall_pixels_past_90.emplace_back(static_cast<int>(std::floor(uv.x)),
+                                                             static_cast<int>(std::floor(uv.y)));
+                        }
+                    }
+                }
+            }
+            ASSERT_FALSE(wall_pixels_past_90.empty());
+
+            sky.set_sfm_support(cams, Tensor::from_vector(pts, {pts.size() / 3, 3}, Device::CUDA));
+            ASSERT_TRUE(sky.has_sfm_support());
+            ASSERT_FALSE(sky.is_sfm_enclosed());
+            sky.enable_residual_map(/*use_prior_gate=*/false, /*width=*/1024, /*height=*/512,
+                                    /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+            EXPECT_TRUE(sky.has_residual_map());
+
+            // Uniform sky-colored photo across the entire frame (hardest case: wall matches sky RGB).
+            std::vector<float> photo(static_cast<size_t>(3 * H * W));
+            for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+                photo[0u * static_cast<size_t>(H * W) + k] = kSkyRgb[0];
+                photo[1u * static_cast<size_t>(H * W) + k] = kSkyRgb[1];
+                photo[2u * static_cast<size_t>(H * W) + k] = kSkyRgb[2];
+            }
+            const Tensor photo_t = Tensor::from_vector(photo, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+            Tensor fg_seal, fg_bwd, seal_depth;
+            ASSERT_TRUE(sky.build_sfm_sky_masks(*cam, photo_t, fg_seal, fg_bwd, seal_depth));
+            const auto sd_cpu = seal_depth.cpu().to_vector();
+            const auto fs_cpu = fg_seal.cpu().to_vector_uint8();
+            const auto fb_cpu = fg_bwd.cpu().to_vector_uint8();
+
+            // Upper-left open sky (inside valid fisheye circle, above horizon, zero SfM support) -> -2.0f & fg_bwd == 0.
+            int open_sky_px = 0;
+            for (int y = 40; y < 88; ++y) {
+                for (int x = 80; x < 136; ++x) {
+                    const size_t idx = static_cast<size_t>(y * W + x);
+                    if (sd_cpu[idx] < -1.5f && fb_cpu[idx] == 0u)
+                        ++open_sky_px;
+                }
+            }
+            EXPECT_GT(open_sky_px, 400);
+
+            // Supported pale wall pixels past theta > 90 deg (z < 0) MUST stay protected from sky carving.
+            for (const auto [wx, wy] : wall_pixels_past_90) {
+                const size_t idx = static_cast<size_t>(wy * W + wx);
+                EXPECT_GE(sd_cpu[idx], -1.5f);
+                EXPECT_EQ(fb_cpu[idx], 255u);
+            }
+
+            // Out-of-lens-domain corner pixels MUST stay neutral (never sealed FG or carved sky).
+            for (const auto [cx, cy] : std::array<std::pair<int, int>, 4>{{{4, 4}, {W - 5, 4}, {4, H - 5}, {W - 5, H - 5}}}) {
+                float d_unused[3];
+                ASSERT_FALSE(sky_kernels::calibrated_camera_ray(view, cx, cy, d_unused));
+                const size_t idx = static_cast<size_t>(cy * W + cx);
+                EXPECT_FLOAT_EQ(sd_cpu[idx], 0.0f);
+                EXPECT_EQ(fs_cpu[idx], 0u);
+                EXPECT_EQ(fb_cpu[idx], 255u);
+            }
+        }
+    }
+}
+
+TEST(BackgroundShTest, SfmSkyEvidencePpispSymmetricExposureAndOpenSkyGuard) {
+    BackgroundSH sky(3);
+    constexpr float kShC0 = 0.28209479177387814f;
+    constexpr size_t kCoeffs = static_cast<size_t>(sky::num_coeffs(3));
+    std::vector<float> c_init(3u * kCoeffs, 0.0f);
+    c_init[0] = (0.62f - sky::kColorOffset) / kShC0;
+    c_init[1] = (0.68f - sky::kColorOffset) / kShC0;
+    c_init[2] = (0.75f - sky::kColorOffset) / kShC0;
+    sky.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
+    sky.set_coefficient_values(c_init);
+
+    constexpr int W = 32, H = 32;
+    const auto R_up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -0.5, 1.0));
+    std::array<float, 9> r_f{};
+    for (int i = 0; i < 9; ++i)
+        r_f[i] = static_cast<float>(R_up[i]);
+    const auto cam = std::make_unique<Camera>(
+        Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU),
+        Tensor::zeros({3}, Device::CPU), 40.0f, 40.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
+        CameraModelType::PINHOLE, "ppisp_sky_evid", std::filesystem::path{},
+        std::filesystem::path{}, W, H, 0);
+
+    const auto means = Tensor::from_vector(std::vector<float>{0.0f, -5.0f, 10.0f}, {1, 3}, Device::CUDA);
+    const auto op = Tensor::from_vector(std::vector<float>{2.0f}, {1}, Device::CUDA);
+    const auto sd_sky = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+    const auto fg_bwd_open = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    const auto alpha_opaque = Tensor::full({H, W}, 0.9f, Device::CUDA, DataType::Float32);
+    const auto depth_front = Tensor::full({H, W}, 0.9f * 11.18f, Device::CUDA, DataType::Float32);
+    const auto make_solid = [&](float r, float g, float b) {
+        std::vector<float> p(static_cast<size_t>(3 * H * W));
+        for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+            p[0u * static_cast<size_t>(H * W) + k] = r;
+            p[1u * static_cast<size_t>(H * W) + k] = g;
+            p[2u * static_cast<size_t>(H * W) + k] = b;
+        }
+        return Tensor::from_vector(p, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    };
+
+    // 1) PPISP exposure boost (~1.35x) on a sky floater slightly brighter than S(w) in raw space:
+    //    PPISP-symmetric comparison MUST award sky_cnt += 1 (never fg_cnt += 1).
+    auto vis = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto sky_c = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto fg_c = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
+        means, op, *cam, make_solid(0.65f, 0.71f, 0.78f), make_solid(0.88f, 0.96f, 1.00f),
+        make_solid(0.88f, 0.95f, 1.00f), sd_sky, Tensor{}, alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_open));
+    EXPECT_EQ(sky_c.cpu().to_vector_int()[0], 1);
+    EXPECT_EQ(fg_c.cpu().to_vector_int()[0], 0);
+
+    // 2) Brighter cloud floater inside verified OPEN_SKY whose color still lies close to exposure-matched S(w):
+    //    MUST NOT earn fg_cnt += 1.
+    ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
+        means, op, *cam, make_solid(0.68f, 0.74f, 0.81f), make_solid(0.92f, 0.99f, 1.00f),
+        make_solid(0.91f, 0.97f, 1.00f), sd_sky, Tensor{}, alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_open));
+    EXPECT_EQ(fg_c.cpu().to_vector_int()[0], 0);
+
+    // 3) Genuine dark foreground structure inside misclassified OPEN_SKY (far from S(w)):
+    //    MUST still earn fg_cnt += 1.
+    const auto brick = make_solid(0.35f, 0.28f, 0.22f);
+    ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
+        means, op, *cam, brick, brick, brick, sd_sky, Tensor{}, alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_open));
+    EXPECT_EQ(fg_c.cpu().to_vector_int()[0], 1);
 }

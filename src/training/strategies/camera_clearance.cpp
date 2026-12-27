@@ -34,9 +34,10 @@ namespace lfs::training {
 
         constexpr size_t kMinCameras = 4;
         constexpr size_t kMinLandmarks = 64;
-        constexpr size_t kLandmarkNeighbors = 32;
-        constexpr float kNearLandmarkFraction = 0.45f; // conservative < half distance to nearest real surface
-        constexpr float kMedLandmarkFraction = 0.25f;
+        constexpr size_t kLandmarkNeighbors = 48;
+        constexpr size_t kMinNearNeighborRank = 4;     // >= 5th nearest landmark (0-indexed) resists isolated outliers
+        constexpr float kNearLandmarkFraction = 0.65f; // clear of nearest real surface while covering near-camera domes
+        constexpr float kMedLandmarkFraction = 0.45f;
         constexpr float kMaxExtentFraction = 0.15f;
         constexpr float kSuppressedSeedLogit = -5.0f;
 
@@ -267,7 +268,9 @@ namespace lfs::training {
         std::vector<float> radii_for_log;
         radii_for_log.reserve(unique_cams.size());
 
-        const size_t idx_p05 = std::min(k - 1u, static_cast<size_t>(std::floor(0.05 * static_cast<double>(k - 1u))));
+        const size_t idx_p10 = std::min(
+            k - 1u,
+            std::max(kMinNearNeighborRank, static_cast<size_t>(std::lround(0.10 * static_cast<double>(k - 1u)))));
         const size_t idx_p50 = k / 2u;
 
         for (const auto& c : unique_cams) {
@@ -275,9 +278,9 @@ namespace lfs::training {
             if (found < std::min<size_t>(8u, k))
                 continue;
             // nanoflann returns neighbors sorted by ascending squared distance.
-            const size_t i05 = std::min(idx_p05, found - 1u);
+            const size_t i10 = std::min(idx_p10, found - 1u);
             const size_t i50 = std::min(idx_p50, found - 1u);
-            const float d_near = std::sqrt(std::max(0.0f, ret_dist_sq[i05]));
+            const float d_near = std::sqrt(std::max(0.0f, ret_dist_sq[i10]));
             const float d_med = std::sqrt(std::max(0.0f, ret_dist_sq[i50]));
             const float r = std::min({kNearLandmarkFraction * d_near, kMedLandmarkFraction * d_med, max_r_cap});
             if (!std::isfinite(r) || r <= min_r)

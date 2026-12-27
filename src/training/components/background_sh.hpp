@@ -289,8 +289,8 @@ namespace lfs::training {
         [[nodiscard]] bool has_sfm_support() const noexcept { return sfm_points_.is_valid(); }
         [[nodiscard]] bool is_sfm_enclosed() const noexcept { return sfm_enclosed_; }
 
-        // Label finite, ambiguous and clear rays from fixed landmarks, falling
-        // back to the directional prior when no pinhole projection is available.
+        // Label finite, ambiguous and clear rays through the unified geometric SfM sky
+        // pipeline across all pinhole and calibrated lens models.
         bool build_sfm_sky_masks(const lfs::core::Camera& camera,
                                  const lfs::core::Tensor& photo_chw,
                                  lfs::core::Tensor& fg_seal_out,

@@ -277,10 +277,14 @@ namespace lfs::core {
         std::optional<uint64_t> try_begin_frame_for(uint32_t timeout_ms, cudaStream_t stream,
                                                     bool from_rendering = false);
         using RenderHandoffToken = uint64_t;
-        // Every live holder renews within a few milliseconds (the parked preview
-        // polls at 4 ms, the navigation wait at 1 ms); the lease only bounds what
-        // an abandoned or late holder can cost training.
+        // Initial speculative reservations expire quickly so an abandoned viewer
+        // costs training very little. Actively renewed handoffs get a longer
+        // claim window so slow UI frames do not lose the arena before render.
         static constexpr uint32_t kRenderHandoffLeaseMs = 25;
+        static constexpr uint32_t kRenderHandoffRenewLeaseMs = 100;
+        // Clamp individual viewer record-time samples so one-time stalls (such as
+        // sparse chunk reimport or OS preemption) do not poison the EMA cadence.
+        static constexpr double kMaxViewerRecordSampleMs = 50.0;
         // Keeps the next idle arena window for a renderer after an ordinary
         // bounded timeout. The short lease survives the caller unwinding model
         // locks, but expires on its own if the viewport is minimized, paused, or

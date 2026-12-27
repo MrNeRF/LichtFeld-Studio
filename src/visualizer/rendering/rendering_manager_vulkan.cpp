@@ -2108,48 +2108,112 @@ namespace lfs::vis {
         parked_arena_retry_ |= retry_dirty;
     }
 
-    // The configured preview rate is an upper bound; the measured viewer turn
-    // stretches the interval so training keeps kIdlePreviewTrainingShare.
+    // Park lock-contended training renders without holding an arena handoff so
+    // the GUI thread avoids redundant presents and retries once locks drop.
+    void RenderingManager::queueLockRetry(const DirtyMask retry_dirty) {
+        if (retry_dirty == 0) {
+            return;
+        }
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->cancelArenaHandoff();
+        }
+        parked_lock_retry_ |= retry_dirty;
+    }
+
+    void RenderingManager::noteTrainingPreviewDeferred(const DirtyMask frame_dirty) {
+        if ((frame_dirty & DirtyFlag::SPLATS) != 0 || has_pending_training_preview_iteration_) {
+            training_preview_deferred_ = true;
+        }
+    }
+
+    void RenderingManager::commitTrainingPreview(const int current_iteration, const bool restart_clock) {
+        const int committed_iteration =
+            has_pending_training_preview_iteration_
+                ? std::max(pending_training_preview_iteration_, current_iteration)
+                : current_iteration;
+        last_training_preview_iteration_ = committed_iteration;
+        has_training_preview_iteration_ = true;
+        has_pending_training_preview_iteration_ = false;
+        training_preview_deferred_ = false;
+        if (restart_clock) {
+            frame_lifecycle_service_.restartTrainingRefresh();
+        }
+    }
+
+    // The configured preview rate is an upper bound; in shared-scratch mode the
+    // measured viewer turn stretches the interval (capped at kMaxIdlePreviewIntervalSec)
+    // so training keeps kIdlePreviewTrainingShare. Private-scratch previews do
+    // not touch the shared arena and ignore stale shared-scratch timings.
     float RenderingManager::trainingRefreshIntervalSec() const {
+        bool prefer_private_scratch = false;
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->harvestCompletedGpuTimings();
+            prefer_private_scratch = vksplat_viewport_renderer_->preferPrivateScratchDuringTraining();
         }
         const auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const auto stats = arena ? arena->turn_stats() : lfs::core::RasterizerMemoryArena::TurnStats{};
         const double viewer_turn_ms = stats.viewer_turn_ms + stats.viewer_record_ms;
-        // Training starts no step while a preview waits for its pipeline to drain.
-        // The cap keeps a slow drain from stretching the preview interval too far.
         const double handoff_wait_ms =
-            vksplat_viewport_renderer_ ? std::min(vksplat_viewport_renderer_->passiveHandoffWaitMs(), 100.0) : 0.0;
-        // Recording holds the arena too; include it in the idle training budget.
-        // The budget helper gives training's rest time. The refresh period also
-        // includes the viewer turn and the handoff wait themselves. The wait stays
-        // out of the budget, which would multiply it by the training share.
-        return static_cast<float>(std::max<double>(
+            vksplat_viewport_renderer_ ? vksplat_viewport_renderer_->passiveHandoffWaitMs() : 0.0;
+        return computeTrainingRefreshIntervalSec(
             FramerateSettings{}.training_frame_refresh_time_sec,
-            idlePreviewIntervalSec(viewer_turn_ms) + (viewer_turn_ms + handoff_wait_ms) * 1e-3));
+            viewer_turn_ms,
+            handoff_wait_ms,
+            prefer_private_scratch);
     }
 
     void RenderingManager::pollTrainingRefresh(const bool is_training, const int current_iteration) {
-        if (const DirtyMask training_dirty = frame_lifecycle_service_.handleTrainingRefresh(
-                is_training, trainingRefreshIntervalSec());
-            training_dirty) {
-            if (!is_training) {
-                has_training_preview_iteration_ = false;
-            } else if (has_training_preview_iteration_ &&
-                       current_iteration <= last_training_preview_iteration_) {
-                frame_demand_ledger_.countSkippedPreview();
-                return;
+        if (!is_training) {
+            has_training_preview_iteration_ = false;
+            has_pending_training_preview_iteration_ = false;
+            training_preview_deferred_ = false;
+            if (const DirtyMask training_dirty = frame_lifecycle_service_.handleTrainingRefresh(
+                    false, trainingRefreshIntervalSec());
+                training_dirty) {
+                markDirty(training_dirty, lfs::vis::FrameReason::TrainingPreview);
             }
-            if (is_training) {
-                last_training_preview_iteration_ = current_iteration;
-                has_training_preview_iteration_ = true;
-            }
-            markDirty(training_dirty, lfs::vis::FrameReason::TrainingPreview);
+            return;
         }
+
+        const DirtyMask pending_splats =
+            (dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_ | parked_lock_retry_) &
+            DirtyFlag::SPLATS;
+        if (((parked_arena_retry_ | parked_lock_retry_) & DirtyFlag::SPLATS) != 0 ||
+            (has_pending_training_preview_iteration_ && pending_splats != 0)) {
+            pending_training_preview_iteration_ =
+                has_pending_training_preview_iteration_
+                    ? std::max(pending_training_preview_iteration_, current_iteration)
+                    : current_iteration;
+            has_pending_training_preview_iteration_ = true;
+            return;
+        }
+
+        const DirtyMask training_dirty =
+            training_preview_deferred_
+                ? DirtyFlag::SPLATS
+                : frame_lifecycle_service_.handleTrainingRefresh(true, trainingRefreshIntervalSec());
+        if (!training_dirty) {
+            return;
+        }
+        if (has_training_preview_iteration_ &&
+            current_iteration <= last_training_preview_iteration_) {
+            training_preview_deferred_ = false;
+            frame_demand_ledger_.countSkippedPreview();
+            return;
+        }
+        pending_training_preview_iteration_ = current_iteration;
+        has_pending_training_preview_iteration_ = true;
+        training_preview_deferred_ = false;
+        markDirty(training_dirty, lfs::vis::FrameReason::TrainingPreview);
     }
 
     double RenderingManager::secondsUntilTrainingRefresh() const {
+        const DirtyMask pending_splats =
+            (dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_ | parked_lock_retry_) &
+            DirtyFlag::SPLATS;
+        if (training_preview_deferred_ && pending_splats == 0) {
+            return 0.0;
+        }
         return frame_lifecycle_service_.secondsUntilTrainingRefresh(trainingRefreshIntervalSec());
     }
 
@@ -2161,9 +2225,13 @@ namespace lfs::vis {
         return std::max(0.0, std::chrono::duration<double>(remaining).count());
     }
 
-    void RenderingManager::pollParkedArenaRetry() {
+    void RenderingManager::pollParkedArenaRetry(const SceneManager* const scene_manager) {
         if (parked_arena_retry_ == 0) {
             return;
+        }
+        if (scene_manager) {
+            const auto* const tm = scene_manager->getTrainerManager();
+            last_trainer_actively_running_ = tm && tm->isRunning();
         }
         const bool is_explicit_edit = (parked_arena_retry_ & ~DirtyFlag::SPLATS) != 0;
         if (vksplat_viewport_renderer_ &&
@@ -2171,7 +2239,45 @@ namespace lfs::vis {
                 is_explicit_edit, last_trainer_actively_running_)) {
             return;
         }
+        if (const auto* const tm = scene_manager ? scene_manager->getTrainerManager() : nullptr) {
+            if (const auto* const trainer = tm->getTrainer()) {
+                std::shared_lock<std::shared_mutex> render_probe(
+                    trainer->getRenderMutex(), std::try_to_lock);
+                if (!render_probe.owns_lock()) {
+                    queueLockRetry(std::exchange(parked_arena_retry_, 0));
+                    return;
+                }
+                std::shared_lock<std::shared_mutex> model_probe(
+                    trainer->getModelAccessMutex(), std::try_to_lock);
+                if (!model_probe.owns_lock()) {
+                    // Keep our arena handoff reserved while the optimizer step
+                    // finishes so the next step does not race ahead before we render.
+                    return;
+                }
+            }
+        }
         dirty_mask_.fetch_or(std::exchange(parked_arena_retry_, 0), std::memory_order_relaxed);
+    }
+
+    void RenderingManager::pollParkedLockRetry(const SceneManager* const scene_manager) {
+        if (parked_lock_retry_ == 0) {
+            return;
+        }
+        if (const auto* const tm = scene_manager ? scene_manager->getTrainerManager() : nullptr) {
+            if (const auto* const trainer = tm->getTrainer()) {
+                std::shared_lock<std::shared_mutex> render_probe(
+                    trainer->getRenderMutex(), std::try_to_lock);
+                if (!render_probe.owns_lock()) {
+                    return;
+                }
+                std::shared_lock<std::shared_mutex> model_probe(
+                    trainer->getModelAccessMutex(), std::try_to_lock);
+                if (!model_probe.owns_lock()) {
+                    return;
+                }
+            }
+        }
+        dirty_mask_.fetch_or(std::exchange(parked_lock_retry_, 0), std::memory_order_relaxed);
     }
 
     void RenderingManager::beginImportRenderCheck(const uint64_t generation) {
@@ -2203,7 +2309,7 @@ namespace lfs::vis {
                               split_view_image_generation_, split_left_image_generation_,
                               split_right_image_generation_, split_left_source_, split_left_source_size_, split_left_source_camera_uid_,
                               split_left_source_undistorted_, split_right_source_size_, gt_async_held_display_,
-                              vksplat_stale_frame_guard_, parked_arena_retry_, last_logged_vksplat_render_error_,
+                              vksplat_stale_frame_guard_, parked_arena_retry_, parked_lock_retry_, last_logged_vksplat_render_error_,
                               viewport_projection_generation_, vksplat_idle_since_,
                               camera_settle_pending_, camera_settle_deadline_, navigation_pose_valid_,
                               last_navigation_rotation_, last_navigation_translation_);
@@ -2453,9 +2559,9 @@ namespace lfs::vis {
         initialized_ = true;
 
         std::optional<lfs::core::CUDAStreamGuard> frame_stream_guard;
-        const auto cached_frame_result = [this, current_size]() -> VulkanFrameResult {
+        const auto cached_frame_result = [this, current_size](const bool deferred = false) -> VulkanFrameResult {
             if (!vksplat_stale_frame_guard_.canUseCachedFrame()) {
-                return {};
+                return {.deferred = deferred};
             }
             if (vulkan_external_viewport_image_ != VK_NULL_HANDLE) {
                 return {.image = {},
@@ -2468,7 +2574,8 @@ namespace lfs::vis {
                         .alloc_size = vulkan_viewport_image_alloc_size_,
                         .flip_y = vulkan_viewport_image_flip_y_,
                         .matches_viewport_extent =
-                            vulkan_viewport_coordinate_size_ == current_size};
+                            vulkan_viewport_coordinate_size_ == current_size,
+                        .deferred = deferred};
             }
             if (!vulkan_viewport_image_) {
                 return {.image = {},
@@ -2477,7 +2584,8 @@ namespace lfs::vis {
                         .alloc_size = vulkan_viewport_image_alloc_size_,
                         .flip_y = vulkan_viewport_image_flip_y_,
                         .matches_viewport_extent =
-                            vulkan_viewport_coordinate_size_ == current_size};
+                            vulkan_viewport_coordinate_size_ == current_size,
+                        .deferred = deferred};
             }
             return {.image = vulkan_viewport_image_,
                     .image_generation = vulkan_viewport_image_generation_,
@@ -2485,7 +2593,8 @@ namespace lfs::vis {
                     .alloc_size = vulkan_viewport_image_alloc_size_,
                     .flip_y = vulkan_viewport_image_flip_y_,
                     .matches_viewport_extent =
-                        vulkan_viewport_coordinate_size_ == current_size};
+                        vulkan_viewport_coordinate_size_ == current_size,
+                    .deferred = deferred};
         };
         const auto defer_shared_scratch = [this](const std::string& reason) {
             if (reason.find("arena is busy") != std::string::npos) {
@@ -2682,9 +2791,15 @@ namespace lfs::vis {
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->harvestCompletedGpuTimings();
         }
+        const bool prefer_private_training_scratch =
+            is_training && !context.offscreen_capture &&
+            vksplat_viewport_renderer_ &&
+            vksplat_viewport_renderer_->preferPrivateScratchDuringTraining();
         auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const double viewer_turn_ms = arena ? arena->turn_stats().viewer_turn_ms : 0.0;
-        const bool rest_only = is_training_running && navigationRendersOnlyAtRest(viewer_turn_ms);
+        const bool rest_only =
+            is_training_running && !prefer_private_training_scratch &&
+            navigationRendersOnlyAtRest(viewer_turn_ms);
         if (rest_only && camera_changed) {
             camera_settle_pending_ = true;
             camera_settle_deadline_ = now + kCameraSettle;
@@ -2702,16 +2817,13 @@ namespace lfs::vis {
                 arena->cancel_viewer_prediction();
             // Retain CAMERA until the settle wakeup; never reserve scratch while
             // deferring. New input, rather than this retry, extends the deadline.
+            noteTrainingPreviewDeferred(dirty_mask_.load(std::memory_order_relaxed));
             dirty_mask_.fetch_or(DirtyFlag::CAMERA, std::memory_order_relaxed);
             if (vksplat_viewport_renderer_)
                 vksplat_viewport_renderer_->cancelArenaHandoff();
-            return cached_frame_result();
+            return cached_frame_result(true);
         }
         camera_settle_pending_ = false;
-        const bool prefer_private_training_scratch =
-            is_training && !context.offscreen_capture &&
-            vksplat_viewport_renderer_ &&
-            vksplat_viewport_renderer_->preferPrivateScratchDuringTraining();
         if (prefer_private_training_scratch &&
             scene_manager && scene_manager->getTrainerManager() &&
             scene_manager->getTrainerManager()->isRunning() &&
@@ -2722,12 +2834,13 @@ namespace lfs::vis {
                 (current_dirty & ~kNavOnlyMask) == 0 &&
                 last_private_nav_render_time_ != std::chrono::steady_clock::time_point{} &&
                 now - last_private_nav_render_time_ < std::chrono::milliseconds(15)) {
-                return cached_frame_result();
+                noteTrainingPreviewDeferred(current_dirty);
+                return cached_frame_result(true);
             }
         }
         if (arena) {
             const DirtyMask effective_dirty =
-                dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_;
+                dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_ | parked_lock_retry_;
             if (is_training_running && !prefer_private_training_scratch &&
                 (effective_dirty & DirtyFlag::CAMERA) != 0)
                 arena->prepare_viewer_frame();
@@ -2941,7 +3054,7 @@ namespace lfs::vis {
         if (vksplat_viewport_renderer_ && !context.offscreen_capture) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
             vksplat_viewport_renderer_->setCameraNavigating(
-                is_training_running && ((frame_dirty | parked_arena_retry_) & DirtyFlag::CAMERA) != 0);
+                is_training_running && ((frame_dirty | parked_arena_retry_ | parked_lock_retry_) & DirtyFlag::CAMERA) != 0);
         }
         if (lod_controller_ && lod_controller_->hasReadyResults()) {
             frame_dirty |= DirtyFlag::CAMERA;
@@ -2964,20 +3077,19 @@ namespace lfs::vis {
                  has_meshes,
                  has_environment,
                  render_lock_contended);
-        // On contention, retain any previous output and re-queue dirty so the
-        // next cadence tick retries after the exclusive lock drops.
+        // On contention, retain any previous output and park a lightweight lock
+        // retry (releasing any arena handoff so the trainer finishes cleanly).
         if (render_lock_contended) {
+            noteTrainingPreviewDeferred(frame_dirty);
             if (frame_dirty != 0) {
-                if (is_training && !prefer_private_training_scratch && vksplat_viewport_renderer_) {
-                    queueSharedScratchRetry(vksplatSharedScratchRetryDirty(frame_dirty));
-                } else {
-                    dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
-                }
+                queueLockRetry(vksplatSharedScratchRetryDirty(frame_dirty));
+            } else if (vksplat_viewport_renderer_) {
+                vksplat_viewport_renderer_->cancelArenaHandoff();
             }
             LOG_PERF("renderVulkanFrame: {} lock contended (deferring preview)",
                      training_initializing ? "training initialization" : "step-boundary");
             render_lock.reset();
-            return cached_frame_result();
+            return cached_frame_result(true);
         }
         // Scene state is authoritative here (contended frames returned above): nothing
         // visible must clear the viewport even when a cached frame exists — a consolidated
@@ -3054,13 +3166,14 @@ namespace lfs::vis {
             if (!resize_result.require_immediate_output_resize &&
                 has_cached_viewport_output &&
                 frame_lifecycle_service_.resizeRecentlyChanged(kTrainingOutputResizeStableDelay)) {
+                noteTrainingPreviewDeferred(frame_dirty);
                 dirty_mask_.fetch_or(vksplatOutputResizeRetryDirty(frame_dirty),
                                      std::memory_order_relaxed);
                 if (vksplat_viewport_renderer_) {
                     vksplat_viewport_renderer_->setLiveSubmitCallback({});
                 }
                 render_lock.reset();
-                return cached_frame_result();
+                return cached_frame_result(true);
             }
             // Drain in-flight viewer CUDA work before output-ring recreate so
             // the trainer's waitForModelReaders has at most one residual frame.
@@ -3101,25 +3214,6 @@ namespace lfs::vis {
             if (!vksplat_viewport_renderer_) {
                 vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
             }
-            // Non-blocking shared-scratch admission preflight BEFORE entering
-            // the model-read epoch or preparing inputs. Restricted to Gaussian
-            // VkSplat paths so point-cloud mode never reserves training scratch.
-            const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
-            last_trainer_actively_running_ = trainer_actively_running;
-            if (!context.offscreen_capture && !frame_settings.point_cloud_mode &&
-                has_visible_gaussian_model &&
-                !vksplat_viewport_renderer_->preferPrivateScratchDuringTraining()) {
-                const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
-                if (!vksplat_viewport_renderer_->pollOrReserveArenaForRender(
-                        is_explicit_edit, trainer_actively_running)) {
-                    const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
-                    queueSharedScratchRetry(retry_dirty);
-                    LOG_PERF("renderVulkanFrame: shared scratch busy (non-blocking park, retry_dirty=0x{:x})",
-                             retry_dirty);
-                    render_lock.reset();
-                    return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
-                }
-            }
             if (const auto ok = vksplat_viewport_renderer_->ensureHandshakeReady(*context.vulkan_context); !ok) {
                 LOG_WARN("VkSplat handshake pre-init skipped: {}", ok.error());
             }
@@ -3141,29 +3235,68 @@ namespace lfs::vis {
         }
         // Held shared until all CPU/GPU frame preparation and readback paths exit.
         // Always try_to_lock during live training so a mid-step optimizer
-        // exclusive never stalls the UI thread.
+        // exclusive never stalls the UI thread. Check model_access_mutex_ BEFORE
+        // reserving shared scratch so a busy optimizer lock never bounces an
+        // arena handoff without rendering.
+        const bool prefer_private_for_lock =
+            is_training && !context.offscreen_capture &&
+            vksplat_viewport_renderer_ &&
+            vksplat_viewport_renderer_->preferPrivateScratchDuringTraining();
         std::optional<std::shared_lock<std::shared_mutex>> model_read_lock;
         if (live_trainer) {
             std::shared_lock<std::shared_mutex> candidate(
                 live_trainer->getModelAccessMutex(), std::try_to_lock);
             if (!candidate.owns_lock()) {
+                noteTrainingPreviewDeferred(frame_dirty);
                 if (frame_dirty != 0) {
-                    if (is_training && !prefer_private_training_scratch && vksplat_viewport_renderer_) {
+                    if (is_training && !prefer_private_for_lock && vksplat_viewport_renderer_) {
                         queueSharedScratchRetry(vksplatSharedScratchRetryDirty(frame_dirty));
                     } else {
-                        dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                        queueLockRetry(vksplatSharedScratchRetryDirty(frame_dirty));
                     }
                 }
                 LOG_PERF("renderVulkanFrame: model-access lock contended (non-blocking defer, has_cache={})",
                          has_cached_viewport_output);
                 render_lock.reset();
-                return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
+                return has_cached_viewport_output ? cached_frame_result(true) : VulkanFrameResult{.deferred = true};
             }
             model_read_lock.emplace(std::move(candidate));
-            if (prefer_private_training_scratch && (frame_dirty & DirtyFlag::CAMERA) != 0) {
-                last_private_nav_render_time_ = now;
+        }
+        if (is_training && context.vulkan_context &&
+            lfs::rendering::isVkSplatBackend(frame_settings.raster_backend)) {
+            // Non-blocking shared-scratch admission preflight BEFORE entering
+            // the model-read epoch or preparing inputs. Restricted to Gaussian
+            // VkSplat paths so point-cloud mode never reserves training scratch.
+            const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
+            last_trainer_actively_running_ = trainer_actively_running;
+            if (!context.offscreen_capture && !frame_settings.point_cloud_mode &&
+                has_visible_gaussian_model && !prefer_private_for_lock) {
+                const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
+                if (!vksplat_viewport_renderer_->pollOrReserveArenaForRender(
+                        is_explicit_edit, trainer_actively_running)) {
+                    noteTrainingPreviewDeferred(frame_dirty);
+                    const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
+                    queueSharedScratchRetry(retry_dirty);
+                    LOG_PERF("renderVulkanFrame: shared scratch busy (non-blocking park, retry_dirty=0x{:x})",
+                             retry_dirty);
+                    model_read_lock.reset();
+                    render_lock.reset();
+                    return has_cached_viewport_output ? cached_frame_result(true) : VulkanFrameResult{.deferred = true};
+                }
             }
         }
+        if (live_trainer && prefer_private_for_lock && (frame_dirty & DirtyFlag::CAMERA) != 0) {
+            last_private_nav_render_time_ = now;
+        }
+        const auto commit_rendered_training_preview = [this, &context, is_training, trainer_manager, frame_dirty]() {
+            if (context.offscreen_capture || !is_training) {
+                return;
+            }
+            const int current_iter = trainer_manager ? trainer_manager->getCurrentIteration() : 0;
+            const bool restart_clock =
+                training_preview_deferred_ || (frame_dirty & ~DirtyFlag::SPLATS) != 0;
+            commitTrainingPreview(current_iter, restart_clock);
+        };
         std::optional<std::uint64_t> live_revision;
         if (live_trainer) {
             live_trainer->setViewerReleaseFence(vksplat_viewport_renderer_->renderCompleteFence());
@@ -4139,6 +4272,10 @@ namespace lfs::vis {
                                 request.frame_view.orthographic = false;
                                 request.frame_view.ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
                                 request.equirectangular = render_camera->equirectangular;
+                                if (request.equirectangular) {
+                                    request.raster_backend = lfs::rendering::GaussianRasterBackend::ThreeDgut;
+                                    request.gut = true;
+                                }
                             }
 
                             const bool gt_rgba_solid_composite = [&]() {
@@ -4899,12 +5036,13 @@ namespace lfs::vis {
         if (split_view_service_.isActive(frame_settings) && !pending_split_view.enabled &&
             synchronize_vksplat_input_upload && has_cached_viewport_output &&
             isRetryableSharedScratchUnavailable(render_error)) {
+            noteTrainingPreviewDeferred(frame_dirty);
             queueSharedScratchRetry(vksplatSharedScratchRetryDirty(frame_dirty));
             defer_shared_scratch(render_error);
             render_lock.reset();
             LOG_DEBUG("Split-view shared scratch unavailable ({}); returning cached split image",
                       render_error);
-            return cached_frame_result();
+            return cached_frame_result(true);
         }
 
         if (pending_split_view.enabled) {
@@ -5167,6 +5305,7 @@ namespace lfs::vis {
                 }
 
                 vulkan_viewport_coordinate_size_ = current_size;
+                commit_rendered_training_preview();
                 return VulkanFrameResult{
                     .image = {},
                     .external_image = vulkan_external_viewport_image_,
@@ -5435,11 +5574,7 @@ namespace lfs::vis {
                                                  : VksplatViewportRenderer::OutputSlot::Main;
                     const auto publish_vksplat_result = [&](const VksplatViewportRenderer::RenderResult& render_result) -> VulkanFrameResult {
                         if (!context.offscreen_capture) {
-                            // Passive previews already advanced the refresh clock
-                            // when requested. Resetting it again after a parked
-                            // retry adds that delay to every subsequent interval.
-                            if (is_training && (frame_dirty & ~DirtyFlag::SPLATS) != 0)
-                                frame_lifecycle_service_.restartTrainingRefresh();
+                            commit_rendered_training_preview();
                             vksplat_stale_frame_guard_.onSuccess();
                         }
                         render_lock.reset();
@@ -5830,6 +5965,7 @@ namespace lfs::vis {
                     if (synchronize_vksplat_input_upload &&
                         has_cached_viewport_output &&
                         shared_scratch_retryable) {
+                        noteTrainingPreviewDeferred(frame_dirty);
                         const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
                         queueSharedScratchRetry(retry_dirty);
                         const bool cached_size_matches = vulkan_viewport_image_size_ == render_size;
@@ -5844,7 +5980,7 @@ namespace lfs::vis {
                                       render_size.x,
                                       render_size.y);
                             render_lock.reset();
-                            return {};
+                            return {.deferred = true};
                         }
                         LOG_DEBUG("{} ({}); returning cached viewport image, retry_dirty=0x{:x}",
                                   "VkSplat shared scratch unavailable",
@@ -5852,7 +5988,7 @@ namespace lfs::vis {
                                   retry_dirty);
                         defer_shared_scratch(render_result.error());
                         render_lock.reset();
-                        return cached_frame_result();
+                        return cached_frame_result(true);
                     }
                     render_error = render_result.error();
                 }
@@ -6080,6 +6216,7 @@ namespace lfs::vis {
             }
             if (scene_manager)
                 noteImportRenderFrame(scene_manager->getScene().renderGeneration(), render_error);
+            commit_rendered_training_preview();
             result.rendered = true;
             return result;
         }
@@ -6089,6 +6226,7 @@ namespace lfs::vis {
                 synchronize_vksplat_input_upload &&
                 isRetryableSharedScratchUnavailable(render_error);
             if (shared_scratch_retryable) {
+                noteTrainingPreviewDeferred(frame_dirty);
                 const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
                 queueSharedScratchRetry(retry_dirty);
                 render_lock.reset();
@@ -6099,7 +6237,7 @@ namespace lfs::vis {
                               render_error,
                               retry_dirty);
                     defer_shared_scratch(render_error);
-                    return cached_frame_result();
+                    return cached_frame_result(true);
                 }
                 if (render_error.find("arena is busy") != std::string::npos &&
                     vksplat_viewport_renderer_) {
@@ -6119,7 +6257,7 @@ namespace lfs::vis {
                           vulkan_viewport_image_size_.y,
                           render_size.x,
                           render_size.y);
-                return {};
+                return {.deferred = true};
             }
 
             if (has_visible_gaussian_model &&
@@ -6136,14 +6274,15 @@ namespace lfs::vis {
                 // A failed attempt never publishes its candidate completion
                 // value. Retry next frame, but keep presenting the previous
                 // image when its dimensions still match.
+                noteTrainingPreviewDeferred(frame_dirty);
                 const DirtyMask retry_dirty = frame_dirty != 0 ? frame_dirty : DirtyFlag::SPLATS;
                 dirty_mask_.fetch_or(retry_dirty, std::memory_order_relaxed);
                 render_lock.reset();
                 const bool cached_size_matches = vulkan_viewport_image_size_ == render_size;
                 if (has_cached_viewport_output && !vksplat_viewport_resize && cached_size_matches) {
-                    return cached_frame_result();
+                    return cached_frame_result(true);
                 }
-                return {};
+                return {.deferred = true};
             }
 
             if (scene_manager)
@@ -6194,6 +6333,7 @@ namespace lfs::vis {
         }
         split_view_service_.updateInfo(split_info_resources);
 
+        commit_rendered_training_preview();
         return {.image = vulkan_viewport_image_,
                 .image_generation = vulkan_viewport_image_generation_,
                 .size = vulkan_viewport_image_size_,

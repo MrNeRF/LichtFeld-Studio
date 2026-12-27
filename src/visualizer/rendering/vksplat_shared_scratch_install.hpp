@@ -18,6 +18,9 @@ namespace lfs::vis {
     // preview cadence adapts to the full measured cost of every viewer turn.
     inline constexpr double kNavigationTrainingShare = 0.50;
     inline constexpr double kIdlePreviewTrainingShare = 0.96;
+    // Cap idle preview backoff so slow or spiky viewer frames never stall
+    // live training updates for many seconds.
+    inline constexpr double kMaxIdlePreviewIntervalSec = 2.0;
     // Above this a full-quality frame cannot be interactive; while the camera
     // moves the viewport keeps the last complete frame and renders once the
     // camera rests, so training stalls once per rest instead of once per frame.
@@ -43,8 +46,29 @@ namespace lfs::vis {
 
     // A submit-to-submit clock must also include the viewer turn itself.
     [[nodiscard]] inline double idlePreviewIntervalSec(const double viewer_turn_ms) {
+        if (!(viewer_turn_ms > 0.0)) {
+            return 0.0;
+        }
         const double share = (1.0 - kIdlePreviewTrainingShare) / kIdlePreviewTrainingShare;
-        return std::max(0.0, viewer_turn_ms * 1e-3 / share);
+        return std::min(kMaxIdlePreviewIntervalSec, std::max(0.0, viewer_turn_ms * 1e-3 / share));
+    }
+
+    // Computes the passive live-training preview refresh interval. When private
+    // viewer scratch is active, previews do not contend on the shared training
+    // arena and must ignore stale shared-scratch timing stats.
+    [[nodiscard]] inline float computeTrainingRefreshIntervalSec(const float base_interval_sec,
+                                                                 const double viewer_turn_ms,
+                                                                 const double handoff_wait_ms,
+                                                                 const bool prefer_private_scratch) {
+        const double base = std::isfinite(base_interval_sec) ? std::max(0.0, static_cast<double>(base_interval_sec)) : 0.0;
+        if (prefer_private_scratch) {
+            return static_cast<float>(base);
+        }
+        const double safe_turn_ms = (std::isfinite(viewer_turn_ms) && viewer_turn_ms > 0.0) ? viewer_turn_ms : 0.0;
+        const double safe_wait_ms = std::isfinite(handoff_wait_ms) ? std::clamp(handoff_wait_ms, 0.0, 100.0) : 0.0;
+        const double adaptive =
+            idlePreviewIntervalSec(safe_turn_ms) + (safe_turn_ms + safe_wait_ms) * 1e-3;
+        return static_cast<float>(std::clamp(adaptive, base, std::max(base, kMaxIdlePreviewIntervalSec)));
     }
 
     [[nodiscard]] inline bool navigationRendersOnlyAtRest(const double viewer_turn_ms) {
