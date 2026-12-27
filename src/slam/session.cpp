@@ -3457,6 +3457,9 @@ namespace lfs::slam {
                         state.submap_merge_summary.failed_clip_names = rep.failed_chunk_labels;
                     };
 
+                    // Only a new per-run directory makes the worker JPEGs ours to discard.
+                    const bool owns_camera_images = !options.camera_image_directory.empty() &&
+                                                    core::native_fs::create_directories(options.camera_image_directory);
                     const auto par = runParallelSubmapTracking(
                         chunks, options, requested_parallel_workers, stop,
                         [&](const size_t done, const size_t total, const std::string& msg) {
@@ -3516,6 +3519,14 @@ namespace lfs::slam {
                                                           par.merge_report.landmarks_fused);
                         finish_run();
                         return;
+                    }
+                    if (owns_camera_images) {
+                        for (const auto& [id, path] : par.keyframe_image_paths) {
+                            std::error_code ec;
+                            core::native_fs::remove(path, ec);
+                            if (ec)
+                                LOG_WARN("Cannot discard provisional SLAM image {}: {}", core::path_to_utf8(path), ec.message());
+                        }
                     }
                     clear_parallel_state_fields(/*clear_geometry=*/true);
                     // Parallel progress is provisional. The sequential tracker uses frames as its next frame ID.

@@ -3714,9 +3714,6 @@ namespace lfs::slam {
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
         std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
-        if (!options.camera_image_directory.empty()) {
-            lfs::core::native_fs::create_directories(options.camera_image_directory);
-        }
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
