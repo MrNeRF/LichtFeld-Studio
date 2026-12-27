@@ -31,6 +31,7 @@
 #include <core/native_fs.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/path_utils.hpp>
+#include <core/uuid.hpp>
 #include <cstdio>
 #include <format>
 #include <limits>
@@ -2609,6 +2610,32 @@ namespace lfs::slam {
         return inputs;
     }
 
+    constexpr double kSubmapTimestampTolerance = 0.001;
+
+    // Use the same timestamp tolerance for the worker and its frame-budget estimate.
+    [[nodiscard]] static double nextSubmapSampleTime(double timestamp, double target_fps) {
+        return timestamp + 1.0 / std::max(1.0, target_fps) - kSubmapTimestampTolerance;
+    }
+
+    size_t VideoChunkPlan::estimatedSamples(const size_t source_frames, const double target_fps) const {
+        // Count source frame indices, not rounded durations. Interior ends are inclusive,
+        // but even the terminal split cannot sample the frame past EOF.
+        const double fps = clock.fps;
+        const double step = nextSubmapSampleTime(0.0, target_fps);
+        if (!source_frames || !(fps > 0.0 && std::isfinite(fps) && step > 0.0))
+            return std::numeric_limits<size_t>::max();
+        constexpr double decode_tolerance = 1e-6; // Video::next minimum timestamp comparison.
+        const auto bounded = [source_frames](double index) {
+            return index >= double(source_frames) ? source_frames : static_cast<size_t>(index);
+        };
+        const size_t first = bounded(std::ceil(std::max(0.0, local_start_s - decode_tolerance) * fps));
+        const size_t end = local_end_s > 0.0
+                               ? bounded(1.0 + std::floor((local_end_s + kSubmapTimestampTolerance) * fps))
+                               : source_frames;
+        const size_t stride = bounded(std::max(1.0, std::ceil((step - decode_tolerance) * fps)));
+        return first < end ? 1 + (end - first - 1) / stride : 0;
+    }
+
     std::vector<VideoChunkPlan> planOverlappingChunks(
         const std::filesystem::path& video_path,
         const double total_duration_s,
@@ -3714,6 +3741,31 @@ namespace lfs::slam {
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
         std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
+        // Declared before the worker threads so unwinding joins them before cleanup.
+        // Never sweep the caller's directory, even when it was empty on entry.
+        struct WorkerImages {
+            std::filesystem::path directory;
+            ~WorkerImages() {
+                if (directory.empty())
+                    return;
+                try {
+                    std::error_code ec;
+                    core::native_fs::remove_all(directory, ec);
+                    if (ec)
+                        LOG_WARN("Cannot discard provisional SLAM images in {}: {}", core::path_to_utf8(directory), ec.message());
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): report to stderr if cleanup or logging throws during unwinding.
+                    (void)std::fputs("Cannot discard provisional SLAM images\n", stderr);
+                }
+            }
+        } images;
+        if (!options.camera_image_directory.empty()) {
+            core::native_fs::create_directories(options.camera_image_directory);
+            auto dir = options.camera_image_directory / ("parallel-" + core::generate_uuid_v4().to_string());
+            if (!core::native_fs::create_directory(dir))
+                throw std::filesystem::filesystem_error("create_directory", dir, std::make_error_code(std::errc::file_exists));
+            images.directory = std::move(dir);
+        }
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
@@ -4562,16 +4614,18 @@ namespace lfs::slam {
                             if (has_mask) {
                                 worker_masks[idx][fid] = vf.mask.clone();
                             }
-                            if (!options.camera_image_directory.empty() && vf.rgb.is_valid()) {
+                            if (!images.directory.empty() && vf.rgb.is_valid()) {
                                 const auto full_rgb = vf.rgb.cpu().contiguous();
                                 const auto img_path =
-                                    options.camera_image_directory /
+                                    images.directory /
                                     std::format("clip{:02}_sub{:02}_frame_{:012}.jpg",
                                                 fclip, idx, std::llround(fts * 1e6));
                                 try {
                                     core::save_image_u8(img_path, full_rgb, 92);
                                     worker_img_paths[idx][fid] = img_path;
                                 } catch (const std::exception& e) {
+                                    std::error_code ec;
+                                    core::native_fs::remove(img_path, ec);
                                     LOG_WARN("Parallel submap JPEG write failed for {}: {}",
                                              core::path_to_utf8(img_path), e.what());
                                 }
@@ -4967,8 +5021,6 @@ namespace lfs::slam {
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
             for (auto& [fid, mask] : worker_masks[idx])
                 out.keyframe_masks.emplace(fid, std::move(mask));
-            for (auto& [fid, p] : worker_img_paths[idx])
-                out.keyframe_image_paths.emplace(fid, std::move(p));
         }
         // An underestimated duration may have exhausted the budget out of order.
         // Leave the map empty so Session retries in recording order.
@@ -5005,6 +5057,10 @@ namespace lfs::slam {
         if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
             out.gps_metric_report =
                 engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
+            for (auto& paths : worker_img_paths)
+                out.keyframe_image_paths.merge(paths);
+            if (!out.keyframe_image_paths.empty())
+                images.directory.clear();
         }
         return out;
     }

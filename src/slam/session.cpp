@@ -3303,35 +3303,18 @@ namespace lfs::slam {
                             chunks[i].clip_label = std::format("Segment {}", i + 1);
                         }
                     }
-                    // A binding limit selects an ordered prefix. Estimate the full sampling
-                    // plan, counting overlap and the first sample of every chunk.
-                    const double step = nextSubmapSampleTime(0.0, options.target_fps);
-                    double planned_frames = 0.0;
+                    size_t remaining = options.maximum_frames;
                     for (auto& chunk : chunks) {
                         chunk.clock = clip_clocks[chunk.clip_index];
                         if (!options.maximum_frames)
                             continue;
-                        const double span = chunk.local_end_s > 0.0
-                                                ? chunk.local_end_s + kSubmapTimestampTolerance - chunk.local_start_s
-                                                : timeline[chunk.clip_index].duration;
-                        if (!(step > 0.0 && span > 0.0 && std::isfinite(span))) {
-                            planned_frames = std::numeric_limits<double>::infinity();
+                        const size_t samples = chunk.estimatedSamples(timeline[chunk.clip_index].frame_count, options.target_fps);
+                        if (samples > remaining) {
+                            LOG_INFO("Tracking in recording order to respect the {} frame limit", options.maximum_frames);
+                            chunks.clear();
                             break;
                         }
-                        // Video::next returns the first frame at or after the requested
-                        // time. Estimate its stride in source frames, including the first
-                        // sample. The worker budget still guards irregular timestamps.
-                        const double fps = chunk.clock.fps;
-                        const double stride = std::max(1.0, std::ceil(step * fps));
-                        const double samples = fps > 0.0 && std::isfinite(fps)
-                                                   ? span * fps / stride
-                                                   : span / step;
-                        // Whole clips end at EOF. Split chunks include the sample at their end.
-                        planned_frames += chunk.local_end_s > 0.0 ? 1.0 + std::floor(samples) : std::ceil(samples);
-                    }
-                    if (options.maximum_frames && planned_frames > double(options.maximum_frames)) {
-                        LOG_INFO("Tracking in recording order to respect the {} frame limit", options.maximum_frames);
-                        chunks.clear();
+                        remaining -= samples;
                     }
                 }
                 if (!chunks.empty() && !stop.stop_requested()) {
@@ -3487,9 +3470,6 @@ namespace lfs::slam {
                         state.submap_merge_summary.failed_clip_names = rep.failed_chunk_labels;
                     };
 
-                    // Only a new per-run directory makes the worker JPEGs ours to discard.
-                    const bool owns_camera_images = !options.camera_image_directory.empty() &&
-                                                    core::native_fs::create_directories(options.camera_image_directory);
                     const auto par = runParallelSubmapTracking(
                         chunks, options, requested_parallel_workers, stop,
                         [&](const size_t done, const size_t total, const std::string& msg) {
@@ -3509,14 +3489,6 @@ namespace lfs::slam {
                                  par.merge_report.submaps_disconnected);
                     }
                     const bool parallel_has_map = par.merged_map && par.merged_map->numKeyframes() > 0;
-                    if (!parallel_has_map && owns_camera_images) {
-                        for (const auto& [id, path] : par.keyframe_image_paths) {
-                            std::error_code ec;
-                            core::native_fs::remove(path, ec);
-                            if (ec)
-                                LOG_WARN("Cannot discard provisional SLAM image {}: {}", core::path_to_utf8(path), ec.message());
-                        }
-                    }
                     if (parallel_has_map || stop.stop_requested()) {
                         state.source_color_matrix = options.color_matrix;
                         populateSnapshotFromMergedMap(par, state);

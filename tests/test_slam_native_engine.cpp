@@ -525,7 +525,7 @@ TEST(NativeSlamOptimizer, MultiSensorUnitBaselineRigBARecoversTrueScale) {
     }
 }
 
-TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
+namespace {
     struct TempDirGuard {
         std::filesystem::path dir;
         ~TempDirGuard() {
@@ -534,6 +534,9 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
                 lfs::core::native_fs::remove_all(dir, ec);
         }
     };
+} // namespace
+
+TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     const auto base = lfs::core::native_fs::temp_directory_path() / "lfs_test_dual_img_seq_masks";
     TempDirGuard guard{base};
     {
@@ -5931,18 +5934,20 @@ TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
 }
 
-static void checkTwoClipFrameCount(const size_t limit, const size_t expected, const bool expect_parallel) {
+static void checkTwoClipFrameCount(const size_t limit, const size_t expected, const bool expect_parallel,
+                                   const char* second_clip = "panorama-open-gop.mp4", const double fps = 1.0,
+                                   const double last_time = -1.0) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
         GTEST_SKIP() << "CUDA is required by SLAM";
 
-    // As ordinary video these two five-second clips yield no usable submaps at 1 fps.
+    // These small fixtures produce no usable map, exposing the transition back to ordered tracking.
     const auto fixtures = std::filesystem::path(__FILE__).parent_path() / "fixtures";
     Options opts;
-    opts.videos = {fixtures / "panorama-open-gop-12fps.mp4", fixtures / "panorama-open-gop.mp4"};
+    opts.videos = {fixtures / "panorama-open-gop-12fps.mp4", fixtures / second_clip};
     opts.video = opts.videos.front();
     opts.auto_order_clips = false;
-    opts.target_fps = 1.0;
+    opts.target_fps = fps;
     opts.decoder = "software";
     opts.no_dense = true;
     opts.operator_mask = false;
@@ -5991,7 +5996,7 @@ static void checkTwoClipFrameCount(const size_t limit, const size_t expected, co
     ASSERT_EQ(timings.size(), expected);
     for (size_t i = 0; i < timings.size(); ++i)
         EXPECT_EQ(timings[i].frame, i + 1);
-    EXPECT_DOUBLE_EQ(state->timestamp, double(expected - 1));
+    EXPECT_DOUBLE_EQ(state->timestamp, last_time >= 0.0 ? last_time : double(expected - 1));
 }
 
 TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
@@ -6008,6 +6013,110 @@ TEST(SubmapMerge, FrameLimitCoveringBothClipsPreservesParallelTracking) {
 
 TEST(SubmapMerge, ExactFrameLimitPreservesParallelTracking) {
     checkTwoClipFrameCount(10, 10, true);
+}
+
+TEST(SubmapMerge, UnderestimatedVariableFrameRateRetriesInRecordingOrder) {
+    // At 3.5 fps the first clip yields 15 samples. The VFR clip's average rate
+    // predicts one more, but timestamps 0 and 0.3 both qualify. Stop at 5s.
+    checkTwoClipFrameCount(16, 16, true, "panorama-vfr.mp4", 3.5, 5.0);
+}
+
+TEST(SubmapMerge, FrameBudgetCountsInteriorEndButStopsAtEof) {
+    const auto chunks = planOverlappingChunks("clip.mp4", 20.0, 2, 3.0);
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].estimatedSamples(600, 30), 346u);
+    EXPECT_EQ(chunks[1].estimatedSamples(600, 30), 345u);
+    const nlohmann::json clip = {{"duration_seconds", 125.0 / 30}, {"fps", 30.0}};
+    const auto timeline = resolveClipTimeline({{"clips", {clip, clip}}}, {"a.mp4", "b.mp4"}, 30.0, {});
+    ASSERT_EQ(timeline.size(), 2u);
+    for (const auto& entry : timeline)
+        EXPECT_EQ(VideoChunkPlan{}.estimatedSamples(entry.frame_count, 30), 125u);
+}
+
+TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    namespace fs = lfs::core::native_fs;
+    const auto root = fs::temp_directory_path() / ("slam_budget_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{root};
+    const auto input = root / "sequence";
+    fs::create_directories(input);
+    // Translate textured strips at different depths to give the tracker parallax.
+    constexpr int width = 640, height = 480, frames = 24;
+    std::mt19937 rng(42);
+    std::vector<uint8_t> texture(width * (height / 3));
+    for (auto& pixel : texture)
+        pixel = static_cast<uint8_t>(rng());
+    auto image = lfs::core::Tensor::empty_unpinned({height, width, 3}, lfs::core::DataType::UInt8);
+    for (int i = 0; i < frames; ++i) {
+        for (int y = 0; y < height; ++y) {
+            const int shift = i * (2 + y / 80);
+            for (int x = 0; x < width; ++x)
+                std::fill_n(image.ptr<uint8_t>() + (y * width + x) * 3, 3, texture[y / 3 * width + (x + shift) / 3]);
+        }
+        lfs::core::save_image_u8(input / std::format("{:03}.jpg", i), image, 95);
+    }
+    Options opts;
+    opts.video = input;
+    opts.target_fps = 30;
+    opts.no_dense = true;
+    opts.save_camera_images = true;
+    opts.operator_mask = false;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0;
+    opts.camera_image_directory = root / "accepted";
+    opts.maximum_frames = 2 * frames;
+    const std::vector<VideoChunkPlan> chunks = {{.path = input}, {.chunk_index = 1, .clip_index = 1, .path = input, .global_offset_s = frames / 30.0}};
+    const auto accepted = runParallelSubmapTracking(chunks, opts, 2);
+    ASSERT_TRUE(accepted.merged_map);
+    ASSERT_GT(accepted.merged_map->numKeyframes(), 0u);
+    ASSERT_EQ(accepted.total_frames_processed, opts.maximum_frames);
+    ASSERT_FALSE(accepted.keyframe_image_paths.empty());
+    for (const auto& [id, path] : accepted.keyframe_image_paths)
+        EXPECT_GT(fs::file_size(path), 0u);
+
+    opts.camera_image_directory = root / "existing";
+    fs::create_directories(opts.camera_image_directory);
+    const auto sentinel = opts.camera_image_directory / accepted.keyframe_image_paths.begin()->second.filename();
+    std::ofstream(fs::native_path(sentinel)) << "original";
+    const auto checkDiscarded = [&] {
+        std::string contents;
+        std::ifstream(fs::native_path(sentinel)) >> contents;
+        EXPECT_EQ(contents, "original");
+        for (const auto& entry : fs::directory_iterator(opts.camera_image_directory))
+            EXPECT_EQ(entry.path().filename(), sentinel.filename());
+    };
+    // A short duration estimate admits both chunks, but the last sample exceeds the budget.
+    --opts.maximum_frames;
+    ASSERT_LE(2 * chunks.front().estimatedSamples(frames - 1, opts.target_fps), opts.maximum_frames);
+    const auto overflow = runParallelSubmapTracking(chunks, opts, 2);
+    EXPECT_EQ(overflow.total_frames_processed, opts.maximum_frames);
+    EXPECT_TRUE(!overflow.merged_map || overflow.merged_map->numKeyframes() == 0);
+    EXPECT_TRUE(overflow.keyframe_image_paths.empty());
+    checkDiscarded();
+
+    for (bool cancel : {false, true}) {
+        std::stop_source stop;
+        bool wrote_image = false;
+        const auto run = [&] {
+            return runParallelSubmapTracking(chunks, opts, 1, stop.get_token(), [&](size_t, size_t, const std::string&) {
+                for (const auto& entry : fs::recursive_directory_iterator(opts.camera_image_directory))
+                    if (entry.path().extension() == ".jpg" && entry.path().parent_path().filename() != opts.camera_image_directory.filename())
+                        wrote_image = true;
+                if (!cancel)
+                    throw std::runtime_error("worker callback failed");
+                stop.request_stop();
+            });
+        };
+        if (cancel) {
+            EXPECT_TRUE(run().keyframe_image_paths.empty());
+        } else {
+            EXPECT_THROW((void)run(), std::runtime_error);
+        }
+        EXPECT_TRUE(wrote_image);
+        checkDiscarded();
+    }
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
