@@ -8285,3 +8285,24 @@ def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(ca
         probe_release.set()
         ctrl.pool.shutdown(wait=True, cancel_futures=True)
         ctrl._scrub_pool.shutdown(wait=True, cancel_futures=True)
+
+
+def test_extractor_shutdown_cancels_active_export_and_uses_shared_teardown(capture_modules, monkeypatch):
+    module = capture_modules.controller
+    ctrl = module.CaptureController(extracting=True)
+
+    def running_export():
+        assert control.cancel.called
+
+    control = ctrl.extraction.control = Mock()
+    ctrl.extraction.future = Mock()
+    ctrl.extraction.future.done.return_value = False
+    ctrl.extraction.future.result.side_effect = running_export
+    monkeypatch.setattr(module, "_EXTRACTOR", ctrl)
+    monkeypatch.setattr(module, "_SHUTTING_DOWN", False)
+    assert module.extraction_running()
+    assert capture_modules.rail.FrameExtractorRailPanel._existing_controller() is ctrl
+    module.shutdown()
+    control.cancel.assert_called()
+    assert not module.extraction_running()
+    assert capture_modules.rail.FrameExtractorRailPanel._existing_controller() is None

@@ -662,13 +662,8 @@ class SamBridge:
 
     def poll(self) -> bool:
         if self._close_pending:
-            try:
-                self.close()
-                if self._close_pending:
-                    return False
-                return False
-            except Exception:
-                return False
+            self.close()
+            return False
         if self._closing:
             try:
                 res = lf.ui.sam_preview_poll()
@@ -688,7 +683,7 @@ class SamBridge:
             self.request = 0
             self.phase = "idle"
             self.status_rev += 1
-            return False
+            return True
         phase = str(res.get("phase", ""))
         if phase in _SAM_BUSY_PHASES or phase == "idle":
             if phase in _SAM_BUSY_PHASES:

@@ -6526,6 +6526,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
 
 _CONTROLLER: CaptureController | None = None
+_EXTRACTOR: CaptureController | None = None
 _SHUTTING_DOWN: bool = False
 
 
@@ -6561,7 +6562,6 @@ def shutdown() -> None:
     finally:
         if ctrl is not None:
             ctrl.shutdown()
-_EXTRACTOR: CaptureController | None = None
 
 
 def extraction_running() -> bool:

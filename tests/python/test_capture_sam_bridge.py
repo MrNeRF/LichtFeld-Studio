@@ -1344,3 +1344,28 @@ def test_capture_mask_scrub_composites_masks_instantly_on_tiles_and_playback(lf)
     assert key_play[0] == "transport" and "mask" in key_play
     px_play = img_play.numpy()[8, 8]
     assert int(px_play[0]) > 140 and int(px_play[1]) < 90
+
+
+def test_sam_superseded_workspace_releases_busy_without_closing_new_request(tmp_path, monkeypatch):
+    fake_lf, state = _install_fake_lf([])
+    monkeypatch.setitem(sys.modules, "lichtfeld", fake_lf)
+    monkeypatch.delitem(sys.modules, "lfs_plugins.capture.masks", raising=False)
+    from lfs_plugins.capture.masks import SamBridge
+
+    capture = SamBridge(str(tmp_path / "capture"))
+    extractor = SamBridge(str(tmp_path / "extractor"))
+    capture.request, capture.phase = 7, "running"
+    state["request"] = extractor.request = 8
+    extractor.phase = "running"
+
+    capture.close()
+    assert state["closed"] == 0
+    assert not capture.busy
+
+    capture.request, capture.phase = 7, "running"
+    assert capture.poll()
+    assert not capture.busy
+    assert extractor.request == 8
+
+    extractor.close()
+    assert state["closed"] == 1
