@@ -18357,9 +18357,10 @@ TEST(SlamCudaKltSe2, FourLevelLargeDisplacementInitThetaAsyncAndResolutionFloors
 TEST(SlamNativeEngine, GlobalBaKeepsDistantPointsOutOfNearFieldDepthPriors) {
     // A weak monocular estimate mistakes part of a distant background for nearby structure.
     // The verified visual map is in arbitrary units, including a gauge where 40 m is only 8 units.
-    const auto check = [](const double units_per_meter, const double background_m) {
-        SCOPED_TRACE(units_per_meter);
+    const auto check = [](const double gauge, const double background_m, const bool expect_prior) {
+        SCOPED_TRACE(gauge);
         SCOPED_TRACE(background_m);
+        const double units_per_meter = gauge > 0.0 ? gauge : 1.0;
         const auto cam = CameraModel::fromMono(makePinhole());
         EngineConfig cfg;
         cfg.enable_loop_closure = false;
@@ -18380,7 +18381,7 @@ TEST(SlamNativeEngine, GlobalBaKeepsDistantPointsOutOfNearFieldDepthPriors) {
             kf->frame_id = uint64_t(k);
             kf->timestamp = 0.25 * k;
             kf->pose_cw.t.x() = -0.09 * k * units_per_meter;
-            kf->map_units_per_meter = units_per_meter;
+            kf->map_units_per_meter = gauge;
             kf->has_mono_depth = true;
             kf->obs_mono_depth.assign(points.size(), 6.0f);
             kf->landmark_ids.resize(points.size());
@@ -18402,21 +18403,22 @@ TEST(SlamNativeEngine, GlobalBaKeepsDistantPointsOutOfNearFieldDepthPriors) {
             map.updateCovisibility(id);
 
         const auto stats = engine.finish();
-        if (background_m == 10.0) {
-            // At the near-field boundary the discrepant depth measurements still enter the solve.
+        ASSERT_EQ(map.numKeyframes(), 5u);
+        if (expect_prior) {
             EXPECT_GT(stats.initial_cost, 1.0);
             return;
         }
-        EXPECT_NEAR(stats.initial_cost, 0.0, 1e-8);
-        ASSERT_EQ(map.numKeyframes(), 5u);
+        ASSERT_NEAR(stats.initial_cost, 0.0, 1e-8);
         ASSERT_EQ(map.numLandmarks(), points.size());
         for (size_t i = 0; i < points.size(); ++i) {
             EXPECT_NEAR(points[i]->position.z() / units_per_meter, i < 40 ? 6.0 : background_m, 0.01);
         }
     };
-    check(1.0, 40.0);
-    check(0.2, 40.0);
-    check(2.0, 10.0);
+    check(1.0, 40.0, false);
+    check(0.2, 40.0, false);
+    check(2.0, 10.0, true); // The near-field boundary is inclusive.
+    check(2.0, 10.01, false);
+    check(0.0, 40.0, true); // No metric reference for this keyframe.
 }
 
 TEST(SlamNativeEngine, AsyncWarpEpochGuardsLoopAnchorInvalidationAndAsyncNeuralPrior) {
