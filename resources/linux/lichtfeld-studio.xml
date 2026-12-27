@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+     SPDX-License-Identifier: GPL-3.0-or-later -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-lichtfeld-project">
+    <comment>LichtFeld Studio project</comment>
+    <magic>
+      <match type="string" offset="0" value="\x89LFS\r\n\x1a\n"/>
+    </magic>
+    <glob pattern="*.licht"/>
+  </mime-type>
+</mime-info>
