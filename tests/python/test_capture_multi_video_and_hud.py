@@ -8291,18 +8291,31 @@ def test_extractor_shutdown_cancels_active_export_and_uses_shared_teardown(captu
     module = capture_modules.controller
     ctrl = module.CaptureController(extracting=True)
 
+    from threading import Event
+
+    started = Event()
+    cancelled = Event()
+
     def running_export():
-        assert control.cancel.called
+        started.set()
+        return cancelled.wait(5)
 
     control = ctrl.extraction.control = Mock()
-    ctrl.extraction.future = Mock()
-    ctrl.extraction.future.done.return_value = False
-    ctrl.extraction.future.result.side_effect = running_export
+    control.cancel.side_effect = cancelled.set
+    future = ctrl.extraction.future = ctrl.pool.submit(running_export)
+    assert started.wait(5)
+    native_mask_job = Mock()
+    ctrl.mask_range_jobs[(0, 0)] = native_mask_job
     monkeypatch.setattr(module, "_EXTRACTOR", ctrl)
     monkeypatch.setattr(module, "_SHUTTING_DOWN", False)
     assert module.extraction_running()
     assert capture_modules.rail.FrameExtractorRailPanel._existing_controller() is ctrl
     module.shutdown()
     control.cancel.assert_called()
+    assert future.done() and future.result()
+    native_mask_job.cancel.assert_called()
+    native_mask_job.wait.assert_called()
     assert not module.extraction_running()
-    assert capture_modules.rail.FrameExtractorRailPanel._existing_controller() is None
+    rail = capture_modules.rail.FrameExtractorRailPanel()
+    rail.on_visibility_changed(False)
+    assert rail._existing_controller() is None

@@ -2257,7 +2257,7 @@ class CaptureRailPanel(Panel):
     def _missing_clips(cls) -> str:
         # Avoid duplicate coverage warnings when the structured parallel merge summary already
         # explains disconnected, empty, failed, or cancelled clips.
-        if CaptureRailPanel._merge_disconnected_text():
+        if cls._merge_disconnected_text():
             return ""
         missing = cls._controller().snap.get("clips_without_keyframes")
         if not missing:

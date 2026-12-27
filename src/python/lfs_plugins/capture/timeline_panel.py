@@ -585,10 +585,11 @@ class CaptureTimelinePanel(Panel):
                         set_h(saved_h, 140)
                 except Exception:
                     pass
-        s = self._controller()
-        self._sync_panorama_surface(s, dock)
-        self._sync_review_quality(s)
-        s.touch(rail=False)
+        s = self._existing_controller()
+        if s is not None:
+            self._sync_panorama_surface(s, dock)
+            self._sync_review_quality(s)
+            s.touch(rail=False)
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
