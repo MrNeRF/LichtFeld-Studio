@@ -587,6 +587,7 @@ class SamBridge:
         self.ready_ms = 0.0
         self._shape = (PREVIEW_PX, PREVIEW_PX)
         self._closing = False
+        self._closing_request = 0
         self._close_pending = False
 
     @property
@@ -625,6 +626,7 @@ class SamBridge:
                 lf.io.save_image(img_path, image.to("float32") / 255.0, include_provenance=False)
         st = Path(img_path).stat()
         self._closing = False
+        self._closing_request = 0
         self._close_pending = False
         self.key = (lens, frame_idx)
         self.points = list(points)
@@ -661,10 +663,10 @@ class SamBridge:
     def poll(self) -> bool:
         if self._close_pending:
             try:
-                lf.ui.sam_preview_close()
-                self._close_pending = False
-                self._closing = True
-                self.phase = "closing"
+                self.close()
+                if self._close_pending:
+                    return False
+                return False
             except Exception:
                 return False
         if self._closing:
@@ -673,7 +675,7 @@ class SamBridge:
             except Exception:
                 return False
             phase = str((res or {}).get("phase", "idle")).lower() if res else "idle"
-            if phase == "idle":
+            if phase == "idle" or int((res or {}).get("request", 0)) != self._closing_request:
                 self._closing = False
                 self.phase = "idle"
             return False
@@ -683,6 +685,9 @@ class SamBridge:
         if not res:
             return False
         if int(res.get("request", 0)) != self.request:
+            self.request = 0
+            self.phase = "idle"
+            self.status_rev += 1
             return False
         phase = str(res.get("phase", ""))
         if phase in _SAM_BUSY_PHASES or phase == "idle":
@@ -722,29 +727,29 @@ class SamBridge:
         return True
 
     def close(self) -> None:
-        self.request = 0
-        self.download_model = ""
-        self.download_done = 0
-        self.download_total = 0
-        self.status_rev += 1
+        request = self.request
+        if not request:
+            return
         try:
-            lf.ui.sam_preview_close()
-            self._close_pending = False
-            res = lf.ui.sam_preview_poll()
-            phase = str((res or {}).get("phase", "idle")).lower() if res else "idle"
-            if phase == "idle":
-                self._closing = False
-                self.phase = "idle"
+            state = lf.ui.sam_preview_poll() or {}
+            if int(state.get("request", 0)) == request:
+                lf.ui.sam_preview_close()
+                state = lf.ui.sam_preview_poll() or {}
+                self._closing_request = int(state.get("request", 0))
+                self._closing = state.get("phase", "idle") != "idle"
             else:
-                # Native AssistedMasking retires asynchronously; keep polling on UI ticks until idle.
-                self._closing = True
-                self.phase = "closing"
+                self._closing = False
+            self.request = 0
+            self._close_pending = False
         except Exception:
-            # sam_preview_close requires the UI thread; defer it to the next UI-thread poll() tick.
+            # Retry on the UI thread, checking that the request still belongs to this bridge.
             self._close_pending = True
-            self._closing = True
-            self.phase = "closing"
             try:
                 lf.ui.request_redraw()
             except Exception:
                 pass
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
+        self.status_rev += 1
+        self.phase = "closing" if self._close_pending or self._closing else "idle"

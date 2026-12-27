@@ -37,6 +37,8 @@ def _show_well_footer(studio):
 class CaptureTimelinePanel(Panel):
     """Shared bottom-dock timeline morphing across Source, Range, Mask, and SLAM."""
 
+    _preview_panel_id = "lfs.capture_preview"
+
     @staticmethod
     def _controller():
         return controller_mod.get()
@@ -338,7 +340,7 @@ class CaptureTimelinePanel(Panel):
                 self._set_interval_tool(None)
                 self._sync_controller_timeline_closed(s)
         else:
-            s = controller_mod.get()
+            s = self._controller()
             if not getattr(s, "timeline_visible", True) or getattr(s, "_applied_timeline", None) is not True:
                 s.timeline_visible = True
                 s._applied_timeline = True
@@ -3124,6 +3126,7 @@ class CaptureTimelinePanel(Panel):
 
 @panel_class("frame_extractor_timeline")
 class FrameExtractorTimelinePanel(CaptureTimelinePanel):
+    _preview_panel_id = "lfs.frame_extractor_preview"
     @staticmethod
     def _controller():
         return controller_mod.get_extractor()

@@ -13,6 +13,7 @@ import pytest
 def _install_fake_lf(phases: list[str], fail_first_close: bool = False):
     state = {
         "closed": 0,
+        "request": 7,
         "polls": 0,
         "redraws": 0,
         "phases": list(phases),
@@ -27,6 +28,8 @@ def _install_fake_lf(phases: list[str], fail_first_close: bool = False):
 
     def _poll():
         state["polls"] += 1
+        if not state["closed"]:
+            return {"phase": "ready", "request": state["request"]}
         return {"phase": state["phases"].pop(0) if state["phases"] else "idle", "request": 0}
 
     ui = types.SimpleNamespace(
@@ -59,24 +62,24 @@ def test_sam_bridge_close_polls_until_idle(tmp_path, monkeypatch):
 
     bridge.close()
     assert state["closed"] == 1
-    assert state["polls"] == 1
+    assert state["polls"] == 2
     assert bridge.request == 0
     assert bridge.phase == "closing"
     assert bridge.busy is True
 
     assert bridge.poll() is False
-    assert state["polls"] == 2
+    assert state["polls"] == 3
     assert bridge.phase == "closing"
     assert bridge.busy is True
 
     assert bridge.poll() is False
-    assert state["polls"] == 3
+    assert state["polls"] == 4
     assert bridge.phase == "idle"
     assert bridge.busy is False
 
     # Subsequent polls are no-ops
     assert bridge.poll() is False
-    assert state["polls"] == 3
+    assert state["polls"] == 4
 
 
 def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
@@ -91,7 +94,7 @@ def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
     from lfs_plugins.capture.masks import SamBridge
 
     bridge = SamBridge(str(tmp_path / "sam_defer"))
-    bridge.request = 9
+    state["request"] = bridge.request = 9
     bridge.phase = "ready"
 
     # Simulate calling close() from a worker/editor thread where sam_preview_close raises.
@@ -104,12 +107,12 @@ def test_sam_bridge_close_defers_from_non_ui_thread(tmp_path, monkeypatch):
     # Next UI-thread poll retries sam_preview_close() and polls once -> still closing.
     assert bridge.poll() is False
     assert state["closed"] == 1
-    assert state["polls"] == 1
+    assert state["polls"] == 3
     assert bridge.busy is True
 
     # Following UI-thread poll observes idle -> cleanly retired.
     assert bridge.poll() is False
-    assert state["polls"] == 2
+    assert state["polls"] == 4
     assert bridge.busy is False
     assert bridge.phase == "idle"
 

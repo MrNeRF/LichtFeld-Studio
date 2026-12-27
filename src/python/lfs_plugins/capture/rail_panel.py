@@ -1376,7 +1376,7 @@ class CaptureRailPanel(Panel):
             if row is not None:
                 chunk_idx = int(w.get("chunk_index", w.get("clip_index", i)))
                 row.add_event_listener(
-                    "click", lambda _e, cid=chunk_idx: controller_mod.get().set_followed_submap(cid),
+                    "click", lambda _e, cid=chunk_idx: self._controller().set_followed_submap(cid),
                 )
 
     def _update_camera_color_legend(self, doc, s) -> None:
@@ -1412,25 +1412,25 @@ class CaptureRailPanel(Panel):
             if item is not None:
                 item.add_event_listener(
                     "mouseover",
-                    lambda _e, b=bucket: controller_mod.get().set_hovered_legend_bucket(b),
+                    lambda _e, b=bucket: self._controller().set_hovered_legend_bucket(b),
                 )
                 item.add_event_listener(
                     "mouseout",
-                    lambda _e: controller_mod.get().set_hovered_legend_bucket(None),
+                    lambda _e: self._controller().set_hovered_legend_bucket(None),
                 )
 
-    @staticmethod
-    def _vis_cutaway_label() -> str:
-        mode = getattr(controller_mod.get(), "cutaway_mode", "auto")
+    @classmethod
+    def _vis_cutaway_label(cls) -> str:
+        mode = getattr(cls._controller(), "cutaway_mode", "auto")
         if mode == "auto":
             return _tr("capture.vis_cutaway_auto", "Cutaway: Auto")
         if mode == "on":
             return _tr("capture.vis_cutaway_on", "Cutaway: On")
         return _tr("capture.vis_cutaway", "Cutaway")
 
-    @staticmethod
-    def _exec_mode_text() -> str:
-        info = controller_mod.get().slam_execution_mode()
+    @classmethod
+    def _exec_mode_text(cls) -> str:
+        info = cls._controller().slam_execution_mode()
         if not info:
             return ""
         if info["mode"] == "parallel":
@@ -1440,9 +1440,9 @@ class CaptureRailPanel(Panel):
             ).format(count=info["clips"], workers=info["workers"])
         return _tr("capture.slam_sequential", "Sequential (clip-by-clip)")
 
-    @staticmethod
-    def _exec_mode_hint() -> str:
-        info = controller_mod.get().slam_execution_mode()
+    @classmethod
+    def _exec_mode_hint(cls) -> str:
+        info = cls._controller().slam_execution_mode()
         if info and info.get("reason_non_default_range"):
             return _tr(
                 "capture.slam_parallel_hint",
@@ -1450,17 +1450,17 @@ class CaptureRailPanel(Panel):
             )
         return ""
 
-    @staticmethod
-    def _followed_submap_text() -> str:
-        snap = controller_mod.get().snap or {}
+    @classmethod
+    def _followed_submap_text(cls) -> str:
+        snap = cls._controller().snap or {}
         label = str(snap.get("followed_submap_label") or "")
         if not label:
             return ""
         return _tr("capture.following_submap_local", "Following: {label} (local frame)").format(label=label)
 
-    @staticmethod
-    def _sky_audit_text() -> str:
-        snap = controller_mod.get().snap or {}
+    @classmethod
+    def _sky_audit_text(cls) -> str:
+        snap = cls._controller().snap or {}
         rej = int(snap.get("sky_masked_keypoints", 0) or 0)
         frac = float(snap.get("sky_fraction", 0.0) or 0.0)
         return _tr("capture.sky_filter_audit", "Sky filter: {count} sky keypoints ignored ({pct}% sky)").format(
@@ -1468,7 +1468,7 @@ class CaptureRailPanel(Panel):
         )
 
     def _diagnostics(self):
-        s = controller_mod.get()
+        s = self._controller()
         snap = s.snap or {}
         proposal = s.frame_proposal if s._proposal_future is None else None
         # The controller replaces snapshots and proposals when publishing new results.
@@ -1491,7 +1491,7 @@ class CaptureRailPanel(Panel):
             self._clips_open = not self._clips_open
         else:
             self._flagged_only = action == "flagged"
-        controller_mod.get().touch(timeline=False)
+        self._controller().touch(timeline=False)
 
     def _copy_diagnostics(self):
         d = self._diagnostics()
@@ -1513,9 +1513,9 @@ class CaptureRailPanel(Panel):
             report.extend(f"| {escape(clip)} | {value} | {escape(issue)} |" for clip, value, issue in d.clips)
         lf.ui.set_clipboard_text("\n".join(report))
 
-    @staticmethod
-    def _merge_summary_line() -> str:
-        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+    @classmethod
+    def _merge_summary_line(cls) -> str:
+        ms = ((cls._controller().snap or {}).get("submap_merge_summary") or {})
         if not ms.get("valid"):
             return ""
         return _tr(
@@ -1527,9 +1527,9 @@ class CaptureRailPanel(Panel):
             landmarks=f"{int(ms.get('fused_landmarks', 0) or 0):,}",
         )
 
-    @staticmethod
-    def _merge_disconnected_text() -> str:
-        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+    @classmethod
+    def _merge_disconnected_text(cls) -> str:
+        ms = ((cls._controller().snap or {}).get("submap_merge_summary") or {})
         if not ms.get("valid"):
             return ""
         parts: list[str] = []
@@ -1559,9 +1559,9 @@ class CaptureRailPanel(Panel):
             parts.append(_tr("capture.merge_cancelled_count", "{count} cancelled").format(count=cancelled))
         return " ".join(" · ".join(parts).splitlines())
 
-    @staticmethod
-    def _merge_ba_budget_warning() -> str:
-        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+    @classmethod
+    def _merge_ba_budget_warning(cls) -> str:
+        ms = ((cls._controller().snap or {}).get("submap_merge_summary") or {})
         if not ms.get("valid") or not ms.get("global_ba_budget_exhausted"):
             return ""
         return _tr(
@@ -1569,9 +1569,9 @@ class CaptureRailPanel(Panel):
             "Global refinement hit its time limit — try lowering SLAM FPS for very long captures.",
         )
 
-    @staticmethod
-    def _camera_color_label() -> str:
-        mode = getattr(controller_mod.get(), "camera_color_mode", "default")
+    @classmethod
+    def _camera_color_label(cls) -> str:
+        mode = getattr(cls._controller(), "camera_color_mode", "default")
         if mode == "clip":
             return _tr("capture.color_by_clip_on", "Color: By clip")
         if mode == "group":
@@ -2047,9 +2047,9 @@ class CaptureRailPanel(Panel):
                 parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
         return " · ".join(parts)
 
-    @staticmethod
-    def _submap_workers() -> int:
-        s = controller_mod.get()
+    @classmethod
+    def _submap_workers(cls) -> int:
+        s = cls._controller()
         if s.stage != 4 or s.slam_phase not in ("ready", "stopped"):
             return 0
         info = s.slam_execution_mode()
@@ -2194,9 +2194,9 @@ class CaptureRailPanel(Panel):
         inside = int(s.snap.get("masked_keypoints_in_mask", 0) or 0)
         return f"Masks: {rej:,} rejected · {inside} inside"
 
-    @staticmethod
-    def _imu_badge_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _imu_badge_text(cls) -> str:
+        s = cls._controller()
         snap = s.snap or {}
         preds = int(snap.get("orientation_predictions", 0) or 0)
         samples = int(snap.get("orientation_samples", 0) or 0)
@@ -2256,13 +2256,13 @@ class CaptureRailPanel(Panel):
             return f"{label} {val} · {rej:,} masked keypoints rejected"
         return f"{label} {val}"
 
-    @staticmethod
-    def _missing_clips() -> str:
+    @classmethod
+    def _missing_clips(cls) -> str:
         # Avoid duplicate coverage warnings when the structured parallel merge summary already
         # explains disconnected, empty, failed, or cancelled clips.
         if CaptureRailPanel._merge_disconnected_text():
             return ""
-        missing = controller_mod.get().snap.get("clips_without_keyframes")
+        missing = cls._controller().snap.get("clips_without_keyframes")
         if not missing:
             return ""
         names = ", ".join(PurePath(path).name for path in missing)

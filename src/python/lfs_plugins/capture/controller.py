@@ -155,6 +155,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 log.warn(msg)
 
         self._shutting_down = True
+        self.extraction.cancel()
         self.extraction.retain((), close_session=True)
         self._cancel_source_open()
         export_cancel = getattr(self, "dataset_export_cancel", None)
