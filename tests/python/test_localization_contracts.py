@@ -575,8 +575,23 @@ def test_collision_error_keys_cover_native_producers_and_all_locales():
                 assert localized[key] != english[key], f"{path.name}: untranslated {key}"
 
 
+def test_checkpoint_retention_labels_allow_localized_text():
+    keys = ("training.save.keep_all_checkpoints", "training.tooltip.keep_all_checkpoints")
+    english = _load("en")
+    assert english[keys[0]] == "Keep all checkpoints"
+    assert "Existing checkpoint history is preserved" in english[keys[1]]
+    for path in LOCALES.glob("*.json"):
+        localized = _load(path.stem)
+        for key in keys:
+            text = localized.get(key)
+            assert isinstance(text, str) and text.strip(), (path.name, key)
+            if path.stem == "tr":
+                assert text != english[key], (path.name, key)
+
+
 if __name__ == "__main__":
     contracts = [
+        test_checkpoint_retention_labels_allow_localized_text,
         test_collision_error_keys_cover_native_producers_and_all_locales,
         test_shipped_locales_match_english_keys_and_placeholders,
         test_locale_json_uses_one_key_per_line,
@@ -620,14 +635,3 @@ def test_locale_strings_use_real_line_breaks():
         if "\\n" in text
     ]
     assert not escaped, escaped
-
-
-def test_checkpoint_retention_labels_are_present_and_technical_english():
-    keys = ("training.save.keep_all_checkpoints", "training.tooltip.keep_all_checkpoints")
-    english = _load("en")
-    assert english[keys[0]] == "Keep all checkpoints"
-    assert "Existing checkpoint history is preserved" in english[keys[1]]
-    for path in LOCALES.glob("*.json"):
-        localized = json.loads(path.read_text(encoding="utf-8"))
-        for key in keys:
-            assert localized[key] == english[key], (path.name, key)
