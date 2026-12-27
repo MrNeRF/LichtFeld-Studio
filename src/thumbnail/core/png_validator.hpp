@@ -26,4 +26,9 @@ namespace lfs::thumbnail {
                                            PngInfo& out_info,
                                            std::vector<uint8_t>* out_stripped = nullptr);
 
+    // Strictly verifies the RFC-1950 zlib wrapper, RFC-1951 DEFLATE stream,
+    // Adler-32 checksum, and exact uncompressed filtered-scanline byte count
+    // across all IDAT chunks using a bounded 32 KiB sliding window.
+    [[nodiscard]] bool verifyPngIdatStream(const uint8_t* data, size_t len);
+
 } // namespace lfs::thumbnail

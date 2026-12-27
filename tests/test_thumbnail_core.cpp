@@ -793,6 +793,136 @@ namespace {
         }
     }
 
+    TEST(PngValidatorTest, VerifiesIdatZlibDeflateStreamsAndRejectsCorrupt) {
+        // 1. Valid stored-block PNG passes, including split across multiple IDAT chunks.
+        {
+            const auto valid = makeMinimalGrayPng(2, 2, 128);
+            EXPECT_TRUE(verifyPngIdatStream(valid.data(), valid.size()));
+
+            const auto z = zlibStored({0, 10, 20, 0, 30, 40});
+            const size_t split = z.size() / 2;
+            auto multi_idat = pngSignature();
+            appendBytes(multi_idat, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 0)));
+            appendBytes(multi_idat, makePngChunk("IDAT", std::vector<uint8_t>(z.begin(), z.begin() + static_cast<std::ptrdiff_t>(split))));
+            appendBytes(multi_idat, makePngChunk("IDAT", std::vector<uint8_t>(z.begin() + static_cast<std::ptrdiff_t>(split), z.end())));
+            appendBytes(multi_idat, makePngChunk("IEND", {}));
+            EXPECT_TRUE(verifyPngIdatStream(multi_idat.data(), multi_idat.size()));
+        }
+
+        // 2. Valid Adam7 interlaced 3x3 8-bit grayscale PNG passes exact filtered-size check.
+        // Passes for 3x3: P1(1x1->2B), P2(0), P3(0), P4(1x1->2B), P5(2x1->3B), P6(1x2->4B), P7(3x1->4B) => 15B.
+        {
+            auto adam7 = pngSignature();
+            appendBytes(adam7, makePngChunk("IHDR", makeIhdrBody(3, 3, 8, 0, 0, 0, 1)));
+            appendBytes(adam7, makePngChunk("IDAT", zlibStored(std::vector<uint8_t>(15u, 0u))));
+            appendBytes(adam7, makePngChunk("IEND", {}));
+            EXPECT_TRUE(verifyPngIdatStream(adam7.data(), adam7.size()));
+        }
+
+        // 3. Valid compressed fixed-Huffman PNG (2x2 RGBA8: 18 zero bytes) passes.
+        // Exact zlib stream for 18 zero bytes: 78 9c 63 60 40 07 00 00 12 00 01.
+        {
+            auto fixed_huff = pngSignature();
+            appendBytes(fixed_huff, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 6)));
+            appendBytes(fixed_huff,
+                        makePngChunk("IDAT", {0x78u, 0x9Cu, 0x63u, 0x60u, 0x40u, 0x07u, 0x00u,
+                                              0x00u, 0x12u, 0x00u, 0x01u}));
+            appendBytes(fixed_huff, makePngChunk("IEND", {}));
+            EXPECT_TRUE(verifyPngIdatStream(fixed_huff.data(), fixed_huff.size()));
+        }
+
+        // 4. Valid chunk CRCs with reserved DEFLATE block type (BTYPE=3) is rejected.
+        {
+            auto bad_btype = pngSignature();
+            appendBytes(bad_btype, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 6)));
+            appendBytes(bad_btype, makePngChunk("IDAT", {0x78u, 0x9Cu, 0xFFu, 0xFFu, 0xFFu, 0xFFu}));
+            appendBytes(bad_btype, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(bad_btype.data(), bad_btype.size()));
+        }
+
+        // 5. Invalid zlib header (bad FCHECK, invalid CM, CINFO > 7, FDICT=1) rejected.
+        for (const std::vector<uint8_t>& bad_hdr : {
+                 std::vector<uint8_t>{0x78u, 0x00u, 0x01u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x01u},
+                 std::vector<uint8_t>{0x79u, 0x17u, 0x01u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x01u},
+                 std::vector<uint8_t>{0x88u, 0x1Fu, 0x01u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x01u},
+                 std::vector<uint8_t>{0x78u, 0xBBu, 0x00u, 0x00u, 0x00u, 0x01u},
+             }) {
+            auto bad = pngSignature();
+            appendBytes(bad, makePngChunk("IHDR", makeIhdrBody(1, 1, 8, 0)));
+            appendBytes(bad, makePngChunk("IDAT", bad_hdr));
+            appendBytes(bad, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(bad.data(), bad.size()));
+        }
+
+        // 6. Truncated output (fewer bytes than IHDR requires) and excess output (bomb) rejected.
+        {
+            auto short_out = pngSignature();
+            appendBytes(short_out, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 0))); // needs 6 bytes
+            appendBytes(short_out, makePngChunk("IDAT", zlibStored({0, 1, 2, 3})));
+            appendBytes(short_out, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(short_out.data(), short_out.size()));
+
+            auto excess_out = pngSignature();
+            appendBytes(excess_out, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 0))); // needs 6 bytes
+            appendBytes(excess_out, makePngChunk("IDAT", zlibStored({0, 1, 2, 3, 4, 5, 6})));
+            appendBytes(excess_out, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(excess_out.data(), excess_out.size()));
+        }
+
+        // 7. Wrong Adler-32 checksum and truncated Adler-32 rejected.
+        {
+            auto z = zlibStored({0, 10, 20, 0, 30, 40});
+            z.back() ^= 0x01u;
+            auto bad_adler = pngSignature();
+            appendBytes(bad_adler, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 0)));
+            appendBytes(bad_adler, makePngChunk("IDAT", z));
+            appendBytes(bad_adler, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(bad_adler.data(), bad_adler.size()));
+
+            auto z_trunc = zlibStored({0, 10, 20, 0, 30, 40});
+            z_trunc.pop_back();
+            auto trunc_adler = pngSignature();
+            appendBytes(trunc_adler, makePngChunk("IHDR", makeIhdrBody(2, 2, 8, 0)));
+            appendBytes(trunc_adler, makePngChunk("IDAT", z_trunc));
+            appendBytes(trunc_adler, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(trunc_adler.data(), trunc_adler.size()));
+        }
+
+        // 8. Stored block LEN != ~NLEN rejected.
+        {
+            auto z = zlibStored({0, 0});
+            z[5] ^= 0x01u; // corrupt NLEN
+            auto bad_nlen = pngSignature();
+            appendBytes(bad_nlen, makePngChunk("IHDR", makeIhdrBody(1, 1, 8, 0)));
+            appendBytes(bad_nlen, makePngChunk("IDAT", z));
+            appendBytes(bad_nlen, makePngChunk("IEND", {}));
+            EXPECT_FALSE(verifyPngIdatStream(bad_nlen.data(), bad_nlen.size()));
+        }
+
+#ifdef __linux__
+        // 9. Real compressed PNG encoded by encodeRgbaToPng (exercises dynamic/fixed Huffman + LZ77).
+        {
+            RgbaImage img;
+            img.width = 96;
+            img.height = 64;
+            img.rgba.resize(static_cast<size_t>(img.width) * img.height * 4u);
+            for (uint32_t y = 0; y < img.height; ++y) {
+                for (uint32_t x = 0; x < img.width; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * img.width + x) * 4u;
+                    img.rgba[idx + 0] = static_cast<uint8_t>((x * 7u + y * 3u) & 0xFFu);
+                    img.rgba[idx + 1] = static_cast<uint8_t>((x * 5u ^ y * 11u) & 0xFFu);
+                    img.rgba[idx + 2] = static_cast<uint8_t>((x + y * 13u) & 0xFFu);
+                    img.rgba[idx + 3] = 255u;
+                }
+            }
+            std::vector<uint8_t> encoded;
+            std::string err;
+            ASSERT_TRUE(encodeRgbaToPng(img, encoded, &err)) << err;
+            EXPECT_TRUE(verifyPngIdatStream(encoded.data(), encoded.size()));
+        }
+#endif
+    }
+
     // -------------------------------------------------------------------------
     // Image Sizing & Premultiplied Box Downscale Tests
     // -------------------------------------------------------------------------

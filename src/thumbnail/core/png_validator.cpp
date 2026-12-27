@@ -81,9 +81,11 @@ namespace lfs::thumbnail {
             }
         }
 
-        bool validateFilteredScanlineArithmetic(const uint32_t width, const uint32_t height,
-                                                const uint8_t bit_depth, const uint8_t color_type,
-                                                const uint8_t interlace) noexcept {
+        bool computeFilteredScanlineBytes(const uint32_t width, const uint32_t height,
+                                          const uint8_t bit_depth, const uint8_t color_type,
+                                          const uint8_t interlace,
+                                          uint64_t& out_total_filtered) noexcept {
+            out_total_filtered = 0;
             const uint32_t channels = channelsForColorType(color_type);
             if (channels == 0) {
                 return false;
@@ -117,7 +119,11 @@ namespace lfs::thumbnail {
 
             uint64_t total_filtered = 0;
             if (interlace == 0) {
-                return addPassBytes(width, height, total_filtered);
+                if (!addPassBytes(width, height, total_filtered) || total_filtered == 0) {
+                    return false;
+                }
+                out_total_filtered = total_filtered;
+                return true;
             }
 
             static constexpr uint32_t kStartX[7] = {0, 4, 0, 2, 0, 1, 0};
@@ -135,7 +141,287 @@ namespace lfs::thumbnail {
                     return false;
                 }
             }
-            return total_filtered > 0;
+            if (total_filtered == 0) {
+                return false;
+            }
+            out_total_filtered = total_filtered;
+            return true;
+        }
+
+        struct IdatSpan {
+            const uint8_t* ptr = nullptr;
+            size_t len = 0;
+        };
+
+        class IdatBitReader {
+        public:
+            explicit IdatBitReader(const std::vector<IdatSpan>& spans) noexcept : spans_(spans) {}
+
+            [[nodiscard]] bool readByteRaw(uint8_t& out) noexcept {
+                if (bit_count_ != 0u) {
+                    return false;
+                }
+                while (span_idx_ < spans_.size()) {
+                    const auto& span = spans_[span_idx_];
+                    if (byte_idx_ < span.len) {
+                        out = span.ptr[byte_idx_++];
+                        return true;
+                    }
+                    ++span_idx_;
+                    byte_idx_ = 0u;
+                }
+                return false;
+            }
+
+            [[nodiscard]] bool readBits(const uint32_t n, uint32_t& out) noexcept {
+                if (n == 0u) {
+                    out = 0u;
+                    return true;
+                }
+                while (bit_count_ < n) {
+                    uint8_t next = 0u;
+                    bool got = false;
+                    while (span_idx_ < spans_.size()) {
+                        const auto& span = spans_[span_idx_];
+                        if (byte_idx_ < span.len) {
+                            next = span.ptr[byte_idx_++];
+                            got = true;
+                            break;
+                        }
+                        ++span_idx_;
+                        byte_idx_ = 0u;
+                    }
+                    if (!got) {
+                        return false;
+                    }
+                    bit_buf_ |= static_cast<uint32_t>(next) << bit_count_;
+                    bit_count_ += 8u;
+                }
+                out = bit_buf_ & ((1u << n) - 1u);
+                bit_buf_ >>= n;
+                bit_count_ -= n;
+                return true;
+            }
+
+            void alignToByte() noexcept {
+                // Invariant: readBits() leaves 0 <= bit_count_ <= 7, so clearing
+                // bit_buf_ discards only the remaining padding bits of the current byte.
+                bit_buf_ = 0u;
+                bit_count_ = 0u;
+            }
+
+        private:
+            const std::vector<IdatSpan>& spans_;
+            size_t span_idx_ = 0u;
+            size_t byte_idx_ = 0u;
+            uint32_t bit_buf_ = 0u;
+            uint32_t bit_count_ = 0u;
+        };
+
+        class HuffmanTable {
+        public:
+            static constexpr uint32_t kMaxBits = 15u;
+
+            [[nodiscard]] bool build(const uint8_t* lengths, const uint32_t n,
+                                     const bool allow_empty) noexcept {
+                count_.fill(0u);
+                num_symbols_ = 0u;
+                if (n > symbols_.size()) {
+                    return false;
+                }
+
+                uint32_t total = 0u;
+                for (uint32_t sym = 0u; sym < n; ++sym) {
+                    const uint8_t len = lengths[sym];
+                    if (len > kMaxBits) {
+                        return false;
+                    }
+                    if (len > 0u) {
+                        ++count_[len];
+                        ++total;
+                    }
+                }
+                if (total == 0u) {
+                    return allow_empty;
+                }
+
+                int32_t left = 1;
+                for (uint32_t len = 1u; len <= kMaxBits; ++len) {
+                    left <<= 1;
+                    left -= static_cast<int32_t>(count_[len]);
+                    if (left < 0) {
+                        return false;
+                    }
+                }
+                // Reject incomplete multi-symbol trees; RFC 1951 allows a 1-symbol
+                // tree of code length 1 (e.g., single-distance or EOB-only blocks).
+                if (left > 0 && !(total == 1u && count_[1] == 1u)) {
+                    return false;
+                }
+
+                std::array<uint16_t, kMaxBits + 1> offsets{};
+                uint16_t next_off = 0u;
+                for (uint32_t len = 1u; len <= kMaxBits; ++len) {
+                    offsets[len] = next_off;
+                    next_off = static_cast<uint16_t>(next_off + count_[len]);
+                }
+                for (uint32_t sym = 0u; sym < n; ++sym) {
+                    const uint8_t len = lengths[sym];
+                    if (len > 0u) {
+                        symbols_[offsets[len]++] = static_cast<uint16_t>(sym);
+                    }
+                }
+                num_symbols_ = total;
+                return true;
+            }
+
+            [[nodiscard]] bool decode(IdatBitReader& br, uint32_t& out_sym) const noexcept {
+                if (num_symbols_ == 0u) {
+                    return false;
+                }
+                int32_t code = 0;
+                int32_t first = 0;
+                int32_t index = 0;
+                for (uint32_t len = 1u; len <= kMaxBits; ++len) {
+                    uint32_t bit = 0u;
+                    if (!br.readBits(1u, bit)) {
+                        return false;
+                    }
+                    code |= static_cast<int32_t>(bit);
+                    const int32_t cnt = static_cast<int32_t>(count_[len]);
+                    if (code - cnt < first) {
+                        out_sym = symbols_[static_cast<size_t>(index + (code - first))];
+                        return true;
+                    }
+                    index += cnt;
+                    first += cnt;
+                    first <<= 1;
+                    code <<= 1;
+                }
+                return false;
+            }
+
+        private:
+            std::array<uint16_t, kMaxBits + 1> count_{};
+            std::array<uint16_t, 288> symbols_{};
+            uint32_t num_symbols_ = 0u;
+        };
+
+        bool buildFixedHuffmanTables(HuffmanTable& litlen_table,
+                                     HuffmanTable& dist_table) noexcept {
+            std::array<uint8_t, 288> lit_lengths{};
+            for (uint32_t i = 0u; i <= 143u; ++i) {
+                lit_lengths[i] = 8u;
+            }
+            for (uint32_t i = 144u; i <= 255u; ++i) {
+                lit_lengths[i] = 9u;
+            }
+            for (uint32_t i = 256u; i <= 279u; ++i) {
+                lit_lengths[i] = 7u;
+            }
+            for (uint32_t i = 280u; i <= 287u; ++i) {
+                lit_lengths[i] = 8u;
+            }
+            std::array<uint8_t, 32> dist_lengths{};
+            dist_lengths.fill(5u);
+            return litlen_table.build(lit_lengths.data(), 288u, false) &&
+                   dist_table.build(dist_lengths.data(), 32u, false);
+        }
+
+        bool buildDynamicHuffmanTables(IdatBitReader& br, HuffmanTable& litlen_table,
+                                       HuffmanTable& dist_table) noexcept {
+            static constexpr std::array<uint8_t, 19> kCodeLenOrder = {
+                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+            uint32_t hlit_raw = 0u;
+            uint32_t hdist_raw = 0u;
+            uint32_t hclen_raw = 0u;
+            if (!br.readBits(5u, hlit_raw) || !br.readBits(5u, hdist_raw) ||
+                !br.readBits(4u, hclen_raw)) {
+                return false;
+            }
+            const uint32_t hlit = hlit_raw + 257u;
+            const uint32_t hdist = hdist_raw + 1u;
+            const uint32_t hclen = hclen_raw + 4u;
+            if (hlit > 286u || hdist > 32u || hclen > 19u) {
+                return false;
+            }
+
+            std::array<uint8_t, 19> cl_lengths{};
+            for (uint32_t i = 0u; i < hclen; ++i) {
+                uint32_t bits = 0u;
+                if (!br.readBits(3u, bits)) {
+                    return false;
+                }
+                cl_lengths[kCodeLenOrder[i]] = static_cast<uint8_t>(bits);
+            }
+
+            HuffmanTable cl_table;
+            if (!cl_table.build(cl_lengths.data(), 19u, false)) {
+                return false;
+            }
+
+            const uint32_t total_codes = hlit + hdist;
+            std::array<uint8_t, 320> lengths{};
+            uint32_t idx = 0u;
+            while (idx < total_codes) {
+                uint32_t sym = 0u;
+                if (!cl_table.decode(br, sym)) {
+                    return false;
+                }
+                if (sym < 16u) {
+                    lengths[idx++] = static_cast<uint8_t>(sym);
+                } else if (sym == 16u) {
+                    if (idx == 0u) {
+                        return false;
+                    }
+                    uint32_t extra = 0u;
+                    if (!br.readBits(2u, extra)) {
+                        return false;
+                    }
+                    const uint32_t repeat = 3u + extra;
+                    if (repeat > total_codes - idx) {
+                        return false;
+                    }
+                    const uint8_t prev_len = lengths[idx - 1u];
+                    for (uint32_t r = 0u; r < repeat; ++r) {
+                        lengths[idx++] = prev_len;
+                    }
+                } else if (sym == 17u) {
+                    uint32_t extra = 0u;
+                    if (!br.readBits(3u, extra)) {
+                        return false;
+                    }
+                    const uint32_t repeat = 3u + extra;
+                    if (repeat > total_codes - idx) {
+                        return false;
+                    }
+                    for (uint32_t r = 0u; r < repeat; ++r) {
+                        lengths[idx++] = 0u;
+                    }
+                } else if (sym == 18u) {
+                    uint32_t extra = 0u;
+                    if (!br.readBits(7u, extra)) {
+                        return false;
+                    }
+                    const uint32_t repeat = 11u + extra;
+                    if (repeat > total_codes - idx) {
+                        return false;
+                    }
+                    for (uint32_t r = 0u; r < repeat; ++r) {
+                        lengths[idx++] = 0u;
+                    }
+                } else {
+                    return false;
+                }
+            }
+
+            // End-of-block symbol 256 must have a non-zero code length.
+            if (lengths[256] == 0u) {
+                return false;
+            }
+            return litlen_table.build(lengths.data(), hlit, false) &&
+                   dist_table.build(lengths.data() + hlit, hdist, true);
         }
 
     } // namespace
@@ -231,7 +517,9 @@ namespace lfs::thumbnail {
                     compression != 0u || filter != 0u || interlace > 1u) {
                     return false;
                 }
-                if (!validateFilteredScanlineArithmetic(width, height, bit_depth, color_type, interlace)) {
+                uint64_t expected_filtered = 0;
+                if (!computeFilteredScanlineBytes(width, height, bit_depth, color_type, interlace,
+                                                  expected_filtered)) {
                     return false;
                 }
 
@@ -354,6 +642,263 @@ namespace lfs::thumbnail {
             *out_stripped = std::move(stripped);
         }
         return true;
+    }
+
+    bool verifyPngIdatStream(const uint8_t* data, const size_t len) {
+        if (data == nullptr || len < kPngSignature.size() + 12u ||
+            static_cast<uint64_t>(len) > kMaxLichtPreviewBytes) {
+            return false;
+        }
+        if (std::memcmp(data, kPngSignature.data(), kPngSignature.size()) != 0) {
+            return false;
+        }
+
+        uint64_t expected_filtered_bytes = 0;
+        bool seen_ihdr = false;
+        bool seen_idat = false;
+        bool idat_ended = false;
+        bool seen_iend = false;
+        uint32_t chunk_count = 0u;
+        std::vector<IdatSpan> idat_spans;
+
+        size_t pos = kPngSignature.size();
+        while (pos < len) {
+            if (len - pos < 12u) {
+                return false;
+            }
+            ++chunk_count;
+            if (chunk_count > kMaxPngChunks) {
+                return false;
+            }
+            const uint32_t chunk_len = readU32Be(data + pos);
+            if (chunk_len > 0x7FFFFFFFu || static_cast<size_t>(chunk_len) > len - pos - 12u) {
+                return false;
+            }
+            const uint32_t tag = readU32Be(data + pos + 4u);
+            const uint8_t* body = data + pos + 8u;
+            const size_t total_chunk_bytes = 12u + static_cast<size_t>(chunk_len);
+
+            if (!seen_ihdr) {
+                if (tag != kTagIHDR || chunk_len != 13u) {
+                    return false;
+                }
+                const uint32_t width = readU32Be(body + 0);
+                const uint32_t height = readU32Be(body + 4);
+                const uint8_t bit_depth = body[8];
+                const uint8_t color_type = body[9];
+                const uint8_t compression = body[10];
+                const uint8_t filter = body[11];
+                const uint8_t interlace = body[12];
+                if (width < 1u || width > kMaxPngSide || height < 1u || height > kMaxPngSide) {
+                    return false;
+                }
+                uint64_t pixels = 0;
+                if (!checkedMul(static_cast<uint64_t>(width), static_cast<uint64_t>(height),
+                                pixels) ||
+                    pixels > kMaxPngSourcePixels) {
+                    return false;
+                }
+                if (!isValidBitDepthForColorType(color_type, bit_depth) || compression != 0u ||
+                    filter != 0u || interlace > 1u) {
+                    return false;
+                }
+                if (!computeFilteredScanlineBytes(width, height, bit_depth, color_type, interlace,
+                                                  expected_filtered_bytes)) {
+                    return false;
+                }
+                seen_ihdr = true;
+            } else if (tag == kTagIDAT) {
+                if (idat_ended || chunk_len == 0u) {
+                    return false;
+                }
+                seen_idat = true;
+                idat_spans.push_back(IdatSpan{body, static_cast<size_t>(chunk_len)});
+            } else if (tag == kTagIEND) {
+                if (chunk_len != 0u || pos + total_chunk_bytes != len) {
+                    return false;
+                }
+                seen_iend = true;
+                pos += total_chunk_bytes;
+                break;
+            } else if (seen_idat) {
+                idat_ended = true;
+            }
+
+            pos += total_chunk_bytes;
+        }
+
+        if (!seen_ihdr || !seen_idat || idat_spans.empty() || !seen_iend || pos != len ||
+            expected_filtered_bytes == 0u) {
+            return false;
+        }
+
+        IdatBitReader br(idat_spans);
+        uint8_t cmf = 0u;
+        uint8_t flg = 0u;
+        if (!br.readByteRaw(cmf) || !br.readByteRaw(flg)) {
+            return false;
+        }
+        if ((cmf & 0x0Fu) != 8u) {
+            return false;
+        }
+        const uint32_t cinfo = (cmf >> 4) & 0x0Fu;
+        if (cinfo > 7u) {
+            return false;
+        }
+        if (((static_cast<uint32_t>(cmf) << 8) | static_cast<uint32_t>(flg)) % 31u != 0u) {
+            return false;
+        }
+        if ((flg & 0x20u) != 0u) {
+            // PNG prohibits preset zlib dictionaries (FDICT).
+            return false;
+        }
+
+        const size_t window_size = size_t{1} << (cinfo + 8u);
+        const size_t window_mask = window_size - 1u;
+        std::vector<uint8_t> window(window_size, 0u);
+        size_t win_pos = 0u;
+        uint64_t total_out = 0u;
+        uint32_t adler_s1 = 1u;
+        uint32_t adler_s2 = 0u;
+
+        auto emitByte = [&](const uint8_t b) noexcept -> bool {
+            if (total_out >= expected_filtered_bytes) {
+                return false;
+            }
+            window[win_pos] = b;
+            win_pos = (win_pos + 1u) & window_mask;
+            ++total_out;
+            adler_s1 += b;
+            if (adler_s1 >= 65521u) {
+                adler_s1 -= 65521u;
+            }
+            adler_s2 += adler_s1;
+            if (adler_s2 >= 65521u) {
+                adler_s2 -= 65521u;
+            }
+            return true;
+        };
+
+        static constexpr std::array<uint16_t, 29> kLenBase = {
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27,
+            31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+        static constexpr std::array<uint8_t, 29> kLenExtra = {
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+            2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+        static constexpr std::array<uint16_t, 30> kDistBase = {
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25,
+            33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+            1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+        static constexpr std::array<uint8_t, 30> kDistExtra = {
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+            6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+        HuffmanTable litlen_table;
+        HuffmanTable dist_table;
+        uint32_t bfinal = 0u;
+        do {
+            uint32_t btype = 0u;
+            if (!br.readBits(1u, bfinal) || !br.readBits(2u, btype)) {
+                return false;
+            }
+            if (btype == 0u) {
+                br.alignToByte();
+                uint8_t hdr[4]{};
+                for (uint8_t& b : hdr) {
+                    if (!br.readByteRaw(b)) {
+                        return false;
+                    }
+                }
+                const uint16_t block_len =
+                    static_cast<uint16_t>(hdr[0] | (static_cast<uint16_t>(hdr[1]) << 8));
+                const uint16_t block_nlen =
+                    static_cast<uint16_t>(hdr[2] | (static_cast<uint16_t>(hdr[3]) << 8));
+                if (static_cast<uint16_t>(block_len ^ block_nlen) != 0xFFFFu) {
+                    return false;
+                }
+                if (static_cast<uint64_t>(block_len) > expected_filtered_bytes - total_out) {
+                    return false;
+                }
+                for (uint16_t i = 0u; i < block_len; ++i) {
+                    uint8_t raw_byte = 0u;
+                    if (!br.readByteRaw(raw_byte) || !emitByte(raw_byte)) {
+                        return false;
+                    }
+                }
+            } else if (btype == 1u || btype == 2u) {
+                const bool built = (btype == 1u)
+                                       ? buildFixedHuffmanTables(litlen_table, dist_table)
+                                       : buildDynamicHuffmanTables(br, litlen_table, dist_table);
+                if (!built) {
+                    return false;
+                }
+                for (;;) {
+                    uint32_t sym = 0u;
+                    if (!litlen_table.decode(br, sym)) {
+                        return false;
+                    }
+                    if (sym < 256u) {
+                        if (!emitByte(static_cast<uint8_t>(sym))) {
+                            return false;
+                        }
+                    } else if (sym == 256u) {
+                        break;
+                    } else if (sym <= 285u) {
+                        const uint32_t len_idx = sym - 257u;
+                        uint32_t extra_len = 0u;
+                        if (!br.readBits(kLenExtra[len_idx], extra_len)) {
+                            return false;
+                        }
+                        const uint32_t match_len =
+                            static_cast<uint32_t>(kLenBase[len_idx]) + extra_len;
+
+                        uint32_t dist_sym = 0u;
+                        if (!dist_table.decode(br, dist_sym) || dist_sym >= 30u) {
+                            return false;
+                        }
+                        uint32_t extra_dist = 0u;
+                        if (!br.readBits(kDistExtra[dist_sym], extra_dist)) {
+                            return false;
+                        }
+                        const uint32_t dist =
+                            static_cast<uint32_t>(kDistBase[dist_sym]) + extra_dist;
+                        if (dist == 0u || static_cast<uint64_t>(dist) > total_out ||
+                            static_cast<size_t>(dist) > window_size) {
+                            return false;
+                        }
+                        if (static_cast<uint64_t>(match_len) > expected_filtered_bytes - total_out) {
+                            return false;
+                        }
+                        for (uint32_t i = 0u; i < match_len; ++i) {
+                            const uint8_t b =
+                                window[(win_pos - static_cast<size_t>(dist)) & window_mask];
+                            if (!emitByte(b)) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        } while (bfinal == 0u);
+
+        if (total_out != expected_filtered_bytes) {
+            return false;
+        }
+
+        br.alignToByte();
+        uint8_t adler_bytes[4]{};
+        for (uint8_t& b : adler_bytes) {
+            if (!br.readByteRaw(b)) {
+                return false;
+            }
+        }
+        const uint32_t stored_adler = readU32Be(adler_bytes);
+        const uint32_t actual_adler = (adler_s2 << 16) | adler_s1;
+        return stored_adler == actual_adler;
     }
 
 } // namespace lfs::thumbnail

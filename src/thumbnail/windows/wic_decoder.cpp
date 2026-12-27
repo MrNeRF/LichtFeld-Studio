@@ -94,6 +94,13 @@ namespace lfs::thumbnail {
             if (!checkWicWorkingSetBudget(info, stripped.size(), dst_w, dst_h)) {
                 return E_OUTOFMEMORY;
             }
+            // Windows WIC's built-in PNG decoder tolerates corrupt/truncated DEFLATE
+            // streams inside IDAT and returns S_OK with partial/zeroed pixels.
+            // Strictly verify the RFC-1950/1951 zlib stream and exact scanline count
+            // before invoking WIC.
+            if (!verifyPngIdatStream(stripped.data(), stripped.size())) {
+                return E_FAIL;
+            }
 
             // Declare ScopedComInit first so every WIC ComPtr is released before CoUninitialize().
             ScopedComInit com_init;

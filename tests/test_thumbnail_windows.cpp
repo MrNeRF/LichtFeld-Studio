@@ -1386,7 +1386,8 @@ namespace {
         ScopedProviderDll dll;
         LOAD_PROVIDER_DLL_OR_SKIP(dll);
 
-        auto expect_failure = [&](const std::vector<uint8_t>& bytes) {
+        auto expect_failure = [&](const char* case_name, const std::vector<uint8_t>& bytes) {
+            SCOPED_TRACE(case_name);
             ComPtr<IThumbnailProvider> provider = dll.createProvider();
             ASSERT_TRUE(provider);
             ComPtr<IInitializeWithStream> init_iface;
@@ -1395,32 +1396,36 @@ namespace {
             ASSERT_TRUE(stream);
             ASSERT_HRESULT_SUCCEEDED(init_iface->Initialize(stream.get(), STGM_READ));
 
-            HBITMAP hbmp = reinterpret_cast<HBITMAP>(static_cast<uintptr_t>(1));
+            const auto sentinel = reinterpret_cast<HBITMAP>(static_cast<uintptr_t>(1));
+            HBITMAP hbmp = sentinel;
             WTS_ALPHATYPE alpha = WTSAT_RGB;
             const HRESULT hr = provider->GetThumbnail(256, &hbmp, &alpha);
             EXPECT_TRUE(FAILED(hr));
             EXPECT_EQ(hbmp, nullptr);
             EXPECT_EQ(alpha, WTSAT_UNKNOWN);
+            if (hbmp != nullptr && hbmp != sentinel) {
+                ::DeleteObject(hbmp);
+            }
         };
 
         const std::vector<uint8_t> valid_rgba(4 * 4 * 4, 255);
         const std::vector<uint8_t> valid_png = makeStoredRgbaPng(4, 4, valid_rgba);
 
         // 1. Truncated / empty stream
-        expect_failure({});
-        expect_failure({0x89, 'L', 'F', 'S', '\r', '\n', 0x1A, '\n'});
+        expect_failure("empty", {});
+        expect_failure("magic_only", {0x89, 'L', 'F', 'S', '\r', '\n', 0x1A, '\n'});
 
         // 2. Corrupted superblock CRC
         {
             std::vector<uint8_t> bad_sb = makeLichtContainer(&valid_png, 1);
             bad_sb[100] ^= 0xFFu;
-            expect_failure(bad_sb);
+            expect_failure("corrupt_superblock_crc", bad_sb);
         }
 
         // 3. Valid newest head with NO preview (must not fall back to older head 0)
         {
             const std::vector<uint8_t> no_preview = makeLichtContainer(&valid_png, 1, nullptr, 2);
-            expect_failure(no_preview);
+            expect_failure("newest_head_no_preview", no_preview);
         }
 
         // 4. Corrupted PNG IDAT CRC in selected newest head (must fail, not fall back)
@@ -1429,14 +1434,14 @@ namespace {
             // Flip a byte inside IDAT payload (just before IEND + IDAT CRC).
             bad_crc_png[bad_crc_png.size() - 20] ^= 0xFFu;
             const std::vector<uint8_t> licht = makeLichtContainer(&valid_png, 1, &bad_crc_png, 2);
-            expect_failure(licht);
+            expect_failure("corrupt_idat_crc", licht);
         }
 
         // 5. Non-PNG payload (BMP header) in preview slot — proves no WIC codec sniffing
         {
             const std::vector<uint8_t> fake_bmp = {'B', 'M', 0x36, 0x00, 0x00, 0x00, 0x00, 0x00};
             const std::vector<uint8_t> licht = makeLichtContainer(&fake_bmp, 1);
-            expect_failure(licht);
+            expect_failure("non_png_bmp", licht);
         }
 
         // 6. Valid PNG chunk CRCs but corrupt DEFLATE stream — proves no zero-decode passthrough
@@ -1454,7 +1459,7 @@ namespace {
             appendPngChunk(bad_deflate, "IDAT", {0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF});
             appendPngChunk(bad_deflate, "IEND", {});
             const std::vector<uint8_t> licht = makeLichtContainer(&bad_deflate, 1);
-            expect_failure(licht);
+            expect_failure("corrupt_deflate_stream", licht);
         }
     }
 
