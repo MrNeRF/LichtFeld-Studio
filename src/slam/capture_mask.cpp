@@ -10,9 +10,11 @@
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
+#include <core/tensor_spatial_ops.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <charconv>
 #include <cmath>
@@ -142,35 +144,29 @@ namespace lfs::slam {
 
         void applyAutomaticMask(uint8_t* dst, const int width, const int height, const AutomaticBracket& bracket) {
             constexpr int side = CaptureMaskSpec::kAutomaticSide;
-            std::vector<uint8_t> keep(static_cast<size_t>(width));
-            int cached_y0 = -1, cached_y1 = -1;
-            bool any_masked = false;
-            for (int y = 0; y < height; ++y) {
-                const int sy0 = static_cast<int>(int64_t(y) * side / height);
-                const int sy1 = std::min(side, std::max(sy0 + 1, static_cast<int>((int64_t(y + 1) * side + height - 1) / height)));
-                if (sy0 != cached_y0 || sy1 != cached_y1) {
-                    cached_y0 = sy0;
-                    cached_y1 = sy1;
-                    any_masked = false;
-                    for (int x = 0; x < width; ++x) {
-                        const int sx0 = static_cast<int>(int64_t(x) * side / width);
-                        const int sx1 = std::min(side, std::max(sx0 + 1, static_cast<int>((int64_t(x + 1) * side + width - 1) / width)));
-                        bool masked = false;
-                        for (int sy = sy0; sy < sy1 && !masked; ++sy)
-                            for (int sx = sx0; sx < sx1; ++sx)
-                                if (automaticMasked(bracket, sx, sy)) {
-                                    masked = true;
-                                    break;
-                                }
-                        keep[size_t(x)] = masked ? 0 : 255;
-                        any_masked |= masked;
+            static_assert(side % 64 == 0);
+            // Invert the footprint test. A run of set cells [a,b) overlaps
+            // exactly [floor(a*w/side),ceil(b*w/side)) destination columns.
+            std::array<int, side + 1> left{}, right{};
+            for (int x = 0; x <= side; ++x) {
+                left[x] = int(int64_t(x) * width / side);
+                right[x] = int((int64_t(x) * width + side - 1) / side);
+            }
+            for (int y = 0; y < side; ++y) {
+                const int top = int(int64_t(y) * height / side);
+                const int bottom = int((int64_t(y + 1) * height + side - 1) / side);
+                for (int x = 0; x < side; x += 64) {
+                    const size_t word = size_t(y * side + x) / 64;
+                    uint64_t bits = bracket[0][word] | bracket[1][word];
+                    while (bits) {
+                        const int start = std::countr_zero(bits);
+                        const int stop = start + std::countr_one(bits >> start);
+                        const int begin = left[x + start], end = right[x + stop];
+                        for (int row = top; row < bottom; ++row)
+                            std::memset(dst + size_t(row) * width + begin, 0, size_t(end - begin));
+                        bits = stop == 64 ? 0 : bits & (~uint64_t{0} << stop);
                     }
                 }
-                if (!any_masked)
-                    continue;
-                uint8_t* row = dst + size_t(y) * size_t(width);
-                for (int x = 0; x < width; ++x)
-                    row[x] &= keep[size_t(x)];
             }
         }
 
@@ -314,6 +310,7 @@ namespace lfs::slam {
         if (!mask)
             return false;
         ensureLensCount(lens + 1);
+        native_cache_.entries = {};
         external_static_lens_valid_mask[lens] = std::move(*mask);
         extra_external_static_lens_masks[lens].clear();
         return true;
@@ -329,6 +326,7 @@ namespace lfs::slam {
         auto mask = loadExternalBinaryMaskU8(image_path);
         if (!mask)
             return false;
+        native_cache_.entries = {};
         extra_external_static_lens_masks[lens].push_back(std::move(*mask));
         return true;
     }
@@ -419,6 +417,19 @@ namespace lfs::slam {
             return {};
         auto out = core::Tensor::empty_unpinned({size_t(height), size_t(width)}, core::DataType::UInt8);
         std::memset(out.ptr<uint8_t>(), 255, out.numel());
+        // Small previews can gather directly from the packed words. Native
+        // compositions scatter runs instead to avoid scanning full-size rows.
+        if constexpr (std::endian::native == std::endian::little) {
+            if (width <= kAutomaticSide && height <= kAutomaticSide) {
+                const auto bits = [](const uint64_t* words) {
+                    return core::Tensor::from_blob(const_cast<uint64_t*>(words), {kAutomaticWords * sizeof(uint64_t)},
+                                                   core::Device::CPU, core::DataType::UInt8);
+                };
+                core::apply_packed_bitmask_footprint_u8_(
+                    out, bits(bracket[0]), bracket[0] == bracket[1] ? core::Tensor{} : bits(bracket[1]), kAutomaticSide);
+                return out;
+            }
+        }
         applyAutomaticMask(out.ptr<uint8_t>(), width, height, bracket);
         return out;
     }
@@ -687,6 +698,21 @@ namespace lfs::slam {
         return out;
     }
 
+    struct CaptureMaskSpec::NativeEntry {
+        struct Key {
+            size_t source_lens;
+            int width, height;
+            AutomaticBracket automatic;
+            const FrameMask* frame;
+            const core::Tensor* clip;
+            const core::Tensor* clip_unmask;
+            bool operator==(const Key&) const = default;
+        };
+        Key key;
+        core::Tensor base, composed;
+        std::vector<uint64_t> editable_bits;
+    };
+
     core::Tensor CaptureMaskSpec::composeNativeValidMask(
         const size_t lens,
         const uint64_t source_frame_index,
@@ -708,22 +734,63 @@ namespace lfs::slam {
         const bool has_static = !(has_frame_tensor && frame->replaces_static) &&
                                 src_lens < static_lens_valid_mask.size() &&
                                 isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
-        const bool in_path_range = src_lens < frame_mask_paths.size();
-        const auto fit_path = in_path_range ? frame_mask_paths[src_lens].find(source_frame_index)
-                                            : frame_mask_paths[0].end();
-        bool has_frame_path = false;
-        if (in_path_range && fit_path != frame_mask_paths[src_lens].end() && !fit_path->second.empty()) {
+        const std::filesystem::path* frame_path = nullptr;
+        if (src_lens < frame_mask_paths.size()) {
+            const auto& paths = frame_mask_paths[src_lens];
+            const auto it = paths.find(source_frame_index);
             std::error_code ec;
-            has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
+            if (it != paths.end() && !it->second.empty() && core::native_fs::is_regular_file(it->second, ec))
+                frame_path = &it->second;
         }
 
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
         const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
-        if (!has_ext_static && !has_static && !has_frame_tensor && !has_frame_path && !clip && !automatic[0])
+        if (!has_ext_static && !has_static && !has_frame_tensor && !frame_path && !clip && !automatic[0])
             return base_native_mask;
 
-        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
-                                       core::Device::CPU, core::DataType::UInt8);
+        const auto* clip_unmask = clipUnmaskMask(lens, source_frame_index);
+        const core::Tensor* static_unmask =
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+        const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
+        const core::Tensor* frame_unmask =
+            (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
+
+        // Within a frozen revision, bracket and override addresses identify
+        // their exact entries. Editable automatic-only specs need a content
+        // check because their packed words can change in place.
+        const bool automatic_only = automatic[0] && !has_ext_static && !has_static && !frame &&
+                                    !clip && !active_unmask;
+        const bool cacheable = lens < kMaxMaskLenses && !frame_path && (frozen_ || automatic_only);
+        const NativeEntry::Key key{src_lens, native_w, native_h, frozen_ ? automatic : AutomaticBracket{},
+                                   frame, clip, clip_unmask};
+        const bool has_base = isValidCpuMaskU8(base_native_mask);
+        std::shared_ptr<const NativeEntry> previous;
+        bool same_base = false;
+        if (cacheable) {
+            {
+                const std::lock_guard lock(native_cache_.mutex);
+                previous = native_cache_.entries[lens];
+            }
+            // The caller owns the aperture and can edit it independently of the snapshot.
+            same_base = previous && previous->base.is_valid() == has_base &&
+                        (!has_base || (previous->base.shape() == base_native_mask.shape() &&
+                                       std::memcmp(previous->base.data_ptr(), base_native_mask.data_ptr(),
+                                                   base_native_mask.bytes()) == 0));
+            if (same_base && previous->key == key) {
+                if (frozen_)
+                    return previous->composed;
+                size_t word = 0;
+                while (word < kAutomaticWords &&
+                       previous->editable_bits[word] == (automatic[0][word] | automatic[1][word]))
+                    ++word;
+                if (word == kAutomaticWords)
+                    return previous->composed;
+            }
+        }
+
+        auto out = core::Tensor::empty_unpinned({size_t(native_h), size_t(native_w)}, core::DataType::UInt8);
         uint8_t* dst = out.ptr<uint8_t>();
         const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
         if (isValidCpuMaskU8(base_native_mask) &&
@@ -754,14 +821,6 @@ namespace lfs::slam {
             }
         }
 
-        const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
-        const core::Tensor* static_unmask =
-            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
-                ? &static_lens_unmask_mask[src_lens]
-                : nullptr;
-        const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
-        const core::Tensor* frame_unmask =
-            (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
         std::vector<uint8_t> floor_mask;
         if (active_unmask || frame_unmask) {
             floor_mask.resize(total);
@@ -782,9 +841,9 @@ namespace lfs::slam {
                                 static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
 
         bool applied_frame_path = false;
-        if (has_frame_path) {
+        if (frame_path) {
             try {
-                auto [raw, mw, mh, mc] = core::load_image(fit_path->second);
+                auto [raw, mw, mh, mc] = core::load_image(*frame_path);
                 const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
                 if (raw && mw > 0 && mh > 0 && mc >= 1) {
                     std::vector<uint8_t> gray(static_cast<size_t>(mw) * static_cast<size_t>(mh));
@@ -812,6 +871,27 @@ namespace lfs::slam {
             const auto& m = frame->valid;
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (cacheable) {
+            auto entry = std::make_shared<NativeEntry>();
+            entry->key = key;
+            if (same_base)
+                entry->base = previous->base;
+            else if (has_base) {
+                entry->base = core::Tensor::empty_unpinned(base_native_mask.shape(), core::DataType::UInt8);
+                std::memcpy(entry->base.data_ptr(), base_native_mask.data_ptr(), base_native_mask.bytes());
+            }
+            if (!frozen_) {
+                entry->editable_bits.resize(kAutomaticWords);
+                for (size_t i = 0; i < kAutomaticWords; ++i)
+                    entry->editable_bits[i] = automatic[0][i] | automatic[1][i];
+            }
+            if (previous && previous->composed.shape() == out.shape() &&
+                std::memcmp(previous->composed.data_ptr(), dst, total) == 0)
+                out = previous->composed;
+            entry->composed = out;
+            const std::lock_guard lock(native_cache_.mutex);
+            native_cache_.entries[lens] = std::move(entry);
         }
         return out;
     }
@@ -843,9 +923,7 @@ namespace lfs::slam {
     core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask) {
         if (!mask.is_valid())
             return {};
-        core::Tensor cpu = mask.device() == core::Device::CPU ? mask : mask.cpu();
-        if (cpu.dtype() != core::DataType::UInt8)
-            cpu = cpu.to(core::DataType::UInt8);
+        core::Tensor cpu = mask.as_device(core::Device::CPU).as_dtype(core::DataType::UInt8);
         if (cpu.ndim() == 3 && cpu.shape()[2] == 1)
             cpu = cpu.squeeze(2);
         else if (cpu.ndim() == 3 && cpu.shape()[0] == 1)
@@ -868,7 +946,7 @@ namespace lfs::slam {
         bool downsampleRgbToGray(const core::Tensor& rgb, int dst_w, int dst_h, std::vector<uint8_t>& out) {
             if (!rgb.is_valid() || dst_w <= 4 || dst_h <= 4)
                 return false;
-            core::Tensor cpu = rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
+            core::Tensor cpu = rgb.as_device(core::Device::CPU);
             if (cpu.dtype() != core::DataType::UInt8 || cpu.ndim() < 2)
                 return false;
             cpu = cpu.contiguous();

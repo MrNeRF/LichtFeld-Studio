@@ -72,21 +72,30 @@ namespace lfs::core::tensor_ops {
     // DOT PRODUCT
     // ============================================================================
 
+    __device__ __forceinline__ bool is_aligned16(const void* p) {
+        return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+    }
+
     __global__ void dot_stage1(const float* __restrict__ a, const float* __restrict__ b,
                                float* __restrict__ partials, size_t n) {
         const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
         const size_t stride = blockDim.x * gridDim.x;
         float sum = 0.0f;
 
-        for (size_t i = tid * 4; i < n; i += stride * 4) {
-            if (i + 3 < n) {
-                float4 aa = reinterpret_cast<const float4*>(a)[i / 4];
-                float4 bb = reinterpret_cast<const float4*>(b)[i / 4];
-                sum += aa.x * bb.x + aa.y * bb.y + aa.z * bb.z + aa.w * bb.w;
-            } else {
-                for (size_t j = i; j < n; ++j)
-                    sum += a[j] * b[j];
+        if (is_aligned16(a) && is_aligned16(b)) {
+            for (size_t i = tid * 4; i < n; i += stride * 4) {
+                if (i + 3 < n) {
+                    float4 aa = reinterpret_cast<const float4*>(a)[i / 4];
+                    float4 bb = reinterpret_cast<const float4*>(b)[i / 4];
+                    sum += aa.x * bb.x + aa.y * bb.y + aa.z * bb.z + aa.w * bb.w;
+                } else {
+                    for (size_t j = i; j < n; ++j)
+                        sum += a[j] * b[j];
+                }
             }
+        } else {
+            for (size_t i = tid; i < n; i += stride)
+                sum += a[i] * b[i];
         }
 
         sum = warp_ops::block_reduce_sum(sum);
@@ -97,15 +106,20 @@ namespace lfs::core::tensor_ops {
     __global__ void dot_small(const float* __restrict__ a, const float* __restrict__ b,
                               float* __restrict__ result, int n) {
         float sum = 0.0f;
-        for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
-            if (i + 3 < n) {
-                float4 aa = reinterpret_cast<const float4*>(a)[i / 4];
-                float4 bb = reinterpret_cast<const float4*>(b)[i / 4];
-                sum += aa.x * bb.x + aa.y * bb.y + aa.z * bb.z + aa.w * bb.w;
-            } else {
-                for (int j = i; j < n && j < i + 4; ++j)
-                    sum += a[j] * b[j];
+        if (is_aligned16(a) && is_aligned16(b)) {
+            for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
+                if (i + 3 < n) {
+                    float4 aa = reinterpret_cast<const float4*>(a)[i / 4];
+                    float4 bb = reinterpret_cast<const float4*>(b)[i / 4];
+                    sum += aa.x * bb.x + aa.y * bb.y + aa.z * bb.z + aa.w * bb.w;
+                } else {
+                    for (int j = i; j < n && j < i + 4; ++j)
+                        sum += a[j] * b[j];
+                }
             }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x)
+                sum += a[i] * b[i];
         }
         sum = warp_ops::block_reduce_sum(sum);
         if (threadIdx.x == 0)
@@ -143,14 +157,19 @@ namespace lfs::core::tensor_ops {
         const size_t stride = blockDim.x * gridDim.x;
         float sum = 0.0f;
 
-        for (size_t i = tid * 4; i < n; i += stride * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                sum += op(v.x) + op(v.y) + op(v.z) + op(v.w);
-            } else {
-                for (size_t j = i; j < n; ++j)
-                    sum += op(data[j]);
+        if (is_aligned16(data)) {
+            for (size_t i = tid * 4; i < n; i += stride * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    sum += op(v.x) + op(v.y) + op(v.z) + op(v.w);
+                } else {
+                    for (size_t j = i; j < n; ++j)
+                        sum += op(data[j]);
+                }
             }
+        } else {
+            for (size_t i = tid; i < n; i += stride)
+                sum += op(data[i]);
         }
 
         sum = warp_ops::block_reduce_sum(sum);
@@ -161,14 +180,19 @@ namespace lfs::core::tensor_ops {
     template <typename Op>
     __global__ void unary_small(const float* __restrict__ data, float* __restrict__ result, int n, Op op) {
         float sum = 0.0f;
-        for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                sum += op(v.x) + op(v.y) + op(v.z) + op(v.w);
-            } else {
-                for (int j = i; j < n && j < i + 4; ++j)
-                    sum += op(data[j]);
+        if (is_aligned16(data)) {
+            for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    sum += op(v.x) + op(v.y) + op(v.z) + op(v.w);
+                } else {
+                    for (int j = i; j < n && j < i + 4; ++j)
+                        sum += op(data[j]);
+                }
             }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x)
+                sum += op(data[i]);
         }
         sum = warp_ops::block_reduce_sum(sum);
         if (threadIdx.x == 0)
@@ -262,14 +286,19 @@ namespace lfs::core::tensor_ops {
         const size_t stride = blockDim.x * gridDim.x;
         float val = init;
 
-        for (size_t i = tid * 4; i < n; i += stride * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                val = op(val, op(op(v.x, v.y), op(v.z, v.w)));
-            } else {
-                for (size_t j = i; j < n; ++j)
-                    val = op(val, data[j]);
+        if (is_aligned16(data)) {
+            for (size_t i = tid * 4; i < n; i += stride * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    val = op(val, op(op(v.x, v.y), op(v.z, v.w)));
+                } else {
+                    for (size_t j = i; j < n; ++j)
+                        val = op(val, data[j]);
+                }
             }
+        } else {
+            for (size_t i = tid; i < n; i += stride)
+                val = op(val, data[i]);
         }
 
         if (init == -FLT_MAX)
@@ -285,14 +314,19 @@ namespace lfs::core::tensor_ops {
     __global__ void minmax_small(const float* __restrict__ data, float* __restrict__ result,
                                  int n, float init, Op op) {
         float val = init;
-        for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                val = op(val, op(op(v.x, v.y), op(v.z, v.w)));
-            } else {
-                for (int j = i; j < n && j < i + 4; ++j)
-                    val = op(val, data[j]);
+        if (is_aligned16(data)) {
+            for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    val = op(val, op(op(v.x, v.y), op(v.z, v.w)));
+                } else {
+                    for (int j = i; j < n && j < i + 4; ++j)
+                        val = op(val, data[j]);
+                }
             }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x)
+                val = op(val, data[i]);
         }
 
         if (init == -FLT_MAX)
@@ -359,34 +393,44 @@ namespace lfs::core::tensor_ops {
     __global__ void count_nonzero_float_small(const float* __restrict__ data,
                                               size_t* __restrict__ result, size_t n) {
         Count count = 0;
-        for (size_t i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                count += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
-            } else {
-                for (size_t j = i; j < n; ++j)
-                    count += (data[j] != 0.0f);
+        if (is_aligned16(data)) {
+            for (size_t i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    count += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
+                } else {
+                    for (size_t j = i; j < n; ++j)
+                        count += (data[j] != 0.0f);
+                }
             }
+        } else {
+            for (size_t i = threadIdx.x; i < n; i += blockDim.x)
+                count += (data[i] != 0.0f);
         }
         count = warp_ops::block_reduce_sum(count);
         if (threadIdx.x == 0)
             *result = static_cast<size_t>(count);
     }
 
-    // Stage1: SM-capped grid-stride, float4, write per-block partial count.
+    // Stage1: SM-capped grid-stride, float4 when aligned, write per-block partial count.
     __global__ void count_nonzero_float_stage1(const float* __restrict__ data,
                                                Count* __restrict__ partials, size_t n) {
         const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
         Count count = 0;
-        for (size_t i = tid * 4; i < n; i += stride * 4) {
-            if (i + 3 < n) {
-                float4 v = reinterpret_cast<const float4*>(data)[i / 4];
-                count += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
-            } else {
-                for (size_t j = i; j < n; ++j)
-                    count += (data[j] != 0.0f);
+        if (is_aligned16(data)) {
+            for (size_t i = tid * 4; i < n; i += stride * 4) {
+                if (i + 3 < n) {
+                    float4 v = reinterpret_cast<const float4*>(data)[i / 4];
+                    count += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
+                } else {
+                    for (size_t j = i; j < n; ++j)
+                        count += (data[j] != 0.0f);
+                }
             }
+        } else {
+            for (size_t i = tid; i < n; i += stride)
+                count += (data[i] != 0.0f);
         }
         count = warp_ops::block_reduce_sum(count);
         if (threadIdx.x == 0)

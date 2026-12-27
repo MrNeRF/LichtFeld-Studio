@@ -1737,7 +1737,7 @@ namespace lfs::slam::engine {
             }
         } else if (ref_kf_id != 0) {
             std::shared_ptr<Keyframe> ref_kf;
-            std::unordered_map<uint32_t, uint32_t> lm_to_ref_obs;
+            std::unordered_map<uint32_t, Eigen::Vector2d> lm_to_ref_pixel;
             std::unordered_map<uint32_t, float> lm_depth;
             {
                 std::lock_guard lock(map_.mutex);
@@ -1747,11 +1747,11 @@ namespace lfs::slam::engine {
                     for (size_t i = 0; i < ref_kf->landmark_ids.size(); ++i) {
                         const uint32_t lm_id = ref_kf->landmark_ids[i];
                         if (lm_id != 0)
-                            lm_to_ref_obs.emplace(lm_id, uint32_t(i));
+                            lm_to_ref_pixel.emplace(lm_id, ref_kf->observations[i].pixel);
                     }
                     for (size_t i = 0; i < frame.landmark_ids.size(); ++i) {
                         const uint32_t lm_id = frame.landmark_ids[i];
-                        if (lm_id != 0 && lm_to_ref_obs.contains(lm_id)) {
+                        if (lm_id != 0 && lm_to_ref_pixel.contains(lm_id)) {
                             if (auto lm = map_.getLandmark(lm_id)) {
                                 lm_depth[lm_id] = float((frame.pose_cw * lm->position).norm());
                             }
@@ -1764,13 +1764,13 @@ namespace lfs::slam::engine {
                     const uint32_t lm_id = frame.landmark_ids[i];
                     if (lm_id == 0)
                         continue;
-                    const auto it = lm_to_ref_obs.find(lm_id);
-                    if (it == lm_to_ref_obs.end())
+                    const auto it = lm_to_ref_pixel.find(lm_id);
+                    if (it == lm_to_ref_pixel.end())
                         continue;
-                    const auto& o1 = ref_kf->observations[it->second];
+                    const auto& pixel = it->second;
                     const auto& o2 = frame.observations[i];
                     const float d = lm_depth.contains(lm_id) ? lm_depth[lm_id] : 0.0f;
-                    snap.pairs.push_back({float(o1.pixel.x()), float(o1.pixel.y()),
+                    snap.pairs.push_back({float(pixel.x()), float(pixel.y()),
                                           float(o2.pixel.x()), float(o2.pixel.y()),
                                           o2.sensor, true, d});
                 }
@@ -2012,6 +2012,7 @@ namespace lfs::slam::engine {
             last_kf_time_ = kf2->timestamp;
             last_tracked_ref_kf_ = kf2->id;
             frames_since_kf_ = 0;
+            kf_post_sift_inliers_ = 0;
             consecutive_lost_frames_ = 0;
             const double init_span = double(std::max(1, init.frames_spanned));
             const double raw_init_dt = kf2->timestamp - kf1->timestamp;
@@ -2024,6 +2025,7 @@ namespace lfs::slam::engine {
                 velocity_twist_ = init_twist;
                 last_velocity_dt_ = std::clamp(init_dt / init_span, 1e-3, 1.0);
                 velocity_epoch_ = init_warp_epoch;
+                velocity_ba_epoch_ = 0;
             }
             prev_frame_ = frame;
             has_prev_frame_ = true;
@@ -2046,27 +2048,58 @@ namespace lfs::slam::engine {
             return metrics;
         }
 
+        // When K+1 takes the SIFT path, drain the tail of local BA after extraction.
+        // KLT handles concurrent BA through its seed and commit epochs.
+        if (camera_.isRig() && !config_.deterministic_ordered_mapping && !config_.allow_load_shedding &&
+            status_ == TrackingStatus::Tracking && has_prev_frame_ && frames_since_kf_ == 0) {
+            std::stop_callback wake_on_stop(stop_, [&] {
+                std::lock_guard lock(map_queue_mutex_);
+                map_queue_cv_.notify_all();
+            });
+            {
+                std::unique_lock lock(map_queue_mutex_);
+                map_queue_cv_.wait(lock, [&] {
+                    return mapper_stop_ || stop_.stop_requested() ||
+                           worker_failed_.load(std::memory_order_acquire) ||
+                           (!mapper_pause_req_ && map_queue_.empty() && !mapper_busy_);
+                });
+            }
+            rethrowWorkerErrorIfAny();
+        }
+
         // Compute predicted pose & optional qualified IMU rotation prior.
         SE3 predicted_pose;
         std::optional<RotationPrior> rot_prior;
         uint64_t start_warp_epoch = 0;
+        uint64_t start_ba_epoch = 0;
         CachedGpsAnchor gps_anchor;
         CachedGimbalAnchor gimbal_anchor;
         LiveViState live_vi;
         {
             std::lock_guard lock(map_.mutex);
             start_warp_epoch = map_.warp_epoch;
+            start_ba_epoch = map_.local_ba_epoch;
             gps_anchor = live_gps_anchor_;
             gimbal_anchor = live_gimbal_anchor_;
             live_vi = live_vi_state_;
             if (status_ == TrackingStatus::Tracking && has_prev_frame_) {
+                if (frames_since_kf_ == 0 && prev_frame_.ref_keyframe_id == last_kf_id_) {
+                    if (const auto lkf = map_.getKeyframe(last_kf_id_);
+                        lkf && lkf->landmark_ids.size() == prev_frame_.landmark_ids.size()) {
+                        prev_frame_.pose_cw = lkf->pose_cw;
+                        prev_frame_.landmark_ids = lkf->landmark_ids;
+                    }
+                }
                 if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == prev_frame_.frame_id) {
                     prev_frame_.pose_cw = map_.resolvePose(map_.trajectory.back());
                 }
-                if (start_warp_epoch != velocity_epoch_) {
+                if (start_warp_epoch != velocity_epoch_ || start_ba_epoch != velocity_ba_epoch_) {
+                    const bool warp_changed = (start_warp_epoch != velocity_epoch_);
                     has_velocity_ = false;
-                    recent_steps_.clear();
-                    last_confirmed_.reset();
+                    if (warp_changed) {
+                        recent_steps_.clear();
+                        last_confirmed_.reset();
+                    }
                     const size_t tn = map_.trajectory.size();
                     if (tn >= 2) {
                         const auto& rec_curr = map_.trajectory[tn - 1];
@@ -2089,12 +2122,16 @@ namespace lfs::slam::engine {
                         }
                     }
                     velocity_epoch_ = start_warp_epoch;
+                    velocity_ba_epoch_ = start_ba_epoch;
                 }
-            } else if (start_warp_epoch != velocity_epoch_) {
-                has_velocity_ = false;
-                recent_steps_.clear();
-                last_confirmed_.reset();
+            } else if (start_warp_epoch != velocity_epoch_ || start_ba_epoch != velocity_ba_epoch_) {
+                if (start_warp_epoch != velocity_epoch_) {
+                    has_velocity_ = false;
+                    recent_steps_.clear();
+                    last_confirmed_.reset();
+                }
                 velocity_epoch_ = start_warp_epoch;
+                velocity_ba_epoch_ = start_ba_epoch;
             }
         }
         auto integrate_with_live_vi = [&](const FrameMotion& prev_m, const FrameMotion& curr_m,
@@ -2199,6 +2236,8 @@ namespace lfs::slam::engine {
         bool ok = false;
         bool gps_reseeded = false;
         const uint32_t prior_coasted_frames = coasted_frames_;
+        bool recovering = reloc_probation_ != 0 || prior_coasted_frames != 0 ||
+                          status_ != TrackingStatus::Tracking;
         if (status_ == TrackingStatus::Tracking) {
             const auto t0 = Clock::now();
             ok = trackFromPrevious(frame, predicted_pose, rot_prior, metrics, pos_prior);
@@ -2212,6 +2251,7 @@ namespace lfs::slam::engine {
                     if (lm_id != 0)
                         ++prev_inliers;
                 if (ok && prev_inliers >= 80 && metrics.inliers < 35) {
+                    recovering = true;
                     FrameData gpu_frame = frame;
                     std::fill(gpu_frame.landmark_ids.begin(), gpu_frame.landmark_ids.end(), 0);
                     TrackingMetrics gpu_metrics = metrics;
@@ -2226,6 +2266,7 @@ namespace lfs::slam::engine {
                 }
             }
             if (!ok) {
+                recovering = true;
                 ok = trackFromPreviousGpu(frame, rot_prior, metrics, pos_prior);
                 if (!ok) {
                     ok = trackFromReferenceGpu(frame, rot_prior, metrics, pos_prior);
@@ -2540,6 +2581,7 @@ namespace lfs::slam::engine {
                     has_prev_frame_ = false;
                     has_velocity_ = false;
                     velocity_epoch_ = 0;
+                    velocity_ba_epoch_ = 0;
                     last_kf_id_ = 0;
                     frames_since_kf_ = 0;
                     consecutive_lost_frames_ = 0;
@@ -2737,6 +2779,7 @@ namespace lfs::slam::engine {
                         last_kf_time_ = frame.timestamp;
                         last_tracked_ref_kf_ = new_kf2_id;
                         frames_since_kf_ = 0;
+                        kf_post_sift_inliers_ = 0;
                         consecutive_lost_frames_ = 0;
                         has_velocity_ = false;
                         recent_steps_.clear();
@@ -2950,7 +2993,10 @@ namespace lfs::slam::engine {
             }
 
             ++frames_since_kf_;
-            if (shouldInsertKeyframe(frame, metrics.inliers) && insertKeyframe(frame, start_warp_epoch)) {
+            const bool stable_tracking = !recovering && !metrics.relocalized && !gps_reseeded &&
+                                         metrics.inliers >= 90 && last_kf_clip_id_ == frame.clip_id;
+            if (shouldInsertKeyframe(frame, metrics.inliers) &&
+                insertKeyframe(frame, start_warp_epoch, stable_tracking)) {
                 metrics.inserted_keyframe = true;
                 if (!early_mono_calibrated_ && !camera_.isRig() && camera_.monoCameraCount() == 1) {
                     const bool auto_est = camera_.monoCalibration().isAutoEstimated();
@@ -3005,6 +3051,7 @@ namespace lfs::slam::engine {
                                 frame.landmark_ids = lkf->landmark_ids;
                             }
                             velocity_epoch_ = map_.warp_epoch;
+                            velocity_ba_epoch_ = map_.local_ba_epoch;
                             has_velocity_ = false;
                             recent_steps_.clear();
                             last_confirmed_.reset();
@@ -3028,6 +3075,7 @@ namespace lfs::slam::engine {
                                 frame.landmark_ids = lkf->landmark_ids;
                             }
                             velocity_epoch_ = map_.warp_epoch;
+                            velocity_ba_epoch_ = map_.local_ba_epoch;
                             has_velocity_ = false;
                             recent_steps_.clear();
                             last_confirmed_.reset();
@@ -3097,7 +3145,7 @@ namespace lfs::slam::engine {
     } // namespace
 
     bool SlamEngine::hasKltTrackingSupport(const uint32_t clip_id, const uint8_t mono_camera_index) const {
-        if (camera_.isRig() || status_ != TrackingStatus::Tracking || !has_prev_frame_ ||
+        if (camera_.isMultiCameraRig() || status_ != TrackingStatus::Tracking || !has_prev_frame_ ||
             last_kf_id_ == 0 || reloc_probation_ > 0 || coasted_frames_ > 0 ||
             prev_frame_.clip_id != clip_id || prev_frame_.mono_camera_index != mono_camera_index ||
             prev_frame_.observations.size() != prev_frame_.landmark_ids.size()) {
@@ -3115,7 +3163,7 @@ namespace lfs::slam::engine {
     }
 
     bool SlamEngine::canUseKltNonKeyframe(const uint32_t clip_id, const uint8_t mono_camera_index) const {
-        return frames_since_kf_ > 0 && hasKltTrackingSupport(clip_id, mono_camera_index);
+        return (frames_since_kf_ > 0 || hasLiveRigVi()) && hasKltTrackingSupport(clip_id, mono_camera_index);
     }
 
     bool SlamEngine::prepareKltSeed(const uint32_t clip_id,
@@ -3138,32 +3186,80 @@ namespace lfs::slam::engine {
             int octave = 0;
             std::array<float, 3> color{0.7f, 0.7f, 0.7f};
             QuantizedDesc desc{};
+            uint8_t sensor = 0;
         };
+        const auto [s_begin, s_end] = camera_.activeSensorRange(mono_camera_index);
         std::vector<PrevCand> cands;
         cands.reserve(prev_frame_.observations.size());
         SE3 prev_pose_cw = prev_frame_.pose_cw;
         {
             std::lock_guard lock(map_.mutex);
             out.start_warp_epoch = map_.warp_epoch;
+            out.start_ba_epoch = map_.local_ba_epoch;
             if (out.start_warp_epoch != velocity_epoch_)
                 return false;
             gps_anchor = live_gps_anchor_;
             live_vi = live_vi_state_;
 
             if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == prev_frame_.frame_id) {
-                const SE3 resolved = map_.resolvePose(map_.trajectory.back());
+                const auto& back_rec = map_.trajectory.back();
+                const SE3 resolved = map_.resolvePose(back_rec);
                 if (resolved.finite())
                     prev_pose_cw = resolved;
+                if (const auto rkf = map_.getKeyframe(back_rec.ref_kf_id)) {
+                    out.traj_ref_kf_id = rkf->id;
+                    out.traj_ref_pose_before = rkf->pose_cw;
+                }
+            } else if (const auto lkf = map_.getKeyframe(last_kf_id_)) {
+                out.traj_ref_kf_id = lkf->id;
+                out.traj_ref_pose_before = lkf->pose_cw;
             }
-            std::unordered_set<uint32_t> seen;
+            if (out.start_ba_epoch != velocity_ba_epoch_) {
+                const size_t tn = map_.trajectory.size();
+                has_velocity_ = false;
+                if (tn >= 2) {
+                    const auto& rec_curr = map_.trajectory[tn - 1];
+                    const auto& rec_prev = map_.trajectory[tn - 2];
+                    if (!rec_curr.starts_segment && rec_curr.frame_id == rec_prev.frame_id + 1) {
+                        const SE3 p_curr = map_.resolvePose(rec_curr);
+                        const SE3 p_prev = map_.resolvePose(rec_prev);
+                        if (p_curr.finite() && p_prev.finite()) {
+                            const double dt_rec = rec_curr.timestamp - rec_prev.timestamp;
+                            const double dt_use = (std::isfinite(dt_rec) && dt_rec > 1e-4 && dt_rec < 5.0)
+                                                      ? dt_rec
+                                                      : last_velocity_dt_;
+                            const Eigen::Matrix<double, 6, 1> twist = logSE3(p_curr * p_prev.inverse()) / dt_use;
+                            if (twist.allFinite()) {
+                                velocity_twist_ = twist;
+                                last_velocity_dt_ = dt_use;
+                                has_velocity_ = true;
+                            }
+                        }
+                    }
+                }
+                velocity_ba_epoch_ = out.start_ba_epoch;
+            }
+            std::unordered_set<uint64_t> seen;
             seen.reserve(prev_frame_.observations.size());
             for (size_t i = 0; i < prev_frame_.landmark_ids.size(); ++i) {
                 const uint32_t lm_id = prev_frame_.landmark_ids[i];
-                if (lm_id == 0 || !seen.insert(lm_id).second)
+                if (lm_id == 0)
                     continue;
-                if (const auto lm = map_.getLandmark(lm_id); lm && !lm->erased && lm->position.allFinite()) {
-                    const auto& obs = prev_frame_.observations[i];
-                    cands.push_back({lm_id, lm->position, obs.pixel, obs.sigma_px, obs.octave, obs.color, lm->descriptor});
+                const auto& obs = prev_frame_.observations[i];
+                const unsigned eff_sensor = camera_.effectiveSensor(obs.sensor, mono_camera_index);
+                if (eff_sensor < s_begin || eff_sensor >= s_end || !camera_.usesSensor(eff_sensor))
+                    continue;
+                const uint64_t seen_key = (uint64_t(eff_sensor) << 32) | uint64_t(lm_id);
+                if (!seen.insert(seen_key).second)
+                    continue;
+                if (const auto lm = map_.getLandmark(lm_id);
+                    lm && !lm->erased && lm->observations.size() >= 2 && lm->position.allFinite()) {
+                    Eigen::Vector2d prev_proj;
+                    if (!camera_.projectRig(eff_sensor, prev_pose_cw * lm->position, prev_proj, false) ||
+                        (prev_proj - obs.pixel).squaredNorm() > 16.0)
+                        continue;
+                    cands.push_back({lm_id, lm->position, obs.pixel, obs.sigma_px, obs.octave, obs.color,
+                                     lm->descriptor, static_cast<uint8_t>(eff_sensor)});
                 }
             }
         }
@@ -3240,47 +3336,68 @@ namespace lfs::slam::engine {
         out.predicted_pose = predicted_pose;
 
         // Project valid candidates into the predicted frame, preferring crisp fine-scale landmarks
-        // (octave <= 1) that track cleanly under L0 SE(2) KLT patches, then uniformly subsampling.
-        std::vector<KltSeedPoint> fine_projected;
-        std::vector<KltSeedPoint> coarse_projected;
-        fine_projected.reserve(cands.size());
-        coarse_projected.reserve(cands.size() / 2);
-        for (const auto& c : cands) {
-            Eigen::Vector2d uv;
-            if (!camera_.projectRig(sensor, predicted_pose * c.pos, uv, true, 6.0))
-                continue;
-            KltSeedPoint sp{c.lm_id, c.pos, c.prev_px, uv, 0.0f, c.sigma_px, c.octave, c.color, c.desc};
-            if (c.octave <= 1)
-                fine_projected.push_back(std::move(sp));
-            else
-                coarse_projected.push_back(std::move(sp));
+        // (octave <= 1) that track cleanly under L0 SE(2) KLT patches, then uniformly subsampling
+        // per active sensor so multi-lens rigs stay balanced across all lenses.
+        std::vector<unsigned> active_sensors;
+        for (unsigned s = s_begin; s < s_end; ++s) {
+            if (camera_.usesSensor(s))
+                active_sensors.push_back(s);
         }
-        std::vector<KltSeedPoint> projected;
-        const size_t total_proj = fine_projected.size() + coarse_projected.size();
-        if (total_proj < min_proj)
+        if (active_sensors.empty())
             return false;
-        if (max_points > 0 && fine_projected.size() >= max_points) {
-            projected.reserve(max_points);
-            for (size_t k = 0; k < max_points; ++k) {
-                const size_t idx = (k * fine_projected.size()) / max_points;
-                projected.push_back(std::move(fine_projected[idx]));
+        std::vector<KltSeedPoint> projected;
+        size_t total_proj = 0;
+        const size_t n_sensors = active_sensors.size();
+        const size_t base_quota = max_points > 0 ? (max_points / n_sensors) : 0;
+        const size_t extra_quota = max_points > 0 ? (max_points % n_sensors) : 0;
+        for (size_t si = 0; si < n_sensors; ++si) {
+            const unsigned cur_sensor = active_sensors[si];
+            const size_t sensor_budget = max_points > 0 ? (base_quota + (si < extra_quota ? 1u : 0u)) : 0u;
+            std::vector<KltSeedPoint> fine_projected;
+            std::vector<KltSeedPoint> coarse_projected;
+            fine_projected.reserve(cands.size() / n_sensors + 16);
+            coarse_projected.reserve(cands.size() / (2 * n_sensors) + 8);
+            for (const auto& c : cands) {
+                if (unsigned(c.sensor) != cur_sensor)
+                    continue;
+                Eigen::Vector2d uv;
+                if (!camera_.projectRig(cur_sensor, predicted_pose * c.pos, uv, true, 6.0))
+                    continue;
+                KltSeedPoint sp{c.lm_id, c.pos, c.prev_px, uv, 0.0f, c.sigma_px, c.octave, c.color, c.desc, c.sensor};
+                if (c.octave <= 1)
+                    fine_projected.push_back(std::move(sp));
+                else
+                    coarse_projected.push_back(std::move(sp));
             }
-        } else {
-            projected = std::move(fine_projected);
-            if (!coarse_projected.empty() && (max_points == 0 || projected.size() < max_points)) {
-                const size_t rem = max_points > 0 ? (max_points - projected.size()) : coarse_projected.size();
-                if (coarse_projected.size() <= rem) {
-                    for (auto& sp : coarse_projected)
-                        projected.push_back(std::move(sp));
-                } else {
-                    projected.reserve(max_points);
-                    for (size_t k = 0; k < rem; ++k) {
-                        const size_t idx = (k * coarse_projected.size()) / rem;
-                        projected.push_back(std::move(coarse_projected[idx]));
+            total_proj += fine_projected.size() + coarse_projected.size();
+            if (sensor_budget > 0 && fine_projected.size() >= sensor_budget) {
+                projected.reserve(projected.size() + sensor_budget);
+                for (size_t k = 0; k < sensor_budget; ++k) {
+                    const size_t idx = (k * fine_projected.size()) / sensor_budget;
+                    projected.push_back(std::move(fine_projected[idx]));
+                }
+            } else {
+                const size_t before = projected.size();
+                for (auto& sp : fine_projected)
+                    projected.push_back(std::move(sp));
+                const size_t added_fine = projected.size() - before;
+                if (!coarse_projected.empty() && (sensor_budget == 0 || added_fine < sensor_budget)) {
+                    const size_t rem = sensor_budget > 0 ? (sensor_budget - added_fine) : coarse_projected.size();
+                    if (coarse_projected.size() <= rem) {
+                        for (auto& sp : coarse_projected)
+                            projected.push_back(std::move(sp));
+                    } else {
+                        projected.reserve(projected.size() + rem);
+                        for (size_t k = 0; k < rem; ++k) {
+                            const size_t idx = (k * coarse_projected.size()) / rem;
+                            projected.push_back(std::move(coarse_projected[idx]));
+                        }
                     }
                 }
             }
         }
+        if (total_proj < min_proj || projected.size() < min_proj)
+            return false;
         // Seed local in-plane patch rotation only when predicted rotation warrants it (>1.5 deg),
         // and engage the 4th coarse pyramid level only under rapid rotation or large pixel motion.
         const double pred_rot_deg =
@@ -3293,18 +3410,19 @@ namespace lfs::slam::engine {
         }
         out.use_coarse_level = (pred_rot_deg > 2.5 || max_disp_px > 24.0);
         if (pred_rot_deg > 1.5) {
-            const Eigen::Vector3d prev_right_world =
-                prev_pose_cw.R.transpose() * (camera_.R_sr(sensor).transpose() * Eigen::Vector3d::UnitX());
             for (auto& sp : projected) {
+                const unsigned sp_sensor = camera_.isRig() ? unsigned(sp.sensor) : sensor;
+                const Eigen::Vector3d prev_right_world =
+                    prev_pose_cw.R.transpose() * (camera_.R_sr(sp_sensor).transpose() * Eigen::Vector3d::UnitX());
                 const Eigen::Vector3d p_prev = prev_pose_cw * sp.position;
                 const double d_prev_norm = p_prev.norm();
                 if (!(d_prev_norm > 1e-3))
                     continue;
                 const Eigen::Vector3d pos_off = sp.position + (0.01 * d_prev_norm) * prev_right_world;
                 Eigen::Vector2d uv_prev0, uv_prev1, uv_curr1;
-                if (!camera_.projectRig(sensor, p_prev, uv_prev0, false) ||
-                    !camera_.projectRig(sensor, prev_pose_cw * pos_off, uv_prev1, false) ||
-                    !camera_.projectRig(sensor, predicted_pose * pos_off, uv_curr1, false)) {
+                if (!camera_.projectRig(sp_sensor, p_prev, uv_prev0, false) ||
+                    !camera_.projectRig(sp_sensor, prev_pose_cw * pos_off, uv_prev1, false) ||
+                    !camera_.projectRig(sp_sensor, predicted_pose * pos_off, uv_curr1, false)) {
                     continue;
                 }
                 const Eigen::Vector2d d_prev = uv_prev1 - uv_prev0;
@@ -3354,8 +3472,9 @@ namespace lfs::slam::engine {
             if (t.seed_index >= seed.points.size())
                 continue;
             const auto& sp = seed.points[t.seed_index];
+            const unsigned sp_sensor = camera_.isRig() ? unsigned(sp.sensor) : sensor;
             const double iv = 1.0 / std::max(0.25, double(sp.sigma_px) * double(sp.sigma_px));
-            pose_obs.push_back({sp.position, t.pixel, static_cast<uint8_t>(sensor), iv, false});
+            pose_obs.push_back({sp.position, t.pixel, static_cast<uint8_t>(sp_sensor), iv, false});
             valid_tracked_indices.push_back(i);
         }
         if (pose_obs.size() < min_tracked)
@@ -3366,7 +3485,7 @@ namespace lfs::slam::engine {
             optimizePoseOnly(camera_, seed.predicted_pose, pose_obs, seed.rot_prior, 10, seed.pos_prior);
         metrics.pose_optimize_ms = elapsedMs(t_opt);
 
-        const double min_ratio = prev_was_klt ? 0.50 : 0.30;
+        const double min_ratio = prev_was_klt ? (camera_.isRig() ? 0.35 : 0.50) : 0.30;
         const size_t min_ratio_inliers =
             std::max<size_t>(min_tracked, static_cast<size_t>(min_ratio * double(seed.points.size())));
         if (opt.inliers < min_ratio_inliers || !(opt.rmse_px < max_rmse_px) || !opt.pose_cw.finite())
@@ -3395,17 +3514,20 @@ namespace lfs::slam::engine {
                 continue;
             const auto& t = tracked[valid_tracked_indices[i]];
             const auto& sp = seed.points[t.seed_index];
-            const auto bearing = camera_.unprojectSensor(sensor, t.pixel);
+            const unsigned sp_sensor = camera_.isRig() ? unsigned(sp.sensor) : sensor;
+            const auto bearing = camera_.unprojectSensor(sp_sensor, t.pixel);
             if (!bearing)
                 continue;
             Observation obs;
             obs.pixel = t.pixel;
             obs.bearing_sensor = *bearing;
-            obs.rig_origin = Eigen::Vector3d::Zero();
-            obs.rig_dir = *bearing;
+            obs.rig_origin = camera_.isRig() ? camera_.sensorOriginInRig(sp_sensor) : Eigen::Vector3d::Zero();
+            obs.rig_dir = camera_.isRig()
+                              ? (camera_.R_sr(sp_sensor).transpose() * (*bearing)).normalized()
+                              : *bearing;
             obs.octave = sp.octave;
             obs.sigma_px = sp.sigma_px;
-            obs.sensor = static_cast<uint8_t>(sensor);
+            obs.sensor = static_cast<uint8_t>(sp_sensor);
             obs.physical_group = static_cast<uint32_t>(frame.observations.size());
             obs.raw_index = static_cast<uint32_t>(frame.observations.size());
             obs.color = sp.color;
@@ -3425,8 +3547,7 @@ namespace lfs::slam::engine {
         // If a keyframe should be inserted here, decline the KLT shortcut BEFORE mutating any map
         // or velocity state so the caller runs full PopSIFT and inserts a full SIFT keyframe.
         // Evaluate with prospective frames_since_kf_ + 1 to match processFrame()'s increment-then-check cadence,
-        // and anchor overlap against the non-decaying post-KF SIFT baseline (captured only at
-        // frames_since_kf_ == 1, never overwritten on streak-15 refreshes) capped by seed_budget.
+        // and cap overlap by the post-KF SIFT baseline when available.
         const size_t klt_ref_cap =
             kf_post_sift_inliers_ > 0 ? std::min(seed.seed_budget, kf_post_sift_inliers_) : seed.seed_budget;
         if (shouldInsertKeyframe(frame, accepted_inliers, /*klt_seed_count=*/klt_ref_cap,
@@ -3437,12 +3558,31 @@ namespace lfs::slam::engine {
         uint32_t best_ref = last_kf_id_;
         std::vector<double> tracked_depths;
         tracked_depths.reserve(accepted_inliers);
+        SE3 resolved_prev_pose = seed.prev_pose_cw.finite() ? seed.prev_pose_cw : prev_frame_.pose_cw;
+        uint64_t committed_ba_epoch = seed.start_ba_epoch;
         {
             const auto t_wait = Clock::now();
             std::lock_guard lock(map_.mutex);
             metrics.map_lock_wait_ms += elapsedMs(t_wait);
             if (map_.warp_epoch != seed.start_warp_epoch)
                 return reject(KltCommitStatus::WarpChanged);
+            committed_ba_epoch = map_.local_ba_epoch;
+            if (committed_ba_epoch != seed.start_ba_epoch) {
+                const auto rkf = seed.traj_ref_kf_id != 0 ? map_.getKeyframe(seed.traj_ref_kf_id) : nullptr;
+                if (!rkf || !seed.traj_ref_pose_before.finite())
+                    return reject(KltCommitStatus::WarpChanged);
+                const double d_rot =
+                    Eigen::AngleAxisd(rkf->pose_cw.R * seed.traj_ref_pose_before.R.transpose()).angle() * kRadToDeg;
+                const double d_pos = (rkf->pose_cw.center() - seed.traj_ref_pose_before.center()).norm();
+                const double pos_lim = 0.025 * std::max(0.5, prev_median_depth_);
+                const SE3 delta_ref = seed.traj_ref_pose_before.inverse() * rkf->pose_cw;
+                const SE3 rebased = frame.pose_cw * delta_ref;
+                const SE3 rebased_prev = resolved_prev_pose * delta_ref;
+                if (!rebased.finite() || !rebased_prev.finite() || !(d_rot < 0.75) || !(d_pos < pos_lim))
+                    return reject(KltCommitStatus::WarpChanged);
+                frame.pose_cw = rebased;
+                resolved_prev_pose = rebased_prev;
+            }
 
             std::unordered_map<uint32_t, uint32_t> votes;
             for (const uint32_t lm_id : frame.landmark_ids) {
@@ -3533,8 +3673,7 @@ namespace lfs::slam::engine {
         last_tracked_ref_kf_ = best_ref;
 
         // Update constant-velocity twist model & recent step history using the same resolved
-        // previous pose (`seed.prev_pose_cw`) that generated the prediction.
-        const SE3& resolved_prev_pose = seed.prev_pose_cw.finite() ? seed.prev_pose_cw : prev_frame_.pose_cw;
+        // previous pose (`resolved_prev_pose`) that generated the prediction.
         const double raw_dt = frame.timestamp - prev_frame_.timestamp;
         const double dt_step =
             (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 5.0) ? raw_dt : last_velocity_dt_;
@@ -3544,6 +3683,7 @@ namespace lfs::slam::engine {
             velocity_twist_ = twist;
             last_velocity_dt_ = std::clamp(dt_step, 1e-3, 1.0);
         }
+        velocity_ba_epoch_ = committed_ba_epoch;
         const double step = (frame.pose_cw.center() - resolved_prev_pose.center()).norm();
         if (std::isfinite(step)) {
             recent_steps_.push_back(step);
@@ -3554,7 +3694,11 @@ namespace lfs::slam::engine {
         processed_frames_.fetch_add(1, std::memory_order_relaxed);
 
         metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
-        metrics.sensor_inliers[0] = accepted_inliers;
+        for (const auto& obs : frame.observations) {
+            const unsigned s = camera_.isRig() ? unsigned(obs.sensor) : 0u;
+            if (s < metrics.sensor_inliers.size())
+                ++metrics.sensor_inliers[s];
+        }
         buildLiveMatches(frame, best_ref);
 
         prev_frame_ = frame;
@@ -4223,6 +4367,97 @@ namespace lfs::slam::engine {
         return true;
     }
 
+    bool SlamEngine::keyframeGpsLocked(const Keyframe& kf) const {
+        const double dt = live_gps_anchor_.timeOffsetFor(kf.clip_id, kf.motion);
+        if (!kf.cached_gps_enu_valid || kf.cached_gps_enu_dt != dt) {
+            const auto p = framePositionEnu(kf.motion, dt);
+            kf.cached_gps_enu_valid = true;
+            kf.cached_gps_enu_dt = dt;
+            kf.cached_gps_enu_has_value = p.has_value();
+            if (p)
+                kf.cached_gps_enu = *p;
+        }
+        return kf.cached_gps_enu_has_value;
+    }
+
+    const std::vector<uint32_t>& SlamEngine::nearbyKeyframesLocked(
+        const Eigen::Vector3d& center, const double radius, const bool gps) {
+        const auto& all = map_.keyframe_order;
+        if (all.size() < 64 || !center.allFinite() || !(radius > 0) || radius > 1e6)
+            return all;
+
+        auto& grid = local_grid_;
+        // Hysteresis avoids rebuilding as the median scene depth fluctuates.
+        const bool rebuild = grid.generation != map_.pose_generation || grid.warp_epoch != map_.warp_epoch ||
+                             grid.gps != gps || radius > 2 * grid.width || radius < 0.5 * grid.width ||
+                             (gps && grid.gps_offsets != live_gps_anchor_.clip_time_offsets);
+        if (rebuild) {
+            grid.cells.clear();
+            grid.locations.clear();
+            grid.width = radius;
+            grid.gps = gps;
+            grid.gps_offsets = live_gps_anchor_.clip_time_offsets;
+            grid.generation = map_.pose_generation;
+            grid.warp_epoch = map_.warp_epoch;
+        }
+        using Cell = LocalKeyframeGrid::Cell;
+        const auto cellFor = [&](const Eigen::Vector3d& p, Cell& cell) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const double coord = std::floor(p[axis] / grid.width);
+                if (!(std::abs(coord) < 1e9))
+                    return false;
+                cell[axis] = static_cast<int>(coord);
+            }
+            return true;
+        };
+        const auto refresh = [&](uint32_t id) {
+            const auto kf = map_.getKeyframe(id);
+            const bool include = kf && (!gps || keyframeGpsLocked(*kf));
+            Cell cell{};
+            if (include && !cellFor(gps ? kf->cached_gps_enu : kf->pose_cw.center(), cell))
+                return false;
+            if (const auto old = grid.locations.find(id); old != grid.locations.end()) {
+                if (include && old->second == cell)
+                    return true;
+                auto bucket = grid.cells.find(old->second);
+                bucket->second.erase(id);
+                if (bucket->second.empty())
+                    grid.cells.erase(bucket);
+                grid.locations.erase(old);
+            }
+            if (include) {
+                grid.cells[cell].insert(id);
+                grid.locations.emplace(id, cell);
+            }
+            return true;
+        };
+        if (!(rebuild ? std::all_of(all.begin(), all.end(), refresh)
+                      : std::all_of(map_.spatial_dirty_ids.begin(), map_.spatial_dirty_ids.end(), refresh))) {
+            grid.width = 0;
+            return all;
+        }
+        map_.spatial_dirty_ids.clear();
+
+        Cell lo{}, hi{};
+        if (!cellFor((center.array() - radius).matrix(), lo) || !cellFor((center.array() + radius).matrix(), hi))
+            return all;
+        auto& ids = local_grid_candidates_;
+        ids.clear();
+        for (int x = lo[0]; x <= hi[0]; ++x)
+            for (int y = lo[1]; y <= hi[1]; ++y)
+                for (int z = lo[2]; z <= hi[2]; ++z) {
+                    const auto it = grid.cells.find(Cell{x, y, z});
+                    if (it == grid.cells.end())
+                        continue;
+                    if (ids.size() + it->second.size() > all.size() / 2)
+                        return all;
+                    ids.insert(ids.end(), it->second.begin(), it->second.end());
+                }
+        // Preserve insertion order through nth_element and the landmark vote tie breaks.
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
     bool SlamEngine::trackLocalMap(FrameData& frame, const std::optional<RotationPrior>& rot_prior,
                                    TrackingMetrics& metrics,
                                    const std::optional<PositionPrior>& pos_prior,
@@ -4255,6 +4490,7 @@ namespace lfs::slam::engine {
                 ++matched_sensor_count[lm_id];
         }
 
+        const bool thin_support = already_matched.size() < 35;
         // Snapshot local covisible landmarks under a short lock.
         {
             const auto t_wait = Clock::now();
@@ -4275,16 +4511,19 @@ namespace lfs::slam::engine {
                       [](const auto& a, const auto& b) { return a.second > b.second; });
 
             std::unordered_set<uint32_t> local_kfs;
-            const size_t top_direct = std::min<size_t>(16, ranked_kfs.size());
+            const bool compact = camera_.isRig() && !camera_.isMultiCameraRig() && live_vi_state_.valid &&
+                                 !thin_support && !wide_gps_search;
+            const size_t top_direct = std::min<size_t>(compact ? 10 : 16, ranked_kfs.size());
             for (size_t i = 0; i < top_direct; ++i)
                 local_kfs.insert(ranked_kfs[i].first);
 
-            // Expand 1-hop covisible neighbors up to 26 total local keyframes.
-            for (size_t i = 0; i < std::min<size_t>(8, top_direct) && local_kfs.size() < 26; ++i) {
+            // Limit one-hop expansion separately from temporal and spatial coverage.
+            const size_t expansion_limit = compact ? 16 : 26;
+            for (size_t i = 0; i < std::min<size_t>(8, top_direct) && local_kfs.size() < expansion_limit; ++i) {
                 if (const auto kf = map_.getKeyframe(ranked_kfs[i].first)) {
                     for (const auto& [nb_id, w] : kf->ordered_covisibles) {
                         local_kfs.insert(nb_id);
-                        if (local_kfs.size() >= 26)
+                        if (local_kfs.size() >= expansion_limit)
                             break;
                     }
                 }
@@ -4310,21 +4549,13 @@ namespace lfs::slam::engine {
                 const bool omnidirectional_rig = camera_.isRig() && !camera_.hasOverlappingRigSensors();
                 std::vector<std::pair<double, uint32_t>> gps_kfs;
                 gps_kfs.reserve(64);
-                constexpr double kMaxGpsDistSq = 45.0 * 45.0;
-                for (const uint32_t id : map_.keyframe_order) {
+                constexpr double kMaxGpsRadius = 45.0;
+                constexpr double kMaxGpsDistSq = kMaxGpsRadius * kMaxGpsRadius;
+                for (const uint32_t id : nearbyKeyframesLocked(frame_enu, kMaxGpsRadius, true)) {
                     const auto kf = map_.getKeyframe(id);
                     if (!kf || kf->erased)
                         continue;
-                    const double dt = live_gps_anchor_.timeOffsetFor(kf->clip_id, kf->motion);
-                    if (!kf->cached_gps_enu_valid || kf->cached_gps_enu_dt != dt) {
-                        const auto p = framePositionEnu(kf->motion, dt);
-                        kf->cached_gps_enu_valid = true;
-                        kf->cached_gps_enu_dt = dt;
-                        kf->cached_gps_enu_has_value = p.has_value();
-                        if (p)
-                            kf->cached_gps_enu = *p;
-                    }
-                    if (!kf->cached_gps_enu_has_value)
+                    if (!keyframeGpsLocked(*kf))
                         continue;
                     const double dist_sq = (kf->cached_gps_enu - frame_enu).squaredNorm();
                     if (dist_sq > kMaxGpsDistSq)
@@ -4362,8 +4593,8 @@ namespace lfs::slam::engine {
                 const double max_spatial_d = 0.85 * prev_median_depth_;
                 const double max_spatial_d2 = max_spatial_d * max_spatial_d;
                 std::vector<std::pair<double, uint32_t>> spatial_kfs;
-                spatial_kfs.reserve(map_.keyframe_order.size());
-                for (const uint32_t id : map_.keyframe_order) {
+                spatial_kfs.reserve(64);
+                for (const uint32_t id : nearbyKeyframesLocked(frame_c, max_spatial_d, false)) {
                     if (local_kfs.contains(id))
                         continue;
                     const auto kf = map_.getKeyframe(id);
@@ -4376,12 +4607,12 @@ namespace lfs::slam::engine {
                         continue;
                     spatial_kfs.emplace_back(d2, id);
                 }
-                constexpr size_t kMaxVisualSpatialKfs = 6;
-                if (spatial_kfs.size() > kMaxVisualSpatialKfs) {
+                const size_t max_visual_spatial_kfs = compact ? 4 : 6;
+                if (spatial_kfs.size() > max_visual_spatial_kfs) {
                     std::nth_element(spatial_kfs.begin(),
-                                     spatial_kfs.begin() + std::ptrdiff_t(kMaxVisualSpatialKfs),
+                                     spatial_kfs.begin() + std::ptrdiff_t(max_visual_spatial_kfs),
                                      spatial_kfs.end());
-                    spatial_kfs.resize(kMaxVisualSpatialKfs);
+                    spatial_kfs.resize(max_visual_spatial_kfs);
                 }
                 for (const auto& [d2, id] : spatial_kfs)
                     local_kfs.insert(id);
@@ -4437,7 +4668,6 @@ namespace lfs::slam::engine {
 
         // Lock-free projection & uint8 RootSIFT matching across local map landmarks!
         const SE3 T_wc = frame.pose_cw.inverse();
-        const bool thin_support = already_matched.size() < 35;
         const bool is_fisheye = camera_.isFisheye(camera_.primarySensor(frame.mono_camera_index));
         const double search_radius = wide_gps_search ? (is_fisheye ? 32.0 : 26.0)
                                      : thin_support  ? (is_fisheye ? 18.0 : 14.0)
@@ -4957,9 +5187,11 @@ namespace lfs::slam::engine {
 
         SE3 last_kf_pose;
         size_t ref_landmarks = 0;
+        bool vi_locked = false;
         double median_depth = 1.0;
         {
             std::lock_guard lock(map_.mutex);
+            vi_locked = live_vi_state_.valid;
             const auto last_kf = map_.getKeyframe(last_kf_id_);
             if (!last_kf)
                 return true;
@@ -4998,19 +5230,25 @@ namespace lfs::slam::engine {
             return inliers < 50 && (trans > 0.025 * median_depth || rot_deg > 15.0);
         }
 
-        // On offline calibrated visual-inertial rigs, keep denser keyframes (~2.8 Hz, dt >= 0.35s)
-        // when moving so multi-view track lengths, dark-corridor loop connectivity, and post-BA VI
-        // triplet preintegration operate cleanly without starving Global BA.
+        // Keep a denser motion baseline until visual-inertial alignment has converged.
         const bool dense_vi_rig =
             camera_.isRig() && !config_.allow_load_shedding &&
             frame.motion.source && frame.motion.source->has_calibrated_accel;
+        // Use the same overlap threshold in the late-frame fallback below.
+        // Once VI is locked, geometric motion/rotation/cadence gates drive KF density;
+        // a lower KLT overlap floor avoids false KeyframeDue SIFT fallbacks mid-streak.
+        const double klt_overlap_ratio = dense_vi_rig ? (vi_locked ? 0.22 : 0.34) : 0.44;
         if (dense_vi_rig) {
             if (inliers < 45 && (trans > 0.015 * median_depth || rot_deg > 7.0))
                 return true;
-            const bool vi_moved = trans > 0.13 * median_depth;
-            const bool vi_turned = rot_deg > 15.0;
-            const bool vi_overlap = ref_landmarks > 0 && inliers < size_t(0.55 * double(ref_landmarks));
-            const bool vi_cadence = dt >= 0.35 && (trans > 0.03 * median_depth || rot_deg > 6.0);
+            const size_t vi_ref =
+                klt_seed_count > 0 ? std::min(ref_landmarks, klt_seed_count) : ref_landmarks;
+            const double vi_overlap_ratio = klt_seed_count > 0 ? klt_overlap_ratio : 0.55;
+            const bool vi_moved = trans > (vi_locked ? 0.135 : 0.13) * median_depth;
+            const bool vi_turned = rot_deg > (vi_locked ? 15.5 : 15.0);
+            const bool vi_overlap = vi_ref > 0 && inliers < size_t(vi_overlap_ratio * double(vi_ref));
+            const bool vi_cadence =
+                dt >= (vi_locked ? 0.36 : 0.35) && (trans > 0.03 * median_depth || rot_deg > 6.0);
             if (vi_moved || vi_turned || vi_overlap || vi_cadence)
                 return true;
         }
@@ -5057,12 +5295,11 @@ namespace lfs::slam::engine {
 
         // On low-fps / subsampled sequences, thin support, or rapid turns, admit a keyframe
         // as soon as real geometric motion occurs instead of flooding zero-motion KFs.
-        // In KLT mode, compare surviving inliers against the non-decaying post-KF SIFT baseline
-        // capped by the KLT seed budget so low-overlap keyframes trigger faithfully.
+        // Use the fixed KLT seed budget, capped by the post-keyframe SIFT count when available.
         const size_t effective_ref =
             klt_seed_count > 0 ? std::min(ref_landmarks, klt_seed_count) : ref_landmarks;
         const double rapid_drop_ratio = klt_seed_count > 0 ? 0.38 : 0.45;
-        const double low_overlap_ratio = klt_seed_count > 0 ? 0.48 : 0.55;
+        const double low_overlap_ratio = klt_seed_count > 0 ? klt_overlap_ratio : 0.55;
         if (eff_frames_since_kf < 9) {
             if (inliers < 40 && (trans > 0.015 * median_depth || rot_deg > 7.0))
                 return true;
@@ -5087,27 +5324,35 @@ namespace lfs::slam::engine {
         return low_overlap || moved_enough || rotated_enough || time_coverage || low_count;
     }
 
-    bool SlamEngine::insertKeyframe(FrameData& frame, const std::optional<uint64_t> expected_warp_epoch) {
+    bool SlamEngine::insertKeyframe(FrameData& frame, const std::optional<uint64_t> expected_warp_epoch,
+                                    const bool stable_tracking) {
         if (frame.motion.position_enu.has_value() ||
             (frame.motion.gps_track && !frame.motion.gps_track->samples.empty())) {
             has_any_gps_telemetry_.store(true, std::memory_order_release);
         }
-        // On multi-camera rigs in offline non-load-shedding async runs, ensure the prior
-        // keyframe's async Local BA, landmark fusion, and culling have committed before
-        // admitting the next keyframe, then propagate any reference-keyframe BA update to
-        // frame.pose_cw and drop culled landmark IDs. Non-keyframe frames still overlap
-        // asynchronously with mapping and loop closure, while tight-turn rig keyframes never
-        // stack on unrefined poses or bloat KF counts. Monocular runs stay non-blocking on
-        // KF admission so Local BA scale shifts never desynchronize tracked monocular poses.
-        if (camera_.isRig() && !config_.deterministic_ordered_mapping && !config_.allow_load_shedding) {
-            SE3 ref_pose_before;
-            bool have_ref_before = false;
-            if (frame.ref_keyframe_id != 0) {
+        // Only steady offline rig tracking may run ahead of local BA. Keep
+        // synchronous triangulation and drain on both sides of sensitive jobs.
+        const bool offline_rig = camera_.isRig() && !config_.deterministic_ordered_mapping &&
+                                 !config_.allow_load_shedding;
+        bool overlap = false;
+        std::optional<SE3> ref_pose_before;
+        constexpr size_t kRigQueueLimit = 2;
+        if (offline_rig) {
+            {
                 std::lock_guard lock(map_.mutex);
-                if (const auto rkf = map_.getKeyframe(frame.ref_keyframe_id)) {
-                    ref_pose_before = rkf->pose_cw;
-                    have_ref_before = true;
-                }
+                const auto ref = map_.getKeyframe(frame.ref_keyframe_id);
+                if (ref)
+                    ref_pose_before = ref->pose_cw;
+                const size_t next_count = map_.numKeyframes() + 1;
+                const bool vi_pending = !early_vi_rescaled_ && frame.motion.source &&
+                                        frame.motion.source->has_calibrated_accel &&
+                                        next_early_vi_kf_attempt_ <= 200;
+                const bool stereo_pending = camera_.maxPairwiseBaseline() >= 0.10 &&
+                                            !early_stereo_scale_confirmed_ && !early_stereo_warned_ && !early_vi_rescaled_;
+                overlap = stable_tracking && ref && next_count > 10 && !vi_pending && !stereo_pending &&
+                          !reloc_probation_ && !pending_reloc_bridge_.pre_kf_id &&
+                          expected_warp_epoch && map_.warp_epoch == *expected_warp_epoch &&
+                          last_rig_admission_epoch_ == map_.warp_epoch;
             }
             std::stop_callback wake_on_stop(stop_, [&] {
                 std::lock_guard lock(map_queue_mutex_);
@@ -5116,27 +5361,19 @@ namespace lfs::slam::engine {
             {
                 std::unique_lock lock(map_queue_mutex_);
                 map_queue_cv_.wait(lock, [&] {
+                    if (mapper_pause_req_)
+                        overlap = false;
                     return mapper_stop_ || stop_.stop_requested() ||
                            worker_failed_.load(std::memory_order_acquire) ||
-                           (map_queue_.empty() && !mapper_busy_);
+                           (!mapper_pause_req_ && (overlap ? map_queue_.size() < kRigQueueLimit
+                                                           : map_queue_.empty() && !mapper_busy_));
                 });
+                if (mapper_stop_ && !worker_failed_.load(std::memory_order_acquire))
+                    return false;
             }
             rethrowWorkerErrorIfAny();
-            if (have_ref_before) {
-                std::lock_guard lock(map_.mutex);
-                if (!expected_warp_epoch || map_.warp_epoch == *expected_warp_epoch) {
-                    if (const auto rkf = map_.getKeyframe(frame.ref_keyframe_id)) {
-                        const SE3 T_rel = frame.pose_cw * ref_pose_before.inverse();
-                        const SE3 T_updated = T_rel * rkf->pose_cw;
-                        if (T_updated.finite())
-                            frame.pose_cw = T_updated;
-                    }
-                    for (uint32_t& lm_id : frame.landmark_ids) {
-                        if (lm_id != 0 && !map_.getLandmark(lm_id))
-                            lm_id = 0;
-                    }
-                }
-            }
+            if (stop_.stop_requested())
+                return false;
         }
         auto kf = std::make_shared<Keyframe>();
         kf->frame_id = frame.frame_id;
@@ -5179,6 +5416,9 @@ namespace lfs::slam::engine {
                 applyNeuralPriorToKeyframe(*kf, prio);
         }
 
+        std::unique_lock warp_lock(rig_warp_mutex_, std::defer_lock);
+        if (offline_rig)
+            warp_lock.lock();
         uint32_t new_kf_id = 0;
         {
             std::lock_guard lock(map_.mutex);
@@ -5187,6 +5427,19 @@ namespace lfs::slam::engine {
                 LOG_DEBUG("Keyframe insertion deferred at frame {} (map warp_epoch {} -> {})",
                           frame.frame_id, *expected_warp_epoch, map_.warp_epoch);
                 return false;
+            }
+            // BA may have committed during the queue wait or feature preparation.
+            // Rebase and validate under the same lock as publication.
+            if (offline_rig) {
+                last_rig_admission_epoch_ = map_.warp_epoch;
+                if (const auto ref = map_.getKeyframe(frame.ref_keyframe_id); ref && ref_pose_before) {
+                    const SE3 updated = frame.pose_cw * ref_pose_before->inverse() * ref->pose_cw;
+                    if (updated.finite())
+                        kf->pose_cw = frame.pose_cw = updated;
+                }
+                for (auto& id : frame.landmark_ids)
+                    if (id && !map_.getLandmark(id))
+                        id = 0;
             }
             if (const auto previous = map_.getKeyframe(last_kf_id_); previous && previous->clip_id == kf->clip_id)
                 kf->map_units_per_meter = previous->map_units_per_meter;
@@ -5261,16 +5514,21 @@ namespace lfs::slam::engine {
                 seedMonocularDepthLandmarks(new_kf_id, sync_tri_warp);
                 std::lock_guard lock(map_.mutex);
                 if (map_.warp_epoch == sync_tri_warp) {
-                    if (const auto mapped_kf = map_.getKeyframe(new_kf_id))
+                    if (const auto mapped_kf = map_.getKeyframe(new_kf_id)) {
                         frame.landmark_ids = mapped_kf->landmark_ids;
+                        if (offline_rig)
+                            frame.pose_cw = mapped_kf->pose_cw;
+                    }
                 }
             }
+            if (warp_lock.owns_lock())
+                warp_lock.unlock();
             {
                 std::stop_callback wake_on_stop(stop_, [&] {
                     std::lock_guard lock(map_queue_mutex_);
                     map_queue_cv_.notify_all();
                 });
-                const size_t max_queued_kfs = config_.allow_load_shedding ? 4u : 1u;
+                const size_t max_queued_kfs = config_.allow_load_shedding ? 4u : (overlap ? kRigQueueLimit : 1u);
                 std::unique_lock lock(map_queue_mutex_);
                 map_queue_cv_.wait(lock, [&] {
                     return mapper_stop_ || stop_.stop_requested() ||
@@ -5286,9 +5544,8 @@ namespace lfs::slam::engine {
                 }
             }
             map_queue_cv_.notify_all();
-            // Bootstrap the first 10 keyframes synchronously (~5 ms each) so early triangulation
-            // and Local BA finish before subsequent frames track and before IMU qualification runs.
-            if (new_kf_id <= 10) {
+            // Bootstrap, recovery and scale qualification consume the mapped pose.
+            if (new_kf_id <= 10 || (offline_rig && !overlap)) {
                 std::stop_callback wake_on_stop(stop_, [&] {
                     std::lock_guard lock(map_queue_mutex_);
                     map_queue_cv_.notify_all();
@@ -5398,6 +5655,7 @@ namespace lfs::slam::engine {
                     job = std::move(map_queue_.front());
                     map_queue_.pop_front();
                     mapper_busy_ = true;
+                    map_queue_cv_.notify_all();
                 }
 
                 if (!stop_.stop_requested()) {
@@ -5467,27 +5725,34 @@ namespace lfs::slam::engine {
             }
         }
 
+        std::unique_lock mapping_lock(rig_mapping_mutex_, std::defer_lock);
+        if (asyncRigMapping())
+            mapping_lock.lock();
         uint64_t snap_warp = 0;
+        bool adaptive_ba = false;
         {
             std::lock_guard lock(map_.mutex);
             snap_warp = map_.warp_epoch;
+            adaptive_ba = offlineRigWithFinalBA() && !camera_.isMultiCameraRig() && live_vi_state_.valid;
         }
         if (!(skip_triangulation && snap_warp == pre_tri_warp_epoch))
             (void)triangulateWithNeighbors(kf_id, snap_warp);
         seedMonocularDepthLandmarks(kf_id, snap_warp);
         fuseWithNeighbors(kf_id);
 
-        // Shed Local BA only under realtime causal load-shedding when queue backs up.
+        // Once VI is calibrated on an offline rig with final Global BA, alternate lean
+        // Local BA every second keyframe and defer further under backpressure.
         size_t queued = 0;
-        if (config_.allow_load_shedding) {
+        if (config_.allow_load_shedding || adaptive_ba) {
             std::lock_guard lock(map_queue_mutex_);
             queued = map_queue_.size();
         }
-        if (queued < 3) {
-            runLocalBA(kf_id);
+        const bool skip_local_ba = adaptive_ba && ((kf_id & 1u) != 0u || queued >= 2);
+        if (!skip_local_ba && (!config_.allow_load_shedding || queued < 3)) {
+            runLocalBA(kf_id, adaptive_ba);
         }
         cullLandmarksAndKeyframes(kf_id);
-        if (queued < 2) {
+        if (!config_.allow_load_shedding || queued < 2) {
             runLiveGpsGlobalBA();
         }
     }
@@ -5514,7 +5779,9 @@ namespace lfs::slam::engine {
             if (!kf)
                 return true;
             cur = {kf->id, kf->pose_cw, kf->observations, kf->descriptors, kf->landmark_ids};
-            auto nb_ids = kf->topCovisibles(6);
+            const bool lean_rig_vi =
+                asyncRigMapping() && live_vi_state_.valid && offlineRigWithFinalBA() && !camera_.isMultiCameraRig();
+            auto nb_ids = kf->topCovisibles(lean_rig_vi ? 3 : (asyncRigMapping() ? 4 : 6));
             // Also include immediate previous KF and multi-stride recent temporal KFs (up to 12 KFs back)
             // so rapid turns have BOTH immediate overlap and wide enough baseline to triangulate new walls!
             if (kf->spanning_parent != 0 &&
@@ -5522,6 +5789,12 @@ namespace lfs::slam::engine {
                 nb_ids.push_back(kf->spanning_parent);
             }
             constexpr std::array<size_t, 6> kTemporalStrides = {1, 2, 3, 5, 8, 12};
+            constexpr std::array<size_t, 4> kRigStrides = {1, 2, 4, 8};
+            constexpr std::array<size_t, 3> kRigViStrides = {1, 2, 5};
+            const std::span<const size_t> strides =
+                lean_rig_vi ? std::span<const size_t>(kRigViStrides)
+                            : (asyncRigMapping() ? std::span<const size_t>(kRigStrides)
+                                                 : std::span<const size_t>(kTemporalStrides));
             const size_t total_kfs = map_.keyframe_order.size();
             size_t cur_pos = total_kfs;
             for (size_t i = total_kfs; i > 0; --i) {
@@ -5531,7 +5804,7 @@ namespace lfs::slam::engine {
                 }
             }
             if (cur_pos < total_kfs) {
-                for (const size_t stride : kTemporalStrides) {
+                for (const size_t stride : strides) {
                     if (cur_pos < stride)
                         break;
                     const uint32_t tid = map_.keyframe_order[cur_pos - stride];
@@ -5855,6 +6128,16 @@ namespace lfs::slam::engine {
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
             return true;
+        if (camera_.isRig() && !config_.allow_load_shedding) {
+            // Local BA does not advance warp_epoch. A changed baseline makes
+            // this snapshot stale, so let the queued mapper job retriangulate.
+            const auto changed = [&](const KfSnap& snap) {
+                const auto live = map_.getKeyframe(snap.id);
+                return live && (live->pose_cw.R != snap.pose_cw.R || live->pose_cw.t != snap.pose_cw.t);
+            };
+            if (changed(cur) || std::any_of(neighbors.begin(), neighbors.end(), changed))
+                return false;
+        }
         std::unordered_set<uint32_t> touched_kfs = {kf_id};
         for (const auto& item : created) {
             const auto nb = map_.getKeyframe(item.nb_kf_id);
@@ -6059,7 +6342,7 @@ namespace lfs::slam::engine {
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
             return;
-        const auto nb_ids = kf->topCovisibles(8);
+        const auto nb_ids = kf->topCovisibles(asyncRigMapping() ? 5 : 8);
         if (nb_ids.empty())
             return;
 
@@ -6149,7 +6432,10 @@ namespace lfs::slam::engine {
         map_.updateCovisibility(kf_id);
     }
 
-    void SlamEngine::runLocalBA(const uint32_t kf_id) {
+    void SlamEngine::runLocalBA(const uint32_t kf_id, const bool lean) {
+        BaOptions opts;
+        opts.max_iterations = 8;
+        opts.second_pass_iterations = 4;
         std::vector<BaPose> ba_poses;
         std::vector<BaPoint> ba_points;
         std::vector<BaEdge> ba_edges;
@@ -6175,7 +6461,24 @@ namespace lfs::slam::engine {
             };
 
             add_pose(center_kf, false);
-            const auto nb_ids = center_kf->topCovisibles(config_.max_local_ba_keyframes - 1);
+            size_t window = std::max<size_t>(1, config_.max_local_ba_keyframes);
+            if (camera_.isRig() && !camera_.isMultiCameraRig()) {
+                // Early VI estimates the camera/IMU offset from these poses.
+                const bool vi_locked = live_vi_state_.valid;
+                window = std::min<size_t>(window, 12);
+                if (vi_locked && offlineRigWithFinalBA()) {
+                    window = std::min<size_t>(window, lean ? 5 : 6);
+                    opts.max_iterations = lean ? 3 : 4;
+                    opts.second_pass_iterations = lean ? 1 : 2;
+                }
+            } else if (asyncRigMapping()) {
+                window = std::min<size_t>(window, 8);
+                if (offlineRigWithFinalBA()) {
+                    opts.max_iterations = 5;
+                    opts.second_pass_iterations = 2;
+                }
+            }
+            const auto nb_ids = center_kf->topCovisibles(window - 1);
             for (const uint32_t nb_id : nb_ids) {
                 if (const auto nb = map_.getKeyframe(nb_id))
                     add_pose(nb, false);
@@ -6521,9 +6824,6 @@ namespace lfs::slam::engine {
             }
         }
 
-        BaOptions opts;
-        opts.max_iterations = 8;
-        opts.second_pass_iterations = 4;
         opts.huber_delta_px = 2.447;
         // Relax online rigid outlier rejection on multi-camera rigs so flexed cross-camera tracks
         // survive into end-of-session soft-rig per-sensor BA.
@@ -6566,12 +6866,16 @@ namespace lfs::slam::engine {
             if (auto lm = map_.getLandmark(xp.lm_id))
                 map_.updateLandmarkGeometry(*lm);
         }
+        ++map_.local_ba_epoch;
         map_.bumpGeometryVersion();
     }
 
     void SlamEngine::runLiveGpsGlobalBA() {
         if (!has_any_gps_telemetry_.load(std::memory_order_acquire))
             return;
+        std::unique_lock warp_lock(rig_warp_mutex_, std::defer_lock);
+        if (camera_.isRig() && !config_.allow_load_shedding && !config_.deterministic_ordered_mapping)
+            warp_lock.lock();
         std::vector<std::shared_ptr<Keyframe>> ordered_kfs;
         std::vector<BaPose> ba_poses;
         std::vector<BaPoint> ba_points;
@@ -8565,10 +8869,12 @@ namespace lfs::slam::engine {
         };
         std::vector<LoopCand> cands;
         uint64_t snap_warp_epoch = 0;
+        bool vi_locked = false;
 
         {
             std::lock_guard lock(map_.mutex);
             snap_warp_epoch = map_.warp_epoch;
+            vi_locked = live_vi_state_.valid;
             const auto kf = map_.getKeyframe(kf_id);
             if (!kf)
                 return;
@@ -9050,15 +9356,19 @@ namespace lfs::slam::engine {
                 const bool overwhelming = !large_scale_jump && small_warp && (proj_matches >= 140 && opt_inliers >= 65);
                 if (best_streak >= required_streak || overwhelming) {
                     loop_consistency_.clear();
-                    // Check if current poses already agree with the verified Sim3; if so, fuse
-                    // the loop seam without injecting noisy pose-graph warp!
+                    // A recent warp must never mask a substantial new Sim3 correction.
+                    const bool allow_wider_tolerance =
+                        asyncRigMapping() && metric_map && final_global_ba_budget_seconds_ > 0.0 &&
+                        vi_locked && warp_log_s < 0.035 && dS.t.norm() < 0.03 * cur_med_depth && warp_rot_deg < 2.2;
                     const bool already_consistent =
-                        dS.t.norm() < 0.01 * cur_med_depth &&
-                        warp_rot_deg < 1.0 &&
-                        std::abs(std::log(std::max(1e-6, dS.s))) < 0.01;
+                        (dS.t.norm() < 0.01 * cur_med_depth && warp_rot_deg < 1.0 && warp_log_s < 0.01) ||
+                        (allow_wider_tolerance && warp_log_s < 0.025);
+                    const bool recent_small_warp =
+                        allow_wider_tolerance && last_pose_graph_warp_kf_id_ > 0 &&
+                        kf_id >= last_pose_graph_warp_kf_id_ && kf_id - last_pose_graph_warp_kf_id_ < 25;
                     applyLoopClosure(kf_id, lc.kf_id, S_cur_from_cand,
                                      uint32_t(matches.size()), uint32_t(opt_inliers), uint32_t(proj_matches),
-                                     /*correct_poses=*/!already_consistent, lc.kf_id, snap_warp_epoch);
+                                     /*correct_poses=*/!already_consistent && !recent_small_warp, lc.kf_id, snap_warp_epoch);
                     return;
                 }
             }
@@ -9071,7 +9381,18 @@ namespace lfs::slam::engine {
                                       const uint32_t proj_matches,
                                       const bool correct_poses, const uint32_t anchor_kf_id,
                                       const std::optional<uint64_t> expected_warp_epoch) {
-        pauseMapper();
+        // A seam-only solve needs exclusive access to local BA, but can leave the
+        // tracking thread free to admit keyframes while the solver runs unlocked.
+        const bool seam_only = asyncRigMapping() && !correct_poses;
+        std::unique_lock mapping_lock(rig_mapping_mutex_, std::defer_lock);
+        if (seam_only)
+            mapping_lock.lock();
+        else
+            pauseMapper();
+        // Take this only after the mapper is idle. A live GPS solve may own it.
+        std::unique_lock warp_lock(rig_warp_mutex_, std::defer_lock);
+        if (correct_poses && asyncRigMapping() && !config_.allow_load_shedding)
+            warp_lock.lock();
 
         bool applied = false;
         double cur_time = 0.0, cand_time = 0.0;
@@ -9205,7 +9526,8 @@ namespace lfs::slam::engine {
                 LOG_WARN("Loop closure rejected on trusted metric component (non-unit scale s={:.3f}): kf {} <-> kf {}",
                          S_curr_from_cand.s, curr_kf_id, cand_kf_id);
             }
-            resumeMapper();
+            if (!seam_only)
+                resumeMapper();
             return;
         }
 
@@ -9300,7 +9622,8 @@ namespace lfs::slam::engine {
                                 rec.rel_pose_from_ref.t /= it->second;
                             }
                         }
-                        for (auto& [lm_id, lm] : map_.landmarks) {
+                        // Both publishers export every point on an epoch change.
+                        for (auto& [_, lm] : map_.landmarks) {
                             if (!lm || lm->erased)
                                 continue;
                             uint32_t ref_id = lm->created_kf_id;
@@ -9308,11 +9631,22 @@ namespace lfs::slam::engine {
                             if (it == kf_world_corr.end() && !lm->observations.empty())
                                 it = kf_world_corr.find(lm->observations.front().first);
                             if (it != kf_world_corr.end()) {
-                                const Eigen::Vector3d new_pos = it->second * lm->position;
+                                const Sim3& S_corr = it->second;
+                                const Eigen::Vector3d new_pos = S_corr * lm->position;
                                 if (new_pos.allFinite()) {
                                     lm->position = new_pos;
-                                    map_.updateLandmarkGeometry(*lm);
-                                    map_.dirty_landmarks.insert(lm_id);
+                                    if (lm->descriptor_dirty || lm->mean_normal.squaredNorm() <= 1e-12 ||
+                                        !(lm->max_dist > 0.0)) {
+                                        map_.updateLandmarkGeometry(*lm);
+                                    } else {
+                                        const Eigen::Vector3d new_n = S_corr.R * lm->mean_normal;
+                                        if (const double nn = new_n.norm(); nn > 1e-12 && std::isfinite(nn))
+                                            lm->mean_normal = new_n / nn;
+                                        if (S_corr.s > 1e-6 && std::isfinite(S_corr.s)) {
+                                            lm->min_dist *= S_corr.s;
+                                            lm->max_dist *= S_corr.s;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -9321,6 +9655,7 @@ namespace lfs::slam::engine {
                             return kf_scale.contains(id) ? 1.0 / kf_scale.at(id) : 1.0;
                         });
                         map_.advanceWarpEpoch();
+                        last_pose_graph_warp_kf_id_ = curr_kf_id;
                         if (!metric_endpoints && isMetricMap()) {
                             const bool curr_metric = isKeyframeInTrustedMetricComponentLocked(*curr_kf);
                             const bool cand_metric = isKeyframeInTrustedMetricComponentLocked(*cand_kf);
@@ -9438,7 +9773,8 @@ namespace lfs::slam::engine {
         if (applied) {
             runLocalBA(curr_kf_id);
         }
-        resumeMapper();
+        if (!seam_only)
+            resumeMapper();
 
         LoopReceipt receipt;
         receipt.closure_serial = next_loop_serial_++;
@@ -11799,72 +12135,103 @@ namespace lfs::slam::engine {
                                                size_t& out_removed_obs,
                                                size_t& out_erased_lms) {
             const double max_sq = max_reproj_px * max_reproj_px;
-            std::vector<ObsView> views;
-            std::vector<std::pair<uint32_t, uint32_t>> drop_obs;
-            std::vector<Eigen::Vector3d> dirs;
-            for (const uint32_t lm_id : lm_ids) {
+            struct FilterOutcome {
+                enum class Action : uint8_t { Skip,
+                                              Erase,
+                                              Update };
+                Action action = Action::Skip;
+                Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+                double par_deg = 0.0;
+                std::vector<std::pair<uint32_t, uint32_t>> drop_obs;
+            };
+            std::vector<FilterOutcome> outcomes(lm_ids.size());
+
+            // Parallel read-only Gauss-Newton refinement and reprojection/parallax evaluation.
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, lm_ids.size(), 256),
+                              [&](const tbb::blocked_range<size_t>& r) {
+                                  std::vector<ObsView> views;
+                                  std::vector<Eigen::Vector3d> dirs;
+                                  for (size_t idx = r.begin(); idx < r.end(); ++idx) {
+                                      const uint32_t lm_id = lm_ids[idx];
+                                      const auto lm = map_.getLandmark(lm_id);
+                                      if (!lm || lm->erased)
+                                          continue;
+                                      views.clear();
+                                      views.reserve(lm->observations.size());
+                                      for (const auto& [kf_id, obs_idx] : lm->observations) {
+                                          const auto kf = map_.getKeyframe(kf_id);
+                                          if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                                              continue;
+                                          const auto& o = kf->observations[obs_idx];
+                                          const unsigned eff_s = camera_.effectiveSensor(o.sensor, kf->mono_camera_index);
+                                          const SE3 obs_pose = kf_obs_pose(*kf, eff_s);
+                                          const Eigen::Vector3d obs_origin = kf_obs_origin(o);
+                                          const Eigen::Vector3d obs_dir = kf_obs_dir(o);
+                                          const SE3 T_wc = obs_pose.inverse();
+                                          views.push_back({kf_id, obs_idx, obs_pose, T_wc * obs_origin,
+                                                           obs_origin, obs_dir, o.pixel,
+                                                           static_cast<uint8_t>(eff_s)});
+                                      }
+                                      auto& out = outcomes[idx];
+                                      if (views.size() < 2) {
+                                          out.action = FilterOutcome::Action::Erase;
+                                          continue;
+                                      }
+                                      Eigen::Vector3d pos = lm->position;
+                                      if (!refine_point_gn(views, pos, max_reproj_px)) {
+                                          out.action = FilterOutcome::Action::Erase;
+                                          continue;
+                                      }
+                                      dirs.clear();
+                                      for (const auto& v : views) {
+                                          Eigen::Vector2d uv;
+                                          const Eigen::Vector3d pc = v.pose_cw * pos;
+                                          if (!proj_cam.projectRig(v.sensor, pc, uv, true) ||
+                                              (uv - v.pixel).squaredNorm() > max_sq) {
+                                              out.drop_obs.emplace_back(v.kf_id, v.obs_idx);
+                                          } else {
+                                              const Eigen::Vector3d dv = pos - v.sensor_world;
+                                              const double dn = dv.norm();
+                                              if (dn > 1e-4 && std::isfinite(dn))
+                                                  dirs.push_back(dv / dn);
+                                          }
+                                      }
+                                      double min_cos = 1.0;
+                                      const size_t dn = std::min<size_t>(dirs.size(), 16);
+                                      for (size_t a = 0; a < dn; ++a)
+                                          for (size_t b = a + 1; b < dn; ++b)
+                                              min_cos = std::min(min_cos, dirs[a].dot(dirs[b]));
+                                      out.par_deg = std::acos(std::clamp(min_cos, -1.0, 1.0)) * kRadToDeg;
+                                      out.pos = pos;
+                                      out.action = FilterOutcome::Action::Update;
+                                  }
+                              });
+
+            // Deterministic sequential commit in exact lm_ids order.
+            for (size_t idx = 0; idx < lm_ids.size(); ++idx) {
+                const auto& out = outcomes[idx];
+                if (out.action == FilterOutcome::Action::Skip)
+                    continue;
+                const uint32_t lm_id = lm_ids[idx];
                 auto lm = map_.getLandmark(lm_id);
                 if (!lm || lm->erased)
                     continue;
-                views.clear();
-                views.reserve(lm->observations.size());
-                for (const auto& [kf_id, obs_idx] : lm->observations) {
-                    const auto kf = map_.getKeyframe(kf_id);
-                    if (!kf || kf->erased || obs_idx >= kf->observations.size())
-                        continue;
-                    const auto& o = kf->observations[obs_idx];
-                    const unsigned eff_s = camera_.effectiveSensor(o.sensor, kf->mono_camera_index);
-                    const SE3 obs_pose = kf_obs_pose(*kf, eff_s);
-                    const Eigen::Vector3d obs_origin = kf_obs_origin(o);
-                    const Eigen::Vector3d obs_dir = kf_obs_dir(o);
-                    const SE3 T_wc = obs_pose.inverse();
-                    views.push_back({kf_id, obs_idx, obs_pose, T_wc * obs_origin,
-                                     obs_origin, obs_dir, o.pixel,
-                                     static_cast<uint8_t>(eff_s)});
-                }
-                if (views.size() < 2) {
+                if (out.action == FilterOutcome::Action::Erase) {
                     map_.eraseLandmark(lm_id, 2);
                     ++out_erased_lms;
                     continue;
                 }
-                Eigen::Vector3d pos = lm->position;
-                if (!refine_point_gn(views, pos, max_reproj_px)) {
-                    map_.eraseLandmark(lm_id, 2);
-                    ++out_erased_lms;
-                    continue;
-                }
-                drop_obs.clear();
-                dirs.clear();
-                for (const auto& v : views) {
-                    Eigen::Vector2d uv;
-                    const Eigen::Vector3d pc = v.pose_cw * pos;
-                    if (!proj_cam.projectRig(v.sensor, pc, uv, true) ||
-                        (uv - v.pixel).squaredNorm() > max_sq) {
-                        drop_obs.emplace_back(v.kf_id, v.obs_idx);
-                    } else {
-                        const Eigen::Vector3d dv = pos - v.sensor_world;
-                        const double dn = dv.norm();
-                        if (dn > 1e-4 && std::isfinite(dn))
-                            dirs.push_back(dv / dn);
-                    }
-                }
-                for (const auto& [kf_id, obs_idx] : drop_obs) {
+                for (const auto& [kf_id, obs_idx] : out.drop_obs) {
                     map_.removeObservation(kf_id, obs_idx);
                     ++out_removed_obs;
                 }
-                double min_cos = 1.0;
-                const size_t dn = std::min<size_t>(dirs.size(), 16);
-                for (size_t a = 0; a < dn; ++a)
-                    for (size_t b = a + 1; b < dn; ++b)
-                        min_cos = std::min(min_cos, dirs[a].dot(dirs[b]));
-                const double par_deg = std::acos(std::clamp(min_cos, -1.0, 1.0)) * kRadToDeg;
                 const double min_par = (lm->observations.size() <= 2) ? min_par_2view_deg : min_par_multi_deg;
-                if (lm->observations.size() < 2 || !std::isfinite(par_deg) || par_deg < min_par) {
+                if (lm->observations.size() < 2 || !std::isfinite(out.par_deg) || out.par_deg < min_par) {
                     map_.eraseLandmark(lm_id, 2);
                     ++out_erased_lms;
                     continue;
                 }
-                lm->position = pos;
+                lm->position = out.pos;
                 map_.updateLandmarkGeometry(*lm);
                 map_.dirty_landmarks.insert(lm_id);
             }
@@ -15142,7 +15509,8 @@ namespace lfs::slam::engine {
         maybeLogTrackingProgress(/*force=*/true);
 
         BaStats stats;
-        if (!(config_.final_global_ba_budget_seconds > 0.0) || stop_.stop_requested()) {
+        const double total_budget = final_global_ba_budget_seconds_.load();
+        if (!(total_budget > 0.0) || stop_.stop_requested()) {
             if (!stop_.stop_requested() &&
                 (early_mono_calibrated_ || early_mono_calib_passes_ > 0 || map_.warp_epoch > 0)) {
                 std::lock_guard lock(map_.mutex);
@@ -15219,7 +15587,6 @@ namespace lfs::slam::engine {
         }
 
         const auto ba_start = std::chrono::steady_clock::now();
-        const double total_budget = config_.final_global_ba_budget_seconds;
         // Refine monocular intrinsics automatically for auto-estimated profiles
         // (auto pinhole or auto circular fisheye) and nominal embedded fisheye profiles
         // (anchored tightly to their factory prior); preserve supplied calibration files intact.
@@ -15254,7 +15621,8 @@ namespace lfs::slam::engine {
                                       double outlier_chi2 = 5.991,
                                       double imu_weight_mult = 75.0,
                                       bool lock_metric_scale = false,
-                                      double gps_noise_mult = 1.5) -> BaStats {
+                                      double gps_noise_mult = 1.5,
+                                      double relative_gain_tol_override = 0.0) -> BaStats {
             BaStats pass_stats;
             if (!(budget_seconds > 0.25) || stop_.stop_requested())
                 return pass_stats;
@@ -15765,7 +16133,9 @@ namespace lfs::slam::engine {
             opts.reject_outliers = true;
             const bool opt_nominal_embedded = opt_mono && camera_.monoCalibration().isNominalEmbeddedFisheye();
             opts.optimize_mono_intrinsics = opt_mono;
-            opts.relative_gain_tol = (opt_mono && !camera_.isRig()) ? 2e-6 : 1e-5;
+            opts.relative_gain_tol =
+                relative_gain_tol_override > 0.0 ? relative_gain_tol_override
+                                                 : ((opt_mono && !camera_.isRig()) ? 2e-6 : 1e-5);
             opts.optimize_principal_point =
                 opt_mono && (opt_nominal_embedded ? (ba_poses.size() >= 10 && ba_points.size() >= 80)
                                                   : (ba_poses.size() >= 15 && ba_points.size() >= 500));
@@ -15826,7 +16196,9 @@ namespace lfs::slam::engine {
         // Visual-Inertial metric rescaling, gravity Z-up alignment, and automatic gyro-driven
         // rotational rolling-shutter self-calibration & deskewing (when a calibrated metric IMU
         // is attached to keyframes).
+        bool clean_vi_fit = false;
         auto run_vi_metric_calibration = [&](bool apply_rescale, bool run_rs_calib) -> bool {
+            clean_vi_fit = false;
             struct ViClipGroup {
                 uint32_t clip_id = 0;
                 std::shared_ptr<const ImuMeasurements> imu_src;
@@ -15922,6 +16294,7 @@ namespace lfs::slam::engine {
             if (!have_candidate || !imu_src)
                 return false;
 
+            clean_vi_fit = passes_observability(aligned) && aligned.gyro_median_error_deg < 0.15;
             const ViMetricState prev_vi_state = vi_state;
             vi_state.active = true;
             vi_state.last_rescale = aligned.metres_per_unit;
@@ -15946,48 +16319,66 @@ namespace lfs::slam::engine {
             auto refine_structure_fixed_poses = [&]() {
                 std::lock_guard lock(map_.mutex);
                 constexpr double kDelta2 = 2.447 * 2.447;
+                std::vector<Landmark*> active_lms;
+                active_lms.reserve(map_.landmarks.size());
                 for (auto& [lm_id, lm] : map_.landmarks) {
-                    if (!lm || lm->erased || lm->observations.size() < 2)
+                    (void)lm_id;
+                    if (lm && !lm->erased && lm->observations.size() >= 2)
+                        active_lms.push_back(lm.get());
+                }
+                std::vector<Eigen::Vector3d> refined_pos(active_lms.size());
+                std::vector<uint8_t> refined_ok(active_lms.size(), 0);
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, active_lms.size(), 256),
+                                  [&](const tbb::blocked_range<size_t>& r) {
+                                      for (size_t idx = r.begin(); idx < r.end(); ++idx) {
+                                          const Landmark* lm = active_lms[idx];
+                                          Eigen::Vector3d X = lm->position;
+                                          for (int iter = 0; iter < 5; ++iter) {
+                                              Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                                              Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                                              int valid_obs = 0;
+                                              for (const auto& [kf_id, obs_idx] : lm->observations) {
+                                                  const auto kf = map_.getKeyframe(kf_id);
+                                                  if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                                                      continue;
+                                                  const auto& obs = kf->observations[obs_idx];
+                                                  const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
+                                                  Eigen::Vector2d uv;
+                                                  Eigen::Matrix<double, 2, 3> J_proj;
+                                                  if (!camera_.projectRigWithJacobian(s, kf->pose_cw * X, uv, J_proj, false))
+                                                      continue;
+                                                  const Eigen::Vector2d r_vec = uv - obs.pixel;
+                                                  const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                                                  const double e2 = iv * r_vec.squaredNorm();
+                                                  const double w = e2 <= kDelta2 ? 1.0 : std::sqrt(kDelta2 / e2);
+                                                  const Eigen::Matrix<double, 2, 3> J = J_proj * kf->pose_cw.R;
+                                                  H.noalias() += (w * iv) * (J.transpose() * J);
+                                                  g.noalias() += (w * iv) * (J.transpose() * r_vec);
+                                                  ++valid_obs;
+                                              }
+                                              if (valid_obs < 2)
+                                                  break;
+                                              H.diagonal().array() += 1e-4;
+                                              const Eigen::Vector3d dX = H.ldlt().solve(-g);
+                                              if (!dX.allFinite() || dX.squaredNorm() > 4.0)
+                                                  break;
+                                              X += dX;
+                                              if (dX.squaredNorm() < 1e-8)
+                                                  break;
+                                          }
+                                          if (X.allFinite()) {
+                                              refined_pos[idx] = X;
+                                              refined_ok[idx] = 1;
+                                          }
+                                      }
+                                  });
+                for (size_t idx = 0; idx < active_lms.size(); ++idx) {
+                    if (!refined_ok[idx])
                         continue;
-                    Eigen::Vector3d X = lm->position;
-                    for (int iter = 0; iter < 5; ++iter) {
-                        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
-                        Eigen::Vector3d g = Eigen::Vector3d::Zero();
-                        int valid_obs = 0;
-                        for (const auto& [kf_id, obs_idx] : lm->observations) {
-                            const auto kf = map_.getKeyframe(kf_id);
-                            if (!kf || kf->erased || obs_idx >= kf->observations.size())
-                                continue;
-                            const auto& obs = kf->observations[obs_idx];
-                            const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
-                            Eigen::Vector2d uv;
-                            Eigen::Matrix<double, 2, 3> J_proj;
-                            if (!camera_.projectRigWithJacobian(s, kf->pose_cw * X, uv, J_proj, false))
-                                continue;
-                            const Eigen::Vector2d r = uv - obs.pixel;
-                            const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
-                            const double e2 = iv * r.squaredNorm();
-                            const double w = e2 <= kDelta2 ? 1.0 : std::sqrt(kDelta2 / e2);
-                            const Eigen::Matrix<double, 2, 3> J = J_proj * kf->pose_cw.R;
-                            H.noalias() += (w * iv) * (J.transpose() * J);
-                            g.noalias() += (w * iv) * (J.transpose() * r);
-                            ++valid_obs;
-                        }
-                        if (valid_obs < 2)
-                            break;
-                        H.diagonal().array() += 1e-4;
-                        const Eigen::Vector3d dX = H.ldlt().solve(-g);
-                        if (!dX.allFinite() || dX.squaredNorm() > 4.0)
-                            break;
-                        X += dX;
-                        if (dX.squaredNorm() < 1e-8)
-                            break;
-                    }
-                    if (X.allFinite()) {
-                        lm->position = X;
-                        map_.updateLandmarkGeometry(*lm);
-                        map_.dirty_landmarks.insert(lm->id);
-                    }
+                    Landmark* lm = active_lms[idx];
+                    lm->position = refined_pos[idx];
+                    map_.updateLandmarkGeometry(*lm);
+                    map_.dirty_landmarks.insert(lm->id);
                 }
                 map_.bumpGeometryVersion();
             };
@@ -16011,6 +16402,7 @@ namespace lfs::slam::engine {
                 const bool metric_outlier =
                     poor_observability || (already_metric && !(sc > 0.05 && sc < 20.0));
                 if (metric_outlier) {
+                    clean_vi_fit = false;
                     LOG_WARN("VI metric map rescaling rejected (metric={}, s={:.5f}, eiv={:.4f}, s_std={:.3f}, "
                              "|ba|={:.3f}, pos_rms={:.3f}m, vel_rms={:.3f}m/s, gmed={:.3f}deg)",
                              already_metric ? 1 : 0, sc, aligned.eiv_spread, aligned.scale_std_rel,
@@ -16499,11 +16891,16 @@ namespace lfs::slam::engine {
         const auto cal_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
         const auto lens_observations =
             opt_mono_intrinsics ? snapshotLensObservations() : std::vector<LensObservation>{};
-        const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.45);
+        const bool pre_deskew_rig_vi =
+            pre_vi_ok && !opt_mono_intrinsics && camera_.isRig() && !camera_.isMultiCameraRig() && !vi_state.deskewed;
+        const double pass1_budget =
+            total_budget * (opt_mono_intrinsics ? 0.60 : (pre_deskew_rig_vi ? 0.22 : 0.45));
+        const int pass1_max_iterations = opt_mono_intrinsics ? 80 : (pre_deskew_rig_vi ? 16 : 45);
+        const int pass1_second_pass = opt_mono_intrinsics ? 35 : (pre_deskew_rig_vi ? 4 : 14);
         stats = run_global_ba_pass(
             pass1_budget,
-            opt_mono_intrinsics ? 80 : 45,
-            opt_mono_intrinsics ? 35 : 14,
+            pass1_max_iterations,
+            pass1_second_pass,
             10000.0,
             opt_mono_intrinsics,
             1.5,
@@ -16511,7 +16908,17 @@ namespace lfs::slam::engine {
             1e-5,
             rigid_ba_outlier_chi2,
             stage3a_lock_scale ? 140.0 : 90.0,
-            stage3a_lock_scale);
+            stage3a_lock_scale,
+            1.5,
+            pre_deskew_rig_vi ? 5e-5 : 0.0);
+        // Capture the primary solve before recalibration and settling accumulate into stats.
+        bool short_rig_polish = false;
+        if (offlineRigWithFinalBA() && hasLiveRigVi() && pre_vi_ok && clean_vi_fit && !stage3a_lock_scale &&
+            stats.applied && !stats.budget_exhausted && stats.iterations > 0 && stats.iterations < pass1_max_iterations &&
+            std::isfinite(stats.initial_cost) && stats.final_cost < 0.5 * stats.initial_cost) {
+            std::lock_guard lock(map_.mutex);
+            short_rig_polish = map_.numKeyframes() >= 500;
+        }
         if (on_progress)
             on_progress();
 
@@ -16556,6 +16963,7 @@ namespace lfs::slam::engine {
                         updateCameraModel(refined);
                 }
                 const bool need_settle = did_post3a_rescale || stage3a_lock_scale || vi_state.deskewed;
+                short_rig_polish = short_rig_polish && !need_settle;
                 if (need_settle && !stop_.stop_requested()) {
                     const double elapsed_vi =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
@@ -16633,9 +17041,15 @@ namespace lfs::slam::engine {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             return (total_budget - elapsed_now) > 3.0;
         }();
-        // When Stage 3E high-res keyframe refinement is genuinely eligible, one wide-baseline Stage 3B
-        // pass is sufficient to straighten warm-start poses before switching to high-res SIFT.
-        const int max_polish_passes = can_run_highres ? 1 : (opt_mono_intrinsics ? 4 : 2);
+        // When Stage 3E high-res keyframe refinement is genuinely eligible, or when a metric-locked
+        // rolling-shutter-deskewed rig has already settled through Pass 1 + VI + RS + Pass 2,
+        // one wide-baseline Stage 3B covisibility-enrichment + BA pass suffices and avoids
+        // late Sim3 P3P warps destabilizing an already-converged metric map.
+        const bool metric_deskewed_rig =
+            !opt_mono_intrinsics && camera_.isRig() && !camera_.isMultiCameraRig() &&
+            vi_state.active && vi_state.map_rescaled && vi_state.deskewed && clean_vi_fit;
+        const int max_polish_passes =
+            (can_run_highres || metric_deskewed_rig) ? 1 : (opt_mono_intrinsics ? 4 : 2);
         for (int polish = 0; polish < max_polish_passes && stats.applied && !stop_.stop_requested(); ++polish) {
             const double elapsed_p =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
@@ -16651,7 +17065,7 @@ namespace lfs::slam::engine {
             std::vector<DeferredLoopSeed> polish_seeds;
             size_t links = enrichSpatialCovisibility(
                 /*allow_pnp_bridge=*/allow_pnp,
-                (polish == 0 && config_.enable_loop_closure) ? &polish_seeds : nullptr,
+                (polish == 0 && config_.enable_loop_closure && !metric_deskewed_rig) ? &polish_seeds : nullptr,
                 gate_px,
                 /*wide_baseline=*/true);
             bool applied_polish_seeds = false;
@@ -16686,8 +17100,15 @@ namespace lfs::slam::engine {
             const double elapsed_b =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             const double avail_b = std::max(0.0, total_budget - elapsed_b - reserve_stage3d);
-            const double pass_budget = applied_polish_seeds ? std::min(24.0, avail_b)
-                                                            : std::min(20.0, avail_b);
+            // Keep the full budget after loop corrections or an uncertain post-BA VI fit.
+            if (applied_polish_seeds)
+                short_rig_polish = false;
+            double pass_cap = applied_polish_seeds ? 24.0 : 20.0;
+            if ((short_rig_polish || metric_deskewed_rig) && clean_vi_fit &&
+                std::abs(vi_state.last_rescale - 1.0) <= 0.015) {
+                pass_cap = metric_deskewed_rig ? 7.5 : 12.0;
+            }
+            const double pass_budget = std::min(pass_cap, avail_b);
             const bool worth_running =
                 (polish == 0) ? (links >= 100 || rel_drop >= 1e-3 || !polish_seeds.empty())
                               : (links >= 150 || prev_intr_shifted);
@@ -16698,8 +17119,8 @@ namespace lfs::slam::engine {
             const double pre_ba_sq = allow_pnp ? 3600.0 : 225.0;
             const auto pass_p = run_global_ba_pass(
                 pass_budget,
-                opt_mono_intrinsics ? 45 : 22,
-                opt_mono_intrinsics ? 20 : 8,
+                opt_mono_intrinsics ? 45 : (metric_deskewed_rig ? 8 : 22),
+                opt_mono_intrinsics ? 20 : (metric_deskewed_rig ? 4 : 8),
                 pre_ba_sq,
                 opt_mono_intrinsics,
                 2.0,
@@ -16832,8 +17253,11 @@ namespace lfs::slam::engine {
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
                 const double rem_r = std::max(0.0, total_budget - elapsed_r);
+                const bool concise_rig_retri =
+                    offlineRigWithFinalBA() && !opt_mono_intrinsics && vi_state.deskewed && clean_vi_fit;
                 const double reserve_u = (vi_state.active && rem_r > 3.5) ? 2.0 : 0.0;
-                const double retri_budget = std::min(24.0, std::max(0.0, rem_r - reserve_u));
+                const double retri_budget =
+                    std::min(concise_rig_retri ? 10.0 : 24.0, std::max(0.0, rem_r - reserve_u));
                 if (retri_budget <= 0.5)
                     break;
                 const auto cal_pre_r = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
@@ -16844,8 +17268,8 @@ namespace lfs::slam::engine {
                 // noise without unwinding long-span corridor scale.
                 const auto pass_r = run_global_ba_pass(
                     retri_budget,
-                    opt_mono_intrinsics ? (r_round == 0 ? 60 : 35) : 35,
-                    opt_mono_intrinsics ? 20 : 12,
+                    opt_mono_intrinsics ? (r_round == 0 ? 60 : 35) : (concise_rig_retri ? 10 : 35),
+                    opt_mono_intrinsics ? 20 : (concise_rig_retri ? 4 : 12),
                     16.0,
                     opt_mono_intrinsics,
                     1.5,
@@ -16865,7 +17289,8 @@ namespace lfs::slam::engine {
                 if (vi_state.active && !stop_.stop_requested()) {
                     const double elapsed_u =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                    const double unbias_budget = std::min(6.0, std::max(0.0, total_budget - elapsed_u));
+                    const double unbias_budget =
+                        std::min(concise_rig_retri ? 3.0 : 6.0, std::max(0.0, total_budget - elapsed_u));
                     if (unbias_budget > 0.4) {
                         // Generous reprojection gate (1e6) keeps collapsed-depth pre-gating active
                         // while avoiding destructive pruning after pass_r already filtered outliers.

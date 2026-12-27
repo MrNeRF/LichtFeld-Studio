@@ -24,18 +24,22 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <future>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1298,12 +1302,143 @@ namespace lfs::preprocessing {
                 ready.tensor.set_stream(stream);
                 return ready;
             };
-            std::deque<std::future<void>> pending_masks;
-            const auto finish_mask = [&] {
-                auto next = std::move(pending_masks.front());
-                pending_masks.pop_front();
-                next.get();
+            struct MaskDeliveryItem {
+                Tensor keep;
+                std::shared_ptr<MaskCompletion> completion;
+                size_t image = 0;
+                float score = 0.0f;
+                bool reliable = false;
             };
+            class MaskDeliveryPool {
+            public:
+                explicit MaskDeliveryPool(std::function<void(size_t, const Tensor&, float, bool)> deliver_fn)
+                    : deliver_(std::move(deliver_fn)) {}
+                ~MaskDeliveryPool() { shutdown(); }
+                MaskDeliveryPool(const MaskDeliveryPool&) = delete;
+                MaskDeliveryPool& operator=(const MaskDeliveryPool&) = delete;
+
+                void push(MaskDeliveryItem item, const int cuda_device) {
+                    bool wait_backpressure = false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (!started_) {
+                            cuda_device_ = cuda_device;
+                            started_ = true;
+                            constexpr size_t kWorkers = 2;
+                            workers_.reserve(kWorkers);
+                            for (size_t w = 0; w < kWorkers; ++w)
+                                workers_.emplace_back([this] { workerLoop(); });
+                        }
+                        queue_.push_back(std::move(item));
+                        ++pushed_;
+                        wait_backpressure = (pushed_ >= kPendingMaskWrites);
+                    }
+                    cv_not_empty_.notify_one();
+                    if (!wait_backpressure)
+                        return;
+                    std::exception_ptr first_err;
+                    {
+                        std::unique_lock lock(mutex_);
+                        cv_not_full_.wait(lock, [&] {
+                            return queue_.size() + inflight_ < kPendingMaskWrites || !errors_.empty();
+                        });
+                        if (!errors_.empty()) {
+                            first_err = errors_.front();
+                            errors_.pop_front();
+                        }
+                    }
+                    if (first_err)
+                        std::rethrow_exception(first_err);
+                }
+
+                void drainThrowFirst() {
+                    shutdown();
+                    if (!errors_.empty()) {
+                        auto err = errors_.front();
+                        errors_.pop_front();
+                        std::rethrow_exception(err);
+                    }
+                }
+
+                void drainRemaining(const std::function<void(std::exception_ptr)>& on_error) {
+                    shutdown();
+                    while (!errors_.empty()) {
+                        auto err = errors_.front();
+                        errors_.pop_front();
+                        on_error(err);
+                    }
+                }
+
+            private:
+                void shutdown() {
+                    {
+                        std::lock_guard lock(mutex_);
+                        closing_ = true;
+                    }
+                    cv_not_empty_.notify_all();
+                    for (auto& t : workers_) {
+                        if (t.joinable())
+                            t.join();
+                    }
+                    workers_.clear();
+                    started_ = false;
+                    closing_ = false;
+                }
+
+                void workerLoop() {
+                    const cudaError_t dev_err = cudaSetDevice(cuda_device_);
+                    if (dev_err != cudaSuccess) {
+                        std::lock_guard lock(mutex_);
+                        try {
+                            LFS_CUDA_CHECK(dev_err);
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): captured into errors_ and rethrown to caller on push/drain
+                            errors_.push_back(std::current_exception());
+                        }
+                        cv_not_full_.notify_all();
+                        return;
+                    }
+                    while (true) {
+                        MaskDeliveryItem item;
+                        {
+                            std::unique_lock lock(mutex_);
+                            cv_not_empty_.wait(lock, [&] { return closing_ || !queue_.empty(); });
+                            if (queue_.empty())
+                                return;
+                            item = std::move(queue_.front());
+                            queue_.pop_front();
+                            ++inflight_;
+                        }
+                        try {
+                            LFS_CUDA_CHECK(cudaEventSynchronize(item.completion->ready));
+                            deliver_(item.image, item.keep, item.score, item.reliable);
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): captured into errors_ and rethrown to caller on push/drain
+                            std::lock_guard lock(mutex_);
+                            errors_.push_back(std::current_exception());
+                        }
+                        {
+                            std::lock_guard lock(mutex_);
+                            --inflight_;
+                        }
+                        cv_not_full_.notify_all();
+                    }
+                }
+
+                std::function<void(size_t, const Tensor&, float, bool)> deliver_;
+                int cuda_device_ = 0;
+                std::mutex mutex_;
+                std::condition_variable cv_not_empty_;
+                std::condition_variable cv_not_full_;
+                std::deque<MaskDeliveryItem> queue_;
+                std::deque<std::exception_ptr> errors_;
+                std::vector<std::thread> workers_;
+                size_t inflight_ = 0;
+                size_t pushed_ = 0;
+                bool started_ = false;
+                bool closing_ = false;
+            };
+            MaskDeliveryPool delivery_pool(deliver_mask);
             // Keep captured model/input state alive until every writer has finished,
             // including when propagation returns an error before the normal drain.
             const auto propagate = [&]() -> std::expected<VideoMaskReport, Error> {
@@ -1359,7 +1494,7 @@ namespace lfs::preprocessing {
                             if (view) {
                                 rgb = render_operator_view(rgb, *view);
                             }
-                            if (view && index == seed_index && !reverse) {
+                            if (view && options.refine_seed_in_view && index == seed_index && !reverse) {
                                 // Host decisions require a completed download; explicit-stream transfers are asynchronous.
                                 const auto support = tracking_seed.to(Device::CPU).contiguous().to_vector();
                                 size_t closest = 0, area = 0;
@@ -1505,20 +1640,12 @@ namespace lfs::preprocessing {
                                                   (options.mask_ready && score >= kSam2MinIou && current_quality.object_score > 0);
                             auto completion = std::make_shared<MaskCompletion>(stream);
                             ++sam_frames;
-                            pending_masks.push_back(std::async(std::launch::async,
-                                                               [keep, completion, cuda_device, deliver_mask, image, score, reliable]() mutable {
-                                                                   LFS_CUDA_CHECK(cudaSetDevice(cuda_device));
-                                                                   LFS_CUDA_CHECK(cudaEventSynchronize(completion->ready));
-                                                                   deliver_mask(size_t(image), keep, score, reliable);
-                                                               }));
-                            if (pending_masks.size() >= kPendingMaskWrites)
-                                finish_mask();
+                            delivery_pool.push({keep, std::move(completion), size_t(image), score, reliable}, cuda_device);
                         }
                     }
                 }
 
-                while (!pending_masks.empty())
-                    finish_mask();
+                delivery_pool.drainThrowFirst();
                 input.notify(VideoMaskStage::Writing, frames.size(), frames.size());
                 result.mask_wall_seconds = seconds(wall_start);
                 return result;
@@ -1542,9 +1669,9 @@ namespace lfs::preprocessing {
                 else
                     outcome = std::unexpected(std::move(outcome.error()).with_suppressed(std::move(error)));
             };
-            while (!pending_masks.empty()) {
+            delivery_pool.drainRemaining([&](std::exception_ptr eptr) {
                 try {
-                    finish_mask();
+                    std::rethrow_exception(eptr);
                 } catch (const lfs::Exception& error) {
                     record_writer_error(error.error());
                 } catch (const std::exception& error) {
@@ -1554,7 +1681,7 @@ namespace lfs::preprocessing {
                     LOG_ERROR("Video mask writer failed during drain with an unknown exception");
                     record_writer_error(failure(ErrorCode::Internal, "SAM2 video masking failed", "Unknown exception in video mask writer"));
                 }
-            }
+            });
             return outcome;
         } catch (const MaskingCancelled&) {
             return std::unexpected(failure(ErrorCode::Cancelled, "Video masking cancelled"));

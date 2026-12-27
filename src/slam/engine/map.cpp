@@ -63,6 +63,9 @@ namespace lfs::slam::engine {
         keyframes.clear();
         landmarks.clear();
         keyframe_order.clear();
+        compaction_cursor_ = 0;
+        ++pose_generation;
+        spatial_dirty_ids.clear();
         recent_landmarks.clear();
         trajectory.clear();
         provenance.clear();
@@ -84,6 +87,7 @@ namespace lfs::slam::engine {
         next_prov_id = 1;
         ++geometry_version;
         warp_epoch = 0;
+        local_ba_epoch = 0;
         publication_reset = true;
     }
 
@@ -95,9 +99,13 @@ namespace lfs::slam::engine {
         next_prov_id = other.next_prov_id;
         geometry_version = other.geometry_version;
         warp_epoch = other.warp_epoch;
+        local_ba_epoch = other.local_ba_epoch;
         keyframes = std::move(other.keyframes);
         landmarks = std::move(other.landmarks);
         keyframe_order = std::move(other.keyframe_order);
+        compaction_cursor_ = std::min(other.compaction_cursor_, keyframe_order.size());
+        ++pose_generation;
+        spatial_dirty_ids.clear();
         recent_landmarks = std::move(other.recent_landmarks);
         trajectory = std::move(other.trajectory);
         provenance = std::move(other.provenance);
@@ -134,6 +142,7 @@ namespace lfs::slam::engine {
         kf->id = next_kf_id++;
         keyframes[kf->id] = kf;
         keyframe_order.push_back(kf->id);
+        spatial_dirty_ids.insert(kf->id);
         place_db.add(kf->id, kf->place_sig);
         if (kf->has_neural_place_sig)
             place_db.addNeural(kf->id, kf->neural_place_sig);
@@ -317,6 +326,10 @@ namespace lfs::slam::engine {
                 eraseKeyframeImpl(id, true);
             }
         }
+        // Only removals in the compacted prefix shift the first unvisited slot.
+        const auto prefix_end = keyframe_order.begin() + std::min(compaction_cursor_, keyframe_order.size());
+        compaction_cursor_ = std::count_if(keyframe_order.begin(), prefix_end,
+                                           [&](uint32_t id) { return !ids.contains(id); });
         std::erase_if(keyframe_order, [&](uint32_t id) { return ids.contains(id); });
         std::erase_if(loop_measurements, [&](const auto& item) {
             return ids.contains(item.first.first) || ids.contains(item.first.second);
@@ -397,6 +410,7 @@ namespace lfs::slam::engine {
         kf->erased = true;
         place_db.remove(kf_id);
         keyframes.erase(it);
+        spatial_dirty_ids.insert(kf_id);
         dirty_keyframes.erase(kf_id);
         dirty_pose_keyframes.erase(kf_id);
         dirty_covisibility_keyframes.erase(kf_id);
@@ -625,6 +639,7 @@ namespace lfs::slam::engine {
     }
 
     void SlamMap::markKeyframePoseDirty(const uint32_t kf_id) {
+        spatial_dirty_ids.insert(kf_id);
         dirty_keyframes.insert(kf_id);
         dirty_pose_keyframes.insert(kf_id);
     }
@@ -1585,12 +1600,13 @@ namespace lfs::slam::engine {
     }
 
     size_t SlamMap::compactHistoricalKeyframes(const size_t keep_recent) {
+        compaction_cursor_ = std::min(compaction_cursor_, keyframe_order.size());
         if (keyframe_order.size() <= keep_recent)
             return 0;
         const size_t cutoff = keyframe_order.size() - keep_recent;
         size_t compacted = 0;
-        for (size_t i = 0; i < cutoff; ++i) {
-            const auto kf = getKeyframe(keyframe_order[i]);
+        for (; compaction_cursor_ < cutoff; ++compaction_cursor_) {
+            const auto kf = getKeyframe(keyframe_order[compaction_cursor_]);
             if (!kf || kf->compacted)
                 continue;
             kf->compactStorage();

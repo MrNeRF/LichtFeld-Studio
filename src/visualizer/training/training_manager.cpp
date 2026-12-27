@@ -1221,6 +1221,8 @@ namespace lfs::vis {
             if (storage_result) {
                 splat_storage_ = std::move(*storage_result);
                 auto make_interop_allocator = [this, vk_ctx] {
+                    core::ScopedTimer timer("Training Vulkan import", 50.0,
+                                            core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                     return makeSplatExportableInteropAllocator(
                         *vk_ctx, *splat_storage_, &splat_interop_parent_);
                 };
@@ -1437,12 +1439,15 @@ namespace lfs::vis {
 
     void TrainerManager::setupStateMachineCallbacks() {
         state_machine_.setStateChangeCallback([this](TrainingState, TrainingState new_state) {
-            const bool training_cache_active =
-                new_state == TrainingState::Starting ||
-                new_state == TrainingState::Running ||
-                new_state == TrainingState::Paused ||
-                new_state == TrainingState::Stopping;
-            lfs::core::SizeBucketedPool::instance().set_training_active(training_cache_active);
+            // Entering the training budget can evict cached CUDA blocks. The
+            // initialization worker performs that sweep before allocating the model.
+            if (new_state != TrainingState::Starting) {
+                const bool training_cache_active =
+                    new_state == TrainingState::Running ||
+                    new_state == TrainingState::Paused ||
+                    new_state == TrainingState::Stopping;
+                lfs::core::SizeBucketedPool::instance().set_training_active(training_cache_active);
+            }
 
             if (new_state == TrainingState::Starting) {
                 auto& store = app_store();
@@ -1450,8 +1455,9 @@ namespace lfs::vis {
                 store.trainer_loaded.set(true);
                 store.training_running.set(false);
                 store.training_state.set("starting");
-                store.total_iterations.set(getTotalIterations());
-                python::update_trainer_loaded(true, getTotalIterations());
+                const int iterations = getTotalIterations();
+                store.total_iterations.set(iterations);
+                python::update_trainer_loaded(true, iterations);
                 python::update_training_state(false, "starting");
             }
 
@@ -2273,6 +2279,7 @@ namespace lfs::vis {
 
     bool TrainerManager::startTraining() {
         LOG_TIMER("TrainerManager::startTraining");
+        core::ScopedTimer start_timer("Training start on viewer", core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
 
         if (!canStart()) {
             LOG_WARN("Cannot start: {}", getActionBlockedReason(TrainingAction::Start));
@@ -2387,6 +2394,7 @@ namespace lfs::vis {
             run();
             return;
         }
+        const auto queued_at = std::chrono::steady_clock::now();
         post_work_and_wait(
             [this](Visualizer::WorkItem work) {
                 if (test_scene_owner_poster_) {
@@ -2394,7 +2402,14 @@ namespace lfs::vis {
                 }
                 return viewer_->postWork(std::move(work));
             },
-            std::move(run),
+            [queued_at, run = std::move(run)] {
+                const auto wait_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - queued_at)
+                                         .count();
+                if (wait_ms >= 50.0)
+                    LOG_INFO("Training scene owner queue wait {:.2f} ms", wait_ms);
+                run();
+            },
             std::move(cancel));
     }
 
@@ -2405,6 +2420,11 @@ namespace lfs::vis {
                 "Trainer disappeared during training initialization"));
         }
 
+        {
+            core::ScopedTimer timer("Training CUDA cache eviction", 50.0,
+                                    core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
+            core::SizeBucketedPool::instance().set_training_active(true);
+        }
         std::optional<PendingFreshStartSnapshot> frozen_start;
         {
             std::lock_guard lock(pending_fresh_start_mutex_);
@@ -2430,6 +2450,8 @@ namespace lfs::vis {
         // so startTraining() can acknowledge Starting while that mutex is used
         // to gate initialization.
         if (!trainer_->isInitialized() && frozen_start) {
+            core::ScopedTimer timer("Training parameter setup", 50.0,
+                                    core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
             if (auto valid = validateFreshStartSnapshot(*frozen_start); !valid)
                 return lfs::Result<void>::failure(std::move(valid.error()));
             trainer_->setParams(frozen_start->params);
@@ -2458,6 +2480,7 @@ namespace lfs::vis {
             std::string snapshot_cancel;
             runOnSceneOwnerThread(
                 [&] {
+                    core::ScopedTimer timer("Training scene snapshot", core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                     scene_rollback.emplace(
                         *scene_,
                         [this](std::function<void()> work) {
@@ -2483,7 +2506,7 @@ namespace lfs::vis {
                             lfs::core::Tensor::trim_memory_pool();
                         });
                     graph_capture = lfs::training::captureTrainingModelGraph(*scene_);
-                    if (!trainer_->isInitialized()) {
+                    if (!trainer_->isInitialized() && !params.dataset.camera_masks.empty()) {
                         all_scene_cameras = scene_->getAllCameras();
                     }
                     if (!trainer_->isInitialized() && !frozen_start) {
@@ -2597,6 +2620,8 @@ namespace lfs::vis {
             } else {
                 capture_cameras = std::move(frozen_cameras);
                 if (!params.dataset.camera_masks.empty()) {
+                    core::ScopedTimer timer("Training camera mask resolution and publication", 50.0,
+                                            core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                     const auto norm_root =
                         params.dataset.data_path.empty()
                             ? std::filesystem::path{}
@@ -2620,6 +2645,8 @@ namespace lfs::vis {
                         runOnSceneOwnerThread(
                             [this] {
                                 if (scene_) {
+                                    core::ScopedTimer path_timer("Training camera path sync", 50.0,
+                                                                 core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                                     const size_t nodes_synced =
                                         scene_->syncCameraAssetPaths(true, /*transient=*/false);
                                     if (nodes_synced == 0) {
@@ -2636,8 +2663,13 @@ namespace lfs::vis {
             if (scene_) {
                 // The shared tensor storage is sized from the assembled model: splats appended with
                 // --add-splat are only known once prepareTrainingModel has loaded them.
-                std::unique_lock scene_lock(trainer_->getRenderMutex());
                 if (!temporal_input) {
+                    core::ScopedTimer timer("Training model preparation", 50.0,
+                                            core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
+                    // With captured inputs a new model is private until the owner-thread install.
+                    std::unique_lock scene_lock(trainer_->getRenderMutex(), std::defer_lock);
+                    if (!graph_capture || graph_capture->training_model)
+                        scene_lock.lock();
                     auto prepared = lfs::training::prepareTrainingModel(
                         params, *scene_, {}, graph_capture ? &*graph_capture : nullptr);
                     if (!prepared)
@@ -2645,7 +2677,6 @@ namespace lfs::vis {
                     pending_install = std::move(*prepared);
                 }
                 auto* const model = pending_install ? pending_install->model.get() : graph_capture->training_model;
-                scene_lock.unlock();
 
                 auto tensor_allocator_result = createTrainingSplatTensorAllocator(
                     params, model ? static_cast<std::size_t>(model->size()) : 0);
@@ -2655,7 +2686,9 @@ namespace lfs::vis {
                 auto tensor_allocator = std::move(*tensor_allocator_result);
                 trainer_->setSplatTensorAllocator(tensor_allocator);
                 if (model) {
-                    scene_lock.lock();
+                    std::unique_lock scene_lock(trainer_->getRenderMutex(), std::defer_lock);
+                    if (!pending_install)
+                        scene_lock.lock();
                     if (auto result = lfs::training::migrateTrainingModelToAllocator(params, *model, tensor_allocator);
                         !result) {
                         return lfs::Result<void>::failure(training_initialization_error(result.error()));
@@ -2673,6 +2706,8 @@ namespace lfs::vis {
                 std::expected<void, std::string> install_result;
                 runOnSceneOwnerThread(
                     [&] {
+                        core::ScopedTimer timer("Training model install", 50.0,
+                                                core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                         if (pending_install) {
                             if (scene_rollback) {
                                 scene_rollback->noteGraphWillMutate();

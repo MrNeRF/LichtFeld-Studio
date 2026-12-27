@@ -297,7 +297,8 @@ namespace lfs::core::tensor_ops {
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
 
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize =
+            (segment_size % 4) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -341,7 +342,8 @@ namespace lfs::core::tensor_ops {
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
         const float inv_size = 1.0f / static_cast<float>(segment_size);
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize =
+            (segment_size % 4) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -383,7 +385,8 @@ namespace lfs::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize =
+            (segment_size % 4) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -425,7 +428,8 @@ namespace lfs::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize =
+            (segment_size % 4) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -464,7 +468,8 @@ namespace lfs::core::tensor_ops {
         const int warp_id = threadIdx.x / 32;
         const int lane = threadIdx.x % 32;
         const int warps_per_block = blockDim.x / 32;
-        const bool can_vectorize = (segment_size % 4) == 0;
+        const bool can_vectorize =
+            (segment_size % 4) == 0 && (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
 
         for (size_t seg_idx = blockIdx.x * warps_per_block + warp_id;
              seg_idx < num_segments;
@@ -1454,6 +1459,12 @@ namespace lfs::core::tensor_ops {
         }
     }
 
+    __global__ void column_init_constant_kernel(float* __restrict__ data, float value, size_t n) {
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (tid < n)
+            data[tid] = value;
+    }
+
     __global__ void column_scale_inplace_kernel(float* __restrict__ data, float scale, size_t n) {
         const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
@@ -1461,9 +1472,162 @@ namespace lfs::core::tensor_ops {
             data[i] *= scale;
     }
 
+    // Narrow-column [M, N] reduction (N <= 16, e.g. [M, 3] point clouds): all 256 threads
+    // stride across rows in parallel instead of idling 253/256 lanes.
+    template <int MaxCols>
+    __global__ void narrow_column_reduce_sum_kernel(
+        const float* __restrict__ input, float* __restrict__ output, size_t M, size_t N) {
+        float acc[MaxCols];
+#pragma unroll
+        for (int c = 0; c < MaxCols; ++c)
+            acc[c] = 0.0f;
+
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t row = tid; row < M; row += stride) {
+            const float* row_ptr = input + row * N;
+            for (size_t c = 0; c < N; ++c)
+                acc[c] += row_ptr[c];
+        }
+
+        for (size_t c = 0; c < N; ++c) {
+            const float reduced = warp_ops::block_reduce_sum(acc[c]);
+            if (threadIdx.x == 0) {
+                if (gridDim.x == 1)
+                    output[c] = reduced;
+                else
+                    atomicAdd(&output[c], reduced);
+            }
+            if (c + 1 < N)
+                __syncthreads();
+        }
+    }
+
+    template <int MaxCols>
+    __global__ void narrow_column_reduce_max_kernel(
+        const float* __restrict__ input, float* __restrict__ output, size_t M, size_t N) {
+        float acc[MaxCols];
+#pragma unroll
+        for (int c = 0; c < MaxCols; ++c)
+            acc[c] = max_reduce_identity<float>();
+
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t row = tid; row < M; row += stride) {
+            const float* row_ptr = input + row * N;
+            for (size_t c = 0; c < N; ++c)
+                acc[c] = ops::max_reduce_op{}(acc[c], row_ptr[c]);
+        }
+
+        for (size_t c = 0; c < N; ++c) {
+            const float reduced = warp_ops::block_reduce_max(acc[c]);
+            if (threadIdx.x == 0) {
+                if (gridDim.x == 1) {
+                    output[c] = reduced;
+                } else {
+                    int* out_int = reinterpret_cast<int*>(output + c);
+                    int old = *out_int, assumed;
+                    do {
+                        assumed = old;
+                        old = atomicCAS(out_int, assumed,
+                                        __float_as_int(ops::max_reduce_op{}(__int_as_float(assumed), reduced)));
+                    } while (assumed != old);
+                }
+            }
+            if (c + 1 < N)
+                __syncthreads();
+        }
+    }
+
+    template <int MaxCols>
+    __global__ void narrow_column_reduce_min_kernel(
+        const float* __restrict__ input, float* __restrict__ output, size_t M, size_t N) {
+        float acc[MaxCols];
+#pragma unroll
+        for (int c = 0; c < MaxCols; ++c)
+            acc[c] = min_reduce_identity<float>();
+
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t row = tid; row < M; row += stride) {
+            const float* row_ptr = input + row * N;
+            for (size_t c = 0; c < N; ++c)
+                acc[c] = ops::min_reduce_op{}(acc[c], row_ptr[c]);
+        }
+
+        for (size_t c = 0; c < N; ++c) {
+            const float reduced = warp_ops::block_reduce_min(acc[c]);
+            if (threadIdx.x == 0) {
+                if (gridDim.x == 1) {
+                    output[c] = reduced;
+                } else {
+                    int* out_int = reinterpret_cast<int*>(output + c);
+                    int old = *out_int, assumed;
+                    do {
+                        assumed = old;
+                        old = atomicCAS(out_int, assumed,
+                                        __float_as_int(ops::min_reduce_op{}(__int_as_float(assumed), reduced)));
+                    } while (assumed != old);
+                }
+            }
+            if (c + 1 < N)
+                __syncthreads();
+        }
+    }
+
     void launch_column_reduce(const float* input, float* output,
                               size_t M, size_t N, ReduceOp op, cudaStream_t stream) {
         constexpr int BLOCK = 256;
+
+        // Specialized full-occupancy path for narrow point/feature matrices [M, N] with N <= 16.
+        if (N > 0 && N <= 16 && M >= 256) {
+            const int max_blocks = std::max(1, GPUConfig::get().optimal_grid_size(BLOCK));
+            const int blocks = static_cast<int>(std::min<size_t>(
+                static_cast<size_t>(max_blocks), (M + BLOCK - 1) / BLOCK));
+            const auto launch_narrow = [&](auto max_cols_tag) {
+                constexpr int kMaxCols = decltype(max_cols_tag)::value;
+                switch (op) {
+                case ReduceOp::Sum:
+                case ReduceOp::Mean:
+                    if (blocks > 1)
+                        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(output, 0, N * sizeof(float), stream),
+                                           "narrow-column-reduce accumulator (columns={})", N);
+                    narrow_column_reduce_sum_kernel<kMaxCols><<<blocks, BLOCK, 0, stream>>>(input, output, M, N);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_sum");
+                    if (op == ReduceOp::Mean) {
+                        const float inv_M = 1.0f / static_cast<float>(M);
+                        column_scale_inplace_kernel<<<1, 32, 0, stream>>>(output, inv_M, N);
+                        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_mean_scale");
+                    }
+                    break;
+                case ReduceOp::Max:
+                    if (blocks > 1) {
+                        column_init_constant_kernel<<<1, 32, 0, stream>>>(output, max_reduce_identity<float>(), N);
+                        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_init_max");
+                    }
+                    narrow_column_reduce_max_kernel<kMaxCols><<<blocks, BLOCK, 0, stream>>>(input, output, M, N);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_max");
+                    break;
+                case ReduceOp::Min:
+                    if (blocks > 1) {
+                        column_init_constant_kernel<<<1, 32, 0, stream>>>(output, min_reduce_identity<float>(), N);
+                        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_init_min");
+                    }
+                    narrow_column_reduce_min_kernel<kMaxCols><<<blocks, BLOCK, 0, stream>>>(input, output, M, N);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.narrow_column_min");
+                    break;
+                default:
+                    LFS_ASSERT_MSG(false,
+                                   "column reduction encountered an unsupported operation");
+                }
+            };
+            if (N <= 4)
+                launch_narrow(std::integral_constant<int, 4>{});
+            else
+                launch_narrow(std::integral_constant<int, 16>{});
+            return;
+        }
+
         int grid_x = (N + BLOCK - 1) / BLOCK;
         int grid_y = 1;
         if (M > 512) {
@@ -1491,16 +1655,18 @@ namespace lfs::core::tensor_ops {
             break;
         case ReduceOp::Max:
             if (grid_y > 1) {
-                thrust::fill(thrust::cuda::par_nosync.on(stream),
-                             thrust::device_ptr<float>(output), thrust::device_ptr<float>(output + N), -FLT_MAX);
+                const int init_blocks = std::max(1, (static_cast<int>(N) + BLOCK - 1) / BLOCK);
+                column_init_constant_kernel<<<init_blocks, BLOCK, 0, stream>>>(output, -FLT_MAX, N);
+                LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.column_init_max");
             }
             column_reduce_max_kernel<<<grid, BLOCK, 0, stream>>>(input, output, M, N);
             LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.column_min_max");
             break;
         case ReduceOp::Min:
             if (grid_y > 1) {
-                thrust::fill(thrust::cuda::par_nosync.on(stream),
-                             thrust::device_ptr<float>(output), thrust::device_ptr<float>(output + N), FLT_MAX);
+                const int init_blocks = std::max(1, (static_cast<int>(N) + BLOCK - 1) / BLOCK);
+                column_init_constant_kernel<<<init_blocks, BLOCK, 0, stream>>>(output, FLT_MAX, N);
+                LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.column_init_min");
             }
             column_reduce_min_kernel<<<grid, BLOCK, 0, stream>>>(input, output, M, N);
             LFS_CUDA_LAUNCH_CHECK(stream, "tensor.warp_reduce.column_min_max");

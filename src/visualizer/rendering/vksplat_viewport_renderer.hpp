@@ -37,6 +37,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -172,6 +173,8 @@ namespace lfs::vis {
         };
 
         LFS_VIS_API VksplatViewportRenderer();
+        struct DeferRenderStream {};
+        explicit VksplatViewportRenderer(DeferRenderStream);
         LFS_VIS_API ~VksplatViewportRenderer();
 
         VksplatViewportRenderer(const VksplatViewportRenderer&) = delete;
@@ -206,6 +209,9 @@ namespace lfs::vis {
         [[nodiscard]] std::uint64_t renderCompleteValue() const {
             return last_submitted_render_value_.load(std::memory_order_acquire);
         }
+
+        void startBackgroundPrewarm(VulkanContext& context);
+        [[nodiscard]] bool prewarmOnly() const { return prewarm_started_ && !context_ && !initialized_; }
 
         // Eagerly create the render stream + completion fence so the trainer↔viewer
         // handshake can be installed before the first live frame submits (covers
@@ -443,6 +449,7 @@ namespace lfs::vis {
             bool model_snapshot_changed = false;
         };
 
+        void finishBackgroundPrewarm(VulkanContext* destination);
         [[nodiscard]] std::expected<void, std::string> ensureInitialized(VulkanContext& context);
         // Returns the next candidate without mutating timeline state. The value
         // is committed only after VulkanGSPipeline confirms vkQueueSubmit
@@ -744,6 +751,14 @@ namespace lfs::vis {
 
         VulkanContext* context_ = nullptr;
         bool initialized_ = false;
+
+        // Only the result crosses threads. The owner joins before device teardown.
+        bool prewarm_started_ = false;
+        VkDevice prewarm_device_ = VK_NULL_HANDLE;
+        std::mutex prewarm_mutex_;
+        VkPipelineCache prewarmed_cache_ = VK_NULL_HANDLE;
+        std::jthread prewarm_thread_;
+
         // Readback ticket ring resources (#1574). Mutable because public readbacks are const.
         mutable std::mutex readback_mutex_;
         mutable ReadbackTicketRing readback_ring_{};

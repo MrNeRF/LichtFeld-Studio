@@ -11,6 +11,7 @@
 #include <Eigen/Core>
 #include <array>
 #include <core/tensor.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -210,7 +211,15 @@ namespace lfs::slam::engine {
         void compactStorage() {
             if (compacted)
                 return;
+            // Loop verification, relocalization and final BA still use the feature
+            // rows and grids. RGB and masks are not owned by historical keyframes.
             descriptors.shrink_to_fit();
+            sensor_poses_cw.shrink_to_fit();
+            sensor_subframe_R.shrink_to_fit();
+            obs_mono_depth.shrink_to_fit();
+            canonical_depth.shrink_to_fit();
+            ordered_covisibles.shrink_to_fit();
+            grids.shrink_to_fit();
             observations.shrink_to_fit();
             landmark_ids.shrink_to_fit();
             for (auto& g : grids)
@@ -295,6 +304,12 @@ namespace lfs::slam::engine {
         uint64_t next_prov_id = 1;
         uint64_t geometry_version = 1;
         uint64_t warp_epoch = 0;
+        uint64_t local_ba_epoch = 0;
+
+        // Consumed by the tracking spatial index under mutex, independently
+        // of the publication dirty sets. Map replacement invalidates all cells.
+        uint64_t pose_generation = 0;
+        std::unordered_set<uint32_t> spatial_dirty_ids;
 
         std::unordered_map<uint32_t, std::shared_ptr<Keyframe>> keyframes;
         std::unordered_map<uint32_t, std::shared_ptr<Landmark>> landmarks;
@@ -353,6 +368,7 @@ namespace lfs::slam::engine {
         }
 
     private:
+        size_t compaction_cursor_ = 0;
         void eraseKeyframeImpl(uint32_t kf_id, bool invalidate_trajectory);
 
     public:

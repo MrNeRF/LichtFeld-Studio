@@ -396,6 +396,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.slam_work_directory_override = ""
         self.slam_revision = -1
         self.next_publish = 0.0
+        self._last_slam_ui_touch = 0.0
         self.match_images: list[Any] = [None, None]
         self.match_ref_images: list[Any] = [None, None]
         self.match_source_frames: list[int | None] = [None, None]
@@ -6077,10 +6078,22 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         changed |= self._poll_sam()
         changed |= self._poll_operator_mask()
         changed |= self._poll_slam_stop()
+        viewport_changed = False
         if self.session is not None and self.slam_phase in ("starting", "running", "finishing", "done"):
             if self.slam_phase != "done" or now - self.finished_at < 6.0:
+                prev_slam_phase = self.slam_phase
+                prev_snap_phase = (self.snap or {}).get("phase")
+                prev_match_rev = self.match_rev
                 if self._poll_slam():
-                    changed = True
+                    viewport_changed = True
+                    phase_changed = (
+                        self.slam_phase != prev_slam_phase
+                        or (self.snap or {}).get("phase") != prev_snap_phase
+                        or self.match_rev != prev_match_rev
+                    )
+                    if phase_changed or now - getattr(self, "_last_slam_ui_touch", 0.0) >= 0.10:
+                        changed = True
+                        self._last_slam_ui_touch = now
             elif self.publisher is not None and self.publisher.name:
                 self.publisher.tick_visuals()
 
@@ -6097,9 +6110,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if hasattr(self.camera, "check_user_override"):
             self.camera.check_user_override()
         if self.camera.update():
-            changed = True
+            viewport_changed = True
         if changed:
             self.touch()
+        elif viewport_changed:
+            lf.ui.request_redraw()
 
         if self._is_tick_busy():
             lf.ui.request_redraw()

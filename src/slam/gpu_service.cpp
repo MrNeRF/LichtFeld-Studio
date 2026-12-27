@@ -1472,9 +1472,20 @@ namespace lfs::slam {
             impl_->depth_release_requested = false;
             Impl::DepthJobItem job;
             job.kind = Impl::DepthJobItem::Kind::Infer;
+            const bool urgent = request.high_priority;
             job.req = std::move(request);
             job.infer_promise = std::move(promise);
-            impl_->depth_queue.push_back(std::move(job));
+            if (urgent) {
+                auto insert_at = impl_->depth_queue.begin();
+                while (insert_at != impl_->depth_queue.end() &&
+                       insert_at->kind == Impl::DepthJobItem::Kind::Infer &&
+                       insert_at->req.high_priority) {
+                    ++insert_at;
+                }
+                impl_->depth_queue.insert(insert_at, std::move(job));
+            } else {
+                impl_->depth_queue.push_back(std::move(job));
+            }
         }
         impl_->depth_cv.notify_one();
         return future;

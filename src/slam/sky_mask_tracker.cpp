@@ -468,21 +468,36 @@ namespace lfs::slam {
             rgb.ndim() != 3 || rgb.shape()[2] != 3 || rgb.dtype() != core::DataType::UInt8) {
             return empty;
         }
-        const core::Tensor cpu_rgb = rgb.device() == core::Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
-        const int src_h = static_cast<int>(cpu_rgb.shape()[0]);
-        const int src_w = static_cast<int>(cpu_rgb.shape()[1]);
-        if (src_w < 32 || src_h < 32)
+        const int orig_h = static_cast<int>(rgb.shape()[0]);
+        const int orig_w = static_cast<int>(rgb.shape()[1]);
+        if (orig_w < 32 || orig_h < 32)
             return empty;
 
         // Downsample compactly to <= 320x240 budget for ~2-4ms low-token DA3 sky inference.
-        int dst_w = src_w;
-        int dst_h = src_h;
+        int dst_w = orig_w;
+        int dst_h = orig_h;
         constexpr double kMaxPixels = 320.0 * 240.0;
         if (double(dst_w) * double(dst_h) > kMaxPixels) {
             const double sc = std::sqrt(kMaxPixels / (double(dst_w) * double(dst_h)));
             dst_w = std::max(64, int(std::lround(double(dst_w) * sc)));
             dst_h = std::max(64, int(std::lround(double(dst_h) * sc)));
         }
+
+        // Pre-stride on CUDA before host readback so we download ~230 KiB instead of 11 MiB.
+        core::Tensor cpu_rgb;
+        if (rgb.device() == core::Device::CUDA) {
+            const int step_y = std::max(1, orig_h / dst_h);
+            const int step_x = std::max(1, orig_w / dst_w);
+            cpu_rgb = (step_y > 1 || step_x > 1)
+                          ? rgb.slice(0, 0, orig_h, step_y).slice(1, 0, orig_w, step_x).contiguous().cpu()
+                          : rgb.contiguous().cpu();
+        } else {
+            cpu_rgb = rgb.contiguous();
+        }
+        const int src_h = static_cast<int>(cpu_rgb.shape()[0]);
+        const int src_w = static_cast<int>(cpu_rgb.shape()[1]);
+        if (src_w < 32 || src_h < 32)
+            return empty;
 
         const unsigned quarter = depthQuarterTurnsForDisplayRotation(display_rotation);
         const glm::ivec2 rot_sz = depthRotatedSize(dst_w, dst_h, quarter);
@@ -522,6 +537,7 @@ namespace lfs::slam {
             req.depth_tokens = std::max(64, config_.depth_tokens);
             req.compute_normal = false;
             req.allow_download = !config_.cache_only;
+            req.high_priority = true;
             req.stop = stop_;
             const auto res = SlamGpuService::instance().inferDepth(std::move(req));
             if (!res.sky_cpu.is_valid() || res.sky_cpu.ndim() < 2)

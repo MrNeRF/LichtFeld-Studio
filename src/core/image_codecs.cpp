@@ -1925,7 +1925,8 @@ namespace lfs::core::image_codecs {
         // The jump stays inside a scalar-only frame; ownership lives in the caller.
         bool encode_jpeg(JpegEncodeState* state, const std::uint8_t* data,
                          int width, int height, int channels, int quality,
-                         const char* comment, std::size_t comment_size, bool full_chroma) {
+                         const char* comment, std::size_t comment_size, bool full_chroma,
+                         std::span<const std::uint8_t> exif_app1) {
             state->codec.err = jpeg_std_error(&state->error.base);
             state->error.base.error_exit = jpeg_error_exit;
             if (setjmp(state->error.jump)) {
@@ -1945,6 +1946,13 @@ namespace lfs::core::image_codecs {
             }
             jpeg_set_quality(&state->codec, std::clamp(quality, 1, 100), TRUE);
             jpeg_start_compress(&state->codec, TRUE);
+            // libjpeg supplies the marker and big-endian length from the payload size.
+            if (exif_app1.size() >= 12 && exif_app1[0] == 0xFF && exif_app1[1] == 0xE1 &&
+                ((std::uint16_t(exif_app1[2]) << 8) | exif_app1[3]) + 2u == exif_app1.size()) {
+                jpeg_write_marker(&state->codec, JPEG_APP0 + 1,
+                                  reinterpret_cast<const JOCTET*>(exif_app1.data() + 4),
+                                  static_cast<unsigned int>(exif_app1.size() - 4));
+            }
             if (comment_size != 0) {
                 jpeg_write_marker(&state->codec, JPEG_COM, reinterpret_cast<const JOCTET*>(comment),
                                   static_cast<unsigned int>(std::min<std::size_t>(comment_size, 65533)));
@@ -1974,6 +1982,13 @@ namespace lfs::core::image_codecs {
     bool write_jpeg(const std::filesystem::path& path, const std::uint8_t* data,
                     const int width, const int height, const int channels, const int quality,
                     const std::optional<std::string>& comment, std::string& error, const bool full_chroma) {
+        return write_jpeg(path, data, width, height, channels, quality, comment, error, full_chroma, {});
+    }
+
+    bool write_jpeg(const std::filesystem::path& path, const std::uint8_t* data,
+                    const int width, const int height, const int channels, const int quality,
+                    const std::optional<std::string>& comment, std::string& error, const bool full_chroma,
+                    std::span<const std::uint8_t> exif_app1) {
         if (!data || width <= 0 || height <= 0 || width > JPEG_MAX_DIMENSION || height > JPEG_MAX_DIMENSION ||
             (channels != 1 && channels != 3)) {
             error = "Unsupported JPEG layout";
@@ -1987,7 +2002,7 @@ namespace lfs::core::image_codecs {
         }
         std::setvbuf(state->file, nullptr, _IOFBF, 256 * 1024);
         if (!encode_jpeg(state.get(), data, width, height, channels, quality,
-                         comment ? comment->data() : nullptr, comment ? comment->size() : 0, full_chroma)) {
+                         comment ? comment->data() : nullptr, comment ? comment->size() : 0, full_chroma, exif_app1)) {
             set_error(error, "JPEG encode failed", state->error.message);
             return false;
         }
@@ -2228,34 +2243,49 @@ namespace lfs::core::image_codecs {
             const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels) *
                                    static_cast<std::size_t>(bit_depth / 8);
             const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+            // Batch exporters already parallelize across images. Share the stripe budget.
+            static std::atomic<unsigned> active_parallel_png_writers{0};
+            struct WriterGuard {
+                const unsigned active_writers = active_parallel_png_writers.fetch_add(1, std::memory_order_relaxed) + 1;
+                ~WriterGuard() { active_parallel_png_writers.fetch_sub(1, std::memory_order_relaxed); }
+            } guard;
+            const unsigned available_threads = std::max(1u, threads / std::max(1u, guard.active_writers));
             // About 4-8 MiB of pixels per stripe keeps every core busy without hurting the ratio.
             const std::size_t total_bytes = row_bytes * static_cast<std::size_t>(height);
             const std::size_t target_stripe_bytes =
                 std::clamp<std::size_t>(total_bytes / std::max<std::size_t>(threads, 1),
                                         std::size_t{512} << 10, std::size_t{8} << 20);
             const int stripe_rows = std::max(16, static_cast<int>(target_stripe_bytes / std::max<std::size_t>(row_bytes, 1)));
-            const int stripe_count = (height + stripe_rows - 1) / stripe_rows;
+            // Each stripe uses one zlib buffer and one IDAT chunk (31-bit length).
+            const auto filtered_bytes = total_bytes + static_cast<std::size_t>(height);
+            const bool single_stripe = available_threads == 1 && filtered_bytes <= PNG_UINT_31_MAX &&
+                                       compressBound(static_cast<uLong>(filtered_bytes)) <= PNG_UINT_31_MAX;
+            const int stripe_count = single_stripe ? 1 : 1 + (height - 1) / stripe_rows;
+            const unsigned pool_size = std::min<unsigned>(available_threads, static_cast<unsigned>(stripe_count));
             const int level = std::clamp(compression_level, 0, 9);
 
             std::vector<PngStripe> stripes(static_cast<std::size_t>(stripe_count));
-            std::atomic<int> next{0};
-            const auto worker = [&] {
-                for (int s = next.fetch_add(1); s < stripe_count; s = next.fetch_add(1)) {
-                    const int y_begin = s * stripe_rows;
-                    const int y_end = std::min(height, y_begin + stripe_rows);
-                    encode_png_stripe(pixels, width, channels, bit_depth, y_begin, y_end,
-                                      s == stripe_count - 1, level,
-                                      stripes[static_cast<std::size_t>(s)]);
-                }
-            };
-            std::vector<std::thread> pool;
-            const unsigned pool_size = std::min<unsigned>(threads, static_cast<unsigned>(stripe_count));
-            pool.reserve(pool_size);
-            for (unsigned t = 1; t < pool_size; ++t)
-                pool.emplace_back(worker);
-            worker();
-            for (auto& thread : pool)
-                thread.join();
+            if (stripe_count == 1) {
+                encode_png_stripe(pixels, width, channels, bit_depth, 0, height, true, level, stripes.front());
+            } else {
+                std::atomic<int> next{0};
+                const auto worker = [&] {
+                    for (int s = next.fetch_add(1); s < stripe_count; s = next.fetch_add(1)) {
+                        const int y_begin = s * stripe_rows;
+                        const int y_end = std::min(height, y_begin + stripe_rows);
+                        encode_png_stripe(pixels, width, channels, bit_depth, y_begin, y_end,
+                                          s == stripe_count - 1, level,
+                                          stripes[static_cast<std::size_t>(s)]);
+                    }
+                };
+                std::vector<std::thread> pool;
+                pool.reserve(pool_size - 1);
+                for (unsigned t = 1; t < pool_size; ++t)
+                    pool.emplace_back(worker);
+                worker();
+                for (auto& thread : pool)
+                    thread.join();
+            }
             if (std::any_of(stripes.begin(), stripes.end(), [](const PngStripe& stripe) { return !stripe.ok; })) {
                 error = "PNG deflate failed";
                 return false;
@@ -2348,7 +2378,10 @@ namespace lfs::core::image_codecs {
         }
         const std::size_t raw_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) *
                                       static_cast<std::size_t>(channels) * static_cast<std::size_t>(bit_depth / 8);
-        if (raw_bytes >= kParallelPngMinBytes) {
+        // Mask exports already run across images. Stream rows through libpng
+        // without allocating full-image stripe buffers or spawning nested pools.
+        const bool fast_gray = channels == 1 && bit_depth == 8 && compression_level <= 1;
+        if (!fast_gray && raw_bytes >= kParallelPngMinBytes) {
             return write_png_parallel(path, static_cast<const std::uint8_t*>(data), width, height, channels,
                                       bit_depth, compression_level, comment, error);
         }
@@ -2379,7 +2412,9 @@ namespace lfs::core::image_codecs {
         png_set_IHDR(png, info, width, height, bit_depth, color_type, PNG_INTERLACE_NONE,
                      PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
         png_set_compression_level(png, std::clamp(compression_level, 0, 9));
-        png_set_compression_strategy(png, Z_DEFAULT_STRATEGY);
+        png_set_compression_strategy(png, fast_gray ? Z_RLE : Z_DEFAULT_STRATEGY);
+        if (fast_gray)
+            png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
         png_text text{};
         if (comment && !comment->empty()) {
             text.compression = PNG_TEXT_COMPRESSION_NONE;

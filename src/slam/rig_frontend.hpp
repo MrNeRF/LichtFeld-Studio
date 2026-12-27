@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stop_token>
 #include <string>
 #include <utility>
@@ -97,6 +98,7 @@ namespace lfs::slam::rig {
         // TensorSift serializes access to its process-wide model.  One
         // extractor is therefore deliberately reused for the two lenses.
         std::unique_ptr<TensorSift> extractor_;
+        std::mutex mask_cache_mutex_;
         std::array<ErodedMaskCache, 2> mask_cache_;
     };
 } // namespace lfs::slam::rig

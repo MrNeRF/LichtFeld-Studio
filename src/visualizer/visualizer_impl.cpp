@@ -2932,16 +2932,25 @@ namespace lfs::vis {
             now - display_refresh_queried_at_ < std::chrono::seconds(1))
             return gui_animation_frame_interval_;
 
+        const bool first_query = display_refresh_queried_at_ == std::chrono::steady_clock::time_point{};
         display_refresh_queried_at_ = now;
         float refresh_rate = 60.0f;
+        bool reported = false;
         if (window_manager_ && window_manager_->getWindow()) {
             const SDL_DisplayID display_id = SDL_GetDisplayForWindow(window_manager_->getWindow());
             if (const SDL_DisplayMode* const mode = SDL_GetCurrentDisplayMode(display_id);
-                mode && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f)
+                mode && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f) {
                 refresh_rate = mode->refresh_rate;
+                reported = true;
+            }
         }
         refresh_rate = std::clamp(refresh_rate, 30.0f, 240.0f);
-        gui_animation_frame_interval_ = 1.0 / static_cast<double>(refresh_rate);
+        const double interval = 1.0 / static_cast<double>(refresh_rate);
+        if (first_query || interval != gui_animation_frame_interval_) {
+            LOG_PERF("frame_pacing.display refresh_hz={} interval_ms={} source={}",
+                     refresh_rate, interval * 1000.0, reported ? "SDL" : "fallback");
+        }
+        gui_animation_frame_interval_ = interval;
         if (rendering_manager_) {
             rendering_manager_->frameDemandLedger().setDisplayInterval(
                 std::chrono::duration_cast<FrameClock::duration>(
@@ -3038,7 +3047,8 @@ namespace lfs::vis {
         // frame instead of rendering continuously through the hover delay.
         // Also min against RmlUi scheduled-update deadlines (CSS transitions, timers)
         // so finite-delay panels wake on time without gui_animation spin.
-        if (gui_manager_) {
+        // A frame already due cannot be brought forward by another panel walk.
+        if (gui_manager_ && (!wait_seconds || *wait_seconds > 0.0)) {
             if (const auto tooltip_wait = gui_manager_->secondsUntilTooltipReveal())
                 consider_timeout(std::max(kTooltipRevealMinWaitSeconds, *tooltip_wait),
                                  "tooltip_reveal");
@@ -3601,6 +3611,7 @@ namespace lfs::vis {
 
         // Tick Python frame callback for animations
         if (!python::is_plugin_preload_running() && python::has_frame_callback()) {
+            LOG_TIMER_THRESHOLD("frame_pacing.python_frame_callback", 2.0);
             python::tick_frame_callback(delta_time);
             if (rendering_manager_) {
                 rendering_manager_->markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
@@ -3885,12 +3896,14 @@ namespace lfs::vis {
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
             viewport_presentations = python::capture_viewport_presentations();
-            const auto vulkan_frame =
-                vr_active_
-                    ? vr_->mirror()
-                    : (deferred_pc_preview
-                           ? rendering_manager_->renderCachedPointCloudPreview(context)
-                           : rendering_manager_->renderVulkanFrame(context));
+            const auto vulkan_frame = [&] {
+                LOG_TIMER_THRESHOLD("frame_pacing.render_view", 2.0);
+                return vr_active_
+                           ? vr_->mirror()
+                           : (deferred_pc_preview
+                                  ? rendering_manager_->renderCachedPointCloudPreview(context)
+                                  : rendering_manager_->renderVulkanFrame(context));
+            }();
             capture_view_rendered = vulkan_frame.rendered;
             if (!vulkan_frame.rendered)
                 viewport_presentations.clear();
@@ -4023,8 +4036,10 @@ namespace lfs::vis {
         // Every autonomous frame waits for its actual animation cadence. Input and
         // worker events wake the same blocking wait immediately.
         if (presented_gui_frame && !vr_active_) {
-            if (auto* const vulkan_context = window_manager_->getVulkanContext())
+            if (auto* const vulkan_context = window_manager_->getVulkanContext()) {
+                LOG_TIMER_THRESHOLD("frame_pacing.wait_for_next_frame_slot", 1.0);
                 static_cast<void>(vulkan_context->waitForNextFrameSlot());
+            }
         }
         if (presented_gui_frame)
             startStartupGpuPreparation();

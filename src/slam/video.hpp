@@ -14,6 +14,7 @@
 #include <optional>
 #include <stop_token>
 #include <string_view>
+#include <vector>
 
 namespace lfs::slam {
     enum class VideoDecoder : uint8_t {
@@ -60,7 +61,7 @@ namespace lfs::slam {
         std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors;
         std::optional<io::video::ResolvedVideoColor> resolved_color_override;
         int preview_max_width = 640;
-        // Software FFmpeg decoder thread count (0 uses the default of 4).
+        // Software decoder thread count, also bounds sequence prefetch (0 uses defaults).
         int software_decode_threads = 0;
         // Optional high-resolution luma plane extraction width for post-capture
         // keyframe-only SIFT refinement (0 disables; only triggers when native > 1.25x tracking width).
@@ -82,6 +83,12 @@ namespace lfs::slam {
         std::optional<int> attitude_stream_index{};
         bool read_motion_metadata = true;
         std::function<void(const VideoMetadataPacket&)> metadata_callback{};
+        // Offline extraction without a preview can download RGB on the conversion stream.
+        bool download_rgb = false;
+        // Sparse offline sampling can skip pictures leading an HEVC random access point.
+        bool fast_keyframe_seek = false;
+        // Submit only packets marked as keyframes by the demuxer.
+        bool keyframes_only = false;
     };
 
     struct VideoDiagnostics {
@@ -269,10 +276,12 @@ namespace lfs::slam {
         bool next(VideoFrame& frame, double minimum_timestamp,
                   std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
         void seek(double timestamp);
-        // Seek directly to the container's IDR keyframe preceding `target_timestamp` when that
+        // Seek directly to the container's keyframe at or before `target_timestamp` when that
         // keyframe lies strictly ahead of `current_timestamp` (avoiding linear decode of wasted
         // intermediate GOPs) or when moving backward. Returns true if a seek was performed.
         bool seekForTarget(double current_timestamp, double target_timestamp); // Offline image sampling; resets attitude history.
+        // Stream-local index times, which may be DTS for reordered video.
+        [[nodiscard]] std::vector<double> keyframeTimestamps() const;
         int width() const;
         int height() const;
         int sourceWidth() const;
@@ -344,6 +353,10 @@ namespace lfs::slam {
 
     struct NativeVideoExtractWorkerPlan {
         static constexpr size_t kMaxHwDecodeWorkers = 4;
+        static constexpr size_t cpuBudget(const size_t hw_cores, const size_t reserved = 0) {
+            const size_t available = hw_cores > reserved ? hw_cores - reserved : 0;
+            return available > 2 ? available - 2 : 1;
+        }
         size_t num_hw_workers = 0;
         size_t num_cpu_helpers = 0;
         int cpu_threads_each = 4;

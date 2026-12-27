@@ -1289,9 +1289,9 @@ namespace lfs::training {
             try {
                 lfs::core::Tensor mask;
                 if (job.memory_mask.is_valid()) {
-                    mask = job.memory_mask.cuda().contiguous();
+                    mask = job.memory_mask.as_device(lfs::core::Device::CUDA).contiguous();
                     mask = mask.dtype() == lfs::core::DataType::UInt8 ? lfs::core::cuda::normalize_mask_bytes(mask)
-                                                                      : mask.to(lfs::core::DataType::Float32);
+                                                                      : mask.as_dtype(lfs::core::DataType::Float32);
                 } else if (!job.mask_path.empty()) {
                     mask = lfs::io::load_mask_image_cpu_decoded(job.mask_path, lfs::io::LoadParams{});
                 } else {
@@ -1361,19 +1361,17 @@ namespace lfs::training {
             const size_t n = pts.shape()[0];
             auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
             lfs::core::cuda::mean_knn_distances(pts, spacing);
-            const auto distances = spacing.cpu().contiguous();
-            auto logits = opacity_raw.cpu().contiguous();
-            const float* distance = distances.ptr<float>();
-            float* opacity = logits.ptr<float>();
-            size_t rejected = 0;
-            for (size_t i = 0; i < n; ++i) {
-                if (distance[i] > radius && opacity[i] > -10.0f) {
-                    opacity[i] = -10.f;
-                    ++rejected;
+            const auto op_cuda = opacity_raw.reshape({n}).as_device(lfs::core::Device::CUDA);
+            const auto reject_mask = (spacing > radius).logical_and(op_cuda > -10.0f);
+            const size_t rejected = reject_mask.count_nonzero();
+            if (rejected > 0) {
+                if (opacity_raw.device() == lfs::core::Device::CUDA && opacity_raw.is_contiguous()) {
+                    opacity_raw.reshape({n}).masked_fill_(reject_mask, -10.0f);
+                } else {
+                    auto updated = op_cuda.masked_fill(reject_mask, -10.0f).reshape(opacity_raw.shape());
+                    opacity_raw.copy_from(updated.as_device(opacity_raw.device()));
                 }
             }
-            if (rejected > 0)
-                opacity_raw.copy_from(logits.to(opacity_raw.device()));
             return rejected;
         }
 

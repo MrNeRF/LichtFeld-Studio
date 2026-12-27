@@ -268,7 +268,64 @@ namespace lfs::slam {
                                                               const std::stop_token stop) const {
         const size_t count = xyz.size() / 3;
         std::vector<uint8_t> flags(count, 0);
-        std::vector<std::atomic<uint32_t>> against(count), in_favor(count);
+        if (!count || stop.stop_requested() || !contradictedViews())
+            return flags;
+
+        // Compacted surface rows need not be spatially ordered. Partition once,
+        // retaining the original row number for the final mask.
+        struct Point {
+            glm::vec3 world;
+            size_t row;
+        };
+        struct Block {
+            glm::dvec3 lo, hi;
+            size_t begin, end;
+        };
+        std::vector<Point> points;
+        points.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const glm::vec3 p(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
+                points.push_back({p, i});
+        }
+        if (points.empty())
+            return flags;
+        std::vector<Block> blocks;
+        const auto partition = [&](auto&& self, size_t begin, size_t end) -> void {
+            auto lo = points[begin].world, hi = lo;
+            for (size_t i = begin + 1; i < end; ++i) {
+                lo = glm::min(lo, points[i].world);
+                hi = glm::max(hi, points[i].world);
+            }
+            if (end - begin <= 128) {
+                blocks.push_back({glm::dvec3(lo), glm::dvec3(hi), begin, end});
+                return;
+            }
+            const auto extent = hi - lo;
+            int axis = extent.y > extent.x ? 1 : 0;
+            if (extent.z > extent[axis])
+                axis = 2;
+            const size_t mid = begin + (end - begin) / 2;
+            std::nth_element(points.begin() + begin, points.begin() + mid, points.begin() + end,
+                             [axis](const Point& a, const Point& b) { return a.world[axis] < b.world[axis]; });
+            self(self, begin, mid);
+            self(self, mid, end);
+        };
+        partition(partition, 0, points.size());
+
+        // Accumulate the signed margin against - 2 * in_favor in spatial order.
+        std::vector<std::atomic<int64_t>> margin(points.size());
+        const double lo_ratio = std::exp(-kSameSurfaceLog), hi_ratio = std::exp(kSameSurfaceLog);
+        const auto same_surface = [&](const double placed, const double z) {
+            const double lo = z * lo_ratio, hi = z * hi_ratio;
+            // Preserve the log test at rounding ties on either threshold.
+            const double guard = z * (8 * std::numeric_limits<double>::epsilon());
+            if (placed < lo - guard || placed > hi + guard)
+                return false;
+            if (placed > lo + guard && placed < hi - guard)
+                return true;
+            return std::abs(std::log(placed / z)) <= kSameSurfaceLog;
+        };
 
         const auto pixel_verdict = [](const Evidence& evidence, const float* conf, const float* learned_ptr,
                                       const int width, const int x, const int y, const float placed) {
@@ -282,18 +339,19 @@ namespace lfs::slam {
             return verdictAt(evidence.final_grid, x, y, placed);
         };
 
-        const auto vote = [&](const size_t v, const Verdict wanted, std::vector<std::atomic<uint32_t>>& votes,
-                              const bool candidates_only) {
+        tbb::parallel_for(size_t{0}, views_.size(), [&](const size_t v) {
             const auto& view = views_[v];
             const auto& evidence = evidence_[v];
-            if (evidence.final_grid.verdict.empty() || stop.stop_requested())
+            const auto& cells = evidence.final_grid.verdict;
+            if (stop.stop_requested() || cells.empty() ||
+                (!contradicted(v) && std::ranges::find(cells, Verdict::Agrees) == cells.end()))
                 return;
             const auto depth = view.depth();
             if (!usable(depth, view.width, view.height))
                 return;
             const float* z = depth.ptr<float>();
             const float* conf =
-                (!evidence.learned_grid.verdict.empty() && usable(view.confidence, view.width, view.height))
+                (evidence.learned_contradicted_cells && usable(view.confidence, view.width, view.height))
                     ? view.confidence.ptr<float>()
                     : nullptr;
             core::Tensor learned_t;
@@ -304,36 +362,55 @@ namespace lfs::slam {
                     learned_ptr = learned_t.ptr<float>();
             }
             const glm::dmat3 world_to_camera = glm::transpose(view.rotation);
-            for (size_t i = 0; i < count; ++i) {
-                if (candidates_only && against[i].load(std::memory_order_relaxed) == 0)
+            float max_depth = 0;
+            for (size_t i = 0, pixels = depth.numel(); i < pixels; ++i)
+                max_depth = std::max(max_depth, z[i]);
+            const double far_z = double(max_depth) * hi_ratio * (1 + 8 * std::numeric_limits<double>::epsilon());
+            for (const auto& block : blocks) {
+                const auto lo = block.lo - view.center, hi = block.hi - view.center;
+                // Bound each camera coordinate by its extremal box corners. A
+                // block straddling the camera plane needs individual projection.
+                const auto bounds = [&](int axis) {
+                    const auto r = view.rotation[axis];
+                    const auto negative = glm::lessThan(r, glm::dvec3(0));
+                    // Allow for different contraction of the final matrix product.
+                    const double pad = 8 * std::numeric_limits<double>::epsilon() *
+                                       glm::dot(glm::abs(r), glm::max(glm::abs(lo), glm::abs(hi)));
+                    return std::pair{glm::dot(r, glm::mix(lo, hi, negative)) - pad,
+                                     glm::dot(r, glm::mix(hi, lo, negative)) + pad};
+                };
+                const auto [min_z, max_z] = bounds(2);
+                if (max_z <= 0 || min_z > far_z)
                     continue;
-                const glm::dvec3 pc =
-                    world_to_camera * (glm::dvec3(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]) - view.center);
-                if (!positive(pc.z))
+                const auto outside = [&](int axis, double f, double c, int size) {
+                    const auto [a, b] = bounds(axis);
+                    return f * a / (a > 0 ? max_z : min_z) + c > size - 1 ||
+                           f * b / (b > 0 ? min_z : max_z) + c < 0;
+                };
+                if (min_z > 0 && (outside(0, view.fx, view.cx, view.width) ||
+                                  outside(1, view.fy, view.cy, view.height)))
                     continue;
-                const double px = view.fx * pc.x / pc.z + view.cx, py = view.fy * pc.y / pc.z + view.cy;
-                if (!(px >= 0 && py >= 0 && px <= view.width - 1 && py <= view.height - 1))
-                    continue;
-                const int x = int(std::lround(px)), y = int(std::lround(py));
-                const float placed = z[size_t(y) * size_t(view.width) + size_t(x)];
-                if (!positive(placed) || std::abs(std::log(double(placed) / pc.z)) > kSameSurfaceLog)
-                    continue;
-                if (pixel_verdict(evidence, conf, learned_ptr, view.width, x, y, placed) == wanted)
-                    votes[i].fetch_add(1, std::memory_order_relaxed);
+                for (size_t i = block.begin; i < block.end; ++i) {
+                    const auto pc = world_to_camera * (glm::dvec3(points[i].world) - view.center);
+                    if (!positive(pc.z) || pc.z > far_z)
+                        continue;
+                    const double px = view.fx * pc.x / pc.z + view.cx, py = view.fy * pc.y / pc.z + view.cy;
+                    if (!(px >= 0 && py >= 0 && px <= view.width - 1 && py <= view.height - 1))
+                        continue;
+                    const int x = int(std::lround(px)), y = int(std::lround(py));
+                    const float placed = z[size_t(y) * size_t(view.width) + size_t(x)];
+                    if (!positive(placed) || !same_surface(placed, pc.z))
+                        continue;
+                    const auto verdict = pixel_verdict(evidence, conf, learned_ptr, view.width, x, y, placed);
+                    if (verdict != Verdict::Unknown)
+                        margin[i].fetch_add(verdict == Verdict::Contradicted ? 1 : -2, std::memory_order_relaxed);
+                }
             }
-        };
-
-        tbb::parallel_for(size_t{0}, views_.size(), [&](const size_t v) {
-            if (evidence_[v].contradicted_cells || evidence_[v].learned_contradicted_cells)
-                vote(v, Verdict::Contradicted, against, false);
         });
-        if (std::ranges::none_of(against, [](const auto& votes) { return votes.load(std::memory_order_relaxed) > 0; }))
-            return flags;
-        tbb::parallel_for(size_t{0}, views_.size(), [&](const size_t v) { vote(v, Verdict::Agrees, in_favor, true); });
         if (stop.stop_requested())
             return flags;
-        for (size_t i = 0; i < count; ++i)
-            flags[i] = against[i].load(std::memory_order_relaxed) > 2 * in_favor[i].load(std::memory_order_relaxed);
+        for (size_t i = 0; i < points.size(); ++i)
+            flags[points[i].row] = margin[i].load(std::memory_order_relaxed) > 0;
         return flags;
     }
 } // namespace lfs::slam

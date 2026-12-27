@@ -840,6 +840,14 @@ namespace lfs::core {
         return source_state_locked();
     }
 
+    void Camera::set_source_image_dimensions(const int width, const int height) {
+        if (width <= 0 || height <= 0)
+            return;
+        const std::lock_guard lock(_prior_mutex);
+        _source_image_width = width;
+        _source_image_height = height;
+    }
+
     void Camera::load_image_size(const int resize_factor, const int max_width) {
         const auto source = source_state();
         if (source.undistort_prepared) {

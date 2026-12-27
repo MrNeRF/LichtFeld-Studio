@@ -186,50 +186,108 @@ namespace lfs::core {
             }
 
             const size_t batch = a_batch == 1 ? b_batch : a_batch;
-            Tensor a_broadcast;
-            Tensor b_broadcast;
-            const Tensor* a_operand = &a;
-            const Tensor* b_operand = &b;
-            if (a_batch == 1) {
-                // broadcast_to is a zero-stride view; bmm needs dense batches.
-                a_broadcast = a.broadcast_to({batch, a.shape_[1], a.shape_[2]}).contiguous();
-                a_operand = &a_broadcast;
+            const size_t m = a.shape_[1];
+            const size_t k = a.shape_[2];
+            const size_t n = b.shape_[2];
+            if (batch == 0 || m == 0 || n == 0) {
+                return empty({batch, m, n}, device_, dtype_);
             }
-            if (b_batch == 1) {
-                b_broadcast = b.broadcast_to({batch, b.shape_[1], b.shape_[2]}).contiguous();
-                b_operand = &b_broadcast;
+            const long long stride_a = (a_batch == 1) ? 0LL : static_cast<long long>(m * k);
+            const long long stride_b = (b_batch == 1) ? 0LL : static_cast<long long>(k * n);
+            const long long stride_c = static_cast<long long>(m * n);
+            if (device_ == Device::CUDA) {
+                pin_operands({&a, &b});
+                auto result = empty({batch, m, n}, Device::CUDA, dtype_);
+                const cudaStream_t execution_stream =
+                    prepare_inputs_for_stream({&a, &b}, result.stream());
+                tensor_ops::launch_sgemm_batched_strided(
+                    a.ptr<float>(), b.ptr<float>(), result.ptr<float>(),
+                    batch, m, n, k, stride_a, stride_b, stride_c, execution_stream);
+                return result;
             }
-            return a_operand->bmm(*b_operand);
+            pin_operands({&a, &b});
+            auto result = empty({batch, m, n}, Device::CPU, dtype_);
+            const float* a_data = a.ptr<float>();
+            const float* b_data = b.ptr<float>();
+            float* c_data = result.ptr<float>();
+            for (size_t bi = 0; bi < batch; ++bi) {
+                cpu_matmul(a_data + bi * static_cast<size_t>(stride_a),
+                           b_data + bi * static_cast<size_t>(stride_b),
+                           c_data + bi * static_cast<size_t>(stride_c),
+                           m, k, n);
+            }
+            return result;
         }
 
-        // 2D @ 3D: broadcast [m, k] @ [B, k, n] -> [B, m, n]
+        // 2D @ 3D: broadcast [m, k] @ [B, k, n] -> [B, m, n] without expanding A
         if (a.shape_.rank() == 2 && b.shape_.rank() == 3) {
             LFS_ASSERT_MSG(a.shape_[1] == b.shape_[1],
                            "matmul 2D @ 3D dimensions must match");
             const size_t batch = b.shape_[0];
             const size_t m = a.shape_[0];
             const size_t k = a.shape_[1];
-            auto expanded = a.unsqueeze(0)
-                                .expand({static_cast<int>(batch),
-                                         static_cast<int>(m),
-                                         static_cast<int>(k)})
-                                .contiguous();
-            return expanded.bmm(b);
+            const size_t n = b.shape_[2];
+            if (batch == 0 || m == 0 || n == 0) {
+                return empty({batch, m, n}, device_, dtype_);
+            }
+            if (device_ == Device::CUDA) {
+                pin_operands({&a, &b});
+                auto result = empty({batch, m, n}, Device::CUDA, dtype_);
+                const cudaStream_t execution_stream =
+                    prepare_inputs_for_stream({&a, &b}, result.stream());
+                tensor_ops::launch_sgemm_batched_strided(
+                    a.ptr<float>(), b.ptr<float>(), result.ptr<float>(),
+                    batch, m, n, k, 0LL,
+                    static_cast<long long>(k * n),
+                    static_cast<long long>(m * n),
+                    execution_stream);
+                return result;
+            }
+            pin_operands({&a, &b});
+            auto result = empty({batch, m, n}, Device::CPU, dtype_);
+            const float* a_data = a.ptr<float>();
+            const float* b_data = b.ptr<float>();
+            float* c_data = result.ptr<float>();
+            for (size_t bi = 0; bi < batch; ++bi) {
+                cpu_matmul(a_data, b_data + bi * k * n, c_data + bi * m * n, m, k, n);
+            }
+            return result;
         }
 
-        // 3D @ 2D: broadcast [B, m, k] @ [k, n] -> [B, m, n]
+        // 3D @ 2D: broadcast [B, m, k] @ [k, n] -> [B, m, n] without expanding B
         if (a.shape_.rank() == 3 && b.shape_.rank() == 2) {
             LFS_ASSERT_MSG(a.shape_[2] == b.shape_[0],
                            "matmul 3D @ 2D dimensions must match");
             const size_t batch = a.shape_[0];
+            const size_t m = a.shape_[1];
             const size_t k = b.shape_[0];
             const size_t n = b.shape_[1];
-            auto expanded = b.unsqueeze(0)
-                                .expand({static_cast<int>(batch),
-                                         static_cast<int>(k),
-                                         static_cast<int>(n)})
-                                .contiguous();
-            return a.bmm(expanded);
+            if (batch == 0 || m == 0 || n == 0) {
+                return empty({batch, m, n}, device_, dtype_);
+            }
+            if (device_ == Device::CUDA) {
+                pin_operands({&a, &b});
+                auto result = empty({batch, m, n}, Device::CUDA, dtype_);
+                const cudaStream_t execution_stream =
+                    prepare_inputs_for_stream({&a, &b}, result.stream());
+                tensor_ops::launch_sgemm_batched_strided(
+                    a.ptr<float>(), b.ptr<float>(), result.ptr<float>(),
+                    batch, m, n, k,
+                    static_cast<long long>(m * k),
+                    0LL,
+                    static_cast<long long>(m * n),
+                    execution_stream);
+                return result;
+            }
+            pin_operands({&a, &b});
+            auto result = empty({batch, m, n}, Device::CPU, dtype_);
+            const float* a_data = a.ptr<float>();
+            const float* b_data = b.ptr<float>();
+            float* c_data = result.ptr<float>();
+            for (size_t bi = 0; bi < batch; ++bi) {
+                cpu_matmul(a_data + bi * m * k, b_data, c_data + bi * m * n, m, k, n);
+            }
+            return result;
         }
 
         LFS_ASSERT_MSG(false,

@@ -434,6 +434,34 @@ namespace lfs::core::tensor_ops {
         }
     };
 
+    template <>
+    struct ConvertFunctor<float, bool> {
+        __device__ bool operator()(float x) const {
+            return (__float_as_uint(x) & 0x7FFFFFFFu) != 0u;
+        }
+    };
+
+    template <>
+    struct ConvertFunctor<int, bool> {
+        __device__ bool operator()(int x) const {
+            return x != 0;
+        }
+    };
+
+    template <>
+    struct ConvertFunctor<int64_t, bool> {
+        __device__ bool operator()(int64_t x) const {
+            return x != 0;
+        }
+    };
+
+    template <>
+    struct ConvertFunctor<__half, bool> {
+        __device__ bool operator()(__half x) const {
+            return (__half_as_ushort(x) & 0x7FFFu) != 0u;
+        }
+    };
+
     template <typename SrcT, typename DstT>
     void launch_convert_type(const SrcT* src, DstT* dst, size_t n, cudaStream_t stream) {
         if (n == 0)
@@ -1814,23 +1842,63 @@ namespace lfs::core::tensor_ops {
 
     // ============= LOAD OPERATIONS =============
 
+    template <typename T>
+    __global__ void fill_constant_kernel(T* __restrict__ output, const T value, const size_t n) {
+        const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+        for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < n; idx += stride) {
+            output[idx] = value;
+        }
+    }
+
+    template <typename T>
+    void launch_fill_constant_typed(T* output, T value, size_t n, cudaStream_t stream) {
+        if (n == 0) {
+            return;
+        }
+        constexpr int kBlockSize = 256;
+        const size_t blocks = std::min<size_t>((n + kBlockSize - 1) / kBlockSize, size_t{65535});
+        fill_constant_kernel<T><<<static_cast<unsigned int>(blocks), kBlockSize, 0, stream>>>(
+            output, value, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.ops.fill_constant");
+    }
+
     void launch_load_op(void* output, const size_t* shape, size_t rank, LoadOp op,
                         const void* args, DataType dtype, cudaStream_t stream) {
-        if (dtype != DataType::Float32)
-            return;
-
         size_t n = 1;
         for (size_t i = 0; i < rank; ++i)
             n *= shape[i];
-        if (n == 0)
+        if (n == 0 || op != LoadOp::Const || !args)
             return;
 
-        if (op == LoadOp::Const && args) {
-            float value = *static_cast<const float*>(args);
-            auto output_ptr = thrust::device_pointer_cast(static_cast<float*>(output));
-            run_with_thrust_policy(stream, [&](auto policy) {
-                thrust::fill(policy, output_ptr, output_ptr + n, value);
-            });
+        const float value = *static_cast<const float*>(args);
+        switch (dtype) {
+        case DataType::Float32:
+            launch_fill_constant_typed<float>(static_cast<float*>(output), value, n, stream);
+            break;
+        case DataType::Float16:
+            launch_fill_constant_typed<__half>(static_cast<__half*>(output), __float2half(value), n, stream);
+            break;
+        case DataType::Int32:
+            launch_fill_constant_typed<int32_t>(static_cast<int32_t*>(output), static_cast<int32_t>(value), n, stream);
+            break;
+        case DataType::UInt32:
+            launch_fill_constant_typed<uint32_t>(
+                static_cast<uint32_t*>(output),
+                static_cast<uint32_t>(value > 0.0f ? value : 0.0f),
+                n, stream);
+            break;
+        case DataType::Int64:
+            launch_fill_constant_typed<int64_t>(static_cast<int64_t*>(output), static_cast<int64_t>(value), n, stream);
+            break;
+        case DataType::UInt8: {
+            const float clamped = value < 0.0f ? 0.0f : (value > 255.0f ? 255.0f : value);
+            launch_fill_constant_typed<uint8_t>(static_cast<uint8_t*>(output), static_cast<uint8_t>(clamped), n, stream);
+            break;
+        }
+        case DataType::Bool:
+            launch_fill_constant_typed<uint8_t>(static_cast<uint8_t*>(output), value != 0.0f ? uint8_t{1} : uint8_t{0}, n, stream);
+            break;
         }
     }
 
@@ -2612,6 +2680,10 @@ namespace lfs::core::tensor_ops {
     template void launch_convert_type<int, uint8_t>(const int*, uint8_t*, size_t, cudaStream_t);
     template void launch_convert_type<uint8_t, int>(const uint8_t*, int*, size_t, cudaStream_t);
     template void launch_convert_type<uint8_t, bool>(const uint8_t*, bool*, size_t, cudaStream_t);
+    template void launch_convert_type<float, bool>(const float*, bool*, size_t, cudaStream_t);
+    template void launch_convert_type<int, bool>(const int*, bool*, size_t, cudaStream_t);
+    template void launch_convert_type<int64_t, bool>(const int64_t*, bool*, size_t, cudaStream_t);
+    template void launch_convert_type<__half, bool>(const __half*, bool*, size_t, cudaStream_t);
     template void launch_convert_type<int64_t, float>(const int64_t*, float*, size_t, cudaStream_t);
     template void launch_convert_type<float, int64_t>(const float*, int64_t*, size_t, cudaStream_t);
     template void launch_convert_type<int, int64_t>(const int*, int64_t*, size_t, cudaStream_t);
@@ -3010,9 +3082,6 @@ namespace lfs::core::tensor_ops {
         }
 
         LFS_CUDA_CHECK(cudaGetLastError());
-        if (stream == nullptr) {
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
-        }
 
         pool.deallocate(d_shape, stream);
         pool.deallocate(d_strides, stream);

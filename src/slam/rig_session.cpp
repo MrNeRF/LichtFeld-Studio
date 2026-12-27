@@ -2,9 +2,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "rig_session.hpp"
 #include "colmap_export.hpp"
+#include "cuda/rig_visibility_cuda.hpp"
 #include "depth.hpp"
 #include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
+#include "engine/map.hpp"
 #include "gravity_estimator.hpp"
 #include "operator_mask.hpp"
 #include "preview.hpp"
@@ -25,6 +27,7 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <compare>
 #include <condition_variable>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -47,6 +50,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace lfs::slam {
     bool rigProjectedAnchorInPhysicalDomain(const CameraSample& view, const rig::RigFrontendCamera& lens,
@@ -203,13 +207,123 @@ namespace lfs::slam {
         struct ViewEndpointKey {
             uint32_t keypoint = 0;
             uint64_t physical = 0;
-            bool operator==(const ViewEndpointKey&) const = default;
+            auto operator<=>(const ViewEndpointKey&) const = default;
         };
         struct ViewEndpointHash {
             size_t operator()(const ViewEndpointKey& key) const noexcept {
                 size_t h = std::hash<uint64_t>{}(key.physical);
                 h ^= std::hash<uint32_t>{}(key.keypoint) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
                 return h;
+            }
+        };
+
+        struct DepthRefreshIndex {
+            using Binding = std::pair<ViewEndpointKey, uint64_t>;
+            std::unordered_map<uint64_t, std::vector<uint64_t>> sources;
+            std::unordered_map<uint64_t, std::vector<const rig::DepthObservation*>> delayed_by_pair;
+            std::unordered_map<uint64_t, std::vector<Binding>> bindings;
+
+            DepthRefreshIndex(const rig::MapSnapshot& map, const std::map<uint32_t, CameraSample>& views,
+                              const std::vector<std::pair<uint32_t, CameraSample*>>& refresh, bool force) {
+                if (refresh.empty())
+                    return;
+
+                // rigMap emits contiguous rows per keyframe. Index runs first so temporal
+                // fallback considers only pairs with observations, including outside the window.
+                const std::span<const rig::DepthObservation> rows = map.keyframe_depth_observations;
+                std::vector<std::span<const rig::DepthObservation>> runs;
+                std::unordered_set<uint64_t> observed;
+                for (size_t first = 0; first < rows.size();) {
+                    const uint64_t pair = rows[first].pair_index;
+                    size_t end = first + 1;
+                    while (end < rows.size() && rows[end].pair_index == pair)
+                        ++end;
+                    runs.push_back(rows.subspan(first, end - first));
+                    observed.insert(pair);
+                    first = end;
+                }
+                std::unordered_map<uint64_t, double> pair_time;
+                pair_time.reserve(observed.size());
+                for (const auto& [id, view] : views) {
+                    if (observed.contains(id / 12))
+                        pair_time.try_emplace(id / 12, view.timestamp);
+                }
+                std::unordered_set<uint64_t> needed_pairs;
+                for (const auto& [id, view] : refresh) {
+                    const uint64_t pair = id / 12;
+                    auto [it, inserted] = sources.try_emplace(pair);
+                    if (!inserted)
+                        continue;
+                    auto& pairs = it->second;
+                    constexpr size_t limit = 11;
+                    pairs.reserve(limit);
+                    pairs.push_back(pair);
+                    const auto unseen = [&](uint64_t other) {
+                        return std::find(pairs.begin(), pairs.end(), other) == pairs.end();
+                    };
+                    if (const auto neighbours = map.depth_covisibility_neighbour_pairs.find(pair);
+                        neighbours != map.depth_covisibility_neighbour_pairs.end()) {
+                        for (const auto other : neighbours->second) {
+                            if (unseen(other))
+                                pairs.push_back(other);
+                            if (pairs.size() == limit)
+                                break;
+                        }
+                    }
+                    if (pairs.size() < limit) {
+                        std::vector<std::pair<double, uint64_t>> temporal;
+                        temporal.reserve(pair_time.size());
+                        for (const auto& [other, timestamp] : pair_time) {
+                            if (std::isfinite(timestamp) && unseen(other))
+                                temporal.emplace_back(std::abs(timestamp - view->timestamp), other);
+                        }
+                        const size_t count = std::min(limit - pairs.size(), temporal.size());
+                        std::partial_sort(temporal.begin(), temporal.begin() + count, temporal.end());
+                        for (size_t i = 0; i < count; ++i)
+                            pairs.push_back(temporal[i].second);
+                    }
+                    needed_pairs.insert(pairs.begin(), pairs.end());
+                }
+                delayed_by_pair.reserve(needed_pairs.size());
+                for (const auto run : runs) {
+                    const uint64_t pair = run.front().pair_index;
+                    if (!needed_pairs.contains(pair))
+                        continue;
+                    auto& delayed = delayed_by_pair[pair];
+                    delayed.reserve(delayed.size() + run.size());
+                    for (const auto& row : run)
+                        delayed.push_back(&row);
+                }
+
+                // An empty live keyframe retires every old association. A culled
+                // keyframe or periodic exposure has no authoritative bindings.
+                bindings.reserve(sources.size());
+                std::vector<uint64_t> live;
+                for (const auto pair : map.provenance_handoff.live_keyframe_pair_indices) {
+                    if (sources.contains(pair) && bindings.try_emplace(pair).second)
+                        live.push_back(pair);
+                }
+                const auto index_pair = [&](size_t i) {
+                    const auto pair = live[i];
+                    const auto delayed = delayed_by_pair.find(pair);
+                    if (delayed == delayed_by_pair.end())
+                        return;
+                    auto& entries = bindings.at(pair);
+                    entries.reserve(delayed->second.size());
+                    for (const auto* row : delayed->second) {
+                        const auto physical = rigPhysicalObservationId(pair, row->lens, row->physical_keypoint_index);
+                        entries.emplace_back(ViewEndpointKey{row->keypoint_index, physical}, row->landmark_id);
+                    }
+                    const auto by_endpoint = [](const Binding& a, const Binding& b) { return a.first < b.first; };
+                    if (!std::is_sorted(entries.begin(), entries.end(), by_endpoint))
+                        std::stable_sort(entries.begin(), entries.end(), by_endpoint);
+                };
+                if (force && live.size() > 1) {
+                    tbb::parallel_for(size_t{0}, live.size(), index_pair);
+                } else {
+                    for (size_t i = 0; i < live.size(); ++i)
+                        index_pair(i);
+                }
             }
         };
 
@@ -675,10 +789,12 @@ namespace lfs::slam {
         Clock::time_point last_sparse_publish{};
         Clock::time_point last_depth_sync{};
         Clock::time_point last_gravity_estimate{};
+        size_t last_gravity_loops = 0;
         std::unordered_set<uint64_t> pending_depth_pose_pairs;
         double last_bulk_duration_s = 0.0;
         uint64_t last_bulk_pair = 0;
         size_t last_depth_sync_loops = 0;
+        uint64_t last_depth_sync_warp_epoch = 0;
         std::string calibration_source;
         AutoDynamicMasker auto_masker;
         OperatorMaskStatus operator_status = OperatorMaskStatus::Off;
@@ -1774,11 +1890,13 @@ namespace lfs::slam {
             const bool periodic_sample = job.periodic;
             const auto image_up = tracker->rigImageUp(pose.timestamp);
             const Eigen::Vector3d world_up = image_up ? Eigen::Vector3d(pose.rotation.transpose() * *image_up) : Eigen::Vector3d::Zero();
+            std::array<core::Tensor, 2> cpu_rgb;
             std::vector<std::pair<unsigned, unsigned>> tasks;
             tasks.reserve(12);
             for (unsigned lens = 0; lens < 2; ++lens) {
                 if (!body.cameras.uses_camera(lens) || !job.rgb[lens].is_valid())
                     continue;
+                cpu_rgb[lens] = job.rgb[lens].as_device(core::Device::CPU).contiguous();
                 for (unsigned face = 0; face < 6; ++face) {
                     if (body.depth_projector->usable(lens, face))
                         tasks.emplace_back(lens, face);
@@ -1793,7 +1911,7 @@ namespace lfs::slam {
                 tbb::parallel_for(tbb::blocked_range<size_t>(0, tasks.size(), 1), [&](const tbb::blocked_range<size_t>& range) {
                     for (size_t idx = range.begin(); idx < range.end(); ++idx) {
                         const auto [lens, face] = tasks[idx];
-                        const auto& rectification_rgb = job.rgb[lens];
+                        const auto& rectification_rgb = cpu_rgb[lens];
                         auto view = body.depth_projector->observe(pose, lens, face, observations);
                         view.periodic_depth_sample = periodic_sample;
                         body.depth_projector->rectify(view, rectification_rgb, job.mask[lens]);
@@ -1842,14 +1960,14 @@ namespace lfs::slam {
             job.observations = map.depth_observations;
             for (unsigned lens = 0; lens < 2; ++lens)
                 if (body.cameras.uses_camera(lens)) {
-                    job.rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
+                    job.rgb[lens] = frame.cameras[lens].rgb;
                     if (frame.cameras[lens].mask.is_valid())
                         job.mask[lens] = frame.cameras[lens].mask;
                 }
             if (persist_worker.joinable()) {
                 {
                     std::unique_lock lock(persist_mutex);
-                    persist_cv.wait(lock, stop, [&] { return persist_stop || persist_queue.size() < 16; });
+                    persist_cv.wait(lock, stop, [&] { return persist_stop || persist_queue.size() < 6; });
                     if (persist_stop || stop.stop_requested())
                         return;
                     persist_queue.push_back(std::move(job));
@@ -1873,9 +1991,16 @@ namespace lfs::slam {
                                                    effective_bulk_interval) &&
                                frame.pair_index >= last_bulk_pair + 6);
             const bool loop_changed = state.loop_closures != last_depth_sync_loops;
+            bool warp_pending = state.map_warp_epoch != last_depth_sync_warp_epoch;
+            if (bulk && !force && loop_changed && !options.no_dense && live_depth_enabled) {
+                // The published state still carries the preceding bulk snapshot's epoch.
+                const auto& current = tracker->map();
+                std::lock_guard lock(current.mutex);
+                warp_pending = current.warp_epoch != last_depth_sync_warp_epoch;
+            }
             const bool depth_sync_due =
                 force || (bulk && !options.no_dense && live_depth_enabled &&
-                          (last_depth_sync == Clock::time_point{} || loop_changed || elapsed(last_depth_sync) >= 3.0));
+                          (last_depth_sync == Clock::time_point{} || warp_pending || elapsed(last_depth_sync) >= 5.0));
             const bool snapshot_due = force || options.sparse_publish_interval == 0 ||
                                       last_sparse_publish == Clock::time_point{} ||
                                       elapsed(last_sparse_publish) >= options.sparse_publish_interval;
@@ -1884,7 +2009,29 @@ namespace lfs::slam {
             if (!snapshot_due && !semantic_work_due)
                 return false;
             auto phase_begin = Clock::now();
-            const auto map = tracker->rigMap(bulk, depth_sync_due, !force);
+            std::unordered_set<uint64_t> depth_view_pairs;
+            std::unordered_set<uint64_t> refresh_depth_pairs;
+            const bool selective_depth_sync = bulk && depth_sync_due && !force;
+            if (selective_depth_sync) {
+                std::lock_guard lock(inventory_mutex);
+                depth_view_pairs.reserve(depth_views.size() / 6 + 2);
+                refresh_depth_pairs.reserve(depth_views.size() / 6 + 2);
+                for (const auto& [id, view] : depth_views) {
+                    const uint64_t view_pair = id / 12;
+                    depth_view_pairs.insert(view_pair);
+                    const bool in_active_window = view_pair + 150 >= frame.pair_index;
+                    if (warp_pending || !view.projected_depth_anchors || in_active_window ||
+                        pending_depth_pose_pairs.contains(view_pair)) {
+                        refresh_depth_pairs.insert(view_pair);
+                    }
+                }
+                if (capture_plan.capture_depth_exposure)
+                    depth_view_pairs.insert(frame.pair_index);
+            }
+            const auto map = tracker->rigMap(
+                bulk, depth_sync_due, !force,
+                selective_depth_sync ? &depth_view_pairs : nullptr,
+                selective_depth_sync ? &refresh_depth_pairs : nullptr);
             state.rolling_shutter_readout_s = map.rolling_shutter_readout_s;
             state.rolling_shutter_residual_reduction = map.rolling_shutter_residual_reduction;
             if (timing) {
@@ -2020,11 +2167,13 @@ namespace lfs::slam {
                 state.trajectory_history = std::move(history);
                 state.tracked_frames = state.trajectory_history ? state.trajectory_history->size() : 0;
                 const bool gravity_due =
-                    force || loop_changed || map.poses_complete || last_gravity_estimate == Clock::time_point{} ||
+                    force || state.loop_closures != last_gravity_loops || map.poses_complete ||
+                    last_gravity_estimate == Clock::time_point{} ||
                     (!state.gravity_alignment.available && elapsed(last_gravity_estimate) >= 1.0) ||
                     elapsed(last_gravity_estimate) >= 3.0;
                 if (gravity_due) {
                     last_gravity_estimate = Clock::now();
+                    last_gravity_loops = state.loop_closures;
                     const auto traj = state.trajectorySamples();
                     const auto imu_est = gravity.estimate(traj);
                     if (imu_est.available) {
@@ -2062,36 +2211,22 @@ namespace lfs::slam {
                 if (!options.no_dense && live_depth_enabled && depth_sync_due) {
                     std::lock_guard lock(inventory_mutex);
                     if (!depth_views.empty()) {
-                        std::unordered_map<uint64_t, Eigen::Vector3d> positions;
-                        positions.reserve(points.size());
-                        for (const auto& point : points)
-                            positions.emplace(point.id, point.position);
-                        std::unordered_map<uint64_t, std::vector<const rig::DepthObservation*>> delayed_by_pair;
-                        delayed_by_pair.reserve(map.provenance_handoff.live_keyframe_pair_indices.size());
-                        using Bindings = std::unordered_map<ViewEndpointKey, uint64_t, ViewEndpointHash>;
-                        std::unordered_map<uint64_t, Bindings> current_keyframe_bindings;
-                        for (const auto pair : map.provenance_handoff.live_keyframe_pair_indices)
-                            current_keyframe_bindings.try_emplace(pair);
-                        for (const auto& observation : map.keyframe_depth_observations) {
-                            delayed_by_pair[observation.pair_index].push_back(&observation);
-                            const auto physical = rigPhysicalObservationId(observation.pair_index, observation.lens,
-                                                                           observation.physical_keypoint_index);
-                            current_keyframe_bindings[observation.pair_index].emplace(
-                                ViewEndpointKey{observation.keypoint_index, physical}, observation.landmark_id);
-                        }
-                        std::unordered_map<uint64_t, double> pair_time;
-                        pair_time.reserve(depth_views.size());
-                        for (const auto& [vid, camera] : depth_views)
-                            pair_time.emplace(uint64_t(vid / 12), camera.timestamp);
-                        size_t refreshed_views_this_tick = 0;
-                        std::vector<std::pair<uint32_t, CameraSample*>> views_to_project;
+                        const bool warped = map.warp_epoch != last_depth_sync_warp_epoch;
+                        std::vector<std::pair<uint32_t, CameraSample*>> views_to_refresh;
                         for (auto& [id, view] : depth_views) {
-                            const uint64_t view_pair = uint64_t(id / 12);
-                            const bool in_active_window = (view_pair + 150 >= frame.pair_index);
-                            if (!force && !loop_changed && view.projected_depth_anchors &&
+                            const uint64_t view_pair = id / 12;
+                            const bool in_active_window = view_pair + 150 >= frame.pair_index;
+                            if (!force && !warped && view.projected_depth_anchors &&
                                 !in_active_window && !pending_depth_pose_pairs.contains(view_pair))
                                 continue;
-                            ++refreshed_views_this_tick;
+                            views_to_refresh.emplace_back(id, &view);
+                        }
+                        const DepthRefreshIndex index(map, depth_views, views_to_refresh, force);
+                        const auto& delayed_by_pair = index.delayed_by_pair;
+                        std::vector<std::pair<uint32_t, CameraSample*>> views_to_project;
+                        for (const auto& [id, camera] : views_to_refresh) {
+                            auto& view = *camera;
+                            const auto bindings = index.bindings.find(id / 12);
                             const auto& measured = view.depthObservations();
                             std::vector<float> anchors;
                             std::vector<uint32_t> landmark_ids, retained_indices;
@@ -2111,21 +2246,24 @@ namespace lfs::slam {
                                 // that association, not just erased landmarks.
                                 // Periodic-only/culled-KF views have no authoritative
                                 // current bindings and keep their original rays.
-                                if (const auto bindings = current_keyframe_bindings.find(uint64_t(id / 12));
-                                    bindings != current_keyframe_bindings.end()) {
-                                    const auto current = bindings->second.find(
-                                        {measured.keypoint_indices.at(i), measured.physical_observation_ids.at(i)});
-                                    if (current == bindings->second.end() || current->second != landmark_id) {
+                                if (bindings != index.bindings.end()) {
+                                    const ViewEndpointKey key{measured.keypoint_indices.at(i),
+                                                              measured.physical_observation_ids.at(i)};
+                                    const auto& entries = bindings->second;
+                                    const auto current = std::lower_bound(
+                                        entries.begin(), entries.end(), key,
+                                        [](const auto& entry, const auto& endpoint) { return entry.first < endpoint; });
+                                    if (current == entries.end() || current->first != key || current->second != landmark_id) {
                                         ++depth_anchor_retired_associations;
                                         ++depth_anchor_removals;
                                         continue;
                                     }
                                 }
-                                const auto found = positions.find(landmark_id);
+                                const auto* found = sparse_points.find(landmark_id);
                                 // Follow SLAM landmark merges while retaining the
                                 // original measured ray. Truly culled points cannot
                                 // support depth; merged duplicates count only once.
-                                if (found == positions.end()) {
+                                if (!found) {
                                     const auto reason = map.landmark_erasures.find(landmark_id);
                                     ++depth_anchor_erasure_reasons[reason == map.landmark_erasures.end() ? 5 : reason->second];
                                     ++depth_anchor_removals;
@@ -2136,7 +2274,7 @@ namespace lfs::slam {
                                     ++depth_anchor_removals;
                                     continue;
                                 }
-                                const auto& world = found->second;
+                                const auto& world = found->position;
                                 const glm::dvec3 optical = glm::transpose(view.rotation) *
                                                            (glm::dvec3(world.x(), world.y(), world.z()) - view.center);
                                 for (int axis = 0; axis < 3; ++axis)
@@ -2221,8 +2359,8 @@ namespace lfs::slam {
                                         if (const auto replacement = map.landmark_replacements.find(landmark_id);
                                             replacement != map.landmark_replacements.end())
                                             landmark_id = replacement->second;
-                                        const auto found = positions.find(landmark_id);
-                                        if (found == positions.end()) {
+                                        const auto* found = sparse_points.find(landmark_id);
+                                        if (!found) {
                                             ++delayed_anchor_rejected_erased;
                                             continue;
                                         }
@@ -2250,7 +2388,7 @@ namespace lfs::slam {
                                             ++delayed_anchor_rejected_mask;
                                             continue;
                                         }
-                                        const glm::dvec3 world(found->second.x(), found->second.y(), found->second.z());
+                                        const glm::dvec3 world(found->position.x(), found->position.y(), found->position.z());
                                         const auto optical =
                                             glm::transpose(view.rotation) * (world - view.center);
                                         if (!(optical.z > 0) || !std::isfinite(float(optical.x)) ||
@@ -2299,16 +2437,22 @@ namespace lfs::slam {
                             }
                             // Projected landmarks are calibration evidence, never
                             // detections or endpoints in the measured image graph.
-                            constexpr size_t anchor_limit = 512;
                             const auto& own = view.depthObservations();
                             std::unordered_set<uint32_t> supplied_landmarks(own.landmark_ids.begin(), own.landmark_ids.end());
                             std::unordered_set<uint64_t> supplied_physical(own.physical_observation_ids.begin(), own.physical_observation_ids.end());
                             const size_t own_count = supplied_landmarks.size();
                             const size_t supplied =
                                 own_count + (view.projected_depth_anchors ? view.projected_depth_anchors->size() : 0);
+                            // At EOF, measured anchors alone can satisfy the target even without a cache.
+                            constexpr size_t eof_anchor_target = 160;
+                            if (force && !view.projected_depth_anchors && supplied >= eof_anchor_target) {
+                                view.projected_depth_anchors = std::make_shared<std::vector<ProjectedDepthAnchor>>();
+                                view.map_version = map.geometry_version;
+                                continue;
+                            }
                             const bool compute_neighbour_projections =
                                 !view.projected_depth_anchors ||
-                                (view.map_version != map.geometry_version && (force || supplied < 80));
+                                (view.map_version != map.geometry_version && supplied < (force ? eof_anchor_target : 80));
                             if (!compute_neighbour_projections) {
                                 auto updated = std::make_shared<std::vector<ProjectedDepthAnchor>>();
                                 updated->reserve(view.projected_depth_anchors->size());
@@ -2323,12 +2467,12 @@ namespace lfs::slam {
                                         changed = true;
                                         continue;
                                     }
-                                    const auto found = positions.find(landmark_id);
-                                    if (found == positions.end()) {
+                                    const auto* found = sparse_points.find(landmark_id);
+                                    if (!found) {
                                         changed = true;
                                         continue;
                                     }
-                                    const glm::dvec3 world(found->second.x(), found->second.y(), found->second.z());
+                                    const glm::dvec3 world(found->position.x(), found->position.y(), found->position.z());
                                     if (landmark_id != anchor.landmark_id || world != anchor.world)
                                         changed = true;
                                     supplied_landmarks.insert(landmark_id);
@@ -2343,65 +2487,67 @@ namespace lfs::slam {
                             views_to_project.emplace_back(id, &view);
                         }
                         if (!views_to_project.empty()) {
-                            const auto project_view = [&](size_t idx) {
+                            struct CandidateAnchor {
+                                uint32_t landmark_id = 0;
+                                uint64_t physical = 0;
+                                glm::dvec3 world{0.0};
+                                uint32_t pixel = 0;
+                                float z_threshold = 0.0f;
+                            };
+                            struct ViewProjectionWork {
+                                size_t capacity = 0;
+                                std::unordered_set<uint32_t> supplied_landmarks;
+                                std::unordered_set<uint64_t> supplied_physical;
+                                std::vector<CandidateAnchor> candidates;
+                            };
+                            std::vector<ViewProjectionWork> work(views_to_project.size());
+                            const auto gather_view = [&](size_t idx) {
                                 const uint32_t id = views_to_project[idx].first;
                                 CameraSample& view = *views_to_project[idx].second;
+                                auto& w = work[idx];
                                 const uint64_t pair = uint64_t(id / 12);
                                 constexpr size_t anchor_limit = 512;
                                 const auto& own = view.depthObservations();
-                                std::unordered_set<uint32_t> supplied_landmarks(own.landmark_ids.begin(), own.landmark_ids.end());
-                                std::unordered_set<uint64_t> supplied_physical(own.physical_observation_ids.begin(), own.physical_observation_ids.end());
-                                const size_t own_count = supplied_landmarks.size();
-                                auto projected = std::make_shared<std::vector<ProjectedDepthAnchor>>();
-                                const size_t capacity = anchor_limit - std::min(anchor_limit, own_count);
-                                projected->reserve(capacity);
-                                const auto visibility = rigDepthProjectionVisibility(view, points);
-                                std::vector<uint64_t> source_pairs;
-                                std::unordered_set<uint64_t> source_seen;
-                                source_pairs.push_back(pair);
-                                source_seen.insert(pair);
-                                if (const auto neighbours = map.depth_covisibility_neighbour_pairs.find(pair);
-                                    neighbours != map.depth_covisibility_neighbour_pairs.end()) {
-                                    for (const uint64_t source_pair : neighbours->second) {
-                                        if (!source_seen.insert(source_pair).second)
-                                            continue;
-                                        source_pairs.push_back(source_pair);
-                                        if (source_pairs.size() >= 11)
-                                            break;
-                                    }
-                                }
-                                if (source_pairs.size() < 11) {
-                                    std::vector<std::pair<double, uint64_t>> temporal;
-                                    for (const auto& [source_pair, observations] : delayed_by_pair) {
-                                        if (source_seen.contains(source_pair) || observations.empty())
-                                            continue;
-                                        const auto found = pair_time.find(source_pair);
-                                        if (found == pair_time.end() || !std::isfinite(found->second))
-                                            continue;
-                                        temporal.emplace_back(std::abs(found->second - view.timestamp), source_pair);
-                                    }
-                                    std::sort(temporal.begin(), temporal.end());
-                                    for (const auto& [dt, source_pair] : temporal) {
-                                        source_pairs.push_back(source_pair);
-                                        source_seen.insert(source_pair);
-                                        if (source_pairs.size() >= 11)
-                                            break;
-                                    }
-                                }
+                                w.supplied_landmarks.insert(own.landmark_ids.begin(), own.landmark_ids.end());
+                                w.supplied_physical.insert(own.physical_observation_ids.begin(), own.physical_observation_ids.end());
+                                const size_t own_count = w.supplied_landmarks.size();
+                                w.capacity = anchor_limit - std::min(anchor_limit, own_count);
+                                if (w.capacity == 0)
+                                    return;
+                                const auto& source_pairs = index.sources.at(pair);
+                                using CandidateKey = std::pair<uint32_t, uint64_t>;
+                                auto hash_candidate = [](const CandidateKey& key) {
+                                    return ViewEndpointHash{}({key.first, key.second});
+                                };
+                                std::unordered_set<CandidateKey, decltype(hash_candidate)> aliases(0, hash_candidate);
+                                std::unordered_set<uint32_t> covered;
+                                std::unordered_set<uint64_t> candidate_physical;
+                                covered.reserve(w.capacity * 2);
+                                candidate_physical.reserve(w.capacity * 2);
+                                const size_t candidate_limit = options.deterministic_ordered_mapping
+                                                                   ? std::numeric_limits<size_t>::max()
+                                                                   : w.capacity * 6;
                                 const glm::dmat3 view_Rt = glm::transpose(view.rotation);
+                                const auto& view_body = bodyForPair(pair);
+                                const auto& view_lens = view_body.cameras.cameras[view.lens_index];
                                 for (const uint64_t source_pair : source_pairs) {
                                     if (const auto source = delayed_by_pair.find(source_pair); source != delayed_by_pair.end()) {
                                         for (const auto* observation : source->second) {
                                             if (source_pair == pair && observation->lens == view.lens_index)
                                                 continue;
-                                            const auto found = positions.find(observation->landmark_id);
-                                            if (found == positions.end() || observation->landmark_id > UINT32_MAX)
+                                            if (observation->landmark_id > UINT32_MAX)
+                                                continue;
+                                            const auto landmark_id = uint32_t(observation->landmark_id);
+                                            if (w.supplied_landmarks.contains(landmark_id) || covered.contains(landmark_id))
                                                 continue;
                                             const uint64_t physical = rigPhysicalObservationId(source_pair, observation->lens,
                                                                                                observation->physical_keypoint_index);
-                                            if (supplied_landmarks.contains(uint32_t(observation->landmark_id)) || supplied_physical.contains(physical))
+                                            if (w.supplied_physical.contains(physical))
                                                 continue;
-                                            const auto& position = found->second;
+                                            const auto* found = sparse_points.find(landmark_id);
+                                            if (!found)
+                                                continue;
+                                            const auto& position = found->position;
                                             const glm::dvec3 world(position.x(), position.y(), position.z());
                                             const auto optical = view_Rt * (world - view.center);
                                             const double x = view.fx * optical.x / optical.z + view.cx;
@@ -2415,18 +2561,104 @@ namespace lfs::slam {
                                             if (view.depth_valid_mask.is_valid() &&
                                                 !view.depth_valid_mask.ptr<uint8_t>()[size_t(pixel_y) * view.image_width + pixel_x])
                                                 continue;
-                                            const auto& view_body = bodyForPair(pair);
-                                            if (!rigProjectedAnchorInPhysicalDomain(view, view_body.cameras.cameras[view.lens_index], world))
+                                            if (!rigProjectedAnchorInPhysicalDomain(view, view_lens, world))
                                                 continue;
-                                            if (visibility.occluder(world))
+                                            const uint32_t pixel = uint32_t(size_t(pixel_y) * size_t(view.image_width) + size_t(pixel_x));
+                                            // All sources for a landmark have identical visibility. Keep alternate
+                                            // sources only while an earlier candidate might claim this physical ray.
+                                            if (candidate_physical.insert(physical).second)
+                                                covered.insert(landmark_id);
+                                            else if (!aliases.emplace(landmark_id, physical).second)
                                                 continue;
-                                            supplied_landmarks.insert(uint32_t(observation->landmark_id));
-                                            supplied_physical.insert(physical);
-                                            if (projected->size() >= capacity)
-                                                continue;
-                                            projected->push_back({uint32_t(observation->landmark_id), physical, world});
+                                            w.candidates.push_back({landmark_id, physical, world, pixel, float(optical.z * 0.9)});
+                                            if (w.candidates.size() >= candidate_limit)
+                                                return;
                                         }
                                     }
+                                }
+                            };
+                            if (views_to_project.size() > 1) {
+                                tbb::parallel_for(tbb::blocked_range<size_t>(0, views_to_project.size()),
+                                                  [&](const tbb::blocked_range<size_t>& r) {
+                                                      for (size_t i = r.begin(); i < r.end(); ++i)
+                                                          gather_view(i);
+                                                  });
+                            } else {
+                                gather_view(0);
+                            }
+
+                            std::vector<size_t> view_query_offsets(views_to_project.size() + 1, 0);
+                            for (size_t i = 0; i < views_to_project.size(); ++i)
+                                view_query_offsets[i + 1] = view_query_offsets[i] + work[i].candidates.size();
+                            const size_t total_queries = view_query_offsets.back();
+
+                            std::vector<uint8_t> occluded;
+                            bool used_gpu_occlusion = false;
+                            if (total_queries > 0 && !points.empty() &&
+                                (views_to_project.size() >= 2 || points.size() >= 2048)) {
+                                std::vector<double> point_xyz_d;
+                                std::vector<uint32_t> point_ids;
+                                point_xyz_d.reserve(points.size() * 3u);
+                                point_ids.reserve(points.size());
+                                for (const auto& pt : points) {
+                                    if (pt.id > UINT32_MAX)
+                                        continue;
+                                    point_xyz_d.push_back(double(pt.position.x()));
+                                    point_xyz_d.push_back(double(pt.position.y()));
+                                    point_xyz_d.push_back(double(pt.position.z()));
+                                    point_ids.push_back(uint32_t(pt.id));
+                                }
+                                std::vector<RigVisibilityViewParam> gpu_views;
+                                gpu_views.reserve(views_to_project.size());
+                                std::vector<RigOcclusionQuery> gpu_queries;
+                                gpu_queries.reserve(total_queries);
+                                for (size_t i = 0; i < views_to_project.size(); ++i) {
+                                    const CameraSample& v = *views_to_project[i].second;
+                                    gpu_views.push_back({v.rotation[0][0], v.rotation[0][1], v.rotation[0][2],
+                                                         v.rotation[1][0], v.rotation[1][1], v.rotation[1][2],
+                                                         v.rotation[2][0], v.rotation[2][1], v.rotation[2][2],
+                                                         v.center.x, v.center.y, v.center.z,
+                                                         v.fx, v.fy, v.cx, v.cy,
+                                                         v.image_width, v.image_height});
+                                    for (const auto& c : work[i].candidates)
+                                        gpu_queries.push_back({uint32_t(i), c.pixel, c.z_threshold});
+                                }
+                                used_gpu_occlusion = evaluateRigOcclusionBatchCuda(
+                                    point_xyz_d, point_ids, gpu_views, gpu_queries, occluded);
+                            }
+
+                            const auto finalize_view = [&](size_t idx) {
+                                CameraSample& view = *views_to_project[idx].second;
+                                auto& w = work[idx];
+                                auto projected = std::make_shared<std::vector<ProjectedDepthAnchor>>();
+                                if (w.capacity == 0) {
+                                    if (!view.projected_depth_anchors || !view.projected_depth_anchors->empty())
+                                        view.projected_depth_anchors = std::move(projected);
+                                    view.map_version = map.geometry_version;
+                                    return;
+                                }
+                                projected->reserve(w.capacity);
+                                std::optional<RigDepthProjectionVisibility> visibility;
+                                const size_t q_base = view_query_offsets[idx];
+                                for (size_t ci = 0; ci < w.candidates.size(); ++ci) {
+                                    if (projected->size() >= w.capacity)
+                                        break;
+                                    const auto& cand = w.candidates[ci];
+                                    if (w.supplied_landmarks.contains(cand.landmark_id) ||
+                                        w.supplied_physical.contains(cand.physical))
+                                        continue;
+                                    if (used_gpu_occlusion) {
+                                        if (occluded[q_base + ci])
+                                            continue;
+                                    } else {
+                                        if (!visibility)
+                                            visibility.emplace(rigDepthProjectionVisibility(view, points));
+                                        if (visibility->occluder(cand.world))
+                                            continue;
+                                    }
+                                    w.supplied_landmarks.insert(cand.landmark_id);
+                                    w.supplied_physical.insert(cand.physical);
+                                    projected->push_back({cand.landmark_id, cand.physical, cand.world});
                                 }
                                 bool unchanged = view.projected_depth_anchors && view.projected_depth_anchors->size() == projected->size();
                                 for (size_t i = 0; unchanged && i < projected->size(); ++i) {
@@ -2439,21 +2671,23 @@ namespace lfs::slam {
                                     view.projected_depth_anchors = std::move(projected);
                                 view.map_version = map.geometry_version;
                             };
-                            if (views_to_project.size() > 1) {
+                            if (views_to_project.size() > 1 && !used_gpu_occlusion) {
                                 tbb::parallel_for(tbb::blocked_range<size_t>(0, views_to_project.size()),
                                                   [&](const tbb::blocked_range<size_t>& r) {
                                                       for (size_t i = r.begin(); i < r.end(); ++i)
-                                                          project_view(i);
+                                                          finalize_view(i);
                                                   });
                             } else {
-                                project_view(0);
+                                for (size_t i = 0; i < views_to_project.size(); ++i)
+                                    finalize_view(i);
                             }
                         }
-                        state.depth_views_refreshed += refreshed_views_this_tick;
+                        state.depth_views_refreshed += views_to_refresh.size();
                     }
                     pending_depth_pose_pairs.clear();
                     last_depth_sync = Clock::now();
                     last_depth_sync_loops = state.loop_closures;
+                    last_depth_sync_warp_epoch = map.warp_epoch;
                 }
                 if (timing)
                     timing->rig_anchor_refresh_ms = elapsed(phase_begin) * 1000;
@@ -2658,17 +2892,29 @@ namespace lfs::slam {
                 std::lock_guard lock(inventory_mutex);
                 state.observation_links.clear();
                 state.observation_links.reserve(map.observation_links.size());
-                std::unordered_map<uint32_t, std::unordered_set<ViewEndpointKey, ViewEndpointHash>> held_endpoints;
+                std::unordered_map<uint32_t, std::vector<ViewEndpointKey>> held_endpoints;
                 held_endpoints.reserve(depth_views.size());
+                std::vector<std::pair<uint32_t, const DepthAnchorObservations*>> measurements;
+                measurements.reserve(depth_views.size());
                 for (const auto& [id, view] : depth_views) {
-                    const auto& measured = view.depthObservations();
-                    auto& held = held_endpoints[id];
-                    if (measured.keypoint_indices.size() != measured.physical_observation_ids.size())
-                        continue;
-                    const auto n = measured.keypoint_indices.size();
-                    held.reserve(n);
-                    for (size_t i = 0; i < n; ++i)
-                        held.insert({measured.keypoint_indices[i], measured.physical_observation_ids[i]});
+                    held_endpoints.try_emplace(id);
+                    measurements.emplace_back(id, &view.depthObservations());
+                }
+                const auto collect_endpoints = [&](size_t idx) {
+                    const auto& [id, measured] = measurements[idx];
+                    if (measured->keypoint_indices.size() != measured->physical_observation_ids.size())
+                        return;
+                    auto& held = held_endpoints.at(id);
+                    held.reserve(measured->keypoint_indices.size());
+                    for (size_t i = 0; i < measured->keypoint_indices.size(); ++i)
+                        held.push_back({measured->keypoint_indices[i], measured->physical_observation_ids[i]});
+                    std::sort(held.begin(), held.end());
+                };
+                if (depth_views.size() > 64) {
+                    tbb::parallel_for(size_t{0}, measurements.size(), collect_endpoints);
+                } else {
+                    for (size_t i = 0; i < measurements.size(); ++i)
+                        collect_endpoints(i);
                 }
                 size_t absent_depth_view = 0, missing_endpoint = 0;
                 for (const auto& rec : map.observation_links) {
@@ -2682,8 +2928,10 @@ namespace lfs::slam {
                         ++absent_depth_view;
                         continue;
                     }
-                    if (!va->second.contains({rec.keypoint_a, rec.physical_observation_id_a}) ||
-                        !vb->second.contains({rec.keypoint_b, rec.physical_observation_id_b})) {
+                    if (!std::binary_search(va->second.begin(), va->second.end(),
+                                            ViewEndpointKey{rec.keypoint_a, rec.physical_observation_id_a}) ||
+                        !std::binary_search(vb->second.begin(), vb->second.end(),
+                                            ViewEndpointKey{rec.keypoint_b, rec.physical_observation_id_b})) {
                         ++missing_endpoint;
                         continue;
                     }
@@ -2818,6 +3066,9 @@ namespace lfs::slam {
             std::error_code error;
             lfs::core::native_fs::remove_all(impl_->depth_rgb_directory, error);
         }
+    }
+    std::filesystem::path RigTrackingPipeline::detachDepthRgbDirectory() {
+        return std::exchange(impl_->depth_rgb_directory, {});
     }
     void RigTrackingPipeline::setSourceEpoch(Clock::time_point epoch) {
         impl_->source_epoch = epoch;
@@ -3056,6 +3307,33 @@ namespace lfs::slam {
         extractRigFeaturesAndStereo(body, prepared.frame, p.stop, defer_stereo,
                                     prepared, prepared.timing, /*on_decode_worker=*/true);
     }
+    bool RigTrackingPipeline::canSkipEagerFeatures() const noexcept {
+        return impl_ && impl_->tracker && impl_->tracker->shouldSkipEagerPrepare();
+    }
+    void RigTrackingPipeline::releaseDecodeResources() {
+        if (!impl_)
+            return;
+        impl_->stopPersist();
+        impl_->video.reset();
+        impl_->vi_mcap_reader.reset();
+        // Release heavy decoded pixel tensors while preserving final frame metadata
+        // (pair_index, timestamp, provenance) for finish()'s forced publishMap().
+        for (auto& cam : impl_->frame.cameras) {
+            cam.rgb = {};
+            cam.mask = {};
+            cam.auto_dynamic_mask = {};
+            cam.preview_rgb = {};
+            cam.highres_luma = {};
+        }
+        for (auto& body : impl_->bodies)
+            body.frontend.reset();
+    }
+    double RigTrackingPipeline::sourceFrameRate() const noexcept {
+        return impl_ ? impl_->source_frame_rate : 0.0;
+    }
+    double RigTrackingPipeline::durationSeconds() const noexcept {
+        return impl_ ? impl_->duration : 0.0;
+    }
     bool RigTrackingPipeline::prepareNext(PreparedRigFrame& prepared) {
         if (!decodeNext(prepared))
             return false;
@@ -3124,29 +3402,50 @@ namespace lfs::slam {
             state.tangential_distortion = {0.0, 0.0};
         }
         const auto processing_begin = Clock::now();
-        if (!prepared.features_prepared) {
-            const bool defer_stereo =
-                !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
-            extractRigFeaturesAndStereo(body, p.frame, p.stop, defer_stereo,
-                                        prepared, timing, /*on_decode_worker=*/false);
+        const std::array<core::Tensor, 2> klt_lens_rgb{
+            p.frame.cameras[0].rgb,
+            p.frame.cameras[1].rgb,
+        };
+        const std::array<core::Tensor, 2> klt_lens_masks{
+            p.frame.cameras[0].mask,
+            p.frame.cameras[1].mask,
+        };
+        double klt_ms = 0.0;
+        bool used_klt = false;
+        if (!prepared.features_prepared && !prepared.starts_new_clip && p.tracker) {
+            timing.tracking_started_ns = now_ns();
+            used_klt = p.tracker->tryProcessRigKlt(
+                p.frame.pair_index, p.frame.timestamp, klt_lens_rgb, klt_lens_masks,
+                state, p.tracked, &klt_ms);
+        }
+        if (!used_klt) {
+            if (!prepared.features_prepared) {
+                const bool defer_stereo =
+                    !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
+                extractRigFeaturesAndStereo(body, p.frame, p.stop, defer_stereo,
+                                            prepared, timing, /*on_decode_worker=*/false);
+            }
+            const auto& features = prepared.features;
+            const auto tracking_begin = Clock::now();
+            timing.tracking_started_ns = now_ns();
+            const std::array<core::Tensor, 2> sky_lens_rgb{
+                p.frame.cameras[0].preview_rgb.is_valid() ? p.frame.cameras[0].preview_rgb : p.frame.cameras[0].rgb,
+                p.frame.cameras[1].preview_rgb.is_valid() ? p.frame.cameras[1].preview_rgb : p.frame.cameras[1].rgb,
+            };
+            p.tracked = p.tracker->process(
+                features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr,
+                &sky_lens_rgb, &klt_lens_rgb);
+            state.tracking_ms = elapsed(tracking_begin) * 1000;
+            state.feature_ms = features.total_seconds * 1000 + timing.cross_lens_match_ms + klt_ms;
+            state.features = features.lenses[0].keypoints.size() + features.lenses[1].keypoints.size();
+            state.masked_keypoints_rejected +=
+                features.lenses[0].masked_keypoints_rejected + features.lenses[1].masked_keypoints_rejected;
+        } else {
+            state.features = state.local_landmarks_considered;
         }
         const auto& features = prepared.features;
-        const auto tracking_begin = Clock::now();
-        timing.tracking_started_ns = now_ns();
-        const std::array<core::Tensor, 2> sky_lens_rgb{
-            p.frame.cameras[0].preview_rgb.is_valid() ? p.frame.cameras[0].preview_rgb : p.frame.cameras[0].rgb,
-            p.frame.cameras[1].preview_rgb.is_valid() ? p.frame.cameras[1].preview_rgb : p.frame.cameras[1].rgb,
-        };
-        p.tracked = p.tracker->process(
-            features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr,
-            &sky_lens_rgb);
-        state.tracking_ms = elapsed(tracking_begin) * 1000;
-        state.feature_ms = features.total_seconds * 1000 + timing.cross_lens_match_ms;
         ++state.frames;
         state.inliers = p.tracked.inliers;
-        state.features = features.lenses[0].keypoints.size() + features.lenses[1].keypoints.size();
-        state.masked_keypoints_rejected +=
-            features.lenses[0].masked_keypoints_rejected + features.lenses[1].masked_keypoints_rejected;
         state.state = !p.tracked.initialized ? "Initializing rig" : p.tracked.lost ? "Lost"
                                                                                    : "Tracking";
         state.message = p.clip_entries.size() > 1
@@ -3182,10 +3481,16 @@ namespace lfs::slam {
             if (!encode_preview)
                 continue;
             std::vector<DisplayPoint> display;
-            for (const auto& observation : features.lenses[lens].observations)
-                if (observation.calibration_valid)
-                    display.push_back({{observation.pixel.x(), observation.pixel.y()}, false});
             const auto match_input = p.tracker ? p.tracker->matchPreviewInput(lens) : MatchPreviewInput{};
+            if (!features.lenses[lens].observations.empty()) {
+                for (const auto& observation : features.lenses[lens].observations)
+                    if (observation.calibration_valid)
+                        display.push_back({{observation.pixel.x(), observation.pixel.y()}, false});
+            } else {
+                display.reserve(match_input.matches.size());
+                for (const auto& m : match_input.matches)
+                    display.push_back({m.curr_pixel, true});
+            }
             if (state.lens_features.size() < 2)
                 state.lens_features.assign(2, 0);
             state.lens_features[lens] = display.size();
@@ -3342,8 +3647,6 @@ namespace lfs::slam {
         impl_->tracker->finish(
             state,
             [&] {
-                if (state.frames)
-                    impl_->publishMap(state, true);
                 if (publish)
                     publish();
             },

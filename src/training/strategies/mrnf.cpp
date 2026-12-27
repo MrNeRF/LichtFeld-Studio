@@ -16,6 +16,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
@@ -2433,7 +2434,7 @@ namespace lfs::training {
                         frozen_mask.is_valid() && precomputed_free_indices.numel() > 0) {
                         auto trainable = frozen_mask.index_select(0, precomputed_free_indices).logical_not();
                         precomputed_free_indices =
-                            precomputed_free_indices.index_select(0, trainable.nonzero().squeeze(-1));
+                            compact_rows_by_mask(precomputed_free_indices, trainable);
                     }
                 }
             }
@@ -2632,9 +2633,7 @@ namespace lfs::training {
                 return;
             if (layout_rest_u32 == 0)
                 return;
-            auto idx_i32 = valid_indices.dtype() == lfs::core::DataType::Int32
-                               ? valid_indices
-                               : valid_indices.to(lfs::core::DataType::Int32);
+            auto idx_i32 = valid_indices.as_dtype(lfs::core::DataType::Int32);
             const size_t cap_floats = cap_rows > 0 ? lfs::core::sh_swizzled_float_count(cap_rows, layout_rest_u32)
                                                    : lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
             const size_t logical_floats = lfs::core::sh_swizzled_float_count(new_size, layout_rest_u32);
@@ -3135,7 +3134,7 @@ namespace lfs::training {
         if (auto frozen_mask = make_frozen_mask(*_splat_data, _splat_data->size(), indices.device());
             frozen_mask.is_valid()) {
             auto trainable = frozen_mask.index_select(0, indices).logical_not();
-            target_indices = indices.index_select(0, trainable.nonzero().squeeze(-1));
+            target_indices = lfs::core::compact_rows_by_mask(indices, trainable);
             if (target_indices.numel() == 0) {
                 return;
             }
@@ -3187,7 +3186,7 @@ namespace lfs::training {
             if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_indices.device());
                 frozen_mask.is_valid() && free_indices.numel() > 0) {
                 auto trainable = frozen_mask.index_select(0, free_indices).logical_not();
-                free_indices = free_indices.index_select(0, trainable.nonzero().squeeze(-1));
+                free_indices = compact_rows_by_mask(free_indices, trainable);
             }
             const int64_t num_free = free_indices.numel();
             if (num_free == 0) {

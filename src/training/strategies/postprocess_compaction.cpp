@@ -6,12 +6,14 @@
 
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "istrategy.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "strategy_factory.hpp"
 #include "strategy_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <limits>
 #include <tuple>
@@ -37,26 +39,33 @@ namespace lfs::training {
             const auto host_indices = keep_indices.cpu().contiguous();
             const auto* kept = host_indices.ptr<int64_t>();
             const size_t count = keep_indices.numel();
+            auto keep_mask_host = core::Tensor::zeros({old_size}, core::Device::CPU, core::DataType::Bool);
+            auto* keep_mask_ptr = keep_mask_host.ptr<uint8_t>();
             for (size_t i = 0; i < count; ++i) {
                 LFS_ASSERT_MSG(kept[i] >= 0 && static_cast<size_t>(kept[i]) < old_size &&
                                    (i == 0 || kept[i - 1] < kept[i]),
                                std::format("retained indices must be unique, ascending and in [0,N) (position={}, index={}, N={})",
                                            i, kept[i], old_size));
+                keep_mask_ptr[kept[i]] = 1;
             }
+            const auto keep_mask = keep_mask_host.to(model.means().device());
             for (const auto& range : model.frozen_ranges()) {
                 const size_t end = range.start + std::min(range.count, old_size - std::min(range.start, old_size));
                 for (size_t row = range.start; row < end; ++row) {
-                    LFS_ASSERT_MSG(std::binary_search(kept, kept + count, static_cast<int64_t>(row)),
+                    LFS_ASSERT_MSG(keep_mask_ptr[row] != 0,
                                    std::format("postprocess compaction must retain frozen rows (missing row={}, K={})", row, count));
                 }
             }
             if (model.has_deleted_mask()) {
                 LFS_ASSERT_MSG(model.deleted_mask_matches_size(),
                                std::format("postprocess deleted mask must match model rows (mask={}, N={})", model.deleted().numel(), old_size));
-                const auto retained_deleted = model.deleted().index_select(0, keep_indices).cpu();
-                for (size_t i = 0; i < count; ++i) {
-                    LFS_ASSERT_MSG(!retained_deleted.ptr<bool>()[i],
-                                   std::format("postprocess compaction cannot retain deleted rows (row={})", kept[i]));
+                const auto overlap = model.deleted().as_device(keep_mask.device()).logical_and(keep_mask);
+                if (overlap.any().item<bool>()) {
+                    const auto retained_deleted = model.deleted().index_select(0, keep_indices).cpu();
+                    for (size_t i = 0; i < count; ++i) {
+                        LFS_ASSERT_MSG(!retained_deleted.ptr<bool>()[i],
+                                       std::format("postprocess compaction cannot retain deleted rows (row={})", kept[i]));
+                    }
                 }
             }
             auto* adopter = dynamic_cast<ICheckpointStateAdopter*>(&strategy);
@@ -76,14 +85,22 @@ namespace lfs::training {
                     sh_value::gather_shN_to_canonical(model, keep_indices, sh_rest);
                 }
             }
+            const std::array<core::Tensor, 5> compact_inputs{
+                model.means(),
+                model.sh0(),
+                model.scaling_raw(),
+                model.rotation_raw(),
+                model.opacity_raw(),
+            };
+            auto compacted = core::compact_rows_multi_by_mask(compact_inputs, keep_mask);
             core::SplatData staged_model(
                 model.get_max_sh_degree(),
-                model.means().index_select(0, keep_indices),
-                model.sh0().index_select(0, keep_indices),
+                std::move(compacted[0]),
+                std::move(compacted[1]),
                 std::move(sh_rest),
-                model.scaling_raw().index_select(0, keep_indices),
-                model.rotation_raw().index_select(0, keep_indices),
-                model.opacity_raw().index_select(0, keep_indices),
+                std::move(compacted[2]),
+                std::move(compacted[3]),
+                std::move(compacted[4]),
                 model.get_scene_scale(),
                 q16 ? core::SplatData::ShNLayout::Swizzled : core::SplatData::ShNLayout::Canonical);
             staged_model.set_active_sh_degree(model.get_active_sh_degree(), std::move(sh_bounds));

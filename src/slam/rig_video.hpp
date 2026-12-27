@@ -15,6 +15,7 @@
 #include <optional>
 #include <slam/recording.hpp>
 #include <stop_token>
+#include <vector>
 
 namespace lfs::slam {
 
@@ -129,6 +130,10 @@ namespace lfs::slam {
         // synchronized pairs until the rig timestamp reaches target_timestamp.
         bool nextAtOrAfter(RigVideoFrame& output, double target_timestamp);
         void seek(double timestamp);
+        // Independently advance indexed streams for offline sampling. Use nextAtOrAfter to resync.
+        bool seekForTarget(double current_timestamp, double target_timestamp);
+        // Selected camera's container index expressed in rig time.
+        [[nodiscard]] std::vector<double> keyframeTimestamps(size_t camera = 0) const;
         void setSourceEpoch(std::chrono::steady_clock::time_point epoch);
         void shiftSourceEpoch(std::chrono::steady_clock::duration delta);
         RigVideoDiagnostics diagnostics() const;

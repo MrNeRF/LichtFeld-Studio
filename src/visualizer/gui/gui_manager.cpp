@@ -663,7 +663,12 @@ namespace lfs::vis::gui {
                 p1 + dir * extent - normal * extent,
                 p0 - dir * extent - normal * extent,
             };
-            if (!clip) {
+            // Most ribbon and frustum lines are entirely inside the panel.
+            // Only edge crossings need polygon allocation and clipping.
+            if (!clip || (validClipRect(*clip) && std::ranges::all_of(corners, [&](const glm::vec2& p) {
+                              return p.x >= clip->min.x && p.x <= clip->max.x &&
+                                     p.y >= clip->min.y && p.y <= clip->max.y;
+                          }))) {
                 appendShapeOverlayQuad(out,
                                        params.viewport_pos,
                                        params.viewport_size,
@@ -1898,6 +1903,7 @@ namespace lfs::vis::gui {
             if (!overlay.active || !overlay.options.show_overlays)
                 return;
 
+            LOG_TIMER_THRESHOLD("gui_render.slam_overlays", 1.0);
             const float unit = std::max(0.15f, overlay.scale_unit);
             const float trans_alpha = std::clamp(overlay.transition_alpha, 0.0f, 1.0f);
 
@@ -1916,6 +1922,11 @@ namespace lfs::vis::gui {
                         last_non_gap_poly = poly_idx;
                     }
                 }
+
+                // Each ordinary ribbon edge emits a quad. Leave room for the
+                // two landmark quads and the sighting rays in the same pass.
+                const size_t quads = total_segs + 2 * overlay.active_landmarks.size() + overlay.sighting_rays.size();
+                params.shape_overlay_triangles.reserve(params.shape_overlay_triangles.size() + 6 * quads);
 
                 // Precompute backward arc length along the active trailing segment for a fixed-length leading head.
                 std::vector<float> tail_dist_from_end;
@@ -3681,16 +3692,10 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::optional<glm::mat4> cameraVisualizerTransform(
             const lfs::core::Camera& camera,
             const glm::mat4& scene_transform) {
-            auto rotation_tensor = camera.R();
-            auto translation_tensor = camera.T();
+            const auto& rotation_tensor = camera.R();
+            const auto& translation_tensor = camera.T();
             if (!rotation_tensor.is_valid() || !translation_tensor.is_valid()) {
                 return std::nullopt;
-            }
-            if (rotation_tensor.device() != lfs::core::Device::CPU) {
-                rotation_tensor = rotation_tensor.cpu();
-            }
-            if (translation_tensor.device() != lfs::core::Device::CPU) {
-                translation_tensor = translation_tensor.cpu();
             }
             if (rotation_tensor.dtype() != lfs::core::DataType::Float32 ||
                 translation_tensor.dtype() != lfs::core::DataType::Float32 ||
@@ -3698,8 +3703,15 @@ namespace lfs::vis::gui {
                 return std::nullopt;
             }
 
-            const float* const rotation = rotation_tensor.ptr<float>();
-            const float* const translation = translation_tensor.ptr<float>();
+            const auto host_data = [](const core::Tensor& tensor, std::optional<core::Tensor>& host) -> const float* {
+                if (tensor.device() == core::Device::CPU)
+                    return tensor.ptr<float>();
+                host.emplace(tensor.cpu());
+                return host->ptr<float>();
+            };
+            std::optional<core::Tensor> rotation_host, translation_host;
+            const float* const rotation = host_data(rotation_tensor, rotation_host);
+            const float* const translation = host_data(translation_tensor, translation_host);
             if (!rotation || !translation) {
                 return std::nullopt;
             }
@@ -3716,15 +3728,16 @@ namespace lfs::vis::gui {
                    lfs::rendering::DATA_TO_VISUALIZER_CAMERA_AXES_4;
         }
 
-        [[nodiscard]] std::vector<glm::mat4> resolveCameraSceneTransforms(
+        [[nodiscard]] std::span<const glm::mat4> resolveCameraSceneTransforms(
             const SceneManager& scene_manager,
             const SceneRenderState* scene_state,
-            const size_t camera_count) {
+            const size_t camera_count,
+            std::vector<glm::mat4>& transforms) {
             if (scene_state && scene_state->camera_scene_transforms.size() == camera_count) {
                 return scene_state->camera_scene_transforms;
             }
 
-            auto transforms = scene_manager.getScene().getVisibleCameraSceneTransforms();
+            transforms = scene_manager.getScene().getVisibleCameraSceneTransforms();
             if (transforms.size() != camera_count) {
                 transforms.assign(camera_count, glm::mat4(1.0f));
             }
@@ -3778,6 +3791,7 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] std::optional<glm::mat4> cameraFrustumModelMatrix(
             const lfs::core::Camera& camera,
+            const lfs::core::CameraLensSpec& spec,
             const glm::mat4& visualizer_camera_to_world,
             const float scale) {
             // The camera representation reflects the calibrated lens model rather
@@ -3798,7 +3812,6 @@ namespace lfs::vis::gui {
                 return std::nullopt;
             }
 
-            const lfs::core::CameraLensSpec spec = lfs::core::computeCameraLensSpec(camera);
             return lfs::core::cameraLensModelMatrix(spec, visualizer_camera_to_world, scale);
         }
 
@@ -3824,6 +3837,13 @@ namespace lfs::vis::gui {
                 entries_.clear();
             }
 
+            void clear() {
+                scene_ = nullptr;
+                scene_generation_ = 0;
+                scale_ = 0.0f;
+                entries_.clear();
+            }
+
             [[nodiscard]] bool contains(const int uid) const {
                 return entries_.contains(uid);
             }
@@ -3836,12 +3856,9 @@ namespace lfs::vis::gui {
                     it->second.visualizer_camera_to_world =
                         cameraVisualizerTransform(camera, scene_transform);
                     if (it->second.visualizer_camera_to_world) {
-                        it->second.lens_spec = lfs::core::computeCameraLensSpec(camera);
-                        it->second.model = cameraFrustumModelMatrix(
-                            camera, *it->second.visualizer_camera_to_world,
-                            cameraFrustumStyle(camera).displayScale(scale_));
-                        if (it->second.lens_spec.shape == lfs::core::CameraLensShape::Fisheye) {
-                            std::array<float, 12> dist_f{};
+                        const auto model = camera.camera_model_type();
+                        std::array<float, 12> dist_f{};
+                        if (lfs::core::cameraLensShapeForModel(model) == lfs::core::CameraLensShape::Fisheye) {
                             it->second.fisheye_distortion_count = lfs::core::packCameraDistortionFromTensors(
                                 camera.camera_model_type(),
                                 camera.radial_distortion(),
@@ -3852,6 +3869,13 @@ namespace lfs::vis::gui {
                                     static_cast<double>(dist_f[static_cast<std::size_t>(d)]);
                             }
                         }
+                        it->second.lens_spec = lfs::core::computeCameraLensSpec(
+                            model, camera.camera_width(), camera.camera_height(),
+                            camera.focal_x(), camera.focal_y(), camera.center_x(), camera.center_y(),
+                            dist_f.data(), it->second.fisheye_distortion_count, camera.FoVx(), camera.FoVy());
+                        it->second.model = cameraFrustumModelMatrix(
+                            camera, it->second.lens_spec, *it->second.visualizer_camera_to_world,
+                            cameraFrustumStyle(camera).displayScale(scale_));
                     }
                 }
                 return it->second;
@@ -4277,16 +4301,7 @@ namespace lfs::vis::gui {
                                          const SceneManager& scene_manager,
                                          const SceneRenderState* scene_state) {
             const auto& scene = scene_manager.getScene();
-            if ((!settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f) &&
-                (!scene.getVisibleCamerasCached() ||
-                 std::ranges::none_of(*scene.getVisibleCamerasCached(), [](const auto& camera) {
-                     return camera && cameraFrustumStyle(*camera).always_visible;
-                 }))) {
-                return;
-            }
             auto& cache = cachedFrustumOverlay();
-            auto& thumbnail_cache = cameraThumbnailCache();
-            thumbnail_cache.beginFrame();
             const std::uint64_t camera_list_generation = scene.cameraListGeneration();
             const std::uint64_t scene_render_generation = scene.renderGeneration();
             const auto temporal_camera_frame = scene.temporalCameraFrame();
@@ -4296,7 +4311,42 @@ namespace lfs::vis::gui {
             const bool camera_data_changed = dataset_changed || temporal_frame_changed ||
                                              cache.scene_render_generation != scene_render_generation ||
                                              cache.frustum_scale != settings.camera_frustum_scale;
+            auto& thumbnail_cache = cameraThumbnailCache();
             auto& frustum_cache = cameraFrustumCache();
+            // Live lenses have a dedicated overlay and zero regular frustum scale.
+            // Always retire the previous dataset's camera references and thumbnails on a
+            // generation change before applying visibility-based early returns.
+            if (dataset_changed) {
+                thumbnail_cache.beginDataset(&scene, camera_list_generation);
+                frustum_cache.clear();
+                cache.cameras.clear();
+                cache.uids.clear();
+                cache.all_uid_list.clear();
+                cache.displayed_thumbnail_by_view.clear();
+                for (auto& recent : cache.recent_temporal_uids)
+                    recent.clear();
+                cache.valid = false;
+                cache.scene = &scene;
+                cache.camera_list_generation = camera_list_generation;
+                cache.scene_render_generation = std::numeric_limits<std::uint64_t>::max();
+                cache.frustum_scale = -1.0f;
+            }
+            const bool hidden = !settings.show_camera_frustums || settings.camera_frustum_scale <= 0.0f;
+            const auto cameras_snapshot = (hidden || camera_data_changed) ? scene.getVisibleCamerasCached() : nullptr;
+            if ((hidden || camera_data_changed) && !cameras_snapshot)
+                return;
+            if (hidden || (camera_data_changed && !dataset_changed)) {
+                const auto drawable = [&](const auto& camera) {
+                    if (!camera)
+                        return false;
+                    const auto style = cameraFrustumStyle(*camera);
+                    return (!hidden || style.always_visible) &&
+                           style.displayScale(settings.camera_frustum_scale) > 0.0f;
+                };
+                if (std::ranges::none_of(*cameras_snapshot, drawable))
+                    return;
+            }
+            thumbnail_cache.beginFrame();
             const int hovered_camera_id = rendering_manager.getHoveredCameraId();
             const auto selection_generation = static_cast<std::uint64_t>(scene_manager.selectionState().generation());
             const auto* trainer = scene_manager.getTrainerManager()
@@ -4304,28 +4354,14 @@ namespace lfs::vis::gui {
                                       : nullptr;
             const std::uint64_t loss_generation = trainer ? trainer->cameraLossColorGeneration() : 0;
 
-            if (dataset_changed) {
-                const auto all_cameras_snapshot = scene.getAllCamerasCached();
-                const auto& all_cameras = *all_cameras_snapshot;
-                std::unordered_set<int> scene_camera_uids;
-                scene_camera_uids.reserve(all_cameras.size());
-                for (const auto& camera : all_cameras) {
-                    if (camera && camera->uid() >= 0)
-                        scene_camera_uids.insert(camera->uid());
-                }
-
-                thumbnail_cache.beginDataset(&scene, camera_list_generation);
-                thumbnail_cache.pruneTo(scene_camera_uids);
-                cache.displayed_thumbnail_by_view.clear();
-                for (auto& recent : cache.recent_temporal_uids)
-                    recent.clear();
-            }
-
             if (camera_data_changed) {
-                const auto cameras_snapshot = scene.getVisibleCamerasCached();
+                core::ScopedTimer timer("Camera frustum cache refresh", 100.0,
+                                        core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
                 const auto& cameras = *cameras_snapshot;
                 frustum_cache.begin(scene, scene_render_generation, settings.camera_frustum_scale);
-                const auto scene_transforms = resolveCameraSceneTransforms(scene_manager, scene_state, cameras.size());
+                std::vector<glm::mat4> fallback_transforms;
+                const auto scene_transforms = resolveCameraSceneTransforms(
+                    scene_manager, scene_state, cameras.size(), fallback_transforms);
                 const auto disabled_uids = scene.getTrainingDisabledCameraUids();
                 cache.cameras = cameras;
                 cache.uids.resize(cameras.size(), -1);
@@ -4350,6 +4386,8 @@ namespace lfs::vis::gui {
                     cache.all_uid_list.push_back(cache.uids[i]);
                     cache.validation_cameras[i] = camera->image_name().find("test") != std::string::npos;
                     cache.disabled_cameras[i] = disabled_uids.contains(camera->uid());
+                    if (cache.styles[i].displayScale(settings.camera_frustum_scale) <= 0.0f)
+                        continue;
                     const auto& cached_frustum = frustum_cache.getOrBuild(*camera, scene_transforms[i]);
                     if (!cached_frustum.visualizer_camera_to_world || !cached_frustum.model)
                         continue;
@@ -8165,6 +8203,12 @@ namespace lfs::vis::gui {
     }
 
     bool GuiManager::render() {
+        std::optional<core::ScopedTimer> training_frame_timer;
+        if (const auto* manager = viewer_ ? viewer_->getTrainerManager() : nullptr;
+            manager && (viewer_->isTrainingStartPending() || manager->getState() == TrainingState::Starting)) {
+            training_frame_timer.emplace("GUI render during training startup", 100.0,
+                                         core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
+        }
         auto* window_manager = viewer_ ? viewer_->getWindowManager() : nullptr;
 
         auto* vulkan_context = (vulkan_gui_ && window_manager) ? window_manager->getVulkanContext() : nullptr;
@@ -10612,6 +10656,8 @@ namespace lfs::vis::gui {
 
         state::SceneCleared::when([](const auto&) {
             cameraThumbnailCache().clear();
+            cameraFrustumCache().clear();
+            cachedFrustumOverlay() = CachedFrustumOverlay{};
         });
 
         cmd::ShowWindow::when([this](const auto& e) {

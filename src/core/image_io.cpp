@@ -357,7 +357,8 @@ namespace {
     void write_prepared_image(const std::filesystem::path& path,
                               const lfs::core::Tensor& image,
                               const int jpeg_quality,
-                              const std::optional<std::string>& metadata_comment = {}) {
+                              const std::optional<std::string>& metadata_comment = {},
+                              std::span<const std::uint8_t> exif_app1 = {}) {
         if (image.ndim() != 3)
             throw std::runtime_error("save_image: expected a 3D HxWxC tensor");
         if (image.device() != lfs::core::Device::CPU)
@@ -386,9 +387,11 @@ namespace {
                     rgb[i * 3 + 1] = prepared.ptr<uint8_t>()[i * 4 + 1];
                     rgb[i * 3 + 2] = prepared.ptr<uint8_t>()[i * 4 + 2];
                 }
-                success = image_codecs::write_jpeg(path, rgb.data(), width, height, 3, jpeg_quality, metadata_comment, error);
+                success = image_codecs::write_jpeg(path, rgb.data(), width, height, 3, jpeg_quality,
+                                                   metadata_comment, error, false, exif_app1);
             } else if (channels == 1 || channels == 3) {
-                success = image_codecs::write_jpeg(path, prepared.ptr<uint8_t>(), width, height, channels, jpeg_quality, metadata_comment, error);
+                success = image_codecs::write_jpeg(path, prepared.ptr<uint8_t>(), width, height, channels,
+                                                   jpeg_quality, metadata_comment, error, false, exif_app1);
             } else {
                 throw std::runtime_error("save_image: unsupported JPEG channel count");
             }
@@ -899,6 +902,14 @@ namespace lfs::core {
                        lfs::core::Tensor image,
                        const int jpeg_quality,
                        const std::optional<std::string>& metadata_comment) {
+        save_image_u8(path, std::move(image), jpeg_quality, metadata_comment, {});
+    }
+
+    void save_image_u8(const std::filesystem::path& path,
+                       lfs::core::Tensor image,
+                       const int jpeg_quality,
+                       const std::optional<std::string>& metadata_comment,
+                       std::span<const std::uint8_t> exif_app1) {
         if (image.ndim() == 4)
             image = image.squeeze(0);
         if (image.ndim() == 3 && image.shape()[0] <= 4 && image.shape()[2] > 4)
@@ -910,7 +921,7 @@ namespace lfs::core {
         if (image.dtype() != lfs::core::DataType::UInt8)
             image = image.to(lfs::core::DataType::UInt8);
         image = image.contiguous();
-        write_prepared_image(path, image, jpeg_quality, metadata_comment);
+        write_prepared_image(path, image, jpeg_quality, metadata_comment, exif_app1);
     }
 
     void save_image(const std::filesystem::path& path,

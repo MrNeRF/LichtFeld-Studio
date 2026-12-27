@@ -53,6 +53,9 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <limits>
 #include <map>
 #include <mutex>
@@ -81,6 +84,11 @@
 
 namespace lfs::slam {
     namespace {
+        void trimHostHeapToOs() noexcept {
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+        }
         struct NvtxRange {
             explicit NvtxRange(const char* name) { LFS_NVTX_PUSH(name); }
             ~NvtxRange() { LFS_NVTX_POP(); }
@@ -323,6 +331,8 @@ namespace lfs::slam {
         std::function<void(int)> completed_follow_handler;
         std::shared_ptr<const Snapshot> latest = std::make_shared<Snapshot>();
         std::shared_ptr<const Snapshot> depth_result;
+        std::shared_ptr<const std::vector<CameraSample>> published_depth_cameras;
+        uint64_t published_depth_cameras_bulk_rev = UINT64_MAX;
         std::vector<FrameTiming> timings;
         std::deque<LiveCameraUpdate> viewport_poses;
         size_t viewport_queue_overflows = 0;
@@ -337,6 +347,14 @@ namespace lfs::slam {
         uint64_t last_completed_depth_map_version = 0;
         uint64_t consumed_surface_revision = 0, consumed_surface_ns = 0;
         std::string depth_failure;
+        ThroughputTracker throughput;
+        KeptMediaCursor throughput_cursor;
+        std::vector<io::CaptureSpan> throughput_kept;
+        bool throughput_started = false;
+        double throughput_source_fps = 0.0;
+        uint64_t throughput_last_frames = 0;
+        double throughput_last_timestamp = -1.0;
+        bool throughput_kept_initialized = false;
         std::filesystem::path owned_temp_staging_dir;
         mutable std::mutex sharpness_cache_mutex;
         mutable std::unordered_map<uint32_t, float> sharpness_cache;
@@ -502,6 +520,67 @@ namespace lfs::slam {
             if (!depth_failure.empty())
                 snapshot.depth_error = depth_failure;
         }
+        void updateThroughputLocked(Snapshot& snapshot) {
+            if (!throughput_started) {
+                const double source_fps =
+                    (std::isfinite(throughput_source_fps) && throughput_source_fps > 0.0)
+                        ? throughput_source_fps
+                        : ((std::isfinite(last_options.target_fps) && last_options.target_fps > 0.0)
+                               ? last_options.target_fps
+                               : 30.0);
+                throughput.onStart(source_fps, 0.0);
+                throughput_started = true;
+            } else if (std::isfinite(throughput_source_fps) && throughput_source_fps > 0.0) {
+                throughput.setSourceFps(throughput_source_fps);
+            }
+            if (!throughput_kept_initialized && std::isfinite(snapshot.duration) && snapshot.duration > 0.0) {
+                throughput_kept = last_options.range.keptSegments(snapshot.duration);
+                double target_media = KeptMediaCursor::duration(throughput_kept);
+                if (!(target_media > 0.0))
+                    target_media = snapshot.duration;
+                if (last_options.maximum_frames > 0 && last_options.target_fps > 0.0)
+                    target_media = std::min(target_media, double(last_options.maximum_frames) / last_options.target_fps);
+                throughput.setTargetMedia(target_media);
+                throughput_kept_initialized = true;
+            }
+            const bool is_lidar = snapshot.lidar_rmse_m > 0.0 || snapshot.visual_points.is_valid();
+            std::string unit = "frames";
+            if (snapshot.phase == SlamPhase::Colorizing)
+                unit = "views";
+            else if (is_lidar)
+                unit = "scans";
+            else if (snapshot.lens_count >= 2 && !snapshot.equirectangular)
+                unit = "pairs";
+            throughput.onStageChange(static_cast<int>(snapshot.phase));
+            throughput.setRateUnit(unit);
+            if (snapshot.phase == SlamPhase::Colorizing && snapshot.depth_total > 0) {
+                throughput.onStageItems(snapshot.depth_views, snapshot.depth_total);
+            } else if (snapshot.frames > throughput_last_frames) {
+                const uint64_t delta_frames = snapshot.frames - throughput_last_frames;
+                throughput_last_frames = snapshot.frames;
+                double delta_media = 0.0;
+                if (std::isfinite(snapshot.timestamp) && snapshot.timestamp >= 0.0) {
+                    if (!throughput_kept.empty()) {
+                        delta_media = throughput_cursor.advance(throughput_kept, snapshot.timestamp);
+                    } else if (throughput_last_timestamp >= 0.0 && snapshot.timestamp > throughput_last_timestamp) {
+                        delta_media = snapshot.timestamp - throughput_last_timestamp;
+                    }
+                    throughput_last_timestamp = snapshot.timestamp;
+                }
+                throughput.onFrameProcessed(delta_media, delta_frames);
+            }
+            if (!snapshot.running || snapshot.phase == SlamPhase::Finished ||
+                snapshot.phase == SlamPhase::Stopped || snapshot.phase == SlamPhase::Error) {
+                if (snapshot.phase == SlamPhase::Finished && std::isfinite(snapshot.duration) &&
+                    snapshot.duration > 0.0 && !throughput_kept.empty()) {
+                    const double rem = throughput_cursor.advance(throughput_kept, snapshot.duration);
+                    if (rem > 0.0)
+                        throughput.onFrameProcessed(rem, 0);
+                }
+                throughput.onFinish();
+            }
+            snapshot.throughput = throughput.snapshot();
+        }
         std::function<void()> publishNoNotify(Snapshot& snapshot, FrameTiming* timing = nullptr) {
             const auto began = Clock::now();
             std::unique_lock lock(mutex);
@@ -509,6 +588,7 @@ namespace lfs::slam {
             if (timing)
                 timing->session_lock_wait_ms = seconds(began) * 1000;
             mergeDepth(snapshot);
+            updateThroughputLocked(snapshot);
             snapshot.revision = latest->revision + 1;
             snapshot.paused = paused;
             if (timing) {
@@ -525,7 +605,36 @@ namespace lfs::slam {
                 }
             }
             const auto copy_begin = Clock::now();
+            const bool live_lightweight_copy =
+                snapshot.phase != SlamPhase::Finished && snapshot.phase != SlamPhase::Stopped;
+            std::vector<CameraSample> saved_depth_cameras;
+            std::vector<ObservationLink> saved_observation_links;
+            std::shared_ptr<const std::vector<CameraSample>> saved_depth_cameras_shared;
+            if (live_lightweight_copy) {
+                if (!snapshot.observation_links.empty())
+                    saved_observation_links = std::move(snapshot.observation_links);
+                if (!snapshot.depth_cameras.empty()) {
+                    if (!published_depth_cameras || snapshot.bulk_revision != published_depth_cameras_bulk_rev) {
+                        published_depth_cameras =
+                            std::make_shared<std::vector<CameraSample>>(snapshot.depth_cameras);
+                        published_depth_cameras_bulk_rev = snapshot.bulk_revision;
+                    }
+                    saved_depth_cameras_shared = std::move(snapshot.depth_cameras_shared);
+                    snapshot.depth_cameras_shared = published_depth_cameras;
+                    saved_depth_cameras = std::move(snapshot.depth_cameras);
+                }
+            } else {
+                snapshot.depth_cameras_shared.reset();
+            }
             auto next = std::make_shared<Snapshot>(snapshot);
+            if (live_lightweight_copy) {
+                if (!saved_depth_cameras.empty()) {
+                    snapshot.depth_cameras = std::move(saved_depth_cameras);
+                    snapshot.depth_cameras_shared = std::move(saved_depth_cameras_shared);
+                }
+                if (!saved_observation_links.empty())
+                    snapshot.observation_links = std::move(saved_observation_links);
+            }
             if (timing) {
                 timing->snapshot_copy_ms = seconds(copy_begin) * 1000;
                 timing->pose_published_ns = ns();
@@ -547,6 +656,20 @@ namespace lfs::slam {
             const auto began = Clock::now();
             std::lock_guard lock(mutex);
             timing.session_lock_wait_ms = seconds(began) * 1000;
+            if (throughput_started && timing.frame > throughput_last_frames) {
+                const uint64_t delta_frames = timing.frame - throughput_last_frames;
+                throughput_last_frames = timing.frame;
+                double delta_media = 0.0;
+                if (std::isfinite(timing.source_timestamp) && timing.source_timestamp >= 0.0) {
+                    if (!throughput_kept.empty()) {
+                        delta_media = throughput_cursor.advance(throughput_kept, timing.source_timestamp);
+                    } else if (throughput_last_timestamp >= 0.0 && timing.source_timestamp > throughput_last_timestamp) {
+                        delta_media = timing.source_timestamp - throughput_last_timestamp;
+                    }
+                    throughput_last_timestamp = timing.source_timestamp;
+                }
+                throughput.onFrameProcessed(delta_media, delta_frames);
+            }
             timings.push_back(std::move(timing));
         }
         void acceptDepth(Snapshot result, const DepthStepDiagnostics& diag, double selected_time) {
@@ -755,6 +878,8 @@ namespace lfs::slam {
                 rehome(snapshot.depth_colors);
                 rehome(snapshot.depth_normals);
                 rehome(snapshot.depth_reflectivity);
+                rehome(snapshot.visual_points);
+                rehome(snapshot.visual_colors);
             }
             void rehome_published_tensors() {
                 std::lock_guard lock(owner.mutex);
@@ -997,6 +1122,56 @@ namespace lfs::slam {
                     initialized = true;
                 }
                 condition.notify_all();
+                uint64_t cached_links_rev = UINT64_MAX;
+                size_t cached_links_size = 0;
+                uint64_t cached_links_head_id = 0;
+                uint64_t cached_links_tail_id = 0;
+                std::vector<RigDepthAdmissionLink> cached_admission_links;
+                std::vector<DepthPairProvenance> cached_pair_provenance;
+                const auto ensure_link_caches = [&](const Snapshot& snap) {
+                    const auto& links = snap.observation_links;
+                    const uint64_t head_id = links.empty() ? 0 : links.front().observation_id;
+                    const uint64_t tail_id = links.empty() ? 0 : links.back().observation_id;
+                    if (cached_links_rev == snap.bulk_revision && cached_links_size == links.size() &&
+                        cached_links_head_id == head_id && cached_links_tail_id == tail_id) {
+                        return;
+                    }
+                    cached_links_rev = snap.bulk_revision;
+                    cached_links_size = links.size();
+                    cached_links_head_id = head_id;
+                    cached_links_tail_id = tail_id;
+                    cached_admission_links.clear();
+                    cached_admission_links.reserve(links.size());
+                    cached_pair_provenance.clear();
+                    cached_pair_provenance.reserve(links.size());
+                    for (const auto& link : links) {
+                        cached_admission_links.push_back({link.keyframe_a, link.keyframe_b,
+                                                          link.origin == ObservationOrigin::Sequential,
+                                                          link.origin == ObservationOrigin::Loop,
+                                                          link.empirical_weight});
+                        DepthPairProvenance pair;
+                        pair.keyframe_a = link.keyframe_a;
+                        pair.keyframe_b = link.keyframe_b;
+                        pair.chain_id_a = link.chain_id_a;
+                        pair.chain_id_b = link.chain_id_b;
+                        pair.observation_id = link.observation_id;
+                        pair.track_id = link.track_id;
+                        pair.empirical_weight = link.empirical_weight;
+                        if (link.origin == ObservationOrigin::Sequential) {
+                            pair.edge_class = DepthObservationClass::ProvenSequential;
+                            pair.provenance = DepthEdgeProvenance::RootSequentialTrack;
+                        } else if (link.origin == ObservationOrigin::Loop) {
+                            pair.edge_class = DepthObservationClass::ProvenLoop;
+                            pair.provenance = DepthEdgeProvenance::RootLoopObservation;
+                        } else if (link.origin == ObservationOrigin::LocalGeometry) {
+                            pair.edge_class = DepthObservationClass::LocalGeometry;
+                            pair.provenance = DepthEdgeProvenance::RootLocalGeometry;
+                        } else {
+                            continue;
+                        }
+                        cached_pair_provenance.push_back(pair);
+                    }
+                };
                 for (;;) {
                     Job job;
                     bool leftover_drain = false;
@@ -1069,9 +1244,8 @@ namespace lfs::slam {
                                 }
                             }
                             std::vector<RigDepthAdmissionCamera> admission_cameras;
-                            admission_cameras.reserve(job.state.depth_cameras.size() + job.state.cameras.size());
-                            std::vector<RigDepthAdmissionLink> admission_links;
-                            admission_links.reserve(job.state.observation_links.size());
+                            admission_cameras.reserve(depthCameraSamples(job.state).size() + job.state.cameras.size());
+                            ensure_link_caches(job.state);
                             std::unordered_set<uint32_t> holdout_pairs;
                             std::vector<double> holdout_times;
                             holdout_pairs.reserve(holdout_accepted_view_ids.size());
@@ -1083,18 +1257,15 @@ namespace lfs::slam {
                             std::sort(holdout_times.begin(), holdout_times.end());
                             for (const auto& c : depthCameraSamples(job.state))
                                 admission_cameras.push_back(makeAdmissionCamera(c, holdout_pairs, holdout_times));
-                            for (const auto& link : job.state.observation_links)
-                                admission_links.push_back({link.keyframe_a, link.keyframe_b,
-                                                           link.origin == ObservationOrigin::Sequential,
-                                                           link.origin == ObservationOrigin::Loop, link.empirical_weight});
                             NvtxRange admit_range("depth.admit");
+                            const int live_slots = job.state.lens_count == 2 ? 6 : 2;
                             const int admission_slots =
-                                leftover_drain ? int(kDepthDrainInferencesPerStep) : 2;
+                                leftover_drain ? int(kDepthDrainInferencesPerStep) : live_slots;
                             const bool mono = job.state.lens_count == 1;
                             if (mono)
                                 std::erase_if(admitted, [&](uint32_t id) { return !cameras_by_id.contains(id); });
                             for (int slot = 0; slot < admission_slots; ++slot) {
-                                auto pick = rigSelectDepthAdmission(admission_cameras, admitted, admission_links,
+                                auto pick = rigSelectDepthAdmission(admission_cameras, admitted, cached_admission_links,
                                                                     revisit_depth_pair[0], revisit_depth_pair[1], gap, last_admitted_time, rig_last_admitted_time,
                                                                     prefer_provenance_admission, job.state.depth_admission_keyframes);
                                 if (mono && admitted.size() >= kDepthWorkingNeighborhood &&
@@ -1164,28 +1335,8 @@ namespace lfs::slam {
                         for (const auto& c : depthCameraSamples(job.state))
                             if (c.image_rgb.is_valid() && (!request.inference_view_ids || request.inference_view_ids->contains(c.id)))
                                 request.images.push_back({c.id, c.image_rgb});
-                        for (const auto& link : job.state.observation_links) {
-                            DepthPairProvenance pair;
-                            pair.keyframe_a = link.keyframe_a;
-                            pair.keyframe_b = link.keyframe_b;
-                            pair.chain_id_a = link.chain_id_a;
-                            pair.chain_id_b = link.chain_id_b;
-                            pair.observation_id = link.observation_id;
-                            pair.track_id = link.track_id;
-                            pair.empirical_weight = link.empirical_weight;
-                            if (link.origin == ObservationOrigin::Sequential) {
-                                pair.edge_class = DepthObservationClass::ProvenSequential;
-                                pair.provenance = DepthEdgeProvenance::RootSequentialTrack;
-                            } else if (link.origin == ObservationOrigin::Loop) {
-                                pair.edge_class = DepthObservationClass::ProvenLoop;
-                                pair.provenance = DepthEdgeProvenance::RootLoopObservation;
-                            } else if (link.origin == ObservationOrigin::LocalGeometry) {
-                                pair.edge_class = DepthObservationClass::LocalGeometry;
-                                pair.provenance = DepthEdgeProvenance::RootLocalGeometry;
-                            } else
-                                continue;
-                            request.pair_provenance.push_back(pair);
-                        }
+                        ensure_link_caches(job.state);
+                        request.pair_provenance = cached_pair_provenance;
                         double status_publication_seconds = 0;
                         size_t status_publications = 0;
                         const auto publish_depth_status = [&] {
@@ -1196,6 +1347,7 @@ namespace lfs::slam {
                                 auto next = std::make_shared<Snapshot>(*owner.latest);
                                 copyDepthStatus(*next, job.state);
                                 next->depth_pending_views = owner.depth_pending;
+                                owner.updateThroughputLocked(*next);
                                 next->revision = owner.latest->revision + 1;
                                 next->paused = owner.paused;
                                 updated = std::move(next);
@@ -1222,6 +1374,7 @@ namespace lfs::slam {
                         owner.acceptDepth(std::move(job.state), diag, job.selected_time);
                         process_succeeded = true;
                     } catch (const std::exception& error) {
+                        rehome_snapshot_tensors(job.state);
                         LOG_ERROR("Depth worker step failed: {}", error.what());
                         std::lock_guard owner_lock(owner.mutex);
                         owner.depth_failure = error.what();
@@ -1230,6 +1383,7 @@ namespace lfs::slam {
                         ++updated->revision;
                         owner.latest = std::move(updated);
                     } catch (...) {
+                        rehome_snapshot_tensors(job.state);
                         LOG_ERROR("Depth worker step failed with unknown exception");
                         std::lock_guard owner_lock(owner.mutex);
                         owner.depth_failure = "unknown depth worker failure";
@@ -1306,7 +1460,24 @@ namespace lfs::slam {
                 }
                 publish(state);
             };
-            RigTrackingPipeline pipeline(options, metadata, stop, on_startup_progress);
+            std::optional<RigTrackingPipeline> pipeline;
+            pipeline.emplace(options, metadata, stop, on_startup_progress);
+            if (const double fps = pipeline->sourceFrameRate(); std::isfinite(fps) && fps > 0.0) {
+                std::lock_guard lock(mutex);
+                throughput_source_fps = fps;
+                if (throughput_started)
+                    throughput.setSourceFps(fps);
+            }
+            // Declare before the worker so its thread joins before cleanup even on exceptions.
+            struct DepthRgbCleanup {
+                std::filesystem::path directory;
+                ~DepthRgbCleanup() {
+                    if (!directory.empty()) {
+                        std::error_code error;
+                        lfs::core::native_fs::remove_all(directory, error);
+                    }
+                }
+            } depth_rgb_cleanup;
             std::unique_ptr<DepthWorker> depth;
             if (!options.no_dense && !options.depth_weights.empty() && options.progressive_depth) {
                 state.state = "Loading depth";
@@ -1329,7 +1500,7 @@ namespace lfs::slam {
             const auto epoch =
                 Clock::now() -
                 std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(initial_seek_time));
-            pipeline.setSourceEpoch(epoch);
+            pipeline->setSourceEpoch(epoch);
             {
                 std::lock_guard lock(mutex);
                 source_epoch_ns.store(ns(epoch), std::memory_order_relaxed);
@@ -1337,8 +1508,9 @@ namespace lfs::slam {
                     pause_started_ns = ns();
             }
             state.startup_seconds = seconds(started);
-            const size_t decode_queue_capacity = std::max<size_t>(1, options.pipeline_queue_capacity);
-            const size_t feature_queue_capacity = decode_queue_capacity;
+            const size_t decode_queue_capacity =
+                std::clamp<size_t>(options.pipeline_queue_capacity, 1, 4);
+            const size_t feature_queue_capacity = std::min<size_t>(2, decode_queue_capacity);
             std::mutex queue_mutex;
             std::condition_variable_any queue_condition;
             std::deque<PreparedRigFrame> decode_queue, feature_queue;
@@ -1346,10 +1518,7 @@ namespace lfs::slam {
             bool decoded_all = false, extracted_all = false;
             std::exception_ptr pipeline_error;
             const bool overlap_features = options.feature_overlap;
-            // Each FIFO holds pipeline_queue_capacity pairs. Worst-case in-flight
-            // pairs are 2*capacity+1: capacity in each queue plus one pair in
-            // the foreground, with the producer of a full queue idle. Capacity 1
-            // is the historical three-pair bound.
+            // Buffer decoded pairs without extending speculative feature extraction.
             std::jthread decoder([&] {
                 try {
                     uint64_t applied_pause_ns = 0;
@@ -1362,11 +1531,11 @@ namespace lfs::slam {
                             if (finish_decode || stop.stop_requested())
                                 break;
                         }
-                        waitWhilePaused(stop, applied_pause_ns, [&](uint64_t delta) { pipeline.shiftSourceEpoch(std::chrono::nanoseconds(delta)); }, &finish_decode);
+                        waitWhilePaused(stop, applied_pause_ns, [&](uint64_t delta) { pipeline->shiftSourceEpoch(std::chrono::nanoseconds(delta)); }, &finish_decode);
                         if (finish_decode || stop.stop_requested())
                             break;
                         PreparedRigFrame prepared;
-                        if (!pipeline.decodeNext(prepared))
+                        if (!pipeline->decodeNext(prepared))
                             break;
                         prepared.timing.source_available_ns =
                             source_epoch_ns.load(std::memory_order_relaxed) + uint64_t(prepared.frame.timestamp * 1e9);
@@ -1411,8 +1580,8 @@ namespace lfs::slam {
                             decode_queue.pop_front();
                         }
                         queue_condition.notify_all();
-                        if (overlap_features)
-                            pipeline.extractFeatures(prepared);
+                        if (overlap_features && !pipeline->canSkipEagerFeatures())
+                            pipeline->extractFeatures(prepared);
                         {
                             std::lock_guard lock(queue_mutex);
                             if (finish_decode)
@@ -1488,7 +1657,7 @@ namespace lfs::slam {
                 if (exhausted)
                     break;
                 FrameTiming timing;
-                const bool publish_snapshot = pipeline.process(std::move(prepared), state, timing);
+                const bool publish_snapshot = pipeline->process(std::move(prepared), state, timing);
                 state.phase = state.state == "Tracking" ? SlamPhase::Tracking : SlamPhase::Initializing;
                 state.reprojection_median_px = state.rmse;
                 state.startup_progress = 1.0;
@@ -1503,13 +1672,20 @@ namespace lfs::slam {
                         submitted_bulk = state.bulk_revision;
             }
             pipeline_guard.join();
+            pipeline->releaseDecodeResources();
+            SlamGpuService::instance().releaseSift();
             const auto drain_begin = Clock::now();
             state.phase = SlamPhase::Refining;
             state.state = "Refining";
             state.message = "Finishing map optimization";
             publish(state);
-            pipeline.finish(state, [&] { publish(state); });
+            pipeline->finish(state, [&] { publish(state); });
             publish(state);
+            // Release SLAM map/tracker/engine allocations and return freed arenas to the OS
+            // before final depth consolidation, keeping spilled RGB views until depth finishes.
+            depth_rgb_cleanup.directory = pipeline->detachDepthRgbDirectory();
+            pipeline.reset();
+            trimHostHeapToOs();
             if (!stop.stop_requested() && depth) {
                 state.phase = SlamPhase::Colorizing;
                 state.state = "Draining depth";
@@ -1534,8 +1710,11 @@ namespace lfs::slam {
                 state.final_depth_drain_seconds = seconds(depth_begin);
                 state.state = "Colorizing";
             }
-            if (depth)
+            if (depth) {
                 depth->close();
+                depth.reset();
+                trimHostHeapToOs();
+            }
             state.required_drain_seconds = seconds(drain_begin);
             {
                 std::lock_guard lock(mutex);
@@ -4665,6 +4844,8 @@ namespace lfs::slam {
             std::lock_guard lock(impl_->mutex);
             impl_->timings.clear();
             impl_->depth_result.reset();
+            impl_->published_depth_cameras.reset();
+            impl_->published_depth_cameras_bulk_rev = UINT64_MAX;
             impl_->viewport_poses.clear();
             impl_->viewport_queue_overflows = 0;
             impl_->depth_updates = 0;
@@ -4677,6 +4858,14 @@ namespace lfs::slam {
             impl_->depth_dependency_version_matches = 0;
             impl_->depth_dependency_version_failures = 0;
             impl_->depth_failure.clear();
+            impl_->throughput = ThroughputTracker{};
+            impl_->throughput_cursor = KeptMediaCursor{};
+            impl_->throughput_kept.clear();
+            impl_->throughput_started = false;
+            impl_->throughput_source_fps = 0.0;
+            impl_->throughput_last_frames = 0;
+            impl_->throughput_last_timestamp = -1.0;
+            impl_->throughput_kept_initialized = false;
             impl_->last_completed_depth_map_version = 0;
             impl_->consumed_surface_revision = 0;
             impl_->consumed_surface_ns = 0;
@@ -4738,17 +4927,22 @@ namespace lfs::slam {
             if (impl_->paused.load(std::memory_order_seq_cst) == paused)
                 return;
             const auto changed_ns = ns();
-            if (paused)
+            if (paused) {
                 impl_->pause_started_ns = changed_ns;
-            else if (impl_->pause_started_ns) {
-                const auto duration = changed_ns - impl_->pause_started_ns;
-                if (impl_->source_epoch_ns.load(std::memory_order_seq_cst))
-                    impl_->source_pause_total_ns.fetch_add(duration, std::memory_order_seq_cst);
-                impl_->pause_started_ns = 0;
+                impl_->throughput.onPause();
+            } else {
+                if (impl_->pause_started_ns) {
+                    const auto duration = changed_ns - impl_->pause_started_ns;
+                    if (impl_->source_epoch_ns.load(std::memory_order_seq_cst))
+                        impl_->source_pause_total_ns.fetch_add(duration, std::memory_order_seq_cst);
+                    impl_->pause_started_ns = 0;
+                }
+                impl_->throughput.onResume();
             }
             impl_->paused.store(paused, std::memory_order_seq_cst);
             auto updated = std::make_shared<Snapshot>(*impl_->latest);
             updated->paused = paused;
+            updated->throughput = impl_->throughput.snapshot();
             ++updated->revision;
             impl_->latest = std::move(updated);
             on_update = impl_->on_update;
@@ -4776,6 +4970,66 @@ namespace lfs::slam {
         if (!impl_ || !impl_->worker_control)
             return;
         stopSessionWorkerControl(impl_->worker_control);
+    }
+    void Session::releaseFinishedResources() {
+        if (!impl_)
+            return;
+        std::shared_ptr<const Snapshot> old_latest;
+        std::shared_ptr<const Snapshot> old_depth;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (!impl_->latest || impl_->latest->running)
+                return;
+            auto trimmed = std::make_shared<Snapshot>(*impl_->latest);
+            trimmed->points = {};
+            trimmed->colors = {};
+            trimmed->point_normals = {};
+            trimmed->point_track_lengths = {};
+            trimmed->point_parallax_deg = {};
+            trimmed->depth_points = {};
+            trimmed->depth_colors = {};
+            trimmed->depth_normals = {};
+            trimmed->depth_reflectivity = {};
+            trimmed->visual_points = {};
+            trimmed->visual_colors = {};
+            trimmed->preview = {};
+            trimmed->preview_right = {};
+            trimmed->preview_ref = {};
+            trimmed->preview_ref_right = {};
+            trimmed->cameras.clear();
+            trimmed->cameras.shrink_to_fit();
+            trimmed->depth_cameras.clear();
+            trimmed->depth_cameras.shrink_to_fit();
+            trimmed->depth_cameras_shared.reset();
+            trimmed->tracked_rig_cameras.clear();
+            trimmed->tracked_rig_cameras.shrink_to_fit();
+            trimmed->trajectory.clear();
+            trimmed->trajectory.shrink_to_fit();
+            trimmed->observation_links.clear();
+            trimmed->observation_links.shrink_to_fit();
+            trimmed->active_tracked_landmarks.clear();
+            trimmed->active_tracked_landmarks.shrink_to_fit();
+            trimmed->covisibility.reset();
+            trimmed->keyframe_samples.reset();
+            trimmed->trajectory_history.reset();
+            trimmed->capture_masks.reset();
+            old_latest = std::move(impl_->latest);
+            old_depth = std::move(impl_->depth_result);
+            impl_->published_depth_cameras.reset();
+            impl_->published_depth_cameras_bulk_rev = UINT64_MAX;
+            impl_->latest = std::move(trimmed);
+            impl_->timings.clear();
+            impl_->timings.shrink_to_fit();
+            impl_->viewport_poses.clear();
+        }
+        {
+            std::lock_guard cache_lock(impl_->sharpness_cache_mutex);
+            impl_->sharpness_cache.clear();
+        }
+        old_latest.reset();
+        old_depth.reset();
+        SlamGpuService::instance().releaseIdleResources();
+        trimHostHeapToOs();
     }
     bool Session::interruptFinalDrain(int signal) {
         std::lock_guard lock(impl_->mutex);

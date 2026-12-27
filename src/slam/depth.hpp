@@ -78,10 +78,24 @@ namespace lfs::slam {
                               float median_error, float p90_error, bool scale_only = false);
 
     inline const std::vector<CameraSample>& depthCameraSamples(const Snapshot& snapshot) {
-        return snapshot.lens_count == 2 ? snapshot.depth_cameras : snapshot.cameras;
+        if (snapshot.lens_count == 2) {
+            if (!snapshot.depth_cameras.empty())
+                return snapshot.depth_cameras;
+            if (snapshot.depth_cameras_shared)
+                return *snapshot.depth_cameras_shared;
+            return snapshot.depth_cameras;
+        }
+        return snapshot.cameras;
     }
     inline std::vector<CameraSample>& depthCameraSamples(Snapshot& snapshot) {
-        return snapshot.lens_count == 2 ? snapshot.depth_cameras : snapshot.cameras;
+        if (snapshot.lens_count == 2) {
+            if (snapshot.depth_cameras.empty() && snapshot.depth_cameras_shared) {
+                snapshot.depth_cameras = *snapshot.depth_cameras_shared;
+                snapshot.depth_cameras_shared.reset();
+            }
+            return snapshot.depth_cameras;
+        }
+        return snapshot.cameras;
     }
 
     inline bool depthCameraHasAdmissionAnchors(const CameraSample& camera) {

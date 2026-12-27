@@ -10,6 +10,7 @@ import lichtfeld as lf
 
 from . import controller as controller_mod
 from .camera_director import resolve_fit_metric
+from .telemetry import summary_for
 
 
 def _rgba(c, a: float = 1.0) -> tuple[float, float, float, float]:
@@ -58,6 +59,11 @@ class CaptureHudOverlay(lf.ui.Panel):
         pad = 10.0
         X, Y = x0 + 62.0, y0 + 12.0
         available = vw - 62.0 - 3.0 * pad
+        telemetry = summary_for(s)
+        for rate in (telemetry.hud_rate, telemetry.hud_compact):
+            if rate and ui.calc_text_size(f"{badge}   {rate}")[0] <= available:
+                badge = f"{badge}   {rate}"
+                break
         _, line_height = ui.calc_text_size(badge)
         if available > 0.0 and line_height > 0.0:
             live = s.slam_phase in ("starting", "running", "finishing", "done")
@@ -119,7 +125,7 @@ class CaptureHudOverlay(lf.ui.Panel):
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             model = str((s.metadata or {}).get("device_model") or "MVP-S1")
             return f"Tersus {model}"
-        return "Capture"
+        return lf.ui.tr("capture.tab_label")
 
     @staticmethod
     def _tr(key: str, default: str) -> str:

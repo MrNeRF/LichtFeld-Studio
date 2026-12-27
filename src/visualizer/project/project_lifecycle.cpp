@@ -6331,6 +6331,9 @@ namespace lfs::vis::project {
                 JobStatus::CompletionPending) {
             return;
         }
+        lfs::core::ScopedTimer settle_timer(
+            "Project write settlement", 100.0,
+            lfs::core::LogLevel::Info, LFS_SOURCE_SITE_CURRENT());
         if (pending_training_start_ && pending_training_write_started_ &&
             jobs.cancelRequested(*project_write_job_)) {
             // Keep a late published save durable, but honor cancellation of
@@ -8252,24 +8255,35 @@ namespace lfs::vis::project {
             sync_scene_serial_end != sync_scene_serial,
             std::memory_order_release);
         const auto sync_finished = std::chrono::steady_clock::now();
-        LOG_DEBUG(
-            "Project document synchronization stages: mode={} scene_capture={:.3f} ms payload_capture={:.3f} ms selection_capture={:.3f} ms metadata_capture={:.3f} ms total={:.3f} ms",
-            static_cast<int>(mode),
+        const double scene_ms =
             std::chrono::duration<double, std::milli>(
                 scene_capture_finished - sync_started)
-                .count(),
+                .count();
+        const double payload_ms =
             std::chrono::duration<double, std::milli>(
                 payload_capture_finished - scene_capture_finished)
-                .count(),
+                .count();
+        const double selection_ms =
             std::chrono::duration<double, std::milli>(
                 selection_capture_finished - payload_capture_finished)
-                .count(),
+                .count();
+        const double metadata_ms =
             std::chrono::duration<double, std::milli>(
                 sync_finished - selection_capture_finished)
-                .count(),
+                .count();
+        const double total_ms =
             std::chrono::duration<double, std::milli>(
                 sync_finished - sync_started)
-                .count());
+                .count();
+        if (total_ms >= 100.0) {
+            LOG_INFO(
+                "Project document synchronization stages: mode={} scene_capture={:.3f} ms payload_capture={:.3f} ms selection_capture={:.3f} ms metadata_capture={:.3f} ms total={:.3f} ms",
+                static_cast<int>(mode), scene_ms, payload_ms, selection_ms, metadata_ms, total_ms);
+        } else {
+            LOG_DEBUG(
+                "Project document synchronization stages: mode={} scene_capture={:.3f} ms payload_capture={:.3f} ms selection_capture={:.3f} ms metadata_capture={:.3f} ms total={:.3f} ms",
+                static_cast<int>(mode), scene_ms, payload_ms, selection_ms, metadata_ms, total_ms);
+        }
         return {};
     } catch (const std::exception& error) {
         // LFS-CENSUS-OK(empty-catch): capture failures settle the save request, never the frame loop.

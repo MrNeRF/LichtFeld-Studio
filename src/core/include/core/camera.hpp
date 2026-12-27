@@ -288,6 +288,7 @@ namespace lfs::core {
             Tensor T;
         };
         [[nodiscard]] SourceState source_state() const;
+        void set_source_image_dimensions(int width, int height);
         std::filesystem::path mask_path() const;
         std::vector<std::filesystem::path> extra_mask_paths() const;
         std::vector<std::filesystem::path> all_mask_paths() const;

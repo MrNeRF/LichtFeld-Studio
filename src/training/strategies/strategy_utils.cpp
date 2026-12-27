@@ -893,9 +893,7 @@ namespace lfs::training {
             return;
         }
 
-        auto kept_i64 = kept_old_indices.dtype() == lfs::core::DataType::Int64
-                            ? kept_old_indices
-                            : kept_old_indices.to(lfs::core::DataType::Int64);
+        auto kept_i64 = kept_old_indices.as_dtype(lfs::core::DataType::Int64);
         splat_data.remap_frozen_ranges_after_keep(old_size, kept_i64.to_vector_int64());
     }
 
@@ -1228,9 +1226,7 @@ namespace lfs::training {
 
             if (pt == ParamType::ShN) {
                 if (shN_layout_rest != 0) {
-                    auto idx_i32 = indices.dtype() == DataType::Int32
-                                       ? indices
-                                       : indices.to(DataType::Int32);
+                    auto idx_i32 = indices.as_dtype(DataType::Int32);
                     shN_swizzled_zero_at_indices(
                         state->grad.ptr<float>(), idx_i32.ptr<int>(),
                         idx_i32.numel(), shN_layout_rest);

@@ -1080,7 +1080,27 @@ namespace lfs::python {
                         s->has_preview_source_frame_right ? nb::cast(s->preview_source_frame_right) : nb::none();
                     result["preview_source_lens_left"] = s->preview_source_lens_left;
                     result["preview_source_lens_right"] = s->preview_source_lens_right;
+                    {
+                        nb::dict tp;
+                        tp["fps"] = s->throughput.fps;
+                        tp["avg_fps"] = s->throughput.avg_fps;
+                        tp["rate_instant"] = s->throughput.rate_instant;
+                        tp["realtime_factor"] = s->throughput.realtime_factor;
+                        tp["avg_realtime_factor"] = s->throughput.avg_realtime_factor;
+                        tp["active_elapsed_sec"] = s->throughput.active_elapsed_sec;
+                        tp["stage_elapsed_sec"] = s->throughput.stage_elapsed_sec;
+                        tp["stage_eta_sec"] = s->throughput.stage_eta_sec;
+                        tp["processed_frames"] = s->throughput.processed_frames;
+                        tp["media_advanced_sec"] = s->throughput.media_advanced_sec;
+                        tp["source_fps"] = s->throughput.source_fps;
+                        tp["target_media_sec"] = s->throughput.target_media_sec;
+                        tp["rate_unit"] = s->throughput.rate_unit;
+                        result["throughput"] = std::move(tp);
+                    }
                     return result; }, nb::arg("since") = uint64_t(-1))
+            .def("release_finished_resources", [](slam::Session& session) {
+                    nb::gil_scoped_release release;
+                    session.releaseFinishedResources(); }, "Release heavy point/image/depth buffers retained after session completion")
             .def("covisibility", [](const slam::Session& session) {
                     std::vector<slam::CovisibilityKeyframe> rows;
                     {

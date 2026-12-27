@@ -529,8 +529,9 @@ namespace lfs::core::tensor_ops {
     }
 
     // ============= Where Operation =============
-    __global__ void where_kernel(const unsigned char* cond, const float* x, const float* y,
-                                 float* r, const TernaryBroadcastShapes shape_storage,
+    template <typename T>
+    __global__ void where_kernel(const unsigned char* cond, const T* x, const T* y,
+                                 T* r, const TernaryBroadcastShapes shape_storage,
                                  size_t cr, size_t xr, size_t yr, size_t rr, size_t n) {
         const size_t* shapes = shape_storage.values;
         // Support both 1D and 2D grids for large arrays
@@ -553,8 +554,9 @@ namespace lfs::core::tensor_ops {
 
     // Operands of a 2D where after merging dimensions: 0 full [M,N], 1 row [1,N], 2 column [M,1],
     // 3 scalar. Avoids the per-element rank loop of the generic kernel.
-    __global__ void where_2d_kernel(const unsigned char* __restrict__ cond, const float* __restrict__ x,
-                                    const float* __restrict__ y, float* __restrict__ r, const size_t M,
+    template <typename T>
+    __global__ void where_2d_kernel(const unsigned char* __restrict__ cond, const T* __restrict__ x,
+                                    const T* __restrict__ y, T* __restrict__ r, const size_t M,
                                     const size_t N, const int cond_kind, const int x_kind, const int y_kind) {
         const size_t total = M * N;
         for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < total;
@@ -568,18 +570,20 @@ namespace lfs::core::tensor_ops {
         }
     }
 
-    __global__ void where_same_shape_kernel(const unsigned char* __restrict__ cond, const float* __restrict__ x,
-                                            const float* __restrict__ y, float* __restrict__ r, const size_t n) {
+    template <typename T>
+    __global__ void where_same_shape_kernel(const unsigned char* __restrict__ cond, const T* __restrict__ x,
+                                            const T* __restrict__ y, T* __restrict__ r, const size_t n) {
         for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
              i += static_cast<size_t>(gridDim.x) * blockDim.x)
             r[i] = cond[i] ? x[i] : y[i];
     }
 
-    void launch_where(const unsigned char* cond, const float* x, const float* y, float* r,
-                      const size_t* cond_shape, const size_t* x_shape,
-                      const size_t* y_shape, const size_t* r_shape,
-                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
-                      size_t total, cudaStream_t stream) {
+    template <typename T>
+    void launch_where_impl(const unsigned char* cond, const T* x, const T* y, T* r,
+                           const size_t* cond_shape, const size_t* x_shape,
+                           const size_t* y_shape, const size_t* r_shape,
+                           size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                           size_t total, cudaStream_t stream) {
 
         LFS_ASSERT_MSG(cond_rank <= MAX_TENSOR_RANK && x_rank <= MAX_TENSOR_RANK &&
                            y_rank <= MAX_TENSOR_RANK && r_rank <= MAX_TENSOR_RANK,
@@ -660,6 +664,60 @@ namespace lfs::core::tensor_ops {
                 cond, x, y, r, shapes, cond_rank, x_rank, y_rank, r_rank, total);
             LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.where");
         }
+    }
+
+    void launch_where(const unsigned char* cond, const float* x, const float* y, float* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
+    }
+
+    void launch_where(const unsigned char* cond, const uint8_t* x, const uint8_t* y, uint8_t* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
+    }
+
+    void launch_where(const unsigned char* cond, const int32_t* x, const int32_t* y, int32_t* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
+    }
+
+    void launch_where(const unsigned char* cond, const uint32_t* x, const uint32_t* y, uint32_t* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
+    }
+
+    void launch_where(const unsigned char* cond, const int64_t* x, const int64_t* y, int64_t* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
+    }
+
+    void launch_where(const unsigned char* cond, const __half* x, const __half* y, __half* r,
+                      const size_t* cond_shape, const size_t* x_shape,
+                      const size_t* y_shape, const size_t* r_shape,
+                      size_t cond_rank, size_t x_rank, size_t y_rank, size_t r_rank,
+                      size_t total, cudaStream_t stream) {
+        launch_where_impl(cond, x, y, r, cond_shape, x_shape, y_shape, r_shape,
+                          cond_rank, x_rank, y_rank, r_rank, total, stream);
     }
 
     // ============= Count Nonzero (device-side multi-block; no host round-trip) =============

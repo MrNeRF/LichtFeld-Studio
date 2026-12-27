@@ -477,7 +477,9 @@ namespace lfs::core {
     struct StorageMeta {
         std::atomic<uint64_t> generation{0};
         std::atomic<uint32_t> pending_lazy_snapshots{0};
+        std::atomic<bool> has_alias_write_streams{false};
         std::mutex lazy_snapshot_mutex;
+        std::vector<cudaStream_t> alias_write_streams; // guarded by lazy_snapshot_mutex
         std::vector<std::weak_ptr<Tensor>> lazy_snapshots;
         std::string external_kind;
         std::shared_ptr<void> external_owner;
@@ -2009,6 +2011,32 @@ namespace lfs::core {
 
         Tensor cpu() const { return to(Device::CPU); }
         Tensor cuda() const { return to(Device::CUDA); }
+
+        // Alias-preserving residency/dtype helpers: return a shallow alias when
+        // already on the target device/dtype instead of cloning storage.
+        Tensor as_device(Device target) const {
+            if (device_ == target) {
+                return *this;
+            }
+            return to(target);
+        }
+
+        Tensor as_device(Device target, cudaStream_t consumer_stream) const {
+            if (device_ == target) {
+                if (target == Device::CUDA && is_valid()) {
+                    sync_to_stream(consumer_stream);
+                }
+                return *this;
+            }
+            return to(target, consumer_stream);
+        }
+
+        Tensor as_dtype(DataType target) const {
+            if (dtype_ == target) {
+                return *this;
+            }
+            return to(target);
+        }
 
         // ============= SHAPE OPERATIONS =============
         Tensor reshape(std::span<const int> sizes) const {

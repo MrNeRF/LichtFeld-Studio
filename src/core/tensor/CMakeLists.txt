@@ -14,6 +14,7 @@ set(LFS_TENSOR_CUDA_SOURCES
     tensor_broadcast_ops.cu
     tensor_masking_ops.cu
     tensor_mask_compaction.cu
+    tensor_spatial_ops.cu
     tensor_random_ops.cu
     tensor_strided_ops.cu
     tensor_dot_optimized.cu

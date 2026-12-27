@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -116,7 +117,7 @@ namespace lfs::vis::gui {
         }
 
         std::string fmtTime(float secs) {
-            if (secs < 0)
+            if (!std::isfinite(secs) || secs < 0 || secs >= static_cast<float>(std::numeric_limits<int>::max()))
                 return "--:--";
             int total = static_cast<int>(secs);
             int h = total / 3600;
@@ -125,6 +126,29 @@ namespace lfs::vis::gui {
             if (h > 0)
                 return std::format("{}:{:02d}:{:02d}", h, m, s);
             return std::format("{}:{:02d}", m, s);
+        }
+
+        // Older progress producers only supply the publisher clock and tracking ETA.
+        template <typename State>
+        std::string applySlamThroughput(State& state) {
+            if constexpr (requires { state.slam_fps; }) {
+                const auto valid = [](float value) { return std::isfinite(value) && value > 0.0f; };
+                if (valid(state.slam_elapsed_sec))
+                    state.elapsed_seconds = state.slam_elapsed_sec;
+                if (valid(state.slam_elapsed_sec) || valid(state.slam_stage_eta_sec))
+                    state.estimated_remaining_seconds = state.slam_stage_eta_sec;
+                if (state.phase == AppStore::SlamStatusPhase::Finished && valid(state.slam_avg_realtime_factor))
+                    return std::format(" · {} {:.1f}×", LOC("capture.slam_average"), state.slam_avg_realtime_factor);
+                if (state.running && !state.paused && state.phase == AppStore::SlamStatusPhase::Tracking) {
+                    std::string speed;
+                    if (valid(state.slam_fps))
+                        speed = std::format(" · {:.1f} {}", state.slam_fps, LOC("status.fps"));
+                    if (valid(state.slam_realtime_factor))
+                        speed += std::format(" · {:.1f}×", state.slam_realtime_factor);
+                    return speed;
+                }
+            }
+            return {};
         }
 
         std::string formatStepLabel(const size_t step) {
@@ -1180,7 +1204,7 @@ namespace lfs::vis::gui {
             }
         }
 
-        const auto slam_state = lfs::vis::app_store().slam_progress_state.get();
+        auto slam_state = lfs::vis::app_store().slam_progress_state.get();
         bool slam_visible = slam_state.active;
         if (slam_visible && !slam_state.running) {
             if (content_type != SceneManager::ContentType::SplatFiles) {
@@ -1332,7 +1356,8 @@ namespace lfs::vis::gui {
         setModelBool("miner_strike", model_.miner_strike, miner_running && strike_phase);
         setModelBool("miner_step_b", model_.miner_step_b,
                      miner_running && !strike_phase && walk_phase == 2);
-        setModelString("eta_label", model_.eta_label, LOC(lichtfeld::Strings::Status::ETA));
+        setModelString("eta_label", model_.eta_label,
+                       show_slam_progress ? LOC("capture.slam_stage_eta") : LOC(lichtfeld::Strings::Status::ETA));
 
         const auto updateProgressVisuals = [&](const float raw_progress, const float elapsed_for_style,
                                                std::string progress_text) {
@@ -1459,6 +1484,8 @@ namespace lfs::vis::gui {
             const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     now.time_since_epoch())
                                     .count();
+            const auto speed = applySlamThroughput(slam_state);
+            const float eta = slam_state.estimated_remaining_seconds;
             const float live_elapsed = liveSlamElapsedSeconds(slam_state, now_ns);
             const float progress = std::isfinite(slam_state.progress)
                                        ? std::clamp(slam_state.progress, 0.0f, 1.0f)
@@ -1474,6 +1501,7 @@ namespace lfs::vis::gui {
                     const size_t clip = std::min(slam_state.active_video_index + 1, slam_state.video_count);
                     frames_value += std::format(" ({}/{})", clip, slam_state.video_count);
                 }
+                frames_value += speed;
                 setModelString("step_value", model_.step_value, std::move(frames_value));
             } else {
                 setModelString("step_value", model_.step_value, "");
@@ -1510,11 +1538,12 @@ namespace lfs::vis::gui {
                            show_points ? fmtCount(static_cast<int64_t>(slam_state.map_points)) : "");
 
             setModelBool("show_time_metric", model_.show_time_metric, true);
-            const bool show_eta = slam_state.running || slam_state.estimated_remaining_seconds >= 0.0f;
+            const bool show_eta = slam_state.running && !slam_state.paused &&
+                                  slam_state.phase != AppStore::SlamStatusPhase::Finished;
             setModelBool("show_eta", model_.show_eta, show_eta);
             setModelString("time_value", model_.time_value, fmtTime(live_elapsed));
             setModelString("eta_value", model_.eta_value,
-                           show_eta ? fmtTime(slam_state.estimated_remaining_seconds) : "");
+                           show_eta ? fmtTime(eta > 0.0f ? std::ceil(eta) : -1.0f) : "");
         } else {
             resetSaveStepInteraction();
             setModelString("progress_width", model_.progress_width, "0%");

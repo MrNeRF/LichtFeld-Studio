@@ -1,19 +1,22 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "rig_depth.hpp"
-#include "image_sequence.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/tensor_spatial_ops.hpp>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
+#include <utility>
+#include <vector>
 
 namespace lfs::slam {
     namespace {
@@ -94,7 +97,7 @@ namespace lfs::slam {
         return false;
     }
     RigImageSupport deriveRigImageSupport(const rig::RigFrontendCamera& camera, const core::Tensor& source) {
-        const auto raw = source.cpu().contiguous();
+        const auto raw = source.as_device(core::Device::CPU).contiguous();
         if (raw.ndim() != 3 || raw.shape()[2] != 3 || raw.dtype() != core::DataType::UInt8 ||
             !raw.shape()[0] || !raw.shape()[1])
             throw std::invalid_argument("Lens support requires HWC uint8 RGB");
@@ -113,11 +116,14 @@ namespace lfs::slam {
         // Verify a constant component at all four corners before detecting it.
         if (!constant(size_t(width - 1)) || !constant(count - width) || !constant(count - 1))
             return support;
-        std::vector<uint32_t> queue;
-        std::vector<uint8_t> padding(count, 0);
+        // Reuse the output as the visited bitmap and retain only the active
+        // flood frontier, even for a completely blank lens.
+        std::deque<uint32_t> queue;
+        size_t padding_count = 0;
         const auto append = [&](size_t i) {
-            if (!padding[i] && constant(i)) {
-                padding[i] = 1;
+            if (support.valid[i] && constant(i)) {
+                support.valid[i] = 0;
+                ++padding_count;
                 queue.push_back(uint32_t(i));
             }
         };
@@ -129,8 +135,9 @@ namespace lfs::slam {
             append(size_t(y) * width);
             append(size_t(y) * width + width - 1);
         }
-        for (size_t q = 0; q < queue.size(); ++q) {
-            const size_t i = queue[q];
+        while (!queue.empty()) {
+            const size_t i = queue.front();
+            queue.pop_front();
             const int x = int(i % width), y = int(i / width);
             if (x > 0)
                 append(i - 1);
@@ -141,14 +148,16 @@ namespace lfs::slam {
             if (y + 1 < height)
                 append(i + width);
         }
-        if (queue.size() < count / 100)
+        if (padding_count < count / 100) {
+            std::fill(support.valid.begin(), support.valid.end(), 255);
             return support;
+        }
         support.detected = true;
-        support.padding_pixels = queue.size();
+        support.padding_pixels = padding_count;
         const auto center = camera.image.forward(camera.calibration.camera_matrix.block<2, 1>(0, 2));
         const int cx = int(std::lround((center.x() + .5) * width / camera.image.output_width - .5));
         const int cy = int(std::lround((center.y() + .5) * height / camera.image.output_height - .5));
-        if (cx < 0 || cy < 0 || cx >= width || cy >= height || padding[size_t(cy) * width + cx]) {
+        if (cx < 0 || cy < 0 || cx >= width || cy >= height || !support.valid[size_t(cy) * width + cx]) {
             std::fill(support.valid.begin(), support.valid.end(), 0);
             return support;
         }
@@ -158,7 +167,7 @@ namespace lfs::slam {
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x)
                 for (int dx = -erosion; dx <= erosion; ++dx)
-                    if (x + dx >= 0 && x + dx < width && padding[size_t(y) * width + x + dx]) {
+                    if (x + dx >= 0 && x + dx < width && !support.valid[size_t(y) * width + x + dx]) {
                         horizontal[size_t(y) * width + x] = 1;
                         break;
                     }
@@ -204,13 +213,16 @@ namespace lfs::slam {
         double focal = rigDepthFaceFocal(kRigDepthFaceExtent);
         double principal = rigDepthFacePrincipal(kRigDepthFaceExtent);
         struct SamplingRow {
-            uint32_t begin = 0, count = 0, destination = 0;
+            uint32_t end = 0, destination = 0;
             double total_weight = 0;
         };
         struct Map {
+            // Compact only the numerical domain. Preserve double precision
+            // for footprint decisions and RGB accumulation on all paths.
             std::vector<Eigen::Vector2d> pixels, footprints;
+            std::vector<uint32_t> destinations;
             core::Tensor mask;
-            size_t valid_pixels = 0;
+            size_t destination(size_t i) const { return destinations.empty() ? i : destinations[i]; }
             std::vector<SamplingRow> sampling;
             std::vector<uint32_t> offsets;
             std::vector<double> weights;
@@ -220,10 +232,13 @@ namespace lfs::slam {
         struct ExposureSupport {
             std::mutex mutex;
             core::Tensor source;
+            bool no_padding = false;
             core::Tensor source_mask_ref;
             core::Tensor eroded_source_mask;
             std::array<core::Tensor, 6> masks;
             std::array<core::Tensor, 6> recording_masks;
+            std::array<core::Tensor, 6> previous_masks;
+            core::Tensor scratch;
         };
         std::array<ExposureSupport, 2> support;
         core::Tensor supportMask(unsigned lens, unsigned face, const core::Tensor& raw,
@@ -242,9 +257,13 @@ namespace lfs::slam {
                                     cached.source_mask_ref.shape() == source_mask.shape());
             if (!same_raw || !same_mask) {
                 const auto domain = deriveRigImageSupport(cameras.cameras[lens], raw);
+                if (!domain.detected && cached.no_padding && same_mask && cached.source.shape() == raw.shape()) {
+                    cached.source = raw;
+                    return cached.masks.at(face);
+                }
                 if (have_input_mask && !same_mask) {
                     // Erode by 2 source pixels so area-sampling footprints never bleed across mask boundaries.
-                    cached.eroded_source_mask = erodeBinaryMaskU8(source_mask, 2);
+                    cached.eroded_source_mask = core::erode_binary_mask_u8(source_mask, 2);
                     cached.source_mask_ref = source_mask;
                 } else if (!have_input_mask) {
                     cached.eroded_source_mask = {};
@@ -260,40 +279,58 @@ namespace lfs::slam {
                 const double sy = double(domain.height) / image.output_height;
                 const double msx = input_mask_ptr ? double(mask_w) / image.output_width : 0.0;
                 const double msy = input_mask_ptr ? double(mask_h) / image.output_height : 0.0;
+                // With no detected padding, a same-size input mask already
+                // performs the identical footprint bounds check.
+                const bool check_domain = domain.detected || mask_w != domain.width || mask_h != domain.height;
                 std::array<core::Tensor, 6> masks;
                 for (unsigned index = 0; index < 6; ++index) {
                     const auto& map = maps[lens * 6 + index];
-                    masks[index] = core::Tensor::empty_unpinned({size_t(extent), size_t(extent)}, core::DataType::UInt8);
-                    auto* mask = masks[index].ptr<uint8_t>();
-                    std::copy_n(map.mask.ptr<uint8_t>(), map.mask.numel(), mask);
-                    const auto* recording = cached.recording_masks[index].is_valid()
-                                                ? cached.recording_masks[index].ptr<uint8_t>()
-                                                : nullptr;
+                    const auto& recording = cached.recording_masks[index];
+                    const auto& base = recording.is_valid() ? recording : map.mask;
+                    const auto* valid = base.ptr<uint8_t>();
+                    uint8_t* changed = nullptr;
                     for (size_t i = 0; i < map.pixels.size(); ++i) {
-                        if (!mask[i])
+                        const size_t dst = map.destination(i);
+                        if (!valid[dst])
                             continue;
                         const auto p = map.pixels[i], f = map.footprints[i];
-                        if ((recording && !recording[i]) ||
-                            !domain.contains((p.x() + .5) * sx - .5, (p.y() + .5) * sy - .5,
-                                             f.x() * sx, f.y() * sy) ||
+                        if ((check_domain && !domain.contains((p.x() + .5) * sx - .5, (p.y() + .5) * sy - .5,
+                                                              f.x() * sx, f.y() * sy)) ||
                             (input_mask_ptr &&
                              !maskContains(input_mask_ptr, mask_w, mask_h,
                                            (p.x() + .5) * msx - .5, (p.y() + .5) * msy - .5,
                                            f.x() * msx, f.y() * msy))) {
-                            mask[i] = 0;
+                            if (!changed) {
+                                if (!cached.scratch.is_valid())
+                                    cached.scratch = core::Tensor::empty_unpinned(base.shape(), core::DataType::UInt8);
+                                changed = cached.scratch.ptr<uint8_t>();
+                                std::memcpy(changed, valid, base.bytes());
+                            }
+                            changed[dst] = 0;
                         }
                     }
-                    if (std::memcmp(mask, map.mask.data_ptr(), map.mask.bytes()) == 0)
-                        masks[index] = map.mask;
-                    else if (cached.masks[index].is_valid() &&
-                             std::memcmp(mask, cached.masks[index].data_ptr(), masks[index].bytes()) == 0)
+                    // Published masks are immutable and may outlive this projector.
+                    // Reuse the scratch buffer on hits, transfer it on a miss.
+                    const auto matches = [&](const core::Tensor& other) {
+                        return other.is_valid() && std::memcmp(changed, other.data_ptr(), base.bytes()) == 0;
+                    };
+                    if (!changed)
+                        masks[index] = base;
+                    else if (matches(cached.masks[index]))
                         masks[index] = cached.masks[index];
+                    else if (matches(cached.previous_masks[index]))
+                        masks[index] = cached.previous_masks[index];
+                    else
+                        masks[index] = std::exchange(cached.scratch, {});
+                    if (cached.masks[index].is_valid() && cached.masks[index].data_ptr() != masks[index].data_ptr())
+                        cached.previous_masks[index] = cached.masks[index];
                 }
                 // Later codec boundaries may shrink support, but cannot extend
                 // the physical rim established for this recording and lens.
                 if (!cached.recording_masks[0].is_valid() && domain.establishesRecordingBound() && !input_mask_ptr)
                     cached.recording_masks = masks;
                 cached.masks = std::move(masks);
+                cached.no_padding = !domain.detected;
                 cached.source = raw;
             }
             return cached.masks.at(face);
@@ -311,8 +348,9 @@ namespace lfs::slam {
                     const auto& camera = cameras.cameras[slot / 6];
                     const auto rotation = RigDepthProjector::faceRotation(slot % 6);
                     auto& map = maps[slot];
-                    map.pixels.resize(size_t(extent) * extent);
-                    map.footprints.resize(map.pixels.size());
+                    const size_t area = size_t(extent) * extent;
+                    map.pixels.reserve(area);
+                    map.footprints.reserve(area);
                     map.mask = core::Tensor::empty_unpinned({size_t(extent), size_t(extent)}, core::DataType::UInt8);
                     auto* valid = map.mask.ptr<uint8_t>();
                     std::fill_n(valid, map.mask.numel(), uint8_t(0));
@@ -326,18 +364,25 @@ namespace lfs::slam {
                             const auto footprint = rigRectificationFootprint(camera, rotation, x, y, focal, focal, principal, principal);
                             if (!footprint.allFinite())
                                 continue;
-                            map.pixels[i] = *pixel;
+                            map.pixels.push_back(*pixel);
                             if (footprint.x() == 1. && footprint.y() == 1.) {
                                 const Eigen::Vector2d legacy = pixel->cast<float>().cast<double>();
                                 const auto recovered = rig::unproject(camera.calibration, legacy, camera.image, camera.inverse_branch);
                                 // Preserve unit-footprint bytes only on a stable inverse branch.
                                 if (recovered && (*recovered - ray.normalized()).norm() <= 1e-7)
-                                    map.pixels[i] = legacy;
+                                    map.pixels.back() = legacy;
                             }
-                            map.footprints[i] = footprint;
+                            map.footprints.push_back(footprint);
                             valid[i] = 255;
-                            ++map.valid_pixels;
                         }
+                    if (map.pixels.size() < area) {
+                        map.pixels.shrink_to_fit();
+                        map.footprints.shrink_to_fit();
+                        map.destinations.reserve(map.pixels.size());
+                        for (size_t i = 0; i < area; ++i)
+                            if (valid[i])
+                                map.destinations.push_back(uint32_t(i));
+                    }
                 });
             });
             size_t remaining = (extent > kRigDepthFaceExtent) ? (size_t(256) * 1024 * 1024) : (size_t(128) * 1024 * 1024);
@@ -347,22 +392,22 @@ namespace lfs::slam {
                 const int width = image.output_width, height = image.output_height;
                 if (width <= 0 || height <= 0 || size_t(width) * height > UINT32_MAX / 3)
                     continue;
-                const size_t row_bytes = map.valid_pixels * sizeof(SamplingRow);
+                // Charge the original row layout to preserve which faces use
+                // the precomputed path (the fallback clamps scaled coordinates).
+                constexpr size_t row_budget = 24;
+                const size_t row_bytes = map.pixels.size() * row_budget;
                 if (row_bytes > remaining)
                     continue;
                 const size_t max_taps = (remaining - row_bytes) / (sizeof(double) + sizeof(uint32_t));
-                map.sampling.reserve(map.valid_pixels);
-                const auto* valid = map.mask.ptr<uint8_t>();
+                map.sampling.reserve(map.pixels.size());
                 bool fits = true;
                 for (size_t i = 0; i < map.pixels.size() && fits; ++i) {
-                    if (!valid[i])
-                        continue;
                     const auto p = map.pixels[i], f = map.footprints[i];
                     const double left = p.x() - .5 * f.x(), right = p.x() + .5 * f.x();
                     const double top = p.y() - .5 * f.y(), bottom = p.y() + .5 * f.y();
                     SamplingRow row;
-                    row.destination = uint32_t(i * 3);
-                    row.begin = uint32_t(map.weights.size());
+                    row.destination = uint32_t(map.destination(i) * 3);
+                    const auto begin = map.weights.size();
                     for (int y = std::max(0, int(std::floor(top - .5))); y <= std::min(height - 1, int(std::ceil(bottom + .5))); ++y) {
                         const double wy = std::max(0., std::min(double(y) + .5, bottom) - std::max(double(y) - .5, top));
                         if (!(wy > 0))
@@ -379,13 +424,14 @@ namespace lfs::slam {
                             map.weights.push_back(w);
                             map.offsets.push_back(uint32_t((size_t(y) * width + x) * 3));
                             row.total_weight += w;
-                            ++row.count;
                         }
                         if (!fits)
                             break;
                     }
-                    if (fits && row.count)
+                    if (fits && map.weights.size() != begin) {
+                        row.end = uint32_t(map.weights.size());
                         map.sampling.push_back(row);
+                    }
                 }
                 if (!fits) {
                     std::vector<SamplingRow>().swap(map.sampling);
@@ -407,7 +453,7 @@ namespace lfs::slam {
     bool RigDepthProjector::usable(unsigned lens, unsigned face) const {
         if (lens >= 2 || face >= 6)
             return false;
-        return impl_->maps.at(lens * 6 + face).valid_pixels != 0;
+        return !impl_->maps.at(lens * 6 + face).pixels.empty();
     }
     void RigDepthProjector::updatePose(CameraSample& sample, const rig::FramePose& pose) const {
         const auto& lens = impl_->cameras.cameras.at(sample.lens_index);
@@ -474,7 +520,7 @@ namespace lfs::slam {
         if (sample.lens_index >= 2 || sample.depth_view_index >= 12 ||
             sample.depth_view_index / 6 != sample.lens_index || !sample.depth_rectified)
             throw std::invalid_argument("Invalid rig rectification view");
-        const auto raw = source.cpu().contiguous();
+        const auto raw = source.as_device(core::Device::CPU).contiguous();
         if (raw.ndim() != 3 || raw.shape()[2] != 3 || raw.dtype() != core::DataType::UInt8)
             throw std::invalid_argument("Rig depth requires an immutable HWC uint8 lens image");
         const int extent = impl_->extent;
@@ -494,28 +540,39 @@ namespace lfs::slam {
             throw std::invalid_argument("Rig depth requires a bounded image affine");
         const auto& measured = sample.depthObservations();
         if (!measured.landmark_ids.empty()) {
-            auto kept = std::make_shared<DepthAnchorObservations>();
-            std::vector<float> anchors;
-            const auto source_anchors = sample.depth_anchors.cpu().contiguous();
-            for (size_t i = 0; i < measured.landmark_ids.size(); ++i) {
+            // Most views keep every anchor. Defer all output allocations until
+            // the first rejection, then copy just the surviving rows.
+            const auto supported = [&](const size_t i) {
                 const auto& b = measured.observed_bearings.at(i);
                 double x = 0, y = 0;
                 if (!RigDepthProjector::admitViewPixel(b[0], b[1], b[2], x, y, extent))
-                    continue;
+                    return false;
                 const int x0 = int(std::floor(x)), x1 = int(std::ceil(x));
                 const int y0 = int(std::floor(y)), y1 = int(std::ceil(y));
-                if (x0 < 0 || y0 < 0 || x1 >= extent || y1 >= extent ||
-                    !mask[y0 * extent + x0] || !mask[y0 * extent + x1] ||
-                    !mask[y1 * extent + x0] || !mask[y1 * extent + x1])
-                    continue;
-                kept->landmark_ids.push_back(measured.landmark_ids[i]);
-                kept->keypoint_indices.push_back(measured.keypoint_indices.at(i));
-                kept->observation_ids.push_back(measured.observation_ids.at(i));
-                kept->physical_observation_ids.push_back(measured.physical_observation_ids.at(i));
-                kept->observed_bearings.push_back(b);
-                anchors.insert(anchors.end(), source_anchors.ptr<float>() + 3 * i, source_anchors.ptr<float>() + 3 * i + 3);
-            }
-            if (kept->landmark_ids.size() != measured.landmark_ids.size()) {
+                return x0 >= 0 && y0 >= 0 && x1 < extent && y1 < extent &&
+                       mask[y0 * extent + x0] && mask[y0 * extent + x1] &&
+                       mask[y1 * extent + x0] && mask[y1 * extent + x1];
+            };
+            const size_t count = measured.landmark_ids.size();
+            size_t first_rejected = 0;
+            while (first_rejected < count && supported(first_rejected))
+                ++first_rejected;
+            if (first_rejected < count) {
+                auto kept = std::make_shared<DepthAnchorObservations>();
+                const auto source_anchors = sample.depth_anchors.as_device(core::Device::CPU).contiguous();
+                const auto* src = source_anchors.ptr<float>();
+                std::vector<float> anchors;
+                anchors.reserve(3 * count);
+                for (size_t i = 0; i < count; ++i) {
+                    if (i == first_rejected || (i > first_rejected && !supported(i)))
+                        continue;
+                    kept->landmark_ids.push_back(measured.landmark_ids[i]);
+                    kept->keypoint_indices.push_back(measured.keypoint_indices.at(i));
+                    kept->observation_ids.push_back(measured.observation_ids.at(i));
+                    kept->physical_observation_ids.push_back(measured.physical_observation_ids.at(i));
+                    kept->observed_bearings.push_back(measured.observed_bearings.at(i));
+                    anchors.insert(anchors.end(), src + 3 * i, src + 3 * i + 3);
+                }
                 sample.depth_observations = std::move(kept);
                 sample.depth_anchors = {};
                 if (!anchors.empty()) {
@@ -533,7 +590,8 @@ namespace lfs::slam {
                                                           if (!mask[row.destination / 3])
                                                               continue;
                                                           std::array<double, 3> sum{};
-                                                          for (size_t tap = row.begin; tap < row.begin + row.count; ++tap) {
+                                                          const size_t begin = i ? map.sampling[i - 1].end : 0;
+                                                          for (size_t tap = begin; tap < row.end; ++tap) {
                                                               const auto* pixel = pixels + map.offsets[tap];
                                                               const double w = map.weights[tap];
                                                               for (int c = 0; c < 3; ++c)
@@ -547,12 +605,13 @@ namespace lfs::slam {
         }
         const double sx = double(width) / image.output_width, sy = double(height) / image.output_height;
         for (size_t i = 0; i < map.pixels.size(); ++i) {
-            if (!mask[i])
+            const size_t dst = map.destination(i);
+            if (!mask[dst])
                 continue;
             const double x = std::clamp((map.pixels[i].x() + .5) * sx - .5, 0., double(width - 1));
             const double y = std::clamp((map.pixels[i].y() + .5) * sy - .5, 0., double(height - 1));
             areaSampleU8(pixels, width, height, 3, x, y, map.footprints[i].x() * sx,
-                         map.footprints[i].y() * sy, output + 3 * i);
+                         map.footprints[i].y() * sy, output + 3 * dst);
         }
     }
 } // namespace lfs::slam

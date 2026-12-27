@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -98,6 +99,10 @@ namespace lfs::core {
                                  const std::optional<std::string>& metadata_comment = {});
     LFS_CORE_API void save_image_u8(const std::filesystem::path& path, Tensor image, int jpeg_quality = 95,
                                     const std::optional<std::string>& metadata_comment = {});
+    // JPEG only. Supply the complete APP1 segment including FF E1 and its length.
+    LFS_CORE_API void save_image_u8(const std::filesystem::path& path, Tensor image, int jpeg_quality,
+                                    const std::optional<std::string>& metadata_comment,
+                                    std::span<const std::uint8_t> exif_app1);
     LFS_CORE_API void save_image(const std::filesystem::path& path,
                                  const std::vector<Tensor>& images,
                                  bool horizontal = true,

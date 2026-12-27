@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -154,7 +156,10 @@ namespace lfs::slam {
         [[nodiscard]] CaptureMaskSpec clone() const;
         [[nodiscard]] std::shared_ptr<const CaptureMaskSpec> snapshot() const;
         [[nodiscard]] bool isFrozen() const noexcept { return frozen_; }
-        void markFrozen() noexcept { frozen_ = true; }
+        void markFrozen() noexcept {
+            native_cache_.entries = {};
+            frozen_ = true;
+        }
 
         void ensureLensCount(size_t n);
         bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
@@ -207,6 +212,7 @@ namespace lfs::slam {
 
         // Composes base_native_mask ([native_h, native_w] CPU uint8, or invalid for all-valid)
         // with static and per-frame masks (preferring native-resolution frame_mask_paths if present).
+        // Treat the result as immutable. Frozen snapshots share the last composition per lens.
         [[nodiscard]] core::Tensor composeNativeValidMask(
             size_t lens,
             uint64_t source_frame_index,
@@ -215,6 +221,20 @@ namespace lfs::slam {
             const core::Tensor& base_native_mask) const;
 
     private:
+        struct NativeEntry;
+        struct NativeCache {
+            std::mutex mutex;
+            std::array<std::shared_ptr<const NativeEntry>, kMaxMaskLenses> entries{};
+
+            // Layer addresses identify overrides only within this revision.
+            NativeCache() = default;
+            NativeCache(const NativeCache&) noexcept {}
+            NativeCache& operator=(const NativeCache&) noexcept {
+                entries = {};
+                return *this;
+            }
+        };
+        mutable NativeCache native_cache_;
         bool frozen_ = false;
     };
 

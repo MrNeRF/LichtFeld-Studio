@@ -18,6 +18,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::slam::engine {
@@ -88,10 +89,18 @@ namespace lfs::slam {
         void finish(Snapshot& state, const std::function<void()>& publish,
                     const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera = {});
 
+        [[nodiscard]] bool tryProcessRigKlt(uint64_t pair_index, double timestamp,
+                                            const std::array<core::Tensor, 2>& lens_rgb,
+                                            const std::array<core::Tensor, 2>& lens_masks,
+                                            Snapshot& state, rig::RigTrackingState& out,
+                                            double* out_klt_ms = nullptr);
         rig::RigTrackingState process(const rig::RigFrontendFrame& frame, Snapshot& state,
                                       const rig::CrossLensSiftMatches* cross_lens_matches = nullptr,
-                                      const std::array<core::Tensor, 2>* lens_rgb = nullptr);
-        rig::MapSnapshot rigMap(bool bulk = true, bool include_depth_provenance = true, bool incremental = false) const;
+                                      const std::array<core::Tensor, 2>* lens_rgb = nullptr,
+                                      const std::array<core::Tensor, 2>* klt_lens_rgb = nullptr);
+        rig::MapSnapshot rigMap(bool bulk = true, bool include_depth_provenance = true, bool incremental = false,
+                                const std::unordered_set<uint64_t>* depth_view_pairs = nullptr,
+                                const std::unordered_set<uint64_t>* refresh_depth_pairs = nullptr) const;
         void publishSnapshot(Snapshot& state, bool force_bulk = false);
         engine::SlamMap& map();
         const engine::SlamMap& map() const;

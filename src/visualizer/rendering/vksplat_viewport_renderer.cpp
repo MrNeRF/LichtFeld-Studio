@@ -2107,6 +2107,10 @@ namespace lfs::vis {
         cudaStreamCreateWithFlags(&render_stream_, cudaStreamNonBlocking);
     }
 
+    VksplatViewportRenderer::VksplatViewportRenderer(DeferRenderStream) {
+        // Point-cloud frames keep their current CUDA stream until the first handshake.
+    }
+
     VksplatViewportRenderer::~VksplatViewportRenderer() {
         try {
             reset();
@@ -2661,6 +2665,8 @@ namespace lfs::vis {
     }
 
     void VksplatViewportRenderer::reset() {
+        finishBackgroundPrewarm(nullptr);
+        prewarm_started_ = false;
         // Arena boundary callbacks take sync_mutex_ before readback_mutex_. Keep
         // cancellation in that same order so reset cannot invert the pair.
         cancelArenaHandoff();
@@ -5561,6 +5567,62 @@ namespace lfs::vis {
         };
     }
 
+    void VksplatViewportRenderer::startBackgroundPrewarm(VulkanContext& context) {
+        const auto device = context.device();
+        if (initialized_ || prewarm_started_ || !device ||
+            context.rendererTerminalState() != RendererTerminalState::Running)
+            return;
+
+        prewarm_started_ = true;
+        prewarm_device_ = device;
+        try {
+            // Snapshot on the owner thread. No worker borrows the context or its live cache.
+            prewarm_thread_ = std::jthread(
+                [this, device, physical_device = context.physicalDevice(), paths = makeVkSplatSpirvPaths(),
+                 seed = VulkanGSRenderer::snapshotPipelineCache(device, context.pipelineCache())](std::stop_token stop) {
+                    try {
+                        auto cache = VulkanGSRenderer::prewarmPipelineCache(device, paths, stop, physical_device, seed);
+                        if (!cache)
+                            return;
+                        const auto release = ScopeExit([&] {
+                            if (cache)
+                                vkDestroyPipelineCache(device, cache, nullptr);
+                        });
+                        const std::lock_guard lock(prewarm_mutex_);
+                        prewarmed_cache_ = std::exchange(cache, VK_NULL_HANDLE);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("VkSplat pipeline prewarm failed: {}", e.what());
+                    } catch (...) {
+                        LOG_WARN("VkSplat pipeline prewarm failed with an unknown error");
+                    }
+                });
+        } catch (const std::exception& e) {
+            prewarm_device_ = VK_NULL_HANDLE;
+            LOG_WARN("Could not start VkSplat pipeline prewarm: {}", e.what());
+        }
+    }
+
+    void VksplatViewportRenderer::finishBackgroundPrewarm(VulkanContext* destination) {
+        if (!prewarm_thread_.joinable())
+            return;
+        const bool adopt = destination && destination->device() == prewarm_device_ && destination->pipelineCache();
+        if (!adopt)
+            prewarm_thread_.request_stop();
+        prewarm_thread_.join();
+
+        const std::lock_guard lock(prewarm_mutex_);
+        const auto cache = std::exchange(prewarmed_cache_, VK_NULL_HANDLE);
+        const auto device = std::exchange(prewarm_device_, VK_NULL_HANDLE);
+        if (!cache)
+            return;
+        const auto release = ScopeExit([&] { vkDestroyPipelineCache(device, cache, nullptr); });
+        if (adopt) {
+            const auto result = vkMergePipelineCaches(device, destination->pipelineCache(), 1, &cache);
+            if (result != VK_SUCCESS)
+                LOG_WARN("VkSplat prewarm cache merge failed ({})", static_cast<int>(result));
+        }
+    }
+
     std::expected<void, std::string> VksplatViewportRenderer::ensureInitialized(VulkanContext& context) {
         if (context_ != nullptr && context_ != &context) {
             reset();
@@ -5607,6 +5669,7 @@ namespace lfs::vis {
             // graphics-queue work (RmlUi, viewport overlays) can overlap the splat
             // compute pass with no additional synchronization.
             const bool use_async_compute = context.hasDedicatedComputeQueue();
+            finishBackgroundPrewarm(&context);
             renderer_.initializeExternal(makeVkSplatSpirvPaths(),
                                          context.instance(),
                                          context.physicalDevice(),

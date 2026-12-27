@@ -20,6 +20,7 @@
 #include <core/nn/models/da3.hpp>
 #include <core/path_utils.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
+#include <core/tensor_spatial_ops.hpp>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -166,6 +167,14 @@ namespace lfs::slam {
         using core::Tensor;
         constexpr auto inf = std::numeric_limits<double>::infinity();
 
+        // Bound concurrent full-resolution CPU planes during graph preparation,
+        // correction and overlap scoring, including on high-core-count hosts.
+        template <typename Function>
+        void parallel_planes(size_t count, const Function& process) {
+            tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, 8));
+            arena.execute([&] { tbb::parallel_for(size_t{0}, count, process); });
+        }
+
         class CompressedDepthPlanes {
         public:
             struct Metadata {
@@ -193,61 +202,48 @@ namespace lfs::slam {
 
             static std::shared_ptr<const CompressedDepthPlanes> try_create(
                 int width, int height, std::span<const float> depth, std::span<const float> normal,
-                std::span<const float> mask = {}, const CompressedDepthPlanes* share_from = nullptr) {
+                std::span<const float> mask = {}) {
                 if (width <= 0 || height <= 0)
                     return {};
                 const size_t pixels = size_t(width) * size_t(height);
                 if (depth.size() != pixels || normal.size() != pixels * 3 || (!mask.empty() && mask.size() != pixels))
                     return {};
-                auto compress_blob = [](std::span<const float> values, const std::shared_ptr<const std::vector<uint8_t>>& shared,
-                                        uint64_t shared_hash, size_t shared_bytes, uint64_t& out_hash) -> std::shared_ptr<const std::vector<uint8_t>> {
-                    if (values.empty()) {
-                        out_hash = 0;
-                        return {};
-                    }
-                    const size_t raw_bytes = values.size_bytes();
-                    const auto* p = reinterpret_cast<const uint8_t*>(values.data());
-                    uint64_t h = 1469598103934665603ULL;
-                    for (size_t i = 0; i < raw_bytes; ++i)
-                        h = (h ^ p[i]) * 1099511628211ULL;
-                    out_hash = h ? h : 1;
-                    if (shared && shared_bytes == raw_bytes && shared_hash == out_hash)
-                        return shared;
-                    const size_t bound = ZSTD_compressBound(raw_bytes);
-                    if (!bound)
-                        return {};
-                    std::vector<uint8_t> encoded(bound);
-                    const size_t written = ZSTD_compress(encoded.data(), encoded.size(), values.data(), raw_bytes, 1);
-                    if (ZSTD_isError(written) || !written)
-                        return {};
-                    encoded.resize(written);
-                    return std::make_shared<const std::vector<uint8_t>>(std::move(encoded));
-                };
                 auto payload = std::make_shared<CompressedDepthPlanes>();
                 payload->meta_ = {width, height, depth.size_bytes(), normal.size_bytes(), mask.size_bytes()};
-                payload->depth_blob_ = compress_blob(depth, {}, 0, 0, payload->depth_hash_);
-                payload->normal_blob_ = compress_blob(normal,
-                                                      share_from ? share_from->normal_blob_ : nullptr,
-                                                      share_from ? share_from->normal_hash_ : 0,
-                                                      share_from ? share_from->meta_.normal_bytes : 0,
-                                                      payload->normal_hash_);
-                if (!mask.empty()) {
-                    payload->mask_blob_ = compress_blob(mask,
-                                                        share_from ? share_from->mask_blob_ : nullptr,
-                                                        share_from ? share_from->mask_hash_ : 0,
-                                                        share_from ? share_from->meta_.mask_bytes : 0,
-                                                        payload->mask_hash_);
-                    if (!payload->mask_blob_)
-                        return {};
-                }
-                if (!payload->depth_blob_ || !payload->normal_blob_)
+                payload->depth_blob_ = compress_blob(depth);
+                payload->normal_blob_ = compress_blob(normal);
+                payload->mask_blob_ = compress_blob(mask);
+                if (!payload->depth_blob_ || !payload->normal_blob_ || (!mask.empty() && !payload->mask_blob_))
                     return {};
                 return payload;
             }
 
-            Lease acquire() const {
+            // Calibration and refinement replace optical Z only. The prediction's
+            // normal and validity planes are immutable for the life of the view.
+            std::shared_ptr<const CompressedDepthPlanes> with_depth(std::span<const float> depth) const {
+                if (depth.size_bytes() != meta_.depth_bytes)
+                    return {};
+                auto payload = std::make_shared<CompressedDepthPlanes>();
+                payload->meta_ = meta_;
+                payload->depth_blob_ = compress_blob(depth);
+                if (!payload->depth_blob_)
+                    return {};
+                payload->normal_blob_ = normal_blob_;
+                payload->mask_blob_ = mask_blob_;
+                return payload;
+            }
+
+            enum class Planes : unsigned {
+                Depth = 1,
+                Normal = 2,
+                Mask = 4,
+                DepthNormal = Depth | Normal,
+                DepthMask = Depth | Mask,
+                All = Depth | Normal | Mask
+            };
+            Lease acquire(Planes planes = Planes::All) const {
                 std::lock_guard lock(mutex_);
-                if (auto cached = hot_.lock())
+                if (auto cached = hot_.lock(); cached && (unsigned(hot_planes_) & unsigned(planes)) == unsigned(planes))
                     return {std::move(cached)};
                 auto decode = [](const std::shared_ptr<const std::vector<uint8_t>>& blob, size_t expected_bytes,
                                  std::vector<float>& out) -> bool {
@@ -262,30 +258,22 @@ namespace lfs::slam {
                     return !ZSTD_isError(written) && written == expected_bytes;
                 };
                 auto decoded = std::make_shared<Decoded>();
-                if (!decode(depth_blob_, meta_.depth_bytes, decoded->depth) ||
-                    !decode(normal_blob_, meta_.normal_bytes, decoded->normal) ||
-                    !decode(mask_blob_, meta_.mask_bytes, decoded->mask))
+                const auto needs = [planes](Planes plane) { return (unsigned(planes) & unsigned(plane)) != 0; };
+                if ((needs(Planes::Depth) && !decode(depth_blob_, meta_.depth_bytes, decoded->depth)) ||
+                    (needs(Planes::Normal) && !decode(normal_blob_, meta_.normal_bytes, decoded->normal)) ||
+                    (needs(Planes::Mask) && !decode(mask_blob_, meta_.mask_bytes, decoded->mask)))
                     return {};
+                hot_planes_ = planes;
                 hot_ = decoded;
                 return {std::move(decoded)};
             }
 
             std::shared_ptr<std::vector<float>> acquireDepth() const {
-                {
-                    std::lock_guard lock(mutex_);
-                    if (auto cached = hot_.lock()) {
-                        auto* depth_ptr = &cached->depth;
-                        return std::shared_ptr<std::vector<float>>(std::move(cached), depth_ptr);
-                    }
-                }
-                if (!meta_.depth_bytes || !depth_blob_ || (meta_.depth_bytes % sizeof(float)) != 0)
+                auto lease = acquire(Planes::Depth);
+                if (!lease)
                     return {};
-                auto out = std::make_shared<std::vector<float>>(meta_.depth_bytes / sizeof(float));
-                const size_t written = ZSTD_decompress(out->data(), meta_.depth_bytes,
-                                                       depth_blob_->data(), depth_blob_->size());
-                if (ZSTD_isError(written) || written != meta_.depth_bytes)
-                    return {};
-                return out;
+                auto* depth = &lease.owner->depth;
+                return std::shared_ptr<std::vector<float>>(std::move(lease.owner), depth);
             }
 
             const Metadata& metadata() const { return meta_; }
@@ -306,9 +294,20 @@ namespace lfs::slam {
         private:
             Metadata meta_;
             std::shared_ptr<const std::vector<uint8_t>> depth_blob_, normal_blob_, mask_blob_;
-            uint64_t depth_hash_ = 0, normal_hash_ = 0, mask_hash_ = 0;
+            static std::shared_ptr<const std::vector<uint8_t>> compress_blob(std::span<const float> values) {
+                if (values.empty())
+                    return {};
+                std::vector<uint8_t> encoded(ZSTD_compressBound(values.size_bytes()));
+                const size_t written = ZSTD_compress(encoded.data(), encoded.size(), values.data(), values.size_bytes(), 1);
+                if (ZSTD_isError(written) || !written)
+                    return {};
+                // resize alone retains compressBound bytes even for nearly empty masks.
+                return std::make_shared<const std::vector<uint8_t>>(encoded.begin(), encoded.begin() + written);
+            }
+
             mutable std::mutex mutex_;
             mutable std::weak_ptr<Decoded> hot_;
+            mutable Planes hot_planes_ = Planes::All;
         };
 
         float quantile(std::vector<float> values, double fraction) {
@@ -404,7 +403,7 @@ namespace lfs::slam {
         uint64_t tensor_content_hash(const Tensor& tensor) {
             if (!tensor.is_valid())
                 return 0;
-            const auto cpu = tensor.device() == Device::CPU ? tensor : tensor.to(Device::CPU);
+            const auto cpu = tensor.as_device(Device::CPU);
             const auto dense = cpu.contiguous();
             uint64_t h = 14695981039346656037ull;
             const auto update = [&](const void* data, size_t bytes) {
@@ -419,7 +418,7 @@ namespace lfs::slam {
             update(dense.data_ptr(), dense.bytes());
             return h;
         }
-        // Owner-retaining content-hash slot. A hit requires a valid contiguous CPU tensor
+        // Owner-retaining content-hash slot. A hit requires a valid contiguous tensor
         // with the same data_ptr, shape, and dtype as when the hash was stored. Holding
         // `owner` keeps that allocation alive, so a later allocator reuse cannot present
         // different bytes at the cached pointer. CameraSample::image_rgb and
@@ -439,16 +438,16 @@ namespace lfs::slam {
         };
         bool refinement_content_hash_hit(const Tensor& tensor, const RefinementContentHash& cached) {
             return cached.owner.is_valid() && tensor.is_valid() &&
-                   tensor.device() == Device::CPU && tensor.is_contiguous() &&
+                   tensor.device() == cached.owner.device() && tensor.is_contiguous() &&
                    tensor.data_ptr() == cached.data && tensor.shape() == cached.shape &&
                    tensor.dtype() == cached.dtype;
         }
-        uint64_t hash_resident_cpu_tensor(const Tensor& tensor, RefinementContentHash& cached) {
+        uint64_t hash_resident_tensor(const Tensor& tensor, RefinementContentHash& cached) {
             if (!tensor.is_valid()) {
                 cached = {};
                 return 0;
             }
-            if (tensor.device() != Device::CPU || !tensor.is_contiguous()) {
+            if (!tensor.is_contiguous() || (tensor.device() == Device::CUDA && !tensor.owns_memory())) {
                 cached = {};
                 return tensor_content_hash(tensor);
             }
@@ -473,14 +472,14 @@ namespace lfs::slam {
             const int mh = int(mask.shape()[0]);
             const int mw = int(mask.shape()[1]);
             if (mh == height && mw == width) {
-                source.mask_hash = cache ? hash_resident_cpu_tensor(mask, *cache) : tensor_content_hash(mask);
+                source.mask_hash = cache ? hash_resident_tensor(mask, *cache) : tensor_content_hash(mask);
                 if (materialize_mask)
                     source.valid_mask = mask;
                 return;
             }
             if (!allow_resize)
                 throw std::runtime_error("Refinement exposure mask does not match its calibrated perspective image");
-            source.mask_hash = mix64((cache ? hash_resident_cpu_tensor(mask, *cache) : tensor_content_hash(mask)) ^
+            source.mask_hash = mix64((cache ? hash_resident_tensor(mask, *cache) : tensor_content_hash(mask)) ^
                                      (uint64_t(uint32_t(width)) << 32 | uint32_t(height)));
             if (materialize_mask) {
                 auto resized = Tensor::empty_unpinned({size_t(height), size_t(width)}, DataType::UInt8);
@@ -499,7 +498,7 @@ namespace lfs::slam {
         uint64_t tensor_revision(const Tensor& tensor) {
             if (!tensor.is_valid() || tensor.numel() == 0)
                 return 0;
-            const auto cpu = tensor.device() == Device::CPU ? tensor : tensor.to(Device::CPU);
+            const auto cpu = tensor.as_device(Device::CPU);
             const auto dense = cpu.contiguous();
             return mix64(bytes_hash(dense.data_ptr(), dense.bytes()) ^ mix64(dense.numel()) ^
                          mix64(static_cast<uint64_t>(dense.dtype())));
@@ -509,8 +508,10 @@ namespace lfs::slam {
                 return false;
             if (!a.is_valid() || a.numel() == 0)
                 return true;
-            const auto ac = a.device() == Device::CPU ? a : a.to(Device::CPU);
-            const auto bc = b.device() == Device::CPU ? b : b.to(Device::CPU);
+            if (a.device() == b.device() && a.is_contiguous() && b.is_contiguous() && a.data_ptr() == b.data_ptr())
+                return true;
+            const auto ac = a.as_device(Device::CPU);
+            const auto bc = b.as_device(Device::CPU);
             const auto ad = ac.contiguous(), bd = bc.contiguous();
             return ad.bytes() == bd.bytes() && std::memcmp(ad.data_ptr(), bd.data_ptr(), ad.bytes()) == 0;
         }
@@ -1033,7 +1034,7 @@ namespace lfs::slam {
             std::shared_ptr<const CompressedDepthPlanes> learned_raw_payload;
             std::shared_ptr<const CompressedDepthPlanes> accepted_payload;
             core::TensorShape accepted_normal_shape;
-            std::vector<float> learned_refinement_seed, learned_refinement_seed_normal;
+            std::vector<float> learned_refinement_seed;
             std::vector<float> learned_refinement_revision_depth;
             uint64_t learned_refinement_seed_revision = 0;
             uint64_t learned_refinement_validation_revision = 0, rgb_revision = 0;
@@ -1089,8 +1090,11 @@ namespace lfs::slam {
             float observed_prediction(size_t index, CompressedDepthPlanes::Lease& lease) const {
                 if (const auto found = observed_predictions.find(index); found != observed_predictions.end())
                     return found->second;
-                if (learned_raw_payload && !lease)
-                    lease = learned_raw_payload->acquire();
+                if (learned_raw_payload && !lease) {
+                    lease = learned_raw_payload->acquire(CompressedDepthPlanes::Planes::DepthMask);
+                    if (!lease)
+                        throw std::runtime_error("Depth calibration payload decode failed");
+                }
                 const auto depths = learned_raw_payload ? lease.depth_values() : std::span<const float>(raw_depth);
                 const auto valid = learned_raw_payload ? lease.mask_values() : std::span<const float>(mask);
                 const float prediction = !(valid[index] < 0.5f) && std::isfinite(depths[index]) && depths[index] > 0 ? depths[index] : 0.f;
@@ -1126,9 +1130,7 @@ namespace lfs::slam {
             DepthCalibrationSignature calibration;
 
             size_t refinement_capture_bytes() const {
-                size_t bytes = (learned_refinement_seed.capacity() + learned_refinement_seed_normal.capacity() +
-                                learned_refinement_revision_depth.capacity()) *
-                               sizeof(float);
+                size_t bytes = (learned_refinement_seed.capacity() + learned_refinement_revision_depth.capacity()) * sizeof(float);
                 bytes += learned_refinement_depth.is_valid() ? learned_refinement_depth.bytes() : 0;
                 bytes += learned_refinement_confidence.is_valid() ? learned_refinement_confidence.bytes() : 0;
                 bytes += learned_refinement_witnesses.capacity() * sizeof(LearnedDepthRefinementWitness);
@@ -1138,12 +1140,10 @@ namespace lfs::slam {
             void release_diagnostic_refinement_witnesses() {
                 std::vector<LearnedDepthRefinementWitness>().swap(learned_refinement_witnesses);
                 learned_refinement_reference_counts.clear();
-                std::vector<float>().swap(learned_refinement_seed_normal);
                 learned_refinement_reference = {};
             }
             void release_refinement_captures() {
                 std::vector<float>().swap(learned_refinement_seed);
-                std::vector<float>().swap(learned_refinement_seed_normal);
                 std::vector<float>().swap(learned_refinement_revision_depth);
                 learned_refinement_depth = {};
                 learned_refinement_confidence = {};
@@ -1182,7 +1182,7 @@ namespace lfs::slam {
                     return;
                 if (!learned_raw_payload)
                     throw std::runtime_error("Evicted learned depth view has no raw payload");
-                const auto lease = learned_raw_payload->acquire();
+                const auto lease = learned_raw_payload->acquire(CompressedDepthPlanes::Planes::DepthMask);
                 if (!lease)
                     throw std::runtime_error("Evicted learned depth payload decode failed");
                 const auto raw = lease.depth_values(), valid = lease.mask_values();
@@ -1197,7 +1197,7 @@ namespace lfs::slam {
             }
             void freeze_raw_planes() {
                 if (!learned_raw_payload && has_raw_planes()) {
-                    const auto raw_normal = normal.cpu().contiguous();
+                    const auto raw_normal = normal.as_device(Device::CPU).contiguous();
                     auto compressed = CompressedDepthPlanes::try_create(width, height, raw_depth,
                                                                         std::span<const float>(raw_normal.ptr<float>(), raw_normal.numel()), mask);
                     if (compressed) {
@@ -1211,43 +1211,16 @@ namespace lfs::slam {
             }
         };
 
-        struct NativeReadView {
-            CompressedDepthPlanes::Lease lease;
-            const std::vector<float>* depth = nullptr;
-            const std::vector<float>* mask = nullptr;
-            Tensor normal;
-            const std::vector<float>& values() const {
-                if (!depth)
-                    throw std::runtime_error("depth read lease is empty");
-                return *depth;
-            }
-        };
-
-        NativeReadView read_view(const CachedView& view) {
-            view.restore_evicted_affine_depth();
-            NativeReadView result;
-            result.mask = &view.mask;
-            if (view.accepted_payload) {
-                result.lease = view.accepted_payload->acquire();
-                if (!result.lease.owner)
-                    throw std::runtime_error("accepted depth payload decode failed");
-                result.depth = &result.lease.owner->depth_vector();
-                result.mask = &result.lease.owner->mask_vector();
-                result.normal = Tensor::from_external_owner(result.lease.owner->normal_data(),
-                                                            {size_t(view.height), size_t(view.width), 3}, Device::CPU, DataType::Float32,
-                                                            std::static_pointer_cast<void>(result.lease.owner));
-            } else {
-                result.depth = &view.accepted_depth;
-                if (view.learned_raw_payload) {
-                    result.lease = view.learned_raw_payload->acquire();
-                    result.mask = &result.lease.owner->mask_vector();
-                    result.normal = Tensor::from_external_owner(result.lease.owner->normal_data(),
-                                                                {size_t(view.height), size_t(view.width), 3}, Device::CPU, DataType::Float32,
-                                                                std::static_pointer_cast<void>(result.lease.owner));
-                } else
-                    result.normal = view.normal;
-            }
-            return result;
+        Tensor read_normal(const CachedView& view) {
+            const auto& payload = view.accepted_payload ? view.accepted_payload : view.learned_raw_payload;
+            if (!payload)
+                return view.normal;
+            auto lease = payload->acquire(CompressedDepthPlanes::Planes::Normal);
+            if (!lease)
+                throw std::runtime_error("Depth normal decode failed");
+            return Tensor::from_external_owner(lease.owner->normal_data(),
+                                               {size_t(view.height), size_t(view.width), 3}, Device::CPU, DataType::Float32,
+                                               std::static_pointer_cast<void>(lease.owner));
         }
 
         bool refinement_geometry_identical(const LearnedDepthRefineSource& a, const LearnedDepthRefineSource& b) {
@@ -1291,11 +1264,8 @@ namespace lfs::slam {
             auto witnesses = view.learned_refinement_witnesses;
             std::vector<float> depth = view.accepted_depth;
             if (depth.size() != witnesses.size() && view.accepted_payload) {
-                if (const auto lease = view.accepted_payload->acquire()) {
-                    const auto vals = lease.depth_values();
-                    if (vals.size() == witnesses.size())
-                        depth.assign(vals.begin(), vals.end());
-                }
+                if (const auto saved = view.accepted_payload->acquireDepth(); saved && saved->size() == witnesses.size())
+                    depth = *saved;
             }
             if (depth.size() != witnesses.size())
                 return 0;
@@ -1381,7 +1351,7 @@ namespace lfs::slam {
                 result.depth = view.raw_depth;
                 result.mask = view.mask;
                 if (view.normal.is_valid() && view.normal.dtype() == DataType::Float32) {
-                    result.eager_normal = view.normal.cpu().contiguous();
+                    result.eager_normal = view.normal.as_device(Device::CPU).contiguous();
                     result.normal = {result.eager_normal.ptr<float>(), result.eager_normal.numel()};
                 }
             }
@@ -1396,11 +1366,12 @@ namespace lfs::slam {
             int width = 0, height = 0;
             double fx = 0, fy = 0, cx = 0, cy = 0;
             const std::vector<float>* affine = nullptr;
-            const std::vector<float>* mask = nullptr;
-            const Tensor* normal = nullptr;
-            const Tensor* confidence = nullptr;
-            uint64_t input_revision = 0;
-            std::vector<int> fusion_neighbors;
+            struct Sample {
+                int x, y;
+                float mask;
+            };
+            std::vector<Sample> samples;
+            Tensor normal;
             std::vector<float2> fit_pairs, held_out;
         };
 
@@ -1576,49 +1547,39 @@ namespace lfs::slam {
             PairGeometry out;
             const auto& view = views[i];
             const auto& other = views[j];
-            if (!view.normal || !other.normal)
+            if (!view.normal.is_valid() || !other.normal.is_valid())
                 return out;
-            const auto* normals = view.normal->ptr<float>();
-            const auto* other_normals = other.normal->ptr<float>();
+            const auto* normals = view.normal.ptr<float>();
+            const auto* other_normals = other.normal.ptr<float>();
             const auto rotation = glm::transpose(other.camera.rotation) * view.camera.rotation;
             const auto translation = glm::transpose(other.camera.rotation) * (view.camera.center - other.camera.center);
-            for (int y = 8; y < view.height - 8; y += 16)
-                for (int x = 8; x < view.width - 8; x += 16) {
-                    const size_t index = size_t(y) * view.width + x;
-                    if (!view.affine || index >= view.affine->size())
-                        continue;
-                    const double z = (*view.affine)[index];
-                    if (!(z > 0))
-                        continue;
-                    const auto rotated = rotation * glm::dvec3((x - view.cx) * z / view.fx, (y - view.cy) * z / view.fy, z);
-                    const auto q = rotated + translation;
-                    int u, v;
-                    if (!project(other.width, other.height, other.fx, other.fy, other.cx, other.cy, q, u, v))
-                        continue;
-                    const size_t k = size_t(v) * other.width + u;
-                    if (!other.affine || k >= other.affine->size())
-                        continue;
-                    const double d = (*other.affine)[k];
-                    if (!(d > 0) || std::abs(std::log(q.z / d)) > std::log(1.3))
-                        continue;
-                    const auto n = rotation * glm::dvec3(normals[3 * index], normals[3 * index + 1], normals[3 * index + 2]);
-                    const glm::dvec3 n2(other_normals[3 * k], other_normals[3 * k + 1], other_normals[3 * k + 2]);
-                    if (std::abs(glm::dot(n, n2)) < 0.8)
-                        continue;
-                    if (validation_lattice(view.id, other.id, x, y)) {
-                        double dummy = 0;
-                        if (reproject_abs_log(views[i], views[j], x, y, 1, 1, dummy))
-                            out.frozen.push_back({i, j, x, y});
-                        continue;
-                    }
-                    float mask_c = 1.f;
-                    if (view.mask && index < view.mask->size()) {
-                        const float m = (*view.mask)[index];
-                        mask_c = (std::isfinite(m) && m > 0.f) ? m : 0.f;
-                    }
-                    out.constraints.emplace_back(rotated.z, translation.z, d);
-                    out.mask_confidence.push_back(mask_c);
+            for (const auto& [x, y, mask] : view.samples) {
+                const size_t index = size_t(y) * view.width + x;
+                const double z = (*view.affine)[index];
+                const auto rotated = rotation * glm::dvec3((x - view.cx) * z / view.fx, (y - view.cy) * z / view.fy, z);
+                const auto q = rotated + translation;
+                int u, v;
+                if (!project(other.width, other.height, other.fx, other.fy, other.cx, other.cy, q, u, v))
+                    continue;
+                const size_t k = size_t(v) * other.width + u;
+                if (!other.affine || k >= other.affine->size())
+                    continue;
+                const double d = (*other.affine)[k];
+                if (!(d > 0) || std::abs(std::log(q.z / d)) > std::log(1.3))
+                    continue;
+                const auto n = rotation * glm::dvec3(normals[3 * index], normals[3 * index + 1], normals[3 * index + 2]);
+                const glm::dvec3 n2(other_normals[3 * k], other_normals[3 * k + 1], other_normals[3 * k + 2]);
+                if (std::abs(glm::dot(n, n2)) < 0.8)
+                    continue;
+                if (validation_lattice(view.id, other.id, x, y)) {
+                    double dummy = 0;
+                    if (reproject_abs_log(views[i], views[j], x, y, 1, 1, dummy))
+                        out.frozen.push_back({i, j, x, y});
+                    continue;
                 }
+                out.constraints.emplace_back(rotated.z, translation.z, d);
+                out.mask_confidence.push_back(mask);
+            }
             return out;
         }
 
@@ -1886,6 +1847,9 @@ namespace lfs::slam {
                     }
                 }
             }
+            // The solver and frozen validation only reproject affine depth.
+            for (auto& view : views)
+                view.normal = {};
             out.sequential_observation_ids = sorted_ids(consumed_seq_obs);
             out.sequential_track_ids = sorted_ids(consumed_seq_trk);
             out.loop_observation_ids = sorted_ids(consumed_loop_obs);
@@ -2143,7 +2107,7 @@ namespace lfs::slam {
             return nullptr;
         }
         Tensor copy_to_pageable_host(const Tensor& input) {
-            const auto source = input.cpu().contiguous();
+            const auto source = input.as_device(Device::CPU).contiguous();
             auto result = Tensor::empty_unpinned(source.shape(), source.dtype());
             if (source.bytes())
                 std::memcpy(result.data_ptr(), source.data_ptr(), source.bytes());
@@ -2197,7 +2161,7 @@ namespace lfs::slam {
                                                        DataType::Float32, std::static_pointer_cast<void>(depth_vec));
                 };
                 in.materialize_depth_normal = [payload, width, height, normal_shape] {
-                    auto lease = payload->acquire();
+                    auto lease = payload->acquire(CompressedDepthPlanes::Planes::DepthNormal);
                     if (!lease.owner)
                         throw std::runtime_error("accepted depth payload decode failed");
                     auto owner = std::move(lease.owner);
@@ -2228,7 +2192,7 @@ namespace lfs::slam {
                     const int width = v.width, height = v.height;
                     in.materialize_depth = [depth] { return depth; };
                     in.materialize_depth_normal = [payload, depth, width, height] {
-                        auto lease = payload->acquire();
+                        auto lease = payload->acquire(CompressedDepthPlanes::Planes::Normal);
                         if (!lease.owner)
                             throw std::runtime_error("learned raw normal payload decode failed");
                         auto normal = Tensor::from_external_owner(lease.owner->normal_data(),
@@ -2314,9 +2278,8 @@ namespace lfs::slam {
             if (!view.accepted_depth.empty())
                 return sample(view.accepted_depth);
             if (view.accepted_payload) {
-                const auto lease = view.accepted_payload->acquire();
-                if (lease)
-                    return sample(lease.depth_values());
+                if (const auto depth = view.accepted_payload->acquireDepth())
+                    return sample(*depth);
             }
             if (view.fusion_coverage.valid && !view.fusion_coverage.camera_points.empty()) {
                 size_t counted = 0;
@@ -2349,6 +2312,92 @@ namespace lfs::slam {
             return camera_pose_delta_voxels(view.fused_camera, view.camera, voxel, typical);
         }
 
+        // A negative vote requires a masked pixel AND matching optical depth.
+        // Conservatively mark the world cells intersecting each masked tile so
+        // only possible negative votes need SparseDepthCheck's exact CPU pass.
+        struct ContradictionGrid {
+            static constexpr int side = 128;
+            std::vector<uint8_t> cells = std::vector<uint8_t>(side * side * side);
+            glm::vec3 origin;
+            float scale;
+            std::mutex mutex;
+            size_t recorded = 0;
+            bool valid = true;
+
+            ContradictionGrid(const glm::dvec3& center, double span)
+                : origin(center), scale(float(32.0 / span)) {}
+
+            void record(const SparseCheckView& view, const Tensor& original, const Tensor& masked) {
+                std::lock_guard lock(mutex);
+                if (!valid || !original.is_valid() || !masked.is_valid() ||
+                    original.device() != Device::CPU || !original.is_contiguous() ||
+                    original.dtype() != DataType::Float32 || original.numel() != size_t(view.width) * view.height ||
+                    masked.device() != Device::CPU || !masked.is_contiguous() || masked.dtype() != DataType::Float32 ||
+                    masked.numel() != original.numel() || !(scale > 0) || !std::isfinite(scale)) {
+                    valid = false;
+                    return;
+                }
+                const float* z = original.ptr<float>();
+                const float* kept = masked.ptr<float>();
+                const auto to_world = glm::inverse(glm::transpose(view.rotation));
+                constexpr int tile = 8;
+                for (int y = 0; y < view.height; y += tile) {
+                    for (int x = 0; x < view.width; x += tile) {
+                        double near_z = std::numeric_limits<double>::infinity(), far_z = 0;
+                        for (int v = y; v < std::min(view.height, y + tile); ++v)
+                            for (int u = x; u < std::min(view.width, x + tile); ++u) {
+                                const size_t pixel = size_t(v) * view.width + u;
+                                const double d = z[pixel];
+                                if (kept[pixel] == 0 && d > 0 && std::isfinite(d)) {
+                                    near_z = std::min(near_z, d);
+                                    far_z = std::max(far_z, d);
+                                }
+                            }
+                        if (far_z == 0)
+                            continue;
+                        // Include pixel rounding, the checker's +/-0.08 log-depth
+                        // window and one guard cell for Float32 query arithmetic.
+                        glm::ivec3 lo(side - 1), hi(0);
+                        for (double d : {near_z * 0.90, far_z * 1.10})
+                            for (double v : {y - 0.5, y + tile - 0.5})
+                                for (double u : {x - 0.5, x + tile - 0.5}) {
+                                    const glm::dvec3 ray((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1);
+                                    const auto world = view.center + to_world * (ray * d);
+                                    const auto cell = (world - glm::dvec3(origin)) * double(scale) + double(side / 2);
+                                    for (int k = 0; k < 3; ++k) {
+                                        if (!std::isfinite(cell[k])) {
+                                            valid = false;
+                                            return;
+                                        }
+                                        const int bin = int(std::clamp(cell[k], 0.0, double(side - 1)));
+                                        lo[k] = std::min(lo[k], std::max(0, bin - 1));
+                                        hi[k] = std::max(hi[k], std::min(side - 1, bin + 1));
+                                    }
+                                }
+                        for (int k = lo.z; k <= hi.z; ++k)
+                            for (int j = lo.y; j <= hi.y; ++j)
+                                std::fill_n(cells.data() + (k * side + j) * side + lo.x, hi.x - lo.x + 1, uint8_t{1});
+                    }
+                }
+                ++recorded;
+            }
+
+            Tensor candidates(const Tensor& xyz, size_t expected) {
+                std::lock_guard lock(mutex);
+                if (!valid || recorded != expected || xyz.device() != Device::CUDA)
+                    return {};
+                const auto base = Tensor::from_vector({origin.x, origin.y, origin.z}, {1, 3}, Device::CUDA);
+                const auto bins = xyz.sub(base).mul(scale).add(float(side / 2)).clamp(0.f, float(side - 1)).floor();
+                const auto strides = Tensor::from_vector({1.f, float(side), float(side * side)}, {1, 3}, Device::CUDA);
+                const auto linear = bins.mul(strides).sum(1);
+                const auto keys = Tensor::where(linear.isfinite(), linear, Tensor::zeros({1}))
+                                      .as_dtype(DataType::Int32);
+                const auto table = Tensor::from_blob(cells.data(), {cells.size()}, Device::CPU, DataType::UInt8)
+                                       .as_device(Device::CUDA);
+                return table.index_select(0, keys).as_dtype(DataType::Bool);
+            }
+        };
+
         void fill_fusion_coverage_camera(const DepthFusionInput& input, CachedView::FusionCoverage& grid) {
             auto fields = std::pair{input.depth, input.normal};
             if ((!fields.first.is_valid() || !fields.second.is_valid()) && input.materialize_depth_normal)
@@ -2359,8 +2408,8 @@ namespace lfs::slam {
                 depth.numel() != size_t(input.width) * input.height ||
                 !normal.is_valid() || normal.numel() != depth.numel() * 3)
                 throw std::runtime_error("Fusion overlap selection requires complete accepted optical-Z fields");
-            depth = depth.cpu().contiguous();
-            normal = normal.cpu().contiguous();
+            depth = depth.as_device(Device::CPU).contiguous();
+            normal = normal.as_device(Device::CPU).contiguous();
             grid.camera_points.clear();
             grid.camera_normals.clear();
             const auto* z = depth.ptr<float>();
@@ -2401,57 +2450,61 @@ namespace lfs::slam {
                 std::vector<glm::vec3> world;
                 std::vector<glm::vec3> normal;
             };
-            std::vector<Coverage> coverage(fusion.size());
-            std::vector<CachedView::FusionCoverage> ephemeral(views ? 0 : fusion.size());
-            for (size_t i = 0; i < fusion.size(); ++i) {
+            std::vector<std::vector<int>> result(fusion.size());
+            std::vector<size_t> targets;
+            for (size_t i = 0; i < fusion.size(); ++i)
+                if (!source_mask || (*source_mask)[i])
+                    targets.push_back(i);
+            if (targets.empty())
+                return result;
+
+            std::vector<Coverage> coverage(targets.size());
+            parallel_planes(targets.size(), [&](const size_t row) {
+                CachedView::FusionCoverage ephemeral;
+                const size_t i = targets[row];
                 const CachedView::FusionCoverage* grid = nullptr;
                 if (views) {
                     ensure_fusion_coverage(*(*views)[i], fusion[i]);
                     grid = &(*views)[i]->fusion_coverage;
                 } else {
-                    fill_fusion_coverage_camera(fusion[i], ephemeral[i]);
-                    grid = &ephemeral[i];
+                    fill_fusion_coverage_camera(fusion[i], ephemeral);
+                    grid = &ephemeral;
                 }
                 const auto& input = fusion[i];
-                auto& world = coverage[i];
+                auto& world = coverage[row];
                 world.world.reserve(grid->camera_points.size());
                 world.normal.reserve(grid->camera_normals.size());
                 for (size_t k = 0; k < grid->camera_points.size(); ++k) {
                     world.normal.push_back(input.rotation * grid->camera_normals[k]);
                     world.world.push_back(input.rotation * grid->camera_points[k] + input.center);
                 }
-            }
+            });
             const float minimum_baseline = std::isfinite(span) && span > 0 ? span * 0.002f : 1e-6f;
             const float far_baseline_gate = std::isfinite(span) && span > 0 ? span * 0.03f : 1e-4f;
             struct Score {
-                size_t agreement = 0, overlap = 0;
+                uint16_t agreement = 0, overlap = 0; // At most 32 x 32 coverage samples.
             };
-            std::vector<std::vector<Score>> scores(fusion.size(), std::vector<Score>(fusion.size()));
-            // Decode one source at a time. Selection uses the same optical-Z and normal
-            // checks as admission, while every accepted image remains a candidate.
-            for (size_t j = 0; j < fusion.size(); ++j) {
+            std::vector<std::vector<Score>> scores(targets.size(), std::vector<Score>(fusion.size()));
+            // Each worker owns one source and writes a distinct score column.
+            // Rank candidates in the original order after all scores are ready.
+            parallel_planes(fusion.size(), [&](const size_t j) {
                 const auto& source = fusion[j];
-                auto fields = std::pair{source.depth, source.normal};
-                if ((!fields.first.is_valid() || !fields.second.is_valid()) && source.materialize_depth_normal)
-                    fields = source.materialize_depth_normal();
-                const auto depth = fields.first.cpu().contiguous();
-                const auto normal = fields.second.cpu().contiguous();
-                const auto* z = depth.ptr<float>();
-                const auto* n = normal.ptr<float>();
+                Tensor depth, normal;
+                const float* z = nullptr;
+                const float* n = nullptr;
                 const auto rotation = glm::transpose(source.rotation);
-                for (size_t i = 0; i < fusion.size(); ++i) {
-                    if (source_mask && !(*source_mask)[i])
-                        continue;
+                for (size_t row = 0; row < targets.size(); ++row) {
+                    const size_t i = targets[row];
                     const auto& target = fusion[i];
                     const float pair_baseline = glm::length(source.center - target.center);
                     if (j == i || (source.lens_index == target.lens_index && std::abs(source.timestamp - target.timestamp) <= 1e-7) ||
                         pair_baseline <= minimum_baseline)
                         continue;
                     const float max_parallax_cos = pair_baseline >= far_baseline_gate ? 0.9999756f : 0.9993908f; // cos(0.4 deg) vs cos(2.0 deg)
-                    auto& score = scores[i][j];
-                    for (size_t k = 0; k < coverage[i].world.size(); ++k) {
-                        const glm::vec3 from_target = coverage[i].world[k] - target.center;
-                        const glm::vec3 from_source = coverage[i].world[k] - source.center;
+                    auto& score = scores[row][j];
+                    for (size_t k = 0; k < coverage[row].world.size(); ++k) {
+                        const glm::vec3 from_target = coverage[row].world[k] - target.center;
+                        const glm::vec3 from_source = coverage[row].world[k] - source.center;
                         const float denom = glm::dot(from_target, from_target) * glm::dot(from_source, from_source);
                         if (!(denom > 1e-12f) || !std::isfinite(denom))
                             continue;
@@ -2468,6 +2521,20 @@ namespace lfs::slam {
                         if (x < 2 || y < 2 || x >= source.width - 2 || y >= source.height - 2)
                             continue;
                         const size_t pixel = size_t(y) * source.width + x;
+                        // Cold sources outside every target frustum need no decompression.
+                        if (!z) {
+                            auto fields = std::pair{source.depth, source.normal};
+                            if ((!fields.first.is_valid() || !fields.second.is_valid()) && source.materialize_depth_normal)
+                                fields = source.materialize_depth_normal();
+                            if (!fields.first.is_valid() || !fields.second.is_valid())
+                                throw std::runtime_error("Missing fusion support planes");
+                            depth = fields.first.as_device(Device::CPU).contiguous();
+                            normal = fields.second.as_device(Device::CPU).contiguous();
+                            if (depth.numel() != size_t(source.width) * source.height || normal.numel() != depth.numel() * 3)
+                                throw std::runtime_error("Incomplete fusion support planes");
+                            z = depth.ptr<float>();
+                            n = normal.ptr<float>();
+                        }
                         const float d = z[pixel];
                         if (!(d > 0) || !std::isfinite(d))
                             continue;
@@ -2478,15 +2545,13 @@ namespace lfs::slam {
                         const float norm2 = glm::dot(direction, direction);
                         if (!std::isfinite(norm2) || norm2 < 1e-12f)
                             continue;
-                        if (std::abs(glm::dot(coverage[i].normal[k], source.rotation * (direction / std::sqrt(norm2)))) > .8f)
+                        if (std::abs(glm::dot(coverage[row].normal[k], source.rotation * (direction / std::sqrt(norm2)))) > .8f)
                             ++score.agreement;
                     }
                 }
-            }
-            std::vector<std::vector<int>> result(fusion.size());
-            for (size_t i = 0; i < fusion.size(); ++i) {
-                if (source_mask && !(*source_mask)[i])
-                    continue;
+            });
+            for (size_t row = 0; row < targets.size(); ++row) {
+                const size_t i = targets[row];
                 struct Candidate {
                     int index = 0;
                     size_t agreement = 0, overlap = 0;
@@ -2502,7 +2567,7 @@ namespace lfs::slam {
                     if (j == i || (source.lens_index == target.lens_index && std::abs(source.timestamp - target.timestamp) <= 1e-7) ||
                         pair_baseline <= minimum_baseline)
                         continue;
-                    const auto score = scores[i][j];
+                    const auto score = scores[row][j];
                     if (!score.overlap)
                         continue;
                     const Candidate candidate{int(j), score.agreement, score.overlap, std::abs(source.timestamp - target.timestamp), pair_baseline, source.lens_index};
@@ -2817,6 +2882,7 @@ namespace lfs::slam {
         static constexpr size_t kMaxDecodedRgbLruEntries = 32;
         std::unordered_map<uint32_t, DecodedRgbLruEntry> decoded_rgb_lru;
         uint64_t decoded_rgb_lru_clock = 0;
+        uint64_t decoded_rgb_misses = 0;
         Tensor load_cached_rgb_path(uint32_t id, const std::filesystem::path& path, int& width, int& height) {
             if (auto it = decoded_rgb_lru.find(id);
                 it != decoded_rgb_lru.end() && it->second.path == path && it->second.rgb.is_valid()) {
@@ -2825,6 +2891,7 @@ namespace lfs::slam {
                 height = it->second.height;
                 return it->second.rgb;
             }
+            ++decoded_rgb_misses;
             Tensor rgb = load_rgb_path(path, width, height);
             if (!rgb.is_valid())
                 return rgb;
@@ -2897,10 +2964,17 @@ namespace lfs::slam {
         }
 
         bool source_image_matches(const CachedView& view, const CameraSample& camera, const DepthStepRequest& request) const {
-            if (const auto* requested = requested_rgb(camera, request))
-                return tensor_content_hash(*requested) == view.source_rgb_hash;
-            if (camera.image_rgb.is_valid())
-                return tensor_content_hash(camera.image_rgb) == view.source_rgb_hash;
+            const auto* rgb = requested_rgb(camera, request);
+            if (!rgb && camera.image_rgb.is_valid())
+                rgb = &camera.image_rgb;
+            if (rgb) {
+                // Live requests share the immutable snapshot image. Reuse its
+                // retained hash only for the exact same storage and layout.
+                const auto cached = refinement_content_hashes.find(camera.id);
+                if (cached != refinement_content_hashes.end() && refinement_content_hash_hit(*rgb, cached->second.image))
+                    return cached->second.image.hash == view.source_rgb_hash;
+                return tensor_content_hash(*rgb) == view.source_rgb_hash;
+            }
             // File-backed inputs are immutable run inputs. The live worker supplies
             // image_rgb, so it takes the exact-content path above.
             return view.camera.image_path == camera.image_path && view.camera.depth_image_path == camera.depth_image_path &&
@@ -3350,11 +3424,8 @@ namespace lfs::slam {
                         (view.width > 0 && view.height > 0) ? size_t(view.width) * size_t(view.height) : 0;
                     if (expected_pixels > 0 && view.accepted_depth.size() != expected_pixels) {
                         if (prev_accepted_payload) {
-                            if (const auto lease = prev_accepted_payload->acquire()) {
-                                const auto vals = lease.depth_values();
-                                if (vals.size() == expected_pixels)
-                                    view.accepted_depth.assign(vals.begin(), vals.end());
-                            }
+                            if (const auto depth = prev_accepted_payload->acquireDepth(); depth && depth->size() == expected_pixels)
+                                view.accepted_depth = *depth;
                         }
                         if (view.accepted_depth.size() != expected_pixels) {
                             view.restore_evicted_affine_depth();
@@ -3672,8 +3743,11 @@ namespace lfs::slam {
                                             : std::min(std::max(a_p90 * 4.0f, a_p50 * 12.0f), a_p50 * 24.0f);
                 view.affine_min_depth = a_p50 * 0.05f;
             }
-            if (view.learned_raw_payload && !raw_lease)
-                raw_lease = view.learned_raw_payload->acquire();
+            if (view.learned_raw_payload && !raw_lease) {
+                raw_lease = view.learned_raw_payload->acquire(CompressedDepthPlanes::Planes::DepthMask);
+                if (!raw_lease)
+                    throw std::runtime_error("Depth calibration payload decode failed");
+            }
             const auto raw_depth = view.learned_raw_payload ? raw_lease.depth_values() : std::span<const float>(view.raw_depth);
             const auto raw_mask = view.learned_raw_payload ? raw_lease.mask_values() : std::span<const float>(view.mask);
             const size_t count = raw_depth.size();
@@ -3756,7 +3830,7 @@ namespace lfs::slam {
             return restored;
         }
         static Tensor downscale_rgb_area_u8(const Tensor& src_in, int dst_w, int dst_h) {
-            const Tensor src = src_in.device() == Device::CPU ? src_in.contiguous() : src_in.cpu().contiguous();
+            const Tensor src = src_in.as_device(Device::CPU).contiguous();
             const int src_h = int(src.shape()[0]);
             const int src_w = int(src.shape()[1]);
             auto dst = Tensor::empty({size_t(dst_h), size_t(dst_w), size_t{3}}, Device::CPU, DataType::UInt8);
@@ -4023,26 +4097,20 @@ namespace lfs::slam {
                     break;
                 auto& view = *candidate;
                 if (!view.accepted_payload && !view.accepted_depth.empty()) {
-                    const auto planes = read_view(view);
-                    const auto normal = planes.normal.cpu().contiguous();
-                    const auto mask = planes.lease ? planes.lease.mask_values() : std::span<const float>(view.mask);
-                    if (normal.is_valid()) {
-                        view.accepted_normal_shape = normal.shape();
-                        view.accepted_payload = CompressedDepthPlanes::try_create(view.width, view.height,
-                                                                                  view.accepted_depth, std::span<const float>(normal.ptr<float>(), normal.numel()), mask,
-                                                                                  view.learned_raw_payload.get());
-                        if (!view.accepted_payload)
-                            view.accepted_normal_shape = {};
+                    if (view.learned_raw_payload) {
+                        view.accepted_payload = view.learned_raw_payload->with_depth(view.accepted_depth);
+                        if (view.accepted_payload)
+                            view.accepted_normal_shape = core::TensorShape{size_t(view.height), size_t(view.width), 3};
+                    } else if (view.normal.is_valid()) {
+                        const auto normal = view.normal.as_device(Device::CPU).contiguous();
+                        view.accepted_payload = CompressedDepthPlanes::try_create(
+                            view.width, view.height, view.accepted_depth, {normal.ptr<float>(), normal.numel()}, view.mask);
+                        if (view.accepted_payload)
+                            view.accepted_normal_shape = normal.shape();
                     }
                 }
-                if (!view.learned_raw_payload && !view.raw_depth.empty() && view.accepted_payload) {
-                    const auto lease = view.accepted_payload->acquire();
-                    if (lease)
-                        view.learned_raw_payload = CompressedDepthPlanes::try_create(
-                            view.width, view.height, view.raw_depth, lease.normal_values(),
-                            view.mask.empty() ? lease.mask_values() : std::span<const float>(view.mask),
-                            view.accepted_payload.get());
-                }
+                if (!view.learned_raw_payload && !view.raw_depth.empty() && view.accepted_payload)
+                    view.learned_raw_payload = view.accepted_payload->with_depth(view.raw_depth);
                 bool dropped = false;
                 if (view.accepted_payload) {
                     dropped = dropped || !view.accepted_depth.empty() || !view.affine_depth.empty() || view.fusion_depth_cpu.is_valid();
@@ -4063,7 +4131,7 @@ namespace lfs::slam {
                         view.rgb = {};
                     } else if (!view.rgb_compressed && view.rgb.dtype() == DataType::UInt8 && view.rgb.ndim() == 3 &&
                                view.rgb.shape()[2] == 3) {
-                        const auto cpu = view.rgb.cpu().contiguous();
+                        const auto cpu = view.rgb.as_device(Device::CPU).contiguous();
                         if (view.rgb_hash == 0)
                             view.rgb_hash = tensor_content_hash(cpu);
                         const size_t bytes = cpu.bytes();
@@ -4072,8 +4140,8 @@ namespace lfs::slam {
                             std::vector<uint8_t> compressed(bound);
                             const size_t written = ZSTD_compress(compressed.data(), compressed.size(), cpu.data_ptr(), bytes, 1);
                             if (!ZSTD_isError(written) && written) {
-                                compressed.resize(written);
-                                view.rgb_compressed = std::make_shared<const std::vector<uint8_t>>(std::move(compressed));
+                                view.rgb_compressed = std::make_shared<const std::vector<uint8_t>>(
+                                    compressed.begin(), compressed.begin() + written);
                                 view.rgb_compressed_width = int(cpu.shape()[1]);
                                 view.rgb_compressed_height = int(cpu.shape()[0]);
                                 view.rgb_uncompressed_bytes = bytes;
@@ -4212,6 +4280,14 @@ namespace lfs::slam {
         void refine_learned_depth(std::vector<CachedView*>& accepted, Snapshot& state, const DepthStepRequest& request,
                                   DepthStepDiagnostics& diag, bool finishing_drain, double source_time, std::stop_token stop,
                                   const std::function<void()>& ping = {}) {
+            using Clock = std::chrono::steady_clock;
+            const auto pass_began = Clock::now();
+            const bool large_final = finishing_drain && accepted.size() >= 250;
+            const auto final_deadline = pass_began + std::chrono::seconds(12);
+            const auto initial_lookups = decoded_rgb_lru_clock;
+            const auto initial_misses = decoded_rgb_misses;
+            double selection_seconds = 0, rgb_seconds = 0, merge_seconds = 0;
+            size_t budget_skips = 0, source_hits = 0, source_loads = 0;
             if (!refinement_content_hashes.empty() && (finishing_drain || request.drain || (diag.map_version & 7u) == 0u))
                 prune_refinement_content_hashes(state);
             const auto view_rgb_path = [](const CachedView& view) -> std::filesystem::path {
@@ -4264,7 +4340,7 @@ namespace lfs::slam {
                 if (!resident)
                     content.view_rgb = {};
                 const uint64_t hash = resident
-                                          ? hash_resident_cpu_tensor(view.rgb, content.view_rgb)
+                                          ? hash_resident_tensor(view.rgb, content.view_rgb)
                                           : (!path.empty() && rgb.is_valid()
                                                  ? file_path_identity_hash(path, view.width, view.height)
                                                  : (from_compressed
@@ -4292,7 +4368,7 @@ namespace lfs::slam {
                 if (!resident)
                     content.image = {};
                 const uint64_t hash = resident
-                                          ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
+                                          ? hash_resident_tensor(camera.image_rgb, content.image)
                                           : (!disk_path.empty()
                                                  ? file_path_identity_hash(disk_path, width, height)
                                                  : tensor_content_hash(rgb));
@@ -4346,7 +4422,7 @@ namespace lfs::slam {
                 auto& content = refinement_content_hashes[camera.id];
                 const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
                 const uint64_t rgb_hash = camera.image_rgb.is_valid()
-                                              ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
+                                              ? hash_resident_tensor(camera.image_rgb, content.image)
                                               : (!disk_path.empty()
                                                      ? file_path_identity_hash(disk_path, width, height)
                                                      : uint64_t(0));
@@ -4372,7 +4448,7 @@ namespace lfs::slam {
                 auto& content = refinement_content_hashes[view.id];
                 const auto path = view_rgb_path(view);
                 const uint64_t rgb_hash = view.rgb.is_valid()
-                                              ? hash_resident_cpu_tensor(view.rgb, content.view_rgb)
+                                              ? hash_resident_tensor(view.rgb, content.view_rgb)
                                               : (!path.empty()
                                                      ? file_path_identity_hash(path, view.width, view.height)
                                                      : view_compressed_hash(view));
@@ -4400,9 +4476,8 @@ namespace lfs::slam {
             std::unordered_map<uint32_t, LearnedDepthRefineSource> camera_sources;
             std::vector<uint32_t> catalog_ids;
             std::unordered_set<uint32_t> camera_rgb_ready;
-            std::vector<uint32_t> mono_rgb_lru;
+            std::vector<uint32_t> source_rgb_lru;
             std::unordered_set<uint32_t> camera_unusable;
-            std::unordered_map<uint32_t, LearnedDepthRefineSource> view_sources;
             std::unordered_set<uint32_t> required_sources;
             for (const auto& [id, view] : cache) {
                 if (!view.learned_refinement_initial_done || view.learned_refinement_attempted)
@@ -4502,12 +4577,12 @@ namespace lfs::slam {
                 if (camera_unusable.contains(id))
                     return false;
                 if (camera_rgb_ready.contains(id)) {
-                    if (mono_pool_views.contains(id)) {
-                        std::erase(mono_rgb_lru, id);
-                        mono_rgb_lru.push_back(id);
-                    }
+                    ++source_hits;
+                    std::erase(source_rgb_lru, id);
+                    source_rgb_lru.push_back(id);
                     return true;
                 }
+                ++source_loads;
                 LearnedDepthRefineSource loaded;
                 if (const auto mono_it = mono_pool_views.find(id); mono_it != mono_pool_views.end()) {
                     loaded = source_for(*mono_it->second);
@@ -4530,27 +4605,19 @@ namespace lfs::slam {
                 }
                 camera_sources[id] = std::move(loaded);
                 camera_rgb_ready.insert(id);
-                if (mono_pool_views.contains(id)) {
-                    mono_rgb_lru.push_back(id);
-                    constexpr size_t kMaxMaterializedMonoRgb = 24;
-                    if (mono_rgb_lru.size() > kMaxMaterializedMonoRgb) {
-                        const uint32_t evict_id = mono_rgb_lru.front();
-                        mono_rgb_lru.erase(mono_rgb_lru.begin());
-                        if (evict_id != id) {
-                            if (auto it = camera_sources.find(evict_id); it != camera_sources.end()) {
-                                it->second.rgb = {};
-                                it->second.valid_mask = {};
-                            }
-                            camera_rgb_ready.erase(evict_id);
-                        }
-                    }
+                // Bound decoded rig faces too. Keep geometry and image identity
+                // in the catalog so eviction cannot change candidate selection.
+                source_rgb_lru.push_back(id);
+                constexpr size_t kMaxMaterializedSources = 24;
+                if (source_rgb_lru.size() > kMaxMaterializedSources) {
+                    const auto oldest = source_rgb_lru.front();
+                    source_rgb_lru.erase(source_rgb_lru.begin());
+                    auto& source = camera_sources.at(oldest);
+                    source.rgb = {};
+                    source.valid_mask = {};
+                    camera_rgb_ready.erase(oldest);
                 }
                 return true;
-            };
-            const auto materialize_view = [&](const CachedView& view) -> const LearnedDepthRefineSource& {
-                if (const auto cached = view_sources.find(view.id); cached != view_sources.end())
-                    return cached->second;
-                return view_sources.emplace(view.id, source_for(view)).first->second;
             };
             const auto in_candidate_window = [&](const CameraSample& camera, const LearnedDepthRefineSource& ref_geom) {
                 if (required_sources.contains(camera.id))
@@ -4572,13 +4639,16 @@ namespace lfs::slam {
             const auto build_windowed_pool = [&](const LearnedDepthRefineSource& ref_geom) {
                 ensure_catalog();
                 std::vector<LearnedDepthRefineSource> pool;
+                pool.reserve(catalog_ids.size());
                 for (uint32_t id : catalog_ids) {
                     if (camera_unusable.contains(id))
                         continue;
                     const auto camera = pool_cameras.find(id);
                     if (camera == pool_cameras.end() || !in_candidate_window(camera->second, ref_geom))
                         continue;
-                    pool.push_back(camera_sources[id]);
+                    const auto& source = camera_sources.at(id);
+                    if (source.width == ref_geom.width && source.height == ref_geom.height)
+                        pool.push_back(source);
                 }
                 return pool;
             };
@@ -4592,13 +4662,33 @@ namespace lfs::slam {
                 }
                 if (request.learned_depth_refinement && (view.camera.depth_rectified || finishing_drain || request.drain) &&
                     view.rgb.is_valid() && (finishing_drain || request.drain || rgb_changed || view.rgb_hash == 0))
-                    view.rgb_hash = hash_resident_cpu_tensor(view.rgb, content.view_rgb);
+                    view.rgb_hash = hash_resident_tensor(view.rgb, content.view_rgb);
             }
             const auto refine_began = std::chrono::steady_clock::now();
             bool extra_call_issued = false;
             size_t live_refined_this_step = 0;
             std::vector<CachedView*> order(accepted.begin(), accepted.end());
-            if (finishing_drain || request.drain) {
+            if (large_final) {
+                // Spend the final pass on unrefined views first. Rank by median
+                // relative anchor error after graph scaling, with unsupported
+                // views first and stable camera order for equal errors.
+                std::unordered_map<const CachedView*, float> errors;
+                errors.reserve(order.size());
+                for (const auto* view : order) {
+                    const auto& pairs = view->held_out.empty() ? view->fit_pairs : view->held_out;
+                    std::vector<float> residuals;
+                    residuals.reserve(pairs.size());
+                    for (const auto& pair : pairs) {
+                        const double z = pair.x * view->fused_scale;
+                        if (z > 0 && std::isfinite(z) && pair.y > 0 && std::isfinite(pair.y))
+                            residuals.push_back(float(std::abs(z - pair.y) / pair.y));
+                    }
+                    errors.emplace(view, quantile(std::move(residuals), 0.5));
+                }
+                std::ranges::stable_sort(order, {}, [&](const CachedView* v) {
+                    return std::pair{v->learned_refinement_depth.is_valid(), -errors.at(v)};
+                });
+            } else if (finishing_drain || request.drain) {
                 std::ranges::stable_sort(order, {}, [](const CachedView* v) {
                     return v->learned_refinement_depth.is_valid();
                 });
@@ -4608,6 +4698,20 @@ namespace lfs::slam {
                 ++mvs_pass_index;
                 if (stop.stop_requested())
                     return;
+                // Each reference is visited once in the final pass. Fusion still
+                // needs the seed, confidence and camera dependencies, but never
+                // revisits the per-pixel witnesses or the previous revision.
+                struct ReleaseFinalScratch {
+                    CachedView* view;
+                    ~ReleaseFinalScratch() {
+                        if (!view)
+                            return;
+                        view->release_diagnostic_refinement_witnesses();
+                        std::vector<float>().swap(view->learned_refinement_revision_depth);
+                        view->learned_refinement_depth = {};
+                        view->learned_refinement_selection_cache = {};
+                    }
+                } release{finishing_drain ? view : nullptr};
                 LearnedDepthRefinementDiagnostics record;
                 record.keyframe_id = view->id;
                 record.source_time = source_time;
@@ -4752,12 +4856,13 @@ namespace lfs::slam {
                     record.rescaled = true;
                     ++diag.learned_depth_refinement_rescales;
                 }
+                // Keep the normal owner alive across any accepted-payload reset.
+                // Once out of time, only seed and witness maintenance remain.
+                const bool past_deadline = large_final && Clock::now() >= final_deadline;
+                const auto seed_normal = past_deadline ? Tensor{} : read_normal(*view);
                 const bool replace_seed =
                     !rescale_in_place && !reseat_in_place && (!view->learned_refinement_seed_valid || change.revise || change.changed);
                 if (replace_seed) {
-                    const auto planes = read_view(*view);
-                    const bool normal_valid = planes.normal.is_valid() && planes.normal.device() == Device::CPU &&
-                                              planes.normal.dtype() == DataType::Float32 && planes.normal.numel() == aligned.size() * 3;
                     view->learned_refinement_seed_reason = !view->learned_refinement_seed_valid ? "initial_seed" : change.revise   ? "accepted_field_or_domain_change"
                                                                                                                : change.pure_scale ? "seed_scale_requires_image_revalidation"
                                                                                                                                    : "nonproportional_field_change";
@@ -4765,7 +4870,8 @@ namespace lfs::slam {
                         ++diag.learned_depth_refinement_seed_changes;
                     if (!view->learned_refinement_seed_valid || change.revise) {
                         ++view->learned_refinement_seed_revision;
-                        view->learned_refinement_revision_depth = aligned;
+                        if (!finishing_drain)
+                            view->learned_refinement_revision_depth = aligned;
                     } else {
                         record.revision_suppressed = true;
                         ++diag.learned_depth_refinement_suppressed_revisions;
@@ -4774,9 +4880,6 @@ namespace lfs::slam {
                     view->learned_refinement_seed = aligned;
                     view->learned_refinement_seed_affine_revision = view->affine_revision;
                     view->accepted_depth = aligned;
-                    view->learned_refinement_seed_normal.clear();
-                    if (normal_valid)
-                        view->learned_refinement_seed_normal.assign(planes.normal.ptr<float>(), planes.normal.ptr<float>() + planes.normal.numel());
                     view->learned_refinement_scale = scale;
                     view->learned_refinement_shift = shift;
                     view->learned_refinement_graph_scale = view->fused_scale;
@@ -4798,15 +4901,12 @@ namespace lfs::slam {
                 }
                 record.seed_revision = view->learned_refinement_seed_revision;
                 record.seed_reason = view->learned_refinement_seed_reason;
-                if (view->learned_refinement_seed_normal.empty()) {
-                    const auto planes = read_view(*view);
-                    if (!planes.normal.is_valid() || planes.normal.device() != Device::CPU || planes.normal.dtype() != DataType::Float32 ||
-                        planes.normal.numel() != view->learned_refinement_seed.size() * 3) {
-                        record.reason = "missing_seed_normal";
-                        diag.learned_depth_refinement.push_back(std::move(record));
-                        continue;
-                    }
-                    view->learned_refinement_seed_normal.assign(planes.normal.ptr<float>(), planes.normal.ptr<float>() + planes.normal.numel());
+                if (!past_deadline &&
+                    (!seed_normal.is_valid() || seed_normal.device() != Device::CPU ||
+                     seed_normal.dtype() != DataType::Float32 || seed_normal.numel() != view->learned_refinement_seed.size() * 3)) {
+                    record.reason = "missing_seed_normal";
+                    diag.learned_depth_refinement.push_back(std::move(record));
+                    continue;
                 }
                 if (view->learned_refinement_restore && view->learned_refinement_depth.is_valid()) {
                     revise_input(*view);
@@ -4832,7 +4932,7 @@ namespace lfs::slam {
                 }
                 const double drain_refine_budget =
                     view->learned_refinement_initial_done ? 12.0 : 45.0;
-                if ((finishing_drain || request.drain) && refine_elapsed > drain_refine_budget) {
+                if (!large_final && (finishing_drain || request.drain) && refine_elapsed > drain_refine_budget) {
                     record.validation_revision = view->learned_refinement_validation_revision;
                     record.reason = "drain_refinement_budget_reached";
                     ++diag.learned_depth_refinement_skipped;
@@ -4896,18 +4996,30 @@ namespace lfs::slam {
                                                              [](const auto& a, const auto& b) { return a.score < b.score; })
                                                 ->score;
                 const bool within_horizon = source_time >= view->timestamp && source_time - view->timestamp <= 4.0;
-                LearnedDepthRefineSelectionStats after;
                 std::vector<LearnedDepthRefineSelection> selection;
                 std::vector<LearnedDepthRefineSource> pool;
                 std::vector<LearnedDepthRefineSource> sources;
                 bool skip_view = false;
                 for (;;) {
+                    // Always validate retained witnesses above. Bound new
+                    // searches, including retries after an unusable source.
+                    if (large_final && Clock::now() >= final_deadline) {
+                        record.reason = "drain_refinement_budget_reached";
+                        ++budget_skips;
+                        ++diag.learned_depth_refinement_skipped;
+                        diag.learned_depth_refinement.push_back(std::move(record));
+                        skip_view = true;
+                        break;
+                    }
+                    const auto selection_began = Clock::now();
                     pool = build_windowed_pool(ref_geom);
-                    after = {};
+                    // The optional physical-image diagnostics scan the pool
+                    // quadratically. Only the selected sources are consumed here.
                     const int refine_max_sources = request.learned_depth_refinement_sources;
-                    selection = selectLearnedDepthSources(ref_geom, view->learned_refinement_seed, pool, &after,
+                    selection = selectLearnedDepthSources(ref_geom, view->learned_refinement_seed, pool, nullptr,
                                                           &view->learned_refinement_selection_cache, refine_max_sources,
                                                           request.learned_depth_refinement_diverse);
+                    selection_seconds += std::chrono::duration<double>(Clock::now() - selection_began).count();
                     sources.clear();
                     record.sources.clear();
                     for (const auto& candidate : selection) {
@@ -4963,10 +5075,12 @@ namespace lfs::slam {
                         break;
                     }
                     bool unusable_selected = false;
+                    const auto rgb_began = Clock::now();
                     for (const auto& candidate : selection) {
                         if (!materialize_camera(pool[candidate.source_index].keyframe_id))
                             unusable_selected = true;
                     }
+                    rgb_seconds += std::chrono::duration<double>(Clock::now() - rgb_began).count();
                     if (unusable_selected)
                         continue;
                     for (auto& source : sources)
@@ -4975,15 +5089,9 @@ namespace lfs::slam {
                 }
                 if (skip_view)
                     continue;
-                const auto& reference = materialize_view(*view);
-                if (view_sources.size() > 8) {
-                    for (auto it = view_sources.begin(); it != view_sources.end();) {
-                        if (it->first != view->id)
-                            it = view_sources.erase(it);
-                        else
-                            ++it;
-                    }
-                }
+                const auto reference_began = Clock::now();
+                const auto reference = source_for(*view);
+                rgb_seconds += std::chrono::duration<double>(Clock::now() - reference_began).count();
                 if (!finishing_drain && !request.drain)
                     ++live_refined_this_step;
                 if (view->learned_refinement_checks++)
@@ -5026,10 +5134,12 @@ namespace lfs::slam {
                         refine_options.cost_gate = 0.55f;
                     }
                     const auto result = refineLearnedDepth(reference, view->learned_refinement_seed,
-                                                           view->learned_refinement_seed_normal, sources, refine_options, core::getCurrentCUDAStream());
+                                                           {seed_normal.ptr<float>(), seed_normal.numel()},
+                                                           sources, refine_options, core::getCurrentCUDAStream());
                     record.seconds = result.seconds;
                     if (stop.stop_requested())
                         return;
+                    const auto merge_began = Clock::now();
                     // Stage per-result state before any live publication. Host
                     // allocations after a valid GPU result must not leave partial
                     // planes, witnesses, or dependencies committed.
@@ -5048,11 +5158,8 @@ namespace lfs::slam {
                         staged_witnesses.assign(pixels, {});
                     std::vector<float> staged_accepted = view->accepted_depth;
                     if (staged_accepted.size() != pixels && view->accepted_payload) {
-                        if (const auto lease = view->accepted_payload->acquire()) {
-                            const auto vals = lease.depth_values();
-                            if (vals.size() == pixels)
-                                staged_accepted.assign(vals.begin(), vals.end());
-                        }
+                        if (const auto saved = view->accepted_payload->acquireDepth(); saved && saved->size() == pixels)
+                            staged_accepted = *saved;
                     }
                     if (staged_accepted.size() != pixels)
                         staged_accepted = view->learned_refinement_seed;
@@ -5060,58 +5167,46 @@ namespace lfs::slam {
                     const auto* candidate_confidence = result.confidence.ptr<float>();
                     const bool keep_reference_witness = !view->learned_refinement_sources.empty();
                     bool field_changed = false;
-                    size_t merged_supported = 0;
+                    auto merged_confidence = Tensor::empty({size_t(view->height), size_t(view->width)}, Device::CPU);
+                    auto* confidence = merged_confidence.ptr<float>();
+                    const uint32_t source_mask = (1u << sources.size()) - 1u;
+                    size_t merged_supported = 0, positive = 0;
                     for (size_t pixel = 0; pixel < pixels; ++pixel) {
-                        const uint32_t bits = pixel < result.witness_pairs.size() ? result.witness_pairs[pixel] : 0;
+                        const float seed = view->learned_refinement_seed[pixel];
+                        positive += std::isfinite(seed) && seed > 0;
+                        const uint32_t bits = pixel < result.witness_pairs.size() ? result.witness_pairs[pixel] & source_mask : 0;
                         const float cost = pixel < result.summed_costs.size() ? result.summed_costs[pixel] : std::numeric_limits<float>::infinity();
-                        int first = -1, second = -1, pop = 0;
-                        for (int source = 0; source < int(sources.size()); ++source)
-                            if (bits & (1u << source)) {
-                                ++pop;
-                                if (first < 0)
-                                    first = source;
-                                else if (second < 0)
-                                    second = source;
-                            }
-                        const bool supported = candidate_confidence[pixel] == 1.f && first >= 0 && second >= 0 && pop == 2 &&
-                                               std::isfinite(cost);
                         auto& incumbent = staged_witnesses[pixel];
-                        const bool same_objective = supported &&
-                                                    ((incumbent.first == sources[size_t(first)].keyframe_id && incumbent.second == sources[size_t(second)].keyframe_id) ||
-                                                     (incumbent.second == sources[size_t(first)].keyframe_id && incumbent.first == sources[size_t(second)].keyframe_id));
-                        // Costs from different photographs are different objectives.
-                        // Keep validated incumbents until a comparable improvement exists.
-                        const bool replace = supported && (incumbent.first == UINT32_MAX ||
-                                                           (same_objective && cost < incumbent.cost - 1e-6f));
-                        if (replace) {
-                            const float old_depth = staged_accepted[pixel];
-                            const float old_confidence = view->learned_refinement_confidence.is_valid()
-                                                             ? view->learned_refinement_confidence.ptr<float>()[pixel]
-                                                             : 0.f;
-                            staged_accepted[pixel] = candidate_depth[pixel];
-                            incumbent = {sources[size_t(first)].keyframe_id, sources[size_t(second)].keyframe_id, cost};
-                            if (old_depth != staged_accepted[pixel] || old_confidence != 1.f)
-                                field_changed = true;
+                        if (candidate_confidence[pixel] == 1.f && std::popcount(bits) == 2 && std::isfinite(cost)) {
+                            const auto first = sources[std::countr_zero(bits)].keyframe_id;
+                            const auto second = sources[std::countr_zero(bits & (bits - 1u))].keyframe_id;
+                            // Costs are comparable only for the same pair of photographs.
+                            const bool same_objective = (incumbent.first == first && incumbent.second == second) ||
+                                                        (incumbent.second == first && incumbent.first == second);
+                            if (incumbent.first == UINT32_MAX || (same_objective && cost < incumbent.cost - 1e-6f)) {
+                                field_changed |= staged_accepted[pixel] != candidate_depth[pixel];
+                                staged_accepted[pixel] = candidate_depth[pixel];
+                                incumbent = {first, second, cost};
+                            }
                         }
                         if (incumbent.first != UINT32_MAX) {
+                            confidence[pixel] = 1.f;
                             ++merged_supported;
-                        } else if (staged_accepted[pixel] != view->learned_refinement_seed[pixel]) {
-                            staged_accepted[pixel] = view->learned_refinement_seed[pixel];
-                            field_changed = true;
+                        } else {
+                            confidence[pixel] = candidate_confidence[pixel] < 0.f ? -1.f : 0.f;
+                            if (staged_accepted[pixel] != seed) {
+                                staged_accepted[pixel] = seed;
+                                field_changed = true;
+                            }
                         }
-                    }
-                    auto merged_confidence = Tensor::zeros({size_t(view->height), size_t(view->width)}, Device::CPU);
-                    for (size_t pixel = 0; pixel < pixels; ++pixel) {
-                        if (staged_witnesses[pixel].first != UINT32_MAX)
-                            merged_confidence.ptr<float>()[pixel] = 1.f;
-                        else if (candidate_confidence[pixel] < 0.f)
-                            merged_confidence.ptr<float>()[pixel] = -1.f;
                     }
                     if (!view->learned_refinement_confidence.is_valid() ||
                         std::memcmp(view->learned_refinement_confidence.data_ptr(), merged_confidence.data_ptr(), merged_confidence.bytes()) != 0)
                         field_changed = true;
-                    auto staged_depth = Tensor::from_vector(staged_accepted,
-                                                            {size_t(view->height), size_t(view->width)}, Device::CPU);
+                    Tensor staged_depth;
+                    if (!finishing_drain)
+                        staged_depth = Tensor::from_vector(staged_accepted,
+                                                           {size_t(view->height), size_t(view->width)}, Device::CPU);
                     auto staged_reference = keep_reference_witness ? view->learned_refinement_reference : reference;
                     staged_reference.rgb = {};
                     staged_reference.valid_mask = {};
@@ -5144,8 +5239,6 @@ namespace lfs::slam {
                     }
                     auto staged_selection = record;
                     record.refined = true;
-                    const auto positive = std::count_if(view->learned_refinement_seed.begin(), view->learned_refinement_seed.end(),
-                                                        [](float z) { return std::isfinite(z) && z > 0; });
                     record.supported_fraction = positive ? double(merged_supported) / positive : 0.;
                     record.reason = "refined";
                     if (stop.stop_requested())
@@ -5166,6 +5259,7 @@ namespace lfs::slam {
                     view->learned_refinement_pending_sources.clear();
                     view->learned_refinement_attempted = true;
                     view->learned_refinement_initial_done = true;
+                    merge_seconds += std::chrono::duration<double>(Clock::now() - merge_began).count();
                 } catch (const std::exception& error) {
                     LOG_WARN("Learned depth refinement failed: {}", error.what());
                     record.reason = std::format("refinement_failed: {}", error.what());
@@ -5174,6 +5268,12 @@ namespace lfs::slam {
                 diag.learned_depth_refinement_seconds += record.seconds;
                 diag.learned_depth_refinement.push_back(std::move(record));
             }
+            if (large_final)
+                LOG_INFO("Final MVS: selection={:.3f}s, rgb={:.3f}s, refine_call={:.3f}s, merge={:.3f}s, "
+                         "source_hits={}, source_loads={}, disk_decodes={}/{}, budget_skips={}",
+                         selection_seconds, rgb_seconds, diag.learned_depth_refinement_seconds, merge_seconds,
+                         source_hits, source_loads, decoded_rgb_misses - initial_misses,
+                         decoded_rgb_lru_clock - initial_lookups, budget_skips);
         }
         double scene_span_of(const std::vector<CachedView*>& views) const {
             if (views.empty())
@@ -5240,8 +5340,10 @@ namespace lfs::slam {
             // Reserve a geometrically eligible image from each lens in the current
             // source horizon after preserving the exact provenance endpoints.
             const auto* focus_view = nearest.front();
-            const auto focus_read = read_view(*focus_view);
-            const auto& focus_values = focus_read.values();
+            const auto focus_depth = focus_view->accepted_payload ? focus_view->accepted_payload->acquireDepth() : nullptr;
+            if (focus_view->accepted_payload && !focus_depth)
+                throw std::runtime_error("Accepted depth payload decode failed");
+            const auto& focus_values = focus_depth ? *focus_depth : focus_view->accepted_depth;
             const size_t focus_pixels =
                 (focus_view->width > 0 && focus_view->height > 0) ? size_t(focus_view->width) * size_t(focus_view->height) : 0;
             std::vector<float> positive;
@@ -5345,6 +5447,9 @@ namespace lfs::slam {
                                                  std::stop_token stop, const std::function<void()>& publish) {
         NvtxRange step_range("depth.step");
         const auto step_began = std::chrono::steady_clock::now();
+        const auto elapsed = [](std::chrono::steady_clock::time_point start) {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        };
         auto& p = *impl_;
         if (!fatalError().empty()) {
             state.depth_error = fatalError();
@@ -5362,11 +5467,13 @@ namespace lfs::slam {
         diag.snapshot_revision = state.revision;
         diag.map_version_is_pose_proxy = request.map_version == 0;
         diag.map_version = request.map_version ? request.map_version : fallback_map_version(state);
-        const size_t step_inference_cap =
-            (request.defer_fusion || request.drain || request.max_new_inferences > kDepthMaxInferencesPerStep)
-                ? kDepthDrainInferencesPerStep
-                : kDepthMaxInferencesPerStep;
-        size_t infer_cap = std::min(request.max_new_inferences, step_inference_cap);
+        // The live worker owns admission. Limit each batch independently of
+        // the number of admitted views, including cache misses after refits.
+        constexpr size_t kLiveInferencesPerStep = 6;
+        const size_t step_inference_cap = (request.defer_fusion || request.drain)
+                                              ? kDepthDrainInferencesPerStep
+                                              : kLiveInferencesPerStep;
+        const size_t infer_cap = std::min(request.max_new_inferences, step_inference_cap);
         const size_t neighbor_cap = std::max<size_t>(2, std::min(request.working_neighborhood, kDepthWorkingNeighborhood));
         auto last_ping = std::chrono::steady_clock::time_point{};
         bool ping_pending = false;
@@ -5645,9 +5752,6 @@ namespace lfs::slam {
                 NvtxRange affine_range("depth.affine");
                 ok = p.affine_align(view, *camera, false);
             }
-            // Every prediction remains available for future pose/anchor refits.
-            if (camera->depth_rectified)
-                view.freeze_raw_planes();
             DepthViewDiagnostics vd;
             vd.keyframe_id = view.id;
             vd.source_timestamp = view.timestamp;
@@ -5677,6 +5781,18 @@ namespace lfs::slam {
             affine_work = true;
             p.cache[view.id] = std::move(view);
         }
+        // The inference cap bounds this batch. Keep inference and peer calibration
+        // ordered, then compress independent predictions before the retry pass.
+        std::vector<CachedView*> pending_compression;
+        for (const auto id : inferred_ids) {
+            auto& view = p.cache.at(id);
+            if (view.camera.depth_rectified)
+                pending_compression.push_back(&view);
+        }
+        if (pending_compression.size() == 1)
+            pending_compression.front()->freeze_raw_planes();
+        else if (!pending_compression.empty())
+            parallel_planes(pending_compression.size(), [&](size_t i) { pending_compression[i]->freeze_raw_planes(); });
 
         // CPU-only retry for previously rejected views once a sibling face on the same exposure
         // or nearby independently calibrated peers within 12 s gain a holdout calibration.
@@ -5757,7 +5873,10 @@ namespace lfs::slam {
         const bool remaining_infer = need_infer.size() > inferred && !stop.stop_requested();
         const bool global = request.drain && !remaining_infer;
         auto work = p.neighborhood(accepted, focus_time, neighbor_cap, request.pair_provenance);
-        {
+        if (request.defer_fusion || global) {
+            // No live rebuild needs the preview cache during the drain.
+            p.hot_learned_planes.clear();
+        } else {
             // Fusion revisits accepted normals outside the scale-graph neighborhood.
             // Retain their exact decoded owners when the fixed host budget allows,
             // instead of decompressing all planes again on every full fusion.
@@ -5770,6 +5889,7 @@ namespace lfs::slam {
         for (const auto* v : work)
             diag.working_view_ids.push_back(v->id);
 
+        const auto graph_began = std::chrono::steady_clock::now();
         bool ran_graph = false;
         if (work.size() >= 2 && std::isfinite(span) && span > 0 &&
             !request.defer_fusion && !stop.stop_requested() && (affine_work || global)) {
@@ -5824,23 +5944,26 @@ namespace lfs::slam {
                     break;
                 std::vector<CachedView*> valid_win;
                 valid_win.reserve(win.size());
-                std::vector<GraphView> graph;
-                graph.reserve(win.size());
-                std::vector<NativeReadView> reads;
-                reads.reserve(win.size());
-                for (auto* v : win) {
+                std::vector<GraphView> graph(win.size());
+                // Each window contains distinct views. Prepare in parallel and
+                // retain only the source mask samples visited by pair_geometry.
+                parallel_planes(win.size(), [&](const size_t i) {
+                    if (stop.stop_requested())
+                        return;
+                    const auto* v = win[i];
                     v->restore_evicted_affine_depth();
                     if (v->width <= 0 || v->height <= 0 ||
                         v->affine_depth.size() != size_t(v->width) * size_t(v->height))
-                        continue;
-                    reads.push_back(read_view(*v));
-                    const auto& read = reads.back();
-                    if (!read.mask || read.mask->size() != v->affine_depth.size()) {
-                        reads.pop_back();
-                        continue;
-                    }
-                    valid_win.push_back(v);
-                    GraphView g;
+                        return;
+                    const auto& payload = v->accepted_payload ? v->accepted_payload : v->learned_raw_payload;
+                    const auto lease = payload ? payload->acquire(CompressedDepthPlanes::Planes::Mask)
+                                               : CompressedDepthPlanes::Lease{};
+                    if (payload && !lease)
+                        throw std::runtime_error("Depth mask decode failed");
+                    const auto mask = lease ? lease.mask_values() : std::span<const float>(v->mask);
+                    if (mask.size() != v->affine_depth.size())
+                        return;
+                    auto& g = graph[i];
                     g.id = v->id;
                     g.camera = v->camera;
                     g.width = v->width;
@@ -5850,12 +5973,22 @@ namespace lfs::slam {
                     g.cx = v->cx;
                     g.cy = v->cy;
                     g.affine = &v->affine_depth;
-                    g.mask = read.mask;
-                    g.normal = &read.normal;
+                    for (int y = 8; y < g.height - 8; y += 16)
+                        for (int x = 8; x < g.width - 8; x += 16) {
+                            const size_t pixel = size_t(y) * g.width + x;
+                            if ((*g.affine)[pixel] > 0) {
+                                const float m = mask[pixel];
+                                g.samples.push_back({x, y, std::isfinite(m) && m > 0.f ? m : 0.f});
+                            }
+                        }
+                    g.normal = read_normal(*v);
                     g.fit_pairs = v->fit_pairs;
                     g.held_out = v->held_out;
-                    graph.push_back(std::move(g));
-                }
+                });
+                for (size_t i = 0; i < win.size(); ++i)
+                    if (graph[i].affine)
+                        valid_win.push_back(win[i]);
+                std::erase_if(graph, [](const GraphView& g) { return !g.affine; });
                 if (graph.size() < 2)
                     continue;
                 auto result = refineDepthScales(graph, span, request.pair_provenance, stop);
@@ -5915,6 +6048,7 @@ namespace lfs::slam {
             diag.graph_reason = "skipped_single_view";
         }
 
+        const double graph_wall = elapsed(graph_began);
         if (request.learned_depth_refinement && !request.defer_fusion && !stop.stop_requested()) {
             const auto began = std::chrono::steady_clock::now();
             NvtxRange refine_range("depth.refine_learned");
@@ -6026,7 +6160,11 @@ namespace lfs::slam {
                 (state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                 result.normals.is_valid() && result.normals.ndim() == 2 &&
                 result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
-                const auto normals_cpu = result.normals.cpu().contiguous();
+                // Slice before transfer. Keep at least 5k samples on large clouds
+                // so strong architectural support can still lock live leveling.
+                const size_t rows = result.normals.shape()[0];
+                const size_t stride = std::max<size_t>(1, rows / 5461);
+                const auto normals_cpu = result.normals.slice(0, 0, rows, stride).contiguous().as_device(Device::CPU);
                 const auto visual = estimateVisualGravityFromPoses(
                     state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
                 if (visual.available && visual.source == GravitySource::VisualNormals)
@@ -6034,7 +6172,11 @@ namespace lfs::slam {
             }
         };
 
+        double correction_seconds = 0, evidence_seconds = 0, neighbor_seconds = 0;
+        double consolidation_seconds = 0, vote_seconds = 0;
+        size_t vote_candidates = 0;
         std::optional<SparseDepthCheck> sparse_check;
+        std::shared_ptr<ContradictionGrid> contradiction_grid;
         // Drops the depth that the landmarks contradict before it can form a second surface.
         const auto mask_contradicted_depth = [&](std::vector<DepthFusionInput>& fusion,
                                                  const std::vector<const CachedView*>& sources,
@@ -6087,12 +6229,25 @@ namespace lfs::slam {
             for (const auto& [id, world] : landmarks)
                 positions.push_back(world);
 
-            sparse_check.emplace(std::move(views), positions, stop);
+            sparse_check.emplace(views, positions, stop);
+            if (sparse_check->contradictedViews())
+                contradiction_grid = std::make_shared<ContradictionGrid>(views.front().center, span);
             for (size_t i = 0; i < fusion.size(); ++i) {
                 if (!sparse_check->contradicted(i))
                     continue;
                 auto& input = fusion[i];
-                const auto mask = [check = &*sparse_check, i](const Tensor& depth) { return check->maskDepth(i, depth); };
+                // Materializers can run concurrently and repeatedly. Collect the
+                // bounds once per view without retaining the decoded planes.
+                auto& view = views[i];
+                view.depth = {};
+                view.learned_depth = {};
+                view.confidence = {};
+                const auto mask = [check = &*sparse_check, i, view, grid = contradiction_grid,
+                                   once = std::make_shared<std::once_flag>()](const Tensor& depth) {
+                    auto masked = check->maskDepth(i, depth);
+                    std::call_once(*once, [&] { grid->record(view, depth, masked); });
+                    return masked;
+                };
                 input.contribution_identity.reset();
                 if (input.materialize_depth_normal)
                     input.materialize_depth_normal = [mask, base = input.materialize_depth_normal] {
@@ -6111,27 +6266,47 @@ namespace lfs::slam {
         const auto remove_contradicted_points = [&](DepthFusionResult& result) {
             if (!sparse_check || !sparse_check->contradictedViews() || stop.stop_requested() || !result.points.is_valid())
                 return;
-            const auto points = result.points.cpu().contiguous();
-            const size_t count = points.shape()[0];
-            const auto flags = sparse_check->contradictedPoints({points.ptr<float>(), 3 * count}, stop);
-            std::vector<int> keep;
-            keep.reserve(count);
-            for (size_t i = 0; i < count; ++i)
-                if (!flags[i])
-                    keep.push_back(int(i));
-            if (keep.size() == count)
+            const size_t count = result.points.shape()[0];
+            const auto candidates = contradiction_grid->candidates(result.points, sparse_check->contradictedViews());
+            auto flags = [&] {
+                const auto subset = candidates.is_valid() ? core::compact_rows_by_mask(result.points, candidates)
+                                                          : result.points;
+                if (!subset.numel())
+                    return std::vector<uint8_t>{};
+                const auto xyz = subset.as_device(Device::CPU).contiguous();
+                vote_candidates = xyz.numel() / 3;
+                const auto began = std::chrono::steady_clock::now();
+                auto votes = sparse_check->contradictedPoints({xyz.ptr<float>(), xyz.numel()}, stop);
+                vote_seconds = elapsed(began);
+                return votes;
+            }();
+            if (stop.stop_requested() || flags.empty())
                 return;
-            if (keep.size() * 4 < count) {
+            const size_t kept = count - std::count(flags.begin(), flags.end(), uint8_t{1});
+            if (kept == count)
+                return;
+            if (kept * 4 < count) {
                 LOG_WARN("Kept the dense surface although the landmarks contradict {} of its {} points",
-                         count - keep.size(), count);
+                         count - kept, count);
                 return;
             }
-            const auto indices = Tensor::from_vector(keep, {keep.size()}, Device::CPU).to(result.points.device());
-            result.points = result.points.index_select(0, indices);
-            result.colors = result.colors.index_select(0, indices);
-            result.normals = result.normals.index_select(0, indices);
-            result.output_count = int(keep.size());
-            LOG_INFO("Removed {} of {} dense points that the landmarks contradict", count - keep.size(), count);
+            auto rejected = Tensor::from_blob(flags.data(), {flags.size()}, Device::CPU, DataType::UInt8)
+                                .as_device(result.points.device())
+                                .as_dtype(DataType::Bool);
+            if (candidates.is_valid() && flags.size() != count) {
+                // CUB selection is stable. Map each candidate back to its compact
+                // vote without downloading or uploading an index array.
+                const auto ranks = candidates.as_dtype(DataType::Int32).cumsum().sub(1).maximum(0);
+                rejected = candidates.logical_and(rejected.index_select(0, ranks));
+            }
+            const auto keep = rejected.logical_not();
+            const std::array planes{result.points, result.colors, result.normals};
+            auto compact = core::compact_rows_multi_by_mask(planes, keep);
+            result.points = std::move(compact[0]);
+            result.colors = std::move(compact[1]);
+            result.normals = std::move(compact[2]);
+            result.output_count = int(kept);
+            LOG_INFO("Removed {} of {} dense points that the landmarks contradict", count - kept, count);
         };
 
         const auto calibrate_learned_fusion_inputs = [&](std::vector<DepthFusionInput>& fusion,
@@ -6139,22 +6314,24 @@ namespace lfs::slam {
             if (p.surface_consolidation != SurfaceConsolidationMode::On ||
                 p.fusion_consistency.surface_policy != SurfacePolicy::Balanced || fusion.size() < 3)
                 return;
+            const auto began = std::chrono::steady_clock::now();
             std::atomic<size_t> corrected{0};
             std::vector<uint8_t> corrected_flags(sources.size(), 0);
-            tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, 8));
-            arena.execute([&] {
-                tbb::parallel_for(size_t{0}, sources.size(), [&](const size_t i) {
-                    if (stop.stop_requested())
-                        return;
-                    if (correct_learned_depth(fusion[i], *sources[i])) {
-                        corrected_flags[i] = 1;
-                        corrected.fetch_add(1, std::memory_order_relaxed);
-                    }
-                });
+            parallel_planes(sources.size(), [&](const size_t i) {
+                if (stop.stop_requested())
+                    return;
+                if (correct_learned_depth(fusion[i], *sources[i])) {
+                    corrected_flags[i] = 1;
+                    corrected.fetch_add(1, std::memory_order_relaxed);
+                }
             });
+            correction_seconds = elapsed(began);
             LOG_INFO("Validated depth-aware corrections on {} of {} views", corrected.load(), sources.size());
-            if (!stop.stop_requested())
+            if (!stop.stop_requested()) {
+                const auto evidence_began = std::chrono::steady_clock::now();
                 mask_contradicted_depth(fusion, sources, corrected_flags);
+                evidence_seconds = elapsed(evidence_began);
+            }
         };
 
         const auto configure_consolidation_parameters = [&](SurfaceConsolidationParameters& parameters) {
@@ -6207,9 +6384,19 @@ namespace lfs::slam {
                             fusion.push_back(make_fusion_input(*v));
                         if (finishing_drain)
                             calibrate_learned_fusion_inputs(fusion, fusion_views);
+                        const auto neighbor_began = std::chrono::steady_clock::now();
                         assign_fusion_neighbors(fusion, fusion_views, float(span));
+                        neighbor_seconds = elapsed(neighbor_began);
                     }
                     diag.fusion_input_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fuse_began).count();
+                    // The accumulator counts both tables during growth and checks
+                    // free memory separately. Leave room for gather and consolidation.
+                    if (p.volume.hashMemoryBudgetBytes() == 0) {
+                        size_t available = 0, total = 0;
+                        if (cudaMemGetInfo(&available, &total) != cudaSuccess)
+                            throw std::runtime_error("Cannot query GPU memory for depth fusion");
+                        p.volume.setHashMemoryBudgetBytes(total / 2);
+                    }
                     auto candidate_volume = p.volume.forkForUpdate();
                     candidate_volume.map_version = diag.map_version;
                     if (state.gravity_alignment.available && gravityDirectionValid(state.gravity_alignment.down_map)) {
@@ -6297,6 +6484,7 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    consolidation_seconds = result.surface_consolidation.seconds;
                     remove_contradicted_points(result);
                     if (!stop.stop_requested())
                         update_visual_gravity(result);
@@ -6381,17 +6569,9 @@ namespace lfs::slam {
                             const bool normals_locked =
                                 state.gravity_alignment.source == GravitySource::VisualNormals &&
                                 state.gravity_alignment.samples >= 5000;
-                            if (!normals_locked &&
-                                state.gravity_alignment.source != GravitySource::Gps &&
-                                (state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
-                                result.normals.is_valid() && result.normals.ndim() == 2 &&
-                                result.normals.shape()[0] >= 1500 && result.normals.shape()[1] == 3) {
-                                const auto normals_cpu = result.normals.cpu().contiguous();
-                                const auto visual = estimateVisualGravityFromPoses(
-                                    state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
-                                if (visual.available && visual.source == GravitySource::VisualNormals)
-                                    state.gravity_alignment = visual;
-                            }
+                            if (!normals_locked && result.normals.is_valid() && result.normals.ndim() == 2 &&
+                                result.normals.shape()[0] >= 1500)
+                                update_visual_gravity(result);
                             auto dependencies = p.surface_dependencies;
                             for (auto& dependency : p.make_dependencies(fusion_views, fusion)) {
                                 const auto it = std::find_if(dependencies.begin(), dependencies.end(),
@@ -6481,6 +6661,7 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    consolidation_seconds = result.surface_consolidation.seconds;
                     remove_contradicted_points(result);
                     if (!stop.stop_requested())
                         update_visual_gravity(result);
@@ -6588,6 +6769,7 @@ namespace lfs::slam {
         state.depth_accepted = p.accepted_views().size();
         if (diag.graph_decision == DepthDecision::Rejected && p.have_surface && state.depth_message.find("retained") == std::string::npos)
             state.depth_message = std::format("{} · graph {}", state.depth_message, diag.graph_reason);
+        const auto cleanup_began = std::chrono::steady_clock::now();
         if (finishing_drain)
             p.release_refinement_captures();
         else
@@ -6611,6 +6793,18 @@ namespace lfs::slam {
         state.depth_memory_cached_views = diag.memory.cached_views;
         state.depth_memory_evicted_views = diag.memory.evicted_views;
         flush_ping();
+        if (request.defer_fusion) {
+            LOG_DEBUG("Deferred depth batch: {} inferred, {} cached, wall={:.3f}s, inference={:.3f}s, cleanup={:.3f}s",
+                      inferred, p.cache.size(), elapsed(step_began), diag.inference_seconds, elapsed(cleanup_began));
+        } else if (finishing_drain) {
+            LOG_INFO("Final depth step: wall={:.3f}s, pre_graph={:.3f}s, graph={:.3f}s, mvs={:.3f}s ({} attempts), "
+                     "correction={:.3f}s, evidence={:.3f}s, neighbors={:.3f}s, rebuild={:.3f}s, "
+                     "consolidation={:.3f}s, point_votes={:.3f}s ({} candidates), cleanup={:.3f}s",
+                     elapsed(step_began), std::chrono::duration<double>(graph_began - step_began).count(), graph_wall,
+                     diag.learned_depth_refinement_seconds + diag.learned_depth_refinement_cpu_seconds,
+                     diag.learned_depth_refinement_attempts, correction_seconds, evidence_seconds, neighbor_seconds,
+                     diag.fusion_rebuild_seconds, consolidation_seconds, vote_seconds, vote_candidates, elapsed(cleanup_began));
+        }
         p.last = diag;
         return diag;
     }
@@ -6693,7 +6887,9 @@ namespace lfs::slam {
                 std::memset(dst, 0, pixels * 3 * sizeof(float));
             const float inv_fx = 1.0f / fx;
             const float inv_fy = 1.0f / fy;
-            for (int y = 1; y < h - 1; ++y) {
+            // Fusion uploads materialize one view at a time. Rows read only
+            // the immutable depth plane and write disjoint normal triples.
+            tbb::parallel_for(1, h - 1, [&](const int y) {
                 for (int x = 1; x < w - 1; ++x) {
                     const size_t i = size_t(y) * size_t(w) + size_t(x);
                     const float zc = z[i];
@@ -6737,7 +6933,7 @@ namespace lfs::slam {
                         dst[3 * i + 2] = n_new.z;
                     }
                 }
-            }
+            });
             return out;
         }
 

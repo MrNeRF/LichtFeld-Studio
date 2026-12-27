@@ -639,7 +639,7 @@ namespace lfs::training::sh_value {
             throw std::runtime_error(
                 "scatter_canonical_into_shN: expected q16 or fp32 swizzled shN");
         }
-        Tensor dest_i32 = indices.dtype() == DataType::Int32 ? indices : indices.to(DataType::Int32);
+        Tensor dest_i32 = indices.as_dtype(DataType::Int32);
         core::shN_swizzled_scatter_linear(
             splat.shN().ptr<float>(),
             dest_i32.ptr<int>(),

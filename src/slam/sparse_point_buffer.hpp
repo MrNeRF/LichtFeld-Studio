@@ -37,6 +37,11 @@ namespace lfs::slam::rig {
 
         const std::vector<MapPoint>& points() const { return points_; }
 
+        [[nodiscard]] const MapPoint* find(uint64_t id) const noexcept {
+            const auto it = index_.find(id);
+            return it == index_.end() ? nullptr : &points_[it->second];
+        }
+
         // Flat renderer tensors are immutable once published. Pack once after
         // the complete delta batch, leaving retained snapshots untouched.
         void publish(core::Tensor& positions, core::Tensor& colors,

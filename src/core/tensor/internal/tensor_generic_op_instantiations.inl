@@ -13,11 +13,11 @@
 #error "LFS_TENSOR_GENERIC_OP_DECL must be defined before including tensor_generic_op_instantiations.inl"
 #endif
 
-#define LFS_INST_UNARY(InT, OutT, ...) \
+#define LFS_INST_UNARY(InT, OutT, ...)                                               \
     LFS_TENSOR_GENERIC_OP_DECL void launch_unary_op_generic<InT, OutT, __VA_ARGS__>( \
         const InT*, OutT*, size_t, __VA_ARGS__, cudaStream_t);
 
-#define LFS_INST_UNARY_SAME(...)          \
+#define LFS_INST_UNARY_SAME(...)              \
     LFS_INST_UNARY(float, float, __VA_ARGS__) \
     LFS_INST_UNARY(int, int, __VA_ARGS__)
 
@@ -26,26 +26,26 @@
     LFS_INST_UNARY(int, unsigned char, __VA_ARGS__)   \
     LFS_INST_UNARY(unsigned char, unsigned char, __VA_ARGS__)
 
-#define LFS_INST_BINARY(InT, OutT, Op) \
+#define LFS_INST_BINARY(InT, OutT, Op)                                       \
     LFS_TENSOR_GENERIC_OP_DECL void launch_binary_op_generic<InT, OutT, Op>( \
         const InT*, const InT*, OutT*, size_t, Op, cudaStream_t);
 
-#define LFS_INST_BINARY_SAME(Op)           \
-    LFS_INST_BINARY(float, float, Op)      \
-    LFS_INST_BINARY(int, int, Op)          \
-    LFS_INST_BINARY(__half, __half, Op)    \
-    LFS_INST_BINARY(int64_t, int64_t, Op)  \
+#define LFS_INST_BINARY_SAME(Op)          \
+    LFS_INST_BINARY(float, float, Op)     \
+    LFS_INST_BINARY(int, int, Op)         \
+    LFS_INST_BINARY(__half, __half, Op)   \
+    LFS_INST_BINARY(int64_t, int64_t, Op) \
     LFS_INST_BINARY(unsigned char, unsigned char, Op)
 
-#define LFS_INST_BINARY_BOOL(Op)                     \
-    LFS_INST_BINARY(float, unsigned char, Op)        \
-    LFS_INST_BINARY(int, unsigned char, Op)          \
-    LFS_INST_BINARY(unsigned char, unsigned char, Op)\
-    LFS_INST_BINARY(int64_t, unsigned char, Op)      \
-    LFS_INST_BINARY(uint32_t, unsigned char, Op)     \
+#define LFS_INST_BINARY_BOOL(Op)                      \
+    LFS_INST_BINARY(float, unsigned char, Op)         \
+    LFS_INST_BINARY(int, unsigned char, Op)           \
+    LFS_INST_BINARY(unsigned char, unsigned char, Op) \
+    LFS_INST_BINARY(int64_t, unsigned char, Op)       \
+    LFS_INST_BINARY(uint32_t, unsigned char, Op)      \
     LFS_INST_BINARY(__half, unsigned char, Op)
 
-#define LFS_INST_SCALAR_FLOAT(Op) \
+#define LFS_INST_SCALAR_FLOAT(Op)                                               \
     LFS_TENSOR_GENERIC_OP_DECL void launch_scalar_op_generic<float, float, Op>( \
         const float*, float, float*, size_t, Op, cudaStream_t);
 
@@ -94,6 +94,8 @@ LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::mul_op, float>)
 LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::div_op, float>)
 LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::pow_op, float>)
 LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::mod_op, float>)
+LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::maximum_op, float>)
+LFS_INST_UNARY_SAME(ops::scalar_right_op<ops::minimum_op, float>)
 
 LFS_INST_UNARY_BOOL(ops::scalar_right_op<ops::equal_op, float>)
 LFS_INST_UNARY_BOOL(ops::scalar_right_op<ops::not_equal_op, float>)

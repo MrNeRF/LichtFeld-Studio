@@ -17,6 +17,7 @@ from ..panels import panel_class
 from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
 from . import controller as controller_mod, masks as mk, open_capture
+from .telemetry import MaskTiming, summary_for
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -267,6 +268,8 @@ class CaptureRailPanel(Panel):
             or st()._people_range is not None or st().operator_mask_running()
         ))
         b("mask_busy_text", self._mask_busy_text)
+        mask_timing = MaskTiming()
+        b("mask_timing", lambda: mask_timing.text(st()))
         b("mask_busy_has_progress", self._mask_busy_has_progress)
         b("mask_busy_progress", self._mask_busy_progress)
         b("has_second_lens", lambda: st().lens_count > 1)
@@ -317,6 +320,10 @@ class CaptureRailPanel(Panel):
         ))
         b("track_progress", self._track_progress)
         b("slam_msg", self._slam_msg)
+        b("slam_rate", lambda: summary_for(st()).slam_rate)
+        b("slam_timing", lambda: summary_for(st()).slam_timing)
+        b("slam_rate_hint", lambda: summary_for(st()).slam_rate_hint)
+        b("slam_summary", lambda: summary_for(st()).slam_summary)
         b("show_slam_init_hint", lambda: (
             st().source_kind not in ("lidar_rig_mcap", "tersus_mcap")
             and (
@@ -509,6 +516,7 @@ class CaptureRailPanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
+        self._mount_telemetry(doc)
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
@@ -523,6 +531,30 @@ class CaptureRailPanel(Panel):
         s.rail_handle = self._handle
         s.rail_doc = doc
         doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
+
+    @staticmethod
+    def _mount_telemetry(doc):
+        # Install the readouts once on rail templates that lack the bindings.
+        query = getattr(doc, "query_selector", None)
+        if not query or query('[data-attr-title="slam_timing"]') is not None:
+            return
+        rows = (
+            (".cs-truth", """
+                <span class="cs-readout" data-if="mask_timing != ''" data-attr-title="mask_timing">{{mask_timing}}</span>
+            """),
+            (".cs-follow-pill", """
+                <span class="cs-readout" data-if="slam_rate != ''" data-attr-title="slam_rate_hint">{{slam_rate}}</span>
+                <span class="cs-readout" data-if="slam_timing != ''" data-attr-title="slam_timing">{{slam_timing}}</span>
+                <span class="cs-readout" data-if="slam_summary != ''" data-attr-title="slam_summary">{{slam_summary}}</span>
+            """),
+            (".cs-result-dim", """
+                <span class="cs-result-dim" data-if="slam_summary != ''" data-attr-title="slam_summary">{{slam_summary}}</span>
+            """),
+        )
+        for selector, markup in rows:
+            anchor = query(selector)
+            if anchor is not None:
+                anchor.parent().insert_before("div", anchor).set_inner_rml(markup)
 
     def on_visibility_changed(self, visible):
         if not visible:

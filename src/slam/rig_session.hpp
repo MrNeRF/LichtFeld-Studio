@@ -5,6 +5,7 @@
 #include "rig_frontend.hpp"
 #include "rig_self_calibration.hpp"
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <slam/session.hpp>
@@ -50,6 +51,11 @@ namespace lfs::slam {
         bool prepareNext(PreparedRigFrame&);
         bool decodeNext(PreparedRigFrame&);
         void extractFeatures(PreparedRigFrame&);
+        [[nodiscard]] bool canSkipEagerFeatures() const noexcept;
+        void releaseDecodeResources();
+        [[nodiscard]] std::filesystem::path detachDepthRgbDirectory();
+        [[nodiscard]] double sourceFrameRate() const noexcept;
+        [[nodiscard]] double durationSeconds() const noexcept;
         bool process(PreparedRigFrame&&, Snapshot&, FrameTiming&);
         void finish(Snapshot&, const std::function<void()>& publish = {});
         void refreshMap(Snapshot&);

@@ -3273,7 +3273,8 @@ namespace lfs::vis {
                 // The mesh frame borrows a depth view from the same renderer output ring.
                 clearVulkanMeshFrame();
                 last_logged_vksplat_render_error_.clear();
-                if (vksplat_viewport_renderer_) {
+                // The device cache survives model changes and owns no scene resources.
+                if (vksplat_viewport_renderer_ && !vksplat_viewport_renderer_->prewarmOnly()) {
                     if (is_training && lfs::rendering::isVkSplatBackend(frame_settings.raster_backend)) {
                         LOG_DEBUG("Preserving VkSplat renderer across training model change");
                     } else {
@@ -5441,6 +5442,13 @@ namespace lfs::vis {
             auto try_vulkan = [&]() -> std::optional<VulkanFrameResult> {
                 if (!context.vulkan_context) {
                     return std::nullopt;
+                }
+                if (!context.offscreen_capture && !context.preparing_import) {
+                    if (!vksplat_viewport_renderer_) {
+                        vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>(
+                            VksplatViewportRenderer::DeferRenderStream{});
+                    }
+                    vksplat_viewport_renderer_->startBackgroundPrewarm(*context.vulkan_context);
                 }
                 if (!point_cloud_vulkan_renderer_) {
                     point_cloud_vulkan_renderer_ = std::make_unique<PointCloudVulkanRenderer>();

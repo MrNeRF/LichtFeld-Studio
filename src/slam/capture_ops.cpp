@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "slam/capture_ops.hpp"
+#include "core/tensor_spatial_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -566,46 +567,30 @@ namespace lfs::slam {
     computePointCloudBounds(const core::Tensor& means, const double lo_pct, const double hi_pct) {
         if (!means.is_valid() || means.ndim() != 2 || means.shape()[1] != 3 || means.shape()[0] < 10)
             return std::nullopt;
-        core::Tensor cpu = means.device() == core::Device::CPU ? means : means.cpu();
-        if (cpu.dtype() != core::DataType::Float32)
-            cpu = cpu.to(core::DataType::Float32);
-        cpu = cpu.contiguous();
-        const size_t n = cpu.shape()[0];
-        const size_t step = n > 400000 ? (n / 400000) : 1;
-        const float* p = cpu.ptr<float>();
-        std::vector<float> xs, ys, zs;
-        xs.reserve(n / step + 1);
-        ys.reserve(n / step + 1);
-        zs.reserve(n / step + 1);
-        for (size_t i = 0; i < n; i += step) {
-            const float x = p[3 * i + 0], y = p[3 * i + 1], z = p[3 * i + 2];
-            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-                xs.push_back(x);
-                ys.push_back(y);
-                zs.push_back(z);
-            }
-        }
-        if (xs.size() < 10)
+        const auto bounds = core::compute_sampled_xyz_bounds(
+            means,
+            400000,
+            static_cast<float>(std::clamp(lo_pct, 0.0, 100.0) * 0.01),
+            static_cast<float>(std::clamp(hi_pct, 0.0, 100.0) * 0.01));
+        if (!bounds.valid || bounds.valid_count < 10)
             return std::nullopt;
-        auto pct = [](std::vector<float>& v, const double q) {
-            const size_t idx = std::min(
-                v.size() - 1,
-                static_cast<size_t>(std::clamp(q, 0.0, 100.0) * 0.01 * double(v.size() - 1)));
-            std::nth_element(v.begin(), v.begin() + idx, v.end());
-            return double(v[idx]);
+        const std::array<double, 3> lo{
+            static_cast<double>(bounds.q_low[0]),
+            static_cast<double>(bounds.q_low[1]),
+            static_cast<double>(bounds.q_low[2]),
         };
-        const std::array<double, 3> lo{pct(xs, lo_pct), pct(ys, lo_pct), pct(zs, lo_pct)};
-        const std::array<double, 3> hi{pct(xs, hi_pct), pct(ys, hi_pct), pct(zs, hi_pct)};
+        const std::array<double, 3> hi{
+            static_cast<double>(bounds.q_high[0]),
+            static_cast<double>(bounds.q_high[1]),
+            static_cast<double>(bounds.q_high[2]),
+        };
         return std::make_pair(lo, hi);
     }
 
     core::Tensor desaturateRgbU8(const core::Tensor& rgb, const double saturation) {
         if (!rgb.is_valid() || rgb.ndim() != 2 || rgb.shape()[1] != 3)
             return rgb;
-        core::Tensor cpu = rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
-        if (cpu.dtype() != core::DataType::UInt8)
-            cpu = cpu.to(core::DataType::UInt8);
-        cpu = cpu.contiguous();
+        core::Tensor cpu = rgb.as_device(core::Device::CPU).as_dtype(core::DataType::UInt8).contiguous();
         auto out = core::Tensor::empty(cpu.shape(), core::Device::CPU, core::DataType::UInt8);
         const uint8_t* src = cpu.ptr<uint8_t>();
         uint8_t* dst = out.ptr<uint8_t>();

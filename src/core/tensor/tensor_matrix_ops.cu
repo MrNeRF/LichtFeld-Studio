@@ -447,26 +447,50 @@ namespace lfs::core::tensor_ops {
         }
     }
 
-    void launch_sgemm_batched(const float* a, const float* b, float* c,
-                              size_t batch, size_t m, size_t n, size_t k, cudaStream_t stream) {
+    void launch_sgemm_batched_strided(const float* a, const float* b, float* c,
+                                      size_t batch, size_t m, size_t n, size_t k,
+                                      long long stride_a, long long stride_b, long long stride_c,
+                                      cudaStream_t stream) {
+        if (batch == 0 || m == 0 || n == 0) {
+            return;
+        }
         constexpr int T = 16;
+        constexpr size_t MAX_GRID_Z_DIM = 65535;
         dim3 block(T, T);
         const size_t max_rows_per_launch = MAX_GRID_Y_DIM * static_cast<size_t>(T);
-        for (size_t row_offset = 0; row_offset < m; row_offset += max_rows_per_launch) {
-            const size_t rows_this_launch = std::min(max_rows_per_launch, m - row_offset);
-            dim3 grid((n + T - 1) / T, (rows_this_launch + T - 1) / T, batch);
-            sgemm_batched_kernel<T><<<grid, block, 0, stream>>>(
-                a + row_offset * k,
-                b,
-                c + row_offset * n,
-                rows_this_launch,
-                n,
-                k,
-                m * k,
-                k * n,
-                m * n);
-            LFS_CUDA_LAUNCH_CHECK(stream, "tensor.matrix.sgemm_batched");
+        for (size_t batch_offset = 0; batch_offset < batch; batch_offset += MAX_GRID_Z_DIM) {
+            const size_t batches_this_launch = std::min(MAX_GRID_Z_DIM, batch - batch_offset);
+            const float* a_batch_base = a + static_cast<long long>(batch_offset) * stride_a;
+            const float* b_batch_base = b + static_cast<long long>(batch_offset) * stride_b;
+            float* c_batch_base = c + static_cast<long long>(batch_offset) * stride_c;
+            for (size_t row_offset = 0; row_offset < m; row_offset += max_rows_per_launch) {
+                const size_t rows_this_launch = std::min(max_rows_per_launch, m - row_offset);
+                dim3 grid(static_cast<unsigned int>((n + T - 1) / T),
+                          static_cast<unsigned int>((rows_this_launch + T - 1) / T),
+                          static_cast<unsigned int>(batches_this_launch));
+                sgemm_batched_kernel<T><<<grid, block, 0, stream>>>(
+                    a_batch_base + row_offset * k,
+                    b_batch_base,
+                    c_batch_base + row_offset * n,
+                    rows_this_launch,
+                    n,
+                    k,
+                    stride_a,
+                    stride_b,
+                    stride_c);
+                LFS_CUDA_LAUNCH_CHECK(stream, "tensor.matrix.sgemm_batched");
+            }
         }
+    }
+
+    void launch_sgemm_batched(const float* a, const float* b, float* c,
+                              size_t batch, size_t m, size_t n, size_t k, cudaStream_t stream) {
+        launch_sgemm_batched_strided(
+            a, b, c, batch, m, n, k,
+            static_cast<long long>(m * k),
+            static_cast<long long>(k * n),
+            static_cast<long long>(m * n),
+            stream);
     }
 
     void launch_sgemm_bias_relu(const float* a, const float* b, const float* bias, float* c,

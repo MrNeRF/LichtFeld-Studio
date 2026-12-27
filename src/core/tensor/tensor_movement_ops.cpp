@@ -346,22 +346,24 @@ namespace lfs::core {
 
                 if (device_ == Device::CUDA) {
                     pin_operands({this, &other});
+                    const cudaStream_t copy_stream =
+                        prepare_inputs_for_stream({this, &other}, result.stream());
                     if (self_bytes > 0) {
                         const cudaError_t self_status =
-                            cudaMemcpy(result.data_ptr(), data_ptr(), self_bytes,
-                                       cudaMemcpyDeviceToDevice);
+                            cudaMemcpyAsync(result.data_ptr(), data_ptr(), self_bytes,
+                                            cudaMemcpyDeviceToDevice, copy_stream);
                         LFS_ENSURE_CUDA_SUCCESS_MSG(
-                            self_status, "cudaMemcpy(cat movement destination)",
+                            self_status, "cudaMemcpyAsync(cat movement destination)",
                             std::format("bytes={}, destination_shape={}, result_shape={}",
                                         self_bytes, shape_.str(), result.shape().str()));
                     }
                     if (other_bytes > 0) {
                         const cudaError_t other_status =
-                            cudaMemcpy(static_cast<char*>(result.data_ptr()) + self_bytes,
-                                       other.data_ptr(), other_bytes,
-                                       cudaMemcpyDeviceToDevice);
+                            cudaMemcpyAsync(static_cast<char*>(result.data_ptr()) + self_bytes,
+                                            other.data_ptr(), other_bytes,
+                                            cudaMemcpyDeviceToDevice, copy_stream);
                         LFS_ENSURE_CUDA_SUCCESS_MSG(
-                            other_status, "cudaMemcpy(cat movement source)",
+                            other_status, "cudaMemcpyAsync(cat movement source)",
                             std::format("bytes={}, source_shape={}, result_shape={}, "
                                         "destination_offset={}",
                                         other_bytes, other.shape().str(), result.shape().str(),
@@ -406,11 +408,13 @@ namespace lfs::core {
 
                 if (device_ == Device::CUDA && dtype_ == DataType::Float32) {
                     pin_operands({this});
+                    const cudaStream_t execution_stream =
+                        prepare_inputs_for_stream({this}, result.stream());
                     tensor_ops::launch_pad(
                         ptr<float>(), result.ptr<float>(),
                         shape_.dims().data(), strides_.data(),
                         new_shape.data(), pad_before.data(),
-                        shape_.rank(), numel(), result.stream());
+                        shape_.rank(), numel(), execution_stream);
                 } else if (device_ == Device::CPU && dtype_ == DataType::Float32) {
                     if (!is_contiguous())
                         return contiguous().movement(op, args);

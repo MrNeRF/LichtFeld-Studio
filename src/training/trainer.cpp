@@ -4289,7 +4289,7 @@ namespace lfs::training {
         }
 
         const auto& vis_pc = *vis_res;
-        auto vis_means_cpu = vis_pc.means.to(lfs::core::DataType::Float32).cpu().contiguous();
+        auto vis_means_cpu = vis_pc.means.as_dtype(lfs::core::DataType::Float32).as_device(lfs::core::Device::CPU).contiguous();
         const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3(0.0f);
         if (origin.x != 0.0f || origin.y != 0.0f || origin.z != 0.0f) {
             float* mp = vis_means_cpu.ptr<float>();
@@ -5030,7 +5030,7 @@ namespace lfs::training {
             const auto source = getParams();
             auto loaded = loadInitialPointCloud(source, scene_->getTrainingDataOrigin());
             if (loaded && *loaded && (*loaded)->means.is_valid() && (*loaded)->means.numel() > 0) {
-                means = (*loaded)->means.to(lfs::core::DataType::Float32).contiguous();
+                means = (*loaded)->means.as_dtype(lfs::core::DataType::Float32).contiguous();
                 seed = computeAnchorSeedFingerprint(means);
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
@@ -5071,7 +5071,7 @@ namespace lfs::training {
                 nvtxRangePush("depth_anchors/compute");
                 const FitRange compute_range;
                 raw = computeRawDepthAnchors(
-                    means.to(lfs::core::Device::CUDA), cameras, params_.dataset.resize_factor, params_.dataset.max_width,
+                    means.as_device(lfs::core::Device::CUDA), cameras, params_.dataset.resize_factor, params_.dataset.max_width,
                     [](std::size_t started, std::size_t total) {
                         if (started == 1 || started == total || started % 256 == 0)
                             LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);

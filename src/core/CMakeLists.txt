@@ -42,6 +42,7 @@ set(TENSOR_SOURCES
         tensor/tensor_broadcast.cpp
         tensor/tensor_shape_ops.cpp
         tensor/tensor_masking_ops.cpp
+        tensor/tensor_spatial_ops.cpp
         tensor/tensor_advanced_ops.cpp
         tensor/tensor_row_proxy.cpp
         tensor/tensor_nn_ops.cpp

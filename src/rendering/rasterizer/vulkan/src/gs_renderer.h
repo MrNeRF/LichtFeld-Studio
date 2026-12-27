@@ -10,7 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -221,7 +225,140 @@ static_assert(sizeof(VulkanGSSelectionPolygonRasterizeUniforms) == 32);
 inline constexpr uint32_t kLodCompactProtectedCap = 98304;
 inline constexpr uint32_t kLodCompactMissCap = 16384;
 
-class VulkanGSRenderer : public VulkanGSPipeline {
+// Keep the binding declarations usable without constructing a renderer:
+// renderer teardown waits for the device and clears shared profiling state.
+class VulkanGSRendererBase : public VulkanGSPipeline {
+public:
+    struct Builtins;
+};
+
+struct VulkanGSRendererBase::Builtins {
+    struct Job {
+        _ComputePipeline* target;
+        std::string path;
+        uint32_t workgroup_x;
+    };
+    std::vector<Job> jobs(const std::map<std::string, std::string>& paths, bool float16);
+
+    // Binding 8 is unused (legacy write-only radii buffer deleted). Shader
+    // binding numbers stay stable so tagged lists keep placeholder slot 8.
+    _ComputePipeline pipeline_projection_forward = _ComputePipeline(vksplatSkipBinding(25, 8));
+    _ComputePipeline pipeline_projection_forward_3dgut = _ComputePipeline(vksplatSkipBinding(25, 8));
+    // Canonical quantized LOD pool variants: same binding sets plus the
+    // per-page dequant frames precede the deleted-mask binding.
+    _ComputePipeline pipeline_projection_forward_quant = _ComputePipeline(vksplatSkipBindings(26, {8}));
+    _ComputePipeline pipeline_projection_forward_quant_3dgut = _ComputePipeline(vksplatSkipBindings(26, {8}));
+    // IEEE f16 SH rest (standalone PLY/SOG): fp32's 24 bindings minus shN (BDA)
+    // and radii (8).
+    _ComputePipeline pipeline_projection_forward_shn_f16 = _ComputePipeline(vksplatSkipBindings(25, {2, 8}));
+    _ComputePipeline pipeline_projection_forward_shn_f16_3dgut = _ComputePipeline(vksplatSkipBindings(25, {2, 8}));
+    // Pad-dropped q16 SH rest: 25 bindings minus shN (BDA) and radii (8).
+    _ComputePipeline pipeline_projection_forward_shn_q16 = _ComputePipeline(vksplatSkipBindings(26, {2, 8}));
+    _ComputePipeline pipeline_projection_forward_shn_q16_3dgut = _ComputePipeline(vksplatSkipBindings(26, {2, 8}));
+    _ComputePipeline pipeline_selection_mask = _ComputePipeline(12);
+    _ComputePipeline pipeline_selection_polygon_rasterize = _ComputePipeline(2);
+    _ComputePipeline pipeline_generate_keys_wave = _ComputePipeline(8);
+    _ComputePipeline pipeline_apply_depth_ordering = _ComputePipeline(4);
+    _ComputePipeline pipeline_visible_flags = _ComputePipeline(3);
+    _ComputePipeline pipeline_prepare_visible_sort = _ComputePipeline(4);
+    _ComputePipeline pipeline_prepare_tile_sort = _ComputePipeline(2);
+    _ComputePipeline pipeline_compact_visible_primitives = _ComputePipeline(5);
+    _ComputePipeline pipeline_lod_map_indices = _ComputePipeline(3);
+    _ComputePipeline pipeline_lod_select_threshold = _ComputePipeline(12);
+    _ComputePipeline pipeline_lod_compact_touch = _ComputePipeline(4);
+    // HiGS viewer chain
+    _ComputePipeline pipeline_cull_splats = _ComputePipeline(10);
+    _ComputePipeline pipeline_cull_prepare = _ComputePipeline(2);
+    // Bindings 6 (tiles_touched) and 8 (legacy radii, now unused) are
+    // absent from the survivor variant.
+    _ComputePipeline pipeline_projection_forward_survivors = _ComputePipeline(std::vector<int>{
+        0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29});
+    _ComputePipeline pipeline_projection_forward_quant_survivors = _ComputePipeline(std::vector<int>{
+        0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30});
+    _ComputePipeline pipeline_projection_forward_shn_f16_survivors = _ComputePipeline(vksplatWithout(
+        {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29},
+        2));
+    _ComputePipeline pipeline_projection_forward_shn_q16_survivors = _ComputePipeline(vksplatWithout(
+        {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30},
+        2));
+    _ComputePipeline pipeline_prepare_visible_chain = _ComputePipeline(4);
+    _ComputePipeline pipeline_copy_visible_indices = _ComputePipeline(3);
+    _ComputePipeline pipeline_prepare_stable_depth_sort = _ComputePipeline(6);
+    struct _CumsumIndirectComputePipeline {
+        _ComputePipeline block_scan = _ComputePipeline(4);
+        _ComputePipeline scan_block_sums = _ComputePipeline(4);
+        _ComputePipeline add_block_offsets = _ComputePipeline(4);
+    } pipeline_cumsum_indirect;
+    _ComputePipeline pipeline_prepare_tile_sort_visible = _ComputePipeline(3);
+    _ComputePipeline pipeline_wave_partition = _ComputePipeline(4);
+    _ComputePipeline pipeline_wave_partition_visible = _ComputePipeline(5);
+    // HiGS macro chain
+    _ComputePipeline pipeline_macro_coverage = _ComputePipeline(6);
+    _ComputePipeline pipeline_generate_macro_keys_wave = _ComputePipeline(9);
+    _ComputePipeline pipeline_compute_macro_ranges[2] = {
+        _ComputePipeline(4),
+        _ComputePipeline(4)};
+    _ComputePipeline pipeline_macro_batch_prepare = _ComputePipeline(2);
+    _ComputePipeline pipeline_radix_histogram_clear = _ComputePipeline(2);
+    _ComputePipelinePair pipeline_macro_raster = _ComputePipelinePair(8);
+    _ComputePipelinePair pipeline_macro_raster_fp32 = _ComputePipelinePair(8);
+    _ComputePipelinePair pipeline_macro_raster_overlays = _ComputePipelinePair(14);
+    _ComputePipelinePair pipeline_macro_raster_overlays_fp32 = _ComputePipelinePair(14);
+    _ComputePipelinePair pipeline_macro_compose = _ComputePipelinePair(13);
+    _ComputePipelinePair pipeline_macro_compose_overlays = _ComputePipelinePair(19);
+    // 3 bindings: sorted_keys, out_tile_ranges, GPU tile-instance count.
+    _ComputePipeline pipeline_compute_tile_ranges[2] = {
+        _ComputePipeline(3),
+        _ComputePipeline(3)};
+    _ComputePipeline pipeline_compute_tile_ranges_and_batch_counts[2] = {
+        _ComputePipeline(4),
+        _ComputePipeline(4)};
+    _ComputePipelinePair pipeline_rasterize_forward = _ComputePipelinePair(15);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_plain = _ComputePipelinePair(15);
+    _ComputePipelinePair pipeline_rasterize_stochastic = _ComputePipelinePair(17);
+    _ComputePipelinePair pipeline_rasterize_stochastic_plain = _ComputePipelinePair(17);
+    _ComputePipeline pipeline_stochastic_reuse = _ComputePipeline(6);
+    _ComputePipeline pipeline_stochastic_resolve = _ComputePipeline(6);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut_rad = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain_rad = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_light = _ComputePipelinePair(15);
+    _ComputePipelinePair pipeline_rasterize_forward_light_plain = _ComputePipelinePair(15);
+    _ComputePipeline pipeline_tile_batch_descriptors = _ComputePipeline(4);
+    _ComputePipelinePair pipeline_rasterize_forward_batches = _ComputePipelinePair(12);
+    _ComputePipelinePair pipeline_rasterize_forward_batches_plain = _ComputePipelinePair(7);
+    _ComputePipeline pipeline_compose_tile_batches = _ComputePipeline(17);
+    _ComputePipeline pipeline_compose_tile_batches_plain = _ComputePipeline(12);
+    _ComputePipelinePair pipeline_rasterize_outline = _ComputePipelinePair(21);
+    _ComputePipelinePair pipeline_rasterize_outline_gut = _ComputePipelinePair(27);
+    _ComputePipelinePair pipeline_rasterize_outline_gut_rad = _ComputePipelinePair(27);
+    _ComputePipelinePair pipeline_rasterize_outline_gut_plain_rad = _ComputePipelinePair(27);
+    _ComputePipelinePair pipeline_rasterize_outline_plain = _ComputePipelinePair(21);
+    _ComputePipelinePair pipeline_rasterize_outline_gut_plain = _ComputePipelinePair(27);
+    _ComputePipeline pipeline_outline_resolve = _ComputePipeline(4);
+    _ComputePipeline pipeline_outline_seeds = _ComputePipeline(3);
+    _ComputePipeline pipeline_outline_horizontal = _ComputePipeline(2);
+    _ComputePipeline pipeline_outline_background_init = _ComputePipeline(2);
+    _ComputePipeline pipeline_outline_background_union = _ComputePipeline(2);
+    _ComputePipeline pipeline_outline_mask = _ComputePipeline(13);
+    _ComputePipeline pipeline_outline_coverage = _ComputePipeline(2);
+    _ComputePipeline pipeline_outline_tiles = _ComputePipeline(5);
+    _ComputePipeline pipeline_expected_depth_finalize = _ComputePipeline(2);
+    struct _CumsumComputePipeline {
+        _ComputePipeline single_pass = _ComputePipeline(2);
+        _ComputePipeline block_scan = _ComputePipeline(3);
+        _ComputePipeline scan_block_sums = _ComputePipeline(3);
+        _ComputePipeline add_block_offsets = _ComputePipeline(3);
+    } pipeline_cumsum;
+    struct _RadixSortIndirectComputePipeline {
+        _ComputePipeline upsweep = _ComputePipeline(std::vector<int>{0, 1, 2, 3});
+        _ComputePipeline spine = _ComputePipeline(std::vector<int>{0, 1, 2});
+        _ComputePipeline downsweep = _ComputePipeline(std::vector<int>{0, 1, 2, 3, 4, 5, 6});
+    } pipeline_sorting_indirect_1, pipeline_sorting_indirect_2;
+};
+
+class VulkanGSRenderer : public VulkanGSRendererBase, protected VulkanGSRendererBase::Builtins {
     friend struct lfs::vis::UserShaderTestAccess;
     friend struct lfs::vis::HiGSExportTestAccess;
 
@@ -263,6 +400,16 @@ public:
 
     VulkanGSRenderer();
     ~VulkanGSRenderer() noexcept;
+
+    [[nodiscard]] static std::vector<std::byte> snapshotPipelineCache(VkDevice device, VkPipelineCache cache);
+    // The caller owns the returned cache. The device-only form assumes native
+    // SUBGROUP_SIZE and a shader list filtered for enabled device features.
+    [[nodiscard]] static VkPipelineCache prewarmPipelineCache(
+        VkDevice device, const std::map<std::string, std::string>& spirv_paths,
+        const std::stop_token& stop);
+    [[nodiscard]] static VkPipelineCache prewarmPipelineCache(
+        VkDevice device, const std::map<std::string, std::string>& spirv_paths,
+        const std::stop_token& stop, VkPhysicalDevice physical_device, std::span<const std::byte> seed);
 
     void initializeExternal(const std::map<std::string, std::string>& spirv_paths,
                             VkInstance external_instance,
@@ -476,6 +623,11 @@ public:
                                    VulkanGSPipelineBuffers& buffers);
 
 protected:
+    static void buildPipelines(const ComputeBuildContext& context,
+                               std::span<const VulkanGSRendererBase::Builtins::Job> jobs,
+                               VkPipelineCache destination, std::span<const std::byte> seed,
+                               const std::stop_token& stop, std::vector<_ComputePipeline*>* registry);
+
     // Projection ORs individual bytes into zeroed words. Raster-only overlay
     // refreshes retain these flags and must not clear them.
     _VulkanBuffer& prepareOverlayFlags(VulkanGSPipelineBuffers& buffers,
@@ -519,131 +671,15 @@ protected:
     _ComputePipeline& forwardProjectionProgram(const VulkanGSPipelineBuffers& buffers, bool gut);
     _ComputePipeline& survivorProjectionProgram(const VulkanGSPipelineBuffers& buffers);
 
-    // Binding 8 is unused (legacy write-only radii buffer deleted). Shader
-    // binding numbers stay stable so tagged lists keep placeholder slot 8.
-    _ComputePipeline pipeline_projection_forward = _ComputePipeline(vksplatSkipBinding(25, 8));
-    _ComputePipeline pipeline_projection_forward_3dgut = _ComputePipeline(vksplatSkipBinding(25, 8));
-    // Canonical quantized LOD pool variants: same binding sets plus the
-    // per-page dequant frames precede the deleted-mask binding.
-    _ComputePipeline pipeline_projection_forward_quant = _ComputePipeline(vksplatSkipBindings(26, {8}));
-    _ComputePipeline pipeline_projection_forward_quant_3dgut = _ComputePipeline(vksplatSkipBindings(26, {8}));
-    // IEEE f16 SH rest (standalone PLY/SOG): fp32's 24 bindings minus shN (BDA)
-    // and radii (8).
-    _ComputePipeline pipeline_projection_forward_shn_f16 = _ComputePipeline(vksplatSkipBindings(25, {2, 8}));
-    _ComputePipeline pipeline_projection_forward_shn_f16_3dgut = _ComputePipeline(vksplatSkipBindings(25, {2, 8}));
-    // Pad-dropped q16 SH rest: 25 bindings minus shN (BDA) and radii (8).
-    _ComputePipeline pipeline_projection_forward_shn_q16 = _ComputePipeline(vksplatSkipBindings(26, {2, 8}));
-    _ComputePipeline pipeline_projection_forward_shn_q16_3dgut = _ComputePipeline(vksplatSkipBindings(26, {2, 8}));
-    _ComputePipeline pipeline_selection_mask = _ComputePipeline(12);
-    _ComputePipeline pipeline_selection_polygon_rasterize = _ComputePipeline(2);
-    _ComputePipeline pipeline_generate_keys_wave = _ComputePipeline(8);
-    _ComputePipeline pipeline_apply_depth_ordering = _ComputePipeline(4);
-    _ComputePipeline pipeline_visible_flags = _ComputePipeline(3);
-    _ComputePipeline pipeline_prepare_visible_sort = _ComputePipeline(4);
-    _ComputePipeline pipeline_prepare_tile_sort = _ComputePipeline(2);
-    _ComputePipeline pipeline_compact_visible_primitives = _ComputePipeline(5);
-    _ComputePipeline pipeline_lod_map_indices = _ComputePipeline(3);
-    _ComputePipeline pipeline_lod_select_threshold = _ComputePipeline(12);
-    _ComputePipeline pipeline_lod_compact_touch = _ComputePipeline(4);
-    // HiGS viewer chain
-    _ComputePipeline pipeline_cull_splats = _ComputePipeline(10);
-    _ComputePipeline pipeline_cull_prepare = _ComputePipeline(2);
-    // Bindings 6 (tiles_touched) and 8 (legacy radii, now unused) are
-    // absent from the survivor variant.
-    _ComputePipeline pipeline_projection_forward_survivors = _ComputePipeline(std::vector<int>{
-        0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29});
-    _ComputePipeline pipeline_projection_forward_quant_survivors = _ComputePipeline(std::vector<int>{
-        0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30});
-    _ComputePipeline pipeline_projection_forward_shn_f16_survivors = _ComputePipeline(vksplatWithout(
-        {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29},
-        2));
-    _ComputePipeline pipeline_projection_forward_shn_q16_survivors = _ComputePipeline(vksplatWithout(
-        {0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30},
-        2));
-    _ComputePipeline pipeline_prepare_visible_chain = _ComputePipeline(4);
-    _ComputePipeline pipeline_copy_visible_indices = _ComputePipeline(3);
-    _ComputePipeline pipeline_prepare_stable_depth_sort = _ComputePipeline(6);
-    struct _CumsumIndirectComputePipeline {
-        _ComputePipeline block_scan = _ComputePipeline(4);
-        _ComputePipeline scan_block_sums = _ComputePipeline(4);
-        _ComputePipeline add_block_offsets = _ComputePipeline(4);
-    } pipeline_cumsum_indirect;
-    _ComputePipeline pipeline_prepare_tile_sort_visible = _ComputePipeline(3);
-    _ComputePipeline pipeline_wave_partition = _ComputePipeline(4);
-    _ComputePipeline pipeline_wave_partition_visible = _ComputePipeline(5);
-    // HiGS macro chain
-    _ComputePipeline pipeline_macro_coverage = _ComputePipeline(6);
-    _ComputePipeline pipeline_generate_macro_keys_wave = _ComputePipeline(9);
-    _ComputePipeline pipeline_compute_macro_ranges[2] = {
-        _ComputePipeline(4),
-        _ComputePipeline(4)};
-    _ComputePipeline pipeline_macro_batch_prepare = _ComputePipeline(2);
-    _ComputePipeline pipeline_radix_histogram_clear = _ComputePipeline(2);
-    _ComputePipelinePair pipeline_macro_raster = _ComputePipelinePair(8);
-    _ComputePipelinePair pipeline_macro_raster_fp32 = _ComputePipelinePair(8);
-    _ComputePipelinePair pipeline_macro_raster_overlays = _ComputePipelinePair(14);
-    _ComputePipelinePair pipeline_macro_raster_overlays_fp32 = _ComputePipelinePair(14);
-    _ComputePipelinePair pipeline_macro_compose = _ComputePipelinePair(13);
-    _ComputePipelinePair pipeline_macro_compose_overlays = _ComputePipelinePair(19);
     bool supports_float16_storage_ = false;
     bool supports_conditional_rendering_ = false;
     PFN_vkCmdBeginConditionalRenderingEXT vk_cmd_begin_conditional_rendering_ = nullptr;
     PFN_vkCmdEndConditionalRenderingEXT vk_cmd_end_conditional_rendering_ = nullptr;
-    // 3 bindings: sorted_keys, out_tile_ranges, GPU tile-instance count.
-    _ComputePipeline pipeline_compute_tile_ranges[2] = {
-        _ComputePipeline(3),
-        _ComputePipeline(3)};
-    _ComputePipeline pipeline_compute_tile_ranges_and_batch_counts[2] = {
-        _ComputePipeline(4),
-        _ComputePipeline(4)};
-    _ComputePipelinePair pipeline_rasterize_forward = _ComputePipelinePair(15);
-    _ComputePipelinePair pipeline_rasterize_forward_3dgut = _ComputePipelinePair(24);
-    _ComputePipelinePair pipeline_rasterize_forward_plain = _ComputePipelinePair(15);
-    _ComputePipelinePair pipeline_rasterize_stochastic = _ComputePipelinePair(17);
-    _ComputePipelinePair pipeline_rasterize_stochastic_plain = _ComputePipelinePair(17);
     _VulkanBuffer stochastic_noise_;
-    _ComputePipeline pipeline_stochastic_reuse = _ComputePipeline(6);
-    _ComputePipeline pipeline_stochastic_resolve = _ComputePipeline(6);
-    _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain = _ComputePipelinePair(24);
-    _ComputePipelinePair pipeline_rasterize_forward_3dgut_rad = _ComputePipelinePair(24);
-    _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain_rad = _ComputePipelinePair(24);
-    _ComputePipelinePair pipeline_rasterize_forward_light = _ComputePipelinePair(15);
-    _ComputePipelinePair pipeline_rasterize_forward_light_plain = _ComputePipelinePair(15);
-    _ComputePipeline pipeline_tile_batch_descriptors = _ComputePipeline(4);
-    _ComputePipelinePair pipeline_rasterize_forward_batches = _ComputePipelinePair(12);
-    _ComputePipelinePair pipeline_rasterize_forward_batches_plain = _ComputePipelinePair(7);
-    _ComputePipeline pipeline_compose_tile_batches = _ComputePipeline(17);
-    _ComputePipeline pipeline_compose_tile_batches_plain = _ComputePipeline(12);
-    _ComputePipelinePair pipeline_rasterize_outline = _ComputePipelinePair(21);
-    _ComputePipelinePair pipeline_rasterize_outline_gut = _ComputePipelinePair(27);
-    _ComputePipelinePair pipeline_rasterize_outline_gut_rad = _ComputePipelinePair(27);
-    _ComputePipelinePair pipeline_rasterize_outline_gut_plain_rad = _ComputePipelinePair(27);
-    _ComputePipelinePair pipeline_rasterize_outline_plain = _ComputePipelinePair(21);
-    _ComputePipelinePair pipeline_rasterize_outline_gut_plain = _ComputePipelinePair(27);
-    _ComputePipeline pipeline_outline_resolve = _ComputePipeline(4);
-    _ComputePipeline pipeline_outline_seeds = _ComputePipeline(3);
-    _ComputePipeline pipeline_outline_horizontal = _ComputePipeline(2);
-    _ComputePipeline pipeline_outline_background_init = _ComputePipeline(2);
-    _ComputePipeline pipeline_outline_background_union = _ComputePipeline(2);
-    _ComputePipeline pipeline_outline_mask = _ComputePipeline(13);
-    _ComputePipeline pipeline_outline_coverage = _ComputePipeline(2);
     void executeOutlineCoverage(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, float threshold);
     void executeOutlineResolve(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers, const VulkanGSOutlineStyle& style);
-    _ComputePipeline pipeline_outline_tiles = _ComputePipeline(5);
     void executeOutlineTiles(const VulkanGSRendererUniforms& uniforms, VulkanGSPipelineBuffers& buffers);
-    _ComputePipeline pipeline_expected_depth_finalize = _ComputePipeline(2);
     bool depth_capture_ = false;
-    struct _CumsumComputePipeline {
-        _ComputePipeline single_pass = _ComputePipeline(2);
-        _ComputePipeline block_scan = _ComputePipeline(3);
-        _ComputePipeline scan_block_sums = _ComputePipeline(3);
-        _ComputePipeline add_block_offsets = _ComputePipeline(3);
-    } pipeline_cumsum;
-    struct _RadixSortIndirectComputePipeline {
-        _ComputePipeline upsweep = _ComputePipeline(std::vector<int>{0, 1, 2, 3});
-        _ComputePipeline spine = _ComputePipeline(std::vector<int>{0, 1, 2});
-        _ComputePipeline downsweep = _ComputePipeline(std::vector<int>{0, 1, 2, 3, 4, 5, 6});
-    } pipeline_sorting_indirect_1, pipeline_sorting_indirect_2;
 
     bool invalidateReadbackBuffer(_VulkanBuffer& buffer, VkDeviceSize size);
 

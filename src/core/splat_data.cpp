@@ -19,6 +19,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "core/tensor_serialization_sink.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "nanoflann.hpp"
 
 #include <algorithm>
@@ -152,8 +153,7 @@ namespace {
             return result;
         }
 
-        const auto cpu_points =
-            (points.device() == lfs::core::Device::CPU ? points : points.cpu()).contiguous();
+        const auto cpu_points = points.as_device(lfs::core::Device::CPU).contiguous();
         const float* const data = cpu_points.ptr<float>();
 
         PointCloudAdaptor cloud(data, static_cast<int>(num_points));
@@ -190,7 +190,7 @@ namespace {
             result_data[i] = (valid_neighbors > 0) ? (sum_dist / valid_neighbors) : 0.01f;
         }
 
-        return points.device() == lfs::core::Device::CPU ? result : result.to(points.device());
+        return result.as_device(points.device());
     }
 
     // Allocate a 1D swizzled-layout shN tensor sized for `n` primitives with `capacity`
@@ -2144,8 +2144,25 @@ namespace lfs::core {
             return 0;
         }
 
-        const auto keep_mask = _deleted.logical_not();
-        const size_t new_size = keep_mask.count_nonzero();
+        const auto keep_mask = _deleted.logical_not().as_device(_means.device()).contiguous();
+        const Device target_dev = _means.device();
+
+        // Single CUB flagged-index pass computes both the surviving row count and the
+        // Int32 gather indices without a separate count_nonzero() + Thrust nonzero() + cast.
+        Tensor kept_indices_buf = Tensor::empty({old_size}, target_dev, DataType::Int32);
+        Tensor kept_count_buf = Tensor::empty({1}, target_dev, DataType::Int32);
+        flagged_indices_async(keep_mask, kept_indices_buf, kept_count_buf);
+        int32_t new_size_i32 = 0;
+        if (target_dev == Device::CUDA) {
+            const cudaStream_t stream = kept_count_buf.stream();
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                &new_size_i32, kept_count_buf.ptr<int32_t>(), sizeof(int32_t),
+                cudaMemcpyDeviceToHost, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            new_size_i32 = *kept_count_buf.ptr<int32_t>();
+        }
+        const size_t new_size = new_size_i32 > 0 ? static_cast<size_t>(new_size_i32) : 0;
 
         // Nothing to delete
         if (new_size == old_size) {
@@ -2161,13 +2178,7 @@ namespace lfs::core {
 
         LOG_DEBUG("apply_deleted: filtering {} -> {} gaussians", old_size, new_size);
 
-        // Int32 indices of kept primitives, computed once and reused for the param
-        // gathers and the shN block-aware gather. nonzero() returns [num_kept, 1].
-        Tensor kept_indices = keep_mask.nonzero();
-        const auto kept_numel = static_cast<int>(kept_indices.numel());
-        if (kept_indices.ndim() > 1)
-            kept_indices = kept_indices.reshape({kept_numel});
-        kept_indices = kept_indices.to(DataType::Int32);
+        Tensor kept_indices = kept_indices_buf.slice(0, 0, new_size).contiguous();
         const auto kept_indices_host = _frozen_ranges.empty() && !has_temporal_motion()
                                            ? std::vector<int>{}
                                            : kept_indices.to_vector_int();
@@ -2207,21 +2218,24 @@ namespace lfs::core {
             // Gather params and shN into pooled tensors first. Homing is the first
             // overwrite of exportable regions; a throw during gather restores by
             // handles alone.
-            const auto gather_rows = [&](const Tensor& src) {
-                return src.index_select(0, kept_indices).contiguous();
-            };
-            Tensor gathered_means = gather_rows(_means);
-            Tensor gathered_sh0 = gather_rows(_sh0);
-            Tensor gathered_scaling = gather_rows(_scaling);
-            Tensor gathered_rotation = gather_rows(_rotation);
-            Tensor gathered_opacity = gather_rows(_opacity);
-            Tensor gathered_opacity_linear;
-            if (has_linear_opacity()) {
-                Tensor linear_src = _opacity_linear.device() == kept_indices.device()
-                                        ? _opacity_linear
-                                        : _opacity_linear.to(kept_indices.device());
-                gathered_opacity_linear = gather_rows(linear_src);
+            std::vector<Tensor> compact_inputs;
+            compact_inputs.reserve(6);
+            compact_inputs.push_back(_means);
+            compact_inputs.push_back(_sh0);
+            compact_inputs.push_back(_scaling);
+            compact_inputs.push_back(_rotation);
+            compact_inputs.push_back(_opacity);
+            const bool include_linear = has_linear_opacity();
+            if (include_linear) {
+                compact_inputs.push_back(_opacity_linear.as_device(target_dev));
             }
+            auto compacted = compact_rows_multi_by_mask(compact_inputs, keep_mask);
+            Tensor gathered_means = std::move(compacted[0]);
+            Tensor gathered_sh0 = std::move(compacted[1]);
+            Tensor gathered_scaling = std::move(compacted[2]);
+            Tensor gathered_rotation = std::move(compacted[3]);
+            Tensor gathered_opacity = std::move(compacted[4]);
+            Tensor gathered_opacity_linear = include_linear ? std::move(compacted[5]) : Tensor{};
 
             if (gathered_means.size(0) != new_size || gathered_sh0.size(0) != new_size ||
                 gathered_scaling.size(0) != new_size || gathered_rotation.size(0) != new_size ||
@@ -2236,11 +2250,8 @@ namespace lfs::core {
             const auto layout_rest = static_cast<uint32_t>(max_sh_coeffs_rest());
             if (_shN.is_valid() && _shN.numel() > 0 && layout_rest > 0) {
                 if (_shN.dtype() != DataType::Float32 || shN_value_quantized() || shN_ieee_f16()) {
-                    Tensor canon = shN_canonical();
-                    if (canon.device() != _means.device()) {
-                        canon = canon.to(_means.device());
-                    }
-                    Tensor kept_canon = canon.index_select(0, kept_indices).contiguous();
+                    Tensor canon = shN_canonical().as_device(_means.device());
+                    Tensor kept_canon = compact_rows_by_mask(canon, keep_mask);
                     gathered_shN = allocate_swizzled_shN(new_size, new_size, layout_rest);
                     reorder_canonical_into_swizzled(kept_canon, gathered_shN, new_size,
                                                     layout_rest, layout_rest);
@@ -2657,10 +2668,7 @@ namespace lfs::core {
         Tensor loaded_deleted;
         size_t loaded_deleted_count = 0;
         if (has_deleted) {
-            Tensor deleted_host = deleted.device() == Device::CPU ? deleted : deleted.cpu();
-            if (!deleted_host.is_contiguous()) {
-                deleted_host = deleted_host.contiguous();
-            }
+            Tensor deleted_host = deleted.as_device(Device::CPU).contiguous();
             if (deleted_host.numel() > 0) {
                 const auto* const bytes =
                     static_cast<const unsigned char*>(deleted_host.data_ptr());
@@ -2931,10 +2939,10 @@ namespace lfs::core {
                     static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)),
                     static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)));
             if (deleted.is_valid()) {
-                auto deleted_bool = std::move(deleted).to(DataType::Bool);
+                auto deleted_bool = deleted.as_dtype(DataType::Bool);
                 result->_deleted_count.store(
                     deleted_bool.count_nonzero(), std::memory_order_relaxed);
-                result->_deleted = std::move(deleted_bool).cuda();
+                result->_deleted = deleted_bool.as_device(Device::CUDA);
             }
             if (densification.is_valid() && densification.numel() > 0)
                 result->_densification_info = std::move(densification).cuda();

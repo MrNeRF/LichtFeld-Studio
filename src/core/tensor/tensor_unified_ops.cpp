@@ -509,12 +509,14 @@ namespace lfs::core {
                                                            result.stream()),
                                            "constant Float16 CUDA memset");
                     } else {
-                        // Create Float16 values on CPU, then copy to GPU
-                        std::vector<__half> temp(result.numel(), __float2half(value));
-                        LFS_CUDA_CHECK_MSG(
-                            cudaMemcpy(result.data_, temp.data(), result.bytes(),
-                                       cudaMemcpyHostToDevice),
-                            "constant Float16 CUDA copy");
+                        tensor_ops::launch_load_op(
+                            result.data_,
+                            result.shape_.dims().data(),
+                            result.shape_.rank(),
+                            LoadOp::Const,
+                            &value,
+                            result.dtype_,
+                            result.stream());
                     }
                 } else if (result.dtype_ == DataType::Bool) {
                     unsigned char fill_val = (value != 0.0f) ? 1 : 0;
@@ -527,11 +529,14 @@ namespace lfs::core {
                                                            result.stream()),
                                            "constant Int32 CUDA memset");
                     } else {
-                        std::vector<int> temp(result.numel(), static_cast<int>(value));
-                        LFS_CUDA_CHECK_MSG(
-                            cudaMemcpy(result.data_, temp.data(), result.bytes(),
-                                       cudaMemcpyHostToDevice),
-                            "constant Int32 CUDA copy");
+                        tensor_ops::launch_load_op(
+                            result.data_,
+                            result.shape_.dims().data(),
+                            result.shape_.rank(),
+                            LoadOp::Const,
+                            &value,
+                            result.dtype_,
+                            result.stream());
                     }
                 } else if (result.dtype_ == DataType::UInt32) {
                     if (value == 0.0f) {
@@ -539,11 +544,14 @@ namespace lfs::core {
                                                            result.stream()),
                                            "constant UInt32 CUDA memset");
                     } else {
-                        std::vector<uint32_t> temp(result.numel(), static_cast<uint32_t>(std::max(value, 0.0f)));
-                        LFS_CUDA_CHECK_MSG(
-                            cudaMemcpy(result.data_, temp.data(), result.bytes(),
-                                       cudaMemcpyHostToDevice),
-                            "constant UInt32 CUDA copy");
+                        tensor_ops::launch_load_op(
+                            result.data_,
+                            result.shape_.dims().data(),
+                            result.shape_.rank(),
+                            LoadOp::Const,
+                            &value,
+                            result.dtype_,
+                            result.stream());
                     }
                 } else if (result.dtype_ == DataType::Int64) {
                     if (value == 0.0f) {
@@ -551,11 +559,14 @@ namespace lfs::core {
                                                            result.stream()),
                                            "constant Int64 CUDA memset");
                     } else {
-                        std::vector<int64_t> temp(result.numel(), static_cast<int64_t>(value));
-                        LFS_CUDA_CHECK_MSG(
-                            cudaMemcpy(result.data_, temp.data(), result.bytes(),
-                                       cudaMemcpyHostToDevice),
-                            "constant Int64 CUDA copy");
+                        tensor_ops::launch_load_op(
+                            result.data_,
+                            result.shape_.dims().data(),
+                            result.shape_.rank(),
+                            LoadOp::Const,
+                            &value,
+                            result.dtype_,
+                            result.stream());
                     }
                 } else if (result.dtype_ == DataType::UInt8) {
                     const uint8_t fill_val = static_cast<uint8_t>(std::clamp(value, 0.0f, 255.0f));
@@ -2109,7 +2120,7 @@ namespace lfs::core {
 
         DataType out_dtype = promote_types(b.dtype(), c.dtype());
 
-        if (device_ == Device::CUDA && out_dtype == DataType::Float32) {
+        if (device_ == Device::CUDA) {
             // The kernel indexes each operand's own broadcast shape, so scalar, row and column
             // operands stay compact instead of being expanded to the result shape.
             Tensor condition = contiguous();
@@ -2117,23 +2128,49 @@ namespace lfs::core {
             Tensor y = (c.dtype() == out_dtype ? c : c.to(out_dtype)).contiguous();
             pin_operands({&condition, &x, &y});
             auto result = Tensor::empty(shape_abc, device_, out_dtype);
-            prepare_inputs_for_stream({&condition, &x, &y}, result.stream());
-            tensor_ops::launch_where(
-                condition.ptr<unsigned char>(),
-                x.ptr<float>(),
-                y.ptr<float>(),
-                result.ptr<float>(),
-                condition.shape().dims().data(),
-                x.shape().dims().data(),
-                y.shape().dims().data(),
-                result.shape().dims().data(),
-                condition.shape().rank(),
-                x.shape().rank(),
-                y.shape().rank(),
-                result.shape().rank(),
-                result.numel(),
-                result.stream());
-            return result;
+            if (result.numel() == 0) {
+                return result;
+            }
+            const cudaStream_t execution_stream =
+                prepare_inputs_for_stream({&condition, &x, &y}, result.stream());
+            const auto dispatch_where = [&]<typename T>() {
+                tensor_ops::launch_where(
+                    condition.ptr<unsigned char>(),
+                    x.ptr<T>(),
+                    y.ptr<T>(),
+                    result.ptr<T>(),
+                    condition.shape().dims().data(),
+                    x.shape().dims().data(),
+                    y.shape().dims().data(),
+                    result.shape().dims().data(),
+                    condition.shape().rank(),
+                    x.shape().rank(),
+                    y.shape().rank(),
+                    result.shape().rank(),
+                    result.numel(),
+                    execution_stream);
+            };
+            switch (out_dtype) {
+            case DataType::Float32:
+                dispatch_where.template operator()<float>();
+                return result;
+            case DataType::Float16:
+                dispatch_where.template operator()<__half>();
+                return result;
+            case DataType::Int32:
+                dispatch_where.template operator()<int32_t>();
+                return result;
+            case DataType::UInt32:
+                dispatch_where.template operator()<uint32_t>();
+                return result;
+            case DataType::Int64:
+                dispatch_where.template operator()<int64_t>();
+                return result;
+            case DataType::UInt8:
+            case DataType::Bool:
+                dispatch_where.template operator()<uint8_t>();
+                return result;
+            }
         }
 
         // The host selection reads dense arrays with the full result shape.
@@ -2430,6 +2467,9 @@ namespace lfs::core {
         // FIXED: Move assignment operator now properly transfers capacity_ and logical_size_
         if (resolved_dim == 0 &&
             tensors[0].data_owner_ &&
+            !tensors[0].is_view_ &&
+            tensors[0].is_contiguous_ &&
+            tensors[0].storage_offset_ == 0 &&
             tensors[0].capacity() > 0 &&
             tensors[0].capacity() >= total_size_along_dim) {
 
@@ -2440,7 +2480,10 @@ namespace lfs::core {
             const size_t first_size = (tensors[0].capacity() > 0 && tensors[0].logical_size() > 0)
                                           ? tensors[0].logical_size()
                                           : first_shape[0];
-            const size_t row_size = tensors[0].numel() / first_shape[0]; // elements per "row" based on CURRENT shape
+            size_t row_size = 1;
+            for (size_t d = 1; d < first_shape.rank(); ++d) {
+                row_size *= first_shape[d];
+            }
             const size_t element_size = dtype_size(first_dtype);
 
             LOG_DEBUG("Tensor::cat() IN-PLACE: growing tensor #{} from {} to {} rows (capacity {})",
@@ -2482,6 +2525,9 @@ namespace lfs::core {
 
                 for (size_t i = 1; i < tensors.size(); ++i) {
                     const size_t bytes = tensors[i].bytes();
+                    if (bytes == 0) {
+                        continue;
+                    }
                     const size_t tensor_rows = tensors[i].shape()[0];
                     const void* src_ptr = tensors[i].data_ptr();
                     LOG_DEBUG("  Copying tensor[{}]: shape_[0]={}, numel={}, {} bytes from src={} at offset {}",
@@ -2507,6 +2553,9 @@ namespace lfs::core {
                 size_t offset = first_size * row_size * element_size;
                 for (size_t i = 1; i < tensors.size(); ++i) {
                     const size_t bytes = tensors[i].bytes();
+                    if (bytes == 0) {
+                        continue;
+                    }
                     std::memcpy(
                         static_cast<char*>(result.data_) + offset,
                         tensors[i].data_ptr(),
@@ -2721,15 +2770,25 @@ namespace lfs::core {
         for (size_t i = 0; i < tensors.size(); ++i) {
             const int si = static_cast<int>(i);
             if (dim == 0 && first_device == Device::CUDA) {
-                // dim=0: output slices are contiguous, use direct memcpy
+                // dim=0: output slices are contiguous, use direct stream-ordered async copy
+                Tensor src_materialized;
+                const Tensor& src = tensors[i].contiguous_read(src_materialized);
                 void* dst = static_cast<char*>(result.data_ptr()) + i * bytes_per_tensor;
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemcpy(dst, tensors[i].data_ptr(), bytes_per_tensor,
-                               cudaMemcpyDeviceToDevice),
-                    "stack CUDA copy");
+                if (bytes_per_tensor > 0) {
+                    const cudaStream_t copy_stream =
+                        prepare_inputs_for_stream({&src}, result.stream());
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemcpyAsync(dst, src.data_ptr(), bytes_per_tensor,
+                                        cudaMemcpyDeviceToDevice, copy_stream),
+                        "stack CUDA copy");
+                }
             } else if (dim == 0) {
+                Tensor src_materialized;
+                const Tensor& src = tensors[i].contiguous_read(src_materialized);
                 void* dst = static_cast<char*>(result.data_ptr()) + i * bytes_per_tensor;
-                std::memcpy(dst, tensors[i].data_ptr(), bytes_per_tensor);
+                if (bytes_per_tensor > 0) {
+                    std::memcpy(dst, src.data_ptr(), bytes_per_tensor);
+                }
             } else {
                 // dim>0: use strided scatter via slice (single kernel launch per tensor)
                 auto dst_slice = result.slice(dim, si, si + 1);
@@ -2788,9 +2847,11 @@ namespace lfs::core {
                 tensor_ops::launch_clamp_fused_half(ptr<__half>(), result.ptr<__half>(),
                                                     min_val, max_val, numel(), result.stream());
             } else if (dtype_ == DataType::Int32) {
-                // Fallback: copy then clamp for int
+                const cudaStream_t execution_stream =
+                    prepare_inputs_for_stream({this}, result.stream());
                 LFS_CUDA_CHECK_MSG(
-                    cudaMemcpy(result.data_, data_ptr(), bytes(), cudaMemcpyDeviceToDevice),
+                    cudaMemcpyAsync(result.data_, data_ptr(), bytes(),
+                                    cudaMemcpyDeviceToDevice, execution_stream),
                     "Int32 clamp CUDA copy");
                 const int min_int = min_val == -std::numeric_limits<float>::infinity()
                                         ? std::numeric_limits<int>::lowest()
@@ -2800,7 +2861,7 @@ namespace lfs::core {
                                         : static_cast<int>(max_val);
                 tensor_ops::launch_clamp_scalar_int(result.ptr<int>(),
                                                     min_int, max_int,
-                                                    numel(), result.stream());
+                                                    numel(), execution_stream);
             }
         } else {
             // CPU: simple loop

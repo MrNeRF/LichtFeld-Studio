@@ -8,6 +8,7 @@
 #include "core/logger.hpp"
 #include "core/native_lens.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "io/atomic_output.hpp"
 
 #include <cuda_runtime.h>
@@ -179,9 +180,7 @@ namespace lfs::training {
         if (!means_in.is_valid() || means_in.ndim() != 2 || means_in.shape()[0] == 0) {
             return anchors;
         }
-        const auto means = means_in.device() == lfs::core::Device::CUDA
-                               ? means_in
-                               : means_in.to(lfs::core::Device::CUDA);
+        const auto means = means_in.as_device(lfs::core::Device::CUDA);
         const auto num_points = static_cast<std::size_t>(means.shape()[0]);
 
         // Robust world-space bounds of the anchor cloud: sparse reconstructions
@@ -193,35 +192,15 @@ namespace lfs::training {
                             std::numeric_limits<float>::infinity(),
                             std::numeric_limits<float>::infinity()};
         {
-            const std::size_t bbox_stride = std::max<std::size_t>(1, num_points / 100000);
-            const auto means_cpu = means.cpu().contiguous();
-            const float* mp = means_cpu.ptr<float>();
-            std::array<std::vector<float>, 3> axis_vals;
-            for (auto& v : axis_vals) {
-                v.reserve(num_points / bbox_stride + 1);
-            }
-            for (std::size_t i = 0; i < num_points; i += bbox_stride) {
+            const auto bounds = lfs::core::compute_sampled_xyz_bounds(means, 100000, 0.02f, 0.98f);
+            if (bounds.valid && bounds.valid_count >= 100) {
                 for (int k = 0; k < 3; ++k) {
-                    const float val = mp[i * 3 + k];
-                    if (std::isfinite(val)) {
-                        axis_vals[k].push_back(val);
-                    }
+                    const float lo = bounds.q_low[k];
+                    const float hi = bounds.q_high[k];
+                    const float margin = 0.5f * std::max(hi - lo, 1e-3f);
+                    aabb_lo[k] = lo - margin;
+                    aabb_hi[k] = hi + margin;
                 }
-            }
-            for (int k = 0; k < 3; ++k) {
-                auto& v = axis_vals[k];
-                if (v.size() < 100) {
-                    continue;
-                }
-                const std::size_t lo_idx = v.size() / 50;
-                const std::size_t hi_idx = v.size() - 1 - v.size() / 50;
-                std::nth_element(v.begin(), v.begin() + lo_idx, v.end());
-                const float lo = v[lo_idx];
-                std::nth_element(v.begin(), v.begin() + hi_idx, v.end());
-                const float hi = v[hi_idx];
-                const float margin = 0.5f * std::max(hi - lo, 1e-3f);
-                aabb_lo[k] = lo - margin;
-                aabb_hi[k] = hi + margin;
             }
         }
 

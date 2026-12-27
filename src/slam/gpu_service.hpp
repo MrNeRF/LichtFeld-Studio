@@ -57,6 +57,7 @@ namespace lfs::slam {
         float cy = 0.0f;
         bool compute_normal = true;
         bool allow_download = true;
+        bool high_priority = false;
         std::stop_token stop;
         std::function<void(std::string)> report_status;
     };

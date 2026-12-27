@@ -169,6 +169,66 @@ namespace lfs::core {
             return result;
         }
 
+        bool has_unknown_external_producer(const bool has_data_owner,
+                                           const cudaStream_t home_stream,
+                                           const StorageMeta* const meta) {
+            if (home_stream != nullptr) {
+                return false;
+            }
+            if (!has_data_owner) {
+                return true;
+            }
+            return meta != nullptr && static_cast<bool>(meta->external_owner) &&
+                   meta->external_kind != "nn.arena";
+        }
+
+        void record_storage_write_stream(StorageMeta* const meta, const cudaStream_t write_stream) {
+            if (!meta) {
+                return;
+            }
+            const cudaStream_t effective =
+                (write_stream != nullptr && is_stream_retired(write_stream)) ? nullptr : write_stream;
+            std::lock_guard lock(meta->lazy_snapshot_mutex);
+            auto& ws = meta->alias_write_streams;
+            std::erase_if(ws, [](const cudaStream_t s) { return s != nullptr && is_stream_retired(s); });
+            if (std::ranges::find(ws, effective) == ws.end()) {
+                ws.push_back(effective);
+            }
+            meta->has_alias_write_streams.store(!ws.empty(), std::memory_order_release);
+        }
+
+        cudaStream_t resolve_cuda_readback_stream(const cudaStream_t home_stream,
+                                                  const bool has_data_owner,
+                                                  StorageMeta* const meta) {
+            if (has_unknown_external_producer(has_data_owner, home_stream, meta)) {
+                LFS_CUDA_CHECK(cudaDeviceSynchronize());
+                return nullptr;
+            }
+            if (meta && meta->has_alias_write_streams.load(std::memory_order_acquire)) {
+                std::vector<cudaStream_t> active_streams;
+                {
+                    std::lock_guard lock(meta->lazy_snapshot_mutex);
+                    auto& ws = meta->alias_write_streams;
+                    std::erase_if(ws, [](const cudaStream_t s) {
+                        return s != nullptr && is_stream_retired(s);
+                    });
+                    active_streams = ws;
+                    meta->has_alias_write_streams.store(!ws.empty(), std::memory_order_release);
+                }
+                const bool valid_home = (home_stream != nullptr && !is_stream_retired(home_stream));
+                for (const cudaStream_t s : active_streams) {
+                    if (s == home_stream || (s != nullptr && is_stream_retired(s)))
+                        continue;
+                    if (valid_home) {
+                        waitForCUDAStream(home_stream, s);
+                    } else if (s != nullptr) {
+                        LFS_CUDA_CHECK(cudaStreamSynchronize(s));
+                    }
+                }
+            }
+            return home_stream;
+        }
+
     } // namespace
 
     namespace tensor_contract {
@@ -901,7 +961,17 @@ namespace lfs::core {
                 }
             }
         }
+        const cudaStream_t old_stream = state_->stream;
+        const bool stream_changed = (old_stream != stream);
         state_->stream = stream;
+        if (device_ == Device::CUDA && storage_meta_ &&
+            (stream_changed || is_view_ ||
+             storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+            if (stream_changed) {
+                record_storage_write_stream(storage_meta_.get(), old_stream);
+            }
+            record_storage_write_stream(storage_meta_.get(), stream);
+        }
     }
 
     void Tensor::record_stream(cudaStream_t stream) const {
@@ -942,6 +1012,28 @@ namespace lfs::core {
             return;
         }
         const cudaStream_t home = stream();
+        if (has_unknown_external_producer(static_cast<bool>(data_owner_), home, storage_meta_.get())) {
+            LFS_CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        if (storage_meta_ &&
+            storage_meta_->has_alias_write_streams.load(std::memory_order_acquire)) {
+            std::vector<cudaStream_t> active_streams;
+            {
+                std::lock_guard lock(storage_meta_->lazy_snapshot_mutex);
+                auto& ws = storage_meta_->alias_write_streams;
+                std::erase_if(ws, [](const cudaStream_t s) {
+                    return s != nullptr && is_stream_retired(s);
+                });
+                active_streams = ws;
+                storage_meta_->has_alias_write_streams.store(!ws.empty(), std::memory_order_release);
+            }
+            for (const cudaStream_t s : active_streams) {
+                if (s == execution_stream || (s != nullptr && is_stream_retired(s)))
+                    continue;
+                if (!bridgeStreams(s, execution_stream))
+                    throw std::runtime_error("CUDA tensor stream synchronization failed");
+            }
+        }
         if (execution_stream == home) {
             return;
         }
@@ -1789,38 +1881,8 @@ namespace lfs::core {
                 return result;
 
             if (device_ == Device::CUDA) {
-                // Can't use launch_convert_type - need custom != 0 logic
-                auto result_cpu = empty(shape_, Device::CPU, DataType::Bool);
-                std::vector<float> temp(numel());
-                float* const download_dst = temp.data();
-                const float* const download_src = ptr<float>();
-                const size_t download_bytes = bytes();
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(download_dst, download_src, download_bytes,
-                                   cudaMemcpyDeviceToHost, stream()),
-                    reinterpret_cast<uintptr_t>(download_dst),
-                    reinterpret_cast<uintptr_t>(download_src),
-                    download_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    download_dst, download_src, dtype_name(dtype));
-
-                unsigned char* dst_cpu = result_cpu.ptr<unsigned char>();
-                for (size_t i = 0; i < numel(); ++i) {
-                    dst_cpu[i] = (temp[i] != 0.0f) ? 1 : 0;
-                }
-
-                unsigned char* const upload_dst = result.ptr<unsigned char>();
-                const size_t upload_bytes = numel();
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(upload_dst, dst_cpu, upload_bytes,
-                                   cudaMemcpyHostToDevice, result.stream()),
-                    reinterpret_cast<uintptr_t>(upload_dst),
-                    reinterpret_cast<uintptr_t>(dst_cpu),
-                    upload_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    upload_dst, dst_cpu, dtype_name(dtype));
+                tensor_ops::launch_convert_type<float, bool>(
+                    ptr<float>(), result.ptr<bool>(), numel(), result.stream());
             } else {
                 const float* src = ptr<float>();
                 unsigned char* dst = result.ptr<unsigned char>();
@@ -1909,46 +1971,15 @@ namespace lfs::core {
             return result;
         }
 
-        // Bool <-> Int32: Manual conversion (bool != 0 logic)
+        // Bool <-> Int32: GPU != 0 conversion
         if (dtype_ == DataType::Int32 && dtype == DataType::Bool) {
             auto result = empty(shape_, device_, DataType::Bool);
             if (numel() == 0)
                 return result;
 
             if (device_ == Device::CUDA) {
-                // Copy to CPU, convert, copy back
-                auto result_cpu = empty(shape_, Device::CPU, DataType::Bool);
-                std::vector<int> temp(numel());
-                int* const download_dst = temp.data();
-                const int* const download_src = ptr<int>();
-                const size_t download_bytes = bytes();
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(download_dst, download_src, download_bytes,
-                                   cudaMemcpyDeviceToHost, stream()),
-                    reinterpret_cast<uintptr_t>(download_dst),
-                    reinterpret_cast<uintptr_t>(download_src),
-                    download_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    download_dst, download_src, dtype_name(dtype));
-
-                unsigned char* dst_cpu = result_cpu.ptr<unsigned char>();
-                for (size_t i = 0; i < numel(); ++i) {
-                    dst_cpu[i] = (temp[i] != 0) ? 1 : 0;
-                }
-
-                unsigned char* const upload_dst = result.ptr<unsigned char>();
-                const unsigned char* const upload_src = result_cpu.ptr<unsigned char>();
-                const size_t upload_bytes = numel() * sizeof(unsigned char);
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(upload_dst, upload_src, upload_bytes,
-                                   cudaMemcpyHostToDevice, result.stream()),
-                    reinterpret_cast<uintptr_t>(upload_dst),
-                    reinterpret_cast<uintptr_t>(upload_src),
-                    upload_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    upload_dst, upload_src, dtype_name(dtype));
+                tensor_ops::launch_convert_type<int, bool>(
+                    ptr<int>(), result.ptr<bool>(), numel(), result.stream());
             } else {
                 const int* src = ptr<int>();
                 unsigned char* dst = result.ptr<unsigned char>();
@@ -2007,39 +2038,8 @@ namespace lfs::core {
                 return result;
 
             if (device_ == Device::CUDA) {
-                // Copy to CPU, convert, copy back
-                auto result_cpu = empty(shape_, Device::CPU, DataType::Bool);
-                std::vector<int64_t> temp(numel());
-                int64_t* const download_dst = temp.data();
-                const int64_t* const download_src = ptr<int64_t>();
-                const size_t download_bytes = bytes();
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(download_dst, download_src, download_bytes,
-                                   cudaMemcpyDeviceToHost, stream()),
-                    reinterpret_cast<uintptr_t>(download_dst),
-                    reinterpret_cast<uintptr_t>(download_src),
-                    download_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    download_dst, download_src, dtype_name(dtype));
-
-                unsigned char* dst_cpu = result_cpu.ptr<unsigned char>();
-                for (size_t i = 0; i < numel(); ++i) {
-                    dst_cpu[i] = (temp[i] != 0) ? 1 : 0;
-                }
-
-                unsigned char* const upload_dst = result.ptr<unsigned char>();
-                const unsigned char* const upload_src = result_cpu.ptr<unsigned char>();
-                const size_t upload_bytes = numel() * sizeof(unsigned char);
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(upload_dst, upload_src, upload_bytes,
-                                   cudaMemcpyHostToDevice, result.stream()),
-                    reinterpret_cast<uintptr_t>(upload_dst),
-                    reinterpret_cast<uintptr_t>(upload_src),
-                    upload_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    upload_dst, upload_src, dtype_name(dtype));
+                tensor_ops::launch_convert_type<int64_t, bool>(
+                    ptr<int64_t>(), result.ptr<bool>(), numel(), result.stream());
             } else {
                 const int64_t* src = ptr<int64_t>();
                 unsigned char* dst = result.ptr<unsigned char>();
@@ -2081,55 +2081,8 @@ namespace lfs::core {
                 return result;
 
             if (device_ == Device::CUDA) {
-                // Copy to CPU, convert, copy back
-                auto result_cpu = empty(shape_, Device::CPU, DataType::Bool);
-                std::vector<__half> temp(numel());
-                __half* const download_dst = temp.data();
-                const __half* const download_src = ptr<__half>();
-                const size_t download_bytes = bytes();
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(download_dst, download_src, download_bytes,
-                                   cudaMemcpyDeviceToHost, stream()),
-                    reinterpret_cast<uintptr_t>(download_dst),
-                    reinterpret_cast<uintptr_t>(download_src),
-                    download_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    download_dst, download_src, dtype_name(dtype));
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    cudaDeviceSynchronize(),
-                    reinterpret_cast<uintptr_t>(download_dst),
-                    reinterpret_cast<uintptr_t>(download_src),
-                    download_bytes,
-                    "while completing conversion of tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    download_dst, download_src, dtype_name(dtype));
-
-                unsigned char* dst_cpu = result_cpu.ptr<unsigned char>();
-                for (size_t i = 0; i < numel(); ++i) {
-                    dst_cpu[i] = (__half2float(temp[i]) != 0.0f) ? 1 : 0;
-                }
-
-                unsigned char* const upload_dst = result.ptr<unsigned char>();
-                const unsigned char* const upload_src = result_cpu.ptr<unsigned char>();
-                const size_t upload_bytes = numel() * sizeof(unsigned char);
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    memcpy_ordered(upload_dst, upload_src, upload_bytes,
-                                   cudaMemcpyHostToDevice, result.stream()),
-                    reinterpret_cast<uintptr_t>(upload_dst),
-                    reinterpret_cast<uintptr_t>(upload_src),
-                    upload_bytes,
-                    "while converting tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    upload_dst, upload_src, dtype_name(dtype));
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    cudaDeviceSynchronize(),
-                    reinterpret_cast<uintptr_t>(upload_dst),
-                    reinterpret_cast<uintptr_t>(upload_src),
-                    upload_bytes,
-                    "while completing conversion of tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    upload_dst, upload_src, dtype_name(dtype));
+                tensor_ops::launch_convert_type<__half, bool>(
+                    ptr<__half>(), result.ptr<bool>(), numel(), result.stream());
             } else {
                 const __half* src = ptr<__half>();
                 unsigned char* dst = result.ptr<unsigned char>();
@@ -2144,38 +2097,7 @@ namespace lfs::core {
         CONVERT_DTYPE_CUDA(int64_t, float, DataType::Int64, DataType::Float32)
         CONVERT_DTYPE_CUDA(float, int64_t, DataType::Float32, DataType::Int64)
         CONVERT_DTYPE_CUDA(int, int64_t, DataType::Int32, DataType::Int64)
-
-        // Int64 -> Int32: CRITICAL SYNCHRONIZATION for item() reads
-        // Without sync, item<int>() may read before conversion completes, getting garbage
-        if (dtype_ == DataType::Int64 && dtype == DataType::Int32) {
-            auto result = empty(shape_, device_, DataType::Int32);
-            if (numel() == 0)
-                return result;
-
-            if (device_ == Device::CUDA) {
-                const int64_t* const source = ptr<int64_t>();
-                int* const destination = result.ptr<int>();
-                const size_t conversion_bytes = bytes();
-                tensor_ops::launch_convert_type<int64_t, int>(
-                    source, destination, numel(), result.stream());
-                // CRITICAL: Sync to ensure conversion completes before item() reads
-                LFS_CUDA_CHECK_MSG_ARGS(
-                    cudaDeviceSynchronize(),
-                    reinterpret_cast<uintptr_t>(destination),
-                    reinterpret_cast<uintptr_t>(source),
-                    conversion_bytes,
-                    "while completing conversion of tensor '{}' shape={} dtype={} dst={} src={} to dtype={}",
-                    tensor_debug_name(*this), shape_.str(), dtype_name(dtype_),
-                    destination, source, dtype_name(dtype));
-            } else {
-                const int64_t* src = ptr<int64_t>();
-                int* dst = result.ptr<int>();
-                for (size_t i = 0; i < numel(); ++i) {
-                    dst[i] = static_cast<int>(src[i]);
-                }
-            }
-            return result;
-        }
+        CONVERT_DTYPE_CUDA(int64_t, int, DataType::Int64, DataType::Int32)
 
         // Float16 conversions
         CONVERT_DTYPE_CUDA(float, __half, DataType::Float32, DataType::Float16)
@@ -2217,7 +2139,13 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             const auto home = stream();
-            LFS_CUDA_CHECK(cudaMemsetAsync(dest, 0, bytes(), is_stream_retired(home) ? nullptr : home));
+            const cudaStream_t exec_stream = is_stream_retired(home) ? nullptr : home;
+            prepare_inputs_for_stream({this}, exec_stream);
+            LFS_CUDA_CHECK(cudaMemsetAsync(dest, 0, bytes(), exec_stream));
+            if (storage_meta_ &&
+                (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+                record_storage_write_stream(storage_meta_.get(), exec_stream);
+            }
         } else {
             std::memset(dest, 0, bytes());
         }
@@ -2309,6 +2237,7 @@ namespace lfs::core {
         LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Int32 || dtype_ == DataType::Bool,
                        "stream-aware fill_ currently supports only Float32, Int32, and Bool");
         detail::require_scalar_representable(dtype_, value, "stream-aware fill_");
+        reject_inplace_on_zero_stride("fill_");
         if (numel() == 0) {
             return *this;
         }
@@ -2319,21 +2248,32 @@ namespace lfs::core {
             return fill_(value); // Fall back to sync version for CPU
         }
 
+        const cudaStream_t target_stream = is_stream_retired(stream) ? nullptr : stream;
+        prepare_inputs_for_stream({this}, target_stream);
+        record_stream(target_stream);
+        if (this->stream() != target_stream) {
+            set_stream(target_stream);
+        }
+        if (storage_meta_ &&
+            (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+            record_storage_write_stream(storage_meta_.get(), target_stream);
+        }
+
         const size_t n = numel();
 
         // Non-contiguous tensors: use strided kernel with stream
         if (!is_contiguous()) {
             if (dtype_ == DataType::Float32) {
                 tensor_ops::launch_fill_strided<float>(
-                    static_cast<float*>(data_), value, shape_.dims(), strides_, storage_offset_, n, stream);
+                    static_cast<float*>(data_), value, shape_.dims(), strides_, storage_offset_, n, target_stream);
             } else if (dtype_ == DataType::Int32) {
                 int int_val = static_cast<int>(value);
                 tensor_ops::launch_fill_strided<int>(
-                    static_cast<int*>(data_), int_val, shape_.dims(), strides_, storage_offset_, n, stream);
+                    static_cast<int*>(data_), int_val, shape_.dims(), strides_, storage_offset_, n, target_stream);
             } else if (dtype_ == DataType::Bool) {
                 unsigned char bool_val = (value != 0.0f) ? 1 : 0;
                 tensor_ops::launch_fill_strided<unsigned char>(
-                    static_cast<unsigned char*>(data_), bool_val, shape_.dims(), strides_, storage_offset_, n, stream);
+                    static_cast<unsigned char*>(data_), bool_val, shape_.dims(), strides_, storage_offset_, n, target_stream);
             }
             return *this;
         }
@@ -2343,21 +2283,21 @@ namespace lfs::core {
 
         if (value == 0.0f && (dtype_ != DataType::Float32 || !std::signbit(value))) {
             // Fast path: use cudaMemsetAsync for zeros
-            LFS_CUDA_CHECK(cudaMemsetAsync(dest, 0, bytes(), stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(dest, 0, bytes(), target_stream));
         } else {
             // Non-zero fill: use kernel (treat as 1D strided with stride=1)
             std::vector<size_t> shape_1d = {n};
             std::vector<size_t> strides_1d = {1};
             if (dtype_ == DataType::Float32) {
                 tensor_ops::launch_fill_strided<float>(
-                    static_cast<float*>(dest), value, shape_1d, strides_1d, 0, n, stream);
+                    static_cast<float*>(dest), value, shape_1d, strides_1d, 0, n, target_stream);
             } else if (dtype_ == DataType::Int32) {
                 tensor_ops::launch_fill_strided<int>(
-                    static_cast<int*>(dest), static_cast<int>(value), shape_1d, strides_1d, 0, n, stream);
+                    static_cast<int*>(dest), static_cast<int>(value), shape_1d, strides_1d, 0, n, target_stream);
             } else if (dtype_ == DataType::Bool) {
                 tensor_ops::launch_fill_strided<unsigned char>(
                     static_cast<unsigned char*>(dest), (value != 0.0f) ? (unsigned char)1 : (unsigned char)0,
-                    shape_1d, strides_1d, 0, n, stream);
+                    shape_1d, strides_1d, 0, n, target_stream);
             }
         }
 
@@ -2400,6 +2340,10 @@ namespace lfs::core {
                 const size_t strides_arr[2] = {strides_[0], strides_[1]};
                 tensor_ops::launch_strided_scatter_int32_to_float32(
                     src.data_ptr(), data_ptr(), shape_arr, strides_arr, 2, numel(), execution_stream);
+                if (storage_meta_ &&
+                    (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+                    record_storage_write_stream(storage_meta_.get(), execution_stream);
+                }
                 return *this;
             }
             // Convert then copy
@@ -2420,11 +2364,19 @@ namespace lfs::core {
                     prepare_inputs_for_stream({this, &src}, stream());
                 LFS_CUDA_CHECK(cudaMemcpyAsync(data_ptr(), src.data_ptr(), bytes(),
                                                cudaMemcpyDeviceToDevice, execution_stream));
+                if (storage_meta_ &&
+                    (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+                    record_storage_write_stream(storage_meta_.get(), execution_stream);
+                }
             } else if (device_ == Device::CUDA && src.device_ == Device::CPU) {
                 const auto home = stream();
                 const auto execution_stream = is_stream_retired(home) ? nullptr : home;
                 prepare_inputs_for_stream({this, &src}, execution_stream);
                 LFS_CUDA_CHECK(memcpy_ordered(data_ptr(), src.data_ptr(), bytes(), cudaMemcpyHostToDevice, execution_stream));
+                if (storage_meta_ &&
+                    (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+                    record_storage_write_stream(storage_meta_.get(), execution_stream);
+                }
             } else if (device_ == Device::CPU && src.device_ == Device::CUDA) {
                 prepare_inputs_for_stream({this, &src}, src.stream());
                 LFS_CUDA_CHECK(memcpy_ordered(data_ptr(), src.data_ptr(), bytes(), cudaMemcpyDeviceToHost, src.stream()));
@@ -2464,6 +2416,10 @@ namespace lfs::core {
                     src.data_ptr(), data_ptr(), d_shape, d_strides, rank, numel(), dtype_, execution_stream);
                 pool.deallocate(d_shape, execution_stream);
                 pool.deallocate(d_strides, execution_stream);
+            }
+            if (storage_meta_ &&
+                (is_view_ || storage_meta_->has_alias_write_streams.load(std::memory_order_relaxed))) {
+                record_storage_write_stream(storage_meta_.get(), execution_stream);
             }
             return *this;
         }
@@ -2921,28 +2877,41 @@ namespace lfs::core {
                        "item found null tensor storage");
         float value = 0.0f;
 
-        // Sync before reading from GPU
-        if (device_ == Device::CUDA) {
-            // API BOUNDARY: Sync before reading value from GPU
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
-        }
+        const cudaStream_t read_stream =
+            (device_ == Device::CUDA)
+                ? resolve_cuda_readback_stream(stream(), static_cast<bool>(data_owner_),
+                                               storage_meta_.get())
+                : nullptr;
 
-        // Handle different dtypes
+        // Handle different dtypes using stream-ordered transfer (no device-wide sync)
         switch (dtype_) {
         case DataType::Float32: {
             float temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(float), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(float),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const float*>(raw_ptr);
             }
             value = temp;
             break;
         }
+        case DataType::Float16: {
+            __half temp;
+            if (device_ == Device::CUDA) {
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(__half),
+                                              cudaMemcpyDeviceToHost, read_stream));
+            } else {
+                temp = *static_cast<const __half*>(raw_ptr);
+            }
+            value = __half2float(temp);
+            break;
+        }
         case DataType::Int64: {
             int64_t temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(int64_t), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(int64_t),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const int64_t*>(raw_ptr);
             }
@@ -2952,7 +2921,8 @@ namespace lfs::core {
         case DataType::Int32: {
             int32_t temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const int32_t*>(raw_ptr);
             }
@@ -2962,7 +2932,8 @@ namespace lfs::core {
         case DataType::UInt32: {
             uint32_t temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(uint32_t),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const uint32_t*>(raw_ptr);
             }
@@ -2972,7 +2943,8 @@ namespace lfs::core {
         case DataType::Bool: {
             unsigned char temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(unsigned char), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(unsigned char),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const unsigned char*>(raw_ptr);
             }
@@ -2982,7 +2954,8 @@ namespace lfs::core {
         case DataType::UInt8: {
             uint8_t temp;
             if (device_ == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(&temp, raw_ptr, sizeof(uint8_t), cudaMemcpyDeviceToHost));
+                LFS_CUDA_CHECK(memcpy_ordered(&temp, raw_ptr, sizeof(uint8_t),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 temp = *static_cast<const uint8_t*>(raw_ptr);
             }
@@ -3016,10 +2989,10 @@ namespace lfs::core {
         values.resize(n);
 
         if (device_ == Device::CUDA) {
-            // API BOUNDARY: Sync before reading from GPU
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
-            LFS_CUDA_CHECK(cudaMemcpy(values.data(), data_ptr(), n * sizeof(float),
-                                      cudaMemcpyDeviceToHost));
+            const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                stream(), static_cast<bool>(data_owner_), storage_meta_.get());
+            LFS_CUDA_CHECK(memcpy_ordered(values.data(), data_ptr(), n * sizeof(float),
+                                          cudaMemcpyDeviceToHost, read_stream));
         } else {
             const float* data = ptr<float>();
             for (size_t i = 0; i < n; ++i) {
@@ -3083,9 +3056,10 @@ namespace lfs::core {
         const void* src = data_ptr();
 
         if (device_ == Device::CUDA) {
-            // API BOUNDARY: Sync before reading from GPU
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
-            LFS_CUDA_CHECK(cudaMemcpy(result.data(), src, bytes(), cudaMemcpyDeviceToHost));
+            const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                stream(), static_cast<bool>(data_owner_), storage_meta_.get());
+            LFS_CUDA_CHECK(memcpy_ordered(result.data(), src, bytes(),
+                                          cudaMemcpyDeviceToHost, read_stream));
         } else {
             std::memcpy(result.data(), src, bytes());
         }
@@ -3122,8 +3096,10 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             LOG_DEBUG("Copying from CUDA to CPU, bytes: {}", bytes());
+            const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                stream(), static_cast<bool>(data_owner_), storage_meta_.get());
             LFS_CUDA_CHECK(memcpy_ordered(result.data(), data_ptr(), bytes(),
-                                          cudaMemcpyDeviceToHost, stream()));
+                                          cudaMemcpyDeviceToHost, read_stream));
             LOG_DEBUG("CUDA copy complete");
         } else {
             LOG_DEBUG("Copying from CPU memory, bytes: {}", bytes());
@@ -3168,8 +3144,10 @@ namespace lfs::core {
         std::vector<int> result(numel());
 
         if (device_ == Device::CUDA) {
+            const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                stream(), static_cast<bool>(data_owner_), storage_meta_.get());
             LFS_CUDA_CHECK(memcpy_ordered(result.data(), data_ptr(), bytes(),
-                                          cudaMemcpyDeviceToHost, stream()));
+                                          cudaMemcpyDeviceToHost, read_stream));
         } else {
             std::memcpy(result.data(), data_ptr(), bytes());
         }
@@ -3200,8 +3178,10 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             std::vector<unsigned char> temp(numel());
+            const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                stream(), static_cast<bool>(data_owner_), storage_meta_.get());
             LFS_CUDA_CHECK(memcpy_ordered(temp.data(), data_ptr(), bytes(),
-                                          cudaMemcpyDeviceToHost, stream()));
+                                          cudaMemcpyDeviceToHost, read_stream));
             for (size_t i = 0; i < numel(); ++i) {
                 result[i] = temp[i] != 0;
             }
@@ -3237,12 +3217,10 @@ namespace lfs::core {
             std::vector<uint8_t> result(numel());
 
             if (device_ == Device::CUDA) {
-                if (stream()) {
-                    LFS_CUDA_CHECK(cudaStreamSynchronize(stream()));
-                } else {
-                    LFS_CUDA_CHECK(cudaDeviceSynchronize());
-                }
-                LFS_CUDA_CHECK(cudaMemcpy(result.data(), data_ptr(), bytes(), cudaMemcpyDeviceToHost));
+                const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                    stream(), static_cast<bool>(data_owner_), storage_meta_.get());
+                LFS_CUDA_CHECK(memcpy_ordered(result.data(), data_ptr(), bytes(),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 std::memcpy(result.data(), data_ptr(), bytes());
             }
@@ -3255,12 +3233,10 @@ namespace lfs::core {
             std::vector<uint8_t> result(numel());
 
             if (device_ == Device::CUDA) {
-                if (stream()) {
-                    LFS_CUDA_CHECK(cudaStreamSynchronize(stream()));
-                } else {
-                    LFS_CUDA_CHECK(cudaDeviceSynchronize());
-                }
-                LFS_CUDA_CHECK(cudaMemcpy(result.data(), data_ptr(), bytes(), cudaMemcpyDeviceToHost));
+                const cudaStream_t read_stream = resolve_cuda_readback_stream(
+                    stream(), static_cast<bool>(data_owner_), storage_meta_.get());
+                LFS_CUDA_CHECK(memcpy_ordered(result.data(), data_ptr(), bytes(),
+                                              cudaMemcpyDeviceToHost, read_stream));
             } else {
                 const unsigned char* src = ptr<unsigned char>();
                 for (size_t i = 0; i < numel(); ++i) {
@@ -3479,13 +3455,30 @@ namespace lfs::core {
         // Get current size (use shape_[0], not logical_size_ which may be stale/uninitialized)
         const size_t current_rows = shape_[0];
 
-        // If already at or above requested capacity, just update logical_size_ and return
-        if (state_->capacity >= new_capacity) {
+        // Only take the in-place capacity shortcut for base contiguous zero-offset tensors.
+        // Views / offset slices must materialize into fresh owning storage before exposing capacity.
+        const bool is_base_contiguous = !is_view_ && is_contiguous_ && storage_offset_ == 0;
+        if (new_capacity == 0) {
+            if (is_base_contiguous && state_->capacity > 0) {
+                state_->logical_size = current_rows;
+            }
+            return;
+        }
+        if (state_->capacity >= new_capacity && is_base_contiguous) {
             // Make sure logical_size_ is correct (in case reserve was called after resize)
             state_->logical_size = current_rows;
             LOG_DEBUG("Tensor #{}: reserve({}) skipped, already have capacity {} (current size {})",
                       id_, new_capacity, state_->capacity, current_rows);
             return;
+        }
+
+        if (new_capacity <= current_rows) {
+            if (is_base_contiguous) {
+                state_->capacity = current_rows;
+                state_->logical_size = current_rows;
+                return;
+            }
+            new_capacity = current_rows;
         }
 
         if (has_external_storage()) {
@@ -3506,6 +3499,9 @@ namespace lfs::core {
             row_size = checked_product(row_size, shape_[i], "reserve row");
         }
         if (row_size == 0) {
+            if (!is_base_contiguous || state_.use_count() > 1) {
+                state_ = std::make_shared<TensorState>(*state_);
+            }
             state_->capacity = new_capacity;
             state_->logical_size = current_rows;
             return;
@@ -3589,11 +3585,15 @@ namespace lfs::core {
             const size_t copy_bytes =
                 checked_product(numel(), element_size, "reserve copy byte count");
             if (device_ == Device::CUDA) {
+                const cudaStream_t copy_stream =
+                    logical_source.is_valid()
+                        ? prepare_inputs_for_stream({&logical_source}, stream())
+                        : prepare_inputs_for_stream({this}, stream());
                 // On the tensor's own stream: a legacy-stream copy does not wait for writes still queued on a
                 // non-blocking stream, and would copy what the storage held before them.
-                cudaError_t status = cudaMemcpyAsync(new_data, old_data, copy_bytes, cudaMemcpyDeviceToDevice, stream());
+                cudaError_t status = cudaMemcpyAsync(new_data, old_data, copy_bytes, cudaMemcpyDeviceToDevice, copy_stream);
                 if (status == cudaSuccess)
-                    status = cudaStreamSynchronize(stream());
+                    status = cudaStreamSynchronize(copy_stream);
                 if (status != cudaSuccess) {
                     ensure_cuda_success(
                         status, "cudaMemcpyAsync(tensor reserve)",
@@ -3609,18 +3609,28 @@ namespace lfs::core {
             }
         }
 
-        bump_storage_generation();
+        // Prepare detached TensorState BEFORE bumping storage generation so a
+        // bad_alloc during state allocation leaves existing views valid against
+        // the unchanged original backing storage.
+        auto new_state = std::make_shared<TensorState>(*state_);
+        new_state->capacity = new_capacity;
+        new_state->logical_size = current_rows;
+
+        // Only invalidate views when reallocating the base tensor itself; detaching a view
+        // into its own fresh storage leaves the original shared backing allocation intact.
+        if (!is_view_) {
+            bump_storage_generation();
+        }
 
         data_ = new_data;
         data_owner_ = std::move(new_owner);
         storage_meta_ = std::move(new_storage_meta);
+        state_ = std::move(new_state);
         strides_ = shape_.strides();
         storage_offset_ = 0;
         is_contiguous_ = true;
         is_view_ = false;
         view_generation_snapshot_ = 0;
-        state_->capacity = new_capacity;
-        state_->logical_size = current_rows;
 
         LOG_DEBUG("✓ Tensor #{}: reserve({}) SUCCEEDED - capacity now {}, size {} ({:.1f}% utilization)",
                   id_, new_capacity, state_->capacity, current_rows, 100.0 * current_rows / state_->capacity);
@@ -3731,12 +3741,13 @@ namespace lfs::core {
             }
         }
 
+        const cudaStream_t init_stream = getCurrentCUDAStream();
         void* data_ptr = allocate_cuda_storage(
-            total_bytes, nullptr, CudaStorageMode::Direct,
+            total_bytes, init_stream, CudaStorageMode::Direct,
             "cudaMalloc(zeros_direct)", "tensor.zeros_direct");
 
-        // Zero full capacity
-        cudaError_t err = cudaMemset(data_ptr, 0, total_bytes);
+        // Zero full capacity asynchronously on the current stream
+        cudaError_t err = cudaMemsetAsync(data_ptr, 0, total_bytes, init_stream);
         if (err != cudaSuccess) {
             const cudaError_t cleanup_status = cudaFree(data_ptr);
             if (cleanup_status != cudaSuccess) {
@@ -3745,7 +3756,7 @@ namespace lfs::core {
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
             }
             LFS_ENSURE_CUDA_SUCCESS_MSG(
-                err, "cudaMemset(zeros_direct)", std::format("bytes={}", total_bytes));
+                err, "cudaMemsetAsync(zeros_direct)", std::format("bytes={}", total_bytes));
         }
 
         // Create tensor with custom deleter
@@ -3777,6 +3788,7 @@ namespace lfs::core {
         t.device_ = device;
         t.dtype_ = dtype;
         t.ensure_state();
+        t.state_->stream = init_stream;
         t.state_->capacity = capacity;
         t.state_->logical_size = current_size;
         t.id_ = next_id_++;

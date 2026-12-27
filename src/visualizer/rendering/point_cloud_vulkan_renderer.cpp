@@ -633,6 +633,79 @@ namespace lfs::vis {
         };
         std::array<OutputSlotResources, kSlotCount> slots{};
 
+        // Only the most recent draw can use the shared input cache as its key.
+        // A GUI-only change can reuse both attachments without resetting the
+        // command buffer or waiting on its fence. The queue already orders the
+        // original submission before subsequent sampling.
+        static constexpr int kMaxPointSize = 64;
+        RenderResult last_draw{};
+        PushConstants last_push{};
+        glm::vec4 last_clear{};
+
+        [[nodiscard]] static bool cacheableDraw(const RenderRequest& req) {
+            const auto present = [](const lfs::core::Tensor* mask) { return mask && mask->is_valid(); };
+            return req.positions_revision && req.colors_revision && !req.view_volume && !req.crop_polygon &&
+                   !present(req.selection_mask) && !present(req.preview_selection_mask) && !present(req.deleted_mask);
+        }
+
+        [[nodiscard]] bool canReuseDraw(const RenderRequest& req, const OutputSlotResources& slot,
+                                        const glm::vec4& clear) const {
+            if (last_draw.image == VK_NULL_HANDLE || last_draw.image != slot.color_image ||
+                slot.size != req.size || clear != last_clear || req.force_full_upload ||
+                gpu_wait_quarantined_.load() || !cacheableDraw(req) ||
+                req.positions_revision != cache.cached_positions_revision ||
+                req.colors_revision != cache.cached_colors_revision)
+                return false;
+
+            const auto n = cache.cached_positions_count;
+            // Allow a settled stream to switch to Morton chunks on a real draw.
+            if (!req.prefer_linear_streaming && !cache.cached_spatial_chunked &&
+                n >= lfs::core::cuda::kPointCloudChunkThreshold &&
+                !device_copy_failed && context->externalMemoryInteropEnabled() && context->multiDrawIndirectEnabled())
+                return false;
+            if (cache.cached_spatial_chunked &&
+                (req.prefer_linear_streaming || (req.dirty_ranges && !req.dirty_ranges->empty())))
+                return false;
+            if (!req.positions || !req.colors || !req.positions->is_valid() || !req.colors->is_valid() ||
+                req.positions->ndim() != 2 || req.colors->ndim() != 2 ||
+                req.positions->size(1) != 3 || req.colors->size(1) != 3 ||
+                req.positions->size(0) != n || req.colors->size(0) != n ||
+                req.positions->ptr<float>() != cache.cached_positions_ptr ||
+                req.colors->data_ptr() != cache.cached_colors_ptr || req.colors->dtype() != cache.cached_colors_dtype)
+                return false;
+
+            if (req.model_transforms ? *req.model_transforms != cache.cached_transforms
+                                     : !cache.cached_transforms.empty())
+                return false;
+            if (req.node_visibility_mask) {
+                if (!std::ranges::equal(*req.node_visibility_mask, cache.cached_visibility,
+                                        [](bool visible, std::uint32_t cached) { return visible == (cached != 0); }))
+                    return false;
+            } else if (!cache.cached_visibility.empty()) {
+                return false;
+            }
+            const bool indexed = cache.cached_n_transforms && req.transform_indices &&
+                                 req.transform_indices->is_valid() && req.transform_indices->numel() == n;
+            if (indexed != (cache.cached_transform_indices_count != 0) ||
+                (indexed && (req.transform_indices->data_ptr() != cache.cached_transform_indices_ptr ||
+                             req.transform_indices->dtype() != cache.cached_transform_indices_dtype)))
+                return false;
+
+            const auto& geometry = req.pixel_geometry;
+            if (geometry.valid() ? (geometry.storage_size != slot.pixel_geometry.storage_size ||
+                                    geometry.full_raster_size != slot.pixel_geometry.full_raster_size ||
+                                    geometry.storage_origin != slot.pixel_geometry.storage_origin)
+                                 : (slot.pixel_geometry.storage_size != slot.size ||
+                                    slot.pixel_geometry.full_raster_size != slot.size ||
+                                    slot.pixel_geometry.storage_origin != glm::ivec2(0)))
+                return false;
+            PushConstants push{};
+            writePushConstants(push, req, kMaxPointSize, static_cast<int>(cache.cached_n_transforms),
+                               static_cast<int>(cache.cached_n_visibility), indexed, false, false, false,
+                               false, cache.cached_spatial_chunked && cache.cached_has_point_order);
+            return std::memcmp(&push, &last_push, sizeof(push)) == 0;
+        }
+
         // One reusable snapshot for interaction. GPU completion is polled;
         // completed snapshots remain valid across cursor/overlay-only redraws.
         struct DepthSnapshot {
@@ -1613,6 +1686,7 @@ namespace lfs::vis {
         }
 
         void destroy() {
+            last_draw = {};
             if (device == VK_NULL_HANDLE) {
                 return;
             }
@@ -1758,11 +1832,21 @@ namespace lfs::vis {
             allocator = VK_NULL_HANDLE;
         }
 
+        void waitUploadStreamOnTensor(const lfs::core::Tensor& src) {
+            const cudaStream_t current = lfs::core::getCurrentCUDAStream();
+            lfs::core::waitForCUDAStream(upload_stream.stream(), current);
+            if (src.device() == lfs::core::Device::CUDA) {
+                const cudaStream_t src_stream = src.stream();
+                if (src_stream != current && src_stream != upload_stream.stream()) {
+                    lfs::core::waitForCUDAStream(upload_stream.stream(), src_stream);
+                }
+            }
+        }
+
         // Uploads `src` as `dtype`: a device copy into `dst.shared` when possible, else
-        // host staging into `dst.staged`. No copy is in flight when this returns, and a
-        // failed synchronise fails the frame. When `incremental` is true and `dirty_ranges`
-        // is non-empty, only the dirty row slices are copied into `dst.shared` if it already
-        // has enough capacity.
+        // host staging into `dst.staged`. When `defer_sync` is non-null, device copies leave
+        // the synchronize to the caller and mark `*defer_sync = true` so multiple buffers
+        // share a single stream synchronization.
         [[nodiscard]] lfs::Result<void> uploadPoints(
             VkCommandBuffer cb,
             const lfs::core::Tensor& src,
@@ -1770,9 +1854,11 @@ namespace lfs::vis {
             const VkBufferUsageFlags usage,
             PointBuffer& dst,
             const char* const what,
-            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges = nullptr,
-            const bool incremental = false,
-            const bool scale_u8_colors = false) {
+            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges,
+            const bool growable,
+            const bool incremental,
+            const bool scale_u8_colors = false,
+            bool* const defer_sync = nullptr) {
             const auto failure = [what](std::string detail) {
                 return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
@@ -1815,14 +1901,13 @@ namespace lfs::vis {
                     const bool can_patch_in_place =
                         use_dirty && shape_compatible && dst.shared.size(0) >= n_rows;
                     if (can_patch_in_place) {
-                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        waitUploadStreamOnTensor(src);
                         for (const auto& [begin, count] : *dirty_ranges) {
                             const auto src_slice = convert_slice(src.slice(0, begin, begin + count));
                             dst.shared.slice(0, begin, begin + count).copy_from(src_slice);
                         }
                         copied = true;
                     } else {
-                        const bool growable = dirty_ranges != nullptr;
                         const bool exact_fit = shape_compatible && dst.shared.size(0) == n_rows;
                         const bool capacity_fit = growable && shape_compatible && dst.shared.size(0) >= n_rows;
                         if (!exact_fit && !capacity_fit) {
@@ -1845,8 +1930,9 @@ namespace lfs::vis {
                             tensor->set_stream(upload_stream.stream());
                             dst.shared = std::move(*tensor);
                         }
-                        // The trainer read epoch is installed on the current (render) stream.
-                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        // The trainer read epoch is installed on the current (render) stream,
+                        // while SLAM live display kernels may produce tensors on a non-default stream.
+                        waitUploadStreamOnTensor(src);
                         const auto full_src = convert_slice(src);
                         if (dst.shared.size(0) == n_rows) {
                             dst.shared.copy_from(full_src);
@@ -1859,7 +1945,9 @@ namespace lfs::vis {
                     LOG_WARN("Point-cloud {} device copy failed, using host staging: {}", what, e.what());
                     device_copy_failed = true;
                 }
-                if (upload_stream.valid() && !upload_stream.synchronize()) {
+                if (copied && defer_sync) {
+                    *defer_sync = true;
+                } else if (upload_stream.valid() && !upload_stream.synchronize()) {
                     return failure(std::format("upload stream synchronize failed: {}", upload_stream.lastError()));
                 }
             }
@@ -1880,8 +1968,10 @@ namespace lfs::vis {
             VkCommandBuffer cb,
             const lfs::core::Tensor& src,
             PointBuffer& dst,
-            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges = nullptr,
-            const bool incremental = false) {
+            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges,
+            const bool growable,
+            const bool incremental,
+            bool* const defer_sync = nullptr) {
             const auto failure = [](std::string detail) {
                 return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
@@ -1914,7 +2004,7 @@ namespace lfs::vis {
                     const bool can_patch =
                         use_dirty && shape_compatible && dst.shared.size(0) >= n_rows;
                     if (can_patch) {
-                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        waitUploadStreamOnTensor(src);
                         auto* const dst_ptr = reinterpret_cast<std::uint32_t*>(dst.shared.ptr<std::int32_t>());
                         for (const auto& [begin, count] : *dirty_ranges) {
                             lfs::core::cuda::pack_point_cloud_colors_rgba8_cuda(
@@ -1922,7 +2012,6 @@ namespace lfs::vis {
                         }
                         copied = true;
                     } else {
-                        const bool growable = dirty_ranges != nullptr;
                         const bool exact_fit = shape_compatible && dst.shared.size(0) == n_rows;
                         const bool capacity_fit = growable && shape_compatible && dst.shared.size(0) >= n_rows;
                         if (!exact_fit && !capacity_fit) {
@@ -1946,7 +2035,7 @@ namespace lfs::vis {
                             tensor->set_stream(upload_stream.stream());
                             dst.shared = std::move(*tensor);
                         }
-                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        waitUploadStreamOnTensor(src);
                         auto* const dst_ptr = reinterpret_cast<std::uint32_t*>(dst.shared.ptr<std::int32_t>());
                         lfs::core::cuda::pack_point_cloud_colors_rgba8_cuda(
                             src, dst_ptr, 0, n_rows, upload_stream.stream());
@@ -1956,7 +2045,9 @@ namespace lfs::vis {
                     LOG_WARN("Point-cloud colors RGBA8 device pack failed, using host staging: {}", e.what());
                     device_copy_failed = true;
                 }
-                if (upload_stream.valid() && !upload_stream.synchronize()) {
+                if (copied && defer_sync) {
+                    *defer_sync = true;
+                } else if (upload_stream.valid() && !upload_stream.synchronize()) {
                     return failure(std::format("upload stream synchronize failed: {}", upload_stream.lastError()));
                 }
             }
@@ -2185,6 +2276,7 @@ namespace lfs::vis {
 
                 ensureIndirectBuffers(chunk_count);
 
+                LOG_TIMER_THRESHOLD("point_cloud.render.spatial_build", 1.0);
                 lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
                 const bool built = lfs::core::cuda::build_spatial_point_chunks(
                     *req.positions,
@@ -2221,6 +2313,7 @@ namespace lfs::vis {
 
         std::expected<void, std::string> uploadIfChanged(VkCommandBuffer cb,
                                                          const RenderRequest& req) {
+            LOG_TIMER_THRESHOLD("point_cloud.render.upload_if_changed", 1.0);
             if (!req.positions || !req.colors) {
                 return std::unexpected<std::string>("RenderRequest is missing positions/colors");
             }
@@ -2362,6 +2455,9 @@ namespace lfs::vis {
                  (need_point_order && !cache.cached_has_point_order) ||
                  (has_indices != cache.cached_spatial_has_indices));
 
+            LOG_PERF("point_cloud.render reuse=false points={} linear_hint={} forced={} pos_changed={} col_changed={} indices_changed={} incremental={} dirty_rows={} spatial_rebuild={}",
+                     n_points, req.prefer_linear_streaming, req.force_full_upload, pos_changed, col_changed,
+                     indices_changed, incremental, dirty_total, spatial_needs_rebuild);
             const bool was_spatial_chunked = cache.cached_spatial_chunked;
             bool uploaded_spatially = false;
             if (spatial_needs_rebuild) {
@@ -2401,12 +2497,18 @@ namespace lfs::vis {
                 const bool need_col_upload = col_changed || leave_spatial || spatial_fallback;
                 const bool need_idx_upload = has_indices && (indices_changed || leave_spatial || spatial_fallback);
                 const bool linear_incremental = incremental && !leave_spatial && !spatial_fallback;
+                // Full replacements can still be part of a live stream. Keep capacity
+                // across resets even when there are no dirty ranges to patch.
+                const bool growable = req.prefer_linear_streaming || req.dirty_ranges != nullptr;
+                bool linear_needs_sync = false;
 
                 if (need_pos_upload) {
                     if (auto r = uploadPoints(cb, *req.positions, lfs::core::DataType::Float32,
                                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.positions, "positions",
-                                              req.dirty_ranges, linear_incremental);
+                                              req.dirty_ranges, growable, linear_incremental, false, &linear_needs_sync);
                         !r) {
+                        if (linear_needs_sync && upload_stream.valid())
+                            (void)upload_stream.synchronize();
                         return std::unexpected(std::string(r.error().detail()));
                     }
                     cache.cached_positions_ptr = pos_key;
@@ -2417,8 +2519,10 @@ namespace lfs::vis {
                 // Pack [N, 3] UInt8 or Float32 colors into 4-byte R8G8B8A8_UNORM.
                 if (need_col_upload) {
                     if (auto r = uploadColorsRgba8(cb, *req.colors, cache.colors,
-                                                   req.dirty_ranges, linear_incremental);
+                                                   req.dirty_ranges, growable, linear_incremental, &linear_needs_sync);
                         !r) {
+                        if (linear_needs_sync && upload_stream.valid())
+                            (void)upload_stream.synchronize();
                         return std::unexpected(std::string(r.error().detail()));
                     }
                     cache.cached_colors_ptr = col_key;
@@ -2435,8 +2539,10 @@ namespace lfs::vis {
                                               lfs::core::DataType::Int32,
                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                               cache.transform_indices, "transform indices",
-                                              req.dirty_ranges, idx_incremental);
+                                              req.dirty_ranges, growable, idx_incremental, false, &linear_needs_sync);
                         !r) {
+                        if (linear_needs_sync && upload_stream.valid())
+                            (void)upload_stream.synchronize();
                         return std::unexpected(std::string(r.error().detail()));
                     }
                     cache.cached_transform_indices_ptr = idx_key;
@@ -2446,6 +2552,13 @@ namespace lfs::vis {
                     cache.cached_transform_indices_ptr = nullptr;
                     cache.cached_transform_indices_dtype = lfs::core::DataType::Int32;
                     cache.cached_transform_indices_count = 0;
+                }
+
+                if (linear_needs_sync && upload_stream.valid()) {
+                    LOG_TIMER_THRESHOLD("point_cloud.render.linear_upload_sync", 1.0);
+                    if (!upload_stream.synchronize())
+                        return std::unexpected(
+                            std::format("Point-cloud upload stream synchronize failed: {}", upload_stream.lastError()));
                 }
             }
 
@@ -2810,11 +2923,22 @@ namespace lfs::vis {
                     __LINE__));
             }
 
+            auto& slot = slots[slot_idx];
+            const auto& bg = req.background_color;
+            const glm::vec4 clear = req.transparent_background ? glm::vec4(0.0f) : glm::vec4(bg.r, bg.g, bg.b, 1.0f);
+            if (canReuseDraw(req, slot, clear)) {
+                LOG_PERF("point_cloud.render reuse=true points={}", cache.cached_positions_count);
+                return last_draw;
+            }
+            // A failed attempt can partially change input bindings.
+            last_draw = {};
+
             // Wait for the previous frame on this renderer to finish before
             // touching slot resources — the cb is shared across slots and a
             // size change would otherwise destroy images the in-flight submit
             // is still sampling. (C4: bounded prewait.)
             {
+                LOG_TIMER_THRESHOLD("point_cloud.render.prewait", 1.0);
                 auto wait_ctx = makeWaitContext("point_cloud.render.prewait");
                 auto wait_outcome = lfs::rendering::wait_fence_bounded(
                     device,
@@ -2834,6 +2958,7 @@ namespace lfs::vis {
             if (depth_snapshot.state == DepthSnapshot::State::Pending) {
                 VkResult depth_status = vkGetFenceStatus(device, depth_snapshot.fence);
                 if (depth_status == VK_NOT_READY && depth_snapshot.target == output_slot) {
+                    LOG_TIMER_THRESHOLD("point_cloud.render.depth_snapshot_prewait", 1.0);
                     auto depth_wait_ctx = makeWaitContext("point_cloud.render.depth_snapshot_prewait");
                     auto depth_outcome = lfs::rendering::wait_fence_bounded(
                         device,
@@ -2867,7 +2992,6 @@ namespace lfs::vis {
                 }
             }
 
-            auto& slot = slots[slot_idx];
             const bool will_recreate = slot.color_image == VK_NULL_HANDLE ||
                                        slot.depth_image == VK_NULL_HANDLE ||
                                        slot.size != req.size;
@@ -2982,7 +3106,6 @@ namespace lfs::vis {
             // 64 is the lower bound of Vulkan's guaranteed pointSizeRange; the
             // shader clamps gl_PointSize to this so very-near points don't
             // exceed device limits.
-            constexpr int kMaxPointSize = 64;
             PushConstants push{};
             writePushConstants(push, req,
                                kMaxPointSize,
@@ -3093,10 +3216,7 @@ namespace lfs::vis {
                                                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
             VkClearValue color_clear{};
-            color_clear.color = req.transparent_background
-                                    ? VkClearColorValue{{0.0f, 0.0f, 0.0f, 0.0f}}
-                                    : VkClearColorValue{{req.background_color.r, req.background_color.g,
-                                                         req.background_color.b, 1.0f}};
+            color_clear.color = VkClearColorValue{{clear.r, clear.g, clear.b, clear.a}};
             VkClearValue depth_clear{};
             depth_clear.depthStencil = {1.0f, 0};
 
@@ -3320,6 +3440,11 @@ namespace lfs::vis {
             result.depth_generation = slot.generation;
             result.size = slot.size;
             result.flip_y = false;
+            if (cacheableDraw(req)) {
+                last_push = push;
+                last_clear = clear;
+                last_draw = result;
+            }
             return result;
         }
 

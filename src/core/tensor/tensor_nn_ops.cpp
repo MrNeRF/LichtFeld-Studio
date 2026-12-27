@@ -202,16 +202,20 @@ namespace lfs::core {
         if (device_ == Device::CUDA && N == 1) {
             pin_operands({&weight_cont, &input_cont});
             auto output = empty({N, C_out, H, W}, Device::CUDA, dtype_);
+            const cudaStream_t execution_stream =
+                bias.is_valid()
+                    ? prepare_inputs_for_stream({&weight_cont, &input_cont, bias_cont}, output.stream())
+                    : prepare_inputs_for_stream({&weight_cont, &input_cont}, output.stream());
 
             tensor_ops::launch_sgemm(weight_cont.ptr<float>(), input_cont.ptr<float>(),
-                                     output.ptr<float>(), C_out, S, C_in, stream());
+                                     output.ptr<float>(), C_out, S, C_in, execution_stream);
 
             if (bias.is_valid()) {
                 const int total = static_cast<int>(N * C_out * H * W);
                 tensor_ops::launch_bias_add(output.ptr<float>(), bias_cont->ptr<float>(),
                                             output.ptr<float>(), total,
                                             static_cast<int>(C_out), static_cast<int>(S),
-                                            stream());
+                                            execution_stream);
             }
 
             return output;
@@ -221,12 +225,16 @@ namespace lfs::core {
         if (device_ == Device::CUDA) {
             pin_operands({&weight_cont, &input_cont});
             auto output = empty({N, C_out, H, W}, Device::CUDA, dtype_);
+            const cudaStream_t execution_stream =
+                bias.is_valid()
+                    ? prepare_inputs_for_stream({&weight_cont, &input_cont, bias_cont}, output.stream())
+                    : prepare_inputs_for_stream({&weight_cont, &input_cont}, output.stream());
 
             for (size_t n = 0; n < N; ++n) {
                 const float* in_ptr = input_cont.ptr<float>() + n * C_in * S;
                 float* out_ptr = output.ptr<float>() + n * C_out * S;
                 tensor_ops::launch_sgemm(weight_cont.ptr<float>(), in_ptr, out_ptr,
-                                         C_out, S, C_in, stream());
+                                         C_out, S, C_in, execution_stream);
             }
 
             if (bias.is_valid()) {
@@ -234,7 +242,7 @@ namespace lfs::core {
                 tensor_ops::launch_bias_add(output.ptr<float>(), bias_cont->ptr<float>(),
                                             output.ptr<float>(), total,
                                             static_cast<int>(C_out), static_cast<int>(S),
-                                            stream());
+                                            execution_stream);
             }
 
             return output;
@@ -315,9 +323,11 @@ namespace lfs::core {
                             device_, dtype_);
 
         if (device_ == Device::CUDA) {
+            const cudaStream_t execution_stream =
+                prepare_inputs_for_stream({&input_cont}, output.stream());
             tensor_ops::launch_max_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
                                           N, C, H_in, W_in, H_out, W_out,
-                                          kernel_size, stride, padding, stream());
+                                          kernel_size, stride, padding, execution_stream);
         } else {
             cpu_max_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
                            N, C, H_in, W_in, H_out, W_out,
@@ -353,8 +363,10 @@ namespace lfs::core {
                             device_, dtype_);
 
         if (device_ == Device::CUDA) {
+            const cudaStream_t execution_stream =
+                prepare_inputs_for_stream({&input_cont}, output.stream());
             tensor_ops::launch_adaptive_avg_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
-                                                   N, C, H_in, W_in, output_h, output_w, stream());
+                                                   N, C, H_in, W_in, output_h, output_w, execution_stream);
         } else {
             cpu_adaptive_avg_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
                                     N, C, H_in, W_in, output_h, output_w);
@@ -412,17 +424,21 @@ namespace lfs::core {
         if (device_ == Device::CUDA) {
             pin_operands({&input_cont, &weight_cont});
             auto output = empty({batch_size, out_features}, Device::CUDA, dtype_);
+            const cudaStream_t execution_stream =
+                bias.is_valid()
+                    ? prepare_inputs_for_stream({&input_cont, &weight_cont, bias_cont}, output.stream())
+                    : prepare_inputs_for_stream({&input_cont, &weight_cont}, output.stream());
 
             tensor_ops::launch_sgemm_tn(input_cont.ptr<float>(), weight_cont.ptr<float>(),
                                         output.ptr<float>(), batch_size, out_features, in_features,
-                                        stream());
+                                        execution_stream);
 
             if (bias.is_valid()) {
                 const int total = static_cast<int>(batch_size * out_features);
                 tensor_ops::launch_bias_add(output.ptr<float>(), bias_cont->ptr<float>(),
                                             output.ptr<float>(), total,
                                             static_cast<int>(out_features), 1,
-                                            stream());
+                                            execution_stream);
             }
 
             std::vector<int> output_shape;
@@ -518,15 +534,17 @@ namespace lfs::core {
         const Tensor& weight_cont = weight.contiguous_read(weight_materialized);
         const Tensor& bias_cont = bias.contiguous_read(bias_materialized);
 
-        pin_operands({&weight_cont, &input_cont});
+        pin_operands({&weight_cont, &input_cont, &bias_cont});
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &weight_cont, &input_cont, &bias_cont}, output.stream());
         tensor_ops::launch_sgemm(weight_cont.ptr<float>(), input_cont.ptr<float>(),
-                                 output.ptr<float>(), C_out, S, C_in, stream());
+                                 output.ptr<float>(), C_out, S, C_in, execution_stream);
 
         const int total = static_cast<int>(N * C_out * H * W);
         tensor_ops::launch_bias_add(output.ptr<float>(), bias_cont.ptr<float>(),
                                     output.ptr<float>(), total,
                                     static_cast<int>(C_out), static_cast<int>(S),
-                                    stream());
+                                    execution_stream);
     }
 
     void Tensor::relu_out(Tensor& output) const {
@@ -542,8 +560,10 @@ namespace lfs::core {
 
         const Tensor& input_cont = is_contiguous() ? *this : contiguous();
         pin_operands({&input_cont, &output});
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &input_cont}, output.stream());
         tensor_ops::launch_relu(input_cont.ptr<float>(), output.ptr<float>(),
-                                static_cast<int>(numel()), stream());
+                                static_cast<int>(numel()), execution_stream);
     }
 
     void Tensor::conv1x1_bias_relu_out(const Tensor& weight, const Tensor& bias, Tensor& output) const {
@@ -612,22 +632,24 @@ namespace lfs::core {
         const Tensor& bias_cont = bias.contiguous_read(bias_materialized);
 
         const size_t output_size = C_out * S;
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &weight_cont, &input_cont, &bias_cont}, output.stream());
         if (output_size >= 500000) {
             // Large outputs: use fused kernel to save memory bandwidth
             pin_operands({&weight_cont, &input_cont, &bias_cont});
             tensor_ops::launch_sgemm_bias_relu(weight_cont.ptr<float>(), input_cont.ptr<float>(),
                                                bias_cont.ptr<float>(), output.ptr<float>(),
-                                               C_out, S, C_in, stream());
+                                               C_out, S, C_in, execution_stream);
         } else {
             // Small outputs: separate kernels have less overhead
             pin_operands({&weight_cont, &input_cont, &bias_cont});
             tensor_ops::launch_sgemm(weight_cont.ptr<float>(), input_cont.ptr<float>(),
-                                     output.ptr<float>(), C_out, S, C_in, stream());
+                                     output.ptr<float>(), C_out, S, C_in, execution_stream);
             const int total = static_cast<int>(N * C_out * H * W);
             tensor_ops::launch_bias_relu(output.ptr<float>(), bias_cont.ptr<float>(),
                                          output.ptr<float>(), total,
                                          static_cast<int>(C_out), static_cast<int>(S),
-                                         stream());
+                                         execution_stream);
         }
     }
 
@@ -675,9 +697,11 @@ namespace lfs::core {
 
         const Tensor& input_cont = is_contiguous() ? *this : contiguous();
         pin_operands({&input_cont, &output});
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &input_cont}, output.stream());
         tensor_ops::launch_max_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
                                       N, C, H_in, W_in, H_out, W_out,
-                                      kernel_size, stride, padding, stream());
+                                      kernel_size, stride, padding, execution_stream);
     }
 
     void Tensor::adaptive_avg_pool2d_out(int output_h, int output_w, Tensor& output) const {
@@ -714,8 +738,10 @@ namespace lfs::core {
 
         const Tensor& input_cont = is_contiguous() ? *this : contiguous();
         pin_operands({&input_cont, &output});
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &input_cont}, output.stream());
         tensor_ops::launch_adaptive_avg_pool2d(input_cont.ptr<float>(), output.ptr<float>(),
-                                               N, C, H_in, W_in, output_h, output_w, stream());
+                                               N, C, H_in, W_in, output_h, output_w, execution_stream);
     }
 
     void Tensor::linear_bias_relu_out(const Tensor& weight, const Tensor& bias, Tensor& output) const {
@@ -781,16 +807,18 @@ namespace lfs::core {
                                       ? &bias.contiguous_read(bias_materialized)
                                       : &bias;
 
-        pin_operands({&input_cont, &weight_cont});
+        pin_operands({&input_cont, &weight_cont, bias_cont});
+        const cudaStream_t execution_stream =
+            prepare_inputs_for_stream({&output, &input_cont, &weight_cont, bias_cont}, output.stream());
         tensor_ops::launch_sgemm_tn(input_cont.ptr<float>(), weight_cont.ptr<float>(),
                                     output.ptr<float>(), batch_size, out_features, in_features,
-                                    stream());
+                                    execution_stream);
 
         const int total = static_cast<int>(batch_size * out_features);
         tensor_ops::launch_bias_relu(output.ptr<float>(), bias_cont->ptr<float>(),
                                      output.ptr<float>(), total,
                                      static_cast<int>(out_features), 1,
-                                     stream());
+                                     execution_stream);
     }
 
     void Tensor::linear_out(const Tensor& weight, const Tensor& bias, Tensor& output) const {
@@ -862,16 +890,20 @@ namespace lfs::core {
                                       : &bias;
 
         pin_operands({&input_cont, &weight_cont});
+        const cudaStream_t execution_stream =
+            bias.is_valid()
+                ? prepare_inputs_for_stream({&output, &input_cont, &weight_cont, bias_cont}, output.stream())
+                : prepare_inputs_for_stream({&output, &input_cont, &weight_cont}, output.stream());
         tensor_ops::launch_sgemm_tn(input_cont.ptr<float>(), weight_cont.ptr<float>(),
                                     output.ptr<float>(), batch_size, out_features, in_features,
-                                    stream());
+                                    execution_stream);
 
         if (bias.is_valid()) {
             const int total = static_cast<int>(batch_size * out_features);
             tensor_ops::launch_bias_add(output.ptr<float>(), bias_cont->ptr<float>(),
                                         output.ptr<float>(), total,
                                         static_cast<int>(out_features), 1,
-                                        stream());
+                                        execution_stream);
         }
     }
 

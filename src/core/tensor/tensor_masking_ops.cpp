@@ -89,6 +89,11 @@ namespace lfs::core {
             if (indices.numel() == 0) {
                 return;
             }
+            // Int32 values always fit in Int32 kernel range; skip host download
+            // when bounds checking is disabled (e.g. Clamp / Wrap modes).
+            if (!check_bounds && indices.dtype() == DataType::Int32) {
+                return;
+            }
 
             // D2H value scan — retained for gather/scatter/etc. Removed ONLY on
             // the converted index_select Assert CUDA path (sign-off 4); that path
@@ -501,10 +506,12 @@ namespace lfs::core {
         }
         // Phase 6C-P3 sign-off 4: on the converted index_select Assert CUDA path,
         // keep host-only dtype/empty/upper-bound checks and drop the D2H value
-        // scan. Release safety transfers to the device fault record. All other
-        // modes/devices retain the full assert_index_tensor scan.
+        // scan. Release safety transfers to the device fault record. For Int64
+        // indices, check range before narrowing to Int32 so values outside int32
+        // range cannot silently truncate to in-bounds indices.
         const bool device_fault_assert_path =
-            device_ == Device::CUDA && mode == BoundaryMode::Assert;
+            device_ == Device::CUDA && mode == BoundaryMode::Assert &&
+            indices.dtype() == DataType::Int32;
         if (device_fault_assert_path) {
             assert_index_tensor_host_only(indices, shape_[dim], "index_select_into");
         } else {
@@ -865,6 +872,9 @@ namespace lfs::core {
                            "rank-1 scatter_ requires a rank-1 source");
             LFS_ASSERT_MSG(idx.numel() == src.numel(),
                            "rank-1 scatter_ index and source lengths must match");
+            if (idx.numel() == 0) {
+                return *this;
+            }
 
             auto indices_same_device = ensure_same_device(idx);
             auto src_same_device = ensure_same_device(src);
@@ -947,6 +957,9 @@ namespace lfs::core {
         LFS_ASSERT_MSG(src.shape() == TensorShape(expected_shape),
                        std::format("scatter_ source shape mismatch: expected {}, got {}",
                                    TensorShape(expected_shape).str(), src.shape().str()));
+        if (idx.numel() == 0 || src.numel() == 0) {
+            return *this;
+        }
 
         auto idx_same_device = ensure_same_device(idx);
         auto src_same_device = ensure_same_device(src);
@@ -1122,6 +1135,9 @@ namespace lfs::core {
 
         LFS_ASSERT_MSG(src.shape() == TensorShape(expected_src_shape),
                        "index_copy_ source shape does not match indices and destination");
+        if (idx.numel() == 0 || src.numel() == 0) {
+            return *this;
+        }
 
         auto idx_same_device = ensure_same_device(idx);
         auto src_same_device = ensure_same_device(src);
@@ -1237,6 +1253,9 @@ namespace lfs::core {
         if (shape_.rank() == 1 && dim == 0) {
             LFS_ASSERT_MSG(src.ndim() == 1 && src.numel() == idx.numel(),
                            "rank-1 index_add_ source must match the index length");
+            if (idx.numel() == 0) {
+                return *this;
+            }
 
             auto idx_same_device = ensure_same_device(idx);
             auto src_same_device = ensure_same_device(src);
@@ -1333,6 +1352,9 @@ namespace lfs::core {
         LFS_ASSERT_MSG(src.shape() == TensorShape(expected_shape),
                        std::format("index_add_ source shape mismatch: expected {}, got {}",
                                    TensorShape(expected_shape).str(), src.shape().str()));
+        if (idx.numel() == 0 || src.numel() == 0) {
+            return *this;
+        }
 
         auto idx_same_device = ensure_same_device(idx);
         auto src_same_device = ensure_same_device(src);
@@ -2225,6 +2247,11 @@ namespace lfs::core {
             bool_mask = effective_mask->to(DataType::Bool);
             effective_mask = &bool_mask;
         }
+        Tensor broadcast_mask;
+        if (effective_mask->shape() != tensor_->shape()) {
+            broadcast_mask = effective_mask->broadcast_to(tensor_->shape()).contiguous();
+            effective_mask = &broadcast_mask;
+        }
 
         Tensor source_materialized;
         const Tensor* effective_source = nullptr;
@@ -2251,44 +2278,49 @@ namespace lfs::core {
             return;
         }
 
-        auto selected = tensor_->masked_select(mask_);
-        LFS_ASSERT_MSG(selected.numel() == other.numel(),
+        const size_t selected_count = mask_.count_nonzero();
+        LFS_ASSERT_MSG(selected_count == other.numel(),
                        "masked assignment value count must equal selected element count");
+        if (selected_count == 0) {
+            return;
+        }
 
         if (tensor_->device() == Device::CUDA) {
             pin_operands({tensor_, &mask_, &other});
+            const cudaStream_t execution_stream =
+                prepare_inputs_for_stream({tensor_, &mask_, &other}, tensor_->stream());
             switch (tensor_->dtype()) {
             case DataType::Float32:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<float>(),
                                                   mask_.ptr<unsigned char>(), other.ptr<float>(),
-                                                  tensor_->numel(), other.numel(), tensor_->stream());
+                                                  tensor_->numel(), other.numel(), execution_stream);
                 break;
             case DataType::Float16:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<__half>(),
                                                   mask_.ptr<unsigned char>(), other.ptr<__half>(),
-                                                  tensor_->numel(), other.numel(), tensor_->stream());
+                                                  tensor_->numel(), other.numel(), execution_stream);
                 break;
             case DataType::Int32:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<int32_t>(),
                                                   mask_.ptr<unsigned char>(), other.ptr<int32_t>(),
-                                                  tensor_->numel(), other.numel(), tensor_->stream());
+                                                  tensor_->numel(), other.numel(), execution_stream);
                 break;
             case DataType::Int64:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<int64_t>(),
                                                   mask_.ptr<unsigned char>(), other.ptr<int64_t>(),
-                                                  tensor_->numel(), other.numel(), tensor_->stream());
+                                                  tensor_->numel(), other.numel(), execution_stream);
                 break;
             case DataType::UInt32:
                 tensor_ops::launch_masked_scatter(
                     reinterpret_cast<int32_t*>(const_cast<Tensor*>(tensor_)->ptr<uint32_t>()),
                     mask_.ptr<unsigned char>(), reinterpret_cast<const int32_t*>(other.ptr<uint32_t>()),
-                    tensor_->numel(), other.numel(), tensor_->stream());
+                    tensor_->numel(), other.numel(), execution_stream);
                 break;
             case DataType::UInt8:
             case DataType::Bool:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<uint8_t>(),
                                                   mask_.ptr<unsigned char>(), other.ptr<uint8_t>(),
-                                                  tensor_->numel(), other.numel(), tensor_->stream());
+                                                  tensor_->numel(), other.numel(), execution_stream);
                 break;
             }
             LFS_CUDA_CHECK(cudaGetLastError());

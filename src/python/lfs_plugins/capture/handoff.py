@@ -28,7 +28,7 @@ SLAM_STEPS = (
     ("Refining poses", ("refining",)),
     ("Colouring cloud", ("colorizing",)),
 )
-SCENE_PUBLISH_INTERVAL_S = 0.05
+SCENE_PUBLISH_INTERVAL_S = 0.033
 SLAM_BULK_PUBLISH_INTERVAL_S = 1.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
@@ -92,6 +92,30 @@ class _HandoffCancel:
 
     def is_set(self) -> bool:
         return self._event.is_set()
+
+
+def _handoff_progress_reporter(cancel, progress_state):
+    last_redraw = 0.0
+
+    def report(phase, completed, total):
+        nonlocal last_redraw
+        if cancel.is_set():
+            return
+        previous = progress_state[0]
+        current = (phase, completed, total)
+        if current == previous:
+            return
+        progress_state[0] = current
+        now = time.monotonic()
+        if previous is not None and previous[0] == phase and completed != total and now - last_redraw < 0.10:
+            return
+        last_redraw = now
+        try:
+            lf.ui.request_redraw()
+        except Exception:
+            pass
+
+    return report
 
 
 def _supports_kwarg(fn, name: str) -> bool:
@@ -618,6 +642,9 @@ class SlamHandoffMixin:
     def _poll_slam(self) -> bool:
         if self.session is None:
             return False
+        # The training scene owns the data now. Avoid waiting on the session cleanup lock.
+        if self.slam_phase == "done" and self.handoff_phase in ("settling", "handed_off"):
+            return False
         now = time.monotonic()
         if self.publisher is not None and self.publisher.name:
             self.publisher.tick_visuals()
@@ -1012,7 +1039,7 @@ class SlamHandoffMixin:
             and self.stage == 4
             and self.handoff_phase == "ready"
             and not self._advanced
-            and time.monotonic() - self.finished_at >= 2.5
+            and time.monotonic() - self.finished_at >= 0.25
         ):
             self._advanced = True
             self.open_stage(5)
@@ -1020,7 +1047,7 @@ class SlamHandoffMixin:
         if self.collapse_state != "armed":
             return
         since = time.monotonic() - (self.track_done_at or self.finished_at)
-        if since < 1.2:
+        if since < 0.25:
             return
         if self._pointer_in_timeline:
             self.collapse_state = "cancelled"
@@ -1457,15 +1484,7 @@ class SlamHandoffMixin:
         progress_state = [None]
         session = self.session
         extra_sources = self._protected_source_paths()
-
-        def report(phase, completed, total):
-            if cancel.is_set():
-                return
-            progress_state[0] = (phase, completed, total)
-            try:
-                lf.ui.request_redraw()
-            except Exception:
-                pass
+        report = _handoff_progress_reporter(cancel, progress_state)
 
         if export_only:
             future = self.pool.submit(
@@ -1617,15 +1636,7 @@ class SlamHandoffMixin:
         cancel = _HandoffCancel()
         output_transform = self._dataset_output_transform()
         transform_kwargs = {"output_transform": output_transform} if output_transform is not None else {}
-
-        def report(phase, completed, total):
-            if cancel.is_set():
-                return
-            progress_state[0] = (phase, completed, total)
-            try:
-                lf.ui.request_redraw()
-            except Exception:
-                pass
+        report = _handoff_progress_reporter(cancel, progress_state)
 
         def run():
             if cancel.is_set():
@@ -1669,6 +1680,7 @@ class SlamHandoffMixin:
         self.dataset_export_progress = progress_state
         self.dataset_export_cancel = cancel
         self._shown_export_progress = None
+        self._export_phase_timing = None
         self._export_has_undistort = False
         self.dataset_export_only = False
         self.handoff_future = self.pool.submit(run)
@@ -1813,12 +1825,15 @@ class SlamHandoffMixin:
         if isinstance(result, tuple) and len(result) >= 2 and hasattr(result[1], "cleanup"):
             self._schedule_handoff_cleanup(result[1].cleanup)
 
-    def _schedule_handoff_cleanup(self, cleanup, *args) -> None:
-        try:
-            self.pool.submit(cleanup, *args)
-        except RuntimeError:
-            # The executor is shutting down. Release the staging/backup here.
-            cleanup(*args)
+    def _schedule_handoff_cleanup(self, cleanup, *args):
+        submit = getattr(getattr(self, "pool", None), "submit", None)
+        if callable(submit):
+            try:
+                return submit(cleanup, *args)
+            except RuntimeError:
+                pass  # Executor shutdown.
+        cleanup(*args)
+        return None
 
     def _discard_stale_handoff(self) -> None:
         if self.dataset_export_cancel is not None:
@@ -1845,7 +1860,14 @@ class SlamHandoffMixin:
         if self.dataset_export_progress is not None:
             now = time.monotonic()
             current_progress = self.dataset_export_progress[0]
-            if current_progress != self._shown_export_progress:
+            shown = self._shown_export_progress
+            elapsed = now - float(getattr(self, "_export_ui_tick", 0.0) or 0.0)
+            changed = current_progress != shown
+            immediate = (
+                shown is None or current_progress is None or current_progress[0] != shown[0]
+                or current_progress[1] == current_progress[2]
+            )
+            if changed and (immediate or elapsed >= 0.125):
                 prev_timing = getattr(self, "_export_phase_timing", None)
                 if current_progress is not None:
                     cur_phase, cur_done, _cur_total = current_progress
@@ -1856,7 +1878,7 @@ class SlamHandoffMixin:
                 self._shown_export_progress = current_progress
                 self._export_ui_tick = now
                 self.touch()
-            elif now - float(getattr(self, "_export_ui_tick", 0.0) or 0.0) >= 1.0:
+            elif elapsed >= 1.0:
                 self._export_ui_tick = now
                 self.touch()
         if self.handoff_future is not None:
@@ -2132,10 +2154,41 @@ class SlamHandoffMixin:
                         log.warn(f"Capture: could not attach exported camera masks: {exc}")
         self.handoff_counts["cameras"] = len(names)
         self.handoff_counts["disabled"] = 0
+        self._release_slam_handoff_resources()
         self.handoff_phase = "settling"
         self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
         _request_overlay_sync()
         self.touch()
+
+    def _release_slam_handoff_resources(self) -> None:
+        """Retire resident SLAM GPU/host caches once the training scene owns the dataset."""
+        pub = getattr(self, "publisher", None)
+        release_pub = getattr(pub, "release_gpu_resources", None)
+        if callable(release_pub):
+            try:
+                release_pub()
+            except Exception:
+                pass
+        snap = getattr(self, "snap", None)
+        if isinstance(snap, dict):
+            for key in ("preview", "preview_right", "preview_ref", "preview_ref_right"):
+                if snap.get(key) is not None:
+                    snap[key] = None
+        # The bound method keeps this session alive even if a new capture starts.
+        self._handoff_release_future = None
+        release_sess = getattr(getattr(self, "session", None), "release_finished_resources", None)
+        if callable(release_sess):
+            def release_session():
+                try:
+                    release_sess()
+                except Exception:
+                    pass
+                try:
+                    lf.ui.request_redraw()
+                except Exception:
+                    pass
+
+            self._handoff_release_future = self._schedule_handoff_cleanup(release_session)
 
     @staticmethod
     def loaded_bounds():
@@ -2166,7 +2219,12 @@ class SlamHandoffMixin:
             return
         now = time.monotonic()
         if st["framed_at"] is None:
-            if now - st["t0"] < 1.2:
+            rel_fut = getattr(self, "_handoff_release_future", None)
+            if rel_fut is not None and callable(getattr(rel_fut, "done", None)) and rel_fut.done() is False:
+                return
+            self._handoff_release_future = None
+            min_settle = 0.0 if (getattr(self, "handoff_counts", None) or {}).get("in_memory") else 0.15
+            if now - st["t0"] < min_settle:
                 return
             settings = lf.get_render_settings()
             if settings is not None:

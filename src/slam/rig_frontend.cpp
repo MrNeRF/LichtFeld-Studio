@@ -100,12 +100,14 @@ namespace lfs::slam::rig {
             const auto& image = frame.cameras[camera].rgb;
             const auto& preview = frame.cameras[camera].preview_rgb;
             const auto& raw_mask = frame.cameras[camera].mask;
+            core::Tensor mask_owner;
             const uint8_t* mask_ptr = nullptr;
             bool mask_pre_eroded = false;
             int mask_w = 0, mask_h = 0;
             if (raw_mask.is_valid() && raw_mask.device() == core::Device::CPU &&
                 raw_mask.dtype() == core::DataType::UInt8 && raw_mask.ndim() == 2 &&
                 raw_mask.shape()[0] > 0 && raw_mask.shape()[1] > 0) {
+                std::lock_guard lock(mask_cache_mutex_);
                 auto& cache = mask_cache_[camera];
                 const bool same_static_mask =
                     cache.source_ref.is_valid() && cache.source_ref.ptr<uint8_t>() == raw_mask.ptr<uint8_t>() &&
@@ -113,12 +115,14 @@ namespace lfs::slam::rig {
                 if (same_static_mask) {
                     if (!cache.eroded.is_valid())
                         cache.eroded = erodeBinaryMaskU8(raw_mask, 7);
-                    mask_ptr = cache.eroded.ptr<uint8_t>();
+                    mask_owner = cache.eroded;
+                    mask_ptr = mask_owner.ptr<uint8_t>();
                     mask_pre_eroded = true;
                 } else {
                     cache.source_ref = raw_mask;
                     cache.eroded = {};
-                    mask_ptr = raw_mask.ptr<uint8_t>();
+                    mask_owner = raw_mask;
+                    mask_ptr = mask_owner.ptr<uint8_t>();
                 }
                 mask_h = int(raw_mask.shape()[0]);
                 mask_w = int(raw_mask.shape()[1]);

@@ -2,21 +2,28 @@
 #include "shader_variants.hpp"
 
 #include "core/logger.hpp"
+#include "core/path_utils.hpp"
 #include "custom_effect_layout.h"
+#include "diagnostics/vram_profiler.hpp"
 #include "viewport_scratch_bucket.h"
 #include "visible_mask.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <csignal>
 #include <cstring>
+#include <exception>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -162,9 +169,7 @@ namespace {
     }
 } // namespace
 
-VulkanGSRenderer::VulkanGSRenderer()
-    : VulkanGSPipeline() {
-}
+VulkanGSRenderer::VulkanGSRenderer() = default;
 
 VulkanGSRenderer::~VulkanGSRenderer() noexcept {
     cancelCommandBatch();
@@ -967,6 +972,336 @@ bool VulkanGSRenderer::invalidateReadbackBuffer(_VulkanBuffer& buffer, VkDeviceS
     return true;
 }
 
+std::vector<VulkanGSRendererBase::Builtins::Job> VulkanGSRendererBase::Builtins::jobs(
+    const std::map<std::string, std::string>& paths, const bool float16) {
+    std::vector<Job> result;
+    const auto add = [&](_ComputePipeline& target, const char* key, uint32_t workgroup_x = 0) {
+        result.push_back({&target, paths.at(key), workgroup_x});
+    };
+    const auto optional = [&](_ComputePipeline& target, const char* key) {
+        if (const auto it = paths.find(key); it != paths.end())
+            result.push_back({&target, it->second, 0});
+    };
+    constexpr uint32_t visible_size = lfs::rendering::vulkan::visible_mask::kWorkgroupSize;
+    static_assert(visible_size == 128u);
+    add(pipeline_projection_forward, "projection_forward");
+    add(pipeline_projection_forward_3dgut, "projection_forward_3dgut");
+    add(pipeline_selection_mask, "selection_mask");
+    add(pipeline_selection_polygon_rasterize, "selection_polygon_rasterize");
+    add(pipeline_generate_keys_wave, "generate_keys_wave");
+    // The two sort directions use identical layouts but have independent
+    // program identities for custom and export variant swaps.
+    for (int i = 0; i < 2; ++i) {
+        add(pipeline_compute_tile_ranges[i], "compute_tile_ranges");
+        add(pipeline_compute_tile_ranges_and_batch_counts[i], "compute_tile_ranges_and_batch_counts");
+        add(pipeline_rasterize_outline[i], "rasterize_outline");
+        add(pipeline_rasterize_outline_gut[i], "rasterize_outline_gut");
+        add(pipeline_rasterize_outline_gut_rad[i], "rasterize_outline_gut_rad");
+        add(pipeline_rasterize_outline_gut_plain_rad[i], "rasterize_outline_gut_plain_rad");
+        add(pipeline_rasterize_outline_plain[i], "rasterize_outline_plain");
+        add(pipeline_rasterize_outline_gut_plain[i], "rasterize_outline_gut_plain");
+        add(pipeline_rasterize_forward[i], "rasterize_forward");
+        add(pipeline_rasterize_forward_3dgut[i], "rasterize_forward_3dgut");
+        add(pipeline_rasterize_forward_plain[i], "rasterize_forward_plain");
+        add(pipeline_rasterize_stochastic[i], "rasterize_stochastic");
+        add(pipeline_rasterize_stochastic_plain[i], "rasterize_stochastic_plain");
+        add(pipeline_rasterize_forward_3dgut_plain[i], "rasterize_forward_3dgut_plain");
+        add(pipeline_rasterize_forward_3dgut_rad[i], "rasterize_forward_3dgut_rad");
+        add(pipeline_rasterize_forward_3dgut_plain_rad[i], "rasterize_forward_3dgut_plain_rad");
+        add(pipeline_rasterize_forward_light[i], "rasterize_forward_light");
+        add(pipeline_rasterize_forward_light_plain[i], "rasterize_forward_light_plain");
+        add(pipeline_rasterize_forward_batches[i], "rasterize_forward_batches");
+        add(pipeline_rasterize_forward_batches_plain[i], "rasterize_forward_batches_plain");
+    }
+    add(pipeline_tile_batch_descriptors, "tile_batch_descriptors");
+    add(pipeline_stochastic_reuse, "stochastic_reuse");
+    add(pipeline_stochastic_resolve, "stochastic_resolve");
+    add(pipeline_compose_tile_batches, "compose_tile_batches");
+    add(pipeline_compose_tile_batches_plain, "compose_tile_batches_plain");
+    add(pipeline_cumsum.single_pass, "cumsum_single_pass");
+    add(pipeline_cumsum.block_scan, "cumsum_block_scan");
+    add(pipeline_cumsum.scan_block_sums, "cumsum_scan_block_sums");
+    add(pipeline_cumsum.add_block_offsets, "cumsum_add_block_offsets");
+    add(pipeline_radix_histogram_clear, "radix_histogram_clear");
+    add(pipeline_outline_resolve, "selection_outline_resolve");
+    add(pipeline_outline_seeds, "selection_outline_seeds");
+    add(pipeline_outline_horizontal, "selection_outline_horizontal");
+    add(pipeline_outline_background_init, "selection_outline_background_init");
+    add(pipeline_outline_background_union, "selection_outline_background_union");
+    add(pipeline_outline_coverage, "selection_outline_coverage");
+    add(pipeline_outline_mask, "selection_outline_mask");
+    add(pipeline_outline_tiles, "selection_outline_tiles");
+    add(pipeline_expected_depth_finalize, "expected_depth_finalize");
+    add(pipeline_sorting_indirect_1.upsweep, "radix_sort/upsweep_indirect");
+    add(pipeline_sorting_indirect_1.spine, "radix_sort/spine_indirect");
+    add(pipeline_sorting_indirect_1.downsweep, "radix_sort/downsweep_indirect");
+    add(pipeline_sorting_indirect_2.upsweep, "radix_sort/upsweep_indirect");
+    add(pipeline_sorting_indirect_2.spine, "radix_sort/spine_indirect");
+    add(pipeline_sorting_indirect_2.downsweep, "radix_sort/downsweep_indirect");
+    add(pipeline_apply_depth_ordering, "apply_depth_ordering");
+    add(pipeline_visible_flags, "visible_flags", visible_size);
+    add(pipeline_prepare_visible_sort, "prepare_visible_sort");
+    add(pipeline_prepare_tile_sort, "prepare_tile_sort");
+    add(pipeline_compact_visible_primitives, "compact_visible_primitives", visible_size);
+    add(pipeline_lod_map_indices, "lod_map_indices");
+    add(pipeline_lod_select_threshold, "lod_select_threshold");
+    // Trainer builds may omit viewer-only shaders.
+    optional(pipeline_lod_compact_touch, "lod_compact_touch");
+    optional(pipeline_cull_splats, "cull_splats");
+    optional(pipeline_cull_prepare, "cull_prepare");
+    optional(pipeline_projection_forward_survivors, "projection_forward_survivors");
+    optional(pipeline_projection_forward_quant, "projection_forward_quant");
+    optional(pipeline_projection_forward_quant_3dgut, "projection_forward_quant_3dgut");
+    optional(pipeline_projection_forward_quant_survivors, "projection_forward_quant_survivors");
+    optional(pipeline_projection_forward_shn_f16, "projection_forward_shn_f16");
+    optional(pipeline_projection_forward_shn_f16_3dgut, "projection_forward_shn_f16_3dgut");
+    optional(pipeline_projection_forward_shn_f16_survivors, "projection_forward_shn_f16_survivors");
+    optional(pipeline_projection_forward_shn_q16, "projection_forward_shn_q16");
+    optional(pipeline_projection_forward_shn_q16_3dgut, "projection_forward_shn_q16_3dgut");
+    optional(pipeline_projection_forward_shn_q16_survivors, "projection_forward_shn_q16_survivors");
+    optional(pipeline_prepare_visible_chain, "prepare_visible_chain");
+    optional(pipeline_copy_visible_indices, "copy_visible_indices");
+    optional(pipeline_prepare_stable_depth_sort, "prepare_stable_depth_sort");
+    optional(pipeline_cumsum_indirect.block_scan, "cumsum_block_scan_indirect");
+    optional(pipeline_cumsum_indirect.scan_block_sums, "cumsum_scan_block_sums_indirect");
+    optional(pipeline_cumsum_indirect.add_block_offsets, "cumsum_add_block_offsets_indirect");
+    optional(pipeline_prepare_tile_sort_visible, "prepare_tile_sort_visible");
+    optional(pipeline_wave_partition, "wave_partition");
+    optional(pipeline_wave_partition_visible, "wave_partition_visible");
+    if (float16) {
+        optional(pipeline_macro_coverage, "macro_coverage");
+        optional(pipeline_generate_macro_keys_wave, "generate_macro_keys_wave");
+        optional(pipeline_macro_batch_prepare, "macro_batch_prepare");
+        for (int i = 0; i < 2; ++i) {
+            optional(pipeline_compute_macro_ranges[i], "compute_macro_ranges");
+            optional(pipeline_macro_raster[i], "macro_raster");
+            optional(pipeline_macro_raster_fp32[i], "macro_raster_fp32");
+            optional(pipeline_macro_raster_overlays[i], "macro_raster_overlays");
+            optional(pipeline_macro_raster_overlays_fp32[i], "macro_raster_overlays_fp32");
+            optional(pipeline_macro_compose[i], "macro_compose");
+            optional(pipeline_macro_compose_overlays[i], "macro_compose_overlays");
+        }
+    }
+    return result;
+}
+
+namespace {
+    bool deviceSupportsFloat16Storage(VkPhysicalDevice physical_device) {
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceVulkan11Features f11{};
+        f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        f11.pNext = &f12;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f11;
+        vkGetPhysicalDeviceFeatures2(physical_device, &f2);
+        return f12.shaderFloat16 == VK_TRUE && f11.storageBuffer16BitAccess == VK_TRUE;
+    }
+
+    // Keep the diagnostic names used by the path overload in gs_pipeline.cpp.
+    std::string builtinLabel(const std::string& path) {
+        const auto stem = lfs::core::path_to_utf8(lfs::core::utf8_to_path(path).stem());
+        if (stem == "projection_forward")
+            return "projection_forward/standard";
+        if (stem == "projection_forward_3dgut")
+            return "projection_forward/3dgut";
+        if (stem == "rasterize_forward")
+            return "rasterize_forward/standard";
+        if (stem == "rasterize_forward_3dgut")
+            return "rasterize_forward/3dgut";
+        if (stem == "rasterize_forward_plain")
+            return "rasterize_forward/standard_plain";
+        if (stem == "rasterize_forward_3dgut_plain")
+            return "rasterize_forward/3dgut_plain";
+        if (stem.starts_with("cumsum_"))
+            return "cumsum/" + stem.substr(7);
+        return stem.empty() ? "unnamed" : stem;
+    }
+
+    VkPipelineCache createCache(VkDevice device, std::span<const std::byte> seed) {
+        VkPipelineCacheCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        info.initialDataSize = seed.size();
+        info.pInitialData = seed.empty() ? nullptr : seed.data();
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        VkResult result = vkCreatePipelineCache(device, &info, nullptr, &cache);
+        if (result != VK_SUCCESS && !seed.empty()) {
+            info.initialDataSize = 0;
+            info.pInitialData = nullptr;
+            result = vkCreatePipelineCache(device, &info, nullptr, &cache);
+        }
+        if (result != VK_SUCCESS)
+            lfs::rendering::throw_vk_result(result, "vkCreatePipelineCache",
+                                            "VkSplat worker cache creation failed", LFS_SOURCE_SITE_CURRENT());
+        return cache;
+    }
+} // namespace
+
+std::vector<std::byte> VulkanGSRenderer::snapshotPipelineCache(VkDevice device, VkPipelineCache cache) {
+    size_t size = 0;
+    if (!device || !cache || vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS || !size)
+        return {};
+    std::vector<std::byte> bytes(size);
+    if (vkGetPipelineCacheData(device, cache, &size, bytes.data()) != VK_SUCCESS)
+        return {};
+    bytes.resize(size);
+    return bytes;
+}
+
+void VulkanGSRenderer::buildPipelines(const ComputeBuildContext& context,
+                                      std::span<const VulkanGSRendererBase::Builtins::Job> programs,
+                                      VkPipelineCache destination, std::span<const std::byte> seed,
+                                      const std::stop_token& stop, std::vector<_ComputePipeline*>* registry) {
+    constexpr size_t max_workers = 8;
+    const size_t count = std::min<size_t>(max_workers, std::max<size_t>(1, std::thread::hardware_concurrency() / 2));
+    // Declared before the threads so even partial thread launch joins before rollback.
+    struct Build {
+        const ComputeBuildContext& context;
+        std::span<const VulkanGSRendererBase::Builtins::Job> programs;
+        std::array<VkPipelineCache, max_workers> caches{};
+        ~Build() {
+            for (const auto& job : programs)
+                destroyComputeProgram(context.device, context.dispatch, *job.target);
+            for (const auto cache : caches)
+                if (cache)
+                    vkDestroyPipelineCache(context.device, cache, nullptr);
+        }
+    } build{context, programs};
+    if (registry)
+        registry->reserve(registry->size() + programs.size());
+    std::vector<size_t> byte_sizes(programs.size());
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::array<std::exception_ptr, max_workers> errors{};
+    std::vector<std::jthread> workers;
+    workers.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        workers.emplace_back([&, i](std::stop_token local_stop) {
+            try {
+                if (stop.stop_requested() || local_stop.stop_requested())
+                    return;
+                const auto cache = createCache(context.device, seed);
+                build.caches[i] = cache;
+                while (!failed.load() && !stop.stop_requested() && !local_stop.stop_requested()) {
+                    const auto index = next.fetch_add(1);
+                    if (index >= programs.size())
+                        break;
+                    const auto& job = programs[index];
+                    const auto spirv = loadSpirv(job.path);
+                    const uint32_t checked = job.workgroup_x ? 1u : 0u;
+                    const ComputeProgramSpec spec{
+                        .label = builtinLabel(job.path),
+                        .bindings = job.target->buffer_layouts,
+                        .workgroup = {job.workgroup_x, checked, checked},
+                        .required_subgroup_size = SUBGROUP_SIZE,
+                    };
+                    if (auto prepared = prepareComputeProgram(context, *job.target, spec, spirv); !prepared)
+                        lfs::rendering::throw_vk_error(std::move(prepared).error().with_context(
+                            std::format("load '{}'", job.path), LFS_SOURCE_SITE_CURRENT()));
+                    if (stop.stop_requested() || local_stop.stop_requested() || failed.load())
+                        break;
+                    if (auto created = createComputePrograms(context, cache, {&job.target, 1}); !created)
+                        lfs::rendering::throw_vk_error(std::move(created).error());
+                    if (!registry) {
+                        destroyComputeProgram(context.device, context.dispatch, *job.target);
+                    } else {
+                        job.target->spirv_path = job.path;
+                        byte_sizes[index] = spirv.size() * sizeof(uint32_t);
+                    }
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
+                errors[i] = std::current_exception();
+                failed.store(true);
+            }
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+    for (const auto& error : errors)
+        if (error)
+            std::rethrow_exception(error);
+    if (stop.stop_requested())
+        return;
+
+    if (destination) {
+        const auto result = vkMergePipelineCaches(context.device, destination, static_cast<uint32_t>(count),
+                                                  build.caches.data());
+        if (result != VK_SUCCESS) {
+            if (!registry)
+                lfs::rendering::throw_vk_result(result, "vkMergePipelineCaches",
+                                                "VkSplat prewarm merge failed", LFS_SOURCE_SITE_CURRENT());
+            LOG_WARN("VkSplat worker cache merge failed ({})", static_cast<int>(result));
+        }
+    }
+    if (registry) {
+        // Publish only complete builds, in the same order as the original path.
+        for (size_t i = 0; i < programs.size(); ++i) {
+            const auto& job = programs[i];
+            if (job.path.contains("/generated/") || job.path.contains("\\generated\\")) {
+                lfs::diagnostics::VramProfiler::instance().recordStaticBytes(
+                    "vksplat.shaders.slang.spirv", job.target->diagnostic_name, byte_sizes[i]);
+            }
+        }
+        for (const auto& job : programs)
+            registry->push_back(job.target);
+        build.programs = {};
+    }
+}
+
+VkPipelineCache VulkanGSRenderer::prewarmPipelineCache(
+    VkDevice device, const std::map<std::string, std::string>& spirv_paths, const std::stop_token& stop) {
+    return prewarmPipelineCache(device, spirv_paths, stop, VK_NULL_HANDLE, {});
+}
+
+VkPipelineCache VulkanGSRenderer::prewarmPipelineCache(
+    VkDevice device, const std::map<std::string, std::string>& spirv_paths, const std::stop_token& stop,
+    VkPhysicalDevice physical_device, std::span<const std::byte> seed) {
+    if (!device || stop.stop_requested() || !vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR"))
+        return VK_NULL_HANDLE;
+    ComputeBuildContext context{};
+    context.device = device;
+    context.dispatch = lfs::rendering::VulkanDispatch::real();
+    context.limits.subgroupSize = SUBGROUP_SIZE;
+    if (physical_device) {
+        VkPhysicalDeviceSubgroupSizeControlProperties control{};
+        control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceSubgroupProperties subgroup{};
+        subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        subgroup.pNext = &control;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &subgroup;
+        vkGetPhysicalDeviceProperties2(physical_device, &props);
+        const auto& limits = props.properties.limits;
+        if (auto supported = validateVksplatPushConstantLimit(sizeof(VulkanGSRendererUniforms),
+                                                              limits.maxPushConstantsSize, props.properties.deviceName);
+            !supported)
+            throw lfs::Exception(std::move(supported).error());
+        context.limits.subgroupSize = subgroup.subgroupSize;
+        context.limits.minSubgroupSize = control.minSubgroupSize;
+        context.limits.maxSubgroupSize = control.maxSubgroupSize;
+        context.limits.requiredSubgroupSizeStages = control.requiredSubgroupSizeStages;
+        context.limits.maxWorkGroupInvocations = limits.maxComputeWorkGroupInvocations;
+        context.limits.maxWorkGroupSize = {limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupSize[1],
+                                           limits.maxComputeWorkGroupSize[2]};
+    }
+    VulkanGSRendererBase::Builtins scratch;
+    const auto programs = scratch.jobs(spirv_paths, !physical_device || deviceSupportsFloat16Storage(physical_device));
+    const auto cache = createCache(device, {});
+    try {
+        buildPipelines(context, programs, cache, seed, stop, nullptr);
+        if (!stop.stop_requested())
+            return cache;
+    } catch (...) {
+        vkDestroyPipelineCache(device, cache, nullptr);
+        throw;
+    }
+    vkDestroyPipelineCache(device, cache, nullptr);
+    return VK_NULL_HANDLE;
+}
+
 void VulkanGSRenderer::initializeExternal(const std::map<std::string, std::string>& spirv_paths,
                                           VkInstance external_instance,
                                           VkPhysicalDevice external_physical_device,
@@ -1001,146 +1336,11 @@ void VulkanGSRenderer::initializeExternal(const std::map<std::string, std::strin
             LFS_SOURCE_SITE_CURRENT());
     }
 
-    createComputePipeline(pipeline_projection_forward, spirv_paths.at("projection_forward"));
-    createComputePipeline(pipeline_projection_forward_3dgut, spirv_paths.at("projection_forward_3dgut"));
-    createComputePipeline(pipeline_selection_mask, spirv_paths.at("selection_mask"));
-    createComputePipeline(pipeline_selection_polygon_rasterize, spirv_paths.at("selection_polygon_rasterize"));
-    createComputePipeline(pipeline_generate_keys_wave, spirv_paths.at("generate_keys_wave"));
-    for (int i = 0; i < 2; ++i) {
-        createComputePipeline(pipeline_compute_tile_ranges[i], spirv_paths.at("compute_tile_ranges"));
-        createComputePipeline(pipeline_compute_tile_ranges_and_batch_counts[i],
-                              spirv_paths.at("compute_tile_ranges_and_batch_counts"));
-        createComputePipeline(pipeline_rasterize_outline[i], spirv_paths.at("rasterize_outline"));
-        createComputePipeline(pipeline_rasterize_outline_gut[i], spirv_paths.at("rasterize_outline_gut"));
-        createComputePipeline(pipeline_rasterize_outline_gut_rad[i], spirv_paths.at("rasterize_outline_gut_rad"));
-        createComputePipeline(pipeline_rasterize_outline_gut_plain_rad[i], spirv_paths.at("rasterize_outline_gut_plain_rad"));
-        createComputePipeline(pipeline_rasterize_outline_plain[i], spirv_paths.at("rasterize_outline_plain"));
-        createComputePipeline(pipeline_rasterize_outline_gut_plain[i], spirv_paths.at("rasterize_outline_gut_plain"));
-        createComputePipeline(pipeline_rasterize_forward[i], spirv_paths.at("rasterize_forward"));
-        createComputePipeline(pipeline_rasterize_forward_3dgut[i], spirv_paths.at("rasterize_forward_3dgut"));
-        createComputePipeline(pipeline_rasterize_forward_plain[i], spirv_paths.at("rasterize_forward_plain"));
-        createComputePipeline(pipeline_rasterize_stochastic[i], spirv_paths.at("rasterize_stochastic"));
-        createComputePipeline(pipeline_rasterize_stochastic_plain[i], spirv_paths.at("rasterize_stochastic_plain"));
-        createComputePipeline(pipeline_rasterize_forward_3dgut_plain[i], spirv_paths.at("rasterize_forward_3dgut_plain"));
-        createComputePipeline(pipeline_rasterize_forward_3dgut_rad[i], spirv_paths.at("rasterize_forward_3dgut_rad"));
-        createComputePipeline(pipeline_rasterize_forward_3dgut_plain_rad[i],
-                              spirv_paths.at("rasterize_forward_3dgut_plain_rad"));
-        createComputePipeline(pipeline_rasterize_forward_light[i],
-                              spirv_paths.at("rasterize_forward_light"));
-        createComputePipeline(pipeline_rasterize_forward_light_plain[i],
-                              spirv_paths.at("rasterize_forward_light_plain"));
-        createComputePipeline(pipeline_rasterize_forward_batches[i],
-                              spirv_paths.at("rasterize_forward_batches"));
-        createComputePipeline(pipeline_rasterize_forward_batches_plain[i],
-                              spirv_paths.at("rasterize_forward_batches_plain"));
-    }
-    createComputePipeline(pipeline_tile_batch_descriptors, spirv_paths.at("tile_batch_descriptors"));
-    createComputePipeline(pipeline_stochastic_reuse, spirv_paths.at("stochastic_reuse"));
-    createComputePipeline(pipeline_stochastic_resolve, spirv_paths.at("stochastic_resolve"));
-    createComputePipeline(pipeline_compose_tile_batches, spirv_paths.at("compose_tile_batches"));
-    createComputePipeline(pipeline_compose_tile_batches_plain, spirv_paths.at("compose_tile_batches_plain"));
-    createComputePipeline(pipeline_cumsum.single_pass, spirv_paths.at("cumsum_single_pass"));
-    createComputePipeline(pipeline_cumsum.block_scan, spirv_paths.at("cumsum_block_scan"));
-    createComputePipeline(pipeline_cumsum.scan_block_sums, spirv_paths.at("cumsum_scan_block_sums"));
-    createComputePipeline(pipeline_cumsum.add_block_offsets, spirv_paths.at("cumsum_add_block_offsets"));
-    createComputePipeline(pipeline_radix_histogram_clear, spirv_paths.at("radix_histogram_clear"));
-    createComputePipeline(pipeline_outline_resolve, spirv_paths.at("selection_outline_resolve"));
-    createComputePipeline(pipeline_outline_seeds, spirv_paths.at("selection_outline_seeds"));
-    createComputePipeline(pipeline_outline_horizontal, spirv_paths.at("selection_outline_horizontal"));
-    createComputePipeline(pipeline_outline_background_init, spirv_paths.at("selection_outline_background_init"));
-    createComputePipeline(pipeline_outline_background_union, spirv_paths.at("selection_outline_background_union"));
-    createComputePipeline(pipeline_outline_coverage, spirv_paths.at("selection_outline_coverage"));
-    createComputePipeline(pipeline_outline_mask, spirv_paths.at("selection_outline_mask"));
-    createComputePipeline(pipeline_outline_tiles, spirv_paths.at("selection_outline_tiles"));
-    createComputePipeline(pipeline_expected_depth_finalize,
-                          spirv_paths.at("expected_depth_finalize"));
-    createComputePipeline(pipeline_sorting_indirect_1.upsweep, spirv_paths.at("radix_sort/upsweep_indirect"));
-    createComputePipeline(pipeline_sorting_indirect_1.spine, spirv_paths.at("radix_sort/spine_indirect"));
-    createComputePipeline(pipeline_sorting_indirect_1.downsweep, spirv_paths.at("radix_sort/downsweep_indirect"));
-    createComputePipeline(pipeline_sorting_indirect_2.upsweep, spirv_paths.at("radix_sort/upsweep_indirect"));
-    createComputePipeline(pipeline_sorting_indirect_2.spine, spirv_paths.at("radix_sort/spine_indirect"));
-    createComputePipeline(pipeline_sorting_indirect_2.downsweep, spirv_paths.at("radix_sort/downsweep_indirect"));
-    createComputePipeline(pipeline_apply_depth_ordering, spirv_paths.at("apply_depth_ordering"));
-    static_assert(lfs::rendering::vulkan::visible_mask::kWorkgroupSize == 128u);
-    createComputePipeline(pipeline_visible_flags,
-                          spirv_paths.at("visible_flags"),
-                          true,
-                          static_cast<uint32_t>(lfs::rendering::vulkan::visible_mask::kWorkgroupSize));
-    createComputePipeline(pipeline_prepare_visible_sort, spirv_paths.at("prepare_visible_sort"));
-    createComputePipeline(pipeline_prepare_tile_sort, spirv_paths.at("prepare_tile_sort"));
-    createComputePipeline(pipeline_compact_visible_primitives,
-                          spirv_paths.at("compact_visible_primitives"),
-                          true,
-                          static_cast<uint32_t>(lfs::rendering::vulkan::visible_mask::kWorkgroupSize));
-    createComputePipeline(pipeline_lod_map_indices, spirv_paths.at("lod_map_indices"));
-    createComputePipeline(pipeline_lod_select_threshold, spirv_paths.at("lod_select_threshold"));
-    if (spirv_paths.count("lod_compact_touch")) {
-        createComputePipeline(pipeline_lod_compact_touch, spirv_paths.at("lod_compact_touch"));
-    }
-
-    // HiGS viewer chain pipelines are optional so trainer-side users of this
-    // renderer (which pass only the legacy shader set) keep working.
-    const auto create_optional = [&](auto& pipeline, const char* name) {
-        const auto it = spirv_paths.find(name);
-        if (it != spirv_paths.end()) {
-            createComputePipeline(pipeline, it->second);
-        }
-    };
-    create_optional(pipeline_cull_splats, "cull_splats");
-    create_optional(pipeline_cull_prepare, "cull_prepare");
-    create_optional(pipeline_projection_forward_survivors, "projection_forward_survivors");
-    // Quant-pool projection variants exist only where the viewer registers
-    // them; a quant pool with a missing pipeline is a hard dispatch error.
-    create_optional(pipeline_projection_forward_quant, "projection_forward_quant");
-    create_optional(pipeline_projection_forward_quant_3dgut, "projection_forward_quant_3dgut");
-    create_optional(pipeline_projection_forward_quant_survivors, "projection_forward_quant_survivors");
-    create_optional(pipeline_projection_forward_shn_f16, "projection_forward_shn_f16");
-    create_optional(pipeline_projection_forward_shn_f16_3dgut, "projection_forward_shn_f16_3dgut");
-    create_optional(pipeline_projection_forward_shn_f16_survivors, "projection_forward_shn_f16_survivors");
-    create_optional(pipeline_projection_forward_shn_q16, "projection_forward_shn_q16");
-    create_optional(pipeline_projection_forward_shn_q16_3dgut, "projection_forward_shn_q16_3dgut");
-    create_optional(pipeline_projection_forward_shn_q16_survivors, "projection_forward_shn_q16_survivors");
-    create_optional(pipeline_prepare_visible_chain, "prepare_visible_chain");
-    create_optional(pipeline_copy_visible_indices, "copy_visible_indices");
-    create_optional(pipeline_prepare_stable_depth_sort, "prepare_stable_depth_sort");
-    create_optional(pipeline_cumsum_indirect.block_scan, "cumsum_block_scan_indirect");
-    create_optional(pipeline_cumsum_indirect.scan_block_sums, "cumsum_scan_block_sums_indirect");
-    create_optional(pipeline_cumsum_indirect.add_block_offsets, "cumsum_add_block_offsets_indirect");
-    create_optional(pipeline_prepare_tile_sort_visible, "prepare_tile_sort_visible");
-    create_optional(pipeline_wave_partition, "wave_partition");
-    create_optional(pipeline_wave_partition_visible, "wave_partition_visible");
-
-    // The macro raster/compose pipelines store half4 partials, which needs
-    // 16-bit storage + fp16 arithmetic. Without them the whole macro chain is
-    // skipped (the viewer falls back to the legacy chain).
-    {
-        VkPhysicalDeviceVulkan12Features f12{};
-        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        VkPhysicalDeviceVulkan11Features f11{};
-        f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        f11.pNext = &f12;
-        VkPhysicalDeviceFeatures2 f2{};
-        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        f2.pNext = &f11;
-        vkGetPhysicalDeviceFeatures2(external_physical_device, &f2);
-        supports_float16_storage_ =
-            f12.shaderFloat16 == VK_TRUE && f11.storageBuffer16BitAccess == VK_TRUE;
-    }
-    if (supports_float16_storage_) {
-        create_optional(pipeline_macro_coverage, "macro_coverage");
-        create_optional(pipeline_generate_macro_keys_wave, "generate_macro_keys_wave");
-        create_optional(pipeline_macro_batch_prepare, "macro_batch_prepare");
-        for (int i = 0; i < 2; ++i) {
-            create_optional(pipeline_compute_macro_ranges[i], "compute_macro_ranges");
-            create_optional(pipeline_macro_raster[i], "macro_raster");
-            create_optional(pipeline_macro_raster_fp32[i], "macro_raster_fp32");
-            create_optional(pipeline_macro_raster_overlays[i], "macro_raster_overlays");
-            create_optional(pipeline_macro_raster_overlays_fp32[i], "macro_raster_overlays_fp32");
-            create_optional(pipeline_macro_compose[i], "macro_compose");
-            create_optional(pipeline_macro_compose_overlays[i], "macro_compose_overlays");
-        }
-    }
-    createPendingComputePipelines();
+    supports_float16_storage_ = deviceSupportsFloat16Storage(external_physical_device);
+    const auto programs = jobs(spirv_paths, supports_float16_storage_);
+    // A merge into the host cache helps only if every worker starts with its contents.
+    const auto seed = snapshotPipelineCache(device, external_pipeline_cache);
+    buildPipelines(computeBuildContext(), programs, external_pipeline_cache, seed, {}, &all_compute_pipelines);
 }
 
 void VulkanGSRenderer::executeMapLodIndices(const std::uint32_t lod_count,

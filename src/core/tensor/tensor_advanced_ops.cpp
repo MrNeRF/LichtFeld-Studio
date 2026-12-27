@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/logger.hpp"
+#include "core/tensor_spatial_ops.hpp"
+#include "internal/cuda_stream_context.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/tensor_ops.hpp"
 #include <algorithm>
@@ -128,10 +130,8 @@ namespace lfs::core {
                                "indexed-extrema dimension is out of range");
             }
 
-            Tensor cpu = input.device() == Device::CPU
-                             ? input.contiguous()
-                             : input.to(Device::CPU).contiguous();
-            const size_t dim_size = rank == 0 ? 1 : cpu.size(static_cast<size_t>(dim));
+            const Tensor source = input.contiguous();
+            const size_t dim_size = rank == 0 ? 1 : source.size(static_cast<size_t>(dim));
 
             std::vector<size_t> output_shape;
             if (rank > 0) {
@@ -141,11 +141,49 @@ namespace lfs::core {
                         if (keepdim)
                             output_shape.push_back(1);
                     } else {
-                        output_shape.push_back(cpu.size(axis));
+                        output_shape.push_back(source.size(axis));
                     }
                 }
             }
 
+            if (source.device() == Device::CUDA) {
+                Tensor values = Tensor::empty(
+                    TensorShape(output_shape), Device::CUDA, DataType::Float32);
+                Tensor indices = Tensor::empty(
+                    TensorShape(output_shape), Device::CUDA, DataType::Int64);
+                if (values.numel() > 0) {
+                    LFS_ASSERT_MSG(dim_size > 0,
+                                   "indexed extrema cannot reduce an empty dimension");
+                    size_t outer_size = 1;
+                    size_t inner_size = 1;
+                    if (rank > 0) {
+                        for (int axis = 0; axis < dim; ++axis) {
+                            outer_size *= source.size(static_cast<size_t>(axis));
+                        }
+                        for (size_t axis = static_cast<size_t>(dim) + 1;
+                             axis < rank; ++axis) {
+                            inner_size *= source.size(axis);
+                        }
+                    }
+                    const cudaStream_t execution_stream =
+                        prepare_inputs_for_stream({&source, &indices}, values.stream());
+                    if (indices.stream() != execution_stream) {
+                        indices.set_stream(execution_stream);
+                    }
+                    tensor_ops::launch_indexed_extreme_cuda(
+                        source.ptr<float>(),
+                        values.ptr<float>(),
+                        indices.ptr<int64_t>(),
+                        outer_size,
+                        dim_size,
+                        inner_size,
+                        find_maximum,
+                        execution_stream);
+                }
+                return {values, indices};
+            }
+
+            const Tensor& cpu = source;
             Tensor values = Tensor::empty(
                 TensorShape(output_shape), Device::CPU, DataType::Float32);
             Tensor indices = Tensor::empty(
@@ -194,9 +232,6 @@ namespace lfs::core {
                 }
             }
 
-            if (input.device() == Device::CUDA) {
-                return {values.to(Device::CUDA), indices.to(Device::CUDA)};
-            }
             return {values, indices};
         }
     } // namespace

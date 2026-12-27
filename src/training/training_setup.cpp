@@ -1977,16 +1977,12 @@ namespace lfs::training {
             LOG_WARN("No scene center from loader, computing from point cloud");
             if (point_cloud_to_use.size() > 0) {
                 auto mean = point_cloud_to_use.means.mean({0});
-                scene_center = max_cap > 0
-                                   ? (mean.device() == lfs::core::Device::CPU ? mean : mean.cpu())
-                                   : (mean.device() == lfs::core::Device::CUDA ? mean : mean.cuda());
+                scene_center = mean.as_device(max_cap > 0 ? lfs::core::Device::CPU : lfs::core::Device::CUDA);
             } else {
                 scene_center = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
             }
         } else {
-            scene_center = max_cap > 0
-                               ? (scene_center.device() == lfs::core::Device::CPU ? scene_center : scene_center.cpu())
-                               : (scene_center.device() == lfs::core::Device::CUDA ? scene_center : scene_center.cuda());
+            scene_center = scene_center.as_device(max_cap > 0 ? lfs::core::Device::CPU : lfs::core::Device::CUDA);
         }
 
         auto splat_result = lfs::core::init_model_from_pointcloud(

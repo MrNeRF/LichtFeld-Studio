@@ -20,6 +20,7 @@
 #include "core/sh_value_quant.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "geometry/bounding_box.hpp"
 #include "geometry/euclidean_transform.hpp"
 #include "gui/gui_manager.hpp"
@@ -85,50 +86,13 @@ namespace lfs::vis {
                 means.shape()[0] == 0 || means.dtype() != core::DataType::Float32) {
                 return 0.0f;
             }
-            const size_t total = means.shape()[0];
-            const size_t stride = std::max<size_t>(1, total / 4096);
-            core::Tensor sampled_cpu;
-            if (means.device() == core::Device::CPU && means.is_contiguous()) {
-                sampled_cpu = means;
-            } else if (stride > 1) {
-                const size_t k = (total + stride - 1) / stride;
-                std::vector<int> idx(k);
-                for (size_t i = 0; i < k; ++i)
-                    idx[i] = static_cast<int>(i * stride);
-                const auto idx_t = core::Tensor::from_vector(idx, {k}, means.device());
-                sampled_cpu = means.index_select(0, idx_t).cpu().contiguous();
-            } else {
-                sampled_cpu = means.cpu().contiguous();
-            }
-            const float* p = sampled_cpu.ptr<float>();
-            const size_t n = sampled_cpu.shape()[0];
-            const size_t step = (means.device() == core::Device::CPU && means.is_contiguous()) ? stride : 1;
-            std::array<std::vector<float>, 3> axes;
-            for (int a = 0; a < 3; ++a)
-                axes[a].reserve(n / step + 1);
-            for (size_t i = 0; i < n; i += step) {
-                const float x = p[3 * i + 0];
-                const float y = p[3 * i + 1];
-                const float z = p[3 * i + 2];
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
-                    continue;
-                axes[0].push_back(x);
-                axes[1].push_back(y);
-                axes[2].push_back(z);
-            }
-            if (axes[0].size() < 16)
+            const auto bounds = core::compute_sampled_xyz_bounds(means, 4096, 0.10f, 0.90f);
+            if (!bounds.valid || bounds.valid_count < 16)
                 return 0.0f;
-            glm::vec3 ext(0.0f);
-            for (int a = 0; a < 3; ++a) {
-                auto& v = axes[a];
-                const size_t lo = (v.size() * 10) / 100;
-                const size_t hi = (v.size() * 90) / 100;
-                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(lo), v.end());
-                const float q10 = v[lo];
-                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(hi), v.end());
-                const float q90 = v[hi];
-                ext[a] = std::max(0.0f, q90 - q10);
-            }
+            const glm::vec3 ext(
+                std::max(0.0f, bounds.q_high[0] - bounds.q_low[0]),
+                std::max(0.0f, bounds.q_high[1] - bounds.q_low[1]),
+                std::max(0.0f, bounds.q_high[2] - bounds.q_low[2]));
             const float len = glm::length(ext);
             return (std::isfinite(len) && len > 1e-4f) ? len : 0.0f;
         }
@@ -868,10 +832,23 @@ namespace lfs::vis {
         [[nodiscard]] std::vector<const core::SceneNode*> collectPointCloudNodes(const core::Scene& scene) {
             std::vector<const core::SceneNode*> nodes;
             for (const auto* node : scene.getNodes()) {
-                if (node && node->type == core::NodeType::POINTCLOUD && node->point_cloud) {
-                    nodes.push_back(node);
+                if (!node || node->type != core::NodeType::POINTCLOUD || !node->point_cloud) {
+                    continue;
                 }
+                // Hidden transient helper clouds (such as the live SLAM trajectory buffer
+                // and auto-hidden sparse fallback cloud) must not force the multi-cloud
+                // merger to duplicate or shift the active streaming dense cloud.
+                if (node->transient && !scene.isNodeEffectivelyVisible(node->id)) {
+                    continue;
+                }
+                nodes.push_back(node);
             }
+            // Place streaming/dense clouds before non-streaming sparse clouds so sparse size
+            // changes happen at the tail of the merged cloud (suffix_count == 0) without shifting
+            // the large dense prefix on every update.
+            std::stable_sort(nodes.begin(), nodes.end(), [](const core::SceneNode* a, const core::SceneNode* b) {
+                return a->point_cloud->prefer_linear_streaming && !b->point_cloud->prefer_linear_streaming;
+            });
             return nodes;
         }
 
@@ -4618,7 +4595,9 @@ namespace lfs::vis {
 
         try {
             auto cloneCpuTensor = [](const lfs::core::Tensor& t) -> lfs::core::Tensor {
-                return t.is_valid() ? t.cpu().contiguous().clone() : lfs::core::Tensor{};
+                if (!t.is_valid())
+                    return lfs::core::Tensor{};
+                return t.device() == lfs::core::Device::CPU ? t.contiguous().clone() : t.cpu().contiguous();
             };
 
             std::optional<InMemoryDatasetBackup> captured_backup;

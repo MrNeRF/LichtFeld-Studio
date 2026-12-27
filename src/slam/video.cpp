@@ -17,6 +17,8 @@
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
+#include <core/tensor/internal/cuda_event_pool.hpp>
+#include <core/tensor/internal/cuda_stream_context.hpp>
 #include <core/tensor/internal/memory_pool.hpp>
 
 extern "C" {
@@ -380,6 +382,7 @@ namespace lfs::slam {
         bool scaler_explicit = false;
         AVBufferRef* hw_device = nullptr;
         cudaStream_t cuda_stream = nullptr;
+        core::Tensor download_staging;
         cudaEvent_t convert_begin = nullptr;
         cudaEvent_t convert_end = nullptr;
         cudaEvent_t preview_begin = nullptr;
@@ -508,7 +511,13 @@ namespace lfs::slam {
         void startSeqPrefetch() {
             if (!is_image_sequence || options.causal_replay || seq_images.size() < 4)
                 return;
-            const size_t n_workers = std::min<size_t>(kSeqPrefetchWorkers, seq_images.size());
+            // A single-thread batch decoder reads the sequence in next() itself.
+            if (options.software_decode_threads == 1)
+                return;
+            const size_t limit = options.software_decode_threads > 0
+                                     ? std::min<size_t>(kSeqPrefetchWorkers, options.software_decode_threads)
+                                     : kSeqPrefetchWorkers;
+            const size_t n_workers = std::min(limit, seq_images.size());
             seq_pf_workers.reserve(n_workers);
             for (size_t w = 0; w < n_workers; ++w) {
                 seq_pf_workers.emplace_back([this] {
@@ -571,6 +580,7 @@ namespace lfs::slam {
             if (preview_end)
                 cudaEventDestroy(preview_end);
             if (cuda_stream) {
+                download_staging = {};
                 // Tensor's pooled allocations retain the stream as their home
                 // or as a recorded use.  Release those allocator references
                 // while the handle is still valid; destroying the raw handle
@@ -996,6 +1006,7 @@ namespace lfs::slam {
         const auto target = static_cast<int64_t>(std::llround((timestamp + d.start) / d.time_base));
         if (av_seek_frame(d.format, d.stream, target, AVSEEK_FLAG_BACKWARD) < 0)
             throw std::runtime_error("Cannot seek video for vocabulary sampling");
+        d.codec->skip_frame = AVDISCARD_DEFAULT;
         avcodec_flush_buffers(d.codec);
         if (d.hdr_renderer)
             d.hdr_renderer->reset();
@@ -1005,6 +1016,22 @@ namespace lfs::slam {
         d.flushing = false;
         d.decoded = static_cast<int64_t>(std::llround(timestamp * d.fps));
         d.motion = Motion{};
+    }
+
+    std::vector<double> Video::keyframeTimestamps() const {
+        const auto& d = *impl_;
+        std::vector<double> times;
+        if (d.options.causal_replay || d.is_image_sequence || d.vi_mono_reader || !d.format || d.stream < 0 ||
+            !(d.time_base > 0.0))
+            return times;
+        auto* stream = d.format->streams[d.stream];
+        const int count = avformat_index_get_entries_count(stream);
+        for (int i = 0; i < count; ++i) {
+            const auto* entry = avformat_index_get_entry(stream, i);
+            if (entry && (entry->flags & AVINDEX_KEYFRAME) && entry->timestamp != AV_NOPTS_VALUE)
+                times.push_back(entry->timestamp * d.time_base - d.start);
+        }
+        return times;
     }
 
     bool Video::seekForTarget(const double current_timestamp, const double target_timestamp) {
@@ -1020,10 +1047,19 @@ namespace lfs::slam {
         }
         const bool need_backward = current_timestamp >= 0.0 && current_timestamp > target_timestamp + 0.015;
         auto* stream = d.format->streams[d.stream];
+        const bool fast = d.options.fast_keyframe_seek;
+        const bool is_hevc = stream->codecpar->codec_id == AV_CODEC_ID_HEVC;
+        // HEVC CRA leading pictures can only exist when picture reordering is active.
+        const bool reordered_hevc =
+            is_hevc && (stream->codecpar->video_delay > 0 || d.codec->has_b_frames > 0);
         const bool preserve_hevc_leading_pictures =
-            d.options.use_demux_timeline && stream->codecpar->codec_id == AV_CODEC_ID_HEVC;
-        const double search_ts = std::max(0.0, target_timestamp - (preserve_hevc_leading_pictures ? 0.0 : 0.002));
-        const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
+            !fast && d.options.use_demux_timeline && reordered_hevc;
+        const bool exact_keyframe_search = fast || is_hevc;
+        const double search_ts = std::max(0.0, target_timestamp - (exact_keyframe_search ? 0.0 : 0.002));
+        int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
+        // Allow the rig clock's nanosecond rounding, but never round up to a later frame.
+        if (exact_keyframe_search && search_pts * d.time_base - d.start > search_ts + 0.5e-9)
+            --search_pts;
         const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
         if (idx >= 0) {
             const AVIndexEntry* entry = avformat_index_get_entry(stream, idx);
@@ -1038,8 +1074,11 @@ namespace lfs::slam {
             if (entry && (entry->flags & AVINDEX_KEYFRAME) != 0) {
                 const double kf_ts = entry->timestamp * d.time_base - d.start;
                 if (std::isfinite(kf_ts)) {
-                    const bool initial_skip = current_timestamp < 0.0 && kf_ts > 0.35;
-                    const bool forward_skip = current_timestamp >= 0.0 && kf_ts > current_timestamp + 0.35;
+                    // HEVC may need subsequent pictures to drain the reorder queue.
+                    d.codec->skip_frame = AVDISCARD_DEFAULT;
+                    const double min_skip = fast ? 0.15 : (!preserve_hevc_leading_pictures ? 0.10 : 0.35);
+                    const bool initial_skip = current_timestamp < 0.0 && kf_ts > min_skip;
+                    const bool forward_skip = current_timestamp >= 0.0 && kf_ts > current_timestamp + min_skip;
                     if (need_backward || initial_skip || forward_skip) {
                         if (av_seek_frame(d.format, d.stream, entry->timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
                             avcodec_flush_buffers(d.codec);
@@ -1058,7 +1097,10 @@ namespace lfs::slam {
                 }
             }
         }
+        d.codec->skip_frame = AVDISCARD_DEFAULT;
         // Fallback when container lacks a keyframe index.
+        if (fast)
+            return false;
         if (preserve_hevc_leading_pictures) {
             if (!need_backward)
                 return false;
@@ -1164,7 +1206,6 @@ namespace lfs::slam {
             const auto receive_started = std::chrono::steady_clock::now();
             const int received = avcodec_receive_frame(d.codec, d.frame);
             if (received == 0) {
-                io::video::restoreCuvidFullRange(d.frame, d.codec, d.format->streams[d.stream]->codecpar);
                 if (d.decoded == 0 && d.display_rotation == 0)
                     d.display_rotation = io::video::frameDisplayRotation(*d.frame);
                 const double time = d.frame->best_effort_timestamp == AV_NOPTS_VALUE
@@ -1177,8 +1218,11 @@ namespace lfs::slam {
                 // This aggregate includes every decoded source frame,
                 // including the 120-fps frames skipped before conversion.
                 d.diagnostics.decode_seconds += frame_decode_seconds;
-                if (time + 1e-6 < minimum_timestamp && std::chrono::steady_clock::now() < preview_deadline)
+                if (time + 1e-6 < minimum_timestamp &&
+                    (preview_deadline == std::chrono::steady_clock::time_point::max() ||
+                     std::chrono::steady_clock::now() < preview_deadline))
                     continue;
+                io::video::restoreCuvidFullRange(d.frame, d.codec, d.format->streams[d.stream]->codecpar);
                 if (d.options.causal_replay &&
                     d.options.source_epoch.time_since_epoch().count() != 0 &&
                     d.frame->best_effort_timestamp != AV_NOPTS_VALUE) {
@@ -1217,6 +1261,7 @@ namespace lfs::slam {
                 output.decode_seconds = frame_decode_seconds;
                 const auto conversion_started = std::chrono::steady_clock::now();
                 const bool decoded_on_hw = d.using_hw_decode && d.frame->format == AV_PIX_FMT_CUDA;
+                const bool download_rgb = d.options.download_rgb && !d.options.retain_cpu_preview;
                 bool converted_on_gpu = false;
                 AVFrame* source = d.frame;
                 const io::video::CubeLut* const lut = d.resolved_color.lut.get();
@@ -1236,9 +1281,30 @@ namespace lfs::slam {
                             resolve_chroma_location(d.frame, d.codec, d.options.color_matrix);
                         record_color_diagnostics(d.diagnostics, d.options, d.frame, d.codec,
                                                  full_range, chroma, true);
-                        output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
-                                                         core::Device::CUDA, core::DataType::UInt8);
-                        output.rgb.set_stream(d.cuda_stream);
+                        // Only host consumers can reuse the conversion buffer. Device
+                        // consumers may retain each returned tensor across calls to next().
+                        auto& rgb = download_rgb ? d.download_staging : output.rgb;
+                        if (!rgb.is_valid()) {
+                            const core::CUDAStreamGuard guard(d.cuda_stream);
+                            rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
+                                                      core::Device::CUDA, core::DataType::UInt8);
+                            rgb.set_stream(d.cuda_stream);
+                        }
+                        // Order non-blocking conversion after FFmpeg's NVDEC stream on every frame,
+                        // including reused download_staging and stream-matched pool hits.
+                        cudaStream_t nvdec_stream = nullptr;
+                        if (frames && frames->device_ctx && frames->device_ctx->hwctx) {
+                            const auto* cuda_hw = static_cast<const AVCUDADeviceContext*>(frames->device_ctx->hwctx);
+                            nvdec_stream = reinterpret_cast<cudaStream_t>(cuda_hw->stream);
+                        } else if (d.hw_device && d.hw_device->data) {
+                            const auto* hw_dev = reinterpret_cast<const AVHWDeviceContext*>(d.hw_device->data);
+                            if (hw_dev->hwctx) {
+                                const auto* cuda_hw = static_cast<const AVCUDADeviceContext*>(hw_dev->hwctx);
+                                nvdec_stream = reinterpret_cast<cudaStream_t>(cuda_hw->stream);
+                            }
+                        }
+                        if (!core::bridgeStreams(nvdec_stream, d.cuda_stream))
+                            throw std::runtime_error("Cannot synchronize NVDEC surface with CUDA conversion stream");
                         if (cudaEventRecord(d.convert_begin, d.cuda_stream) != cudaSuccess)
                             throw std::runtime_error("Cannot record video CUDA conversion timing");
                         std::optional<io::video::YuvSurface> lut_surface;
@@ -1246,7 +1312,7 @@ namespace lfs::slam {
                             lut_surface = io::video::yuvSurfaceFromFrame(
                                 *d.frame, d.format->streams[d.stream]->codecpar, true,
                                 d.resolved_color.default_full_range);
-                            io::video::yuvToRgbLutCuda(*lut_surface, lut, output.rgb.ptr<uint8_t>(),
+                            io::video::yuvToRgbLutCuda(*lut_surface, lut, rgb.ptr<uint8_t>(),
                                                        d.width, d.height, d.cuda_stream);
                         } else {
                             cuda::yuv_to_rgb_resize({d.frame->data[0], d.frame->data[1],
@@ -1254,7 +1320,7 @@ namespace lfs::slam {
                                                      static_cast<size_t>(d.frame->linesize[1]),
                                                      d.frame->width, d.frame->height, p010,
                                                      full_range, chroma.selected},
-                                                    output.rgb,
+                                                    rgb,
                                                     configured_matrix(d.options.color_matrix),
                                                     d.cuda_stream);
                         }
@@ -1433,6 +1499,9 @@ namespace lfs::slam {
                         output.preview_seconds = elapsed(preview_started);
                     ++d.diagnostics.preview_frames;
                 } else if (converted_on_gpu) {
+                    // Queue the copy before the one wait that also protects the NVDEC surface.
+                    if (download_rgb)
+                        output.rgb = d.download_staging.to(core::Device::CPU, d.cuda_stream);
                     if (cudaStreamSynchronize(d.cuda_stream) != cudaSuccess)
                         throw std::runtime_error("Video CUDA conversion failed");
                     float milliseconds = 0.0f;
@@ -1464,10 +1533,19 @@ namespace lfs::slam {
             if (d.flushing)
                 throw std::runtime_error("Video decoder stalled at end of stream");
             int read = 0;
-            do {
+            while (!d.stop.stop_requested()) {
                 av_packet_unref(d.packet);
                 read = av_read_frame(d.format, d.packet);
-                if (read >= 0 && d.packet->stream_index >= 0 &&
+                if (read < 0)
+                    break;
+                if (d.packet->stream_index == d.stream) {
+                    if (d.options.keyframes_only && !(d.packet->flags & AV_PKT_FLAG_KEY)) {
+                        av_packet_unref(d.packet);
+                        continue;
+                    }
+                    break;
+                }
+                if (d.packet->stream_index >= 0 &&
                     d.packet->stream_index < static_cast<int>(d.format->nb_streams)) {
                     AVStream* packet_stream = d.format->streams[d.packet->stream_index];
                     const bool is_dji_metadata = d.attitude_stream >= 0 &&
@@ -1576,7 +1654,7 @@ namespace lfs::slam {
                         }
                     }
                 }
-            } while (read >= 0 && d.packet->stream_index != d.stream && !d.stop.stop_requested());
+            }
             if (d.stop.stop_requested())
                 return false;
             if (read < 0 && read != AVERROR_EOF)
@@ -1800,7 +1878,7 @@ namespace lfs::slam {
         preflightSingleHdrStream(source, stream_idx, *resolved, stop, decoder, allow_cpu_fallback);
     }
 
-    void extractNativeVideoFrames(
+    static void extractNativeVideoFramesImpl(
         const std::filesystem::path& source,
         std::optional<int> video_stream_index,
         VideoColorMatrix color_matrix,
@@ -1808,7 +1886,8 @@ namespace lfs::slam {
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
         std::stop_token stop, const bool reuse_identical_requests, const bool keep_decoded_device,
         const io::video::VideoColorOptions& color,
-        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors,
+        const int software_decode_threads) {
         if (requests.empty() || !on_frame || stop.stop_requested())
             return;
         if (isViMcapCapture(source)) {
@@ -1820,6 +1899,8 @@ namespace lfs::slam {
         vopts.color_matrix = color_matrix;
         vopts.allow_cpu_fallback = true;
         vopts.retain_cpu_preview = false;
+        vopts.download_rgb = !keep_decoded_device;
+        vopts.software_decode_threads = software_decode_threads;
         vopts.read_motion_metadata = false;
         vopts.video_stream_index = video_stream_index;
         vopts.color = color;
@@ -1873,9 +1954,7 @@ namespace lfs::slam {
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
             }
             if (frame.rgb.is_valid()) {
-                auto rgb = keep_decoded_device || frame.rgb.device() == core::Device::CPU
-                               ? frame.rgb.contiguous()
-                               : frame.rgb.to(core::Device::CPU).contiguous();
+                const auto rgb = frame.rgb.contiguous();
                 if (reuse_identical_requests) {
                     previous = req;
                     previous_rgb = rgb;
@@ -1883,6 +1962,20 @@ namespace lfs::slam {
                 on_frame(req.user_id, rgb);
             }
         }
+    }
+
+    void extractNativeVideoFrames(
+        const std::filesystem::path& source,
+        std::optional<int> video_stream_index,
+        VideoColorMatrix color_matrix,
+        std::vector<NativeFrameRequest> requests,
+        const std::function<void(uint64_t, const core::Tensor&)>& on_frame,
+        std::stop_token stop, const bool reuse_identical_requests, const bool keep_decoded_device,
+        const io::video::VideoColorOptions& color,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
+        extractNativeVideoFramesImpl(source, video_stream_index, color_matrix, std::move(requests), on_frame,
+                                     stop, reuse_identical_requests, keep_decoded_device, color,
+                                     std::move(resolved_colors), 0);
     }
 
     NativeVideoExtractWorkerPlan planNativeVideoExtractWorkers(
@@ -1895,20 +1988,28 @@ namespace lfs::slam {
         if (num_groups == 0 || total_chunks == 0)
             return plan;
 
-        // Cap Auto/NVDEC workers to stay within practical GPU hardware decode session limits
-        // and bound concurrent full-resolution decoder memory on large multi-video captures.
+        // Bound full-resolution decoder memory independently of capture length.
+        // Long dual-stream captures saturate dual NVDEC engines with up to 4 HW workers.
+        const size_t min_hw_workers =
+            (total_chunks >= 16 && total_requests >= 512)
+                ? NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers
+                : size_t(2);
         plan.num_hw_workers = std::min<size_t>({
-            std::max<size_t>(num_groups, size_t(2)),
+            std::max<size_t>(num_groups, min_hw_workers),
             total_chunks,
             NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers,
         });
-        const size_t safe_cores = std::max<size_t>(1, hw_cores);
-        const size_t avail_cpu = safe_cores > reserved_cpu_threads + plan.num_hw_workers + 2
-                                     ? (safe_cores - reserved_cpu_threads - plan.num_hw_workers - 2)
-                                     : 0;
+        const size_t budget = NativeVideoExtractWorkerPlan::cpuBudget(hw_cores, reserved_cpu_threads);
+        const size_t avail_cpu = budget > plan.num_hw_workers ? budget - plan.num_hw_workers : 0;
         if (total_requests >= 96 && total_chunks > plan.num_hw_workers && avail_cpu >= 6) {
-            plan.num_cpu_helpers = (avail_cpu >= 16 && total_chunks >= plan.num_hw_workers + 4) ? 2 : 1;
-            plan.cpu_threads_each = std::clamp<int>(static_cast<int>(avail_cpu / plan.num_cpu_helpers), 4, 12);
+            // Keep the two-helper cap when three or four hardware decoders are active.
+            if (plan.num_hw_workers <= 2 && avail_cpu >= 20 && total_chunks >= plan.num_hw_workers + 6)
+                plan.num_cpu_helpers = 3;
+            else
+                plan.num_cpu_helpers = (avail_cpu >= 12 && total_chunks >= plan.num_hw_workers + 4) ? 2 : 1;
+            // Each helper also has a calling thread doing demux, conversion and callbacks.
+            const size_t max_threads_each = plan.num_hw_workers >= 4 ? size_t(8) : size_t(10);
+            plan.cpu_threads_each = static_cast<int>(std::min<size_t>(max_threads_each, avail_cpu / plan.num_cpu_helpers - 1));
         }
         return plan;
     }
@@ -1954,13 +2055,17 @@ namespace lfs::slam {
                 has_exact_ts = true;
         }
 
+        const size_t hw_cores = std::thread::hardware_concurrency();
+        const size_t budget = NativeVideoExtractWorkerPlan::cpuBudget(hw_cores, reserved_cpu_threads);
         // Small batches or VI-MCAP / exact-timestamp streams use direct per-batch extraction.
         if (has_mcap || has_exact_ts || total_requests < 48) {
             std::mutex err_mutex;
             std::exception_ptr first_error;
             std::stop_source local_stop;
             std::stop_callback forward_stop(stop, [&] { local_stop.request_stop(); });
-            const size_t num_workers = std::min<size_t>(batches.size(), 3);
+            const size_t num_workers = std::max<size_t>(1, std::min({batches.size(), size_t{3}, budget}));
+            const size_t per_worker = budget / num_workers;
+            const int sw_threads = static_cast<int>(std::clamp<size_t>(per_worker > 1 ? per_worker - 1 : 1, 1, 4));
             std::atomic<size_t> next_batch{0};
             std::vector<std::jthread> workers;
             workers.reserve(num_workers);
@@ -1972,10 +2077,10 @@ namespace lfs::slam {
                             break;
                         try {
                             auto& b = batches[bi];
-                            extractNativeVideoFrames(
+                            extractNativeVideoFramesImpl(
                                 b.source, b.video_stream_index, color_matrix, std::move(b.requests),
                                 on_frame, local_stop.get_token(), reuse_identical_requests, keep_decoded_device,
-                                color, resolved_colors);
+                                color, resolved_colors, sw_threads);
                         } catch (...) {
                             // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
                             {
@@ -1995,7 +2100,7 @@ namespace lfs::slam {
             return;
         }
 
-        // Partition each stream's sorted requests into sequential chunks (~32 frames each)
+        // Partition each stream's sorted requests into sequential chunks
         // without splitting identical (timestamp, source_pts) pairs (packed dual-fisheye).
         struct GroupQueue {
             std::filesystem::path source;
@@ -2006,7 +2111,8 @@ namespace lfs::slam {
 
         std::vector<std::unique_ptr<GroupQueue>> queues;
         queues.reserve(batches.size());
-        constexpr size_t kChunkTarget = 32;
+        // Keep the last chunks short when hardware and software workers share a stream.
+        constexpr size_t chunk_target = 32;
         size_t total_chunks = 0;
         for (auto& b : batches) {
             std::sort(b.requests.begin(), b.requests.end(),
@@ -2018,7 +2124,7 @@ namespace lfs::slam {
             q->stream_index = b.video_stream_index;
             size_t pos = 0;
             while (pos < b.requests.size()) {
-                size_t end = std::min(b.requests.size(), pos + kChunkTarget);
+                size_t end = std::min(b.requests.size(), pos + chunk_target);
                 if (reuse_identical_requests) {
                     while (end < b.requests.size() &&
                            b.requests[end].timestamp == b.requests[end - 1].timestamp &&
@@ -2038,12 +2144,16 @@ namespace lfs::slam {
         }
 
         const size_t num_groups = queues.size();
-        const size_t hw_cores = std::max<size_t>(1, std::thread::hardware_concurrency());
         const auto worker_plan = planNativeVideoExtractWorkers(
             num_groups, total_chunks, total_requests, hw_cores, reserved_cpu_threads);
         const size_t num_hw_workers = worker_plan.num_hw_workers;
         const size_t num_cpu_helpers = worker_plan.num_cpu_helpers;
         const int cpu_threads_each = worker_plan.cpu_threads_each;
+        // Mixed hardware/software streams can fall back while helpers are active.
+        const size_t helper_threads = num_cpu_helpers * (1 + static_cast<size_t>(std::max(0, cpu_threads_each)));
+        const size_t auto_budget = budget > helper_threads ? budget - helper_threads : 0;
+        const size_t per_hw = num_hw_workers > 0 ? auto_budget / num_hw_workers : 0;
+        const int fallback_threads = static_cast<int>(std::clamp<size_t>(per_hw > 1 ? per_hw - 1 : 1, 1, 4));
 
         std::mutex err_mutex;
         std::exception_ptr first_error;
@@ -2079,11 +2189,25 @@ namespace lfs::slam {
                 double current_ts = -1.0;
 
                 auto claim_chunk = [&]() -> std::pair<size_t, size_t> {
+                    const size_t reserve_for_hw =
+                        (decoder_mode == VideoDecoder::Software && num_hw_workers > 0) ? size_t{2} : size_t{0};
                     for (size_t offset = 0; offset < num_groups; ++offset) {
                         const size_t gi = (pref_group + offset) % num_groups;
-                        const size_t ci = queues[gi]->next_chunk.fetch_add(1, std::memory_order_relaxed);
-                        if (ci < queues[gi]->chunks.size())
-                            return {gi, ci};
+                        const size_t count = queues[gi]->chunks.size();
+                        const size_t limit = count > reserve_for_hw ? count - reserve_for_hw : 0;
+                        if (reserve_for_hw == 0) {
+                            const size_t ci = queues[gi]->next_chunk.fetch_add(1, std::memory_order_relaxed);
+                            if (ci < count)
+                                return {gi, ci};
+                        } else {
+                            size_t ci = queues[gi]->next_chunk.load(std::memory_order_relaxed);
+                            while (ci < limit) {
+                                if (queues[gi]->next_chunk.compare_exchange_weak(
+                                        ci, ci + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                                    return {gi, ci};
+                                }
+                            }
+                        }
                     }
                     return {SIZE_MAX, SIZE_MAX};
                 };
@@ -2100,6 +2224,7 @@ namespace lfs::slam {
                         vopts.color_matrix = color_matrix;
                         vopts.allow_cpu_fallback = (decoder_mode != VideoDecoder::NVDEC);
                         vopts.retain_cpu_preview = false;
+                        vopts.download_rgb = !keep_decoded_device;
                         vopts.read_motion_metadata = false;
                         vopts.video_stream_index = queues[gi]->stream_index;
                         vopts.color = color;
@@ -2137,9 +2262,7 @@ namespace lfs::slam {
                             break;
                         current_ts = frame.timestamp;
                         if (frame.rgb.is_valid()) {
-                            auto rgb = keep_decoded_device || frame.rgb.device() == core::Device::CPU
-                                           ? frame.rgb.contiguous()
-                                           : frame.rgb.to(core::Device::CPU).contiguous();
+                            const auto rgb = frame.rgb.contiguous();
                             if (reuse_identical_requests) {
                                 previous = req;
                                 previous_rgb = rgb;
@@ -2166,7 +2289,7 @@ namespace lfs::slam {
         workers.reserve(num_hw_workers + num_cpu_helpers);
         for (size_t w = 0; w < num_hw_workers; ++w) {
             const size_t start_group = nativeVideoExtractStartGroup(w, num_hw_workers, num_groups);
-            workers.emplace_back(run_worker, start_group, VideoDecoder::Auto, 0);
+            workers.emplace_back(run_worker, start_group, VideoDecoder::Auto, fallback_threads);
         }
         const size_t cpu_phase_offset =
             num_hw_workers > 0 ? std::max<size_t>(size_t(1), num_groups / (2 * num_hw_workers)) : 0;

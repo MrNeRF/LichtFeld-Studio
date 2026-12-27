@@ -374,6 +374,10 @@ namespace lfs::core::tensor_ops {
     LFS_CORE_API void launch_sgemm_batched(const float* a, const float* b, float* c,
                                            size_t batch, size_t m, size_t n, size_t k,
                                            cudaStream_t stream);
+    LFS_CORE_API void launch_sgemm_batched_strided(const float* a, const float* b, float* c,
+                                                   size_t batch, size_t m, size_t n, size_t k,
+                                                   long long stride_a, long long stride_b, long long stride_c,
+                                                   cudaStream_t stream);
     LFS_CORE_API void launch_sgemm_bias_relu(const float* a, const float* b, const float* bias, float* c,
                                              size_t m, size_t n, size_t k, cudaStream_t stream);
 
@@ -419,6 +423,36 @@ namespace lfs::core::tensor_ops {
 
     LFS_CORE_API void launch_where(const unsigned char* condition,
                                    const float* x, const float* y, float* result,
+                                   const size_t* cond_shape, const size_t* x_shape,
+                                   const size_t* y_shape, const size_t* result_shape,
+                                   size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,
+                                   size_t result_elements, cudaStream_t stream);
+    LFS_CORE_API void launch_where(const unsigned char* condition,
+                                   const uint8_t* x, const uint8_t* y, uint8_t* result,
+                                   const size_t* cond_shape, const size_t* x_shape,
+                                   const size_t* y_shape, const size_t* result_shape,
+                                   size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,
+                                   size_t result_elements, cudaStream_t stream);
+    LFS_CORE_API void launch_where(const unsigned char* condition,
+                                   const int32_t* x, const int32_t* y, int32_t* result,
+                                   const size_t* cond_shape, const size_t* x_shape,
+                                   const size_t* y_shape, const size_t* result_shape,
+                                   size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,
+                                   size_t result_elements, cudaStream_t stream);
+    LFS_CORE_API void launch_where(const unsigned char* condition,
+                                   const uint32_t* x, const uint32_t* y, uint32_t* result,
+                                   const size_t* cond_shape, const size_t* x_shape,
+                                   const size_t* y_shape, const size_t* result_shape,
+                                   size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,
+                                   size_t result_elements, cudaStream_t stream);
+    LFS_CORE_API void launch_where(const unsigned char* condition,
+                                   const int64_t* x, const int64_t* y, int64_t* result,
+                                   const size_t* cond_shape, const size_t* x_shape,
+                                   const size_t* y_shape, const size_t* result_shape,
+                                   size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,
+                                   size_t result_elements, cudaStream_t stream);
+    LFS_CORE_API void launch_where(const unsigned char* condition,
+                                   const __half* x, const __half* y, __half* result,
                                    const size_t* cond_shape, const size_t* x_shape,
                                    const size_t* y_shape, const size_t* result_shape,
                                    size_t cond_rank, size_t x_rank, size_t y_rank, size_t result_rank,

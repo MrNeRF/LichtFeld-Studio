@@ -185,6 +185,7 @@ namespace lfs::python {
                      read_bool("show_loop_rings", o.show_loop_rings);
                      read_bool("sparse_gap_fill", o.sparse_gap_fill);
                      self.setVisualOptions(o); }, nanobind::arg("options"))
+            .def("release_gpu_resources", &vis::SlamScenePublisher::releaseGpuResources, "Release resident GPU/host caches held by the SLAM scene publisher")
             .def_prop_ro("name", &vis::SlamScenePublisher::name);
     }
 

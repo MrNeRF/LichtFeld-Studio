@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <core/tensor/internal/memory_pool.hpp>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -566,6 +567,11 @@ namespace lfs::slam::cuda {
         ~Impl() {
             if (stream) {
                 logCudaCleanup(cudaStreamSynchronize(stream), "sync stream");
+                try {
+                    core::CudaMemoryPool::instance().release_stream(stream);
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): Destructor cannot throw during stream teardown.
+                }
                 logCudaCleanup(cudaStreamDestroy(stream), "destroy stream");
             }
             if (stage_ev)
@@ -757,6 +763,7 @@ namespace lfs::slam::cuda {
         } else {
             gpu_img = image.is_contiguous() ? image : image.contiguous();
             bridge_stream_to_klt(gpu_img.stream());
+            gpu_img.record_stream(stream);
             gpu_src_ptr = gpu_img.ptr<uint8_t>();
         }
 

@@ -95,6 +95,9 @@ namespace lfs::preprocessing {
         // Zero uses available VRAM. A cap limits decode buffering.
         size_t gpu_memory_budget_bytes = 0;
         bool recenter_fisheye = false;
+        // When true, refines the seed mask inside the recentered view via an extra SAM2 image pass.
+        // Callers that already segmented the seed with SAM2 can disable this to avoid redundant inference.
+        bool refine_seed_in_view = true;
         float fisheye_fov_degrees = 200;
         float view_fov_degrees = 160;
         int dilation_radius = 12;

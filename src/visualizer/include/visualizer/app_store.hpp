@@ -246,6 +246,11 @@ namespace lfs::vis {
             double lidar_rmse_m = 0.0;
             float elapsed_seconds = 0.0f;
             float estimated_remaining_seconds = -1.0f;
+            float slam_fps = 0.0f;
+            float slam_realtime_factor = 0.0f;
+            float slam_avg_realtime_factor = 0.0f;
+            float slam_elapsed_sec = 0.0f;
+            float slam_stage_eta_sec = -1.0f;
             std::int64_t updated_at_ns = 0;
             std::uint64_t session_id = 0;
 
@@ -270,6 +275,11 @@ namespace lfs::vis {
                        std::abs(lidar_rmse_m - other.lidar_rmse_m) <= 0.0005 &&
                        std::abs(elapsed_seconds - other.elapsed_seconds) <= 0.05f &&
                        std::abs(estimated_remaining_seconds - other.estimated_remaining_seconds) <= 0.25f &&
+                       std::abs(slam_fps - other.slam_fps) <= 0.05f &&
+                       std::abs(slam_realtime_factor - other.slam_realtime_factor) <= 0.02f &&
+                       std::abs(slam_avg_realtime_factor - other.slam_avg_realtime_factor) <= 0.02f &&
+                       std::abs(slam_elapsed_sec - other.slam_elapsed_sec) <= 0.05f &&
+                       std::abs(slam_stage_eta_sec - other.slam_stage_eta_sec) <= 0.25f &&
                        updated_at_ns == other.updated_at_ns &&
                        session_id == other.session_id;
             }

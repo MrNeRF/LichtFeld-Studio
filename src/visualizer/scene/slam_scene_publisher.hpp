@@ -170,6 +170,9 @@ namespace lfs::vis {
         void setHoveredLoopArc(std::optional<std::pair<double, double>> arc);
         void setHoveredLegendBucket(std::optional<int> bucket);
 
+        // Release resident GPU/host caches held by the publisher (e.g. after trainer handoff).
+        void releaseGpuResources();
+
         [[nodiscard]] std::vector<SlamPresentationReceipt> presentationReceipts() const;
         [[nodiscard]] SlamRenderCacheStats renderCacheStats() const;
         [[nodiscard]] std::optional<SlamViewportState> viewportState() const;

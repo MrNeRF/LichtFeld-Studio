@@ -9,6 +9,7 @@
 #include "core/logger.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor_spatial_ops.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mcmc_kernels.hpp"
@@ -465,13 +466,13 @@ namespace lfs::training {
         }
 
         // Ensure indices are Int64 (test may pass Int32)
-        Tensor sampled_idxs_i64 = (sampled_idxs.dtype() == DataType::Int64) ? sampled_idxs : sampled_idxs.to(DataType::Int64);
+        Tensor sampled_idxs_i64 = sampled_idxs.as_dtype(DataType::Int64);
 
         const size_t required = _splat_data->size();
         if (auto frozen_mask = make_frozen_mask(*_splat_data, required, sampled_idxs_i64.device());
             frozen_mask.is_valid()) {
             auto trainable = frozen_mask.index_select(0, sampled_idxs_i64).logical_not();
-            sampled_idxs_i64 = sampled_idxs_i64.index_select(0, trainable.nonzero().squeeze(-1));
+            sampled_idxs_i64 = compact_rows_by_mask(sampled_idxs_i64, trainable);
         }
 
         const int n_new = sampled_idxs_i64.numel();
