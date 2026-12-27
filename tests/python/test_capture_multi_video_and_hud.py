@@ -6375,6 +6375,7 @@ def test_capture_tick_debounce_preserves_redraw_chain_when_busy(capture_modules,
         lambda: (setattr(ctrl, "slam_phase", "ready"), setattr(ctrl, "_operator_mask_job", object()), setattr(ctrl, "_operator_mask_terminal_handled", False)),
         lambda: (setattr(ctrl, "_operator_mask_job", None), setattr(ctrl, "handoff_phase", "exporting")),
         lambda: (setattr(ctrl, "handoff_phase", "idle"), setattr(ctrl.camera, "mode", "orbit")),
+        lambda: (setattr(ctrl.camera, "mode", "idle"), setattr(ctrl.extraction, "future", object())),
     ):
         redraw_args.clear()
         setup()
