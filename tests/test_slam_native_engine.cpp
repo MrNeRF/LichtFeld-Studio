@@ -18124,6 +18124,11 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
 
 namespace lfs::slam::engine {
     struct SlamEngineTestAccess {
+        static bool refineAfterFocalOnlyPass(SlamEngine& engine) {
+            engine.early_mono_calib_passes_ = 1;
+            engine.runEarlyMonoIntrinsicsCalibration();
+            return engine.early_mono_calibrated_;
+        }
         static bool triangulate(SlamEngine& engine, uint32_t kf_id, std::optional<uint64_t> expected_warp) {
             return engine.triangulateWithNeighbors(kf_id, expected_warp);
         }
@@ -18191,6 +18196,66 @@ namespace lfs::slam::engine {
         }
     };
 } // namespace lfs::slam::engine
+
+TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCorrection) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const auto truth = CameraModel::fromMono(makePinhole(1280, 720, 860.0));
+    const auto descriptors = makeDistinctDescriptors(256, 7319);
+    // Same turn and depth variation, different residual errors after the focal-only pass.
+    // A wide range of viewing directions alone does not establish convergence.
+    struct Scenario {
+        double focal;
+        bool ordered = false;
+        bool live = false;
+        bool expect_locked = false;
+    };
+    const Scenario scenarios[] = {
+        {.focal = 826.0},
+        {.focal = 826.0, .ordered = true},
+        {.focal = 845.0, .expect_locked = true},
+        {.focal = 826.0, .live = true, .expect_locked = true},
+    };
+    for (const auto& [focal, ordered, live, expect_locked] : scenarios) {
+        SCOPED_TRACE(focal);
+        SCOPED_TRACE(ordered);
+        SCOPED_TRACE(live);
+        auto cal = makePinhole(1280, 720, focal);
+        cal.source = "Automatic pinhole estimate (synthetic)";
+        EngineConfig cfg;
+        cfg.deterministic_ordered_mapping = ordered;
+        cfg.allow_load_shedding = live;
+        SlamEngine engine(CameraModel::fromMono(cal), cfg, std::stop_token{});
+        auto& map = engine.map();
+        {
+            std::lock_guard lock(map.mutex);
+            std::vector<uint32_t> landmarks;
+            for (int i = 0; i < 28; ++i) {
+                auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+                kf->frame_id = i;
+                kf->timestamp = 0.25 * i;
+                const double t = double(i) / 27.0 - 0.5;
+                kf->pose_cw.R = Eigen::AngleAxisd(0.65 * t, Eigen::Vector3d::UnitY()).toRotationMatrix();
+                kf->pose_cw.t = -kf->pose_cw.R * Eigen::Vector3d(1.5 * t, 0.2 * std::sin(i), t * t);
+                for (uint32_t j = 0; j < descriptors.size(); ++j) {
+                    const Eigen::Vector3d point(0.22 * (j % 16 - 7.5), 0.18 * (j / 16 - 7.5), 6.0 + j % 7);
+                    if (i == 0)
+                        landmarks.push_back(map.createLandmark(point, kf->id, {})->id);
+                    Observation obs;
+                    ASSERT_TRUE(truth.projectRig(0, kf->pose_cw * point, obs.pixel, true));
+                    const auto ray = engine.camera().unprojectSensor(0, obs.pixel);
+                    ASSERT_TRUE(ray);
+                    obs.rig_dir = obs.bearing_sensor = *ray;
+                    kf->observations.push_back(obs);
+                    kf->descriptors.insert(kf->descriptors.end(), descriptors[j].begin(), descriptors[j].end());
+                    kf->landmark_ids.push_back(0);
+                    map.addObservation(kf->id, j, landmarks[j]);
+                }
+            }
+        }
+        EXPECT_EQ(Access::refineAfterFocalOnlyPass(engine), expect_locked);
+        EXPECT_NEAR(engine.camera().monoCalibration().fx, truth.monoCalibration().fx, 1.0);
+    }
+}
 
 TEST(SlamCudaKltSe2, FourLevelLargeDisplacementInitThetaAsyncAndResolutionFloors) {
     int devices = 0;

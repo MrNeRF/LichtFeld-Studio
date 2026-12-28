@@ -7579,10 +7579,16 @@ namespace lfs::slam::engine {
                 const bool dist_lock_ok = !check_null_model ||
                                           (dist_delta <= 0.03 && (ba_poses.size() >= 55 || dist_mag <= 0.20));
                 const bool view_diverse = !check_null_model || max_view_ang_deg >= 30.0;
+                // In distant scenes a small focal error can absorb most of the parallax during
+                // a turn. Require the same focal stability as the late pass for offline
+                // visual pinhole calibration, even when the early views span a wide angle.
+                constexpr double kStableFocalShift = 0.03;
+                const double early_focal_limit =
+                    check_null_model && !config_.allow_load_shedding ? kStableFocalShift : 0.05;
                 if (pos_priors.size() >= 10 || early_mono_calib_passes_ >= 4 ||
                     (opts.optimize_distortion &&
-                     ((ba_poses.size() >= 88 && rel_f_shift <= 0.03 && dist_delta <= 0.03) ||
-                      (ba_poses.size() >= 25 && rel_f_shift <= 0.05 && dist_lock_ok && view_diverse)))) {
+                     ((ba_poses.size() >= 88 && rel_f_shift <= kStableFocalShift && dist_delta <= 0.03) ||
+                      (ba_poses.size() >= 25 && rel_f_shift <= early_focal_limit && dist_lock_ok && view_diverse)))) {
                     early_mono_calibrated_ = true;
                 }
                 LOG_INFO("Early mono intrinsics {} ({} KFs, {} iters, {}): f {:.1f}->{:.1f}, c ({:.1f},{:.1f})->({:.1f},{:.1f}), k1={:.4f} k2={:.4f}",
