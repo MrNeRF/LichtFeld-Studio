@@ -44,33 +44,30 @@ namespace lfs::core {
         return *seconds;
     }
 
-    static Tensor world_to_view(const Tensor& R, const Tensor& t) {
-        // Create 4x4 identity matrix
-        auto w2c = Tensor::eye(4, R.device());
+    // Row-major [R | t; 0 0 0 1], computed on the host.
+    static std::array<float, 16> world_to_view_matrix(const Tensor& R, const Tensor& t) {
+        auto R_cpu = (R.device() == Device::CPU ? R : R.cpu()).contiguous();
+        auto t_cpu = (t.device() == Device::CPU ? t : t.cpu()).contiguous();
 
-        // Set rotation and translation parts
-        auto w2c_cpu = w2c.cpu();
-        auto R_cpu = R.cpu();
-        auto t_cpu = t.cpu();
-
-        auto w2c_acc = w2c_cpu.accessor<float, 2>();
         auto R_acc = R_cpu.accessor<float, 2>();
         auto t_acc = t_cpu.accessor<float, 1>();
 
-        // Copy rotation [0:3, 0:3] = R
+        std::array<float, 16> w2c{};
         for (size_t i = 0; i < 3; ++i) {
             for (size_t j = 0; j < 3; ++j) {
-                w2c_acc(i, j) = R_acc(i, j);
+                w2c[i * 4 + j] = R_acc(i, j);
             }
+            w2c[i * 4 + 3] = t_acc(i);
         }
+        w2c[15] = 1.0f;
+        return w2c;
+    }
 
-        // Copy translation [0:3, 3] = t
-        for (size_t i = 0; i < 3; ++i) {
-            w2c_acc(i, 3) = t_acc(i);
-        }
-
+    static Tensor world_to_view(const Tensor& R, const Tensor& t) {
+        const auto w2c = world_to_view_matrix(R, t);
         // Return as [1, 4, 4] on CUDA
-        return w2c_cpu.to(Device::CUDA).unsqueeze(0).contiguous();
+        return Tensor::from_vector(std::vector<float>(w2c.begin(), w2c.end()), {1, 4, 4}, Device::CPU)
+            .to(Device::CUDA);
     }
 
     static std::array<float, 9> camera_rotation_to_cpu_array(const Tensor& R) {
@@ -270,32 +267,29 @@ namespace lfs::core {
         if (!_tangential_distortion.is_valid())
             _tangential_distortion = Tensor::empty({0}, Device::CPU, DataType::Float32);
 
-        // Compute world-to-view transform
-        _world_view_transform = world_to_view(R, T);
-
-        // Compute camera position: inverse of w2v gives c2w, position is c2w[:3, 3]
-        // For transformation matrix [R|t], inverse is [R^T | -R^T*t]
-        auto w2v_cpu = _world_view_transform.squeeze(0).cpu();
-        auto w2v_acc = w2v_cpu.accessor<float, 2>();
-
-        // Extract 3x3 rotation part
-        std::vector<float> rot_data(9);
+        // Compute the world-to-view transform and the camera position on the host.
+        // For transformation matrix [R|t], inverse is [R^T | -R^T*t], so the position is -R^T*t.
+        const auto w2c = world_to_view_matrix(R, T);
+        std::array<float, 3> position{};
         for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 3; ++j) {
-                rot_data[i * 3 + j] = w2v_acc(i, j);
-            }
+            float sum = 0.0f;
+            for (size_t k = 0; k < 3; ++k)
+                sum += w2c[k * 4 + i] * w2c[k * 4 + 3];
+            position[i] = -sum;
         }
-        auto R_part = Tensor::from_vector(rot_data, TensorShape({3, 3}), Device::CPU);
 
-        // Extract translation part
-        std::vector<float> t_data = {w2v_acc(0, 3), w2v_acc(1, 3), w2v_acc(2, 3)};
-        auto t_part = Tensor::from_vector(t_data, TensorShape({3}), Device::CPU);
-
-        // Compute camera position: -R^T * t
-        auto R_T = R_part.transpose(0, 1);
-        auto cam_pos = R_T.matmul(t_part.unsqueeze(1)).squeeze(1).neg();
-
-        _cam_position = cam_pos.to(Device::CUDA).contiguous();
+        // Upload both with a single wait. Waiting for each transfer dominated the construction
+        // time of datasets with thousands of cameras.
+        _world_view_transform = Tensor::empty({1, 4, 4}, Device::CUDA, DataType::Float32);
+        _cam_position = Tensor::empty({3}, Device::CUDA, DataType::Float32);
+        const cudaStream_t upload_stream = _world_view_transform.stream();
+        LFS_CUDA_TRY(cudaMemcpyAsync(_world_view_transform.ptr<float>(), w2c.data(), sizeof(w2c),
+                                     cudaMemcpyHostToDevice, upload_stream),
+                     upload_stream, "camera pose upload");
+        LFS_CUDA_TRY(cudaMemcpyAsync(_cam_position.ptr<float>(), position.data(), sizeof(position),
+                                     cudaMemcpyHostToDevice, upload_stream),
+                     upload_stream, "camera position upload");
+        LFS_CUDA_TRY(cudaStreamSynchronize(upload_stream), upload_stream, "camera pose upload sync");
 
         _FoVx = focal2fov(_focal_x, _camera_width);
         _FoVy = focal2fov(_focal_y, _camera_height);
