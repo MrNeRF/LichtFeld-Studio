@@ -56,6 +56,7 @@
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2408,7 +2409,7 @@ namespace lfs::slam {
         // default density (~2 fps) or any custom image count (even above SLAM keyframe count),
         // picking the sharpest frame in every neighborhood. Falls back cleanly to displayCameras()
         // for dual-lens rigs or snapshots without tracked media metadata.
-        std::vector<CameraSample> buildExportCandidatePool(
+        std::vector<CameraSample> gatherExportSamples(
             const Snapshot& state,
             const DatasetFrameSelectionOptions& options) {
             const auto& display_cameras = state.displayCameras();
@@ -2555,6 +2556,43 @@ namespace lfs::slam {
                     return a.source_video_index < b.source_video_index;
                 return a.timestamp < b.timestamp;
             });
+            return pool;
+        }
+
+        std::vector<CameraSample> buildExportCandidatePool(
+            const Snapshot& state,
+            const DatasetFrameSelectionOptions& options) {
+            auto pool = gatherExportSamples(state, options);
+            // Only a split recording can have the same exposure in two merged submaps.
+            const auto& merge = state.submap_merge_summary;
+            if (!merge.valid || merge.submaps_merged < 2 || state.lens_count != 1 ||
+                state.equirectangular || hasMultipleSourceVideos(state))
+                return pool;
+
+            // Keep the first occurrence in pool order, preferring the refined keyframe.
+            // The processing trajectory retains both worker poses for the overlap.
+            using Exposure = std::tuple<uint32_t, int, int64_t>;
+            std::map<Exposure, size_t> exposures;
+            size_t count = 0;
+            for (auto& sample : pool) {
+                if (sample.id != UINT32_MAX && sample.source_image_path.empty() &&
+                    sample.source_pts != std::numeric_limits<int64_t>::min()) {
+                    const auto [it, inserted] = exposures.emplace(
+                        Exposure{sample.source_video_index, sample.video_stream_index, sample.source_pts}, count);
+                    if (!inserted) {
+                        auto& kept = pool[it->second];
+                        const bool starts_segment = kept.starts_segment || sample.starts_segment;
+                        if (sample.is_slam_keyframe && !kept.is_slam_keyframe)
+                            kept = std::move(sample);
+                        kept.starts_segment = starts_segment;
+                        continue;
+                    }
+                }
+                if (&sample != &pool[count])
+                    pool[count] = std::move(sample);
+                ++count;
+            }
+            pool.resize(count);
             return pool;
         }
 
