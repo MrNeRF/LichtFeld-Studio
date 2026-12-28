@@ -743,10 +743,12 @@ namespace lfs::training {
         // into `buffer` (reused when its shape fits), at width x height or the camera's own size when they are 0. Empty
         // when no panorama is loaded.
         lfs::core::Tensor get_equirect_background_for_camera(const lfs::core::Camera& camera,
-                                                             lfs::core::Tensor& buffer,
+                                                             lfs::core::Tensor& buffer, bool gut,
                                                              int width = 0, int height = 0);
-        // Estimates the panorama yaw from sky-masked training views for bg_equirect_auto_rotation.
-        void estimate_equirect_background_rotation();
+        // Estimates the yaw of `panorama` from sky-masked training views for bg_equirect_auto_rotation. Reads images
+        // from disk: call without render_mutex_ or params_mutex_ held.
+        void estimate_equirect_background_rotation(const lfs::core::param::TrainingParameters& params,
+                                                   const lfs::core::Tensor& panorama);
         [[nodiscard]] float equirect_rotation_locked() const; // caller holds params_mutex_
 
         BackgroundSH& ensure_skybox();
