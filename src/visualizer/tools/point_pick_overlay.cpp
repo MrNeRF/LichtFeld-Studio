@@ -12,9 +12,25 @@
 #include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "theme/theme.hpp"
+#include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
 
 namespace lfs::vis::tools {
+
+    namespace {
+        [[nodiscard]] bool isIdeographic(const char32_t code) {
+            return (code >= 0x2E80 && code <= 0x9FFF) || (code >= 0xF900 && code <= 0xFAFF) ||
+                   (code >= 0xFF00 && code <= 0xFFEF);
+        }
+
+        [[nodiscard]] bool canBreakBetween(const char32_t before, const char32_t after) {
+            constexpr std::u32string_view kNoLineStart = U"\u3001\u3002\uFF0C\uFF0E\uFF1A\uFF1B\uFF01\uFF1F"
+                                                         U"\uFF09\u300D\u300F\u3011\u300B\u30FC,.:;!?)/";
+            constexpr std::u32string_view kNoLineEnd = U"\uFF08\u300C\u300E\u3010\u300A(/";
+            return (isIdeographic(before) || isIdeographic(after)) &&
+                   !kNoLineStart.contains(after) && !kNoLineEnd.contains(before);
+        }
+    } // namespace
 
     [[nodiscard]] std::string pointPickShortcut(const input::Action action) {
         const auto* const controller = InputController::instance();
@@ -40,19 +56,25 @@ namespace lfs::vis::tools {
                                       std::string_view text, float size, float width) {
         std::vector<std::string> lines;
         while (!text.empty()) {
-            size_t end = 0, last_space = 0;
+            size_t end = 0, last_break = 0;
+            char32_t previous = 0;
             while (end < text.size()) {
                 size_t next = end + 1;
                 while (next < text.size() && (static_cast<unsigned char>(text[next]) & 0xc0) == 0x80)
                     ++next;
+                const auto code = static_cast<char32_t>(
+                    Rml::StringUtilities::ToCharacter(text.data() + end, text.data() + text.size()));
+                if (end > 0 && canBreakBetween(previous, code))
+                    last_break = end;
                 if (end > 0 && overlay.measureText(text.substr(0, next), size).x > width)
                     break;
                 if (text[end] == ' ')
-                    last_space = end;
+                    last_break = end;
+                previous = code;
                 end = next;
             }
-            if (end < text.size() && last_space > 0)
-                end = last_space;
+            if (end < text.size() && last_break > 0)
+                end = last_break;
             lines.emplace_back(text.substr(0, end));
             text.remove_prefix(end);
             while (!text.empty() && text.front() == ' ')

@@ -351,6 +351,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_menu_bar_title.cpp
         test_preferences_tooltips.cpp
         test_guide_segment_clipping.cpp
+        test_overlay_font_atlas.cpp
         test_viewport_depth_layout.cpp
         test_gt_comparison_loss.cpp
         test_panel_layout_render_demand.cpp
@@ -1316,6 +1317,7 @@ set(TEST_FILES
     test_ui_visibility_transition.cpp
     test_menu_bar_title.cpp
     test_guide_segment_clipping.cpp
+    test_overlay_font_atlas.cpp
     test_status_bar_mining.cpp
     test_status_bar_tessle.cpp
     test_right_panel_tabs.cpp
