@@ -315,9 +315,7 @@ namespace fast_lfs::rasterization::detail {
             };
             if (sparse_grid == 0u) {
             } else if (args.rolling.samples) {
-                auto lens = rolling_lens(args.lens, args.rolling);
-                lens.grad_w2c = args.grad_w2c;
-                lens.grad_cam_position = args.grad_cam_position;
+                const auto lens = rolling_lens(args.lens, args.rolling);
                 launch_sparse_geom_for_filter.template operator()<false>(
                     native::SparseLens<RollingLens>{lens, args.fused_adam.value_only_geometry_grad});
             } else if (args.lens.kind != ProjectionKind::Pinhole) {

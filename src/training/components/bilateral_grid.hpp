@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <istream>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <vector>
@@ -60,7 +61,7 @@ namespace lfs::training {
         /// Forward pass: apply color correction
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords = {},
                                 lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
-                                bool clamp_01 = false);
+                                bool clamp_01 = false, kernels::GridRegion region = {});
         /// Fused CHW PPISP -> BilateralGrid forward pass (eliminates intermediate FP16 image write/read).
         void apply_after_ppisp(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& output,
                                const kernels::PPISPParamsView& ppisp, int image_idx,
@@ -137,6 +138,14 @@ namespace lfs::training {
         void adopt_checkpoint_state(BilateralGrid& loaded);
 
     private:
+        // Hold across slot selection, CUDA submission and stream ownership changes.
+        // Private helpers run under the caller's lock, including flush and readback.
+        mutable std::mutex resident_mutex_;
+        lfs::core::Tensor tv_loss_gpu_locked(int image_idx, int normalization, bool periodic);
+        void tv_backward_locked(float tv_weight, int image_idx, int normalization, bool periodic);
+        void optimizer_step_locked(int image_idx, bool zero_grad_after);
+        void scheduler_step_locked();
+        void project_image_locked(int image_idx);
         void backward_into(const lfs::core::Tensor& rgb,
                            const lfs::core::Tensor& grad_output,
                            lfs::core::Tensor& grad_rgb,

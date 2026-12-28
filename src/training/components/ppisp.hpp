@@ -136,6 +136,7 @@ namespace lfs::training {
         [[nodiscard]] double exposure_lr_scale() const { return config_.exposure_lr_scale; }
         void set_color_lr_scale(double scale) { config_.color_lr_scale = scale; }
         [[nodiscard]] double color_lr_scale() const { return config_.color_lr_scale; }
+        void restore_large_capture_policy();
         [[nodiscard]] const lfs::core::Tensor& exposure_steps() const { return exposure_steps_; }
         [[nodiscard]] const lfs::core::Tensor& color_steps() const { return color_steps_; }
 
@@ -344,6 +345,7 @@ namespace lfs::training {
             return train_vignetting_ && step_ >= vignetting_start_step();
         }
 
+        [[nodiscard]] bool uses_visit_schedule() const noexcept;
         void configure_large_capture();
         std::vector<int> rig_partner_;
         bool frame_cameras_known_ = true;

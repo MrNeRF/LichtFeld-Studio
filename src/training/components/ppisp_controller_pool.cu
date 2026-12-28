@@ -291,6 +291,18 @@ namespace lfs::training {
                  CNN_CH3, POOL2_SIZE, POOL2_SIZE, buf_bytes / 1024.0, max_h, max_w);
     }
 
+    lfs::core::Tensor PPISPControllerPool::predict_for_export(
+        const int camera_idx, const lfs::core::Tensor& thumbnail_chw) {
+        // Training can use a different stream. Fence the shared buffers before
+        // resizing them and finish copying the aliased prediction before unlock.
+        const std::lock_guard lock(predict_mutex_);
+        LFS_CUDA_CHECK(cudaDeviceSynchronize());
+        allocate_buffers(thumbnail_chw.size(1), thumbnail_chw.size(2));
+        auto result = predict(camera_idx, thumbnail_chw.unsqueeze(0), 1.f).clone();
+        LFS_CUDA_CHECK(cudaStreamSynchronize(lfs::core::getCurrentCUDAStream()));
+        return result;
+    }
+
     lfs::core::Tensor PPISPControllerPool::predict(const int camera_idx, const lfs::core::Tensor& rendered_rgb,
                                                    const float exposure_prior) {
         assert(camera_idx >= 0 && camera_idx < num_cameras_);

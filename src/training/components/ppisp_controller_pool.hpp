@@ -51,6 +51,9 @@ namespace lfs::training {
         [[nodiscard]] lfs::core::Tensor predict(int camera_idx, const lfs::core::Tensor& rendered_rgb,
                                                 float exposure_prior = 1.0f);
 
+        /// Own one prediction across export bands while training reuses the pool.
+        [[nodiscard]] lfs::core::Tensor predict_for_export(int camera_idx, const lfs::core::Tensor& thumbnail_chw);
+
         /// Backward pass for a specific camera. Must call predict() first.
         void backward(int camera_idx, const lfs::core::Tensor& grad_output);
 

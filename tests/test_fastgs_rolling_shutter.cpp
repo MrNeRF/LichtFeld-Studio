@@ -134,7 +134,8 @@ namespace {
             if (gpu)
                 EXPECT_EQ(cudaSuccess, cudaFree(gpu));
         }
-        Output render(const Scene& s, glm::ivec2 origin, bool gradients, bool omit_shutter = false, bool sparse = false) {
+        Output render(const Scene& s, glm::ivec2 origin, bool gradients, bool omit_shutter = false,
+                      bool sparse = false, float coherence_target = 0.f) {
             std::vector<float> data(9 * pixels + 1024);
             const auto pack = [&](int offset, dmat3 r, dvec3 t) {
                 for (int i = 0; i < 3; ++i) {
@@ -158,8 +159,12 @@ namespace {
             data[63] = float(s.q.z);
             data[128] = .35f; // first red degree-one coefficient in swizzled shN
             constexpr int sample = 28 * side + 37;
-            data[1024 + 4 * pixels + sample] = 1;
-            data[1024 + 8 * pixels + sample] = depth_weight;
+            if (coherence_target > 0.f) {
+                data[64] = 3.f; // Opaque enough to pass the five-tap depth gate.
+            } else {
+                data[1024 + 4 * pixels + sample] = 1;
+                data[1024 + 8 * pixels + sample] = depth_weight;
+            }
             check(cudaMemcpy(gpu, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
             float* image = gpu + 1024;
             float* alpha = image + 3 * pixels;
@@ -193,11 +198,29 @@ namespace {
                     settings.scaling = {.gradient_out = g + 3, .n_primitives = 1};
                     settings.rotation = {.gradient_out = g + 6, .n_primitives = 1};
                 }
-                const auto result = backward_raw(nullptr, nullptr, nullptr, alpha + pixels, {}, image + 8 * pixels, nullptr,
+                DepthCoherenceLoss coherence{};
+                float* depth_grad = image + 8 * pixels;
+                if (coherence_target > 0.f) {
+                    // Only the centre has four valid neighbours. Hold alpha and the depth target
+                    // fixed, just as the coherence prior does during differentiation.
+                    constexpr int centre = (side / 2) * side + side / 2;
+                    std::vector<float> map(pixels);
+                    check(cudaMemcpy(map.data(), alpha, pixels * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (int i = 0; i < pixels; ++i) {
+                        const int offset = std::abs(i - centre);
+                        map[i] = (offset == 0 || offset == 1 || offset == side) ? map[i] * coherence_target : 0.f;
+                    }
+                    check(cudaMemcpy(depth_grad, map.data(), pixels * sizeof(float), cudaMemcpyHostToDevice));
+                    coherence.depth_map = depth_grad;
+                    coherence.weight = static_cast<float>(pixels);
+                    depth_grad = nullptr;
+                }
+                const auto result = backward_raw(nullptr, nullptr, nullptr, alpha + pixels, {}, depth_grad, nullptr,
                                                  image, alpha, gpu + 52, gpu + 56, gpu + 60, gpu + 64, gpu + 128,
                                                  gpu, gpu + 48, ctx, g + 10, g + 26,
                                                  1, 1, 4, 4, side, side, focal, focal, cx, cy, false,
-                                                 DensificationType::None, &settings);
+                                                 DensificationType::None, &settings, nullptr, 0, 0, nullptr, nullptr,
+                                                 {}, {}, coherence);
                 if (!result.success)
                     throw std::runtime_error(result.error_message);
                 EXPECT_EQ(result.used_sparse_backward, sparse);
@@ -249,6 +272,44 @@ namespace {
                 EXPECT_LT(max_alpha, .0045);
                 EXPECT_LT(max_red, .003);
             }
+    }
+
+    TEST_F(FastGSRollingShutter, CoherenceDifferentiatesScanTimeButLeavesPoseUntouched) {
+        for (bool prism : {false, true}) {
+            for (int direction : directions) {
+                SCOPED_TRACE(testing::Message() << prism << " direction " << direction);
+                Scene s{prism, direction};
+                const auto depth = [&] {
+                    const double u = s.time(s.project(s.x));
+                    const auto p = s.B(u) * s.mid * s.x + s.translation(u);
+                    return prism ? glm::length(p) : p.z;
+                };
+                const auto origin = glm::ivec2(s.project(s.x)) - side / 2;
+                const float target = static_cast<float>(0.98 * depth());
+                const auto out = render(s, origin, true, false, false, target);
+                const auto sparse = render(s, origin, true, false, true, target);
+                for (int i = 10; i < 29; ++i) {
+                    EXPECT_EQ(out.grad[i], 0.f);
+                    EXPECT_EQ(sparse.grad[i], 0.f);
+                }
+                const double weight = out.alpha[(side / 2) * side + side / 2];
+                ASSERT_GT(weight, 0.5);
+                const auto loss = [&] {
+                    const double r = (depth() - target) / (0.035 * target);
+                    return 0.5 * weight * r * r / (1.0 + r * r);
+                };
+                constexpr double h = 1.e-6;
+                for (int i = 0; i < 3; ++i) {
+                    const double original = s.x[i];
+                    s.x[i] = original + h;
+                    const double plus = loss();
+                    s.x[i] = original - h;
+                    const double minus = loss();
+                    s.x[i] = original;
+                    EXPECT_NEAR(out.grad[i], (plus - minus) / (2 * h), 5.e-5) << i;
+                }
+            }
+        }
     }
 
     TEST_F(FastGSRollingShutter, BackwardMatchesDoubleCentralDifferences) {

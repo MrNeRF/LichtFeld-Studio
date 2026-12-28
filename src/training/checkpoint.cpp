@@ -804,7 +804,8 @@ namespace lfs::training {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });
                 const auto& votes = skybox->sky_votes();
-                if (votes.views > 0 && votes.vis.numel() == static_cast<size_t>(strategy.get_model().size()))
+                if (votes.views > 0 && votes.render_factor > 0 &&
+                    votes.vis.numel() == static_cast<size_t>(strategy.get_model().size()))
                     write_trailing_block(destination, SKY_VOTES_TAG,
                                          [&](std::ostream& os) { skybox->serialize_sky_votes(os); });
             }

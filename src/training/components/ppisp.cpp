@@ -259,8 +259,15 @@ namespace lfs::training {
         LOG_DEBUG("PPISP: {} cameras, {} frames, lr={:.2e}", num_cameras_, num_frames_, config_.lr);
     }
 
+    bool PPISP::uses_visit_schedule() const noexcept {
+        // Explicitly scaled sparse Adam (LiDAR) uses the global LR and per-coordinate
+        // bias correction. The scales are persisted, so resume uses the same policy.
+        return num_frames_ >= kLargeCaptureFrames &&
+               !(config_.sparse_frame_adam && (config_.exposure_lr_scale > 1.0 || config_.color_lr_scale > 1.0));
+    }
+
     void PPISP::configure_large_capture() {
-        if (num_frames_ < kLargeCaptureFrames)
+        if (!uses_visit_schedule())
             return;
         config_.sparse_frame_adam = true;
         config_.exposure_lr_scale = std::min(config_.exposure_lr_scale, 1.0);
@@ -268,6 +275,14 @@ namespace lfs::training {
         // A global projection would move inactive photographs. Use soft mean penalties on sampled coordinates.
         config_.exposure_mean = std::max(config_.exposure_mean, 0.1f);
         config_.color_mean = std::max(config_.color_mean, 0.1f);
+    }
+
+    void PPISP::restore_large_capture_policy() {
+        if (num_frames_ < kLargeCaptureFrames)
+            return;
+        config_.exposure_lr_scale = std::min(config_.exposure_lr_scale, 1.0);
+        config_.color_lr_scale = std::min(config_.color_lr_scale, 1.0);
+        configure_large_capture();
     }
 
     void PPISP::set_rig_pairs(const std::vector<std::pair<int, int>>& frame_uids) {
@@ -1017,7 +1032,7 @@ namespace lfs::training {
             LFS_CUDA_CHECK(cudaMemsetAsync(crf_grad_.ptr<float>(), 0, crf_grad_.numel() * sizeof(float), stream));
         }
         kernels::PPISPVisitSchedule visits{};
-        if (sparse && num_frames_ >= kLargeCaptureFrames) {
+        if (sparse && uses_visit_schedule()) {
             // Frame clocks count actual nonzero gradients. Even a late first visit gets the same warmup.
             const float frames = static_cast<float>(num_frames_);
             visits.peak_lr = static_cast<float>(initial_lr_);
@@ -1098,7 +1113,7 @@ namespace lfs::training {
         assert(exposure_params_.ndim() == 1);
         assert(static_cast<int>(exposure_params_.shape()[0]) == num_frames_);
         assert(color_params_.numel() == static_cast<size_t>(num_frames_) * 8);
-        if (num_frames_ <= 0 || (config_.sparse_frame_adam && num_frames_ >= kLargeCaptureFrames))
+        if (num_frames_ <= 0 || (config_.sparse_frame_adam && uses_visit_schedule()))
             return;
         kernels::launch_ppisp_project_mean(
             exposure_params_.ptr<float>(), color_params_.ptr<float>(), num_frames_, nullptr);

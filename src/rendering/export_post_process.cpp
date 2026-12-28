@@ -521,6 +521,7 @@ namespace lfs::rendering {
         device_params.band_width = width;
         device_params.band_height = height;
         device_params.y_offset = params.y_offset;
+        device_params.sample_stride = params.sample_stride;
         device_params.focal_x = params.focal_x;
         device_params.focal_y = params.focal_y;
         device_params.center_x = params.center_x;

@@ -45,6 +45,18 @@ namespace lfs::vis {
             return r;
         }
 
+        template <class Overrides>
+        [[nodiscard]] Overrides trainingOverrides(const PPISPOverrides& source) {
+            Overrides result{};
+            result.exposure_offset = source.exposure_offset;
+            result.vignette_enabled = source.vignette_enabled;
+            result.vignette_strength = source.vignette_strength;
+            result.wb_temperature = source.wb_temperature;
+            result.wb_tint = source.wb_tint;
+            result.gamma_multiplier = source.gamma_multiplier;
+            return result;
+        }
+
         [[nodiscard]] bool isImageWithAlpha(const lfs::core::Tensor& image) {
             return image.ndim() == 3 &&
                    ((image.shape()[0] == 4) || (image.shape()[2] == 4));
@@ -69,9 +81,9 @@ namespace lfs::vis {
             const PPISPOverrides& overrides,
             const lfs::training::PPISPRegion& region = {},
             const lfs::core::Tensor& controller_params = {},
-            const bool training_viewport = false) {
+            const bool prefer_chw = false) {
             const bool was_hwc = rgb.ndim() == 3 &&
-                                 (training_viewport ? rgb.shape()[0] != 3 : rgb.shape()[2] == 3);
+                                 (prefer_chw ? rgb.shape()[0] != 3 : rgb.shape()[2] == 3);
             const auto input = was_hwc ? rgb.permute({2, 0, 1}).contiguous() : rgb;
             if (!ppisp.has_viewport_frame(camera_uid)) {
                 if (overrides.isIdentity())
@@ -121,13 +133,7 @@ namespace lfs::vis {
                     const bool hwc = rgb.shape()[0] != 3;
                     pool->allocate_buffers(rgb.shape()[hwc ? 0 : 1], rgb.shape()[hwc ? 1 : 2]);
                 }
-                PPISPOverrides training_overrides;
-                training_overrides.exposure_offset = overrides.exposure_offset;
-                training_overrides.vignette_enabled = overrides.vignette_enabled;
-                training_overrides.vignette_strength = overrides.vignette_strength;
-                training_overrides.wb_temperature = overrides.wb_temperature;
-                training_overrides.wb_tint = overrides.wb_tint;
-                training_overrides.gamma_multiplier = overrides.gamma_multiplier;
+                const auto training_overrides = trainingOverrides<PPISPOverrides>(overrides);
                 return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, training_overrides, {}, {}, true);
             }
             return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, overrides);
@@ -182,15 +188,9 @@ namespace lfs::vis {
 
         if (const auto* tm = scene_manager->getTrainerManager()) {
             if (const auto* trainer = tm->getTrainer(); trainer && trainer->hasPPISP()) {
-                lfs::training::PPISPViewportOverrides trainer_overrides{};
-                if (settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL) {
-                    trainer_overrides.exposure_offset = settings.ppisp_overrides.exposure_offset;
-                    trainer_overrides.vignette_enabled = settings.ppisp_overrides.vignette_enabled;
-                    trainer_overrides.vignette_strength = settings.ppisp_overrides.vignette_strength;
-                    trainer_overrides.wb_temperature = settings.ppisp_overrides.wb_temperature;
-                    trainer_overrides.wb_tint = settings.ppisp_overrides.wb_tint;
-                    trainer_overrides.gamma_multiplier = settings.ppisp_overrides.gamma_multiplier;
-                }
+                const auto trainer_overrides = settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL
+                                                   ? trainingOverrides<lfs::training::PPISPViewportOverrides>(settings.ppisp_overrides)
+                                                   : lfs::training::PPISPViewportOverrides{};
                 const bool use_controller = (settings.ppisp_mode == RenderSettings::PPISPMode::AUTO);
                 try {
                     auto ppisp_input = preparePpispInput(rgb_input);
@@ -243,42 +243,28 @@ namespace lfs::vis {
         constexpr int kThumbnailFallbackWidth = 1920;
         constexpr int kThumbnailFallbackHeight = 1080;
 
-        // Stride-sampled CUDA float CHW thumbnail for the one-shot controller
-        // prediction, targeting the live viewport size so every export resolution
-        // predicts the same params the on-screen view uses.
-        [[nodiscard]] lfs::core::Tensor makeExportThumbnailChw(const lfs::core::Tensor& image_u8_hwc_cpu,
-                                                               glm::ivec2 target_size) {
+        // Keep straight alpha until the thumbnail and export bands run the same sky composite.
+        [[nodiscard]] lfs::core::Tensor sampleExportThumbnail(const lfs::core::Tensor& image_u8_hwc_cpu,
+                                                              glm::ivec2 target_size, int& stride) {
             if (target_size.x <= 0 || target_size.y <= 0) {
                 target_size = {kThumbnailFallbackWidth, kThumbnailFallbackHeight};
             }
             const int height = static_cast<int>(image_u8_hwc_cpu.size(0));
             const int width = static_cast<int>(image_u8_hwc_cpu.size(1));
             const int channels = static_cast<int>(image_u8_hwc_cpu.size(2));
-            const int stride = std::max({1,
-                                         (width + target_size.x - 1) / target_size.x,
-                                         (height + target_size.y - 1) / target_size.y});
-            const int thumb_height = (height + stride - 1) / stride;
-            const int thumb_width = (width + stride - 1) / stride;
+            stride = 1 + std::max((width - 1) / target_size.x, (height - 1) / target_size.y);
+            const int thumb_height = 1 + (height - 1) / stride;
+            const int thumb_width = 1 + (width - 1) / stride;
 
             auto thumbnail = lfs::core::Tensor::empty(
-                {size_t{3}, static_cast<size_t>(thumb_height), static_cast<size_t>(thumb_width)},
-                lfs::core::Device::CPU,
-                lfs::core::DataType::Float32);
-            const auto* const src = image_u8_hwc_cpu.ptr<uint8_t>();
-            auto* const dst = thumbnail.ptr<float>();
-            const auto plane = static_cast<size_t>(thumb_height) * static_cast<size_t>(thumb_width);
-            constexpr float kInv255 = 1.0f / 255.0f;
-            for (int ty = 0; ty < thumb_height; ++ty) {
-                const auto src_row = static_cast<size_t>(ty) * static_cast<size_t>(stride) *
-                                     static_cast<size_t>(width);
-                for (int tx = 0; tx < thumb_width; ++tx) {
-                    const auto s = (src_row + static_cast<size_t>(tx) * static_cast<size_t>(stride)) *
-                                   static_cast<size_t>(channels);
-                    const auto d = static_cast<size_t>(ty) * static_cast<size_t>(thumb_width) +
-                                   static_cast<size_t>(tx);
-                    dst[d] = static_cast<float>(src[s]) * kInv255;
-                    dst[plane + d] = static_cast<float>(src[s + 1]) * kInv255;
-                    dst[2 * plane + d] = static_cast<float>(src[s + 2]) * kInv255;
+                {static_cast<size_t>(thumb_height), static_cast<size_t>(thumb_width), static_cast<size_t>(channels)},
+                lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+            const auto* src = image_u8_hwc_cpu.ptr<uint8_t>();
+            auto* dst = thumbnail.ptr<uint8_t>();
+            for (int y = 0; y < thumb_height; ++y) {
+                for (int x = 0; x < thumb_width; ++x) {
+                    const auto pixel = (static_cast<size_t>(y) * width + x) * stride;
+                    dst = std::copy_n(src + pixel * channels, channels, dst);
                 }
             }
             return thumbnail.cuda();
@@ -309,12 +295,15 @@ namespace lfs::vis {
         const int height = static_cast<int>(image_u8_hwc_cpu.size(0));
         const int width = static_cast<int>(image_u8_hwc_cpu.size(1));
 
+        if (width <= 0 || height <= 0)
+            return std::unexpected("export requires positive image dimensions");
+
         // Resolve the PPISP component regardless of owner: an active trainer keeps it
         // internal; the viewer keeps a standalone appearance model on the scene.
         const bool use_controller = settings.ppisp_mode == RenderSettings::PPISPMode::AUTO;
         lfs::training::PPISP* ppisp = nullptr;
         lfs::training::PPISPControllerPool* controller_pool = nullptr;
-        bool trainer_owned = false;
+        const lfs::training::Trainer* owner = nullptr;
         if (scene_manager) {
             if (const auto* tm = scene_manager->getTrainerManager()) {
                 if (const auto* trainer = tm->getTrainer(); trainer && trainer->hasPPISP()) {
@@ -322,7 +311,7 @@ namespace lfs::vis {
                     controller_pool = use_controller && trainer->hasPPISPController()
                                           ? trainer->getPPISPControllerPool()
                                           : nullptr;
-                    trainer_owned = true;
+                    owner = trainer;
                 }
             }
             if (ppisp == nullptr && scene_manager->hasAppearanceModel()) {
@@ -338,21 +327,12 @@ namespace lfs::vis {
             return image_u8_hwc_cpu;
         }
 
-        PPISPOverrides overrides{};
-        if (settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL) {
-            if (trainer_owned) {
-                // The live viewport forwards only this subset to trainer-owned PPISP;
-                // keep exports identical to what the user sees on screen.
-                overrides.exposure_offset = settings.ppisp_overrides.exposure_offset;
-                overrides.vignette_enabled = settings.ppisp_overrides.vignette_enabled;
-                overrides.vignette_strength = settings.ppisp_overrides.vignette_strength;
-                overrides.wb_temperature = settings.ppisp_overrides.wb_temperature;
-                overrides.wb_tint = settings.ppisp_overrides.wb_tint;
-                overrides.gamma_multiplier = settings.ppisp_overrides.gamma_multiplier;
-            } else {
-                overrides = settings.ppisp_overrides;
-            }
-        }
+        auto overrides = settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL
+                             ? settings.ppisp_overrides
+                             : PPISPOverrides{};
+        if (apply_ppisp && !owner && scene_manager->appearanceUsesTrainingViewport())
+            overrides = trainingOverrides<PPISPOverrides>(overrides);
+        const auto trainer_overrides = trainingOverrides<lfs::training::PPISPViewportOverrides>(overrides);
 
         std::shared_ptr<const lfs::rendering::CudaEnvironmentMap> env_map;
         const bool use_skybox_env =
@@ -386,25 +366,40 @@ namespace lfs::vis {
         }
 
         try {
-            // Controller params come from one thumbnail prediction so every band shares
-            // identical exposure/color (per-band prediction would cause visible seams and
-            // allocate CNN intermediates at export resolution).
-            lfs::core::Tensor controller_params;
-            if (apply_ppisp && controller_pool && ppisp->has_viewport_frame(camera_uid)) {
-                const int controller_idx = ppisp->camera_index(ppisp->camera_for_frame(camera_uid));
-                if (controller_idx < 0 || controller_idx >= controller_pool->num_cameras())
-                    return std::unexpected("export PPISP controller does not match the selected camera");
-                const auto thumbnail = makeExportThumbnailChw(image_u8_hwc_cpu, view.controller_predict_size);
+            const auto prepare_input = [&](const lfs::core::Tensor& pixels, int y, int stride,
+                                           lfs::core::Tensor* alpha) -> std::expected<lfs::core::Tensor, std::string> {
+                if (use_skybox_env) {
+                    auto params = env_params;
+                    params.y_offset = y;
+                    params.sample_stride = stride;
+                    const auto rgba = pixels.to(lfs::core::DataType::Float32).mul(1.f / 255.f);
+                    auto rgb = lfs::rendering::compositeSkyboxOverRgbaFloat(*view.skybox_sh, params, rgba);
+                    if (!rgb)
+                        return std::unexpected(std::format("export sky composite failed: {}", rgb.error()));
+                    return rgb->permute({2, 0, 1}).contiguous();
+                }
+                lfs::core::Tensor rgb;
+                if (auto unpacked = lfs::rendering::unpackU8HwcBandToChwFloat(pixels, rgb, alpha); !unpacked)
+                    return std::unexpected(std::format("export band unpack failed: {}", unpacked.error()));
+                return rgb;
+            };
 
-                // The pool's forward buffers are shared with a live controller-training
-                // step; the transaction lock plus the device syncs keep this prediction
-                // (which resizes those buffers and clones from one) out of an in-flight
-                // trainer predict/backward pair on another stream.
-                std::lock_guard<std::mutex> controller_lock(controller_pool->predict_mutex());
-                cudaDeviceSynchronize();
-                controller_pool->allocate_buffers(thumbnail.size(1), thumbnail.size(2));
-                controller_params = controller_pool->predict(controller_idx, thumbnail.unsqueeze(0), 1.0f).clone();
-                cudaDeviceSynchronize();
+            // One prediction per image. The trainer resolves photograph and lens IDs
+            // and applies any pre-ISP grid to the thumbnail before predicting.
+            lfs::training::PPISPExport image_export;
+            if (apply_ppisp && controller_pool && camera_uid >= 0 && (owner || ppisp->has_viewport_frame(camera_uid))) {
+                const auto thumbnail = sampleExportThumbnail(image_u8_hwc_cpu, view.controller_predict_size,
+                                                             image_export.thumbnail_stride);
+                auto input = prepare_input(thumbnail, 0, image_export.thumbnail_stride, nullptr);
+                if (!input)
+                    return std::unexpected(input.error());
+                image_export.thumbnail_chw = std::move(*input);
+                if (!owner) {
+                    const int index = ppisp->camera_index(ppisp->camera_for_frame(camera_uid));
+                    if (index < 0 || index >= controller_pool->num_cameras())
+                        return std::unexpected("export PPISP controller does not match the selected camera");
+                    image_export.prediction = controller_pool->predict_for_export(index, image_export.thumbnail_chw);
+                }
             }
 
             lfs::core::Tensor output = image_u8_hwc_cpu;
@@ -418,40 +413,38 @@ namespace lfs::vis {
                 }
             }
 
-            const int band_rows = std::clamp(kMaxExportBandPixels / std::max(width, 1), 1, height);
+            // The float sky composite holds RGBA and RGB intermediates simultaneously.
+            const int band_pixels = use_skybox_env ? kMaxExportBandPixels / 2 : kMaxExportBandPixels;
+            const int band_rows = std::clamp(band_pixels / width, 1, height);
             for (int y0 = 0; y0 < height; y0 += band_rows) {
                 const int band_height = std::min(band_rows, height - y0);
                 const auto band_cuda = image_u8_hwc_cpu
                                            .slice(0, static_cast<size_t>(y0), static_cast<size_t>(y0 + band_height))
                                            .cuda();
 
-                lfs::core::Tensor rgb_chw;
                 lfs::core::Tensor alpha;
-                if (auto unpacked = lfs::rendering::unpackU8HwcBandToChwFloat(
-                        band_cuda, rgb_chw, expected_channels == 4 ? &alpha : nullptr);
-                    !unpacked) {
-                    return std::unexpected(std::format("export band unpack failed: {}", unpacked.error()));
-                }
+                auto input = prepare_input(band_cuda, y0, 1, expected_channels == 4 ? &alpha : nullptr);
+                if (!input)
+                    return std::unexpected(input.error());
 
-                lfs::core::Tensor corrected = rgb_chw;
+                lfs::core::Tensor corrected = *input;
                 if (apply_ppisp) {
                     const lfs::training::PPISPRegion region{.y_offset = y0, .full_height = height};
-                    corrected = applyPpispAppearance(*ppisp, controller_pool, rgb_chw, camera_uid, overrides,
-                                                     region, controller_params);
+                    corrected = owner
+                                    ? owner->applyPPISPForViewport(*input, camera_uid, trainer_overrides,
+                                                                   controller_pool != nullptr, region, &image_export)
+                                    : applyPpispAppearance(*ppisp, controller_pool, *input, camera_uid, overrides,
+                                                           region, image_export.prediction, true);
                     if (!corrected.is_valid()) {
                         return std::unexpected("export PPISP correction produced no image");
                     }
                 }
 
                 lfs::core::Tensor band_u8;
-                if (needs_env) {
+                if (needs_env && !use_skybox_env) {
                     env_params.y_offset = y0;
-                    const auto composited =
-                        use_skybox_env
-                            ? lfs::rendering::compositeSkyboxBand(
-                                  *view.skybox_sh, env_params, corrected, alpha, band_u8)
-                            : lfs::rendering::compositeEnvironmentBand(
-                                  *env_map, env_params, corrected, alpha, band_u8);
+                    const auto composited = lfs::rendering::compositeEnvironmentBand(
+                        *env_map, env_params, corrected, alpha, band_u8);
                     if (!composited) {
                         return std::unexpected(
                             std::format("export environment composite failed: {}", composited.error()));

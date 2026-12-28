@@ -1060,6 +1060,7 @@ namespace lfs::training {
             int num_distortion = 0;
             float fisheye_radial_limit = 0.0f;
             bool native_lens_domain = false;
+            bool has_rolling_shutter = false;
             int photograph_uid = -1;
             std::vector<ParallaxThumbnailFace> thumbnail_faces;
         };
@@ -1102,6 +1103,7 @@ namespace lfs::training {
                                  cam->has_alpha();
             }
             job.photograph_uid = cam->photograph_uid();
+            job.has_rolling_shutter = cam->has_rolling_shutter();
             // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
             for (int j = 0; j < 3; ++j)
                 job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
@@ -1188,6 +1190,9 @@ namespace lfs::training {
                     split_job_by_photograph.emplace(job.photograph_uid, jobs.size());
                 if (inserted)
                     jobs.push_back(std::move(job));
+                else
+                    jobs[it->second].has_rolling_shutter =
+                        jobs[it->second].has_rolling_shutter || job.has_rolling_shutter;
                 jobs[it->second].thumbnail_faces.push_back(std::move(face));
             } else {
                 jobs.push_back(std::move(job));
@@ -1251,6 +1256,7 @@ namespace lfs::training {
                 out.num_distortion = job.num_distortion;
                 out.fisheye_radial_limit = job.fisheye_radial_limit;
                 out.native_lens_domain = job.native_lens_domain;
+                out.has_rolling_shutter = job.has_rolling_shutter;
                 out.photograph_uid = job.photograph_uid;
                 out.thumbnail_faces = job.thumbnail_faces;
                 lfs::core::free_image(raw_u8);
@@ -1529,6 +1535,8 @@ namespace lfs::training {
             candidates.push_back({.source = &view, .face = &synthesized_faces.back(), .width = width, .height = height});
         };
         for (const auto& view : views) {
+            if (view.has_rolling_shutter)
+                continue;
             const bool valid_source = view.width > 0 && view.height > 0 && view.fx > 0.0 && view.fy > 0.0 &&
                                       view.rgb_hwc.size() >= static_cast<size_t>(view.width) *
                                                                  static_cast<size_t>(view.height) * 3u;
@@ -1688,7 +1696,17 @@ namespace lfs::training {
             clear_multiview_thumbs();
             return;
         }
-        populate_multiview_thumbs(decode_parallax_views(cameras, masks));
+        std::vector<std::shared_ptr<lfs::core::Camera>> global_shutter_cameras;
+        global_shutter_cameras.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (cam && !cam->has_rolling_shutter())
+                global_shutter_cameras.push_back(cam);
+        }
+        if (global_shutter_cameras.empty()) {
+            clear_multiview_thumbs();
+            return;
+        }
+        populate_multiview_thumbs(decode_parallax_views(global_shutter_cameras, masks));
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
@@ -2102,6 +2120,14 @@ namespace lfs::training {
                                          .width = camera.image_width(),
                                          .height = camera.image_height(),
                                          .model = model};
+        if (camera.has_rolling_shutter()) {
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            camera.world_view_transform_start().sync_to_stream(stream);
+            camera.world_view_transform_end().sync_to_stream(stream);
+            // FastGS reserves zero for global shutter. Core numbers readout directions 0..3.
+            view.shutter = {camera.world_view_transform_start_ptr(), camera.world_view_transform_end_ptr(),
+                            static_cast<int>(camera.shutter_type()) + 1, view.width, view.height};
+        }
         // GUT keeps the ideal rays of a distorted pinhole; FastGS renders it through its OpenCV lens.
         const bool native_perspective =
             model == sky::kModelPinhole && !gut_lens_domain && renders_through_calibrated_lens(camera);
@@ -2153,6 +2179,10 @@ namespace lfs::training {
         view.cy *= sy;
         view.width = width;
         view.height = height;
+        if (view.shutter.shutter_type != fast_lfs::rasterization::RollingShutterParams::Global) {
+            view.shutter.width = width;
+            view.shutter.height = height;
+        }
     }
 
     kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
@@ -2805,7 +2835,8 @@ namespace lfs::training {
         Tensor& vis_cnt,
         Tensor& sky_cnt,
         Tensor& fg_cnt,
-        const Tensor& fg_bwd_mask, const Tensor& corrected_sky) const {
+        const Tensor& fg_bwd_mask, const Tensor& corrected_sky,
+        const FastRasterizeContext* render) const {
         if (!means.is_valid() || !raw_opacities.is_valid() || !values_.is_valid() ||
             !raw_render_chw.is_valid() || !corr_render_chw.is_valid() || !photo_chw.is_valid() ||
             !seal_depth.is_valid() || !rendered_alpha.is_valid() || !rendered_depth.is_valid() ||
@@ -2823,6 +2854,19 @@ namespace lfs::training {
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         auto view = sky_camera(camera);
         scale_background_ray_camera(view, static_cast<int>(raw_render_chw.shape()[2]), static_cast<int>(raw_render_chw.shape()[1]));
+        if (render && camera.has_rolling_shutter()) {
+            view.shutter = render->forward_ctx.rolling.params;
+            view.fx = render->focal_x;
+            view.fy = render->focal_y;
+            view.cx = render->center_x;
+            view.cy = render->center_y;
+            const auto& lens = render->forward_ctx.lens;
+            view.radial_limit = lens.domain_limit;
+            view.render_min_dx = lens.render_min_dx;
+            view.render_max_dx = lens.render_max_dx;
+            view.render_min_dy = lens.render_min_dy;
+            view.render_max_dy = lens.render_max_dy;
+        }
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
@@ -3440,6 +3484,8 @@ namespace lfs::training {
     void BackgroundSH::serialize_sky_votes(std::ostream& os) const {
         write_value(os, static_cast<std::int32_t>(sky_votes_.views));
         os << sky_votes_.vis << sky_votes_.sky << sky_votes_.fg;
+        write_value(os, std::uint32_t{1}); // Version of the optional resolution suffix.
+        write_value(os, static_cast<std::int32_t>(sky_votes_.render_factor));
     }
 
     SkyVotes BackgroundSH::deserialize_sky_votes(std::istream& is, const size_t splat_count) {
@@ -3453,6 +3499,15 @@ namespace lfs::training {
                 throw std::runtime_error("sky votes do not match the splats");
             *field = field->cuda().contiguous();
         }
+        // A legacy window could have been collected at any resolution. Discard it
+        // before refinement can spend it, even if the first resumed view is full size.
+        if (is.rdbuf()->sgetc() == std::char_traits<char>::eof())
+            return {};
+        if (read_value<std::uint32_t>(is, "sky vote resolution version") != 1)
+            throw std::runtime_error("unsupported sky vote resolution version");
+        votes.render_factor = read_value<std::int32_t>(is, "sky vote render factor");
+        if (votes.render_factor <= 0)
+            throw std::runtime_error("invalid sky vote render factor");
         return votes;
     }
 

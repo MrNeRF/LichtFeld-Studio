@@ -53,6 +53,10 @@ set(LFS_TRAINING_KERNEL_SOURCES
 # Create CUDA kernels library
 add_library(lfs_training_kernels STATIC ${LFS_TRAINING_KERNEL_SOURCES})
 
+# The sky kernels share the FastGS shutter projection and its vector helpers.
+set_property(SOURCE kernels/background_sh.cu APPEND PROPERTY INCLUDE_DIRECTORIES
+    "${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/utils")
+
 target_include_directories(lfs_training_kernels
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -80,6 +80,60 @@ namespace {
         EXPECT_EQ(model.camera_for_frame(1001), 17);
     }
 
+    TEST_F(PPISPProjectionTest, RestoreLargeCapturePolicyResetsLegacyBoostedSfMCheckpoint) {
+        constexpr int n = PPISP::kLargeCaptureFrames;
+        PPISP::Config legacy{};
+        legacy.sparse_frame_adam = true;
+        legacy.exposure_lr_scale = 40.0;
+        legacy.color_lr_scale = 6.0;
+        legacy.exposure_mean = 0.0f;
+        legacy.color_mean = 0.0f;
+        PPISP saved(10000, legacy);
+        for (int i = 0; i < n; ++i)
+            saved.register_frame(i, 1);
+        saved.finalize();
+        ASSERT_DOUBLE_EQ(saved.exposure_lr_scale(), 40.0);
+
+        std::stringstream stream;
+        saved.serialize(stream);
+        PPISP resumed(10000);
+        resumed.deserialize(stream);
+        // Raw deserialize preserves LiDAR's explicit boosted scales.
+        EXPECT_DOUBLE_EQ(resumed.exposure_lr_scale(), 40.0);
+        EXPECT_DOUBLE_EQ(resumed.color_lr_scale(), 6.0);
+
+        // Non-LiDAR trainer resume restores visit-clocked large-capture policy and soft mean reg.
+        resumed.restore_large_capture_policy();
+        EXPECT_TRUE(resumed.sparse_frame_adam());
+        EXPECT_DOUBLE_EQ(resumed.exposure_lr_scale(), 1.0);
+        EXPECT_DOUBLE_EQ(resumed.color_lr_scale(), 1.0);
+        EXPECT_GE(resumed.get_config().exposure_mean, 0.1f);
+        EXPECT_GE(resumed.get_config().color_mean, 0.1f);
+
+        std::vector<float> exposure(n, 0.0f);
+        exposure[0] = 0.4f;
+        exposure[1] = -0.2f;
+        resumed.exposure_params().copy_from(Tensor::from_vector(exposure, {n}, Device::CUDA));
+        resumed.project_mean();
+        const auto after_proj = cpu_copy(resumed.exposure_params());
+        EXPECT_FLOAT_EQ(after_proj[0], 0.4f);
+        EXPECT_FLOAT_EQ(after_proj[1], -0.2f);
+        EXPECT_FLOAT_EQ(after_proj[2], 0.0f);
+
+        const auto rgb = Tensor::full({3, 8, 8}, 0.5f, Device::CUDA);
+        const auto grad_out = Tensor::full({3, 8, 8}, 1.0f, Device::CUDA);
+        (void)resumed.backward(rgb, grad_out, 1, 0);
+        resumed.reg_forward_and_backward(false, 0);
+        resumed.optimizer_step(true);
+        const auto after_step = cpu_copy(resumed.exposure_params());
+        // Visit-clocked 1.0x warmup LR moves frame 0 by 0.001 EV, never by 40x (~0.04 EV).
+        EXPECT_NEAR(after_step[0], 0.4f - 0.001f, 1e-5f);
+        EXPECT_FLOAT_EQ(after_step[1], -0.2f);
+        const auto steps = resumed.exposure_steps().cpu().to_vector_int();
+        EXPECT_EQ(steps[0], 1);
+        EXPECT_EQ(steps[1], 0);
+    }
+
     TEST_F(PPISPProjectionTest, NeutralViewportDoesNotBorrowAnExposureOrLens) {
         PPISP model(100);
         model.register_frame(10, 3);

@@ -14,6 +14,11 @@ namespace lfs::training::kernels {
         bool periodic = false;
     };
 
+    // Inference on full-width image bands or stride-sampled controller thumbnails.
+    struct GridRegion {
+        int full_width = 0, full_height = 0, y_offset = 0, stride = 1;
+    };
+
     // chw: planar image as the rasterizer writes it, otherwise interleaved. exposure_chroma: 9 PPISP-style
     // coefficients per cell instead of a 3x4 affine matrix.
     struct BilateralSliceMode {
@@ -27,7 +32,8 @@ namespace lfs::training::kernels {
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset, BilateralSliceMode mode,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false,
+        GridRegion region = {});
 
     // May write grad_rgb over grad_output (exact same-address aliasing): the grid gradient is taken before grad_rgb
     // is overwritten. A non-null add_grad_in is added to grad_rgb.

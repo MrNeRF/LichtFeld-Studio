@@ -818,7 +818,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float3 g_cam = (lens.kind == ProjectionKind::Fisheye)
                                  ? (g * make_float3(rs.p.ux, rs.p.uy, rs.p.uz))
                                  : make_float3(0.0f, 0.0f, g);
-        mean_world += rs.world_row(rolling::vec(g_cam));
+        const auto q = rolling::vec(g_cam);
+        const auto bk = rs.b.x * rs.k0 + rs.b.y * rs.k1;
+        mean_world += rs.world_row(q + glm::dot(q, rs.velocity) * bk);
     }
 
     __device__ __forceinline__ void accumulate_camera_gradient(

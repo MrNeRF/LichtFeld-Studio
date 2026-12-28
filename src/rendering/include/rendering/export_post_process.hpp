@@ -55,6 +55,7 @@ namespace lfs::rendering {
         glm::mat3 camera_rotation{1.0f};
         glm::ivec2 full_size{0, 0};
         int y_offset = 0;
+        int sample_stride = 1; // Source pixel spacing for float skybox thumbnails.
         float focal_x = 0.0f;
         float focal_y = 0.0f;
         float center_x = 0.0f;

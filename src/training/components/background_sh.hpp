@@ -27,6 +27,8 @@ namespace lfs::training::kernels {
 
 namespace lfs::training {
 
+    struct FastRasterizeContext;
+
     // The rays a background is seen along: the camera's intrinsics, and the calibration of a lens it renders through
     // in GUT's (gut_lens_domain) or FastGS's lens domain. Shared by the skysphere and the equirectangular background.
     [[nodiscard]] kernels::BackgroundShCamera background_ray_camera(const lfs::core::Camera& camera, bool gut_lens_domain);
@@ -69,6 +71,7 @@ namespace lfs::training {
         lfs::core::Tensor sky; // [N] CUDA Int32
         lfs::core::Tensor fg;  // [N] CUDA Int32
         int views = 0;
+        int render_factor = 1; // Resolution that produced this window.
     };
 
     struct ParallaxThumbnailFace {
@@ -105,6 +108,7 @@ namespace lfs::training {
         // calibration and domain_limit, an angle for a fisheye and a radius of (x / z, y / z) for a distorted
         // pinhole, and its pixels take calibrated rays even without coefficients.
         bool native_lens_domain = false;
+        bool has_rolling_shutter = false;
         int photograph_uid = -1;
         std::vector<ParallaxThumbnailFace> thumbnail_faces;
     };
@@ -353,7 +357,8 @@ namespace lfs::training {
             lfs::core::Tensor& sky_cnt,
             lfs::core::Tensor& fg_cnt,
             const lfs::core::Tensor& fg_bwd_mask = {},
-            const lfs::core::Tensor& corrected_sky = {}) const;
+            const lfs::core::Tensor& corrected_sky = {},
+            const FastRasterizeContext* render = nullptr) const;
 
         // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
         [[nodiscard]] size_t suppress_sfm_sky_redundant(
@@ -374,9 +379,9 @@ namespace lfs::training {
         [[nodiscard]] const SkyVotes& sky_votes() const noexcept { return sky_votes_; }
         // Votes depend on the projected footprint. Start a new window on scale transitions.
         void set_render_factor(int factor) noexcept {
-            if (factor != render_factor_) {
+            if (factor != sky_votes_.render_factor) {
                 sky_votes_.views = 0;
-                render_factor_ = factor;
+                sky_votes_.render_factor = factor;
             }
         }
         SkyVotes& prepare_sky_votes(size_t splat_count);
@@ -416,7 +421,6 @@ namespace lfs::training {
         std::vector<float> sky_prior_p_cpu_;
         std::vector<float> sky_prior_rgb_cpu_;
         SkyVotes sky_votes_;
-        int render_factor_ = 1;
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
         size_t sfm_photo_count_ = 0;

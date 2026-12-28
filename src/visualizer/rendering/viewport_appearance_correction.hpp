@@ -26,7 +26,7 @@ namespace lfs::vis {
     enum class ExportPostProcessMode {
         Opaque,              // [H,W,3] in -> [H,W,3] out, PPISP only
         Transparent,         // [H,W,4] in -> [H,W,4] out, PPISP on RGB, alpha preserved
-        EnvironmentComposite // [H,W,4] in -> [H,W,3] out, PPISP then environment under alpha
+        EnvironmentComposite // [H,W,4] in -> [H,W,3] out, learned sky before PPISP, external environment after
     };
 
     struct ExportPostProcessView {

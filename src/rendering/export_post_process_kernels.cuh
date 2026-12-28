@@ -55,6 +55,7 @@ namespace lfs::rendering::exportpp {
         int band_width = 0;
         int band_height = 0;
         int y_offset = 0;
+        int sample_stride = 1;
         float focal_x = 0.0f;
         float focal_y = 0.0f;
         float center_x = 0.0f;

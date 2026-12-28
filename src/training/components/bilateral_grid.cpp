@@ -388,7 +388,9 @@ namespace lfs::training {
 
     lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx,
                                            kernels::GridCoordinates coords,
-                                           const lfs::core::DataType output_dtype, const bool clamp_01) {
+                                           const lfs::core::DataType output_dtype, const bool clamp_01,
+                                           const kernels::GridRegion region) {
+        const std::lock_guard lock(resident_mutex_);
         if (image_idx < 0 || image_idx >= num_images_)
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply", /*allow_fp16=*/true);
@@ -414,13 +416,14 @@ namespace lfs::training {
             grid_ptr, kernels::FloatImageView(rgb_cont), kernels::MutableFloatImageView(output),
             grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr,
             {.chw = layout.chw, .exposure_chroma = parameterization_ == BilateralGridParameterization::ExposureChroma},
-            stream, coords, clamp_01);
+            stream, coords, clamp_01, region);
         return output;
     }
 
     void BilateralGrid::apply_after_ppisp(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& output,
                                           const kernels::PPISPParamsView& ppisp, int image_idx,
                                           kernels::GridCoordinates coords, const bool clamp_01) {
+        const std::lock_guard lock(resident_mutex_);
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply_after_ppisp: image_idx out of range");
         }
@@ -481,6 +484,7 @@ namespace lfs::training {
                                                       const kernels::PPISPParamsView& ppisp, int image_idx,
                                                       kernels::GridCoordinates coords,
                                                       kernels::AppearanceGradientGate gate) {
+        const std::lock_guard lock(resident_mutex_);
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward_after_ppisp_in_place: image_idx out of range");
         }
@@ -528,6 +532,7 @@ namespace lfs::training {
                                       int image_idx, kernels::GridCoordinates coords,
                                       kernels::AppearanceGradientGate gate,
                                       const lfs::core::Tensor& add_grad) {
+        const std::lock_guard lock(resident_mutex_);
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
@@ -604,15 +609,21 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu() {
+        const std::lock_guard lock(resident_mutex_);
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
         auto total = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
         for (int i = 0; i < num_images_; ++i) {
-            total = total.add(tv_loss_gpu(i));
+            total = total.add(tv_loss_gpu_locked(i, 0, false));
         }
         return total;
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu(int image_idx, int normalization, bool periodic) {
+        const std::lock_guard lock(resident_mutex_);
+        return tv_loss_gpu_locked(image_idx, normalization, periodic);
+    }
+
+    lfs::core::Tensor BilateralGrid::tv_loss_gpu_locked(int image_idx, int normalization, bool periodic) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_loss_gpu: image_idx out of range");
         }
@@ -626,14 +637,20 @@ namespace lfs::training {
     }
 
     void BilateralGrid::tv_backward(float tv_weight) {
+        const std::lock_guard lock(resident_mutex_);
         for (int i = 0; i < num_images_; ++i) {
             LFS_CUDA_CHECK(cudaMemsetAsync(
                 slice_grad_.ptr<float>(), 0, slice_elements() * sizeof(float), core::getCurrentCUDAStream()));
-            tv_backward(tv_weight, i);
+            tv_backward_locked(tv_weight, i, 0, false);
         }
     }
 
     void BilateralGrid::tv_backward(float tv_weight, int image_idx, int normalization, bool periodic) {
+        const std::lock_guard lock(resident_mutex_);
+        tv_backward_locked(tv_weight, image_idx, normalization, periodic);
+    }
+
+    void BilateralGrid::tv_backward_locked(float tv_weight, int image_idx, int normalization, bool periodic) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
         }
@@ -644,13 +661,19 @@ namespace lfs::training {
     }
 
     void BilateralGrid::optimizer_step() {
+        const std::lock_guard lock(resident_mutex_);
         for (int i = 0; i < num_images_; ++i) {
-            optimizer_step(i, /*zero_grad_after=*/false);
+            optimizer_step_locked(i, /*zero_grad_after=*/false);
         }
         flush_resident();
     }
 
     void BilateralGrid::optimizer_step(int image_idx, const bool zero_grad_after) {
+        const std::lock_guard lock(resident_mutex_);
+        optimizer_step_locked(image_idx, zero_grad_after);
+    }
+
+    void BilateralGrid::optimizer_step_locked(int image_idx, const bool zero_grad_after) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::optimizer_step: image_idx out of range");
         }
@@ -685,8 +708,9 @@ namespace lfs::training {
     }
 
     void BilateralGrid::step_image(int image_idx, float tv_weight, int normalization, bool periodic) {
+        const std::lock_guard lock(resident_mutex_);
         nvtxRangePush("bilateral_grid_tv_backward");
-        tv_backward(tv_weight, image_idx, normalization, periodic);
+        tv_backward_locked(tv_weight, image_idx, normalization, periodic);
         nvtxRangePop();
 
         const bool per_image_mean = parameterization_ == BilateralGridParameterization::ExposureChroma;
@@ -695,7 +719,7 @@ namespace lfs::training {
             mean_old = channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
-        optimizer_step(image_idx, /*zero_grad_after=*/true);
+        optimizer_step_locked(image_idx, /*zero_grad_after=*/true);
         nvtxRangePop();
 
         nvtxRangePush("bilateral_grid_project_mean");
@@ -715,15 +739,21 @@ namespace lfs::training {
         }
         nvtxRangePop();
 
-        scheduler_step();
+        scheduler_step_locked();
     }
 
     void BilateralGrid::zero_grad() {
+        const std::lock_guard lock(resident_mutex_);
         LFS_CUDA_CHECK(cudaMemsetAsync(slice_grad_.ptr<float>(), 0,
                                        slice_grad_.numel() * sizeof(float), core::getCurrentCUDAStream()));
     }
 
     void BilateralGrid::scheduler_step() {
+        const std::lock_guard lock(resident_mutex_);
+        scheduler_step_locked();
+    }
+
+    void BilateralGrid::scheduler_step_locked() {
         ++step_;
 
         if (step_ <= config_.warmup_steps) {
@@ -1187,6 +1217,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor& BilateralGrid::grids() {
+        const std::lock_guard lock(resident_mutex_);
         drop_resident();
         materialize_all_host_grids();
         grid_materialized_.assign(static_cast<size_t>(num_images_), 1);
@@ -1194,6 +1225,7 @@ namespace lfs::training {
     }
 
     const lfs::core::Tensor& BilateralGrid::grids() const {
+        const std::lock_guard lock(resident_mutex_);
         flush_resident();
         materialize_all_host_grids();
         return grids_;
@@ -1223,6 +1255,11 @@ namespace lfs::training {
     }
 
     void BilateralGrid::project_image(int image_idx) {
+        const std::lock_guard lock(resident_mutex_);
+        project_image_locked(image_idx);
+    }
+
+    void BilateralGrid::project_image_locked(int image_idx) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
         }
@@ -1236,6 +1273,7 @@ namespace lfs::training {
     }
 
     void BilateralGrid::project_mean(bool per_image) {
+        const std::lock_guard lock(resident_mutex_);
         assert(grids_.is_valid());
         assert(grids_.ndim() == 5);
         assert(static_cast<int>(grids_.shape()[0]) == num_images_);
@@ -1244,7 +1282,7 @@ namespace lfs::training {
 
         if (per_image) {
             for (int i = 0; i < num_images_; ++i) {
-                project_image(i);
+                project_image_locked(i);
             }
             flush_resident();
             return;
@@ -1253,6 +1291,7 @@ namespace lfs::training {
     }
 
     float BilateralGrid::max_abs_channel_mean_deviation() const {
+        const std::lock_guard lock(resident_mutex_);
         auto sum_cpu = channel_sum_.cpu();
         auto off_cpu = shared_offset_.cpu();
         auto id_cpu = identity_mean_.cpu();
@@ -1276,6 +1315,7 @@ namespace lfs::training {
     }
 
     void BilateralGrid::serialize(std::ostream& os) const {
+        const std::lock_guard lock(resident_mutex_);
         os.write(reinterpret_cast<const char*>(&CHECKPOINT_MAGIC), sizeof(CHECKPOINT_MAGIC));
         os.write(reinterpret_cast<const char*>(&CHECKPOINT_VERSION), sizeof(CHECKPOINT_VERSION));
 
@@ -1300,6 +1340,7 @@ namespace lfs::training {
     }
 
     void BilateralGrid::deserialize(std::istream& is) {
+        const std::lock_guard lock(resident_mutex_);
         uint32_t magic = 0, version = 0;
         lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "bilateral-grid magic");
         lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "bilateral-grid version");
@@ -1435,6 +1476,9 @@ namespace lfs::training {
     }
 
     void BilateralGrid::adopt_checkpoint_state(BilateralGrid& loaded) {
+        if (this == &loaded)
+            return;
+        const std::scoped_lock lock(resident_mutex_, loaded.resident_mutex_);
         if (parameterization_ != loaded.parameterization_) {
             throw std::runtime_error(
                 std::string("BilateralGrid parameterization mismatch: checkpoint is ") +

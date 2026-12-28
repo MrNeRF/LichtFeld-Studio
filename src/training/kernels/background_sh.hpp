@@ -6,6 +6,7 @@
 #include "background_sh_math.hpp"
 #include "camera_ray_cache.hpp"
 #include "lfs/kernels/float_image_view.hpp"
+#include "lfs/training/rolling_shutter_params.hpp"
 #include "parent_projection.cuh"
 
 #include <cfloat>
@@ -40,6 +41,9 @@ namespace lfs::training::kernels {
         bool native_lens_domain = false;
         const uint32_t* ray_lut = nullptr;
         int ray_stride = 0;
+        fast_lfs::rasterization::RollingShutterParams shutter{};
+        // FastGS may tighten the perspective domain at the sensor boundary.
+        float render_min_dx = 0.f, render_max_dx = 0.f, render_min_dy = 0.f, render_max_dy = 0.f;
     };
 
     // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.

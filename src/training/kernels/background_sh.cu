@@ -10,6 +10,7 @@
 #include "kernel_stream.hpp"
 #include "lfs/core/warp_reduce.cuh"
 #include "mask_preprocess.hpp"
+#include "training/rasterization/fastgs/rasterization/include/rolling_shutter.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -139,8 +140,73 @@ namespace lfs::training::kernels {
                    tap.w01 * res_rgb[tap.i01 * 3 + c] + tap.w11 * res_rgb[tap.i11 * 3 + c];
         }
 
+        namespace fast = fast_lfs::rasterization;
+
+        // Dispatch on the host so global-shutter kernels carry no motion math.
+        template <class Kernel>
+        Kernel select_shutter(const BackgroundShCamera& camera, Kernel global, Kernel rolling) {
+            const auto& rs = camera.shutter;
+            if (rs.shutter_type == fast::RollingShutterParams::Global)
+                return global;
+            LFS_ASSERT_MSG(rs.w2c_start && rs.w2c_end, "rolling sky requires both camera poses");
+            return rolling;
+        }
+
+        __device__ inline fast::RollingShutterParams sensor(const BackgroundShCamera& camera) {
+            auto rs = camera.shutter;
+            if (!rs.width)
+                rs.width = camera.width;
+            if (!rs.height)
+                rs.height = camera.height;
+            return rs;
+        }
+
+        __device__ inline fast::rolling::Pose pixel_pose(const BackgroundShCamera& camera, float x, float y) {
+            const auto rs = sensor(camera);
+            const float u = fast::rolling::Scan(rs).time(x, y);
+            return fast::rolling::pose_at_u(fast::rolling::Motion(rs), u);
+        }
+
+        template <bool Rolling>
+        __device__ inline void world_ray(const BackgroundShCamera& camera, const float* mid, float x, float y,
+                                         const float* local, float* world) {
+            if constexpr (Rolling) {
+                const auto dir = glm::vec3(local[0], local[1], local[2]) * pixel_pose(camera, x, y).R;
+                world[0] = dir.x;
+                world[1] = dir.y;
+                world[2] = dir.z;
+            } else {
+                sky::world_direction<float>(mid, local, world);
+            }
+        }
+
+        __device__ inline bool rolling_project(const BackgroundShCamera& camera, float3 mean,
+                                               float2& pixel, float& depth, float3& center) {
+            fast::RollingLens lens{};
+            lens.frame.params = sensor(camera);
+            lens.kind = camera.model == sky::kModelPinhole ? fast::ProjectionKind::DistortedPerspective
+                                                           : fast::ProjectionKind::Fisheye;
+            lens.domain_limit = camera.calibrated ? camera.radial_limit : 1.e8f;
+            lens.num_distortion = camera.num_distortion;
+            lens.render_min_dx = camera.render_min_dx;
+            lens.render_max_dx = camera.render_max_dx;
+            lens.render_min_dy = camera.render_min_dy;
+            lens.render_max_dy = camera.render_max_dy;
+#pragma unroll
+            for (int i = 0; i < 12; ++i)
+                lens.distortion[i] = camera.distortion[i];
+            const auto hit = fast::rolling::solve_rolling_shutter_projection(
+                mean, lens, camera.fx, camera.fy, camera.cx, camera.cy);
+            if (!hit.p.valid)
+                return false;
+            pixel = make_float2(hit.p.mean_x, hit.p.mean_y);
+            depth = hit.p.depth;
+            center = fast::rolling::xyz(hit.pose.C);
+            return true;
+        }
+
         // Unit world direction of the ray through pixel idx and the basis there; false where the lens has no ray.
-        template <int Degree>
+        template <int Degree, bool Rolling>
         __device__ __forceinline__ bool pixel_dir_and_basis(
             const BackgroundShCamera& camera,
             const float* w2c,
@@ -153,7 +219,7 @@ namespace lfs::training::kernels {
             float cam[3];
             const bool valid = calibrated_camera_ray(camera, x, y, cam);
             float world[3];
-            sky::world_direction<float>(w2c, cam, world);
+            world_ray<Rolling>(camera, w2c, x + 0.5f, y + 0.5f, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
             out_dir[0] = world[0] * inv;
             out_dir[1] = world[1] * inv;
@@ -172,7 +238,7 @@ namespace lfs::training::kernels {
             return raw;
         }
 
-        template <int Degree>
+        template <int Degree, bool Rolling>
         __global__ void __launch_bounds__(kThreads) background_sh_forward_kernel(
             const float* __restrict__ coeffs,
             const BackgroundShCamera camera,
@@ -199,7 +265,7 @@ namespace lfs::training::kernels {
                 if (kept < 1.0f) {
                     float dir[3];
                     float basis[K];
-                    pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis);
+                    pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis);
                     ResBilinearTap tap{};
                     if (has_res)
                         tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
@@ -219,7 +285,7 @@ namespace lfs::training::kernels {
             }
         }
 
-        template <int Degree>
+        template <int Degree, bool Rolling>
         __global__ void __launch_bounds__(kThreads) background_sh_backward_kernel(
             const float* __restrict__ coeffs,
             const BackgroundShCamera camera,
@@ -270,7 +336,7 @@ namespace lfs::training::kernels {
                     continue;
                 float dir[3];
                 float basis[K];
-                if (!pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis))
+                if (!pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis))
                     continue; // outside the lens: rendered from the ideal ray, learns nothing
                 ResBilinearTap tap{};
                 if (has_res)
@@ -433,14 +499,16 @@ namespace lfs::training::kernels {
         using BackwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, const float*,
                                         float*, bool, SkyResidualGrid, float*, float*);
 
+        template <bool Rolling>
         constexpr ForwardKernel kForwardKernels[] = {
-            background_sh_forward_kernel<0>, background_sh_forward_kernel<1>, background_sh_forward_kernel<2>,
-            background_sh_forward_kernel<3>};
+            background_sh_forward_kernel<0, Rolling>, background_sh_forward_kernel<1, Rolling>, background_sh_forward_kernel<2, Rolling>,
+            background_sh_forward_kernel<3, Rolling>};
+        template <bool Rolling>
         constexpr BackwardKernel kBackwardKernels[] = {
-            background_sh_backward_kernel<0>, background_sh_backward_kernel<1>, background_sh_backward_kernel<2>,
-            background_sh_backward_kernel<3>};
-        static_assert(sizeof(kForwardKernels) / sizeof(kForwardKernels[0]) == sky::kMaxDegree + 1);
-        static_assert(sizeof(kBackwardKernels) / sizeof(kBackwardKernels[0]) == sky::kMaxDegree + 1);
+            background_sh_backward_kernel<0, Rolling>, background_sh_backward_kernel<1, Rolling>, background_sh_backward_kernel<2, Rolling>,
+            background_sh_backward_kernel<3, Rolling>};
+        static_assert(sizeof(kForwardKernels<false>) / sizeof(kForwardKernels<false>[0]) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kBackwardKernels<false>) / sizeof(kBackwardKernels<false>[0]) == sky::kMaxDegree + 1);
 
         __device__ float3 sky_base(const SkyResidualGrid& grid, const float* coeffs, int degree, int x, int y);
 
@@ -641,6 +709,7 @@ namespace lfs::training::kernels {
         // Landmarks past max_finite_depth stay out of that grid. In frame they count as distant landscape
         // in landscape_hits instead, out to 4x max_finite_depth at elevations up to +3 degrees, fading back
         // to max_finite_depth by +5 degrees.
+        template <bool Rolling>
         __global__ void __launch_bounds__(kThreads) project_support_field_kernel(
             BackgroundShCamera cam,
             float3 up,
@@ -673,8 +742,14 @@ namespace lfs::training::kernels {
             const float Z = m[8] * x + m[9] * y + m[10] * z + m[11];
             float2 uv{};
             float depth = 0.0f;
-            if (!project_camera_point(cam, make_float3(X, Y, Z), uv, depth) ||
-                !(depth > min_depth) || !isfinite(depth))
+            float3 center{};
+            if constexpr (Rolling) {
+                if (!rolling_project(cam, make_float3(x, y, z), uv, depth, center))
+                    return;
+            } else if (!project_camera_point(cam, make_float3(X, Y, Z), uv, depth)) {
+                return;
+            }
+            if (!(depth > min_depth) || !isfinite(depth))
                 return;
             const float u = uv.x;
             const float v = uv.y;
@@ -682,13 +757,21 @@ namespace lfs::training::kernels {
             if (max_finite_depth > 0.0f && depth > max_finite_depth) {
                 if (!(u >= 0.0f && u < static_cast<float>(cam.width) && v >= 0.0f && v < static_cast<float>(cam.height)))
                     return;
-                const float d2 = X * X + Y * Y + Z * Z;
+                float world[3];
+                float d2;
+                if constexpr (Rolling) {
+                    world[0] = x - center.x;
+                    world[1] = y - center.y;
+                    world[2] = z - center.z;
+                    d2 = world[0] * world[0] + world[1] * world[1] + world[2] * world[2];
+                } else {
+                    const float local[3] = {X, Y, Z};
+                    sky::world_direction<float>(m, local, world);
+                    d2 = X * X + Y * Y + Z * Z;
+                }
                 const float far_limit = 4.0f * max_finite_depth;
                 if (!isfinite(d2) || d2 > far_limit * far_limit)
                     return;
-                const float local[3] = {X, Y, Z};
-                float world[3];
-                sky::world_direction<float>(m, local, world);
                 const float el = (world[0] * up.x + world[1] * up.y + world[2] * up.z) * rsqrtf(d2);
                 constexpr float sin3 = 0.05233596f;
                 constexpr float sin5 = 0.08715574f;
@@ -726,6 +809,7 @@ namespace lfs::training::kernels {
 
         // Per support cell: compute direct support, overhead support (along gravity up in the column),
         // and planar finite-surface interior F via 16-ray inverse-depth plane fitting on the 2x grid.
+        template <bool Rolling>
         __global__ void __launch_bounds__(kThreads) compute_finite_field_kernel(
             BackgroundShCamera cam,
             float3 up,
@@ -806,7 +890,7 @@ namespace lfs::training::kernels {
                     local[2] = 1.0f;
                 }
                 float w[3];
-                sky::world_direction<float>(m, local, w);
+                world_ray<Rolling>(cam, m, px_f, py_f, local, w);
                 out_elev = (up.x * w[0] + up.y * w[1] + up.z * w[2]) *
                            rsqrtf(fmaxf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2], 1e-20f));
                 return true;
@@ -1117,6 +1201,7 @@ namespace lfs::training::kernels {
         // walls (including clipped white plaster) are photo-consistent across views and stay
         // kCellFiniteF; empty apertures in coplanar frames (e.g. lattice frames, arches)
         // strongly disagree across >=1/3 of views and flip to kCellOpenAperture.
+        template <bool Rolling>
         __global__ void __launch_bounds__(kThreads) verify_finite_apertures_kernel(
             BackgroundShCamera cam,
             const int sup_px,
@@ -1206,15 +1291,28 @@ namespace lfs::training::kernels {
                 yc = (py - cam.cy) / cam.fy * z_p;
                 zc = z_p;
             }
-            const float dxt = xc - m[3];
-            const float dyt = yc - m[7];
-            const float dzt = zc - m[11];
-            const float Xx = m[0] * dxt + m[4] * dyt + m[8] * dzt;
-            const float Xy = m[1] * dxt + m[5] * dyt + m[9] * dzt;
-            const float Xz = m[2] * dxt + m[6] * dyt + m[10] * dzt;
-            const float rix = m[0] * xc + m[4] * yc + m[8] * zc;
-            const float riy = m[1] * xc + m[5] * yc + m[9] * zc;
-            const float riz = m[2] * xc + m[6] * yc + m[10] * zc;
+            float Xx, Xy, Xz, rix, riy, riz;
+            if constexpr (Rolling) {
+                const auto pose = pixel_pose(cam, px, py);
+                const auto ray = glm::vec3(xc, yc, zc) * pose.R;
+                const auto point = pose.C + ray;
+                Xx = point.x;
+                Xy = point.y;
+                Xz = point.z;
+                rix = ray.x;
+                riy = ray.y;
+                riz = ray.z;
+            } else {
+                const float dxt = xc - m[3];
+                const float dyt = yc - m[7];
+                const float dzt = zc - m[11];
+                Xx = m[0] * dxt + m[4] * dyt + m[8] * dzt;
+                Xy = m[1] * dxt + m[5] * dyt + m[9] * dzt;
+                Xz = m[2] * dxt + m[6] * dyt + m[10] * dzt;
+                rix = m[0] * xc + m[4] * yc + m[8] * zc;
+                riy = m[1] * xc + m[5] * yc + m[9] * zc;
+                riz = m[2] * xc + m[6] * yc + m[10] * zc;
+            }
             const float inv_ri = rsqrtf(fmaxf(rix * rix + riy * riy + riz * riz, 1e-12f));
             const float dix = rix * inv_ri;
             const float diy = riy * inv_ri;
@@ -1345,6 +1443,7 @@ namespace lfs::training::kernels {
 
         // Candidate sky patches (16x16 smoothness + 8x8 quadrant uniformity) + dome comparison +
         // unobstructed exposure-gain histogram for self-calibrated per-photo sky scaling.
+        template <bool Rolling>
         __global__ void __launch_bounds__(256) candidate_patches_and_gain_kernel(
             BackgroundShCamera cam,
             float3 up,
@@ -1403,7 +1502,7 @@ namespace lfs::training::kernels {
                     local_dir[2] = 1.0f;
                 }
                 float world_dir[3];
-                sky::world_direction<float>(m, local_dir, world_dir);
+                world_ray<Rolling>(cam, m, (bx + 0.5f) * side, (by + 0.5f) * side, local_dir, world_dir);
                 const float inv_r = rsqrtf(
                     fmaxf(world_dir[0] * world_dir[0] + world_dir[1] * world_dir[1] + world_dir[2] * world_dir[2],
                           1e-20f));
@@ -1974,6 +2073,7 @@ namespace lfs::training::kernels {
         // Local color propagation informs neutral uncertainty near boundaries.
         // Only directly observed, zero-support, non-finite-interior open-sky patches may emit clear sky,
         // and gap carving is restricted to zero-support rays above the horizon matching verified sky.
+        template <bool Rolling>
         __global__ void label_rays(BackgroundShCamera cam, float3 up, PhotoCHW photo,
                                    const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
                                    uint8_t* clear, bool refine,
@@ -2031,7 +2131,7 @@ namespace lfs::training::kernels {
                 }
             }
             float w_dir[3];
-            sky::world_direction<float>(m, cam_ray, w_dir);
+            world_ray<Rolling>(cam, m, x + 0.5f, y + 0.5f, cam_ray, w_dir);
             const float el_sin = (up.x * w_dir[0] + up.y * w_dir[1] + up.z * w_dir[2]) *
                                  rsqrtf(fmaxf(w_dir[0] * w_dir[0] + w_dir[1] * w_dir[1] + w_dir[2] * w_dir[2], 1e-20f));
             const bool above_horizon = el_sin > 0.04f;
@@ -2280,6 +2380,7 @@ namespace lfs::training::kernels {
             }
         }
 
+        template <bool Rolling>
         __global__ void __launch_bounds__(kThreads) accumulate_sky_floater_votes_kernel(
             const float* __restrict__ means,
             const float* __restrict__ raw_opacities,
@@ -2332,9 +2433,16 @@ namespace lfs::training::kernels {
                     return;
             }
 
-            const float vx = mx - s_cam_pos[0];
-            const float vy = my - s_cam_pos[1];
-            const float vz = mz - s_cam_pos[2];
+            float2 pixel;
+            float depth;
+            float3 center = make_float3(s_cam_pos[0], s_cam_pos[1], s_cam_pos[2]);
+            if constexpr (Rolling) {
+                if (!rolling_project(camera, make_float3(mx, my, mz), pixel, depth, center))
+                    return;
+            }
+            const float vx = mx - center.x;
+            const float vy = my - center.y;
+            const float vz = mz - center.z;
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
@@ -2342,12 +2450,14 @@ namespace lfs::training::kernels {
             if (el_sin <= 0.04f)
                 return;
 
-            const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
-            const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
-            const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
-            float2 pixel;
-            float depth;
-            if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth) || !(depth > 0.5f))
+            if constexpr (!Rolling) {
+                const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
+                const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
+                const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
+                if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth))
+                    return;
+            }
+            if (!(depth > 0.5f))
                 return;
             if (!(pixel.x >= 2.0f && pixel.x < static_cast<float>(camera.width - 2) && pixel.y >= 2.0f &&
                   pixel.y < static_cast<float>(camera.height - 2)))
@@ -2460,7 +2570,7 @@ namespace lfs::training::kernels {
                 atomicAdd(out_killed_count, 1u);
         }
 
-        template <int Degree>
+        template <int Degree, bool Rolling>
         __global__ void __launch_bounds__(kThreads) accumulate_sfm_sky_evidence_kernel(
             const float* __restrict__ means,
             const float* __restrict__ raw_opacities,
@@ -2507,20 +2617,28 @@ namespace lfs::training::kernels {
             if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
                 return;
 
-            const float vx = mx - s_cam_pos[0];
-            const float vy = my - s_cam_pos[1];
-            const float vz = mz - s_cam_pos[2];
+            float2 pixel;
+            float depth;
+            float3 center = make_float3(s_cam_pos[0], s_cam_pos[1], s_cam_pos[2]);
+            if constexpr (Rolling) {
+                if (!rolling_project(camera, make_float3(mx, my, mz), pixel, depth, center))
+                    return;
+            }
+            const float vx = mx - center.x;
+            const float vy = my - center.y;
+            const float vz = mz - center.z;
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
 
-            const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
-            const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
-            const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
-            // Depth in the convention of the rendered depth: ray distance on a calibrated fisheye, z on a pinhole.
-            float2 pixel;
-            float depth;
-            if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth) || !(depth > 0.5f))
+            if constexpr (!Rolling) {
+                const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
+                const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
+                const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
+                if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth))
+                    return;
+            }
+            if (!(depth > 0.5f))
                 return;
             // Bounds in float first: a rational lens projects finite pixels far past the int range.
             if (!(pixel.x >= 2.0f && pixel.x < static_cast<float>(camera.width - 2) && pixel.y >= 2.0f &&
@@ -2682,10 +2800,11 @@ namespace lfs::training::kernels {
                                            SkyResidualGrid, const float*, FloatImageView, PhotoCHW, const float*,
                                            const uint8_t*, const float*, const float*, const float*, const float*, float3,
                                            uint32_t*, uint32_t*, uint32_t*, FloatImageView);
+        template <bool Rolling>
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
-            accumulate_sfm_sky_evidence_kernel<0>, accumulate_sfm_sky_evidence_kernel<1>,
-            accumulate_sfm_sky_evidence_kernel<2>, accumulate_sfm_sky_evidence_kernel<3>};
-        static_assert(sizeof(kSfmEvidenceKernels) / sizeof(kSfmEvidenceKernels[0]) == sky::kMaxDegree + 1);
+            accumulate_sfm_sky_evidence_kernel<0, Rolling>, accumulate_sfm_sky_evidence_kernel<1, Rolling>,
+            accumulate_sfm_sky_evidence_kernel<2, Rolling>, accumulate_sfm_sky_evidence_kernel<3, Rolling>};
+        static_assert(sizeof(kSfmEvidenceKernels<false>) / sizeof(kSfmEvidenceKernels<false>[0]) == sky::kMaxDegree + 1);
 
     } // namespace
 
@@ -2705,7 +2824,8 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = blocks_for(camera, kMaxForwardBlocks);
-        kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(coeffs, camera, mask, kept_background, res, out);
+        const auto kernel = select_shutter(camera, kForwardKernels<false>[degree], kForwardKernels<true>[degree]);
+        kernel<<<blocks, kThreads, 0, stream>>>(coeffs, camera, mask, kept_background, res, out);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
     }
 
@@ -2728,7 +2848,8 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = blocks_for(camera, kMaxBackwardBlocks);
-        kBackwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+        const auto kernel = select_shutter(camera, kBackwardKernels<false>[degree], kBackwardKernels<true>[degree]);
+        kernel<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, grad_image, alpha, grad_coeffs, allow_negative_recovery, res, grad_residual,
             residual_hits);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward");
@@ -3009,13 +3130,15 @@ namespace lfs::training::kernels {
             float* landscape_hits = scratch;
             LFS_CUDA_CHECK(cudaMemsetAsync(landscape_hits, 0, static_cast<size_t>(scells) * sizeof(float), stream));
             if (count > 0 && points != nullptr) {
-                project_support_field_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+                const auto project_support_field_fn = select_shutter(camera, project_support_field_kernel<false>, project_support_field_kernel<true>);
+                project_support_field_fn<<<(count + 255) / 256, 256, 0, stream>>>(
                     camera, up, points, count, kSupportPatch * geom->sup_scale,
                     geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
                     geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project_field");
             }
-            compute_finite_field_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
+            const auto compute_finite_field_fn = select_shutter(camera, compute_finite_field_kernel<false>, compute_finite_field_kernel<true>);
+            compute_finite_field_fn<<<(scells + 255) / 256, 256, 0, stream>>>(
                 camera, up, kSupportPatch * geom->sup_scale,
                 geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
                 geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits, geom->cell_flags,
@@ -3025,7 +3148,8 @@ namespace lfs::training::kernels {
             const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};
             const bool has_sh = (sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree);
             const bool has_prior = (prior_val.p_sky != nullptr && prior_val.az_bins > 0 && prior_val.el_bins > 0);
-            candidate_patches_and_gain_kernel<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
+            const auto candidate_patches_and_gain_fn = select_shutter(camera, candidate_patches_and_gain_kernel<false>, candidate_patches_and_gain_kernel<true>);
+            candidate_patches_and_gain_fn<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
                 camera, up, geom->cell_flags, geom->sup_scale, geom->scols, geom->srows,
                 photo, valid, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val, residual);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.candidates");
@@ -3038,7 +3162,8 @@ namespace lfs::training::kernels {
             if (has_mv_thumbs) {
                 LFS_ASSERT_MSG(geom->mv_thumbs.count <= kMaxSfmThumbCount,
                                "SfM multiview thumbnail bank exceeds kMaxSfmThumbCount");
-                verify_finite_apertures_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
+                const auto verify_finite_apertures_fn = select_shutter(camera, verify_finite_apertures_kernel<false>, verify_finite_apertures_kernel<true>);
+                verify_finite_apertures_fn<<<(scells + 255) / 256, 256, 0, stream>>>(
                     camera, kSupportPatch * geom->sup_scale, geom->sup_scale, cols, rows,
                     geom->scols, geom->srows,
                     patch_info, geom->cell_plane_z, geom->mv_thumbs, geom->cell_flags);
@@ -3062,7 +3187,8 @@ namespace lfs::training::kernels {
                 seeds, nearby, cols, rows, std::max(4, std::min(cols, rows) / 3));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
 
-            label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
+            const auto label_rays_fn = select_shutter(camera, label_rays<false>, label_rays<true>);
+            label_rays_fn<<<(w * h + 255) / 256, 256, 0, stream>>>(
                 camera, up, photo, seeds, nearby, cols, rows, raw, clear, refine,
                 geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, valid);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
@@ -3108,7 +3234,8 @@ namespace lfs::training::kernels {
             return;
         stream = resolve_stream(stream);
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
-        accumulate_sky_floater_votes_kernel<<<blocks, kThreads, 0, stream>>>(
+        const auto accumulate_sky_floater_votes_fn = select_shutter(camera, accumulate_sky_floater_votes_kernel<false>, accumulate_sky_floater_votes_kernel<true>);
+        accumulate_sky_floater_votes_fn<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, zone_flags, zone_flags_n, core_mask, core_mask_n, num_splats, camera, seal_depth,
             fg_bwd, rendered_alpha, rendered_depth, cam_center,
             make_float3(cap_center[0], cap_center[1], cap_center[2]), min_cap_radius * min_cap_radius,
@@ -3180,7 +3307,8 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
-        kSfmEvidenceKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+        const auto kernel = select_shutter(camera, kSfmEvidenceKernels<false>[degree], kSfmEvidenceKernels<true>[degree]);
+        kernel<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, num_splats, camera, coeffs, res, raw_render_chw, corr_render_chw, photo_chw,
             seal_depth, fg_bwd_mask, valid_mask, rendered_alpha, rendered_depth, cam_center,
             make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt, corrected_sky);

@@ -148,8 +148,8 @@ namespace lfs::rendering::exportpp {
             if (idx >= num_pixels)
                 return;
 
-            const int x = idx % p.band_width;
-            const int y = idx / p.band_width;
+            const int x = (idx % p.band_width) * p.sample_stride;
+            const int y = (idx / p.band_width) * p.sample_stride;
             const float sample_y = flip_y ? static_cast<float>(p.full_height - 1 - (p.y_offset + y))
                                           : static_cast<float>(p.y_offset + y);
 

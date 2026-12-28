@@ -26,7 +26,7 @@ namespace lfs::training::kernels {
         const int L, const int H, const int W,
         const int h, const int w,
         const float* __restrict__ shared_offset,
-        const GridCoordinates& coords, const bool clamp_01, const Source& source) {
+        const GridCoordinates& coords, const bool clamp_01, const Source& source, GridRegion region = {}) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= h * w)
             return;
@@ -34,7 +34,9 @@ namespace lfs::training::kernels {
         const int wi = idx - hi * w;
 
         const float3 color = finite_or(source(load_rgb<kCHW>(rgb, idx, h * w), wi, hi, w, h), 0.5f);
-        const GridCell cell = locate_grid_cell<Mapped>(coords, color, wi, hi, w, h, L, H, W);
+        const GridCell cell = locate_grid_cell<Mapped>(
+            coords, color, wi * region.stride, hi * region.stride + region.y_offset,
+            region.full_width > 0 ? region.full_width : w, region.full_height > 0 ? region.full_height : h, L, H, W);
         const float3 out = apply_grid<ExposureChroma>(GridSampler(grid, shared_offset, cell, L, H, W), color);
 
         // Recomputed instead of kept alive across the slice: saves registers.
@@ -52,9 +54,9 @@ namespace lfs::training::kernels {
         MutableFloatImageView output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01, GridRegion region) {
         slice_forward_pixel<kCHW, ExposureChroma, Mapped>(
-            grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01, PlainPixel{});
+            grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01, PlainPixel{}, region);
     }
 
     // Fused PPISP -> BilateralGrid CHW forward kernel: eliminates intermediate FP16 image
@@ -92,13 +94,19 @@ namespace lfs::training::kernels {
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset, BilateralSliceMode mode,
-        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01, GridRegion region) {
         check_slice_forward(rgb, output, L, H, W, h, w);
+        if (region.full_width || region.full_height || region.y_offset || region.stride != 1) {
+            LFS_ASSERT_MSG(!coords.uv && region.stride > 0 && region.y_offset >= 0 &&
+                               (w - 1LL) * region.stride < region.full_width &&
+                               (h - 1LL) * region.stride + region.y_offset < region.full_height,
+                           "BilateralGrid region exceeds the full image");
+        }
         stream = resolve_stream(stream);
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto launch = [&]<bool kCHW, bool ExposureChroma, bool Mapped>() {
             bilateral_grid_slice_forward_kernel<kCHW, ExposureChroma, Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
-                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01, region);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward");
         };
         dispatch_flags(launch, mode.chw, mode.exposure_chroma, coords.uv != nullptr);

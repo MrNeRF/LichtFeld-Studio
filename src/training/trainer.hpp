@@ -129,6 +129,13 @@ namespace lfs::training {
                                     std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids = nullptr);
 
+    // One instance per export. The prediction is shared by every full-width band.
+    struct PPISPExport {
+        lfs::core::Tensor thumbnail_chw;
+        int thumbnail_stride = 1;
+        lfs::core::Tensor prediction;
+    };
+
     struct PPISPViewportOverrides {
         // Exposure
         float exposure_offset = 0.0f;
@@ -487,7 +494,8 @@ namespace lfs::training {
         /// @return corrected image, or input if PPISP not enabled
         lfs::core::Tensor applyPPISPForViewport(const lfs::core::Tensor& rgb, int camera_uid,
                                                 const PPISPViewportOverrides& overrides = {},
-                                                bool use_controller = true) const;
+                                                bool use_controller = true, PPISPRegion region = {},
+                                                PPISPExport* image_export = nullptr) const;
 
         /// Check if PPISP is enabled, initialized, and ready for rendering
         bool hasPPISP() const {

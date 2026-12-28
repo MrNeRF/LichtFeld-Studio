@@ -5,26 +5,13 @@
 #pragma once
 
 #include "helper_math.h"
+#include "lfs/training/rolling_shutter_params.hpp"
 #include "native_projection.cuh"
 #ifdef __CUDACC__
 #include <glm/gtc/quaternion.hpp>
 #endif
 
 namespace fast_lfs::rasterization {
-
-    struct RollingShutterParams {
-        // FastGS reserves zero for the default-constructed global shutter.
-        enum { Global,
-               TopToBottom,
-               LeftToRight,
-               BottomToTop,
-               RightToLeft };
-        const float* w2c_start = nullptr;
-        const float* w2c_end = nullptr;
-        int shutter_type = Global;
-        // Zero dimensions select the render dimensions. Crops use full-sensor timing.
-        int width = 0, height = 0, offset_x = 0, offset_y = 0;
-    };
 
     struct RollingFrame {
         RollingShutterParams params{};
@@ -34,9 +21,6 @@ namespace fast_lfs::rasterization {
     // A separate instantiation keeps the global kernels and their argument lists unchanged.
     struct RollingLens : NativeLens {
         RollingFrame frame;
-        // Only the split sparse geometry launch needs these additional outputs.
-        float4* grad_w2c = nullptr;
-        float3* grad_cam_position = nullptr;
     };
 
     inline RollingLens rolling_lens(NativeLens lens, RollingFrame frame) {
