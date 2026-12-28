@@ -336,15 +336,7 @@ namespace lfs::core {
     }
 
     SceneNode* Scene::findCameraNodeByUid(const int uid) {
-        const auto it = camera_uid_to_id_.find(uid);
-        if (it == camera_uid_to_id_.end()) {
-            return nullptr;
-        }
-        auto* node = getNodeById(it->second);
-        if (node && node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
-            return node;
-        }
-        return nullptr;
+        return const_cast<SceneNode*>(std::as_const(*this).findCameraNodeByUid(uid));
     }
 
     const SceneNode* Scene::findCameraNodeByUid(const int uid) const {
@@ -352,7 +344,21 @@ namespace lfs::core {
         if (it == camera_uid_to_id_.end()) {
             return nullptr;
         }
-        const auto* node = getNodeById(it->second);
+        NodeId id = it->second;
+        // A repeated uid belongs to the camera that comes first in nodes_. The index keeps
+        // insertion order, which moveNode and replacing a camera in place can leave behind.
+        if (const auto dup_it = duplicate_camera_uid_ids_.find(uid); dup_it != duplicate_camera_uid_ids_.end()) {
+            const auto position = [this](const NodeId node_id) {
+                const auto index_it = id_to_index_.find(node_id);
+                return index_it != id_to_index_.end() ? index_it->second : nodes_.size();
+            };
+            for (const NodeId duplicate : dup_it->second) {
+                if (position(duplicate) < position(id)) {
+                    id = duplicate;
+                }
+            }
+        }
+        const auto* node = getNodeById(id);
         if (node && node->type == NodeType::CAMERA && node->camera && node->camera->uid() == uid) {
             return node;
         }
