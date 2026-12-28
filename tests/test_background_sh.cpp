@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/image_io.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -1779,8 +1780,7 @@ TEST(BackgroundShTest, SfmGeometryFloodRaceFreeStopsUnderRoofAndRejectsClippedBl
     }
 
     // 3) Globally auto-overexposed clipped sky (0.98, 0.99, 1.00) over a clear blue dome (0.42, 0.62, 0.90)
-    //    carves foreground floaters (-2.0f) so roof corners never grow white spikes, while photo_gain[1] > 1.22
-    //    keeps fg_bwd blocked (255) so blown-out white never bakes blotches into R_sky.
+    //    carves foreground floaters (-2.0f). Clipping keeps fg_bwd blocked (255) on these pixels.
     {
         const auto cam = make_upward_geom_cam(w2c, 256, 256);
         const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
@@ -1797,6 +1797,17 @@ TEST(BackgroundShTest, SfmGeometryFloodRaceFreeStopsUnderRoofAndRejectsClippedBl
                 EXPECT_EQ(blk[idx], 255u);
             }
         }
+    }
+
+    // A bright, unsaturated frame still contributes to the sky backward pass.
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
+            return std::array<float, 3>{0.52f, 0.78f, 0.91f};
+        });
+        const auto run = run_sfm_geom_labels(cam, {0.f, 0.f, -1.f}, photo, {0.4f, 0.6f, 0.7f}, 1, true, nullptr, 0.5f);
+        EXPECT_GT(run.gain.ptr<float>()[1], 1.22f);
+        EXPECT_EQ(run.blocked.ptr<uint8_t>()[128 * 256 + 128], 0u);
     }
 
     // 4) Clipped overcast sky under overhead roofline must NEVER trigger secondary_ok bypass.
@@ -3529,4 +3540,104 @@ TEST(BackgroundShTest, SfmSkyEvidencePpispSymmetricExposureAndOpenSkyGuard) {
     ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
         means, op, *cam, brick, brick, brick, sd_sky, Tensor{}, alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_open));
     EXPECT_EQ(fg_c.cpu().to_vector_int()[0], 1);
+
+    // A channel-dependent correction cannot be recovered from a scalar exposure.
+    const auto corrected_sky = make_solid(0.24f, 0.70f, 0.96f);
+    const auto before = sky_c.cpu().to_vector_int()[0];
+    ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
+        means, op, *cam, brick, corrected_sky, corrected_sky, sd_sky, Tensor{}, alpha_opaque,
+        depth_front, vis, sky_c, fg_c, fg_bwd_open, corrected_sky));
+    EXPECT_EQ(sky_c.cpu().to_vector_int()[0], before + 1);
+}
+
+TEST(BackgroundShTest, CombinedRadianceAndConfidenceAwareNadirMatchBakedSky) {
+    constexpr size_t w = 32, h = 16;
+    std::vector<float> residual(9 * w * h, 0.f);
+    std::vector<float> confidence(w * h, 0.f);
+    for (size_t i = 0; i < w * h; ++i) {
+        residual[3 * i] = -0.9f;
+        residual[3 * i + 1] = 0.42f;
+        residual[3 * i + 2] = 1.2f;
+        if (i >= w * h / 2)
+            confidence[i] = 12.f;
+    }
+    BackgroundSH::State state;
+    state.degree = 0;
+    state.values = Tensor::zeros({3, 1, 3}, Device::CUDA);
+    state.grad = Tensor::zeros({1, 3}, Device::CUDA);
+    state.c_init = Tensor::zeros({1, 3}, Device::CUDA);
+    state.res_width = w;
+    state.res_height = h;
+    state.res_el_min = -static_cast<float>(kPi / 2);
+    state.res_state = Tensor::from_vector(residual, {3, h, w, 3}, Device::CUDA);
+    state.confidence = Tensor::from_vector(confidence, {h, w}, Device::CUDA);
+    BackgroundSH model(0);
+    model.adopt(std::move(state));
+    lfs::core::SkyboxSHSnapshot snapshot;
+    snapshot.degree = 0;
+    model.bake_residual_to_snapshot(snapshot);
+    ASSERT_TRUE(snapshot.has_residual());
+    const auto zenith = lfs::core::eval_skybox_sh_rgb(snapshot, 0.f, -1.f, 0.f);
+    EXPECT_GT(zenith[0], 0.019f);
+    EXPECT_LT(zenith[0], 0.08f);
+    EXPECT_GT(zenith[2], 0.98f);
+    EXPECT_LE(zenith[2], 1.05f);
+    const auto nadir = lfs::core::eval_skybox_sh_rgb(snapshot, 0.f, 1.f, 0.f);
+    for (float channel : nadir)
+        EXPECT_NEAR(channel, 0.5f, 1e-5f);
+
+    const auto cam = make_camera(test_rot());
+    Tensor image;
+    model.render(*cam, image);
+    const auto pixels = image.cpu().to_vector();
+    const auto dirs = host_directions(*cam);
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        const auto d = dirs[i];
+        const auto expected = lfs::core::eval_skybox_sh_rgb(snapshot, d.x, d.y, d.z);
+        for (size_t c = 0; c < 3; ++c)
+            EXPECT_NEAR(pixels[c * dirs.size() + i], expected[c], 2.e-5f);
+    }
+}
+
+TEST(BackgroundShTest, CoarseRaysMasksAndGradientsMatchScaledCamera) {
+    const auto rotation = test_rot();
+    const auto cam = make_camera(rotation, 99, 73);
+    BackgroundSH model(3);
+    ASSERT_FALSE(model.fit_parallax_prior_from_views(make_outdoor_views(16, 48, 36)).closed_scene);
+    std::vector<float> coeffs(48);
+    for (size_t i = 0; i < coeffs.size(); ++i)
+        coeffs[i] = 0.07f * std::sin(static_cast<float>(i));
+    model.set_coefficient_values(coeffs);
+    Tensor image, seal, blocked, depth;
+    for (int factor : {4, 2, 1}) {
+        const int w = 99 / factor, h = 73 / factor;
+        const float sx = w / 99.f, sy = h / 73.f;
+        Camera scaled(Tensor::from_vector(std::vector<float>(rotation.begin(), rotation.end()), {3, 3}, Device::CPU),
+                      Tensor::from_vector(std::vector<float>{0.3f, -0.2f, 1.1f}, {3}, Device::CPU),
+                      24.f * sx, 22.f * sy, 49.5f * sx, 36.5f * sy, Tensor{}, Tensor{},
+                      CameraModelType::PINHOLE, "scaled", std::filesystem::path{}, std::filesystem::path{}, w, h, 0);
+        model.render(*cam, image, nullptr, {}, std::nullopt, w, h);
+        Tensor expected;
+        model.render(scaled, expected);
+        ASSERT_EQ(image.shape(), expected.shape());
+        const auto pixels = image.cpu().to_vector();
+        const auto target = expected.cpu().to_vector();
+        for (size_t i = 0; i < pixels.size(); ++i)
+            EXPECT_NEAR(pixels[i], target[i], 1.e-5f);
+        const lfs::core::TensorShape hw{static_cast<size_t>(h), static_cast<size_t>(w)};
+        const auto alpha = Tensor::full(hw, 0.25f, Device::CUDA);
+        ASSERT_TRUE(model.build_sfm_sky_masks(*cam, image, seal, blocked, depth, Tensor::ones(hw, Device::CUDA)));
+        EXPECT_EQ(seal.shape(), hw);
+        EXPECT_EQ(blocked.shape(), hw);
+        EXPECT_EQ(depth.shape(), hw);
+        model.zero_grad();
+        model.backward(*cam, image, alpha);
+        const auto coarse_grad = model.grad().cpu().to_vector();
+        model.zero_grad();
+        model.backward(scaled, image, alpha);
+        const auto expected_grad = model.grad().cpu().to_vector();
+        ASSERT_GT(coarse_grad[0], 0.f);
+        for (size_t i = 0; i < coarse_grad.size(); ++i)
+            EXPECT_NEAR(coarse_grad[i], expected_grad[i], 1.e-3f + std::abs(expected_grad[i]) * 1.e-5f);
+    }
 }

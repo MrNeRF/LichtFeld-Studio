@@ -26,6 +26,81 @@ namespace {
         return tensor.cpu().contiguous().to_vector();
     }
 
+    TEST_F(PPISPProjectionTest, SparseFrameClockAndRigPenaltyLeaveInactiveSlotsUntouched) {
+        constexpr int n = 500;
+        PPISP model(10000);
+        for (int i = 0; i < n; ++i)
+            model.register_frame(1000 + i, i % 2 ? 17 : 42);
+        model.finalize();
+        ASSERT_TRUE(model.sparse_frame_adam());
+        EXPECT_DOUBLE_EQ(model.exposure_lr_scale(), 1.0);
+        model.set_rig_pairs({{1000, 1001}, {1002, 1004}});
+        std::vector<float> exposure(n, 0.f), color(n * 8, 0.f);
+        exposure[0] = 0.4f;
+        exposure[1] = -0.4f;
+        exposure[2] = 0.2f;
+        color[6] = 0.3f;
+        color[7] = -0.3f;
+        color[0] = 0.5f;
+        model.exposure_params().copy_from(Tensor::from_vector(exposure, {n}, Device::CUDA));
+        model.color_params().copy_from(Tensor::from_vector(color, {8 * n}, Device::CUDA));
+        model.set_train_vignetting(false);
+        const auto vig = cpu_copy(model.vignetting_params());
+        const auto visit = [&](int uid) {
+            model.reg_forward_and_backward(false, uid);
+            model.optimizer_step(true);
+            model.project_mean();
+            model.scheduler_step();
+        };
+        visit(1000);
+        const auto first = cpu_copy(model.exposure_params());
+        const auto first_color = cpu_copy(model.color_params());
+        EXPECT_NEAR(first[0], exposure[0] - 0.001f, 1.e-6f);
+        EXPECT_LT(first_color[6], color[6]);
+        EXPECT_GT(first_color[7], color[7]);
+        EXPECT_EQ(first_color[0], color[0]);
+        EXPECT_EQ(first[1], exposure[1]);
+        // A late first visit still receives the first warmup LR. The previous lens has
+        // nonzero Adam momentum, but neither its state nor its parameters should move.
+        for (int i = 0; i < 9000; ++i)
+            model.scheduler_step();
+        visit(1001);
+        visit(1002); // Same physical camera as 1004, hence no pair.
+        const auto second = cpu_copy(model.exposure_params());
+        EXPECT_EQ(second[0], first[0]);
+        EXPECT_NEAR(second[1], exposure[1] + 0.001f, 1.e-6f);
+        EXPECT_EQ(second[2], exposure[2]);
+        EXPECT_EQ(cpu_copy(model.color_params())[6], first_color[6]);
+        const auto steps = model.exposure_steps().cpu().to_vector_int();
+        EXPECT_EQ(steps[0], 1);
+        EXPECT_EQ(steps[1], 1);
+        EXPECT_EQ(steps[2], 0);
+        EXPECT_EQ(cpu_copy(model.vignetting_params()), vig);
+        EXPECT_EQ(model.camera_for_frame(1000), 42);
+        EXPECT_EQ(model.camera_for_frame(1001), 17);
+    }
+
+    TEST_F(PPISPProjectionTest, NeutralViewportDoesNotBorrowAnExposureOrLens) {
+        PPISP model(100);
+        model.register_frame(10, 3);
+        model.register_frame(20, 7);
+        model.finalize();
+        model.seed_exposure({{10, 2.f}, {20, -2.f}});
+        EXPECT_FALSE(model.has_viewport_frame(-1));
+        EXPECT_FALSE(model.has_viewport_frame(11));
+        EXPECT_TRUE(model.has_viewport_frame(20));
+        const auto input = Tensor::full({3, 8, 8}, 0.25f, Device::CUDA);
+        const auto adjusted = model.apply_neutral_overrides(input, {.exposure_offset = 1.f});
+        for (const auto value : cpu_copy(adjusted))
+            EXPECT_NEAR(value, 0.5f, 1.e-4f);
+
+        std::stringstream legacy;
+        model.serialize_inference(legacy);
+        PPISP unpaired(1);
+        unpaired.deserialize_inference(legacy);
+        EXPECT_FALSE(unpaired.has_viewport_frame(0));
+    }
+
     TEST_F(PPISPProjectionTest, ProjectMeanZerosExposureAndColorAndPreservesGaps) {
         PPISP ppisp(100);
         ppisp.register_frame(0, 1);

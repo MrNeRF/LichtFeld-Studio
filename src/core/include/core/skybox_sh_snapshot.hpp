@@ -141,8 +141,17 @@ namespace lfs::core {
         out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
     }
 
-    // Host/device evaluation of raw SH skybox coeffs [K, 3] (+ optional upper-hemisphere baked residual map)
-    // in training data world space, rectified at 0.
+    // C1 shoulders on combined radiance. Preserve midtones exactly, including their gradient.
+    LFS_SH_HD float sky_radiance(float raw, float* derivative = nullptr) noexcept {
+        const bool low = raw < 0.08f;
+        const bool high = raw > 0.98f;
+        const float t = low ? 0.06f / (0.14f - raw) : (high ? 0.07f / (raw - 0.91f) : 1.f);
+        if (derivative)
+            *derivative = t * t;
+        return low ? 0.02f + 0.06f * t : (high ? 1.05f - 0.07f * t : raw);
+    }
+
+    // Apply the shoulder once, after interpolating the baked residual.
     LFS_SH_HD void eval_skybox_sh_rgb_with_residual_raw(
         const float* coeffs,
         const int degree_in,
@@ -220,9 +229,13 @@ namespace lfs::core {
                                               w01 * res_rgb[i01 + c] + w11 * res_rgb[i11 + c]);
                 }
             }
-            out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
-            out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;
-            out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
+            // Older closed-scene snapshots can carry an empty residual texture alongside black SH.
+            if (dc_max <= 1.e-6f && out_rgb[0] <= 1.e-6f && out_rgb[1] <= 1.e-6f && out_rgb[2] <= 1.e-6f) {
+                out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.f;
+                return;
+            }
+            for (int c = 0; c < 3; ++c)
+                out_rgb[c] = sky_radiance(out_rgb[c]);
             if (!full_sphere && sin_el < 0.0f) {
                 float a = 1.0f + sin_el / kNadirFadeSpan;
                 a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);

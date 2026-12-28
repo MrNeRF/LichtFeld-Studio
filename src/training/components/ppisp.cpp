@@ -251,11 +251,36 @@ namespace lfs::training {
 
         num_cameras_ = static_cast<int>(camera_id_to_idx_.size());
         num_frames_ = static_cast<int>(uid_to_frame_idx_.size());
+        configure_large_capture();
 
         allocate_tensors();
         finalized_ = true;
 
         LOG_DEBUG("PPISP: {} cameras, {} frames, lr={:.2e}", num_cameras_, num_frames_, config_.lr);
+    }
+
+    void PPISP::configure_large_capture() {
+        if (num_frames_ < kLargeCaptureFrames)
+            return;
+        config_.sparse_frame_adam = true;
+        config_.exposure_lr_scale = std::min(config_.exposure_lr_scale, 1.0);
+        config_.color_lr_scale = std::min(config_.color_lr_scale, 1.0);
+        // A global projection would move inactive photographs. Use soft mean penalties on sampled coordinates.
+        config_.exposure_mean = std::max(config_.exposure_mean, 0.1f);
+        config_.color_mean = std::max(config_.color_mean, 0.1f);
+    }
+
+    void PPISP::set_rig_pairs(const std::vector<std::pair<int, int>>& frame_uids) {
+        rig_partner_.assign(num_frames_, -1);
+        for (const auto& [a, b] : frame_uids) {
+            if (!is_known_frame(a) || !is_known_frame(b) || camera_for_frame(a) == camera_for_frame(b))
+                continue;
+            const int i = translate_frame(a), j = translate_frame(b);
+            if (rig_partner_[i] < 0 && rig_partner_[j] < 0) {
+                rig_partner_[i] = j;
+                rig_partner_[j] = i;
+            }
+        }
     }
 
     void PPISP::seed_exposure(const std::vector<std::pair<int, float>>& uid_ev) {
@@ -483,7 +508,12 @@ namespace lfs::training {
 
     void PPISP::init_runtime_tensors() {
         override_exposure_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        identity_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
+        identity_color_ = lfs::core::Tensor::empty({8}, lfs::core::Device::CUDA);
+        identity_vignette_ = lfs::core::Tensor::empty({15}, lfs::core::Device::CUDA);
+        identity_crf_ = lfs::core::Tensor::empty({12}, lfs::core::Device::CUDA);
+        kernels::launch_ppisp_init_identity(override_exposure_.ptr<float>(), identity_vignette_.ptr<float>(),
+                                            identity_color_.ptr<float>(), identity_crf_.ptr<float>(), 1, 1,
+                                            lfs::core::getCurrentCUDAStream());
         static_assert(sizeof(kernels::PPISPWarmStartPartial) == 2 * sizeof(int32_t));
         warm_start_partials_ = lfs::core::Tensor::empty(
             {static_cast<size_t>(kernels::kPPISPWarmStartMaxBlocks), 2}, lfs::core::Device::CUDA,
@@ -623,6 +653,11 @@ namespace lfs::training {
                        region);
     }
 
+    lfs::core::Tensor PPISP::apply_neutral_overrides(const lfs::core::Tensor& rgb, const PPISPRenderOverrides& ov,
+                                                      const PPISPRegion& region) {
+        return apply_overridden(rgb, -1, ov.exposure_offset, identity_color_, ov, region);
+    }
+
     lfs::core::Tensor PPISP::apply_overridden(const lfs::core::Tensor& rgb, const int camera_idx,
                                               const float exposure_ev, const lfs::core::Tensor& frame_color,
                                               const PPISPRenderOverrides& ov, const PPISPRegion& region) {
@@ -650,9 +685,11 @@ namespace lfs::training {
         });
 
         // Per channel [cx, cy, alpha0, alpha1, alpha2]; a strength of zero removes the vignette.
-        const size_t camera = static_cast<size_t>(camera_idx);
+        const size_t camera = static_cast<size_t>(std::max(camera_idx, 0));
+        const auto& vig_source = camera_idx < 0 ? identity_vignette_ : vignetting_params_;
+        const auto& crf_source = camera_idx < 0 ? identity_crf_ : crf_params_;
         const auto vignetting = edited(
-            vignetting_params_.slice(0, camera * 15, (camera + 1) * 15), [&ov](float* const p) {
+            vig_source.slice(0, camera * 15, (camera + 1) * 15), [&ov](float* const p) {
                 const float strength = ov.vignette_enabled ? ov.vignette_strength : 0.0f;
                 for (int channel = 0; channel < 3; ++channel)
                     for (int alpha = 2; alpha < 5; ++alpha)
@@ -660,7 +697,7 @@ namespace lfs::training {
             });
 
         // Per channel [toe, shoulder, gamma, center].
-        const auto crf = edited(crf_params_.slice(0, camera * 12, (camera + 1) * 12), [&ov](float* const p) {
+        const auto crf = edited(crf_source.slice(0, camera * 12, (camera + 1) * 12), [&ov](float* const p) {
             const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
             const float log_gamma_mult = std::log(ov.gamma_multiplier);
             for (int channel = 0; channel < 3; ++channel) {
@@ -886,7 +923,7 @@ namespace lfs::training {
         return ctrl_bwd_output_.reshape({1, 9});
     }
 
-    lfs::core::Tensor PPISP::reg_forward_and_backward(const bool need_loss) {
+    lfs::core::Tensor PPISP::reg_forward_and_backward(const bool need_loss, const std::optional<int> active_uid) {
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         const auto rehome = [stream](lfs::core::Tensor& t) {
             if (t.stream() != stream)
@@ -911,7 +948,18 @@ namespace lfs::training {
             color_params_.sync_to_stream(stream);
             kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
                                                  grad_ptr(exposure_grad_), grad_ptr(color_grad_), loss,
-                                                 num_frames_, config_.exposure_mean, config_.color_mean, stream);
+                                                 num_frames_, config_.exposure_mean, config_.color_mean, stream,
+                                                 config_.sparse_frame_adam);
+        }
+        if (active_uid && !rig_partner_.empty() && is_known_frame(*active_uid)) {
+            const int i = translate_frame(*active_uid);
+            if (rig_partner_[i] >= 0) {
+                exposure_params_.sync_to_stream(stream);
+                color_params_.sync_to_stream(stream);
+                kernels::launch_ppisp_rig_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
+                                              grad_ptr(exposure_grad_), grad_ptr(color_grad_), loss,
+                                              i, rig_partner_[i], stream);
+            }
         }
         if (vignetting_steps()) {
             vignetting_params_.sync_to_stream(stream);
@@ -968,16 +1016,25 @@ namespace lfs::training {
             rehome(crf_grad_);
             LFS_CUDA_CHECK(cudaMemsetAsync(crf_grad_.ptr<float>(), 0, crf_grad_.numel() * sizeof(float), stream));
         }
+        kernels::PPISPVisitSchedule visits{};
+        if (sparse && num_frames_ >= kLargeCaptureFrames) {
+            // Frame clocks count actual nonzero gradients. Even a late first visit gets the same warmup.
+            const float frames = static_cast<float>(num_frames_);
+            visits.peak_lr = static_cast<float>(initial_lr_);
+            visits.warmup_visits = std::ceil(config_.warmup_steps / frames);
+            visits.decay_visits = std::max(1.f, total_iterations_ / frames - visits.warmup_visits - 1.f);
+            visits.final_factor = static_cast<float>(config_.final_lr_factor);
+        }
         kernels::launch_ppisp_adam_update_batched(
             {exposure_params_.ptr<float>(), exposure_exp_avg_.ptr<float>(), exposure_exp_avg_sq_.ptr<float>(),
              exposure_grad_.ptr<float>(), static_cast<int>(exposure_params_.numel()),
              sparse ? exposure_steps_.ptr<int32_t>() : nullptr, exp_lr_scale,
-             zero_grad_after ? exposure_grad_.ptr<float>() : nullptr},
+             zero_grad_after ? exposure_grad_.ptr<float>() : nullptr, visits},
             {},
             {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
              color_grad_.ptr<float>(), static_cast<int>(color_params_.numel()),
              sparse ? color_steps_.ptr<int32_t>() : nullptr, col_lr_scale,
-             zero_grad_after ? color_grad_.ptr<float>() : nullptr},
+             zero_grad_after ? color_grad_.ptr<float>() : nullptr, visits},
             crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
 
         if (vignetting_steps()) {
@@ -1041,9 +1098,8 @@ namespace lfs::training {
         assert(exposure_params_.ndim() == 1);
         assert(static_cast<int>(exposure_params_.shape()[0]) == num_frames_);
         assert(color_params_.numel() == static_cast<size_t>(num_frames_) * 8);
-        if (num_frames_ <= 0)
+        if (num_frames_ <= 0 || (config_.sparse_frame_adam && num_frames_ >= kLargeCaptureFrames))
             return;
-
         kernels::launch_ppisp_project_mean(
             exposure_params_.ptr<float>(), color_params_.ptr<float>(), num_frames_, nullptr);
     }
@@ -1500,7 +1556,10 @@ namespace lfs::training {
                 }
             }
         }
-        const int32_t fallback_step = static_cast<int32_t>(std::min<int64_t>(step, 1'000'000));
+        // Older dense checkpoints have no visit clocks. Estimate completed passes until an
+        // optional sparse-step block supplies the exact counters.
+        const auto fallback_visits = num_frames >= kLargeCaptureFrames ? step / num_frames : step;
+        const int32_t fallback_step = static_cast<int32_t>(std::min<int64_t>(fallback_visits, 1'000'000));
         lfs::core::Tensor exposure_steps = lfs::core::Tensor::full(
             {exposure_size}, static_cast<float>(fallback_step),
             lfs::core::Device::CUDA, lfs::core::DataType::Int32);
@@ -1561,6 +1620,9 @@ namespace lfs::training {
         num_cameras_ = num_cameras;
         num_frames_ = num_frames;
         config_ = config;
+        rig_partner_.clear();
+        frame_cameras_known_ = true;
+        configure_large_capture();
         step_ = step;
         current_lr_ = current_lr;
         initial_lr_ = initial_lr;
@@ -1618,6 +1680,8 @@ namespace lfs::training {
         std::swap(crf_grad_, loaded.crf_grad_);
         std::swap(override_exposure_, loaded.override_exposure_);
         std::swap(identity_color_, loaded.identity_color_);
+        std::swap(identity_vignette_, loaded.identity_vignette_);
+        std::swap(identity_crf_, loaded.identity_crf_);
         std::swap(color_pinv_block_diag_, loaded.color_pinv_block_diag_);
         std::swap(ctrl_bwd_exposure_, loaded.ctrl_bwd_exposure_);
         std::swap(ctrl_bwd_color_, loaded.ctrl_bwd_color_);
@@ -1638,6 +1702,8 @@ namespace lfs::training {
         std::swap(num_frames_, loaded.num_frames_);
         camera_id_to_idx_.swap(loaded.camera_id_to_idx_);
         uid_to_frame_idx_.swap(loaded.uid_to_frame_idx_);
+        rig_partner_.swap(loaded.rig_partner_);
+        std::swap(frame_cameras_known_, loaded.frame_cameras_known_);
         uid_to_camera_id_.swap(loaded.uid_to_camera_id_);
         std::swap(finalized_, loaded.finalized_);
         std::swap(exif_exposure_mean_, loaded.exif_exposure_mean_);
@@ -1687,6 +1753,8 @@ namespace lfs::training {
         color_params_ = color_params_.cuda();
         crf_params_ = crf_params_.cuda();
 
+        rig_partner_.clear();
+        frame_cameras_known_ = num_cameras_ == 1;
         camera_id_to_idx_.clear();
         uid_to_frame_idx_.clear();
         uid_to_camera_id_.clear();

@@ -33,6 +33,13 @@ namespace lfs::training::kernels {
                                    bool restoring_highlight_clamp = false, AppearanceGradientGate gate = {},
                                    const float* add_grad_in = nullptr);
 
+    struct PPISPVisitSchedule {
+        float peak_lr = 0.f; // zero uses the shared global clock
+        float warmup_visits = 0.f;
+        float decay_visits = 1.f;
+        float final_factor = 1.f;
+    };
+
     struct PPISPAdamGroup {
         float* params = nullptr;
         float* exp_avg = nullptr;
@@ -42,6 +49,7 @@ namespace lfs::training::kernels {
         int32_t* sparse_steps = nullptr;
         float lr_scale = 1.0f;
         float* grad_to_zero = nullptr; // optional: if non-null, zeroed in-register after Adam update
+        PPISPVisitSchedule visits{};
     };
 
     // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.
@@ -89,7 +97,10 @@ namespace lfs::training::kernels {
     // those outputs. Grads and loss are accumulated (+=).
     void launch_ppisp_frame_mean_reg(const float* exposure_params, const float* color_params, float* exposure_grad,
                                      float* color_grad, float* loss, int num_frames, float exposure_mean,
-                                     float color_mean, cudaStream_t stream = nullptr);
+                                     float color_mean, cudaStream_t stream = nullptr, bool sparse = false);
+
+    void launch_ppisp_rig_reg(const float* exposure, const float* color, float* exposure_grad, float* color_grad,
+                              float* loss, int active, int partner, cudaStream_t stream);
 
     // Cross-channel CRF variance (biased) averaged over [num_cameras, 4]. Layout [num_cameras, 3, 4].
     // Null grad or loss skips that output. Grad and loss are accumulated (+=).

@@ -6,6 +6,7 @@
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/equirect_yaw.hpp"
 #include "components/holdout_appearance.hpp"
@@ -929,6 +930,10 @@ namespace lfs::training {
             out.params.flat_skip_mask_size = flat_skip_size;
             return out;
         }
+
+        // BilateralGrid::apply mutates the paged slot cache even for inference. Serialize those
+        // accesses with training. The cache orders CUDA work when switching streams.
+        std::mutex appearance_grid_mutex;
 
         [[nodiscard]] kernels::PPISPParamsView make_ppisp_params_view(
             const PPISP& ppisp,
@@ -2468,6 +2473,21 @@ namespace lfs::training {
             max_bound_r2, 0.50f, /*radius_weighted_reg=*/true, /*include_center_offset=*/true);
     }
 
+    static void configure_rig_pairs(PPISP& ppisp, const std::vector<std::shared_ptr<core::Camera>>& cameras) {
+        const auto pairs = dual_lens_pairs(cameras.size(), [&](size_t i) -> std::string_view {
+            return cameras[i] ? std::string_view(cameras[i]->image_name()) : std::string_view{};
+        });
+        const auto uid = [&](const auto& camera) {
+            return ppisp.is_known_frame(camera->uid()) ? camera->uid() : camera->photograph_uid();
+        };
+        std::vector<std::pair<int, int>> frames;
+        for (const auto& [a, b] : pairs) {
+            if (cameras[a]->camera_id() != cameras[b]->camera_id())
+                frames.emplace_back(uid(cameras[a]), uid(cameras[b]));
+        }
+        ppisp.set_rig_pairs(frames);
+    }
+
     std::expected<void, std::string> Trainer::initialize_ppisp() {
         if (!params_.optimization.ppisp_active()) {
             return {};
@@ -2514,8 +2534,10 @@ namespace lfs::training {
                     (has_multiview_undistort && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere)) {
                     config.final_lr_factor = 0.10;
                     config.sparse_frame_adam = true;
-                    config.exposure_lr_scale = std::clamp(static_cast<double>(unique_frames.size()) / 25.0, 2.0, 40.0);
-                    config.color_lr_scale = std::clamp(static_cast<double>(unique_frames.size()) / 150.0, 1.0, 6.0);
+                    if (unique_frames.size() < PPISP::kLargeCaptureFrames) {
+                        config.exposure_lr_scale = std::max(static_cast<double>(unique_frames.size()) / 25.0, 2.0);
+                        config.color_lr_scale = std::max(static_cast<double>(unique_frames.size()) / 150.0, 1.0);
+                    }
                 }
                 config.train_crf = false;
                 config.exposure_mean = 0.0f;
@@ -2539,14 +2561,15 @@ namespace lfs::training {
                 ppisp_->register_frame(fuid, cam_id);
             }
             ppisp_->finalize();
+            configure_rig_pairs(*ppisp_, train_dataset_->get_cameras());
             configure_ppisp_vignetting();
 
             LOG_INFO("PPISP initialized: {} cameras (physical), {} frames (shared_photos={}), lr={:.2e}, warmup={}, "
                      "sparse_adam={}, exp_lr_scale={:.1f}, color_lr_scale={:.1f}, train_crf={}, train_vignetting={} "
                      "(from step {}, falloff >= {:.2f} at r^2={:.2f})",
                      ppisp_->num_cameras(), ppisp_->num_frames(), shared_photos,
-                     params_.optimization.ppisp_lr, config.warmup_steps, config.sparse_frame_adam,
-                     config.exposure_lr_scale, config.color_lr_scale, config.train_crf, ppisp_->train_vignetting(),
+                     params_.optimization.ppisp_lr, config.warmup_steps, ppisp_->sparse_frame_adam(),
+                     ppisp_->exposure_lr_scale(), ppisp_->color_lr_scale(), config.train_crf, ppisp_->train_vignetting(),
                      ppisp_->vignetting_start_step(), ppisp_->vignetting_min_falloff(), ppisp_->vignetting_bound_r2());
 
             const bool resume = params_.resume_checkpoint.has_value() || params_.resume_project.has_value();
@@ -10296,9 +10319,7 @@ namespace lfs::training {
                                 .segment_and_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore};
     }
 
-    lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
-                                                                const BackgroundSHMask* mask) {
-        auto& skybox = ensure_skybox();
+    static std::optional<std::array<float, 3>> sky_seal_color(const int iteration, const BackgroundSHMask* mask) {
         std::optional<std::array<float, 3>> solid;
         if (mask) {
             // Stratified pair-shuffled achromatic extreme contrast {(0,0,0), (1,1,1)}: delivers the exact
@@ -10311,7 +10332,13 @@ namespace lfs::training {
             const float bw = ((safe_iter & 1u) ^ flip) ? 1.0f : 0.0f;
             solid = std::array{bw, bw, bw};
         }
-        skybox.render(camera, skybox_bg_buffer_, mask, {}, solid);
+        return solid;
+    }
+
+    lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
+                                                                const BackgroundSHMask* mask) {
+        auto& skybox = ensure_skybox();
+        skybox.render(camera, skybox_bg_buffer_, mask, {}, sky_seal_color(iteration, mask));
         return skybox_bg_buffer_;
     }
 
@@ -10843,8 +10870,7 @@ namespace lfs::training {
                 const bool step_skybox_active = skybox_active();
                 if (pose_refinement_ && (step_skybox_active || effective_bg_mode(step_params) == lfs::core::param::BackgroundMode::Equirectangular))
                     pose_refinement_->sync_camera_pose(*cam, training_stream_);
-                // A skybox switched on during the run ends the curriculum for the rest of it.
-                if (step_skybox_active || lidar_priors_active_ || temporal_sample)
+                if (lidar_priors_active_ || temporal_sample)
                     coarse_curriculum_allowed_for_run_ = false;
                 const bool allow_coarse = schedule.fast && coarse_curriculum_allowed_for_run_ &&
                                           !in_popspa && !in_sparsification;
@@ -10912,9 +10938,13 @@ namespace lfs::training {
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
                     if (!rgba_solid_composite) {
                         skybox_mask = skybox_segment_mask(*cam, step_params);
+                        if (skybox_mask && coarse_active)
+                            skybox_mask->mask = kernels::coarse_downsample_mask(
+                                skybox_mask->mask, coarse_stage.height, coarse_stage.width, training_stream_);
                         has_external_skybox_mask = skybox_mask.has_value();
                         skybox_bwd_mask = skybox_mask;
                         auto& skybox = ensure_skybox();
+                        skybox.set_render_factor(coarse_stage.factor);
                         if (!skybox_mask && skybox.is_closed_black()) {
                             // Closed-scene skybox is mathematically invariant at [0, 0, 0]; pass solid black
                             // directly to avoid allocating and rendering a full-resolution [3, H, W] sky buffer.
@@ -10952,7 +10982,10 @@ namespace lfs::training {
                                     /*binarize=*/true);
                                 if (mask.is_valid())
                                     mask.sync_to_stream(training_stream_);
-                                return mask;
+                                return coarse_active && mask.is_valid() && mask.numel() > 0
+                                           ? kernels::coarse_downsample_mask(
+                                                 mask, coarse_stage.height, coarse_stage.width, training_stream_)
+                                           : mask;
                             };
                             if (!skybox_mask && use_lidar_solid_sky_mask) {
                                 // Use LiDAR foreground masks to isolate skybox backward updates (so walls,
@@ -11046,8 +11079,10 @@ namespace lfs::training {
                                     sfm_seal_labels_valid = true;
                                 }
                             }
-                            bg_image = get_skybox_background_for_camera(
-                                *cam, iter, skybox_mask ? &*skybox_mask : nullptr);
+                            const auto* mask = skybox_mask ? &*skybox_mask : nullptr;
+                            skybox.render(*cam, skybox_bg_buffer_, mask, {}, sky_seal_color(iter, mask),
+                                          coarse_stage.width, coarse_stage.height);
+                            bg_image = skybox_bg_buffer_;
                         }
                     }
                 } else if (const auto eff_bg_mode = effective_bg_mode(step_params);
@@ -12358,6 +12393,7 @@ namespace lfs::training {
                         if (ctrl_grid_on) {
                             LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                             LOG_VRAM_DIFF("train.bilateral_grid.forward");
+                            const std::lock_guard grid_lock(appearance_grid_mutex);
                             ppisp_input = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
                         }
 
@@ -12476,6 +12512,7 @@ namespace lfs::training {
                             LFS_VRAM_SCOPE("train.ppisp_controller.backward");
                             LOG_VRAM_DIFF("train.ppisp_controller.backward");
                             if (ctrl_grid_on) {
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 ppisp_input = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
                             }
                             auto ctrl_grad = ppisp_->backward_with_controller_params(ppisp_input, tile_grad, pred, ppisp_cam_idx);
@@ -12541,7 +12578,7 @@ namespace lfs::training {
                         // exclusive refine boundary by recycling dead low-opacity slots (zero cap growth).
                         const bool in_void_seed_window =
                             schedule.in_void_seed_window(iter) && iter % (lidar_solid_labels_valid ? 12 : 8) == 0;
-                        if (in_void_seed_window && !step_params.geometry_frozen() &&
+                        if (!coarse_active && in_void_seed_window && !step_params.geometry_frozen() &&
                             pending_void_log_scales_.size() < 512 && !in_popspa &&
                             !in_sparsification && fast_ctx.has_value() && fast_ctx->tile_x_offset == 0 &&
                             fast_ctx->tile_y_offset == 0 &&
@@ -12760,7 +12797,7 @@ namespace lfs::training {
                         if (skybox_mask && !has_external_skybox_mask && (fast_ctx || gsplat_ctx) &&
                             output.image.is_valid() && output.image.ndim() == 3) {
                             appearance_gate = seal_appearance_gate(
-                                skybox_mask->mask, output.alpha, cam->image_width(), cam->image_height(),
+                                skybox_mask->mask, output.alpha, coarse_stage.width, coarse_stage.height,
                                 fast_ctx ? fast_ctx->tile_x_offset : gsplat_ctx->render_tile_x_offset,
                                 fast_ctx ? fast_ctx->tile_y_offset : gsplat_ctx->render_tile_y_offset,
                                 static_cast<int>(output.image.shape()[2]), static_cast<int>(output.image.shape()[1]));
@@ -12792,6 +12829,7 @@ namespace lfs::training {
                                     output.image.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float16);
                                 const auto ppisp_view = make_ppisp_params_view(
                                     *ppisp_, cam->camera_id(), ppisp_uid, lfs::core::getCurrentCUDAStream());
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 bilateral_grid_->apply_after_ppisp(
                                     output.image, corrected_image, ppisp_view,
                                     cam->photograph_uid(), coordinates, /*clamp_01=*/true);
@@ -12808,6 +12846,7 @@ namespace lfs::training {
                                 nvtxRangePush("bilateral_grid_forward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.forward");
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 corrected_image = bilateral_grid_->apply(
                                     output.image, cam->photograph_uid(), coordinates,
                                     lfs::core::DataType::Float16, /*clamp_01=*/true);
@@ -12820,6 +12859,7 @@ namespace lfs::training {
                                 nvtxRangePush("bilateral_grid_forward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.forward");
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 corrected_image = bilateral_grid_->apply(
                                     output.image, cam->photograph_uid(), coordinates,
                                     lfs::core::DataType::Float16, /*clamp_01=*/!ppisp_on);
@@ -12854,8 +12894,7 @@ namespace lfs::training {
                             (grid_on || ppisp_on) ? output.image : lfs::core::Tensor{};
 
                         // Occlusion-culled multi-view free-space sky vs verified-surface evidence (SfM path).
-                        // Runs after appearance correction so pre-PPISP output.image checks skysphere dominance
-                        // exposure-invariantly while post-PPISP corrected_image verifies physical surface fit.
+                        // Compare competing sky and surface hypotheses in the same photographic space.
                         if (eligible_sfm_sky_vote &&
                             (!fast_ctx.has_value() || (fast_ctx->tile_x_offset == 0 && fast_ctx->tile_y_offset == 0))) {
                             auto& vote_model = strategy_->get_model();
@@ -12893,11 +12932,32 @@ namespace lfs::training {
                                         }
                                     }
                                 }
+                                // The seal mask is zero on verified open rays. Replay the same photographic
+                                // transform there to compare both hypotheses in the target color space.
+                                core::Tensor corrected_sky;
+                                if (bg_image.is_valid() && (ppisp_on || grid_active_this_iter)) {
+                                    constexpr auto half = core::DataType::Float16;
+                                    const std::lock_guard grid_lock(appearance_grid_mutex);
+                                    if (exposure_correction && grid_active_this_iter && ppisp_on) {
+                                        corrected_sky = core::Tensor::empty(bg_image.shape(), core::Device::CUDA, half);
+                                        bilateral_grid_->apply_after_ppisp(
+                                            bg_image, corrected_sky, make_ppisp_params_view(
+                                                *ppisp_, cam->camera_id(), ppisp_uid, core::getCurrentCUDAStream()),
+                                            cam->photograph_uid(), coordinates, true);
+                                    } else {
+                                        const auto sky_input = grid_active_this_iter
+                                            ? bilateral_grid_->apply(bg_image, cam->photograph_uid(), coordinates, half, !ppisp_on)
+                                            : bg_image;
+                                        corrected_sky = ppisp_on
+                                            ? ppisp_->apply(sky_input, cam->camera_id(), ppisp_uid, {}, half, true)
+                                            : sky_input;
+                                    }
+                                }
                                 if (skybox_->accumulate_sfm_sky_evidence(
                                         vote_model.means(), vote_model.opacity_raw(), *cam, output.image,
                                         corrected_image, stable_gt, sfm_seal_depth_buffer_, vote_valid_mask,
                                         output.alpha, output.depth, votes.vis, votes.sky, votes.fg,
-                                        sfm_fg_bwd_mask_)) {
+                                        sfm_fg_bwd_mask_, corrected_sky)) {
                                     ++votes.views;
                                 }
                             }
@@ -14599,6 +14659,7 @@ namespace lfs::training {
                                 LOG_VRAM_DIFF("train.bilateral_grid.backward");
                                 const auto ppisp_view = make_ppisp_params_view(
                                     *ppisp_, cam->camera_id(), ppisp_uid, lfs::core::getCurrentCUDAStream());
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 bilateral_grid_->backward_after_ppisp_in_place(
                                     output.image, raster_grad, ppisp_view,
                                     cam->photograph_uid(), coordinates, appearance_gate);
@@ -14620,6 +14681,7 @@ namespace lfs::training {
                                 nvtxRangePush("bilateral_grid_backward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.backward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.backward");
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 bilateral_grid_->backward_in_place(
                                     output.image, raster_grad, cam->photograph_uid(), coordinates,
                                     appearance_gate, precomputed_raw_grad);
@@ -14645,6 +14707,7 @@ namespace lfs::training {
                                 nvtxRangePush("ppisp_backward");
                                 LFS_VRAM_SCOPE("train.ppisp.backward");
                                 LOG_VRAM_DIFF("train.ppisp.backward");
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 const lfs::core::Tensor ppisp_in =
                                     grid_on ? bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates,
                                                                      lfs::core::DataType::Float16)
@@ -14666,6 +14729,7 @@ namespace lfs::training {
                                 nvtxRangePush("bilateral_grid_backward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.backward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.backward");
+                                const std::lock_guard grid_lock(appearance_grid_mutex);
                                 bilateral_grid_->backward_in_place(
                                     output.image, raster_grad, cam->photograph_uid(), coordinates,
                                     appearance_gate, precomputed_raw_grad);
@@ -15190,6 +15254,7 @@ namespace lfs::training {
                             current_phase = StepPhase::OptimizerCommit;
                             LFS_VRAM_SCOPE("train.bilateral_grid.step");
                             LOG_VRAM_DIFF("train.bilateral_grid.step");
+                            const std::lock_guard grid_lock(appearance_grid_mutex);
                             const float tv_weight = step_params.tv_loss_weight;
 
                             const int normalization = view_lens ? grid_tv_samples_ : 0;
@@ -15209,7 +15274,8 @@ namespace lfs::training {
                         LFS_VRAM_SCOPE("train.ppisp.reg_and_step");
                         LOG_VRAM_DIFF("train.ppisp.reg_and_step");
 
-                        if (auto ppisp_reg = ppisp_->reg_forward_and_backward(is_loss_readback_iteration(iter));
+                        if (auto ppisp_reg = ppisp_->reg_forward_and_backward(
+                                is_loss_readback_iteration(iter), ppisp_frame_uid(*cam));
                             ppisp_reg.is_valid()) {
                             loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
                         }
@@ -15656,6 +15722,7 @@ namespace lfs::training {
                             ppisp_->log_eval_diagnostics();
                         }
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
+                            const std::lock_guard grid_lock(appearance_grid_mutex);
                             bilateral_grid_->log_eval_diagnostics();
                         }
                         if (!metrics.cancelled)
@@ -16604,9 +16671,9 @@ namespace lfs::training {
                 start_camera_outlier_detection(drawn_views);
             coarse_phase_active_ = false;
             coarse_curriculum_allowed_for_run_ =
-                !temporal_range_ && !lidar_priors_active_ && !skybox_active() && parent_charts_.empty();
+                !temporal_range_ && !lidar_priors_active_ && parent_charts_.empty();
             if (lfs::core::param::SchedulePolicy(params_.optimization).fast && !coarse_curriculum_allowed_for_run_)
-                LOG_INFO("Coarse-to-fine curriculum is off for this run: clips, LiDAR priors, a skybox and photographs "
+                LOG_INFO("Coarse-to-fine curriculum is off for this run: clips, LiDAR priors and photographs "
                          "split into views train at full resolution");
             auto train_dataloader = create_infinite_pipelined_dataloader(
                 train_dataset_,
@@ -17751,7 +17818,7 @@ namespace lfs::training {
         }
 
         if (ppisp_->is_known_frame(eval_ppisp_uid)) {
-            return ppisp_->apply(rgb_chw, camera_id, eval_ppisp_uid);
+            return ppisp_->apply(rgb_chw, ppisp_->camera_for_frame(eval_ppisp_uid), eval_ppisp_uid);
         }
 
         if (params.optimization.ppisp_holdout_appearance == core::param::PPISPHoldoutAppearance::Nearest &&
@@ -17813,47 +17880,49 @@ namespace lfs::training {
         const bool is_chw = (rgb.shape()[0] == 3);
         const auto rgb_chw = is_chw ? rgb : rgb.permute({2, 0, 1}).contiguous();
         int frame_uid = camera_uid;
-        bool is_training_camera = ppisp_->is_known_frame(frame_uid);
-        int camera_id = -1;
-        if (!is_training_camera && scene_) {
+        int photo_uid = camera_uid;
+        if (camera_uid >= 0 && scene_) {
             if (const auto camera = std::as_const(*scene_).getCameraByUid(camera_uid)) {
-                camera_id = camera->camera_id();
-                if (ppisp_->is_known_frame(camera->photograph_uid())) {
-                    frame_uid = camera->photograph_uid();
-                    is_training_camera = true;
-                }
+                frame_uid = ppisp_frame_uid(*camera);
+                photo_uid = camera->photograph_uid();
             }
         }
-        const bool has_controller = ppisp_controller_pool_ && params.optimization.ppisp_use_controller;
-        const int camera_idx = ppisp_camera_index(frame_uid, camera_id);
-
-        lfs::core::Tensor result;
-
-        if (use_controller && has_controller) {
-            const int controller_idx =
-                (camera_idx >= 0 && camera_idx < ppisp_controller_pool_->num_cameras()) ? camera_idx : 0;
-            std::lock_guard<std::mutex> controller_lock(ppisp_controller_pool_->predict_mutex());
-            const auto controller_params = ppisp_controller_pool_->predict(controller_idx, rgb_chw.unsqueeze(0), 1.0f);
-            result = overrides.isIdentity()
-                         ? ppisp_->apply_with_controller_params(rgb_chw, controller_params, controller_idx)
-                         : ppisp_->apply_with_controller_params_and_overrides(rgb_chw, controller_params, controller_idx,
-                                                                              toRenderOverrides(overrides));
-        } else if (is_training_camera) {
-            const int resolved_camera_id = ppisp_->camera_for_frame(frame_uid);
-            result = overrides.isIdentity() ? ppisp_->apply(rgb_chw, resolved_camera_id, frame_uid)
-                                            : ppisp_->apply_with_overrides(rgb_chw, resolved_camera_id, frame_uid,
-                                                                           toRenderOverrides(overrides));
-        } else {
-            // Manual viewport overrides should remain usable on novel views even without a controller.
-            // Fall back to any learned PPISP frame/camera pair so the user can still inspect exposure,
-            // vignette, white-balance, and CRF adjustments on free-orbit renders.
-            const int fallback_camera = ppisp_->any_camera_id();
-            const int fallback_frame = ppisp_->any_frame_uid();
-            result = overrides.isIdentity()
-                         ? ppisp_->apply(rgb_chw, fallback_camera, fallback_frame)
-                         : ppisp_->apply_with_overrides(rgb_chw, fallback_camera, fallback_frame,
-                                                        toRenderOverrides(overrides));
+        if (camera_uid < 0 || !ppisp_->has_viewport_frame(frame_uid)) {
+            if (overrides.isIdentity())
+                return rgb;
+            auto adjusted = ppisp_->apply_neutral_overrides(rgb_chw, toRenderOverrides(overrides));
+            return is_chw ? adjusted : adjusted.permute({1, 2, 0}).contiguous();
         }
+
+        const int camera_id = ppisp_->camera_for_frame(frame_uid);
+        const int camera_idx = ppisp_->camera_index(camera_id);
+        const bool controller = use_controller && ppisp_controller_pool_ && params.optimization.ppisp_use_controller &&
+                                camera_idx >= 0 && camera_idx < ppisp_controller_pool_->num_cameras();
+        const bool combined = params.optimization.use_exposure_correction;
+        const bool grid = bilateral_grid_ && params.optimization.bilateral_grid_active() &&
+                          photo_uid >= 0 && photo_uid < bilateral_grid_->num_images() &&
+                          !parent_charts_.contains(photo_uid) &&
+                          (!combined || current_iteration_.load() >= params.optimization.exposure_correction_grid_start_iter);
+        const auto apply_grid = [&](const core::Tensor& input, bool clamp) {
+            const std::lock_guard grid_lock(appearance_grid_mutex);
+            return bilateral_grid_->apply(input, photo_uid, {}, core::DataType::Float32, clamp);
+        };
+        const auto input = grid && !combined ? apply_grid(rgb_chw, false) : rgb_chw;
+        core::Tensor result;
+        if (controller) {
+            std::lock_guard<std::mutex> controller_lock(ppisp_controller_pool_->predict_mutex());
+            const auto prediction = ppisp_controller_pool_->predict(camera_idx, input.unsqueeze(0), 1.0f);
+            result = overrides.isIdentity()
+                         ? ppisp_->apply_with_controller_params(input, prediction, camera_idx)
+                         : ppisp_->apply_with_controller_params_and_overrides(input, prediction, camera_idx,
+                                                                              toRenderOverrides(overrides));
+        } else {
+            result = overrides.isIdentity() ? ppisp_->apply(input, camera_id, frame_uid)
+                                            : ppisp_->apply_with_overrides(input, camera_id, frame_uid,
+                                                                           toRenderOverrides(overrides));
+        }
+        if (grid && combined)
+            result = apply_grid(result, true);
 
         return is_chw ? result : result.permute({1, 2, 0}).contiguous();
     }
@@ -18041,13 +18110,15 @@ namespace lfs::training {
                 params_.optimization.use_exposure_correction && params_.optimization.use_lidar_priors;
             if (params_.optimization.use_exposure_correction) {
                 ppisp_->set_train_crf(false);
-                if (lidar_exposure) {
+                if (lidar_exposure && ppisp_->num_frames() < PPISP::kLargeCaptureFrames) {
                     ppisp_->set_sparse_frame_adam(true);
                     const double nf = static_cast<double>(std::max(1, ppisp_->num_frames()));
-                    ppisp_->set_exposure_lr_scale(std::clamp(nf / 25.0, 2.0, 40.0));
-                    ppisp_->set_color_lr_scale(std::clamp(nf / 150.0, 1.0, 6.0));
+                    ppisp_->set_exposure_lr_scale(std::max(nf / 25.0, 2.0));
+                    ppisp_->set_color_lr_scale(std::max(nf / 150.0, 1.0));
                 }
             }
+            if (train_dataset_)
+                configure_rig_pairs(*ppisp_, train_dataset_->get_cameras());
             configure_ppisp_vignetting();
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
         }

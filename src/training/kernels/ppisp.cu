@@ -526,7 +526,7 @@ namespace lfs::training::kernels {
 
     __device__ __forceinline__ void ppisp_sparse_adam_one(float* params, float* exp_avg, float* exp_avg_sq,
                                                           const float* grad, int32_t* param_steps, int idx, float lr,
-                                                          float beta1, float beta2, float eps) {
+                                                          float beta1, float beta2, float eps, PPISPVisitSchedule visits) {
         const bool valid_param = isfinite(params[idx]);
         if (!valid_param) {
             params[idx] = 0.0f;
@@ -545,6 +545,13 @@ namespace lfs::training::kernels {
         const int32_t next_step =
             (cur_step < 0) ? 1 : (cur_step < kMaxSparseSteps ? (cur_step + 1) : kMaxSparseSteps);
         param_steps[idx] = next_step;
+        if (visits.peak_lr > 0.f) {
+            const float visit = static_cast<float>(next_step - 1);
+            const float scale = visit < visits.warmup_visits
+                                    ? (visit + 1.f) / (visits.warmup_visits + 1.f)
+                                    : powf(visits.final_factor, fminf(1.f, (visit - visits.warmup_visits) / visits.decay_visits));
+            lr = visits.peak_lr * scale;
+        }
         float m = isfinite(exp_avg[idx]) ? exp_avg[idx] : 0.0f;
         float v = isfinite(exp_avg_sq[idx]) && exp_avg_sq[idx] >= 0.0f ? exp_avg_sq[idx] : 0.0f;
 
@@ -586,8 +593,10 @@ namespace lfs::training::kernels {
         const auto step_group = [&](const PPISPAdamGroup& g, const int local_idx) {
             const float group_lr = lr * g.lr_scale;
             if (g.sparse_steps != nullptr) {
+                auto visits = g.visits;
+                visits.peak_lr *= fminf(1.f, g.lr_scale);
                 ppisp_sparse_adam_one(g.params, g.exp_avg, g.exp_avg_sq, g.grad, g.sparse_steps, local_idx, group_lr,
-                                      beta1, beta2, eps);
+                                      beta1, beta2, eps, visits);
             } else {
                 ppisp_adam_one(g.params, g.exp_avg, g.exp_avg_sq, g.grad, local_idx, group_lr, beta1, beta2, bc1_rcp,
                                bc2_sqrt_rcp, eps);
@@ -854,7 +863,7 @@ namespace lfs::training::kernels {
     // Block 0 owns the exposure mean, block 1 the mean ZCA colour offsets.
     __global__ void ppisp_frame_mean_reg_kernel(const float* __restrict__ exposure, const float* __restrict__ color,
                                                 float* __restrict__ exposure_grad, float* __restrict__ color_grad,
-                                                float* __restrict__ loss, int n, float w_exposure, float w_color) {
+                                                float* __restrict__ loss, int n, float w_exposure, float w_color, bool sparse) {
         constexpr float kExposureBeta = 0.1f;
         constexpr float kColorBeta = 0.005f;
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
@@ -881,7 +890,8 @@ namespace lfs::training::kernels {
                 return;
             __syncthreads();
             for (int i = tid; i < n; i += PPISP_BLOCK_SIZE)
-                exposure_grad[i] += grad[0];
+                if (!sparse || exposure_grad[i] != 0.f)
+                    exposure_grad[i] += grad[0];
         } else {
             if (!(w_color > 0.0f))
                 return;
@@ -918,7 +928,8 @@ namespace lfs::training::kernels {
                 return;
             __syncthreads();
             for (int i = tid; i < n * 8; i += PPISP_BLOCK_SIZE)
-                color_grad[i] += grad[i % 8];
+                if (!sparse || color_grad[i] != 0.f)
+                    color_grad[i] += grad[i % 8];
         }
     }
 
@@ -1230,14 +1241,39 @@ namespace lfs::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting reg kernel launch failed");
     }
 
+    // Coordinate gradient of the pair penalty. The other lens is a fixed reference until its own visit.
+    // ColorPPISPParams stores the neutral point in the last float2. Leave primary offsets and optics independent.
+    __global__ void ppisp_rig_reg_kernel(const float* exposure, const float* color, float* exposure_grad,
+                                         float* color_grad, float* loss, int active, int partner) {
+        constexpr float kExposure = 0.02f;
+        constexpr float kNeutral = 0.01f;
+        const float ev = exposure[active] - exposure[partner];
+        exposure_grad[active] += kExposure * ev;
+        float penalty = kExposure * ev * ev;
+        for (int c = 6; c < 8; ++c) {
+            const float delta = color[active * 8 + c] - color[partner * 8 + c];
+            color_grad[active * 8 + c] += kNeutral * delta;
+            penalty += kNeutral * delta * delta;
+        }
+        if (loss)
+            *loss += 0.5f * penalty;
+    }
+
+    void launch_ppisp_rig_reg(const float* exposure, const float* color, float* exposure_grad, float* color_grad,
+                              float* loss, int active, int partner, cudaStream_t stream) {
+        ppisp_rig_reg_kernel<<<1, 1, 0, resolve_stream(stream)>>>(
+            exposure, color, exposure_grad, color_grad, loss, active, partner);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP rig regularizer launch failed");
+    }
+
     void launch_ppisp_frame_mean_reg(const float* exposure_params, const float* color_params, float* exposure_grad,
                                      float* color_grad, float* loss, int num_frames, float exposure_mean,
-                                     float color_mean, cudaStream_t stream) {
+                                     float color_mean, cudaStream_t stream, bool sparse) {
         if (num_frames <= 0)
             return;
         stream = resolve_stream(stream);
         ppisp_frame_mean_reg_kernel<<<2, PPISP_BLOCK_SIZE, 0, stream>>>(
-            exposure_params, color_params, exposure_grad, color_grad, loss, num_frames, exposure_mean, color_mean);
+            exposure_params, color_params, exposure_grad, color_grad, loss, num_frames, exposure_mean, color_mean, sparse);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP frame mean reg kernel launch failed");
     }
 

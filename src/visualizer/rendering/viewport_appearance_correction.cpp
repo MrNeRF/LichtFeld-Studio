@@ -73,14 +73,16 @@ namespace lfs::vis {
             const bool was_hwc = rgb.ndim() == 3 &&
                                  (training_viewport ? rgb.shape()[0] != 3 : rgb.shape()[2] == 3);
             const auto input = was_hwc ? rgb.permute({2, 0, 1}).contiguous() : rgb;
-            const bool is_training_camera = ppisp.is_known_frame(camera_uid);
-            const int camera_idx = is_training_camera ? ppisp.camera_index(ppisp.camera_for_frame(camera_uid)) : 0;
-
+            if (!ppisp.has_viewport_frame(camera_uid)) {
+                if (overrides.isIdentity())
+                    return rgb;
+                auto adjusted = ppisp.apply_neutral_overrides(input, toRenderOverrides(overrides), region);
+                return was_hwc ? adjusted.permute({1, 2, 0}).contiguous() : adjusted;
+            }
+            const int camera_id = ppisp.camera_for_frame(camera_uid);
+            const int controller_idx = ppisp.camera_index(camera_id);
             lfs::core::Tensor result;
-
-            if (pool != nullptr) {
-                const int controller_idx =
-                    (camera_idx >= 0 && camera_idx < pool->num_cameras()) ? camera_idx : 0;
+            if (pool && controller_idx >= 0 && controller_idx < pool->num_cameras()) {
                 const auto params = controller_params.is_valid()
                                         ? controller_params
                                         : pool->predict(controller_idx, input.unsqueeze(0), 1.0f);
@@ -88,28 +90,11 @@ namespace lfs::vis {
                              ? ppisp.apply_with_controller_params(input, params, controller_idx, region)
                              : ppisp.apply_with_controller_params_and_overrides(
                                    input, params, controller_idx, toRenderOverrides(overrides), region);
-            } else if (is_training_camera) {
-                const int camera_id = ppisp.camera_for_frame(camera_uid);
+            } else {
                 result = overrides.isIdentity()
                              ? ppisp.apply(input, camera_id, camera_uid, region)
                              : ppisp.apply_with_overrides(
                                    input, camera_id, camera_uid, toRenderOverrides(overrides), region);
-            } else if (training_viewport) {
-                const int fallback_camera = ppisp.any_camera_id();
-                const int fallback_frame = ppisp.any_frame_uid();
-                result = overrides.isIdentity()
-                             ? ppisp.apply(input, fallback_camera, fallback_frame, region)
-                             : ppisp.apply_with_overrides(input, fallback_camera, fallback_frame,
-                                                          toRenderOverrides(overrides), region);
-            } else {
-                // Eval convention: identity colour, 0 EV, camera-level vignetting/CRF
-                // (physical camera with the most registered frames). Manual overrides
-                // still apply on top.
-                const int fallback_camera = ppisp.majority_camera_id();
-                result = overrides.isIdentity()
-                             ? ppisp.apply_with_exposure(input, fallback_camera, 0.0f, region)
-                             : ppisp.apply_with_exposure_and_overrides(
-                                   input, fallback_camera, 0.0f, toRenderOverrides(overrides), region);
             }
 
             return (was_hwc && result.is_valid()) ? result.permute({1, 2, 0}).contiguous() : result;
@@ -405,12 +390,10 @@ namespace lfs::vis {
             // identical exposure/color (per-band prediction would cause visible seams and
             // allocate CNN intermediates at export resolution).
             lfs::core::Tensor controller_params;
-            if (apply_ppisp && controller_pool != nullptr) {
-                const bool is_training_camera = ppisp->is_known_frame(camera_uid);
-                const int camera_idx =
-                    is_training_camera ? ppisp->camera_index(ppisp->camera_for_frame(camera_uid)) : 0;
-                const int controller_idx =
-                    (camera_idx >= 0 && camera_idx < controller_pool->num_cameras()) ? camera_idx : 0;
+            if (apply_ppisp && controller_pool && ppisp->has_viewport_frame(camera_uid)) {
+                const int controller_idx = ppisp->camera_index(ppisp->camera_for_frame(camera_uid));
+                if (controller_idx < 0 || controller_idx >= controller_pool->num_cameras())
+                    return std::unexpected("export PPISP controller does not match the selected camera");
                 const auto thumbnail = makeExportThumbnailChw(image_u8_hwc_cpu, view.controller_predict_size);
 
                 // The pool's forward buffers are shared with a live controller-training

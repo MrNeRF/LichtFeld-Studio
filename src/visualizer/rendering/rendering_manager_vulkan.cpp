@@ -5932,6 +5932,7 @@ namespace lfs::vis {
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
 
+                        bool sky_composited = false;
                         const auto publish_mesh_frame_for_vksplat = [&](VkImageView color_view, std::uint64_t color_generation) {
                             // VkSplat returns before the shared mesh-frame setup below.
                             // Republish here so overlays and mesh/environment passes see
@@ -5944,6 +5945,8 @@ namespace lfs::vis {
                                 auto mesh_frame = populateMeshFrame(
                                     frame_ctx, frame_settings, pending_split_view, environment_map_path,
                                     learned_skybox);
+                                if (sky_composited)
+                                    mesh_frame.environment.enabled = false;
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
                                     if (request.gut || render_result.full_exact_depth) {
@@ -6014,19 +6017,42 @@ namespace lfs::vis {
                                              : vksplat_viewport_renderer_->readOutputImage(
                                                    *context.vulkan_context, output_slot);
                             if (image && *image) {
-                                // Main slot uses premultiplied RGBA when transparent_viewer_compositing is active;
-                                // unpremultiply once before PPISP and straight-alpha lazy capture, then re-premultiply
-                                // for the premultiplied Vulkan viewport presentation blend.
+                                // CUDA composites straight RGBA to opaque float RGB. Apply the nonlinear ISP
+                                // once to that image, then skip the later environment and capture blends.
                                 auto ppisp_input = transparent_viewer_compositing
                                                        ? unpremultiplyRgbaToStraight(*image)
                                                        : std::move(*image);
+                                if (use_skybox_capture && ppisp_input) {
+                                    const auto env = makeEnvironmentParams(capture_frame_view, frame_settings,
+                                                                           environment_map_path, learned_skybox,
+                                                                           capture_skybox_world_to_data);
+                                    const lfs::rendering::EnvironmentCompositeBandParams params{
+                                        .camera_rotation = capture_frame_view.rotation,
+                                        .full_size = render_result.size,
+                                        .focal_x = env.intrinsics.x,
+                                        .focal_y = env.intrinsics.y,
+                                        .center_x = env.intrinsics.z,
+                                        .center_y = env.intrinsics.w,
+                                        .equirectangular_view = env.equirectangular_view,
+                                        .orthographic = env.orthographic,
+                                        .exposure = env.exposure,
+                                        .rotation_degrees = frame_settings.environment_rotation_degrees,
+                                        .skybox_world_to_data = capture_skybox_world_to_data};
+                                    if (auto rgb = lfs::rendering::compositeSkyboxOverRgbaFloat(
+                                            *learned_skybox, params, *ppisp_input, render_result.flip_y)) {
+                                        ppisp_input = std::make_shared<lfs::core::Tensor>(std::move(*rgb));
+                                        sky_composited = true;
+                                    } else {
+                                        LOG_WARN("Viewport skysphere composite failed: {}", rgb.error());
+                                    }
+                                }
                                 auto corrected_straight = applyViewportAppearanceCorrection(
                                     std::move(ppisp_input),
                                     scene_manager,
                                     frame_settings,
                                     frame_ctx.current_camera_id);
                                 auto corrected_viewport =
-                                    (transparent_viewer_compositing && corrected_straight && corrected_straight->is_valid())
+                                    (transparent_viewer_compositing && !sky_composited && corrected_straight && corrected_straight->is_valid())
                                         ? premultiplyRgba(corrected_straight)
                                         : corrected_straight;
                                 auto corrected_image = ensure_cuda_viewport_image(
@@ -6056,7 +6082,7 @@ namespace lfs::vis {
                                     vulkan_viewport_image_flip_y_ = render_result.flip_y;
                                     viewport_artifact_service_.updateFromImageOutput(
                                         corrected_image, metadata, render_result.size, true);
-                                    if (transparent_viewer_compositing) {
+                                    if (transparent_viewer_compositing && !sky_composited) {
                                         const auto capture_composite_request = make_capture_composite_request();
                                         viewport_artifact_service_.setLazyCaptureForCurrentOutput(
                                             [this,

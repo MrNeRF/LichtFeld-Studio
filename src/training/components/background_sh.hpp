@@ -22,6 +22,7 @@ namespace lfs::core {
 
 namespace lfs::training::kernels {
     struct BackgroundShCamera;
+    struct SkyResidualGrid;
 } // namespace lfs::training::kernels
 
 namespace lfs::training {
@@ -193,7 +194,8 @@ namespace lfs::training {
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,
                     const lfs::core::Tensor& kept_background = {},
-                    std::optional<std::array<float, 3>> kept_solid_rgb = std::nullopt) const;
+                    std::optional<std::array<float, 3>> kept_solid_rgb = std::nullopt,
+                    int render_width = 0, int render_height = 0) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
@@ -350,7 +352,8 @@ namespace lfs::training {
             lfs::core::Tensor& vis_cnt,
             lfs::core::Tensor& sky_cnt,
             lfs::core::Tensor& fg_cnt,
-            const lfs::core::Tensor& fg_bwd_mask = {}) const;
+            const lfs::core::Tensor& fg_bwd_mask = {},
+            const lfs::core::Tensor& corrected_sky = {}) const;
 
         // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
         [[nodiscard]] size_t suppress_sfm_sky_redundant(
@@ -369,7 +372,13 @@ namespace lfs::training {
 
         [[nodiscard]] SkyVotes& sky_votes() noexcept { return sky_votes_; }
         [[nodiscard]] const SkyVotes& sky_votes() const noexcept { return sky_votes_; }
-        // Sized to `splat_count`; a window that no view has voted in yet starts from zero.
+        // Votes depend on the projected footprint. Start a new window on scale transitions.
+        void set_render_factor(int factor) noexcept {
+            if (factor != render_factor_) {
+                sky_votes_.views = 0;
+                render_factor_ = factor;
+            }
+        }
         SkyVotes& prepare_sky_votes(size_t splat_count);
         // The open vote window has its own checkpoint block, so builds without it still read the sky.
         void serialize_sky_votes(std::ostream& os) const;
@@ -407,6 +416,7 @@ namespace lfs::training {
         std::vector<float> sky_prior_p_cpu_;
         std::vector<float> sky_prior_rgb_cpu_;
         SkyVotes sky_votes_;
+        int render_factor_ = 1;
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
         size_t sfm_photo_count_ = 0;
@@ -449,7 +459,8 @@ namespace lfs::training {
         mutable lfs::core::Tensor completion_scratch_;
         lfs::core::Tensor completed_residual_;
         mutable lfs::core::Tensor res_baked_scratch_;
-        void complete_sphere(lfs::core::Tensor& result, bool bake) const;
+        void complete_sphere();
+        [[nodiscard]] kernels::SkyResidualGrid residual_grid(cudaStream_t stream) const;
         [[nodiscard]] const lfs::core::Tensor& render_residual() const {
             return completed_residual_.is_valid() ? completed_residual_ : res_state_;
         }

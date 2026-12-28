@@ -94,6 +94,10 @@ namespace lfs::training {
         /// Finalize registration and allocate tensors (must call after all register_frame calls)
         void finalize();
 
+        static constexpr int kLargeCaptureFrames = 500;
+        // Runtime mapping rebuilt from the training split after loading a checkpoint.
+        void set_rig_pairs(const std::vector<std::pair<int, int>>& frame_uids);
+
         /// Write 0.5 * (ev - mean) into exposure_params_ for known UIDs. Moments unchanged.
         void seed_exposure(const std::vector<std::pair<int, float>>& uid_ev);
 
@@ -172,6 +176,11 @@ namespace lfs::training {
 
         /// Get the camera ID for a registered frame
         int camera_for_frame(int uid) const;
+
+        // Legacy weights-only files do not encode which physical lens took a photograph.
+        [[nodiscard]] bool has_viewport_frame(int uid) const {
+            return uid >= 0 && frame_cameras_known_ && is_known_frame(uid);
+        }
 
         /// Get contiguous camera index (for controller pool integration)
         int camera_index(int camera_id) const;
@@ -261,7 +270,7 @@ namespace lfs::training {
 
         /// Accumulates the regularization gradients. With need_loss, also returns the loss as a shared GPU
         /// scalar (no host sync) that the next call overwrites; otherwise the returned tensor is invalid.
-        lfs::core::Tensor reg_forward_and_backward(bool need_loss = true);
+        lfs::core::Tensor reg_forward_and_backward(bool need_loss = true, std::optional<int> active_uid = std::nullopt);
 
         /// Apply Adam with all accumulated gradients.
         /// When zero_grad_after is true, clears stepped parameter gradients in-register (skipping separate memsets).
@@ -290,20 +299,12 @@ namespace lfs::training {
         const Config& get_config() const { return config_; }
         bool isFinalized() const { return finalized_; }
 
-        /// Get any valid camera ID (for fallback rendering)
-        int any_camera_id() const {
-            assert(!camera_id_to_idx_.empty());
-            return camera_id_to_idx_.begin()->first;
-        }
+        /// Manual adjustments on an identity camera and frame for an unpaired viewport.
+        lfs::core::Tensor apply_neutral_overrides(const lfs::core::Tensor& rgb, const PPISPRenderOverrides& ov,
+                                                  const PPISPRegion& region = {});
 
         /// Physical camera with the most registered frames (ties: smallest id).
         [[nodiscard]] int majority_camera_id() const;
-
-        /// Get any valid frame UID (for fallback rendering)
-        int any_frame_uid() const {
-            assert(!uid_to_frame_idx_.empty());
-            return uid_to_frame_idx_.begin()->first;
-        }
 
         /// Return camera ids ordered by the contiguous camera index used by internal tensors.
         [[nodiscard]] std::vector<int> ordered_camera_ids() const;
@@ -343,6 +344,9 @@ namespace lfs::training {
             return train_vignetting_ && step_ >= vignetting_start_step();
         }
 
+        void configure_large_capture();
+        std::vector<int> rig_partner_;
+        bool frame_cameras_known_ = true;
         int translate_camera(int camera_id) const;
         int translate_frame(int uid) const;
 
@@ -401,7 +405,7 @@ namespace lfs::training {
         lfs::core::Tensor crf_grad_;
 
         lfs::core::Tensor override_exposure_;
-        lfs::core::Tensor identity_color_;
+        lfs::core::Tensor identity_color_, identity_vignette_, identity_crf_;
 
         // Scratch buffers for backward_with_controller_params (preallocated)
         lfs::core::Tensor ctrl_bwd_exposure_;
