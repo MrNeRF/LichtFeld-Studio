@@ -5553,8 +5553,7 @@ namespace lfs::slam::engine {
                     std::lock_guard lock(map_.mutex);
                     sync_tri_warp = map_.warp_epoch;
                 }
-                sync_triangulated = triangulateWithNeighbors(new_kf_id, sync_tri_warp);
-                seedMonocularDepthLandmarks(new_kf_id, sync_tri_warp);
+                sync_triangulated = preTriangulateKeyframe(new_kf_id, sync_tri_warp);
                 std::lock_guard lock(map_.mutex);
                 if (map_.warp_epoch == sync_tri_warp) {
                     if (const auto mapped_kf = map_.getKeyframe(new_kf_id)) {
@@ -5800,8 +5799,16 @@ namespace lfs::slam::engine {
         }
     }
 
+    bool SlamEngine::preTriangulateKeyframe(const uint32_t kf_id, const uint64_t expected_warp_epoch) {
+        if (!triangulateWithNeighbors(kf_id, expected_warp_epoch, /*synchronous_pre_mapping=*/true))
+            return false;
+        seedMonocularDepthLandmarks(kf_id, expected_warp_epoch);
+        return true;
+    }
+
     bool SlamEngine::triangulateWithNeighbors(const uint32_t kf_id,
-                                              const std::optional<uint64_t> expected_warp_epoch) {
+                                              const std::optional<uint64_t> expected_warp_epoch,
+                                              const bool synchronous_pre_mapping) {
         struct KfSnap {
             uint32_t id = 0;
             SE3 pose_cw;
@@ -6165,13 +6172,15 @@ namespace lfs::slam::engine {
         for (auto& [_, best_entry] : best_by_cur)
             created.push_back(std::move(best_entry.second));
 
+        if (triangulation_before_commit_hook_)
+            triangulation_before_commit_hook_();
         std::lock_guard lock(map_.mutex);
         if (map_.warp_epoch != snap_warp)
             return false;
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
             return true;
-        if (camera_.isRig() && !config_.allow_load_shedding) {
+        if (!config_.allow_load_shedding && (camera_.isRig() || synchronous_pre_mapping)) {
             // Local BA does not advance warp_epoch. A changed baseline makes
             // this snapshot stale, so let the queued mapper job retriangulate.
             const auto changed = [&](const KfSnap& snap) {
