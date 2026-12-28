@@ -14,12 +14,15 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -1333,4 +1336,315 @@ TEST(GpuBlockPcgBa, VerifiesTrueFp64ResidualAndHandlesMutatedCsrWithoutTopoGen) 
     EXPECT_NEAR(x(0), 1.0, 0.03);
     EXPECT_NEAR(x(12), 1.0, 0.03);
     EXPECT_NEAR(x(6), 0.0, 0.03);
+}
+
+TEST(TensorPerfHardening, AliasSyncBoundsZerosDirectVmmStreamAndNanQuantiles) {
+    if (!hasCudaDevice())
+        GTEST_SKIP() << "CUDA unavailable";
+
+    cudaStream_t s_a = nullptr, s_b = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&s_a, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&s_b, cudaStreamNonBlocking), cudaSuccess);
+
+    // 1. zeros_direct VMM lazy path (capacity > current_size && total_bytes >= 8 MiB) must stamp getCurrentCUDAStream().
+    {
+        CUDAStreamGuard guard(s_a);
+        auto big_vmm = Tensor::zeros_direct({4, 2}, 2 * 1024 * 1024,
+                                            Device::CUDA, DataType::Float32);
+        EXPECT_EQ(big_vmm.stream(), s_a);
+    }
+
+    // 2. compute_finite_xyz_minmax and compute_sampled_xyz_bounds must synchronize cross-stream
+    //    alias writes before launching kernels on the base handle's stream.
+    {
+        cudaStream_t gate_holder = nullptr;
+        cudaEvent_t gate_ev = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&gate_holder, cudaStreamNonBlocking), cudaSuccess);
+        ASSERT_EQ(cudaEventCreateWithFlags(&gate_ev, cudaEventDisableTiming), cudaSuccess);
+
+        Tensor base_pts, src_42, src_neg;
+        {
+            CUDAStreamGuard guard(s_a);
+            base_pts = Tensor::zeros({256, 3}, Device::CUDA, DataType::Float32);
+            src_42 = Tensor::full({256, 3}, 42.0f, Device::CUDA, DataType::Float32);
+            src_neg = Tensor::full({256, 3}, -17.5f, Device::CUDA, DataType::Float32);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(s_a), cudaSuccess);
+        auto view_pts = base_pts.slice(0, 0, 256); // inherits s_a
+        base_pts.set_stream(s_b);
+        ASSERT_EQ(cudaStreamSynchronize(s_b), cudaSuccess);
+        // Warm up spatial-ops pool buffers on s_b so no first-use cudaMalloc sync masks a missing stream wait.
+        (void)compute_finite_xyz_minmax(base_pts);
+        (void)compute_sampled_xyz_bounds(base_pts, 256, 0.1f, 0.9f);
+
+        auto run_gated_write = [&](const Tensor& src, auto&& fn) {
+            std::atomic<bool> released{false};
+            struct ReleaseGuard {
+                std::atomic<bool>& flag;
+                cudaStream_t holder;
+                cudaStream_t worker;
+                ~ReleaseGuard() {
+                    flag.store(true, std::memory_order_release);
+                    cudaStreamSynchronize(holder);
+                    cudaStreamSynchronize(worker);
+                }
+            } release_guard{released, gate_holder, s_a};
+            ASSERT_EQ(cudaLaunchHostFunc(
+                          gate_holder,
+                          [](void* p) {
+                              auto* flag = static_cast<std::atomic<bool>*>(p);
+                              while (!flag->load(std::memory_order_acquire)) {
+                                  std::this_thread::yield();
+                              }
+                          },
+                          &released),
+                      cudaSuccess);
+            ASSERT_EQ(cudaEventRecord(gate_ev, gate_holder), cudaSuccess);
+            ASSERT_EQ(cudaStreamWaitEvent(s_a, gate_ev, 0), cudaSuccess);
+            // D2D async copy on view_pts's inherited stream s_a (never syncs host).
+            view_pts.copy_from(src);
+            std::jthread opener([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                released.store(true, std::memory_order_release);
+            });
+            fn();
+            released.store(true, std::memory_order_release);
+            opener.join();
+            ASSERT_EQ(cudaStreamSynchronize(gate_holder), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(s_a), cudaSuccess);
+        };
+
+        run_gated_write(src_42, [&] {
+            const auto mm = compute_finite_xyz_minmax(base_pts);
+            ASSERT_TRUE(mm.valid);
+            EXPECT_FLOAT_EQ(mm.min[0], 42.0f);
+            EXPECT_FLOAT_EQ(mm.max[2], 42.0f);
+        });
+
+        run_gated_write(src_neg, [&] {
+            const auto sb = compute_sampled_xyz_bounds(base_pts, 256, 0.1f, 0.9f);
+            ASSERT_TRUE(sb.valid);
+            EXPECT_FLOAT_EQ(sb.min[0], -17.5f);
+            EXPECT_FLOAT_EQ(sb.max[2], -17.5f);
+        });
+
+        run_gated_write(src_42, [&] {
+            EXPECT_FLOAT_EQ(base_pts.slice(0, 0, 1).slice(1, 0, 1).item<float>(), 42.0f);
+        });
+
+        run_gated_write(src_neg, [&] {
+            EXPECT_FLOAT_EQ(base_pts.reshape({256 * 3})[0].item_as<float>(), -17.5f);
+        });
+
+        ASSERT_EQ(cudaEventDestroy(gate_ev), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(gate_holder), cudaSuccess);
+    }
+
+    // 3. NaN quantiles must deterministically clamp to rank 0 on both CPU and CUDA.
+    {
+        const float nan_q = std::numeric_limits<float>::quiet_NaN();
+        const std::array<float, 2> qs{nan_q, 1.0f};
+        auto vals_cpu = Tensor::from_vector(std::vector<float>{10.f, 20.f, 30.f, 40.f}, {4}, Device::CPU);
+        auto vals_gpu = vals_cpu.to(Device::CUDA);
+        const auto q_cpu = compute_1d_quantiles(vals_cpu, qs);
+        const auto q_gpu = compute_1d_quantiles(vals_gpu, qs);
+        ASSERT_TRUE(q_cpu.valid);
+        ASSERT_TRUE(q_gpu.valid);
+        EXPECT_FLOAT_EQ(q_cpu.values[0], 10.0f);
+        EXPECT_FLOAT_EQ(q_gpu.values[0], 10.0f);
+        EXPECT_FLOAT_EQ(q_cpu.values[1], 40.0f);
+        EXPECT_FLOAT_EQ(q_gpu.values[1], 40.0f);
+
+        auto pts_cpu = Tensor::from_vector(
+            std::vector<float>{1.f, 0.f, 0.f, 5.f, 0.f, 0.f, 9.f, 0.f, 0.f}, {3, 3}, Device::CPU);
+        const auto pq_cpu = compute_projected_quantiles(pts_cpu, {1.f, 0.f, 0.f}, 0, qs);
+        const auto pq_gpu = compute_projected_quantiles(pts_cpu.to(Device::CUDA), {1.f, 0.f, 0.f}, 0, qs);
+        ASSERT_TRUE(pq_cpu.valid);
+        ASSERT_TRUE(pq_gpu.valid);
+        EXPECT_FLOAT_EQ(pq_cpu.values[0], 1.0f);
+        EXPECT_FLOAT_EQ(pq_gpu.values[0], 1.0f);
+
+        const auto sb_cpu = compute_sampled_xyz_bounds(pts_cpu, 0, nan_q, nan_q);
+        const auto sb_gpu = compute_sampled_xyz_bounds(pts_cpu.to(Device::CUDA), 0, nan_q, nan_q);
+        ASSERT_TRUE(sb_cpu.valid);
+        ASSERT_TRUE(sb_gpu.valid);
+        EXPECT_FLOAT_EQ(sb_cpu.q_low[0], 1.0f);
+        EXPECT_FLOAT_EQ(sb_gpu.q_low[0], 1.0f);
+    }
+
+    // 4. Invalid mask dtype (Int32) must be rejected by compact_rows_by_mask & compact_rows_multi_by_mask.
+    {
+        auto data = Tensor::zeros({4, 3}, Device::CPU, DataType::Float32);
+        auto bad_mask = Tensor::ones({4}, Device::CPU, DataType::Int32);
+        EXPECT_THROW((void)compact_rows_by_mask(data, bad_mask), std::exception);
+        const std::array<Tensor, 1> planes{data};
+        EXPECT_THROW((void)compact_rows_multi_by_mask(planes, bad_mask), std::exception);
+    }
+
+    // 5. Cross-stream reuse of GpuBlockPcgWorkspace with matching topology_generation must stay ordered.
+    {
+        using Eigen::Matrix;
+        constexpr int kN = 64;
+        std::vector<Matrix<double, 6, 6>> blocks(kN, Matrix<double, 6, 6>::Identity());
+        std::vector<int32_t> row_ptr(kN + 1, 0), col_idx(kN), blk_idx(kN);
+        std::vector<uint8_t> blk_trans(kN, 0);
+        for (int r = 0; r < kN; ++r) {
+            row_ptr[r] = r;
+            col_idx[r] = r;
+            blk_idx[r] = r;
+        }
+        row_ptr[kN] = kN;
+        std::vector<Matrix<double, 6, 6>> precond(kN, Matrix<double, 6, 6>::Identity());
+        Eigen::VectorXd rhs = Eigen::VectorXd::Ones(kN * 6);
+        Eigen::VectorXd x = Eigen::VectorXd::Zero(kN * 6);
+        GpuBlockPcgWorkspace ws;
+        {
+            CUDAStreamGuard guard(s_a);
+            const auto r1 = solveBlock6x6PcgCuda(
+                ws, kN, 0, row_ptr.data(), col_idx.data(), blk_idx.data(), blk_trans.data(), col_idx.size(),
+                blocks.front().data(), blocks.size(), precond.front().data(), rhs.data(),
+                nullptr, nullptr, nullptr, nullptr, rhs.norm(), 1e-4 * rhs.norm(), 50,
+                [] { return false; }, x.data(), nullptr, 64, /*topology_generation=*/777);
+            ASSERT_TRUE(r1.used_gpu);
+            ASSERT_TRUE(r1.converged);
+        }
+        {
+            CUDAStreamGuard guard(s_b);
+            x.setZero();
+            const auto r2 = solveBlock6x6PcgCuda(
+                ws, kN, 0, row_ptr.data(), col_idx.data(), blk_idx.data(), blk_trans.data(), col_idx.size(),
+                blocks.front().data(), blocks.size(), precond.front().data(), rhs.data(),
+                nullptr, nullptr, nullptr, nullptr, rhs.norm(), 1e-4 * rhs.norm(), 50,
+                [] { return false; }, x.data(), nullptr, 64, /*topology_generation=*/777);
+            ASSERT_TRUE(r2.used_gpu);
+            ASSERT_TRUE(r2.converged);
+            EXPECT_NEAR(x(0), 1.0, 1e-4);
+        }
+    }
+
+    ASSERT_EQ(cudaStreamSynchronize(s_a), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(s_b), cudaSuccess);
+    CudaMemoryPool::instance().release_stream(s_a);
+    CudaMemoryPool::instance().release_stream(s_b);
+    cudaStreamDestroy(s_a);
+    cudaStreamDestroy(s_b);
+}
+
+TEST(TensorPerfHardening, SpatialOpsSurviveRetiredProducerStream) {
+    if (!hasCudaDevice())
+        GTEST_SKIP() << "CUDA unavailable";
+
+    cudaStream_t s_dead = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&s_dead, cudaStreamNonBlocking), cudaSuccess);
+
+    Tensor pts, vals, mask, img, bits;
+    TensorVoxelOccupancy occ;
+    {
+        CUDAStreamGuard guard(s_dead);
+        pts = Tensor::from_vector(
+            std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f}, {3, 3}, Device::CUDA);
+        vals = Tensor::from_vector(std::vector<float>{10.f, 20.f, 30.f}, {3}, Device::CUDA);
+        mask = Tensor::from_vector(std::vector<bool>{true, false, true}, {3}, Device::CUDA);
+        img = Tensor::full({8, 8}, 255.f, Device::CUDA, DataType::UInt8);
+        bits = Tensor::zeros({2}, Device::CUDA, DataType::UInt8);
+        occ.reset(32, 1.0f, Device::CUDA, s_dead);
+        occ.insert_points(pts, s_dead);
+    }
+
+    // Drain, retire, and destroy s_dead while the tensors and occupancy table still reference it.
+    ASSERT_EQ(cudaStreamSynchronize(s_dead), cudaSuccess);
+    CudaMemoryPool::instance().release_stream(s_dead);
+    ASSERT_EQ(cudaStreamDestroy(s_dead), cudaSuccess);
+
+    EXPECT_FLOAT_EQ(vals[2].item_as<float>(), 30.0f);
+    EXPECT_FLOAT_EQ(vals.slice(0, 1, 2).item<float>(), 20.0f);
+
+    const auto mm = compute_finite_xyz_minmax(pts);
+    ASSERT_TRUE(mm.valid);
+    EXPECT_FLOAT_EQ(mm.min[0], 1.0f);
+    EXPECT_FLOAT_EQ(mm.max[2], 9.0f);
+
+    const auto sb = compute_sampled_xyz_bounds(pts, 16, 0.0f, 1.0f);
+    ASSERT_TRUE(sb.valid);
+    EXPECT_FLOAT_EQ(sb.q_high[0], 7.0f);
+
+    const std::array<float, 2> qs{0.0f, 1.0f};
+    const auto q1 = compute_1d_quantiles(vals, qs);
+    ASSERT_TRUE(q1.valid);
+    EXPECT_FLOAT_EQ(q1.values[1], 30.0f);
+
+    const auto qp = compute_projected_quantiles(pts, {1.f, 0.f, 0.f}, 0, qs);
+    ASSERT_TRUE(qp.valid);
+    EXPECT_FLOAT_EQ(qp.values[1], 7.0f);
+
+    const auto c1 = compact_rows_by_mask(pts, mask);
+    EXPECT_EQ(c1.shape()[0], 2u);
+
+    const std::array<Tensor, 2> planes{pts, vals};
+    const auto cm = compact_rows_multi_by_mask(planes, mask);
+    EXPECT_EQ(cm[0].shape()[0], 2u);
+    EXPECT_EQ(cm[1].shape()[0], 2u);
+
+    auto out_idx = Tensor::empty({3}, Device::CUDA, DataType::Int32);
+    auto out_cnt = Tensor::empty({1}, Device::CUDA, DataType::Int32);
+    flagged_indices_async(mask, out_idx, out_cnt);
+    EXPECT_EQ(out_cnt.item<int32_t>(), 2);
+
+    const auto eroded = erode_binary_mask_u8(img, 1);
+    EXPECT_EQ(eroded.shape()[0], 8u);
+
+    apply_packed_bitmask_footprint_u8_(img, bits, Tensor{}, 4);
+
+    EXPECT_FALSE(occ.had_overflow());
+    const auto q_occ = occ.query_occupied(pts, 0);
+    ASSERT_EQ(q_occ.numel(), 3u);
+    const auto q_occ_host = q_occ.to_vector_bool();
+    EXPECT_TRUE(q_occ_host[0]);
+    EXPECT_TRUE(q_occ_host[2]);
+    occ.insert_points(pts);
+
+    // Also verify GpuBlockPcgWorkspace survives reuse after its creating stream is retired/destroyed.
+    {
+        using Eigen::Matrix;
+        constexpr int kN = 64;
+        std::vector<Matrix<double, 6, 6>> blocks(kN, Matrix<double, 6, 6>::Identity());
+        std::vector<int32_t> row_ptr(kN + 1, 0), col_idx(kN), blk_idx(kN);
+        std::vector<uint8_t> blk_trans(kN, 0);
+        for (int r = 0; r < kN; ++r) {
+            row_ptr[r] = r;
+            col_idx[r] = r;
+            blk_idx[r] = r;
+        }
+        row_ptr[kN] = kN;
+        std::vector<Matrix<double, 6, 6>> precond(kN, Matrix<double, 6, 6>::Identity());
+        Eigen::VectorXd rhs = Eigen::VectorXd::Ones(kN * 6);
+        Eigen::VectorXd x = Eigen::VectorXd::Zero(kN * 6);
+        GpuBlockPcgWorkspace ws;
+
+        cudaStream_t s_pcg_dead = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&s_pcg_dead, cudaStreamNonBlocking), cudaSuccess);
+        {
+            CUDAStreamGuard guard(s_pcg_dead);
+            const auto r1 = solveBlock6x6PcgCuda(
+                ws, kN, 0, row_ptr.data(), col_idx.data(), blk_idx.data(), blk_trans.data(), col_idx.size(),
+                blocks.front().data(), blocks.size(), precond.front().data(), rhs.data(),
+                nullptr, nullptr, nullptr, nullptr, rhs.norm(), 1e-4 * rhs.norm(), 50,
+                [] { return false; }, x.data(), nullptr, 64, /*topology_generation=*/901);
+            ASSERT_TRUE(r1.used_gpu);
+            ASSERT_TRUE(r1.converged);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(s_pcg_dead), cudaSuccess);
+        CudaMemoryPool::instance().release_stream(s_pcg_dead);
+        ASSERT_EQ(cudaStreamDestroy(s_pcg_dead), cudaSuccess);
+
+        x.setZero();
+        const auto r2 = solveBlock6x6PcgCuda(
+            ws, kN, 0, row_ptr.data(), col_idx.data(), blk_idx.data(), blk_trans.data(), col_idx.size(),
+            blocks.front().data(), blocks.size(), precond.front().data(), rhs.data(),
+            nullptr, nullptr, nullptr, nullptr, rhs.norm(), 1e-4 * rhs.norm(), 50,
+            [] { return false; }, x.data(), nullptr, 64, /*topology_generation=*/901);
+        ASSERT_TRUE(r2.used_gpu);
+        ASSERT_TRUE(r2.converged);
+        EXPECT_NEAR(x(0), 1.0, 1e-4);
+    }
 }

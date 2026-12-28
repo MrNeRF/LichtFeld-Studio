@@ -2103,9 +2103,10 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             float value;
+            const cudaStream_t read_stream = prepare_cuda_readback_stream();
             LFS_CUDA_CHECK_MSG(
                 memcpy_ordered(&value, ptr<float>() + linear_idx, sizeof(float),
-                               cudaMemcpyDeviceToHost, stream()),
+                               cudaMemcpyDeviceToHost, read_stream),
                 "Tensor::at readback (bytes={}, linear_index={}, tensor_shape={}, "
                 "source_pointer={})",
                 sizeof(float), linear_idx, shape_.str(),
@@ -2214,9 +2215,10 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             unsigned char val;
+            const cudaStream_t read_stream = prepare_cuda_readback_stream();
             LFS_CUDA_CHECK_MSG(
                 memcpy_ordered(&val, ptr<unsigned char>() + linear_idx, 1,
-                               cudaMemcpyDeviceToHost, stream()),
+                               cudaMemcpyDeviceToHost, read_stream),
                 "Tensor::get_bool readback (bytes=1, linear_index={}, tensor_shape={})",
                 linear_idx, shape_.str());
             return val != 0;

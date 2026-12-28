@@ -4292,6 +4292,9 @@ namespace lfs::training {
         auto vis_means_cpu = vis_pc.means.as_dtype(lfs::core::DataType::Float32).as_device(lfs::core::Device::CPU).contiguous();
         const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3(0.0f);
         if (origin.x != 0.0f || origin.y != 0.0f || origin.z != 0.0f) {
+            if (vis_means_cpu.data_ptr() == vis_pc.means.data_ptr()) {
+                vis_means_cpu = vis_means_cpu.clone();
+            }
             float* mp = vis_means_cpu.ptr<float>();
             for (size_t k = 0; k < vis_means_cpu.shape()[0]; ++k) {
                 mp[k * 3 + 0] -= origin.x;

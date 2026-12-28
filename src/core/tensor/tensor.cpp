@@ -226,7 +226,7 @@ namespace lfs::core {
                     }
                 }
             }
-            return home_stream;
+            return (home_stream != nullptr && is_stream_retired(home_stream)) ? nullptr : home_stream;
         }
 
     } // namespace
@@ -1483,8 +1483,12 @@ namespace lfs::core {
             return clone();
         }
 
-        if (numel() == 0 && device_ == Device::CUDA && device == Device::CPU)
-            LFS_CUDA_CHECK(cudaStreamSynchronize(this->stream()));
+        if (numel() == 0 && device_ == Device::CUDA && device == Device::CPU) {
+            const cudaStream_t sync_stream = prepare_cuda_readback_stream();
+            if (sync_stream != nullptr) {
+                LFS_CUDA_CHECK(cudaStreamSynchronize(sync_stream));
+            }
+        }
 
         // OPTIMIZATION: Handle non-contiguous tensor transfers intelligently
         // NEW: Use GPU-side strided upload kernel for CPU→GPU transfers!
@@ -2378,8 +2382,8 @@ namespace lfs::core {
                     record_storage_write_stream(storage_meta_.get(), execution_stream);
                 }
             } else if (device_ == Device::CPU && src.device_ == Device::CUDA) {
-                prepare_inputs_for_stream({this, &src}, src.stream());
-                LFS_CUDA_CHECK(memcpy_ordered(data_ptr(), src.data_ptr(), bytes(), cudaMemcpyDeviceToHost, src.stream()));
+                const cudaStream_t read_stream = src.prepare_cuda_readback_stream();
+                LFS_CUDA_CHECK(memcpy_ordered(data_ptr(), src.data_ptr(), bytes(), cudaMemcpyDeviceToHost, read_stream));
             } else {
                 std::memcpy(data_ptr(), src.data_ptr(), bytes());
             }
@@ -2863,6 +2867,14 @@ namespace lfs::core {
         }
 
         return batches;
+    }
+
+    cudaStream_t Tensor::prepare_cuda_readback_stream() const {
+        if (device_ != Device::CUDA) {
+            return nullptr;
+        }
+        return resolve_cuda_readback_stream(stream(), static_cast<bool>(data_owner_),
+                                            storage_meta_.get());
     }
 
     float Tensor::item() const {
@@ -3714,14 +3726,15 @@ namespace lfs::core {
             return t;
         }
 
+        const cudaStream_t init_stream = getCurrentCUDAStream();
+
         // Rows past the logical size are only a reservation: commit and zero the
         // live rows now, the rest as the tensor grows into them (commit_rows).
         if (capacity > current_size) {
             const size_t live_bytes = checked_product(
                 checked_product(current_size, row_size, "zeros_direct live elements"),
                 dtype_size(dtype), "zeros_direct live bytes");
-            if (auto lazy = LazyDeviceStorage::create(total_bytes, live_bytes,
-                                                      getCurrentCUDAStream())) {
+            if (auto lazy = LazyDeviceStorage::create(total_bytes, live_bytes, init_stream)) {
                 Tensor t;
                 t.data_ = lazy->data();
                 t.data_owner_ = std::shared_ptr<void>(lazy, lazy->data());
@@ -3731,6 +3744,7 @@ namespace lfs::core {
                 t.device_ = device;
                 t.dtype_ = dtype;
                 t.ensure_state();
+                t.state_->stream = init_stream;
                 t.state_->capacity = capacity;
                 t.state_->logical_size = current_size;
                 t.id_ = next_id_++;
@@ -3741,7 +3755,6 @@ namespace lfs::core {
             }
         }
 
-        const cudaStream_t init_stream = getCurrentCUDAStream();
         void* data_ptr = allocate_cuda_storage(
             total_bytes, init_stream, CudaStorageMode::Direct,
             "cudaMalloc(zeros_direct)", "tensor.zeros_direct");

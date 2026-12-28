@@ -305,7 +305,8 @@ TEST(TensorHandle, CopySharesCapacityMetadata) {
     Dispatch6AGuard guard;
 
     auto a = Tensor::ones({4, 3}, Device::CPU, DataType::Float32);
-    // reserve grows capacity on dim0; shared state means both handles see it.
+    // reserve grows capacity on dim0; shared state means both handles see it
+    // while they share the same backing allocation.
     a.reserve(16);
     ASSERT_GE(a.capacity(), 16u);
 
@@ -313,9 +314,17 @@ TEST(TensorHandle, CopySharesCapacityMetadata) {
     EXPECT_EQ(b.capacity(), a.capacity());
     EXPECT_EQ(b.logical_size(), a.logical_size());
 
+    // Growing within shared capacity updates logical_size on the shared TensorState.
+    b.append_zeros(4);
+    EXPECT_EQ(a.logical_size(), b.logical_size()) << "logical_size must live on shared TensorState";
+    EXPECT_EQ(a.logical_size(), 8u);
+    EXPECT_EQ(a.capacity(), b.capacity());
+
+    // Reallocating reserve() detaches b into a fresh larger backing buffer and
+    // TensorState so a retains its original 16-row capacity and cannot overflow it.
     b.reserve(32);
-    EXPECT_EQ(a.capacity(), b.capacity()) << "capacity must live on shared TensorState";
-    EXPECT_GE(a.capacity(), 32u);
+    EXPECT_GE(b.capacity(), 32u);
+    EXPECT_EQ(a.capacity(), 16u);
 }
 
 TEST(TensorHandle, EmptyDefaultTensorCopyIsSafe) {

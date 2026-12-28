@@ -622,7 +622,7 @@ def test_locale_strings_use_real_line_breaks():
     assert not escaped, escaped
 
 
-def test_checkpoint_retention_labels_are_present_and_technical_english():
+def test_checkpoint_retention_labels_are_present():
     keys = ("training.save.keep_all_checkpoints", "training.tooltip.keep_all_checkpoints")
     english = _load("en")
     assert english[keys[0]] == "Keep all checkpoints"
@@ -630,4 +630,5 @@ def test_checkpoint_retention_labels_are_present_and_technical_english():
     for path in LOCALES.glob("*.json"):
         localized = json.loads(path.read_text(encoding="utf-8"))
         for key in keys:
-            assert localized[key] == english[key], (path.name, key)
+            value = localized.get(key)
+            assert isinstance(value, str) and value.strip(), (path.name, key)

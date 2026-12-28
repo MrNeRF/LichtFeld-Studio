@@ -1361,12 +1361,13 @@ namespace lfs::training {
             const size_t n = pts.shape()[0];
             auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
             lfs::core::cuda::mean_knn_distances(pts, spacing);
-            const auto op_cuda = opacity_raw.reshape({n}).as_device(lfs::core::Device::CUDA);
+            const lfs::core::TensorShape flat_shape({n});
+            const auto op_cuda = opacity_raw.reshape(flat_shape).as_device(lfs::core::Device::CUDA);
             const auto reject_mask = (spacing > radius).logical_and(op_cuda > -10.0f);
             const size_t rejected = reject_mask.count_nonzero();
             if (rejected > 0) {
                 if (opacity_raw.device() == lfs::core::Device::CUDA && opacity_raw.is_contiguous()) {
-                    opacity_raw.reshape({n}).masked_fill_(reject_mask, -10.0f);
+                    opacity_raw.reshape(flat_shape).masked_fill_(reject_mask, -10.0f);
                 } else {
                     auto updated = op_cuda.masked_fill(reject_mask, -10.0f).reshape(opacity_raw.shape());
                     opacity_raw.copy_from(updated.as_device(opacity_raw.device()));

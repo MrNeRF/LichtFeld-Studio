@@ -7,6 +7,7 @@
 #include <cmath>
 #include <core/logger.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
+#include <core/tensor/internal/stream_lifetime.hpp>
 #include <cuda_runtime.h>
 #include <thread>
 #include <type_traits>
@@ -467,15 +468,22 @@ namespace lfs::slam::engine {
                 return true;
             if (t.is_valid() && t.device() == device && t.dtype() == core::DataType::UInt8 &&
                 t.numel() >= bytes && t.is_contiguous()) {
-                if (device == core::Device::CUDA)
+                if (device == core::Device::CUDA) {
+                    t.sync_to_stream(stream);
                     t.set_stream(stream);
+                } else {
+                    t.record_stream(stream);
+                }
                 return true;
             }
             t = core::Tensor::empty({bytes}, device, core::DataType::UInt8);
             if (!t.is_valid())
                 return false;
-            if (device == core::Device::CUDA)
+            if (device == core::Device::CUDA) {
                 t.set_stream(stream);
+            } else {
+                t.record_stream(stream);
+            }
             return true;
         }
 
@@ -484,6 +492,7 @@ namespace lfs::slam::engine {
                 return true;
             if (t.is_valid() && t.device() == core::Device::CUDA && t.dtype() == core::DataType::Int32 &&
                 t.numel() >= count && t.is_contiguous()) {
+                t.sync_to_stream(stream);
                 t.set_stream(stream);
                 return true;
             }
@@ -690,7 +699,9 @@ namespace lfs::slam::engine {
             }
         }
 
-        const cudaStream_t stream = core::getCurrentCUDAStream();
+        cudaStream_t stream = core::getCurrentCUDAStream();
+        if (stream != nullptr && core::is_stream_retired(stream))
+            stream = nullptr;
         core::CUDAStreamGuard guard(stream);
 
         try {
@@ -749,6 +760,42 @@ namespace lfs::slam::engine {
                 ws.num_csr_entries = num_csr_entries;
                 ws.topology_generation = topology_generation;
                 ws.topology_ready = true;
+            } else {
+                auto adopt_device = [&](core::Tensor& t) {
+                    if (t.is_valid() && t.device() == core::Device::CUDA) {
+                        t.sync_to_stream(stream);
+                        t.set_stream(stream);
+                    }
+                };
+                adopt_device(ws.d_row_ptr);
+                adopt_device(ws.d_col_idx);
+                adopt_device(ws.d_blk_idx);
+                adopt_device(ws.d_blk_trans);
+                adopt_device(ws.d_precond);
+                adopt_device(ws.d_rhs);
+                adopt_device(ws.d_x);
+                adopt_device(ws.d_r);
+                adopt_device(ws.d_z);
+                adopt_device(ws.d_p);
+                adopt_device(ws.d_Ap);
+                adopt_device(ws.d_scalars);
+                adopt_device(ws.d_state);
+                if (ws.h_scalars.is_valid())
+                    ws.h_scalars.record_stream(stream);
+                if (ws.h_state.is_valid())
+                    ws.h_state.record_stream(stream);
+                if (intr_dim > 0) {
+                    adopt_device(ws.d_blocks);
+                    adopt_device(ws.d_S_ci);
+                    adopt_device(ws.d_S_ii);
+                    adopt_device(ws.d_intr_pre);
+                    adopt_device(ws.d_rhs_i);
+                    adopt_device(ws.d_xi);
+                    adopt_device(ws.d_ri);
+                    adopt_device(ws.d_zi);
+                    adopt_device(ws.d_pi);
+                    adopt_device(ws.d_Api);
+                }
             }
 
             // Upload precond and RHS once for this LM trial.

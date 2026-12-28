@@ -2152,16 +2152,7 @@ namespace lfs::core {
         Tensor kept_indices_buf = Tensor::empty({old_size}, target_dev, DataType::Int32);
         Tensor kept_count_buf = Tensor::empty({1}, target_dev, DataType::Int32);
         flagged_indices_async(keep_mask, kept_indices_buf, kept_count_buf);
-        int32_t new_size_i32 = 0;
-        if (target_dev == Device::CUDA) {
-            const cudaStream_t stream = kept_count_buf.stream();
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                &new_size_i32, kept_count_buf.ptr<int32_t>(), sizeof(int32_t),
-                cudaMemcpyDeviceToHost, stream));
-            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-        } else {
-            new_size_i32 = *kept_count_buf.ptr<int32_t>();
-        }
+        const int32_t new_size_i32 = kept_count_buf.item<int32_t>();
         const size_t new_size = new_size_i32 > 0 ? static_cast<size_t>(new_size_i32) : 0;
 
         // Nothing to delete

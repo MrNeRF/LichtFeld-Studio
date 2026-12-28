@@ -580,6 +580,7 @@ namespace lfs::core {
         static std::atomic<size_t> next_id_;
         static inline bool profiling_enabled_ = false;
 
+        cudaStream_t prepare_cuda_readback_stream() const;
         void materialize_deferred_slow();
         void materialize_if_deferred() {
             // is_deferred() is per-handle: shared TensorState may still hold
@@ -2770,18 +2771,10 @@ namespace lfs::core {
                 const void* item_ptr = data_ptr();
 
                 if (device_ == Device::CUDA) {
-                    // A blocking memcpy only orders against the legacy stream; data
-                    // produced on the tensor's home stream must be drained first.
-                    if (const cudaStream_t home = state_->stream; home != nullptr) {
-                        LFS_CUDA_CHECK_MSG(
-                            cudaStreamSynchronize(home),
-                            "item<T>() home-stream synchronization (stream={}, "
-                            "requested_cpp_type={}, tensor_shape={}, tensor_dtype={}({}))",
-                            static_cast<const void*>(home), detail::tensor_cpp_type_name<T>(),
-                            shape_.str(), dtype_name(dtype_), static_cast<int>(dtype_));
-                    }
+                    const cudaStream_t read_stream = prepare_cuda_readback_stream();
                     LFS_CUDA_CHECK_MSG(
-                        cudaMemcpy(&value, item_ptr, sizeof(StorageT), cudaMemcpyDeviceToHost),
+                        memcpy_ordered(&value, item_ptr, sizeof(StorageT),
+                                       cudaMemcpyDeviceToHost, read_stream),
                         "item<T>() readback (bytes={}, source_pointer={}, storage_cpp_type={}, "
                         "requested_cpp_type={}, tensor_shape={}, tensor_dtype={}({}))",
                         sizeof(StorageT), item_ptr, detail::tensor_cpp_type_name<StorageT>(),
@@ -3275,25 +3268,15 @@ namespace lfs::core {
             const size_t linear_index = row_index_ * tensor_->stride(0);
 
             if (tensor_->device() == Device::CUDA) {
-                // Blocking memcpy only orders against the legacy stream; drain
-                // the tensor's home stream first.
-                if (const cudaStream_t home = tensor_->stream(); home != nullptr) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaStreamSynchronize(home),
-                        "TensorRowProxy::item_as() home-stream synchronization "
-                        "(stream={}, row_index={}, linear_index={}, tensor_shape={}, "
-                        "tensor_dtype={}({}))",
-                        static_cast<const void*>(home), row_index_, linear_index,
-                        tensor_->shape().str(), dtype_name(tensor_->dtype()),
-                        static_cast<int>(tensor_->dtype()));
-                }
+                const cudaStream_t read_stream = tensor_->prepare_cuda_readback_stream();
 
                 const auto copy_and_convert = [&]<typename Stored>() -> T {
                     Stored value{};
                     const auto* source = static_cast<const char*>(tensor_->data_ptr()) +
                                          linear_index * sizeof(Stored);
                     LFS_CUDA_CHECK_MSG(
-                        cudaMemcpy(&value, source, sizeof(Stored), cudaMemcpyDeviceToHost),
+                        memcpy_ordered(&value, source, sizeof(Stored),
+                                       cudaMemcpyDeviceToHost, read_stream),
                         "TensorRowProxy::item_as() readback (bytes={}, source_pointer={}, "
                         "row_index={}, linear_index={}, tensor_shape={}, tensor_dtype={}({}))",
                         sizeof(Stored), static_cast<const void*>(source), row_index_, linear_index,

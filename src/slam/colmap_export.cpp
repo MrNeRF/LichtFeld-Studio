@@ -826,10 +826,11 @@ namespace lfs::slam {
                 const size_t n = xyz.shape()[0];
                 const auto sample = xyz.slice(0, 0, n, std::max<size_t>(1, n / samples)).contiguous();
                 // The radial quantile cannot be inferred from three axial quantiles.
-                const auto r2 = sample.sub(center).square().sum(1, true);
-                const auto bounds = core::compute_sampled_xyz_bounds(Tensor::cat({r2, r2, r2}, 1), 0, 0.f, 0.98f);
-                return bounds.valid && bounds.valid_count >= min_valid
-                           ? std::sqrt(std::max(1e-6, double(bounds.q_high[0])))
+                const auto r2 = sample.sub(center).square().sum(1);
+                const std::array<float, 1> q98{0.98f};
+                const auto bounds = core::compute_1d_quantiles(r2, q98, 0);
+                return bounds.valid && bounds.valid_count >= min_valid && !bounds.values.empty()
+                           ? std::sqrt(std::max(1e-6, double(bounds.values[0])))
                            : 0.0;
             }
 
@@ -1406,7 +1407,9 @@ namespace lfs::slam {
                         static_cast<int64_t>(std::floor(from_camera_centroid.y * inv_occ_cell));
                     const int64_t occupancy_z =
                         static_cast<int64_t>(std::floor(from_camera_centroid.z * inv_occ_cell));
-                    if (occupied ? occupied[index] : dense_voxels.contains(packVoxelKey(occupancy_x, occupancy_y, occupancy_z)))
+                    if ((occupied && occupied[index]) ||
+                        (!dense_voxels.empty() &&
+                         dense_voxels.contains(packVoxelKey(occupancy_x, occupancy_y, occupancy_z))))
                         continue;
                 }
 

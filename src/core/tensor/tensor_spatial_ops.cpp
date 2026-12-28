@@ -4,6 +4,7 @@
 #include "core/tensor_spatial_ops.hpp"
 #include "core/cuda_error.hpp"
 #include "internal/cuda_stream_context.hpp"
+#include "internal/stream_lifetime.hpp"
 #include "internal/tensor_impl.hpp"
 
 #include <algorithm>
@@ -20,6 +21,28 @@ namespace lfs::core {
         constexpr size_t kMinVoxelCap = 4096;
         constexpr size_t kMaxVoxelCap = 16ULL * 1024ULL * 1024ULL; // 128 MiB max
         constexpr float kVoxelCoordLimit = 1000000.0f;
+
+        cudaStream_t resolve_live_cuda_stream(const cudaStream_t requested,
+                                              const cudaStream_t fallback) noexcept {
+            if (requested != nullptr && !is_stream_retired(requested)) {
+                return requested;
+            }
+            const cudaStream_t current = getCurrentCUDAStream();
+            if (current != nullptr && !is_stream_retired(current)) {
+                return current;
+            }
+            if (fallback != nullptr && !is_stream_retired(fallback)) {
+                return fallback;
+            }
+            return nullptr;
+        }
+
+        double clamp_quantile(const float q) noexcept {
+            if (!std::isfinite(q)) {
+                return (std::isnan(q) || q < 0.0f) ? 0.0 : 1.0;
+            }
+            return std::clamp(static_cast<double>(q), 0.0, 1.0);
+        }
 
         bool buffers_overlap(const void* a, const size_t a_bytes,
                              const void* b, const size_t b_bytes) noexcept {
@@ -133,20 +156,28 @@ namespace lfs::core {
         const size_t step = (max_samples > 0 && n > max_samples)
                                 ? ((n + max_samples - 1) / max_samples)
                                 : 1;
+        const size_t sample_count = (n + step - 1) / step;
+        LFS_ASSERT_MSG(sample_count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                       "compute_sampled_xyz_bounds sample count exceeds INT32_MAX");
+        const double lo_q = clamp_quantile(low_quantile);
+        const double hi_q = clamp_quantile(high_quantile);
 
         if (f32.device() == Device::CUDA) {
-            const cudaStream_t s = f32.stream();
+            const cudaStream_t s = resolve_live_cuda_stream(nullptr, f32.stream());
+            f32.sync_to_stream(s);
+            f32.record_stream(s);
+            pin_operands({&f32});
             tensor_ops::launch_sampled_xyz_bounds_cuda(
-                f32.ptr<float>(), n, step, low_quantile, high_quantile, &out, s);
+                f32.ptr<float>(), n, step,
+                static_cast<float>(lo_q), static_cast<float>(hi_q), &out, s);
             return out;
         }
 
         const float* p = f32.ptr<float>();
         std::vector<float> xs, ys, zs;
-        const size_t est = (n + step - 1) / step;
-        xs.reserve(est);
-        ys.reserve(est);
-        zs.reserve(est);
+        xs.reserve(sample_count);
+        ys.reserve(sample_count);
+        zs.reserve(sample_count);
         for (size_t i = 0; i < n; i += step) {
             const float x = p[3 * i + 0];
             const float y = p[3 * i + 1];
@@ -163,8 +194,6 @@ namespace lfs::core {
         out.valid_count = xs.size();
         out.valid = true;
         const size_t last = xs.size() - 1;
-        const double lo_q = std::clamp(static_cast<double>(low_quantile), 0.0, 1.0);
-        const double hi_q = std::clamp(static_cast<double>(high_quantile), 0.0, 1.0);
         const size_t lo_idx = std::min(last, static_cast<size_t>(lo_q * static_cast<double>(last)));
         const size_t hi_idx = std::min(last, static_cast<size_t>(hi_q * static_cast<double>(last)));
 
@@ -189,8 +218,11 @@ namespace lfs::core {
         const Tensor f32 = xyz.as_dtype(DataType::Float32).contiguous();
         const size_t n = f32.shape()[0];
         if (f32.device() == Device::CUDA) {
-            tensor_ops::launch_finite_xyz_minmax_cuda(
-                f32.ptr<float>(), n, &out, f32.stream());
+            const cudaStream_t s = resolve_live_cuda_stream(nullptr, f32.stream());
+            f32.sync_to_stream(s);
+            f32.record_stream(s);
+            pin_operands({&f32});
+            tensor_ops::launch_finite_xyz_minmax_cuda(f32.ptr<float>(), n, &out, s);
             return out;
         }
 
@@ -244,16 +276,7 @@ namespace lfs::core {
         if (!overflow_.is_valid()) {
             return false;
         }
-        int32_t count = 0;
-        if (overflow_.device() == Device::CUDA) {
-            const cudaStream_t s = overflow_.stream();
-            LFS_CUDA_CHECK(cudaMemcpyAsync(&count, overflow_.ptr<int32_t>(), sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, s));
-            LFS_CUDA_CHECK(cudaStreamSynchronize(s));
-        } else {
-            count = *overflow_.ptr<int32_t>();
-        }
-        return count > 0;
+        return overflow_.item<int32_t>() > 0;
     }
 
     void TensorVoxelOccupancy::reset(const size_t expected_entries,
@@ -274,7 +297,7 @@ namespace lfs::core {
         inserted_points_ = 0;
 
         if (device == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : getCurrentCUDAStream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, nullptr);
             if (!table_.is_valid() || table_.device() != Device::CUDA || capacity_ != desired) {
                 CUDAStreamGuard guard(target_stream);
                 table_ = Tensor::empty({desired}, Device::CUDA, DataType::Int64);
@@ -324,7 +347,7 @@ namespace lfs::core {
         }
         const size_t new_mask = new_cap - 1;
         if (table_.device() == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : table_.stream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, table_.stream());
             CUDAStreamGuard guard(target_stream);
             Tensor new_table = Tensor::empty({new_cap}, Device::CUDA, DataType::Int64);
             LFS_CUDA_CHECK(cudaMemsetAsync(new_table.data_ptr(), 0xFF, new_table.bytes(), target_stream));
@@ -376,7 +399,7 @@ namespace lfs::core {
         const Tensor pts = xyz.as_device(table_.device()).as_dtype(DataType::Float32).contiguous();
         const size_t n = pts.shape()[0];
         const cudaStream_t resolved_stream =
-            (table_.device() == Device::CUDA) ? (stream ? stream : table_.stream()) : nullptr;
+            (table_.device() == Device::CUDA) ? resolve_live_cuda_stream(stream, table_.stream()) : nullptr;
         ensure_capacity_for(n, resolved_stream);
         const size_t mask = capacity_ - 1;
 
@@ -454,7 +477,7 @@ namespace lfs::core {
 
         if (target_dev == Device::CUDA) {
             const cudaStream_t table_stream = table_.stream();
-            const cudaStream_t target_stream = stream ? stream : table_stream;
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, table_stream);
             CUDAStreamGuard guard(target_stream);
             Tensor out = Tensor::empty({n}, Device::CUDA, DataType::Bool);
             pts.sync_to_stream(target_stream);
@@ -466,8 +489,9 @@ namespace lfs::core {
                 reinterpret_cast<const uint64_t*>(table_.data_ptr()),
                 mask, pts.ptr<float>(), n, cell_inv_, neighbor_radius,
                 out.ptr<uint8_t>(), target_stream);
-            // Order subsequent mutations on table_'s home stream after this query read.
-            if (target_stream != table_stream) {
+            // Order subsequent mutations on table_'s live home stream after this query read.
+            if (target_stream != table_stream &&
+                (table_stream == nullptr || !is_stream_retired(table_stream))) {
                 waitForCUDAStream(table_stream, target_stream);
             }
             return out;
@@ -542,7 +566,7 @@ namespace lfs::core {
 
         const Tensor dense_mask = mask.contiguous();
         const cudaStream_t target_stream =
-            (dense_mask.device() == Device::CUDA) ? (stream ? stream : dense_mask.stream()) : nullptr;
+            (dense_mask.device() == Device::CUDA) ? resolve_live_cuda_stream(stream, dense_mask.stream()) : nullptr;
         flagged_indices_on_stream(dense_mask, out_indices_i32, out_count_i32, target_stream);
     }
 
@@ -552,6 +576,8 @@ namespace lfs::core {
         const cudaStream_t stream) {
         LFS_ASSERT_MSG(data.is_valid() && mask.is_valid() && data.ndim() >= 1 && mask.ndim() == 1,
                        "compact_rows_by_mask requires valid data and 1D mask");
+        LFS_ASSERT_MSG(mask.dtype() == DataType::Bool || mask.dtype() == DataType::UInt8,
+                       "compact_rows_by_mask requires Bool or UInt8 mask");
         LFS_ASSERT_MSG(data.shape()[0] == mask.shape()[0],
                        "compact_rows_by_mask row count mismatch");
 
@@ -572,7 +598,7 @@ namespace lfs::core {
         const size_t row_bytes = row_elems * dtype_size(dense_data.dtype());
 
         if (dense_data.device() == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : dense_data.stream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, dense_data.stream());
             CUDAStreamGuard guard(target_stream);
             Tensor indices = Tensor::empty({n}, Device::CUDA, DataType::Int32);
             Tensor d_count = Tensor::empty({1}, Device::CUDA, DataType::Int32);
@@ -639,6 +665,8 @@ namespace lfs::core {
         }
         LFS_ASSERT_MSG(mask.is_valid() && mask.ndim() == 1,
                        "compact_rows_multi_by_mask requires a valid 1D mask");
+        LFS_ASSERT_MSG(mask.dtype() == DataType::Bool || mask.dtype() == DataType::UInt8,
+                       "compact_rows_multi_by_mask requires Bool or UInt8 mask");
         const size_t n = mask.shape()[0];
 
         Device target_dev = mask.device();
@@ -673,7 +701,7 @@ namespace lfs::core {
         }
 
         if (target_dev == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : dense_mask.stream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, dense_mask.stream());
             CUDAStreamGuard guard(target_stream);
             Tensor indices = Tensor::empty({n}, Device::CUDA, DataType::Int32);
             Tensor d_count = Tensor::empty({1}, Device::CUDA, DataType::Int32);
@@ -764,16 +792,25 @@ namespace lfs::core {
         const size_t step = (max_samples > 0 && n > max_samples)
                                 ? ((n + max_samples - 1) / max_samples)
                                 : 1;
+        const size_t sample_count = (n + step - 1) / step;
+        LFS_ASSERT_MSG(sample_count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                       "compute_1d_quantiles sample count exceeds INT32_MAX");
+
+        std::vector<float> clamped_quantiles(quantiles.size());
+        for (size_t i = 0; i < quantiles.size(); ++i) {
+            clamped_quantiles[i] = static_cast<float>(clamp_quantile(quantiles[i]));
+        }
 
         if (f32.device() == Device::CUDA) {
-            const cudaStream_t s = stream ? stream : f32.stream();
+            const cudaStream_t s = resolve_live_cuda_stream(stream, f32.stream());
             f32.sync_to_stream(s);
             f32.record_stream(s);
+            pin_operands({&f32});
             out.values.resize(quantiles.size(), 0.0f);
             size_t valid_count = 0;
             tensor_ops::launch_1d_quantiles_cuda(
                 f32.ptr<float>(), n, step,
-                quantiles.data(), quantiles.size(),
+                clamped_quantiles.data(), clamped_quantiles.size(),
                 out.values.data(), &valid_count, s);
             out.valid_count = valid_count;
             out.valid = valid_count > 0;
@@ -785,7 +822,7 @@ namespace lfs::core {
 
         const float* p = f32.ptr<float>();
         std::vector<float> finite;
-        finite.reserve((n + step - 1) / step);
+        finite.reserve(sample_count);
         for (size_t i = 0; i < n; i += step) {
             if (std::isfinite(p[i])) {
                 finite.push_back(p[i]);
@@ -800,7 +837,7 @@ namespace lfs::core {
         out.values.resize(quantiles.size());
         const size_t last = finite.size() - 1;
         for (size_t q_i = 0; q_i < quantiles.size(); ++q_i) {
-            const double q = std::clamp(static_cast<double>(quantiles[q_i]), 0.0, 1.0);
+            const double q = clamp_quantile(quantiles[q_i]);
             const size_t idx = std::min(last, static_cast<size_t>(q * static_cast<double>(last)));
             out.values[q_i] = finite[idx];
         }
@@ -823,17 +860,26 @@ namespace lfs::core {
         const size_t step = (max_samples > 0 && n > max_samples)
                                 ? ((n + max_samples - 1) / max_samples)
                                 : 1;
+        const size_t sample_count = (n + step - 1) / step;
+        LFS_ASSERT_MSG(sample_count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                       "compute_projected_quantiles sample count exceeds INT32_MAX");
+
+        std::vector<float> clamped_quantiles(quantiles.size());
+        for (size_t i = 0; i < quantiles.size(); ++i) {
+            clamped_quantiles[i] = static_cast<float>(clamp_quantile(quantiles[i]));
+        }
 
         if (f32.device() == Device::CUDA) {
-            const cudaStream_t s = stream ? stream : f32.stream();
+            const cudaStream_t s = resolve_live_cuda_stream(stream, f32.stream());
             f32.sync_to_stream(s);
             f32.record_stream(s);
+            pin_operands({&f32});
             out.values.resize(quantiles.size(), 0.0f);
             size_t valid_count = 0;
             tensor_ops::launch_projected_quantiles_cuda(
                 f32.ptr<float>(), n, step,
                 axis[0], axis[1], axis[2],
-                quantiles.data(), quantiles.size(),
+                clamped_quantiles.data(), clamped_quantiles.size(),
                 out.values.data(), &valid_count, s);
             out.valid_count = valid_count;
             out.valid = valid_count > 0;
@@ -845,7 +891,7 @@ namespace lfs::core {
 
         const float* p = f32.ptr<float>();
         std::vector<float> finite;
-        finite.reserve((n + step - 1) / step);
+        finite.reserve(sample_count);
         for (size_t i = 0; i < n; i += step) {
             const float x = p[3 * i + 0];
             const float y = p[3 * i + 1];
@@ -866,7 +912,7 @@ namespace lfs::core {
         out.values.resize(quantiles.size());
         const size_t last = finite.size() - 1;
         for (size_t q_i = 0; q_i < quantiles.size(); ++q_i) {
-            const double q = std::clamp(static_cast<double>(quantiles[q_i]), 0.0, 1.0);
+            const double q = clamp_quantile(quantiles[q_i]);
             const size_t idx = std::min(last, static_cast<size_t>(q * static_cast<double>(last)));
             out.values[q_i] = finite[idx];
         }
@@ -889,7 +935,7 @@ namespace lfs::core {
         const int clamped_radius = std::max(0, radius);
 
         if (src.device() == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : src.stream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, src.stream());
             CUDAStreamGuard guard(target_stream);
             Tensor tmp = Tensor::empty(src.shape(), Device::CUDA, DataType::UInt8);
             Tensor dst = Tensor::empty(src.shape(), Device::CUDA, DataType::UInt8);
@@ -989,7 +1035,7 @@ namespace lfs::core {
         const Tensor b = have_b ? bits_b.as_device(dst_u8.device()).as_dtype(DataType::UInt8).contiguous() : Tensor{};
 
         if (dst_u8.device() == Device::CUDA) {
-            const cudaStream_t target_stream = stream ? stream : dst_u8.stream();
+            const cudaStream_t target_stream = resolve_live_cuda_stream(stream, dst_u8.stream());
             dst_u8.sync_to_stream(target_stream);
             dst_u8.record_stream(target_stream);
             dst_u8.set_stream(target_stream);

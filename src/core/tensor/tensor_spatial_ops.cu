@@ -100,8 +100,10 @@ namespace lfs::core::tensor_ops {
                 return;
             }
             const int32_t last = count - 1;
-            const double lo_clamped = low_q < 0.0f ? 0.0 : (low_q > 1.0f ? 1.0 : static_cast<double>(low_q));
-            const double hi_clamped = high_q < 0.0f ? 0.0 : (high_q > 1.0f ? 1.0 : static_cast<double>(high_q));
+            const double lo_clamped =
+                (isnan(low_q) || low_q < 0.0f) ? 0.0 : (low_q > 1.0f ? 1.0 : static_cast<double>(low_q));
+            const double hi_clamped =
+                (isnan(high_q) || high_q < 0.0f) ? 0.0 : (high_q > 1.0f ? 1.0 : static_cast<double>(high_q));
             const int32_t lo_idx = min(last, max(0, static_cast<int32_t>(lo_clamped * static_cast<double>(last))));
             const int32_t hi_idx = min(last, max(0, static_cast<int32_t>(hi_clamped * static_cast<double>(last))));
 
@@ -1051,7 +1053,8 @@ namespace lfs::core::tensor_ops {
                 return;
             }
             const int32_t last = valid_count - 1;
-            const double q = quantiles[i] < 0.0f ? 0.0 : (quantiles[i] > 1.0f ? 1.0 : static_cast<double>(quantiles[i]));
+            const float q_raw = quantiles[i];
+            const double q = (isnan(q_raw) || q_raw < 0.0f) ? 0.0 : (q_raw > 1.0f ? 1.0 : static_cast<double>(q_raw));
             const int32_t rank = min(last, max(0, static_cast<int32_t>(q * static_cast<double>(last))));
             out_values[i] = sorted[rank];
         }
