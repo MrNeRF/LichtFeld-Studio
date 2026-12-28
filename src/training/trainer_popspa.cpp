@@ -170,6 +170,8 @@ namespace lfs::training {
         preserve(&Opt::bg_color);
         preserve(&Opt::bg_image_path);
         preserve(&Opt::bg_modulation);
+        preserve(&Opt::bg_equirect_rotation);
+        preserve(&Opt::bg_equirect_auto_rotation);
         if (changed)
             LOG_WARN("POPSpa settings are fixed after its first score pass starts; restart training to change them");
     }
@@ -276,6 +278,8 @@ namespace lfs::training {
                     const auto eff_bg_mode = effective_bg_mode(params_.optimization);
                     if (eff_bg_mode == core::param::BackgroundMode::Image)
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
+                    else if (eff_bg_mode == core::param::BackgroundMode::Equirectangular)
+                        image_bg = get_equirect_background_for_camera(*cam, equirect_bg_buffer_, params_.optimization.gut);
                     else if (eff_bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
                     else if (eff_bg_mode == core::param::BackgroundMode::Skysphere && skybox_active())

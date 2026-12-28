@@ -39,6 +39,7 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/image_io.hpp"
+#include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_step_schedule.hpp"
@@ -50,6 +51,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "core/uuid.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/embedded_dataset.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
@@ -64,6 +66,7 @@
 #include "training/components/calibration_correction.hpp"
 #include "training/components/popspa_controller.hpp"
 #include "training/components/temporal_motion_state.hpp"
+#include "training/kernels/background_equirect_math.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
 #include "training/strategies/improved_gs_plus.hpp"
@@ -219,6 +222,12 @@ namespace lfs::training {
     };
 
     struct TrainerBackgroundTestAccess {
+        static bool equirect_rotation_estimated(const Trainer& trainer) {
+            return trainer.equirect_rotation_estimated_.load(std::memory_order_acquire);
+        }
+        static bool equirect_rotation_attempted(const Trainer& trainer) {
+            return trainer.equirect_rotation_attempted_.load(std::memory_order_acquire);
+        }
         static bool user_edited_bg(const Trainer& trainer) {
             return trainer.user_edited_bg_;
         }
@@ -6653,6 +6662,153 @@ namespace {
             return lfs::training::checkpoint_has_skybox(in, bytes, *hdr);
         }
     } // namespace
+
+    TEST(TrainerEquirectBackgroundTest, RotationEstimateWaitsForTrainingAndIsKept) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+        namespace eqr = lfs::training::background_equirect;
+        constexpr int kPanoW = 512, kPanoH = 256;
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kYaw = 40.0f;
+
+        std::vector<float> pano(3 * kPanoW * kPanoH);
+        for (int y = 0; y < kPanoH; ++y)
+            for (int x = 0; x < kPanoW; ++x) {
+                const float lon = 2.0f * kPi * (static_cast<float>(x) + 0.5f) / kPanoW;
+                const float lat = kPi * (0.5f - (static_cast<float>(y) + 0.5f) / kPanoH);
+                const float value = 0.45f + 0.2f * std::sin(lon + 0.7f) * std::cos(lat) +
+                                    0.12f * std::sin(3.0f * lon - 1.3f + 2.0f * lat) +
+                                    0.08f * std::cos(5.0f * lon + 0.4f) * std::cos(3.0f * lat);
+                for (int c = 0; c < 3; ++c)
+                    pano[static_cast<size_t>(c * kPanoH + y) * kPanoW + x] = value;
+            }
+
+        // The application installs this loader at startup.
+        lfs::io::CacheLoader::getInstance(false);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                p.path, {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .mask_grayscale = p.mask_grayscale});
+        });
+
+        SyntheticLidarBoxFixture fixture("equirect-rotation", /*include_ceiling=*/true);
+        const auto pano_path = fixture.temp_dir.path / "pano.png";
+        const auto other_path = fixture.temp_dir.path / "pano_copy.png";
+        const auto pano_tensor = lfs::core::Tensor::from_vector(
+            pano, {3, static_cast<size_t>(kPanoH), static_cast<size_t>(kPanoW)}, lfs::core::Device::CPU);
+        lfs::core::save_image(pano_path, pano_tensor);
+        lfs::core::save_image(other_path, pano_tensor);
+
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/false);
+        const float cos_yaw = std::cos(kYaw * kPi / 180.0f), sin_yaw = std::sin(kYaw * kPi / 180.0f);
+        const auto cameras = scene.getAllCameras();
+        ASSERT_EQ(cameras.size(), fixture.image_paths.size());
+        for (const auto& camera : cameras) {
+            const int w = camera->camera_width(), h = camera->camera_height();
+            const auto [fx, fy, cx, cy] = camera->get_intrinsics();
+            const auto w2c = camera->world_view_transform().cpu().contiguous();
+            std::vector<float> image(static_cast<size_t>(3 * w * h));
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float dir[3];
+                    eqr::pixel_data_direction(w2c.ptr<float>(), lfs::training::background_sh::kModelPinhole, x, y, w, h,
+                                              fx, fy, cx, cy, dir);
+                    const auto uv = eqr::uv_for_data_direction(dir[0], dir[1], dir[2], cos_yaw, sin_yaw);
+                    const auto rgb = eqr::sample_chw(pano.data(), kPanoW, kPanoH, uv.u, uv.v);
+                    const size_t plane = static_cast<size_t>(w) * h, i = static_cast<size_t>(y) * w + x;
+                    image[i] = rgb.x;
+                    image[plane + i] = rgb.y;
+                    image[2 * plane + i] = rgb.z;
+                }
+            lfs::core::save_image(camera->image_path(), lfs::core::Tensor::from_vector(
+                                                            image, {3, static_cast<size_t>(h), static_cast<size_t>(w)},
+                                                            lfs::core::Device::CPU));
+            // The mask exists only in memory: every pixel shows the background.
+            camera->set_mask_tensor(lfs::core::Tensor::zeros(
+                {static_cast<size_t>(h), static_cast<size_t>(w)}, lfs::core::Device::CUDA));
+            ASSERT_TRUE(camera->has_mask());
+            ASSERT_TRUE(camera->mask_path().empty());
+        }
+
+        auto params = fixture.make_params(2, /*lidar=*/false, BackgroundMode::Equirectangular);
+        params.optimization.bg_image_path = pano_path;
+        params.optimization.bg_equirect_auto_rotation = true;
+        lfs::training::Trainer trainer(scene);
+        trainer.setParams(params);
+        ASSERT_TRUE(trainer.initialize(params));
+        EXPECT_FALSE(Access::equirect_rotation_attempted(trainer));
+
+        // Another panorama while training is stopped: setParams() returns without decoding the views.
+        params.optimization.bg_image_path = other_path;
+        ASSERT_TRUE(trainer.setParams(params));
+        EXPECT_FALSE(Access::equirect_rotation_attempted(trainer));
+
+        const auto trained = trainer.train();
+        ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+        ASSERT_TRUE(Access::equirect_rotation_estimated(trainer));
+        EXPECT_NEAR(trainer.equirect_background_rotation(), kYaw, 0.5f);
+        EXPECT_NEAR(trainer.getParams().optimization.bg_equirect_rotation, kYaw, 0.5f);
+
+        // The panel still holds its own 0 degrees while auto rotation is on.
+        params.optimization.bg_equirect_rotation = 0.0f;
+        ASSERT_TRUE(trainer.setParams(params));
+        EXPECT_NEAR(trainer.getParams().optimization.bg_equirect_rotation, kYaw, 0.5f);
+        trainer.shutdown();
+    }
+
+    TEST(TrainerEquirectBackgroundTest, TemporalTrainingUsesThePanorama) {
+        using namespace lfs;
+        const test::licht::TemporaryDirectory directory("lfs-temporal-equirect");
+        const auto view_path = directory.path / "view.png";
+        core::save_image(view_path, core::Tensor::full({3, 32, 32}, 0.5f, core::Device::CPU));
+        std::vector<std::vector<float>> colors;
+        for (const float level : {0.0f, 1.0f}) {
+            const auto pano_path = directory.path / std::format("pano_{}.png", static_cast<int>(level));
+            core::save_image(pano_path, core::Tensor::full({3, 32, 64}, level, core::Device::CPU));
+            core::Scene scene;
+            const auto group = scene.addGroup("Cameras");
+            std::vector<std::shared_ptr<core::Camera>> cameras;
+            for (int i = 0; i < 3; ++i) {
+                auto camera = std::make_shared<core::Camera>(
+                    core::Tensor::eye(3, core::Device::CPU),
+                    core::Tensor::from_vector(std::vector<float>{0.07f, 0.11f, 3}, {3}, core::Device::CPU),
+                    16.f, 16.f, 16.f, 16.f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                    std::to_string(i), view_path, std::filesystem::path{}, 32, 32, i);
+                camera->set_capture_seconds(i / 2);
+                scene.addCamera(std::to_string(i), group, camera);
+                cameras.push_back(std::move(camera));
+            }
+            scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(3, core::Device::CUDA)));
+            core::param::TrainingParameters params;
+            params.temporal_training = true;
+            params.apply_temporal_defaults();
+            params.optimization.strategy = "mrnf";
+            params.optimization.iterations = 8;
+            params.optimization.sh_degree = 0;
+            params.optimization.max_cap = 3;
+            params.optimization.headless = true;
+            params.optimization.save_steps.clear();
+            params.optimization.bg_mode = core::param::BackgroundMode::Equirectangular;
+            params.optimization.bg_image_path = pano_path;
+            params.optimization.bg_equirect_auto_rotation = false;
+            params.dataset.output_path = directory.path / "out";
+            ASSERT_EQ(params.validate_temporal_options(), "");
+            training::Trainer trainer(scene);
+            const auto initialized = trainer.initialize(
+                params, cameras, training::Trainer::TemporalInitialization{std::vector<training::TemporalMotion>(3)});
+            ASSERT_TRUE(initialized) << initialized.error();
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            const auto sh0 = trainer.get_strategy().get_model().sh0().cpu().contiguous();
+            colors.emplace_back(sh0.ptr<float>(), sh0.ptr<float>() + sh0.numel());
+            trainer.shutdown();
+        }
+        ASSERT_EQ(colors[0].size(), colors[1].size());
+        float difference = 0.0f;
+        for (size_t i = 0; i < colors[0].size(); ++i)
+            difference = std::max(difference, std::abs(colors[0][i] - colors[1][i]));
+        EXPECT_GT(difference, 1e-3f);
+    }
 
     TEST(TrainerBackgroundEnclosureTest, PreInitProfileBackgroundIsNotAUserEdit) {
         using Access = lfs::training::TrainerBackgroundTestAccess;

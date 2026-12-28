@@ -81,7 +81,8 @@ namespace lfs::rendering::exportpp {
                 return {env_pixels[index], env_pixels[index + 1], env_pixels[index + 2]};
             };
             const envmath::Vec3 hdr = envmath::sampleEnvironmentBilinear(fetch, uv.u, uv.v, p.env_width, p.env_height);
-            const envmath::Vec3 background = envmath::shadeEnvironmentRadiance(hdr, p.exposure_factor);
+            const envmath::Vec3 background =
+                envmath::shadeEnvironmentSample(hdr, p.exposure_factor, p.env_display_referred);
 
             const size_t np = static_cast<size_t>(num_pixels);
             const envmath::Vec3 rgb{rgb_chw[idx], rgb_chw[np + idx], rgb_chw[2 * np + idx]};

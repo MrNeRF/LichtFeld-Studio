@@ -842,6 +842,7 @@
     "options.bg.image": "图像",
     "options.bg.random": "随机",
     "options.bg.skybox": "天空球",
+    "options.bg.equirectangular": "等距柱状",
     "button.clear": "清除",
     "button.switch_edit_mode": "编辑模式",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "训练用自定义背景图。当场景应针对已知 background plate 优化时使用。",
       "bg_image_browse": "浏览背景图像",
       "bg_image_clear": "清除已选背景图像",
+      "bg_equirect_auto_rotation": "训练开始时，将照片中被遮罩的背景像素与全景图比对，求出全景图的旋转。需要遮罩；关闭后可手动设置旋转。",
+      "bg_equirect_rotation": "全景图绕竖直轴的旋转角度（度）。与视口环境旋转相同，使视口在训练使用的位置显示全景图。",
       "eval_mask": "选择要评估的像素：网格、长方体、crop box、遮罩文件夹、深度范围、点或 splat。不影响训练。",
       "eval_mask_report": "其分数写入 metrics.csv、日志和本面板的像素集。每个评估的集合在 per_image_metrics.json 中都有单独的条目。",
       "eval_mask_report_mask": "使用同一渲染，同时评估评估遮罩之内的像素。",
@@ -904,7 +907,8 @@
           "modulation": "用正弦颜色改变纯 RGB 背景。用于避免空/透明区域锁定到单一颜色，同时又不想使用过强的全噪声。",
           "image": "使用选定的背景图。适合训练需要匹配已知 background plate 的情况。",
           "random": "每个 step 生成逐像素 RGB 噪声背景。用于强力防止透明区域拟合到任何固定背景。",
-          "skybox": "根据场景后方的射线方向学习平滑的天空球。用于户外拍摄，使天空和远景由天空球建模，而不是由漂浮的 splat 组成。"
+          "skybox": "根据场景后方的射线方向学习平滑的天空球。用于户外拍摄，使天空和远景由天空球建模，而不是由漂浮的 splat 组成。",
+          "equirectangular": "将所选图像作为场景后方的 2:1 全景图，沿每个像素的相机光线采样。适用于已知真实环境的情况，例如合成场景的天空盒，这样 splat 无需表示窗外可见的内容。"
         },
         "resize_factor": {
           "1": "以原始图像分辨率训练",
@@ -2277,6 +2281,8 @@
     "bg_image": "图像:",
     "bg_image_browse": "浏览...",
     "bg_image_clear": "清除",
+    "bg_equirect_auto_rotation": "自动旋转：",
+    "bg_equirect_rotation": "旋转：",
     "ppisp": "PPISP:",
     "pose_opt": "位姿优化:",
     "calibration_correction": "标定校正:",

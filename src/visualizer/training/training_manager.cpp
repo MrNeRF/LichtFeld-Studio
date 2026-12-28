@@ -4238,6 +4238,19 @@ namespace lfs::vis {
         return params;
     }
 
+    std::optional<lfs::training::Trainer::EquirectBackgroundView> TrainerManager::equirectBackgroundView() const {
+        if (!trainer_)
+            return std::nullopt;
+        // Follow the panel only where applyPendingParams() would hand its values to this trainer.
+        const auto* const param_mgr = services().paramsOrNull();
+        if (param_mgr && param_mgr->isLoaded() && !isFinished() &&
+            !(trainer_->isInitialized() && trainer_->getParams().resume_checkpoint.has_value())) {
+            if (const auto active = param_mgr->copyActiveParams(); canChangeStrategy(active.strategy))
+                return trainer_->equirect_background_view(active);
+        }
+        return trainer_->equirect_background_view(trainer_->getParams().optimization);
+    }
+
     std::string TrainerManager::applyPendingParams() {
         if (!trainer_)
             return {};

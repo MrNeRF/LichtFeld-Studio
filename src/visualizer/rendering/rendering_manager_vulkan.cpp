@@ -865,7 +865,8 @@ namespace lfs::vis {
                                     return math::Vec3{image->pixels[offset], image->pixels[offset + 1], image->pixels[offset + 2]};
                                 },
                                 uv.u, uv.v, image->width, image->height);
-                            const auto shaded = math::shadeEnvironmentRadiance(radiance, std::exp2(environment.exposure));
+                            const auto shaded = math::shadeEnvironmentSample(radiance, std::exp2(environment.exposure),
+                                                                             image->display_referred);
                             background = {shaded.x, shaded.y, shaded.z};
                         }
                     }

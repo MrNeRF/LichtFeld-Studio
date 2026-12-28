@@ -629,7 +629,7 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] std::vector<DialogFilter> environmentMapFilters() {
-            return {makeFilter("Environment Maps", {".hdr", ".exr"})};
+            return {makeFilter("Environment Maps", {".hdr", ".exr", ".png", ".jpg", ".jpeg"})};
         }
 
         [[nodiscard]] std::vector<DialogFilter> pointCloudFilters() {

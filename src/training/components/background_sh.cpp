@@ -2082,7 +2082,7 @@ namespace lfs::training {
         return (el > 0.25 && bright_sky_like);
     }
 
-    kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
+    kernels::BackgroundShCamera background_ray_camera(const lfs::core::Camera& camera, const bool gut_lens_domain) {
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
         const int model = camera.is_undistort_prepared()
                               ? sky::kModelPinhole
@@ -2097,11 +2097,11 @@ namespace lfs::training {
                                          .model = model};
         // GUT keeps the ideal rays of a distorted pinhole; FastGS renders it through its OpenCV lens.
         const bool native_perspective =
-            model == sky::kModelPinhole && !gut_lens_domain_ && renders_through_calibrated_lens(camera);
+            model == sky::kModelPinhole && !gut_lens_domain && renders_through_calibrated_lens(camera);
         if (!native_perspective && model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
             return view;
         view.calibrated = true;
-        if (!gut_lens_domain_) {
+        if (!gut_lens_domain) {
             view.native_lens_domain = true;
             const auto lens = resolve_fastgs_lens(camera);
             if (!lens)
@@ -2135,6 +2135,21 @@ namespace lfs::training {
         view.gut_max_angle = static_cast<float>(view.gut_max_angle_d);
         view.radial_limit = view.gut_max_angle;
         return view;
+    }
+
+    void scale_background_ray_camera(kernels::BackgroundShCamera& view, const int width, const int height) {
+        const float sx = static_cast<float>(width) / static_cast<float>(std::max(view.width, 1));
+        const float sy = static_cast<float>(height) / static_cast<float>(std::max(view.height, 1));
+        view.fx *= sx;
+        view.fy *= sy;
+        view.cx *= sx;
+        view.cy *= sy;
+        view.width = width;
+        view.height = height;
+    }
+
+    kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
+        return background_ray_camera(camera, gut_lens_domain_);
     }
 
     void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,

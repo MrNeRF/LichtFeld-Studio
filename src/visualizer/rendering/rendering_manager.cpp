@@ -865,6 +865,11 @@ namespace lfs::vis {
                 syncPreCameraViewProjectionFlagLocked();
             }
             skybox_auto_enabled_on_open_ = false;
+            if (settings_.environment_mode != new_settings.environment_mode ||
+                settings_.environment_map_path != new_settings.environment_map_path ||
+                settings_.environment_rotation_degrees != new_settings.environment_rotation_degrees) {
+                training_panorama_shown_ = false; // the user took over the environment
+            }
         }
         if (new_settings.orthographic && new_settings.equirectangular) {
             auto projection_settings = new_settings;
@@ -995,6 +1000,71 @@ namespace lfs::vis {
         }
     }
 
+    void RenderingManager::setEnvironmentMapPathLocked(const std::string& path) {
+        if (settings_.environment_map_path == path)
+            return;
+        settings_.environment_map_path = path;
+        environment_map_path_ = std::make_shared<const std::filesystem::path>(core::utf8_to_path(path));
+    }
+
+    std::filesystem::path RenderingManager::environmentMapPath() const {
+        std::lock_guard<std::mutex> lock(settings_mutex_);
+        return *environment_map_path_;
+    }
+
+    bool RenderingManager::releaseTrainingPanoramaLocked() {
+        training_panorama_path_.clear();
+        if (!std::exchange(training_panorama_shown_, false))
+            return false;
+        const auto previous = std::exchange(before_training_panorama_, {});
+        settings_.environment_mode =
+            previous.mode == EnvironmentBackgroundMode::Skysphere && !learned_skybox_
+                ? EnvironmentBackgroundMode::SolidColor
+                : previous.mode;
+        settings_.environment_rotation_degrees = previous.rotation_degrees;
+        setEnvironmentMapPathLocked(previous.map_path);
+        return true;
+    }
+
+    void RenderingManager::syncTrainingPanorama(const std::optional<TrainingPanorama>& panorama) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            if (panorama) {
+                const auto map_path = core::path_to_utf8(panorama->path);
+                const auto shows_panorama = [&] {
+                    return settings_.environment_mode == EnvironmentBackgroundMode::Equirectangular &&
+                           settings_.environment_map_path == map_path;
+                };
+                if (training_panorama_path_ != map_path) {
+                    training_panorama_path_ = map_path;
+                    if (!std::exchange(training_panorama_shown_, true)) {
+                        before_training_panorama_ = {.mode = settings_.environment_mode,
+                                                     .map_path = settings_.environment_map_path,
+                                                     .rotation_degrees = settings_.environment_rotation_degrees};
+                        // A reopened project already shows it; there is no earlier environment to return to.
+                        if (shows_panorama())
+                            before_training_panorama_ = {.map_path = std::string(kDefaultEnvironmentMapPath)};
+                    }
+                }
+                if (training_panorama_shown_ &&
+                    (!shows_panorama() || settings_.environment_rotation_degrees != panorama->rotation_degrees)) {
+                    settings_.environment_mode = EnvironmentBackgroundMode::Equirectangular;
+                    settings_.environment_rotation_degrees = panorama->rotation_degrees;
+                    setEnvironmentMapPathLocked(map_path);
+                    changed = true;
+                }
+            } else {
+                changed = releaseTrainingPanoramaLocked();
+            }
+        }
+        if (changed) {
+            markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        }
+    }
+
     bool RenderingManager::isEnvironmentModeExplicit() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         return project_environment_mode_explicit_;
@@ -1109,15 +1179,12 @@ namespace lfs::vis {
 
             const auto previous_backend = settings_.raster_backend;
             const bool previous_gut = settings_.gut;
-            if (settings_.environment_map_path != sanitized_settings.environment_map_path) {
-                environment_map_path_ =
-                    std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
-            }
             // Edits can carry an older snapshot than the rendered frame. Keep
             // live wind displacement in scene units when changing the range.
             const glm::dvec2 wind_displacement =
                 glm::dvec2(settings_.haze_offset_x, settings_.haze_offset_z) *
                 static_cast<double>(settings_.haze_visibility);
+            setEnvironmentMapPathLocked(sanitized_settings.environment_map_path);
             settings_ = sanitized_settings;
             settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
             settings_.haze_strength = lens_value(settings_.haze_strength, 100.0f, 0.0f, 100.0f);

@@ -72,6 +72,7 @@ NUMBER_PROPS = (
     "mask_opacity_penalty_weight",
     "mask_opacity_penalty_power",
     "mask_threshold",
+    "bg_equirect_rotation",
     "depth_loss_weight",
     "normal_loss_weight",
     "normal_consistency_weight",
@@ -116,6 +117,7 @@ BOOL_PROPS = (
     "undistort",
     "mip_filter",
     "export_sky_shell",
+    "bg_equirect_auto_rotation",
     "ppisp",
     "ppisp_exposure_from_exif",
     "ppisp_use_controller",
@@ -239,6 +241,16 @@ BASIC_RUNS = (
         "bg_skysphere_shell",
         "export_sky_shell",
         visibility_condition_id="dep_bg_skysphere",
+    ),
+    _run(
+        "bg_equirect_auto",
+        "bg_equirect_auto_rotation",
+        visibility_condition_id="dep_bg_equirect",
+    ),
+    _run(
+        "bg_equirect_rotation",
+        "bg_equirect_rotation",
+        visibility_condition_id="dep_bg_equirect_manual",
     ),
 )
 
@@ -455,6 +467,7 @@ _ENUM_OPTION_TOOLTIP_KEYS = {
     ("bg_mode", 2): "training.tooltip.opt.bg_mode.image",
     ("bg_mode", 3): "training.tooltip.opt.bg_mode.random",
     ("bg_mode", 4): "training.tooltip.opt.bg_mode.skybox",
+    ("bg_mode", 5): "training.tooltip.opt.bg_mode.equirectangular",
 }
 
 _INT_INPUT_RE = re.compile(r"^\s*[+-]?\d[\d,]*\s*$")

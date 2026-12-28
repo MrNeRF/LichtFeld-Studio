@@ -3645,6 +3645,14 @@ namespace lfs::vis {
             }
         }
 
+        // Before the frame is planned, so a background edit redraws a viewport that is otherwise idle.
+        if (trainer_manager_ && trainer_manager_->hasTrainer()) {
+            std::optional<RenderingManager::TrainingPanorama> panorama;
+            if (auto view = trainer_manager_->equirectBackgroundView())
+                panorama = {.path = std::move(view->path), .rotation_degrees = view->rotation_degrees};
+            rendering_manager_->syncTrainingPanorama(panorama);
+        }
+
         // Update point cloud mode in input controller
         auto* rendering_manager = getRenderingManager();
         if (rendering_manager) {

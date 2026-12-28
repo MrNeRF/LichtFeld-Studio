@@ -317,6 +317,9 @@ namespace lfs::vis {
             const ParameterManager& parameter_manager) const;
         [[nodiscard]] lfs::core::param::TrainingParameters pendingTrainingParams(const lfs::core::param::TrainingParameters& previous_params) const;
         [[nodiscard]] std::string applyPendingParams();
+        // The equirectangular training background as currently configured: edits made before the run starts or
+        // while it is paused count at once, before the trainer picks them up. nullopt in other background modes.
+        [[nodiscard]] std::optional<lfs::training::Trainer::EquirectBackgroundView> equirectBackgroundView() const;
 
     private:
         [[nodiscard]] AutoScheduleResult executeAutoSchedule(

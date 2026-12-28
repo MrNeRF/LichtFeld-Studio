@@ -484,6 +484,16 @@ namespace lfs::vis {
         void restoreSettingsFromProject(const RenderSettings& settings,
                                         bool explicit_environment_mode = true);
         [[nodiscard]] bool isEnvironmentModeExplicit() const;
+        struct TrainingPanorama {
+            std::filesystem::path path;
+            float rotation_degrees = 0.0f;
+        };
+        // Shows the equirectangular training background in the viewport (nullopt: training uses none). A panorama
+        // that just became the training background always takes over the environment; a later user edit keeps
+        // priority until the training panorama changes. The environment it replaced returns when it goes away.
+        void syncTrainingPanorama(const std::optional<TrainingPanorama>& panorama);
+        // The map the viewport draws, kept in step with RenderSettings::environment_map_path.
+        [[nodiscard]] std::filesystem::path environmentMapPath() const;
         void updateSettings(const RenderSettings& settings);
         void setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
                               bool auto_enable_from_solid = false,
@@ -1598,6 +1608,16 @@ namespace lfs::vis {
         bool learned_skybox_visible_ = true;
         const void* learned_skybox_trainer_ = nullptr;
         const void* auto_enabled_skybox_trainer_ = nullptr;
+        struct EnvironmentChoice {
+            EnvironmentBackgroundMode mode = EnvironmentBackgroundMode::SolidColor;
+            std::string map_path;
+            float rotation_degrees = 0.0f;
+        };
+        std::string training_panorama_path_;         // Current equirectangular training background, or empty
+        bool training_panorama_shown_ = false;       // The environment is the training panorama, not a user edit
+        EnvironmentChoice before_training_panorama_; // Returns when the panorama goes away
+        void setEnvironmentMapPathLocked(const std::string& path);
+        [[nodiscard]] bool releaseTrainingPanoramaLocked();
         bool skybox_auto_enabled_on_open_ = false;
         bool project_environment_mode_explicit_ = false;
         SceneUpscalerSelection scene_upscaler_runtime_selection_{};

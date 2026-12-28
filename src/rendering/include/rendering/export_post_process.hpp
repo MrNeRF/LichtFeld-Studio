@@ -26,6 +26,7 @@ namespace lfs::rendering {
         lfs::core::Tensor pixels; // [height, width, 3] float32 CUDA
         int width = 0;
         int height = 0;
+        bool display_referred = false; // see EnvironmentImage::display_referred
     };
 
     // Single-entry cache keyed by resolved path (mirrors the CPU environment cache).

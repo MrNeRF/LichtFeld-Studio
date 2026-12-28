@@ -842,6 +842,7 @@
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Równoprostokątne",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Niestandardowy obraz tla dla treningu. Używaj, gdy scena ma byc optymalizowana wzgledem znanej background plate.",
       "bg_image_browse": "Przeglądaj obraz tła",
       "bg_image_clear": "Wyczyść wybrany obraz tła",
+      "bg_equirect_auto_rotation": "Wyznacza obrót panoramy na początku treningu, porównując zamaskowane piksele tła zdjęć z panoramą. Wymaga masek; wyłącz, aby ustawić obrót ręcznie.",
+      "bg_equirect_rotation": "Obrót panoramy wokół osi pionowej w stopniach. Taki sam jak obrót otoczenia w widoku, więc widok pokazuje panoramę tam, gdzie używa jej trening.",
       "eval_mask": "Wybiera piksele do ewaluacji: siatkę, prostopadłościan, crop box, folder masek, zakres głębi, punkty lub splat. Trening się nie zmienia.",
       "eval_mask_report": "Zestaw pikseli, którego wyniki trafiają do metrics.csv, logu i tego panelu. Każdy oceniany zestaw ma własny wpis w per_image_metrics.json.",
       "eval_mask_report_mask": "Ocenia też piksele wewnątrz maski ewaluacji, z tego samego renderu.",
@@ -904,7 +907,8 @@
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
           "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
-          "skybox": "Uczy gładkiej skysphere na podstawie kierunku promieni za sceną. Użyj przy ujęciach plenerowych, aby niebo i dalekie tło były modelowane przez skysphere zamiast unoszących się splatów."
+          "skybox": "Uczy gładkiej skysphere na podstawie kierunku promieni za sceną. Użyj przy ujęciach plenerowych, aby niebo i dalekie tło były modelowane przez skysphere zamiast unoszących się splatów.",
+          "equirectangular": "Używa wybranego obrazu jako panoramy 2:1 za sceną, próbkowanej wzdłuż promienia kamery każdego piksela. Używaj, gdy prawdziwe otoczenie jest znane, np. skybox sceny syntetycznej, aby splaty nie musiały modelować tego, co widać przez okna."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",
@@ -2277,6 +2281,8 @@
     "bg_image": "Obraz:",
     "bg_image_browse": "Przeglądaj...",
     "bg_image_clear": "Wyczyść",
+    "bg_equirect_auto_rotation": "Automatyczny obrót:",
+    "bg_equirect_rotation": "Obrót:",
     "ppisp": "PPISP:",
     "pose_opt": "Korekta pozycji kamer:",
     "calibration_correction": "Korekta kalibracji:",

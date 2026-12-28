@@ -10,6 +10,7 @@
 #include "core/path_utils.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "internal/resource_paths.hpp"
+#include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_barrier2.hpp"
@@ -58,7 +59,7 @@ namespace lfs::vis {
             float cam_to_world[16];
             float intrinsics[4];
             float viewport_exposure[4]; // size.xy, exposure, rotation_radians
-            float flags[4];             // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
+            float flags[4];             // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view, w = see draw
             float rect_origin_size[4];  // framebuffer rect offset.xy, extent.xy (top-origin)
         };
         static_assert(sizeof(EnvPush) == 128);
@@ -132,6 +133,7 @@ namespace lfs::vis {
         std::uint64_t uploaded_skybox_tex_revision = 0;
         std::uint64_t uploaded_skybox_tex_hash = 0;
         bool skybox_tex_ready = false;
+        bool loaded_display_referred = false;
 
         ~Impl() { destroy(); }
 
@@ -1080,6 +1082,7 @@ namespace lfs::vis {
             }
             loaded_path = path;
             loaded_from_skybox = false;
+            loaded_display_referred = lfs::rendering::isDisplayReferredEnvironmentPath(resolved);
             return true;
         }
 
@@ -1286,10 +1289,14 @@ namespace lfs::vis {
             push.flags[0] = params.equirectangular_view ? 1.0f : 0.0f;
             push.flags[1] = is_skybox ? 1.0f : 0.0f;
             push.flags[2] = params.orthographic ? 1.0f : 0.0f;
-            push.flags[3] = (is_skybox && skybox_tex_ready && descriptor.bound_view == image_view &&
-                             image_view != VK_NULL_HANDLE)
-                                ? 1.0f
-                                : 0.0f;
+            // w: skysphere = its texture is bound; environment map = 8-bit map shown as stored
+            if (is_skybox) {
+                push.flags[3] = (skybox_tex_ready && descriptor.bound_view == image_view && image_view != VK_NULL_HANDLE)
+                                    ? 1.0f
+                                    : 0.0f;
+            } else {
+                push.flags[3] = loaded_display_referred ? 1.0f : 0.0f;
+            }
             push.rect_origin_size[0] = vp.x;
             push.rect_origin_size[1] = vp.y;
             push.rect_origin_size[2] = vp.width;

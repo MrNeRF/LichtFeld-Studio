@@ -842,6 +842,7 @@
     "options.bg.image": "Afbeelding",
     "options.bg.random": "Willekeurig",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Equirectangulair",
     "button.clear": "Wissen",
     "button.switch_edit_mode": "Bewerkingsmodus",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Een aangepaste achtergrondafbeelding voor training. Gebruik wanneer de scene moet worden geoptimaliseerd tegen een bekende background plate.",
       "bg_image_browse": "Bladeren naar een achtergrondafbeelding",
       "bg_image_clear": "Geselecteerde achtergrondafbeelding wissen",
+      "bg_equirect_auto_rotation": "Bepaalt de rotatie van het panorama bij de start van de training door de weggemaskeerde achtergrondpixels van de foto's met het panorama te vergelijken. Vereist maskers; zet uit om de rotatie met de hand in te stellen.",
+      "bg_equirect_rotation": "Rotatie van het panorama rond de verticale as, in graden. Gelijk aan de omgevingsrotatie van de viewport, zodat de viewport het panorama toont waar de training het gebruikt.",
       "eval_mask": "Kiest de pixels die worden geëvalueerd: een mesh, een box, de crop box, een maskermap, een dieptebereik, punten of een splat. De training verandert niet.",
       "eval_mask_report": "Pixelset waarvan de scores in metrics.csv, het log en dit paneel staan. Elke geëvalueerde set krijgt een eigen item in per_image_metrics.json.",
       "eval_mask_report_mask": "Evalueert ook de pixels binnen het evaluatiemasker, uit dezelfde render.",
@@ -904,7 +907,8 @@
           "modulation": "Varieert een solide RGB-achtergrond met sinusvormige kleuren. Gebruik wanneer lege/transparante gebieden niet op een vaste kleur mogen vastlopen, maar volledige ruis te agressief is.",
           "image": "Gebruikt de geselecteerde achtergrondafbeelding. Het beste wanneer training moet aansluiten op een bekende background plate.",
           "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten.",
-          "skybox": "Leert een vloeiende skysphere uit de straalrichting achter de scène. Gebruik dit bij buitenopnamen zodat lucht en verre achtergrond door de skysphere worden gemodelleerd in plaats van door zwevende splats."
+          "skybox": "Leert een vloeiende skysphere uit de straalrichting achter de scène. Gebruik dit bij buitenopnamen zodat lucht en verre achtergrond door de skysphere worden gemodelleerd in plaats van door zwevende splats.",
+          "equirectangular": "Gebruikt de gekozen afbeelding als 2:1-panorama achter de scène, bemonsterd langs de camerastraal van elke pixel. Gebruik wanneer de echte omgeving bekend is, bijvoorbeeld de skybox van een synthetische scène, zodat splats niet hoeven te modelleren wat door ramen zichtbaar is."
         },
         "resize_factor": {
           "1": "Trainen op originele afbeeldingsresolutie",
@@ -2277,6 +2281,8 @@
     "bg_image": "Afbeelding:",
     "bg_image_browse": "Bladeren...",
     "bg_image_clear": "Wissen",
+    "bg_equirect_auto_rotation": "Automatische rotatie:",
+    "bg_equirect_rotation": "Rotatie:",
     "ppisp": "PPISP:",
     "pose_opt": "Poseverfijning:",
     "calibration_correction": "Kalibratiecorrectie:",

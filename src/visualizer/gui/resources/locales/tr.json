@@ -851,6 +851,7 @@
     "options.bg.image": "Görüntü",
     "options.bg.random": "Rastgele",
     "options.bg.skybox": "Gökyüzü küresi",
+    "options.bg.equirectangular": "Eşdikdörtgen",
     "button.clear": "Temizle",
     "button.switch_edit_mode": "Düzenleme modu",
     "tooltip": {
@@ -864,6 +865,8 @@
       "bg_image_path": "Eğitim için özel arka plan görüntüsü. Sahnenin bilinen bir arka plan görüntüsüne göre optimize edilmesi gerektiğinde kullanın.",
       "bg_image_browse": "Arka plan görüntüsü için göz at",
       "bg_image_clear": "Seçili arka plan görüntüsünü temizle",
+      "bg_equirect_auto_rotation": "Eğitim başlarken, fotoğraflarda maskelenen arka plan piksellerini panoramayla eşleştirerek panoramanın dönüşünü bulur. Maske gerektirir; dönüşü elle ayarlamak için kapatın.",
+      "bg_equirect_rotation": "Panoramanın dikey eksen etrafındaki dönüşü, derece cinsinden. Görünüm penceresinin ortam dönüşüyle aynıdır; böylece görünüm penceresi panoramayı eğitimin kullandığı yerde gösterir.",
       "eval_mask": "Değerlendirilecek pikselleri seçer: bir mesh, bir kutu, kırpma kutusu, maske klasörü, derinlik aralığı, noktalar veya bir splat. Eğitimi etkilemez.",
       "eval_mask_report": "Puanları metrics.csv dosyasına, günlüğe ve bu panele yazılan piksel kümesi. Puanlanan her küme, per_image_metrics.json dosyasında kendi girdisini alır.",
       "eval_mask_report_mask": "Aynı render üzerinden, değerlendirme maskesinin içindeki pikselleri de puanlar.",
@@ -913,7 +916,8 @@
           "modulation": "Düz bir RGB arka planı, sinüzoidal renklerle eğitim adımları boyunca değiştirir. Boş veya saydam bölgelerin tek bir sabit renge yerleşmesini istemediğiniz, ancak tam gürültünün fazla agresif kalacağı durumlarda kullanın.",
           "image": "Seçilen arka plan görüntüsünü kullanır. Eğitimin bilinen bir arka plan görüntüsüyle eşleşmesi gerektiğinde en iyi seçenektir.",
           "random": "Her adımda piksel başına RGB gürültüsünden oluşan bir arka plan üretir. Saydam bölgelerin herhangi bir sabit arka plana uyum sağlamasını kesin olarak önlemek istediğinizde kullanın.",
-          "skybox": "Sahnenin arkasında, ışın yönüne bağlı yumuşak bir gökyüzü küresi öğrenir. Dış mekân yakalamalarında kullanın; böylece gökyüzü ve uzak arka plan, havada asılı splat'lar yerine gökyüzü küresiyle modellenir."
+          "skybox": "Sahnenin arkasında, ışın yönüne bağlı yumuşak bir gökyüzü küresi öğrenir. Dış mekân yakalamalarında kullanın; böylece gökyüzü ve uzak arka plan, havada asılı splat'lar yerine gökyüzü küresiyle modellenir.",
+          "equirectangular": "Seçilen görüntüyü sahnenin arkasında 2:1 panorama olarak kullanır ve her pikselin kamera ışını boyunca örnekler. Gerçek ortam bilindiğinde, örneğin sentetik bir sahnenin gökyüzü kutusunda kullanın; böylece splat'lar pencerelerden görünenleri modellemek zorunda kalmaz."
         },
         "resize_factor": {
           "1": "Orijinal görüntü çözünürlüğünde eğit",
@@ -2288,6 +2292,8 @@
     "bg_image": "Görüntü:",
     "bg_image_browse": "Göz at...",
     "bg_image_clear": "Temizle",
+    "bg_equirect_auto_rotation": "Otomatik Döndürme:",
+    "bg_equirect_rotation": "Döndürme:",
     "ppisp": "PPISP:",
     "pose_opt": "Poz iyileştirme:",
     "calibration_correction": "Kalibrasyon düzeltmesi:",

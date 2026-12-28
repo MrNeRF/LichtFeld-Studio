@@ -855,6 +855,7 @@
     "options.bg.image": "Immagine",
     "options.bg.random": "Casuale",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Equirettangolare",
     "button.clear": "Cancella",
     "button.switch_edit_mode": "Modalità Modifica",
     "tooltip": {
@@ -868,6 +869,8 @@
       "bg_image_path": "Un'immagine di sfondo personalizzata per il training. Usala quando la scena deve essere ottimizzata rispetto a una background plate nota.",
       "bg_image_browse": "Sfoglia per un'immagine di sfondo",
       "bg_image_clear": "Rimuovi l'immagine di sfondo selezionata",
+      "bg_equirect_auto_rotation": "Trova la rotazione del panorama all'avvio dell'addestramento confrontando i pixel di sfondo mascherati delle foto con il panorama. Richiede maschere; disattiva per impostare la rotazione a mano.",
+      "bg_equirect_rotation": "Rotazione del panorama attorno all'asse verticale, in gradi. Uguale alla rotazione dell'ambiente nel viewport, così il viewport mostra il panorama dove lo usa l'addestramento.",
       "eval_mask": "Seleziona i pixel da valutare: una mesh, un box, il crop box, una cartella di maschere, un intervallo di profondità, punti o uno splat. L'addestramento non cambia.",
       "eval_mask_report": "Insieme di pixel i cui punteggi vanno in metrics.csv, nel log e in questo pannello. Ogni insieme valutato ha una propria voce in per_image_metrics.json.",
       "eval_mask_report_mask": "Valuta anche i pixel dentro la maschera di valutazione, dallo stesso rendering.",
@@ -917,7 +920,8 @@
           "modulation": "Varia uno sfondo RGB solido con colori sinusoidali durante i passi. Usalo per evitare che aree vuote/trasparenti si fissino su un colore, senza rumore completo.",
           "image": "Usa l immagine di sfondo selezionata. Ideale quando il training deve corrispondere a una background plate nota.",
           "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso.",
-          "skybox": "Apprende una skysphere uniforme dalla direzione del raggio dietro la scena. Usala per riprese all'aperto, così cielo e sfondo lontano sono modellati dalla skysphere invece che da splat fluttuanti."
+          "skybox": "Apprende una skysphere uniforme dalla direzione del raggio dietro la scena. Usala per riprese all'aperto, così cielo e sfondo lontano sono modellati dalla skysphere invece che da splat fluttuanti.",
+          "equirectangular": "Usa l'immagine selezionata come panorama 2:1 dietro la scena, campionato lungo il raggio della camera di ogni pixel. Usalo quando l'ambiente reale è noto, per esempio lo skybox di una scena sintetica, così gli splat non devono modellare ciò che si vede dalle finestre."
         },
         "resize_factor": {
           "1": "Allena alla risoluzione originale dell'immagine",
@@ -2290,6 +2294,8 @@
     "bg_image": "Immagine:",
     "bg_image_browse": "Sfoglia...",
     "bg_image_clear": "Cancella",
+    "bg_equirect_auto_rotation": "Rotazione automatica:",
+    "bg_equirect_rotation": "Rotazione:",
     "ppisp": "PPISP:",
     "pose_opt": "Affinamento pose:",
     "calibration_correction": "Correzione calibrazione:",

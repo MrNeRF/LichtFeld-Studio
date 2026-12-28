@@ -4,6 +4,8 @@
     0.0,
     0.0
   ],
+  "bg_equirect_auto_rotation": true,
+  "bg_equirect_rotation": 0.0,
   "bg_mode": "solid_color",
   "bg_modulation": false,
   "bilateral_grid_W": 8,

@@ -95,6 +95,16 @@ namespace lfs::rendering::envmath {
         return {clampf(color.x, 0.0f, 1.0f), clampf(color.y, 0.0f, 1.0f), clampf(color.z, 0.0f, 1.0f)};
     }
 
+    // Display-referred maps (8-bit PNG/JPG) are shown as stored, scaled by exposure; radiance maps are tonemapped.
+    LFS_ENV_HD Vec3 shadeEnvironmentSample(const Vec3& value, const float exposure_factor,
+                                           const bool display_referred) {
+        if (display_referred) {
+            return {clampf(value.x * exposure_factor, 0.0f, 1.0f), clampf(value.y * exposure_factor, 0.0f, 1.0f),
+                    clampf(value.z * exposure_factor, 0.0f, 1.0f)};
+        }
+        return shadeEnvironmentRadiance(value, exposure_factor);
+    }
+
     // View ray for a pixel in full-image coordinates. rotation_col_major is the
     // camera rotation laid out like glm::mat3 memory (&m[0][0]); focal/center are
     // full-frame top-origin pixel intrinsics resolved by the caller.

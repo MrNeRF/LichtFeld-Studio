@@ -45,6 +45,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/calibration_correction.cu
     kernels/multiview.cu
     kernels/background_sh.cu
+    kernels/background_equirect.cu
     kernels/camera_ray_cache.cu
     kernels/camera_pose.cu
 )
@@ -124,6 +125,7 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
+    components/equirect_yaw.cpp
     components/camera_pose_refinement.cpp
     components/capture_sessions.cpp
     components/ppisp_controller.cu

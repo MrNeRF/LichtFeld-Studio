@@ -3503,7 +3503,7 @@ namespace lfs::python {
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
-            "Open a file dialog to select an environment map (.hdr, .exr). Returns empty string if cancelled.");
+            "Open a file dialog to select an environment map (.hdr, .exr, .png, .jpg). Returns empty string if cancelled.");
 
         m.def(
             "open_folder_dialog",
