@@ -125,6 +125,7 @@ set(LFS_PYTHON_UTILS_SOURCES
     python_buffer_analysis.cpp
     package_manager.cpp
     plugin_runner.cpp
+    portal_runner.cpp
     subprocess.cpp
     uv_runner.cpp
 )
@@ -235,6 +236,7 @@ nanobind_add_module(
     lfs/py_prop_registry.cpp
     lfs/py_signals.cpp
     lfs/py_store.cpp
+    lfs/py_telemetry.cpp
     lfs/py_rml.cpp
     lfs/rml_python_panel_adapter.cpp
     lfs/py_rml_im_mode_layout.cpp

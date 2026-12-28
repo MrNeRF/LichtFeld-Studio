@@ -11,6 +11,7 @@ add_subdirectory(rasterization/gsplat)
 # LibTorch-free CUDA kernels
 set(LFS_TRAINING_KERNEL_SOURCES
     components/temporal_motion_cuda.cu
+    strategies/telemetry.cu
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
     kernels/coarse_downsample.cu
@@ -161,6 +162,8 @@ set(TRAINING_NEW_SOURCES
         normal_auto_generate.cpp
         vram_ledger.cpp
         perf_bench.cpp
+        telemetry_sink.cpp
+        trainer_telemetry.cpp
     session_colors.cpp
     training_setup.cpp
 )
@@ -198,6 +201,7 @@ target_link_libraries(lfs_training
         fastlfs_backend         # LibTorch-free FastGS rasterization and optimizer kernels
         gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
     PRIVATE
+        OpenSSL::Crypto
         lfs_video               # Input LUT of the dataset images
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
         lfs_preprocessing       # DA3 depth and normal auto-generate

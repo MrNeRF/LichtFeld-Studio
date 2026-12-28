@@ -27,6 +27,7 @@
 #include "preprocessing/preprocess.hpp"
 #include "preprocessing/video_mask_command.hpp"
 #include "python/plugin_runner.hpp"
+#include "python/portal_runner.hpp"
 #include "python/runner.hpp"
 
 #include <cstdio>
@@ -128,6 +129,12 @@ namespace {
                 return lfs::app::run_compare(mode.params);
             } else if constexpr (std::is_same_v<T, lfs::core::args::PluginMode>) {
                 return lfs::python::run_plugin_command(mode);
+            } else if constexpr (std::is_same_v<T, lfs::core::args::PortalMode>) {
+                const int code = lfs::python::run_portal_command(mode);
+                lfs::python::finalize();
+                if (code == 0)
+                    lfs::core::mark_clean_exit();
+                return code;
             } else if constexpr (std::is_same_v<T, lfs::core::args::LichtMode>) {
                 return lfs::app::run_licht_command(mode);
             } else if constexpr (std::is_same_v<T, lfs::core::args::BatchTrainingMode>) {

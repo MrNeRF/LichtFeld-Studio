@@ -650,6 +650,7 @@ namespace lfs::training {
             const int n_relocated = relocate_gs();
             if (n_relocated > 0) {
                 LOG_DEBUG("MCMC: Relocated {} dead Gaussians at iteration {}", n_relocated, iter);
+                _refinement_stats.relocated += static_cast<size_t>(n_relocated);
             }
 
             const int n_added = add_new_gs();
@@ -657,6 +658,7 @@ namespace lfs::training {
                 LOG_DEBUG("MCMC: Added {} new Gaussians at iteration {} (total: {})",
                           n_added, iter, _splat_data->size());
                 LFS_COUNTER_ADD("strategy.mcmc.added", n_added);
+                _refinement_stats.added += static_cast<size_t>(n_added);
             }
             // Release idle pool memory to avoid bloat (important after add_new_gs)
             lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());

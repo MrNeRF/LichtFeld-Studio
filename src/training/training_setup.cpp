@@ -2356,6 +2356,7 @@ namespace lfs::training {
         }
 
         auto trainer = std::make_unique<Trainer>(scene);
+        trainer->set_telemetry_origin_project_uuid(document.project_uuid());
         auto source_nodes = document.scene_graph().nodes();
         if (!source_nodes) {
             return std::unexpected(std::format(

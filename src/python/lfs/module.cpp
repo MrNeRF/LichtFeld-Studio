@@ -50,6 +50,7 @@
 #include "py_splat_data.hpp"
 #include "py_splat_simplify.hpp"
 #include "py_store.hpp"
+#include "py_telemetry.hpp"
 #include "py_tensor.hpp"
 #include "py_ui.hpp"
 #include "py_uilist.hpp"
@@ -4666,6 +4667,7 @@ Example:
         nb::arg("path"), "Read training parameters from a checkpoint (None if failed)");
 
     lfs::python::register_apriltag(m);
+    lfs::python::register_telemetry(m);
 
     lfs::python::set_invalidate_poll_cache_callback([](uint8_t dependency) {
         const auto dep = static_cast<lfs::vis::op::PollDependency>(dependency);
@@ -4695,6 +4697,8 @@ Example:
         "on_frame", "stop_animation", "on_scene_time", "clear_scene_time",
         // Utilities
         "run", "list_scene", "mat4", "colormap", "help",
+        // Training telemetry
+        "log_scalar", "log_event", "log_image", "log_hparams", "get_telemetry_state",
         // Submodules
         "scene", "io", "packages", "mcp", "shaders");
 }

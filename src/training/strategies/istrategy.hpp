@@ -156,6 +156,16 @@ namespace lfs::training {
         // Fast schedule, default no-op for strategies that do not implement it.
         // Caps growth capacity to cap_fraction * max_cap and pauses blob seeding while coarse (< 1.0).
         virtual void set_coarse_resolution_cap(float /*cap_fraction*/) {}
+
+        struct RefinementStats {
+            std::size_t added = 0;
+            std::size_t pruned = 0;
+            std::size_t relocated = 0;
+        };
+        RefinementStats consume_refinement_stats() { return std::exchange(_refinement_stats, {}); }
+
+    protected:
+        RefinementStats _refinement_stats;
     };
 
     class TemporalMotionState;

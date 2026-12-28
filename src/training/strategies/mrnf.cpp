@@ -1261,6 +1261,7 @@ namespace lfs::training {
                 fold_step_stats_dense(iter);
             }
             const size_t pruned_at_stop = prune_at_step(iter, /*flush_peaks=*/true);
+            _refinement_stats.pruned += pruned_at_stop;
             // Perform one final validated replacement-only refill before discarding
             // peak and coverage evidence so reclaimed or preexisting free slots are
             // refilled into high-need visible surfaces instead of staying empty in polish.
@@ -1278,8 +1279,9 @@ namespace lfs::training {
                 } else {
                     average_refine_error_over_views();
                 }
-                (void)grow_and_split(iter, static_cast<int>(pruned_at_stop), compute_refine_candidates(),
-                                     /*exchange_quota=*/0, /*replace_only=*/true);
+                auto stop_growth = grow_and_split(iter, static_cast<int>(pruned_at_stop), compute_refine_candidates(),
+                                                  /*exchange_quota=*/0, /*replace_only=*/true);
+                _refinement_stats.added += static_cast<size_t>(std::max(0, stop_growth.replacement_count + stop_growth.growth_count));
                 enforce_max_cap();
                 ensure_mean_step_far_mask();
                 sync_ray_depth();
@@ -1319,7 +1321,7 @@ namespace lfs::training {
             if (_params->stop_refine > 0 &&
                 iter == static_cast<int>(_params->iterations) &&
                 iter > static_cast<int>(_params->stop_refine)) {
-                prune_at_step(iter, /*flush_peaks=*/false);
+                _refinement_stats.pruned += prune_at_step(iter, /*flush_peaks=*/false);
             }
             // Still honor a late degree schedule after topology freeze (no-op
             // once at max). Metadata-only on q16.
@@ -1540,6 +1542,7 @@ namespace lfs::training {
 
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, static_cast<size_t>(pruned_count)));
+            _refinement_stats.pruned += static_cast<size_t>(pruned_count);
 
             // The active count costs a device sync: read it only when the line is emitted.
             if (lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug)) {
@@ -1582,13 +1585,17 @@ namespace lfs::training {
             iter, pruned_count, compute_refine_candidates(),
             exchanging && exchange_ready ? quota : 0);
         const size_t victims_deleted = growth.exchange_victims;
+        _refinement_stats.pruned += victims_deleted;
+        _refinement_stats.added += static_cast<size_t>(std::max(0, growth.replacement_count + growth.growth_count));
         bool blob_seeds_appended = false;
         if (iter >= static_cast<int>(_params->grow_until_iter)) {
             cancel_blob_seeding();
         } else if (_blob_seeds.valid()) {
             if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
-                blob_seeds_appended = (append_blob_seeds(_blob_seeds.get()) > 0);
+                const size_t blob_added = append_blob_seeds(_blob_seeds.get());
+                _refinement_stats.added += blob_added;
+                blob_seeds_appended = (blob_added > 0);
             }
         } else if (_blob_seeder && _coarse_resolution_cap >= 1.0f &&
                    (_blob_seeder->budget_exhausted() || blob_views_complete())) {

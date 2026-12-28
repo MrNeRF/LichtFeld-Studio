@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "trainer.hpp"
+#include "trainer_telemetry.hpp"
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
@@ -1830,6 +1831,7 @@ namespace lfs::training {
         }
         callback_busy_ = false;
 
+        reset_telemetry();
         // Reset all components
         progress_.reset();
         bilateral_grid_.reset();
@@ -3572,6 +3574,8 @@ namespace lfs::training {
         if (res.applied) {
             last_morton_size_ = n;
             last_morton_iter_ = iter;
+            if (telemetry_ && telemetry_->recording())
+                ++telemetry_->reorders;
             if (skybox_)
                 skybox_->sky_votes().views = 0;
             if (lidar_prior_projector_) {
@@ -4693,7 +4697,7 @@ namespace lfs::training {
         }
         for (size_t i = 0; i < loss_slots_.size(); ++i) {
             loss_slots_[i].pinned = static_cast<float*>(
-                lfs::core::PinnedMemoryAllocator::instance().allocate(2 * sizeof(float)));
+                lfs::core::PinnedMemoryAllocator::instance().allocate(loss_count * sizeof(float)));
             LFS_ASSERT_MSG(
                 loss_slots_[i].pinned != nullptr,
                 std::format("Trainer loss slot {} pinned allocation failed", i));
@@ -4743,7 +4747,7 @@ namespace lfs::training {
     }
 
     void Trainer::submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
-                                     const lfs::core::Tensor& region_weight) {
+                                     const lfs::core::Tensor& region_weight, bool controller) {
         LossReadbackSlot& slot = loss_slots_[loss_slot_head_];
         if (!slot.pinned || !slot.done) {
             return;
@@ -4757,16 +4761,19 @@ namespace lfs::training {
                                   "loss readback: drain ring slot");
             slot.in_flight = false;
         }
-        // The slot is not in flight, so the host may write it before queuing the copies.
-        slot.pinned[1] = 1.0f;
-        if (cudaMemcpyAsync(slot.pinned, total_loss.ptr<float>(), sizeof(float),
-                            cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
-            return;
-        }
-        if (region_weight.is_valid() &&
-            cudaMemcpyAsync(slot.pinned + 1, region_weight.ptr<float>(), sizeof(float),
-                            cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
-            return;
+        if (!telemetry_ || !telemetry_->submit(slot, iter, total_loss, region_weight, controller,
+                                                telemetry_->recording() ? reported_gaussian_count(strategy_->get_model()) : 0)) {
+            // The slot is not in flight, so the host may write it before queuing the copies.
+            slot.pinned[1] = 1.0f;
+            if (cudaMemcpyAsync(slot.pinned, total_loss.ptr<float>(), sizeof(float),
+                                cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
+                return;
+            }
+            if (region_weight.is_valid() &&
+                cudaMemcpyAsync(slot.pinned + 1, region_weight.ptr<float>(), sizeof(float),
+                                cudaMemcpyDeviceToHost, training_stream_) != cudaSuccess) {
+                return;
+            }
         }
         if (cudaEventRecord(slot.done, training_stream_) == cudaSuccess) {
             slot.iter = iter;
@@ -4797,10 +4804,14 @@ namespace lfs::training {
                 continue;
             const float loss_value = slot.pinned[0];
             if (std::isnan(loss_value) || std::isinf(loss_value)) {
+                if (telemetry_ && telemetry_->recording())
+                    telemetry_->sink->record_event(slot.iter, "nan_detected", "Non-finite loss", "error");
                 return std::unexpected(std::format("NaN/Inf loss at iteration {}", slot.iter));
             }
 
             current_loss_ = loss_value;
+            if (telemetry_)
+                telemetry_->harvest(slot);
             if (progress_) {
                 const bool slot_controller_phase =
                     in_controller_phase &&
@@ -5484,6 +5495,10 @@ namespace lfs::training {
     }
 
     std::vector<CaptureSession> Trainer::capture_sessions() const {
+        return capture_sessions_for_report(-1);
+    }
+
+    std::vector<CaptureSession> Trainer::capture_sessions_for_report(int iteration) const {
         const auto heatmap = getCameraLossHeatmap();
         const auto losses = heatmap ? heatmap->read_losses() : std::vector<kernels::CameraLossRecord>{};
         std::vector<SessionImage> images;
@@ -5506,13 +5521,19 @@ namespace lfs::training {
         add(train_dataset_, true);
         if (params_.optimization.holds_out_eval_images())
             add(val_dataset_, false);
-        return rank_capture_sessions(images);
+        auto sessions = rank_capture_sessions(images);
+        if (iteration >= 0 && telemetry_ && telemetry_->recording())
+            telemetry_->cameras(iteration, heatmap.get(), losses, sessions);
+        return sessions;
     }
 
     lfs::Status Trainer::write_capture_sessions_report() const {
+        if (params_.dataset.output_path.empty() && !(telemetry_ && telemetry_->recording()))
+            return {};
+        auto sessions = capture_sessions_for_report(current_iteration_.load());
         if (params_.dataset.output_path.empty())
             return {};
-        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
+        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", sessions);
     }
 
     void Trainer::publish_camera_loss_heatmap(CameraLossHeatmapState& heatmap, const int iter, const bool wait) {
@@ -5702,6 +5723,7 @@ namespace lfs::training {
         staged_initialization_ = false;
         activateInitializationGlobals();
         configureTrainingImageCache();
+        init_telemetry();
     }
 
     void Trainer::activateInitializationGlobals() {
@@ -6404,6 +6426,10 @@ namespace lfs::training {
             if (!defer_initial_publication)
                 publishInitialTrainingState();
 
+            auto rollback_telemetry = makeScopeGuard([this] { reset_telemetry(); });
+            if (!defer_initial_publication)
+                init_telemetry();
+
             // Execute configured Python scripts to register iteration callbacks
             if (!python_scripts_.empty()) {
                 auto py_result = lfs::python::run_scripts(python_scripts_);
@@ -6452,6 +6478,7 @@ namespace lfs::training {
                 }
             }
             initialized_ = true;
+            rollback_telemetry.release();
 
             return {};
         } catch (const std::exception& e) {
@@ -6886,6 +6913,7 @@ namespace lfs::training {
 
         LFS_CUDA_LOG_TEARDOWN(cudaDeviceSynchronize(), nullptr, "shutdown: device sync");
 
+        reset_telemetry();
         finish_project_writer();
         // Its hooks still queued, such as the end of the save just joined, would otherwise
         // run later with this trainer gone.
@@ -7287,9 +7315,9 @@ namespace lfs::training {
 
     TrainingProgress::Phase Trainer::get_progress_phase(
         const int iter,
-        const bool in_controller_phase) const {
+        const bool in_controller_phase, const core::param::OptimizationParameters* step) const {
 
-        if (popspa_controller_.is_initialized() && iter >= get_regular_iterations()) {
+        if (popspa_controller_.is_initialized() && iter >= (step ? int(step->iterations) : get_regular_iterations())) {
             switch (popspa_controller_.phase()) {
             case POPSpaPhase::FirstScore:
             case POPSpaPhase::SecondScore: return TrainingProgress::Phase::Score;
@@ -7302,8 +7330,9 @@ namespace lfs::training {
             return TrainingProgress::Phase::Controller;
         }
 
-        const bool in_sparsification = get_active_sparsify_steps() > 0 &&
-                                       iter > get_sparsity_boundary_iteration();
+        const bool in_sparsification = step
+                                           ? iter > int(step->iterations) && step->resolved_total_iterations() > int(step->iterations)
+                                           : get_active_sparsify_steps() > 0 && iter > get_sparsity_boundary_iteration();
         if (in_sparsification) {
             return TrainingProgress::Phase::Sparse;
         }
@@ -8534,6 +8563,8 @@ namespace lfs::training {
 
         std::optional<std::filesystem::path> headless_source_path;
         std::shared_ptr<lfs::io::project::ProjectReader> retained_source;
+        std::optional<TelemetryMetricsHistory> headless_metrics;
+        const auto headless_finish_reason = pending_snapshot_finish_reason_;
         {
             std::lock_guard lock(
                 project_snapshot_mutex_);
@@ -8541,6 +8572,8 @@ namespace lfs::training {
             project_step_regression_
                 .arm_after_snapshot(iteration);
             retained_source = retained_project_source_;
+            if (!chapters->document_context && telemetry_ && telemetry_->sink)
+                headless_metrics = telemetry_->sink->metrics_history(/*advance_wall_cursor=*/true);
         }
         // Before the writer starts, which queues the save's end once it is written.
         const auto save_ctx =
@@ -8570,6 +8603,8 @@ namespace lfs::training {
                      recovery_session_,
                  preview_png =
                      std::move(preview_png),
+                 headless_metrics = std::move(headless_metrics),
+                 headless_finish_reason,
                  pending = std::move(*pending)](
                     std::stop_token) mutable {
 #if defined(__linux__)
@@ -8959,6 +8994,39 @@ namespace lfs::training {
                                     if (auto s = document->edit_view().dom().set("render_settings.mip_filter", true); !s)
                                         return lfs::Status::failure(std::move(s).error().with_context(
                                             "stage default headless view mip_filter", LFS_SOURCE_SITE_CURRENT()));
+                                }
+                                if (headless_metrics) {
+                                    auto& m = document->edit_metrics();
+                                    std::int32_t last_loss_iter =
+                                        m.loss_history.empty() ? -1 : m.loss_history.back().iteration;
+                                    for (const auto& [step, val] : headless_metrics->loss_history) {
+                                        if (step > last_loss_iter) {
+                                            last_loss_iter = static_cast<std::int32_t>(step);
+                                            m.loss_history.push_back(lfs::io::project::MetricHistorySample{
+                                                .iteration = last_loss_iter, .value = val});
+                                        }
+                                    }
+                                    std::int32_t last_psnr_iter =
+                                        m.psnr_history.empty() ? -1 : m.psnr_history.back().iteration;
+                                    for (const auto& [step, val] : headless_metrics->psnr_history) {
+                                        if (step > last_psnr_iter) {
+                                            last_psnr_iter = static_cast<std::int32_t>(step);
+                                            m.psnr_history.push_back(lfs::io::project::MetricHistorySample{
+                                                .iteration = last_psnr_iter, .value = val});
+                                        }
+                                    }
+                                    if (headless_metrics->has_last_eval &&
+                                        (!m.last_evaluation ||
+                                         headless_metrics->last_eval_iter >= m.last_evaluation->iteration)) {
+                                        m.last_evaluation = lfs::io::project::LastEvaluationMetrics{
+                                            .iteration = static_cast<std::int32_t>(headless_metrics->last_eval_iter),
+                                            .psnr = headless_metrics->last_eval_psnr,
+                                            .ssim = headless_metrics->last_eval_ssim,
+                                        };
+                                    }
+                                    m.accumulated_training_seconds += headless_metrics->wall_seconds;
+                                    if (headless_finish_reason != lfs::io::project::TrainingFinishReason::None)
+                                        m.finish_reason = headless_finish_reason;
                                 }
                             }
                             if (previous) {
@@ -9474,6 +9542,8 @@ namespace lfs::training {
             !std::isfinite(elapsed_ms)) {
             return;
         }
+        if (telemetry_ && telemetry_->recording())
+            telemetry_->timing(elapsed_ms);
         std::lock_guard lock(
             project_snapshot_mutex_);
         project_step_regression_.observe(
@@ -11159,6 +11229,7 @@ namespace lfs::training {
                     record_pipeline_vram_breakdown(getActiveImageLoader());
                 }
                 auto& loss_tensor_gpu = loss_accumulator_;
+                auto* sample = telemetry_ && is_loss_readback_iteration(iter) ? telemetry_->begin_view(first_view) : nullptr;
                 lfs::core::Tensor image_loss_gpu;   // without priors and regularizers
                 lfs::core::Tensor mask_penalty_gpu; // the part of it that is no photometric loss
                 RenderOutput r_output;
@@ -12487,6 +12558,11 @@ namespace lfs::training {
                             }
                         }
 
+                        if (sample) {
+                            sample->term(LossTerm::Photometric, tile_loss);
+                            sample->term(LossTerm::Mask, tile_mask_regularization_loss);
+                            sample->accumulate(view_weight);
+                        }
                         loss_tensor_gpu = loss_tensor_gpu + tile_loss;
                         tiles_processed++;
                         nvtxRangePop(); // compute_photometric_loss
@@ -13928,6 +14004,8 @@ namespace lfs::training {
                                         }
 
                                         tile_loss = tile_loss + depth_loss_scalar_;
+                                        if (sample)
+                                            sample->term(LossTerm::Depth, depth_loss_scalar_);
                                         // Rendered against an external depth target, the loss changes along the
                                         // ray-depth coordinate: this step leaves the coordinate alone.
                                         if (depth_weight_now > 0.0f)
@@ -14253,6 +14331,8 @@ namespace lfs::training {
                                                 normal_wrap_x,
                                                 normal_confidence);
                                             tile_loss = tile_loss + normal_prior_depth_scalar_;
+                                            if (sample)
+                                                sample->term(LossTerm::PriorDepth, normal_prior_depth_scalar_);
                                             if (normal_prior_depth_weight_now > 0.0f)
                                                 strategy_->get_optimizer().skip_ray_depth_step();
                                         }
@@ -14260,6 +14340,8 @@ namespace lfs::training {
 
                                     tile_grad_normal = active_normal_loss_grad;
                                     tile_loss = tile_loss + normal_loss_scalar_;
+                                    if (sample)
+                                        sample->term(LossTerm::Normal, normal_loss_scalar_);
                                 } else {
                                     LOG_WARN("Skipping normal loss for '{}': rendered normal shape and target normal shape differ",
                                              cam->image_name());
@@ -14374,6 +14456,8 @@ namespace lfs::training {
                                     consistency_wrap_x);
 
                                 tile_loss = tile_loss + normal_consistency_scalar_;
+                                if (sample)
+                                    sample->term(LossTerm::Consistency, normal_consistency_scalar_);
                             }
                         }
 
@@ -14627,6 +14711,11 @@ namespace lfs::training {
                             record_vram_tensor("train.losses", "edge_map_buffer", edge_map_buffer_);
                         }
 
+                        if (sample) {
+                            sample->term(LossTerm::Photometric, image_loss_gpu);
+                            sample->term(LossTerm::Mask, tile_mask_regularization_loss);
+                            sample->accumulate(view_weight);
+                        }
                         loss_tensor_gpu = loss_tensor_gpu + tile_loss;
                         tiles_processed++;
                         nvtxRangePop();
@@ -15112,6 +15201,17 @@ namespace lfs::training {
                 if (tiles_processed > 0)
                     update_camera_loss_heatmap(*cam, iter, loss_tensor_gpu, image_loss_gpu, mask_penalty_gpu);
 
+                if (sample && !in_controller_phase && (temporal_fastgs || batch.completed + 1 == batch.size)) {
+                    sample->term(LossTerm::Variance, color_variance.loss);
+                    sample->term(LossTerm::Scale, fused_scale_reg_loss_gpu);
+                    sample->term(LossTerm::Erank, fused_erank_reg_loss_gpu);
+                    sample->term(LossTerm::Dc, fused_dc_reg_loss_gpu);
+                    sample->term(LossTerm::ShRest, fused_sh_rest_reg_loss_gpu);
+                    if (temporal_fastgs)
+                        sample->accumulate(1.f); // FastGS already applied the per-view weight.
+                    else if (step_params.opacity_reg > 0.f)
+                        sample->term(LossTerm::Opacity, fused_opacity_reg_loss_gpu);
+                }
                 if (temporal_fastgs) {
                     // FastGS has already weighted these losses and their gradients per view.
                     for (const auto* loss : {&color_variance.loss, &fused_scale_reg_loss_gpu,
@@ -15203,6 +15303,8 @@ namespace lfs::training {
                                     .error();
                             }
                             loss_tensor_gpu = loss_tensor_gpu + *scale_loss_result;
+                            if (sample)
+                                sample->term(LossTerm::Scale, *scale_loss_result);
                         }
                         nvtxRangePop();
                     }
@@ -15235,6 +15337,8 @@ namespace lfs::training {
                                     .error();
                             }
                             loss_tensor_gpu = loss_tensor_gpu + *opacity_loss_result;
+                            if (sample)
+                                sample->term(LossTerm::Opacity, *opacity_loss_result);
                         }
                         nvtxRangePop();
                     }
@@ -15259,7 +15363,10 @@ namespace lfs::training {
                             const int normalization = view_lens ? grid_tv_samples_ : 0;
                             const bool periodic = view_lens && view_lens->model_type == core::CameraModelType::EQUIRECTANGULAR;
                             if (is_loss_readback_iteration(iter)) {
-                                loss_tensor_gpu = loss_tensor_gpu + bilateral_grid_->tv_loss_gpu(cam->photograph_uid(), normalization, periodic) * tv_weight;
+                                const auto tv = bilateral_grid_->tv_loss_gpu(cam->photograph_uid(), normalization, periodic) * tv_weight;
+                                loss_tensor_gpu = loss_tensor_gpu + tv;
+                                if (sample)
+                                    sample->term(LossTerm::Bilateral, tv);
                             }
                             bilateral_grid_->step_image(cam->photograph_uid(), tv_weight, normalization, periodic);
                             ++mutation_epoch_;
@@ -15277,6 +15384,8 @@ namespace lfs::training {
                                 is_loss_readback_iteration(iter), ppisp_frame_uid(*cam));
                             ppisp_reg.is_valid()) {
                             loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
+                            if (sample)
+                                sample->term(LossTerm::Ppisp, ppisp_reg);
                         }
                         ppisp_->optimizer_step(/*zero_grad_after=*/true);
                         if (step_params.use_exposure_correction) {
@@ -15330,6 +15439,8 @@ namespace lfs::training {
                     lfs::core::Tensor region_weight;
                     if (reported_image_loss.is_valid()) {
                         total_loss = total_loss - reported_image_loss + region_image_loss;
+                        if (sample)
+                            sample->term(LossTerm::Photometric, region_image_loss - reported_image_loss);
                         region_weight = roi_report_loss_.mask_sum;
                     }
                     if (auto harvested = harvestLossReadbacks(false, in_controller_phase); !harvested) {
@@ -15343,8 +15454,12 @@ namespace lfs::training {
                                    })
                             .error();
                     }
-                    submitLossReadback(total_loss, iter, region_weight);
+                    if (sample)
+                        sample->term(LossTerm::Sparsity, sparsity_loss_gpu);
+                    submitLossReadback(total_loss, iter, region_weight, in_controller_phase);
                 }
+                if (telemetry_ && telemetry_->recording())
+                    telemetry_->milestones(iter, in_controller_phase, in_popspa);
 
                 if (update_gaussians_this_iter && !in_sparsification && !fastgs_strategy_hooks_at_start) {
                     strategy_->pre_step(iter, r_output);
@@ -15714,6 +15829,8 @@ namespace lfs::training {
                         if (PerfBenchCollector::enabled() && metrics.valid) {
                             PerfBenchCollector::instance().set_psnr(metrics.psnr);
                         }
+                        if (telemetry_)
+                            telemetry_->evaluate(metrics);
                         log_eval_appearance();
                         LOG_INFO("{}", metrics.to_string());
                         for (const auto& line : metrics.mask_set_summaries())
@@ -15811,9 +15928,13 @@ namespace lfs::training {
                                     if (!strategy.empty())
                                         stamp.strategy = std::string(strategy);
                                 }
-                                lfs::core::image_io::save_image_async(output_path / std::format("{:06d}.jpg", iter),
-                                                                      rendered_timelapse_output.image,
+                                const auto file = output_path / std::format("{:06d}.jpg", iter);
+                                TrainingTelemetrySink::prepare_image_output(file);
+                                lfs::core::image_io::save_image_async(file, rendered_timelapse_output.image,
                                                                       lfs::core::provenance_to_json(stamp));
+                                if (telemetry_ && telemetry_->recording())
+                                    telemetry_->sink->record_media("timelapse", iter, img_name,
+                                                                   std::format("{}_{:06d}", folder_name, iter), file);
                             } else {
                                 LOG_WARN("Timelapse image '{}' not found in dataset.", img_name);
                             }
@@ -16102,6 +16223,8 @@ namespace lfs::training {
         if (PerfBenchCollector::enabled() && metrics.valid) {
             PerfBenchCollector::instance().set_psnr(metrics.psnr);
         }
+        if (telemetry_)
+            telemetry_->evaluate(metrics);
         log_eval_appearance();
         LOG_INFO("{}", metrics.to_string());
         for (const auto& line : metrics.mask_set_summaries())
@@ -16171,6 +16294,11 @@ namespace lfs::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             })));
         }
+
+        auto failed_run = makeScopeGuard([this] {
+            if (telemetry_)
+                telemetry_->finish("failed");
+        });
 
         if (const auto warning = params_.mrnf_iteration_warning())
             LOG_WARN("{}", *warning);
@@ -17026,6 +17154,9 @@ namespace lfs::training {
                     } else {
                         LOG_WARN("Iteration {} ran out of VRAM after its update; skipped the rest of it", iter);
                     }
+                    if (telemetry_ && telemetry_->recording())
+                        telemetry_->sink->record_event(iter, "vram_pressure", "VRAM pressure recovery", "warning",
+                                                       {{"retryIteration", repeat_iteration}, {"consecutiveOoms", oom_steps_in_a_row}});
                     step_result = repeat_iteration || (iter < get_total_iterations() && !stop_requested_.load() &&
                                                        !stop_token.stop_requested())
                                       ? StepDisposition::Continue
@@ -17150,6 +17281,9 @@ namespace lfs::training {
 
         if (!terminal_error && strategy_) {
             if (const auto parameter = first_non_finite_parameter(strategy_->get_model())) {
+                if (telemetry_ && telemetry_->recording())
+                    telemetry_->sink->record_event(current_iteration_, "nan_detected", "Non-finite model parameter",
+                                                   "error", {{"parameter", *parameter}});
                 append_terminal_error(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
                     .domain = lfs::ErrorDomain::Training,
@@ -17533,6 +17667,9 @@ namespace lfs::training {
             }
         }
         log_training_summary(terminal_iteration, get_total_iterations(), user_stopped);
+        if (telemetry_)
+            telemetry_->finish(user_stopped ? "interrupted" : "completed");
+        failed_run.release();
         return {};
     }
 
@@ -17571,7 +17708,7 @@ namespace lfs::training {
             ProjectSnapshotDocumentContext>()>
             context_provider,
         std::optional<std::filesystem::path> headless_source_path) {
-        std::lock_guard lock(project_snapshot_mutex_);
+        std::unique_lock lock(project_snapshot_mutex_);
         if (live_project_path_ != path || headless_project_source_path_ != headless_source_path)
             retained_project_source_.reset();
         if (!context_provider && !retained_project_source_) {
@@ -17586,6 +17723,19 @@ namespace lfs::training {
         headless_project_source_path_ = std::move(headless_source_path);
         live_document_context_provider_ =
             std::move(context_provider);
+        const auto source_uuid = retained_project_source_ ? retained_project_source_->superblock().project_uuid : core::Uuid{};
+        const bool bind_origin = telemetry_origin_project_uuid_.is_nil();
+        lock.unlock();
+        if (bind_origin) {
+            if (!source_uuid.is_nil()) {
+                set_telemetry_origin_project_uuid(source_uuid);
+            } else {
+                std::optional<ProjectSnapshotDocumentContext> context;
+                attach_live_document_context(context);
+                if (context)
+                    set_telemetry_origin_project_uuid(context->project_uuid);
+            }
+        }
     }
 
     void Trainer::attach_live_document_context(
@@ -18193,6 +18343,8 @@ namespace lfs::training {
         current_iteration_ = *result;
         popspa_completed_iteration_.store(popspa_controller_.is_initialized() ? *result : -1, std::memory_order_release);
 
+        if (telemetry_)
+            telemetry_->resume(*result);
         LOG_INFO("Restored training state from checkpoint at iteration {}", *result);
         return result;
     }

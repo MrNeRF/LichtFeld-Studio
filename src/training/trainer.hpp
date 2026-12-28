@@ -116,6 +116,8 @@ namespace lfs::training::kernels {
 
 namespace lfs::training {
     class AdamOptimizer;
+    class TrainingTelemetrySink;
+    class TrainerTelemetry;
     struct TrainerBilateralGridTestAccess;
     struct TrainerHoldoutAppearanceTestAccess;
     struct TrainerRetryTestAccess;
@@ -301,7 +303,8 @@ namespace lfs::training {
 
         [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
-        // Check if trainer is initialized
+        [[nodiscard]] std::shared_ptr<TrainingTelemetrySink> telemetry_sink() const;
+        void set_telemetry_origin_project_uuid(core::Uuid uuid);
         bool isInitialized() const { return initialized_.load(); }
         // The leading rows of the model that are its noise infill, cached for the row count the UI polls.
         std::size_t noise_infill_row_count() const { return noise_infill_row_count_.load(std::memory_order_relaxed); }
@@ -850,6 +853,7 @@ namespace lfs::training {
         // Outlier photos color their frustums and are named in the log once per run; training never uses the flags.
         void start_camera_outlier_detection(std::span<const size_t> drawn_views);
         void reset_camera_outlier_baseline(int iter);
+        [[nodiscard]] std::vector<CaptureSession> capture_sessions_for_report(int iteration) const;
         // sessions.tsv in the output folder when the photos span two or more capture days.
         [[nodiscard]] lfs::Status write_capture_sessions_report() const;
         // Read once per photograph when training is set up; a camera the map lacks reads its own.
@@ -1030,7 +1034,7 @@ namespace lfs::training {
         [[nodiscard]] std::function<void(std::uint64_t)> release_image_cache_for_snapshot() const;
         [[nodiscard]] TrainingProgress::Phase get_progress_phase(
             int iter,
-            bool in_controller_phase = false) const;
+            bool in_controller_phase = false, const core::param::OptimizationParameters* step = nullptr) const;
 
         // Handle control requests
         void handle_control_requests(int iter, std::stop_token stop_token = {});
@@ -1276,6 +1280,11 @@ namespace lfs::training {
         std::uint64_t
             prepared_project_autosave_sequence_ = 0;
         lfs::core::Uuid project_uuid_;
+        core::Uuid telemetry_origin_project_uuid_; // Guarded by project_snapshot_mutex_.
+        friend class TrainerTelemetry;
+        std::unique_ptr<TrainerTelemetry> telemetry_;
+        void init_telemetry();
+        void reset_telemetry();
         std::jthread project_writer_thread_;
         std::atomic<bool> project_writer_done_{true};
         std::atomic<bool> project_writer_in_flight_{false};
@@ -1686,7 +1695,7 @@ namespace lfs::training {
                                               const core::param::OptimizationParameters& params, int iteration,
                                               const core::Tensor& mask_regularization_loss = {});
         void submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
-                                const lfs::core::Tensor& region_weight = {});
+                                const lfs::core::Tensor& region_weight = {}, bool controller = false);
         std::expected<void, std::string> harvestLossReadbacks(bool drain, bool in_controller_phase);
 
         int invisible_iteration_streak_ = 0;

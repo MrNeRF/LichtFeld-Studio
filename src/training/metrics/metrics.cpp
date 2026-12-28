@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metrics.hpp"
+#include "../telemetry_sink.hpp"
 #include "../components/corner_wedges.hpp"
 #include "../kernels/multiview.hpp"
 #include "../kernels/normal_loss.hpp"
@@ -2138,6 +2139,13 @@ namespace lfs::training {
         double masked_pairs = 0;
         std::array<double, 3> masked_raw_error{}, masked_corrected_error{};
         result.views.reserve(val_dataset_size);
+        auto sink = _telemetry.lock();
+        const bool capture = source.report_scores && sink && sink->is_recording();
+        struct Media {
+            std::string kind, camera, tag;
+            std::filesystem::path path;
+        };
+        std::vector<Media> media;
         for (size_t image_idx = 0; image_idx < val_dataset_size; ++image_idx) {
             if (on_view_boundary && !on_view_boundary()) {
                 result.cancelled = true;
@@ -2706,13 +2714,42 @@ namespace lfs::training {
                     }
                     grid = captioned_row(gt_vis, render_vis, "");
                 }
-                lfs::core::image_io::save_image_async(eval_dir / (stem + ".png"), grid.contiguous(), metadata);
-                if (flip_map.is_valid()) {
+                const auto file = lfs::core::utf8_to_path(stem + ".png");
+                TrainingTelemetrySink::prepare_image_output(eval_dir / file);
+                lfs::core::image_io::save_image_async(eval_dir / file, grid.contiguous(), metadata);
+                const bool saved_flip = flip_map.is_valid();
+                if (saved_flip) {
+                    TrainingTelemetrySink::prepare_image_output(flip_dir / file);
                     lfs::core::image_io::save_image_async(
-                        flip_dir / (stem + ".png"),
-                        flip_error_image(flip_map).to(lfs::core::DataType::Float32).div(255.0f));
+                        flip_dir / file, flip_error_image(flip_map).to(lfs::core::DataType::Float32).div(255.0f));
+                }
+                if (capture && image_idx < 16) {
+                    const auto save = [&](std::string kind, const core::Tensor& image) {
+                        const auto tag = std::format("{}_{}_{}", stem, kind, iteration);
+                        const auto path = sink->media_dir() / lfs::core::utf8_to_path(tag + ".png");
+                        core::image_io::save_image_async(path, image.contiguous());
+                        media.push_back({kind, view.image_name, tag, path});
+                    };
+                    if (_telemetry_saved_gt_cameras.insert(view.image_name).second)
+                        save("gt", image_as_float01(gt_image));
+                    save("eval_render", r_output.image);
+                    if (saved_flip)
+                        media.push_back({"eval_flip", view.image_name, stem + "_flip", flip_dir / file});
                 }
                 saved_images++;
+            } else if (capture && image_idx < 16) {
+                const auto stem = std::format("view_{:04d}", image_idx);
+                const auto save = [&](std::string kind, const core::Tensor& image) {
+                    const auto tag = std::format("{}_{}_{}", stem, kind, iteration);
+                    const auto path = sink->media_dir() / lfs::core::utf8_to_path(tag + ".png");
+                    core::image_io::save_image_async(path, image.contiguous());
+                    media.push_back({kind, view.image_name, tag, path});
+                };
+                if (_telemetry_saved_gt_cameras.insert(view.image_name).second)
+                    save("gt", image_as_float01(gt_image));
+                save("eval_render", r_output.image);
+                if (flip_map.is_valid())
+                    save("eval_flip", flip_error_image(flip_map).to(core::DataType::Float32).div(255.0f));
             }
         }
         if (!result.cancelled && on_view_boundary && !on_view_boundary())
@@ -2720,9 +2757,11 @@ namespace lfs::training {
 
         // Wait for queued eval PNGs before returning so callers can read them
         // without racing the BatchImageSaver workers.
-        if (_params.optimization.enable_save_eval_images) {
+        if (_params.optimization.enable_save_eval_images || !media.empty()) {
             lfs::core::image_io::wait_for_pending_saves();
         }
+        for (const auto& item : media)
+            sink->record_media(item.kind, iteration, item.camera, item.tag, item.path);
 
         if (lpips_start_event != nullptr)
             cudaEventDestroy(lpips_start_event);

@@ -104,10 +104,23 @@ namespace lfs::core::args {
     struct BatchTrainingMode {
         param::BatchTrainingParameters params;
     };
+    struct PortalMode {
+        enum class Action {
+            SYNC_RUN,
+            RESOLVE_TRAINING,
+        };
+        Action action = Action::SYNC_RUN;
+        std::filesystem::path path;
+        std::string training;
+        std::string run_name;
+        std::string format = "auto";
+        std::string origin_project_uuid;
+        std::string dataset_fingerprint;
+    };
 
     using ParsedArgs = std::variant<TrainingMode, ConvertMode, Mesh2SplatMode, PreprocessMode, VideoMaskMode, CompareMode,
                                     HelpMode, VersionMode, WarmupMode, PluginMode, LichtMode, VoxelizeMode,
-                                    BatchTrainingMode>;
+                                    BatchTrainingMode, PortalMode>;
 
     LFS_CORE_API std::expected<ParsedArgs, std::string> parse_args(int argc, const char* const argv[]);
 

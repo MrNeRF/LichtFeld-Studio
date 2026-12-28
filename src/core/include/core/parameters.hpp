@@ -783,6 +783,13 @@ namespace lfs::core {
             // Python scripts to execute for custom training callbacks
             std::vector<std::filesystem::path> python_scripts;
 
+            // Portal Training Board sync
+            bool portal_sync = false;
+            std::string portal_training;
+            std::string portal_training_id;
+            std::string portal_run_name;
+            std::string portal_resume_mode;
+
             // Additional final-splat exports written next to project.licht after
             // training completes. Empty = only the .licht project is written.
             std::vector<OutputFormat> export_formats;

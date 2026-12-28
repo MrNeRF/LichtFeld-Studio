@@ -397,3 +397,64 @@ loss-graph {
     font-size: 10.5dp;
     white-space: normal;
 }
+
+.portal-bar {
+    display: flex;
+    align-items: center;
+    gap: 5dp;
+    flex-shrink: 0;
+    margin-top: 6dp;
+    padding: 4dp 6dp;
+    border-width: 1dp;
+}
+
+.portal-toggle {
+    display: flex;
+    align-items: center;
+    gap: 4dp;
+    min-width: 0;
+    cursor: pointer;
+    font-size: 11dp;
+}
+
+.portal-bar .btn,
+.portal-options .btn {
+    height: 21dp;
+    padding: 0 6dp;
+    font-size: 11dp;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.portal-bar .btn {
+    flex-shrink: 0;
+}
+
+.portal-bar .status-text,
+.portal-options .status-text {
+    font-size: 11dp;
+}
+
+.portal-bar .status-text,
+.portal-options .setting-row .status-text,
+.portal-options input,
+.portal-options select {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.portal-options {
+    padding: 4dp 6dp 6dp;
+    margin-bottom: 4dp;
+    border-bottom-width: 1dp;
+}
+
+.portal-options .setting-row {
+    min-width: 0;
+    gap: 4dp;
+}
+
+.portal-options .btn--full {
+    margin-top: 4dp;
+}

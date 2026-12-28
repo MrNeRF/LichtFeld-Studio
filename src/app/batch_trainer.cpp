@@ -11,6 +11,8 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "io/loader.hpp"
+#include "python/portal_runner.hpp"
+#include "python/runner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,9 +23,11 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <print>
 #include <sstream>
 #include <stdexcept>
@@ -405,7 +409,7 @@ namespace lfs::app {
         JobExecutionResult execute_job(
             const lfs::core::param::BatchJobItem& job,
             const lfs::core::param::BatchTrainingParameters& params,
-            const path& executable) {
+            const path& executable, const std::vector<std::string>& child_args) {
             JobExecutionResult result;
             result.name = job.name;
             result.dataset_path = job.dataset_path;
@@ -433,7 +437,6 @@ namespace lfs::app {
                 LOG_WARN("Could not open log file at {}", lfs::core::path_to_utf8(log_path));
             }
 
-            const auto child_args = build_child_args(job, params);
             const auto start_time = std::chrono::steady_clock::now();
 
             if (g_interrupt_count.load() > 0) {
@@ -995,9 +998,10 @@ namespace lfs::app {
         return resolve_jobs_internal(params);
     }
 
-    std::vector<std::string> build_child_args(
+    static std::vector<std::string> build_child_args(
         const lfs::core::param::BatchJobItem& job,
-        const lfs::core::param::BatchTrainingParameters& params) {
+        const lfs::core::param::BatchTrainingParameters& params,
+        const std::function<std::string(const std::string&)>& resolve) {
         std::vector<std::string> args;
         args.reserve(16 + params.shared_args.size() + job.extra_args.size());
 
@@ -1014,10 +1018,31 @@ namespace lfs::app {
         });
         if (job.config_file && !job.config_file->empty())
             overridden.insert(lfs::core::args::training_flag("--config")->canonical_name);
+        const bool job_target = overridden.contains("--portal-training") || overridden.contains("--portal-training-id");
+        bool shared_sync = false, shared_id = false, named = overridden.contains("--portal-run-name");
+        std::string hint;
         visit_training_args(params.shared_args, [&](const size_t i, const size_t count, const auto* flag) {
-            if (!flag || !overridden.contains(flag->canonical_name))
-                args.insert(args.end(), params.shared_args.begin() + i, params.shared_args.begin() + i + count);
+            if (flag) {
+                const auto& key = flag->canonical_name;
+                shared_sync |= key == "--portal-sync" || key == "--portal-training";
+                shared_id |= key == "--portal-training-id";
+                named |= key == "--portal-run-name";
+                if (overridden.contains(key) || (job_target && (key == "--portal-training" || key == "--portal-training-id")))
+                    return;
+                if (key == "--portal-training") {
+                    const auto& arg = params.shared_args[i];
+                    hint = count == 2 ? params.shared_args[i + 1] : arg.substr(arg.find('=') + 1);
+                }
+            }
+            args.insert(args.end(), params.shared_args.begin() + i, params.shared_args.begin() + i + count);
         });
+
+        if (resolve && shared_sync && !shared_id && !job_target) {
+            if (const auto id = resolve(hint); !id.empty())
+                args.insert(args.end(), {"--portal-training-id", id});
+        }
+        if ((shared_sync || shared_id || job_target || overridden.contains("--portal-sync")) && !named && !job.name.empty())
+            args.insert(args.end(), {"--portal-run-name", job.name});
 
         // The job's own config and arguments come last so they win over shared ones
         if (job.config_file && !job.config_file->empty()) {
@@ -1029,6 +1054,12 @@ namespace lfs::app {
         }
 
         return args;
+    }
+
+    std::vector<std::string> build_child_args(
+        const lfs::core::param::BatchJobItem& job,
+        const lfs::core::param::BatchTrainingParameters& params) {
+        return build_child_args(job, params, nullptr);
     }
 
     bool validate_job_arguments(
@@ -1184,6 +1215,20 @@ namespace lfs::app {
         std::println("Failure policy: {}", params.continue_on_failure ? "Continue next on failure" : "Stop on first failure");
         std::println("================================================================================\n");
 
+        // Resolve only on the first job that inherits the batch destination, never during validation.
+        std::optional<std::string> shared_id;
+        const auto resolve = [&](const std::string& hint) {
+            if (!shared_id) {
+                auto dir = params.output_dir.lexically_normal();
+                if (!dir.has_filename())
+                    dir = dir.parent_path();
+                const auto title = dir.empty() ? jobs.front().name : core::path_to_utf8(dir.filename());
+                shared_id = python::resolve_portal_batch_training(hint, title.empty() ? "Batch Training" : title).value_or("");
+                python::finalize();
+            }
+            return *shared_id;
+        };
+
         std::vector<JobExecutionResult> results;
         results.reserve(jobs.size());
 
@@ -1202,7 +1247,7 @@ namespace lfs::app {
             std::println("Time:    {}", current_iso_timestamp());
             std::println("================================================================================");
 
-            auto res = execute_job(job, params, executable);
+            auto res = execute_job(job, params, executable, build_child_args(job, params, resolve));
             results.push_back(res);
 
             if (res.success) {
