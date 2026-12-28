@@ -1241,7 +1241,7 @@ class SlamPanel(Panel):
     def _start_preview(self, autoplay=True):
         if not self._video or self._state.get("running") or self._is_mcap_capture():
             return
-        if Path(self._video).suffix.lower() == ".mcap" or (
+        if Path(self._video).suffix.lower() in (".mcap", ".bag") or (
             self._metadata is None and Path(self._video).is_dir()
         ):
             return
@@ -1433,7 +1433,7 @@ class SlamPanel(Panel):
             dataset_dir = Path(self._cli_output_path)
             dataset_dir.mkdir(parents=True, exist_ok=True)
         else:
-            if video_path.suffix.lower() == ".mcap":
+            if video_path.suffix.lower() in (".mcap", ".bag"):
                 capture_root = video_path.parent.parent if video_path.parent.name == "data" else video_path.parent
                 target_parent = capture_root.parent
                 dataset_name = f"{capture_root.name}_slam_dataset"

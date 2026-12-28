@@ -169,6 +169,8 @@ namespace lfs::slam::lidar {
 
     // Samples footprint-weighted RGB from a fisheye image using explicit mask dimensions,
     // guarding thin dark branches silhouetted against overcast sky from white sky bleed.
+    // override_circle_radius_fraction: < 0 uses camera default circle, 0 disables circle clipping,
+    // > 0 enforces explicit radius fraction relative to min(width, height).
     [[nodiscard]] bool sampleColorFromImage(
         const PreviewImageBuffer& img,
         const TersusCameraCalibration& cam,
@@ -178,7 +180,8 @@ namespace lfs::slam::lidar {
         int mask_h,
         Eigen::Vector3f& rgb_out,
         float& weight_out,
-        float* footprint_m_out = nullptr);
+        float* footprint_m_out = nullptr,
+        double override_circle_radius_fraction = -1.0);
 
     // Builds circular fisheye FOV + static near-black outer-edge hardware occluder mask.
     // Returns full native resolution [H, W] uint8 CPU tensor (255 = valid, 0 = masked) and
@@ -188,7 +191,8 @@ namespace lfs::slam::lidar {
         const std::vector<const PreviewImageBuffer*>& samples,
         std::vector<uint8_t>& lowres_mask_out,
         int& low_w_out,
-        int& low_h_out);
+        int& low_h_out,
+        double override_circle_radius_fraction = -1.0);
 
     // Exports bounded voxel cloud to Snapshot depth + lightweight sparse point tensors in dataset frame.
     void exportVoxelCloudToSnapshot(

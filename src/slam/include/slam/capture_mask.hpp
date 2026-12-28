@@ -66,7 +66,28 @@ namespace lfs::slam {
     struct CaptureMaskSpec {
         bool enable_lens_circle = true;
         double lens_circle_radius_fraction = 0.455;
+        // Optional per-lens circle radius fraction overrides (relative to min(width, height)).
+        // When set for a lens, overrides lens_circle_radius_fraction so asymmetric lenses (e.g. SHARE C1)
+        // preserve their exact calibrated aperture across live SIFT, colorization, Stage 4, and SAM 2.
+        std::vector<std::optional<double>> per_lens_circle_radius_fraction;
         bool enable_rim_occluder = true;
+
+        [[nodiscard]] double effectiveCircleRadiusFraction(const size_t lens,
+                                                           const double default_fraction) const noexcept {
+            if (lens < per_lens_circle_radius_fraction.size() && per_lens_circle_radius_fraction[lens].has_value())
+                return *per_lens_circle_radius_fraction[lens];
+            if (lens_circle_radius_fraction > 0.0 && std::abs(lens_circle_radius_fraction - 0.455) > 1e-6)
+                return lens_circle_radius_fraction;
+            return default_fraction > 0.0 ? default_fraction : lens_circle_radius_fraction;
+        }
+
+        void setLensCircleRadiusFraction(const size_t lens, const double fraction) {
+            if (lens >= kMaxMaskLenses)
+                return;
+            if (per_lens_circle_radius_fraction.size() <= lens)
+                per_lens_circle_radius_fraction.resize(lens + 1);
+            per_lens_circle_radius_fraction[lens] = fraction;
+        }
 
         static constexpr size_t kMaxMaskLenses = 32;
 

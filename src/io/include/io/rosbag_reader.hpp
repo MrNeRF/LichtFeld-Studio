@@ -15,6 +15,8 @@
 
 namespace lfs::io {
 
+    struct Ros1CompressedImage;
+
     struct RosbagConnection {
         uint32_t id = 0;
         std::string topic;
@@ -26,6 +28,7 @@ namespace lfs::io {
         uint64_t chunk_pos = 0;
         uint64_t start_time_ns = 0;
         uint64_t end_time_ns = 0;
+        bool has_time_bounds = false;
         std::string compression;
         uint32_t compressed_size = 0;
         uint32_t uncompressed_size = 0;
@@ -102,6 +105,9 @@ namespace lfs::io {
         [[nodiscard]] bool readMessagePayload(const RosbagMessageLocation& loc,
                                               std::vector<uint8_t>& payload_out,
                                               uint64_t* log_time_ns_out = nullptr) const;
+        [[nodiscard]] bool readCompressedImage(const RosbagChannelIndex& index,
+                                               size_t frame_index,
+                                               Ros1CompressedImage& out) const;
 
     private:
         struct Impl;
@@ -109,12 +115,15 @@ namespace lfs::io {
         RosbagSummary summary_;
     };
 
+    inline constexpr uint64_t kDefaultRosbagMaxActiveMergeBytes = 384ULL * 1024ULL * 1024ULL;
+
     // Streams messages for wanted_connections (all if empty) in chunk/timestamp order.
     void streamRosbagMessages(
         const std::filesystem::path& path,
         const RosbagSummary& summary,
         const std::vector<uint32_t>& wanted_connections,
         const std::function<bool(const RosbagMessageView&)>& callback,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        uint64_t max_active_bytes = kDefaultRosbagMaxActiveMergeBytes);
 
 } // namespace lfs::io

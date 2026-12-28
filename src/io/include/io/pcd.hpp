@@ -24,6 +24,13 @@ namespace lfs::io {
         int keep_every = 1,
         const std::array<float, 9>& rotation_row_major = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
 
+    // Loads and concatenates all binary *.pcd files in a directory in natural filename order
+    // (e.g. 0.pcd, 1.pcd, ..., 10.pcd), applying keep_every uniformly across the combined stream.
+    [[nodiscard]] BinaryPcdCloud loadBinaryPcdDirectory(
+        const std::filesystem::path& dir,
+        int keep_every = 1,
+        const std::array<float, 9>& rotation_row_major = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+
     // Loads an uncompressed binary LAS (v1.0-1.4) point cloud using chunked streaming I/O.
     // Applies optional row-major 3x3 rotation to each finite point (default: identity).
     [[nodiscard]] BinaryPcdCloud loadBinaryLas(

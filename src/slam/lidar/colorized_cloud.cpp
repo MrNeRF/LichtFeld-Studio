@@ -24,7 +24,8 @@ namespace lfs::slam::lidar {
         const int mask_h,
         Eigen::Vector3f& rgb_out,
         float& weight_out,
-        float* footprint_m_out) {
+        float* footprint_m_out,
+        const double override_circle_radius_fraction) {
         if (img.rgb.empty() || img.width <= 0 || img.height <= 0 || cam.width <= 0 || cam.height <= 0)
             return false;
         const Eigen::Vector3d p_cam = img.R_WC.transpose() * (p_world - img.C_W);
@@ -42,9 +43,28 @@ namespace lfs::slam::lidar {
         if (x0 < 2 || x0 >= img.width - 2 || y0 < 2 || y0 >= img.height - 2)
             return false;
 
-        const double rn = std::hypot(u_nat - cam.cx, v_nat - cam.cy) / (0.5 * double(std::min(cam.width, cam.height)));
-        if (rn > 0.90)
-            return false;
+        const double r_px = std::hypot(u_nat - cam.cx, v_nat - cam.cy);
+        double rn = 0.0;
+        if (override_circle_radius_fraction > 0.0) {
+            const double valid_r = std::max(1.0, override_circle_radius_fraction * double(std::min(cam.width, cam.height)));
+            rn = r_px / valid_r;
+            if (rn > 1.0)
+                return false;
+        } else if (override_circle_radius_fraction == 0.0) {
+            // Explicit opt-out (e.g. CaptureMaskSpec::enable_lens_circle == false): accept pixels
+            // across the full sensor while retaining soft radial center preference in weighting.
+            const double half_diag = std::max(1.0, 0.5 * std::hypot(double(cam.width), double(cam.height)));
+            rn = std::clamp(r_px / half_diag, 0.0, 1.0);
+        } else if (cam.cropped_rectangular_fisheye) {
+            const double valid_r = std::max(1.0, cam.validCircleRadiusPx());
+            rn = r_px / valid_r;
+            if (rn > 1.0)
+                return false;
+        } else {
+            rn = r_px / (0.5 * double(std::min(cam.width, cam.height)));
+            if (rn > 0.90)
+                return false;
+        }
 
         if (lowres_mask != nullptr && mask_w > 0 && mask_h > 0) {
             const int mx = std::clamp(int(u_nat * double(mask_w) / double(cam.width)), 0, mask_w - 1);
@@ -100,7 +120,9 @@ namespace lfs::slam::lidar {
         if (footprint_m_out != nullptr)
             *footprint_m_out = footprint_m;
 
-        const float center_w = std::max(0.05f, 1.0f - static_cast<float>(rn));
+        const float center_w = cam.cropped_rectangular_fisheye
+                                   ? std::max(0.05f, 1.0f - 0.85f * static_cast<float>(rn))
+                                   : std::max(0.05f, 1.0f - static_cast<float>(rn));
         const float inv_fp2 = 1.0f / std::max(footprint_m * footprint_m, 1e-4f);
         rgb_out = rgb;
         weight_out = center_w * std::min(inv_fp2, 1e4f) * sky_bleed_penalty;
@@ -112,18 +134,33 @@ namespace lfs::slam::lidar {
         const std::vector<const PreviewImageBuffer*>& samples,
         std::vector<uint8_t>& lowres_mask_out,
         int& low_w_out,
-        int& low_h_out) {
+        int& low_h_out,
+        const double override_circle_radius_fraction) {
         const int W = cam.width;
         const int H = cam.height;
-        const int lw = (!samples.empty() && samples[0]->width > 0) ? samples[0]->width : 364;
-        const int lh = (!samples.empty() && samples[0]->height > 0) ? samples[0]->height : 364;
+        const double eff_frac = override_circle_radius_fraction > 0.0
+                                    ? override_circle_radius_fraction
+                                    : cam.circle_radius_fraction;
+        int default_lw = 364;
+        int default_lh = 364;
+        if (W > 0 && H > 0 && W != H) {
+            if (W >= H) {
+                default_lw = 364;
+                default_lh = std::max(32, int(std::lround(364.0 * double(H) / double(W))));
+            } else {
+                default_lh = 364;
+                default_lw = std::max(32, int(std::lround(364.0 * double(W) / double(H))));
+            }
+        }
+        const int lw = (!samples.empty() && samples[0]->width > 0) ? samples[0]->width : default_lw;
+        const int lh = (!samples.empty() && samples[0]->height > 0) ? samples[0]->height : default_lh;
         low_w_out = lw;
         low_h_out = lh;
         lowres_mask_out.assign(size_t(lw) * size_t(lh), 255);
 
         const double cx_l = cam.cx * double(lw) / double(W);
         const double cy_l = cam.cy * double(lh) / double(H);
-        const double max_r_l = 0.455 * double(std::min(lw, lh));
+        const double max_r_l = eff_frac * double(std::min(lw, lh));
 
         // Circular FOV mask excluding black fisheye bezel and rim chromatic fringe.
         for (int y = 0; y < lh; ++y) {
@@ -231,7 +268,7 @@ namespace lfs::slam::lidar {
         uint8_t* dst = mask_t.ptr<uint8_t>();
         const double sx = double(lw) / double(W);
         const double sy = double(lh) / double(H);
-        const double max_r_nat = 0.455 * double(std::min(W, H));
+        const double max_r_nat = eff_frac * double(std::min(W, H));
         for (int y = 0; y < H; ++y) {
             const int ly = std::clamp(int(y * sy), 0, lh - 1);
             const size_t row_off = size_t(y) * size_t(W);

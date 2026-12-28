@@ -6863,3 +6863,358 @@ def test_step5_native_lf_cancelled_error_never_triggers_disk_fallback(capture_mo
     finally:
         ctrl.pool.shutdown(wait=True)
 
+
+def test_capture_controller_mono_and_unequal_stereo_playback_and_selection(capture_modules, tmp_path, monkeypatch):
+    module = capture_modules.controller
+
+    class FakeFrame:
+        def __init__(self, lens, idx):
+            self.lens = lens
+            self.idx = idx
+            self.shape = (64, 96, 3)
+
+    class FakeMonoOrUnequalSource:
+        def __init__(self, counts):
+            self._counts = tuple(counts)
+            self._times = tuple([float(i) for i in range(c)] for c in counts)
+            self.lens_count = len(counts)
+            self.kind = "TersusMcap"
+            self.duration = max((ts[-1] for ts in self._times if ts), default=0.0)
+            self.has_preview_point_cloud = False
+            self.sharpness_calls = []
+
+        def metadata(self):
+            return {"input_kind": "lidar_rig_mcap", "tracking_calibration_ready": True}
+
+        def lenses(self):
+            return [
+                {"name": f"lens{i}", "width": 1920, "height": 1200, "cx": 960.0, "cy": 600.0, "is_fisheye": True}
+                for i in range(self.lens_count)
+            ]
+
+        def frame_count(self, lens):
+            return self._counts[lens] if 0 <= lens < len(self._counts) else 0
+
+        def frame_times(self, lens):
+            return list(self._times[lens]) if 0 <= lens < len(self._times) else []
+
+        def frame_time(self, lens, idx):
+            ts = self._times[lens]
+            return ts[idx] if 0 <= idx < len(ts) else 0.0
+
+        def nearest_frame(self, lens, t):
+            ts = self._times[lens] if 0 <= lens < len(self._times) else []
+            if not ts:
+                return 0
+            return min(range(len(ts)), key=lambda i: abs(ts[i] - t))
+
+        def read_preview(self, lens, idx, max_dim=0):
+            if idx < 0 or idx >= self.frame_count(lens):
+                return None
+            return FakeFrame(lens, idx)
+
+        def read_encoded(self, lens, idx):
+            if idx < 0 or idx >= self.frame_count(lens):
+                return b""
+            return f"jpeg-l{lens}-f{idx}".encode("ascii")
+
+        def select_frames(self, capture_range, lens=0):
+            ts = self.frame_times(lens)
+            return [i for i, t in enumerate(ts) if capture_range.is_time_kept(t)]
+
+        def compute_sharpness(self, lens, max_dim, stride=1, first=0, stop=None):
+            self.sharpness_calls.append(lens)
+            return [10.0] * self.frame_count(lens)
+
+        def odometry(self):
+            return None
+
+        def clips(self):
+            return []
+
+    cap_file = tmp_path / "capture.bag"
+    cap_file.write_bytes(b"#ROSBAG V2.0\n")
+    monkeypatch.setattr(module.lf, "get_scene", lambda: None, raising=False)
+    monkeypatch.setattr(module.lf, "Tensor", SimpleNamespace(full=lambda shape, *a, **kw: SimpleNamespace(shape=tuple(shape))), raising=False)
+    monkeypatch.setattr(module.mk, "lens_circle", lambda _cx, _cy, _nw, _nh, w, h, **_kw: SimpleNamespace(shape=(h, w)), raising=False)
+    monkeypatch.setattr(module.lf.capture, "estimate_rim_occluders", lambda *_a, **_kw: [None, None], raising=False)
+    monkeypatch.setattr(
+        module.lf.capture,
+        "CaptureRange",
+        lambda: SimpleNamespace(
+            clip_density=[],
+            excluded_spans=[],
+            in_time=0.0,
+            out_time=-1.0,
+            density="all",
+            every_n=1,
+            min_distance_m=0.5,
+            min_angle_deg=15.0,
+            target_fps=2.0,
+            reset=lambda _d: None,
+            normalize=lambda _d: None,
+            is_time_kept=lambda _t: True,
+        ),
+        raising=False,
+    )
+
+    tl_mod = capture_modules.timeline
+    cases = [
+        ((0, 2), 1, 1.0, 1, [0, 1], False, True),
+        ((2, 0), 0, 1.0, 1, [0, 1], True, False),
+        ((2, 2), 0, 1.0, 1, [0, 1], True, True),
+        ((2, 4), 1, 3.0, 3, [0, 1, 2, 3], True, True),
+    ]
+    for counts, expected_tl, seek_t, expected_frame, expected_kept, want_left, want_right in cases:
+        src = FakeMonoOrUnequalSource(counts)
+        monkeypatch.setattr(module.lf.capture, "open", lambda _p, cancellation=None, s=src: s, raising=False)
+        ctrl = module.CaptureController()
+        ctrl._update_coverage = lambda: None
+        try:
+            ctrl.open(str(cap_file))
+            ctrl._jobs["open"][0].result(timeout=5)
+            ctrl._poll_jobs()
+            assert ctrl.error == ""
+
+            assert ctrl._timeline_lens == expected_tl
+            assert ctrl.frame_preview_failed is False
+            assert (ctrl.displayed[1] is not None) is want_left
+            assert (ctrl.displayed[2] is not None) is want_right
+            assert ctrl.kept_indices() == expected_kept
+
+            # Verify timeline panel recognizes frames and enables footer for right-only (0/2) as well!
+            assert tl_mod._has_any_displayed_frame(ctrl) is True
+            assert tl_mod._show_well_footer(ctrl) is True
+            if counts == (0, 2):
+                bindings = {}
+
+                class FakeModel:
+                    def bind_func(self, name, fn):
+                        bindings[name] = fn
+
+                    def bind(self, name, getter, _setter=None):
+                        bindings[name] = getter
+
+                    def bind_event(self, _name, _fn):
+                        pass
+
+                    def get_handle(self):
+                        return None
+
+                class FakeCtx:
+                    def create_data_model(self, _name):
+                        return FakeModel()
+
+                monkeypatch.setattr(tl_mod.controller_mod, "get", lambda c=ctrl: c)
+                panel = tl_mod.CaptureTimelinePanel()
+                panel.on_bind_model(FakeCtx())
+                assert bindings["has_frames"]() is True
+                assert bindings["show_foot"]() is True
+
+            ctrl.seek(seek_t, decode_preview=False)
+            assert ctrl.frame == expected_frame
+            left, right = ctrl._decode_frame_preview(src, ctrl.frame)
+            assert ctrl._accept_frame_preview(src, ctrl.frame, left, right) is True
+            assert ctrl.frame_preview_failed is False
+            assert (ctrl.displayed[1] is not None) is want_left
+            assert (ctrl.displayed[2] is not None) is want_right
+
+            if counts == (2, 4):
+                # At timeline frame 3, left displayed image is source frame 1 and right is source frame 3!
+                assert ctrl._displayed_lens_frames == (1, 3)
+                assert ctrl._source_frame_for_lens(0, 3) == 1
+                assert ctrl._source_frame_for_lens(1, 3) == 3
+
+                submitted = []
+                monkeypatch.setattr(ctrl, "_submit_sam_preview", lambda l, f: submitted.append((l, f)))
+                ctrl.mask_click(0, 0.5, 0.5)
+                assert (0, 1) in ctrl.sam_points
+                assert (0, 3) not in ctrl.sam_points
+                assert submitted == [(0, 1)]
+                assert ctrl._sam_preview_input(0, 1) == b"jpeg-l0-f1"
+
+                # Brush edits in frame scope must also target source frame (0, 1) and export at index 1!
+                ctrl.paint_scope = "frame"
+                ctrl.mask_tool = "paint"
+                fake_buf = SimpleNamespace(numel=16, clone=lambda: SimpleNamespace(numel=16))
+                monkeypatch.setattr(module.mk, "paint_buffer_for_frame", lambda b, _h, _w: b or fake_buf)
+                monkeypatch.setattr(module.mk, "stamp_segment", lambda *a, **kw: None)
+                monkeypatch.setattr(module.mk, "any_nonzero", lambda m: m is not None)
+                monkeypatch.setattr(module.lf, "undo", SimpleNamespace(push=lambda *a, **kw: None), raising=False)
+                ctrl.brush_start(0, 0.5, 0.5)
+                ctrl.brush_to(0, 0.55, 0.55)
+                ctrl.brush_end()
+                assert (0, 1) in ctrl.frame_add
+                assert (0, 3) not in ctrl.frame_add
+                assert ctrl.user_paint(0, 3, include_external=False) is not None
+
+            if ctrl._preview_analysis is not None:
+                ctrl._preview_analysis[1].result(timeout=5)
+            assert src.sharpness_calls and src.sharpness_calls[0] == expected_tl
+        finally:
+            ctrl.pool.shutdown(wait=True)
+
+
+def test_capture_controller_lidar_rig_calibration_gate_and_mixed_drop_rejection(capture_modules, tmp_path, monkeypatch):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    try:
+        # 1. LiDAR rig with tracking_calibration_ready=False MUST block can_start_slam().
+        ctrl.source = SimpleNamespace(lens_count=2)
+        ctrl.source_kind = "tersusmcap"
+        ctrl.slam_phase = "ready"
+        ctrl.report = {"input_kind": "lidar_rig_mcap", "tracking_calibration_ready": False}
+        ctrl.metadata = {"input_kind": "lidar_rig_mcap", "tracking_calibration_ready": False}
+        assert ctrl.can_start_slam() is False
+
+        ctrl.report["tracking_calibration_ready"] = True
+        ctrl.metadata["tracking_calibration_ready"] = True
+        assert ctrl.can_start_slam() is True
+
+        # 2. Mixed drop containing both video and LiDAR (.bag) files MUST be rejected explicitly.
+        vid = tmp_path / "clip.mp4"
+        bag = tmp_path / "all_capture.bag"
+        vid.write_bytes(b"mp4")
+        bag.write_bytes(b"#ROSBAG V2.0\n")
+        monkeypatch.setattr(
+            module.lf.slam,
+            "classify_capture_drop",
+            lambda _paths: {"videos": [str(vid)], "mcap": [str(bag)], "image_sequences": [], "masks": []},
+            raising=False,
+        )
+        ctrl2 = module.CaptureController()
+        try:
+            ctrl2.open([str(vid), str(bag)])
+            assert "open" not in ctrl2._jobs
+            assert "LiDAR" in ctrl2.error or "cannot be opened together" in ctrl2.error
+        finally:
+            ctrl2.pool.shutdown(wait=True)
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_capture_people_clear_paint_and_staggered_hover_use_lens_local_indices(capture_modules, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    tl_mod = capture_modules.timeline
+    people_mod = sys.modules[ctrl_mod.__package__ + ".people"]
+    lanes_mod = sys.modules[ctrl_mod.__package__ + ".lanes"]
+
+    monkeypatch.setattr(ctrl_mod.lf, "undo", SimpleNamespace(push=lambda *a, **kw: None), raising=False)
+    monkeypatch.setattr(
+        ctrl_mod.lf.capture,
+        "combine_paint_masked_u8",
+        lambda _h, _w, a, b, _e: b if b is not None else a,
+        raising=False,
+    )
+
+    def make_source(times_by_lens):
+        return SimpleNamespace(
+            kind="TersusMcap",
+            lens_count=len(times_by_lens),
+            frame_count=lambda l: len(times_by_lens[l]),
+            frame_times=lambda l: list(times_by_lens[l]),
+            frame_time=lambda l, f: times_by_lens[l][f],
+            nearest_frame=lambda l, t: (
+                min(range(len(times_by_lens[l])), key=lambda f: abs(times_by_lens[l][f] - t))
+                if times_by_lens[l]
+                else 0
+            ),
+            read_encoded=lambda l, f: (
+                f"img-l{l}-f{f}".encode("ascii") if 0 <= f < len(times_by_lens[l]) else b""
+            ),
+        )
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl._update_coverage = lambda: None
+    ctrl.stage = 3
+    ctrl.lens_count = 2
+    ctrl.paint_scope = "frame"
+    ctrl.capture_range = SimpleNamespace(is_time_kept=lambda _t, *_a: True)
+
+    try:
+        # 1. 2/4 stereo at timeline frame 3 -> left decoded frame is 1.
+        t_24 = ([0.0, 1.0], [0.0, 1.0, 2.0, 3.0])
+        ctrl.source = make_source(t_24)
+        ctrl._timeline_lens = 1
+        ctrl.frame_times = list(t_24[1])
+        ctrl.frame = 3
+        ctrl.displayed = (3, None, None)
+        ctrl._displayed_lens_frames = (1, 3)
+        submitted = []
+        ctrl.sam = SimpleNamespace(
+            busy=False,
+            request=None,
+            phase="idle",
+            close=lambda: None,
+            submit=lambda l, f, image, *a, **kw: submitted.append((l, f, image)) or True,
+        )
+        prop = people_mod.PeopleProposal(ctrl.source, 3, {})
+        ctrl.people_proposal = prop
+        ctrl._submit_people_lens(prop)
+        assert submitted == [(0, 1, b"img-l0-f1")]
+
+        ctrl.people_proposal = None
+        ctrl.frame_add = {(0, 1): SimpleNamespace(numel=4)}
+        ctrl.frame_erase = {}
+        ctrl.clear_paint()
+        assert ctrl.frame_add == {}
+
+        # 2. 0/2 right-only at timeline frame 1 -> must skip empty lens 0 and submit lens 1 frame 1!
+        t_02 = ([], [0.0, 1.0])
+        ctrl.source = make_source(t_02)
+        ctrl._timeline_lens = 1
+        ctrl.frame_times = list(t_02[1])
+        ctrl.frame = 1
+        ctrl.displayed = (1, None, None)
+        ctrl._displayed_lens_frames = (None, 1)
+        submitted.clear()
+        prop02 = people_mod.PeopleProposal(ctrl.source, 1, {})
+        ctrl.people_proposal = prop02
+        ctrl._submit_people_lens(prop02)
+        assert submitted == [(1, 1, b"img-l1-f1")]
+
+        # 3. Staggered 3/4 at timeline frame 2 -> left decoded frame is 1 (at t=2.0), right is 2 (at t=2.0).
+        t_34 = ([0.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0])
+        ctrl.source = make_source(t_34)
+        ctrl._timeline_lens = 1
+        ctrl.frame_times = list(t_34[1])
+        ctrl.duration = 3.0
+        ctrl.frame = 2
+        ctrl.displayed = (2, None, None)
+        ctrl._displayed_lens_frames = (1, 2)
+        submitted.clear()
+        prop34 = people_mod.PeopleProposal(ctrl.source, 2, {})
+        ctrl.people_proposal = prop34
+        ctrl._submit_people_lens(prop34)
+        assert submitted == [(0, 1, b"img-l0-f1")]
+
+        prop34.ready = True
+        prop34.masks = {0: SimpleNamespace(numel=8, shape=(8, 8))}
+        ctrl.frame_add = {}
+        ctrl.frame_erase = {}
+        assert ctrl._people_lens_range_window(prop34, 0) == (0, 2)
+        ctrl.apply_people()
+        assert list(ctrl.frame_add.keys()) == [(0, 1)]
+
+        # 4. Hover text and lane columns must use lens 0's own timestamps (left frame 1 is at t=2.0, NOT t=1.0).
+        ctrl.has_static_paint_for_lens = lambda _l: False
+        ctrl.per_frame_masked_keys = lambda: {(0, 1)}
+        ctrl.per_frame_mask_keys = lambda: {(0, 1)}
+        panel = tl_mod.CaptureTimelinePanel()
+        panel._view = lambda _s: (0.0, 3.0)
+        panel._mask_coverage = lambda _s: {}
+        panel._mask_cov_times = {}
+        panel._tr = lambda _k, v: v
+        hover_t1, _ = panel._mask_hover_text(ctrl, 1.0)
+        hover_t2, _ = panel._mask_hover_text(ctrl, 2.0)
+        assert "L1: Not masked" in hover_t1
+        assert "L1: Masked (Edited)" in hover_t2
+
+        renderer = lanes_mod.LaneRenderer.__new__(lanes_mod.LaneRenderer)
+        cols_l0 = renderer._mask_lens_columns(ctrl, 0, 300, 0.0, 3.0, (), {(0, 1)}, 4)
+        # x=100 corresponds to t=1.0s (not masked); x=200 corresponds to t=2.0s (masked!).
+        assert cols_l0[100] == 0
+        assert cols_l0[200] == 1
+    finally:
+        ctrl.pool.shutdown(wait=True)
+

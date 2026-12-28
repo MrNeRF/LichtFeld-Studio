@@ -1513,8 +1513,14 @@ class CaptureRailPanel(Panel):
     def _dev_product() -> str:
         s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
-            model = str((s.metadata or {}).get("device_model") or "MVP-S1")
-            return f"Tersus {model} · LiDAR · fisheye · IMU"
+            meta = s.metadata or {}
+            vendor = str(meta.get("vendor") or "")
+            model = str(meta.get("device_model") or meta.get("model") or ("SHARE C1" if vendor == "share_c1" else "MVP-S1"))
+            if vendor == "share_c1" or model.lower().startswith("share"):
+                brand = model if model.lower().startswith("share") else f"SHARE {model}"
+            else:
+                brand = f"Tersus {model}"
+            return f"{brand} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
             if s.is_fisheye and s.lens_count == 2:
                 return lf.ui.tr("capture.source_dual_fisheye")
@@ -1686,7 +1692,9 @@ class CaptureRailPanel(Panel):
     def _engine_text() -> str:
         s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
-            return "Tersus LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
+            vendor = str((s.metadata or {}).get("vendor") or "")
+            brand = "SHARE" if vendor == "share_c1" else "Tersus"
+            return f"{brand} LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
         if cameras := s.calibration_info.get("cameras"):
             return lf.ui.tr("capture.rig_cameras").format(count=len(cameras))
         if len(s.clips) > 1:

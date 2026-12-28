@@ -318,7 +318,8 @@ def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
 
     studio = capture.CaptureController()
     studio.frame_count, studio.frame_times = 6, list(range(6))
-    studio.source = object()
+    studio.lens_count = 2
+    studio.source = types.SimpleNamespace(lens_count=2)
     studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
     studio._lens_shape = lambda _lens: (2, 2)
     studio.touch = lambda **_kwargs: None
@@ -593,6 +594,7 @@ def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
     studio = capture.CaptureController()
     times = [[0.0, 0.1, 0.2], [0.0, 0.3, 0.4]]
     studio.source = types.SimpleNamespace(
+        lens_count=2,
         frame_count=lambda lens: len(times[lens]),
         frame_time=lambda lens, frame: times[lens][frame],
     )
@@ -622,7 +624,8 @@ def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
 
     def launch(lens, seed_frame, window, *, selection, seed_mask, reviewed_border_offset):
         assert lens == len(jobs)
-        assert seed_frame == 1 and window == (0, 2)
+        expected_window = (0, 2) if lens == 0 else (0, 1)
+        assert seed_frame == 1 and window == expected_window
         assert selection is not studio.capture_range
         assert selection.min_angle_deg == 4.5 and selection.target_fps == 3.0
         assert list(seed_mask.shape) == [1, 1, 2, 2]
@@ -673,7 +676,7 @@ def test_find_people_submits_two_lenses_and_clears_review_on_seek(lf, monkeypatc
     studio.frame_times = [0.0, 1.0]
     studio.stage, studio.slam_phase = 3, "ready"
     studio.frame_count, studio.lens_count, studio.duration = 2, 2, 1.0
-    studio.source = types.SimpleNamespace(nearest_frame=lambda *_args: 1)
+    studio.source = types.SimpleNamespace(lens_count=2, nearest_frame=lambda *_args: 1)
     studio.displayed = (0, object(), object())
     studio._sam_preview_input = lambda lens, _frame: studio.displayed[lens + 1]
     studio._lens_shape = lambda _lens: (2, 2)

@@ -43,6 +43,7 @@ namespace lfs::slam {
         double cy = 0.0;
         std::array<double, 4> k{};
         bool is_fisheye = false;
+        double circle_radius_fraction = 0.455;
     };
 
     struct CaptureClipInfo {
@@ -102,7 +103,7 @@ namespace lfs::slam {
         int dilation_radius = 12;
         std::optional<int> reviewed_border_offset;
         bool apply_lens_circle = true;
-        double circle_radius_fraction = 0.455;
+        std::optional<double> circle_radius_fraction;
         preprocessing::VideoMaskDirection direction = preprocessing::VideoMaskDirection::Both;
         bool keep_subject = false;
         int preview_mask_size = 364;

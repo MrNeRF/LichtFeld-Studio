@@ -91,7 +91,7 @@ def _work_root() -> str:
 
 def _capture_dataset_location(capture_path: str) -> tuple[Path, str]:
     p = Path(capture_path)
-    if p.is_file() and p.suffix.lower() == ".mcap":
+    if p.is_file() and p.suffix.lower() in (".mcap", ".bag"):
         capture_root = p.parent.parent if p.parent.name == "data" else p.parent
         dataset_name = f"{capture_root.name}_capture_dataset"
         target_parent = capture_root.parent

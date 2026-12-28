@@ -3257,7 +3257,7 @@ namespace lfs::slam {
                     clip_paths = options.videos;
                 } else {
                     std::error_code ec;
-                    if (lfs::core::native_fs::is_directory(options.video, ec)) {
+                    if (lfs::core::native_fs::is_directory(options.video, ec) && !isLidarRigCapture(options.video)) {
                         auto discovered = lfs::core::discover_slam_video_files(options.video);
                         if (!discovered.empty())
                             clip_paths = std::move(discovered);
@@ -4733,6 +4733,10 @@ namespace lfs::slam {
             for (const auto& entry : options.videos) {
                 std::error_code ec;
                 if (lfs::core::native_fs::is_directory(entry, ec)) {
+                    if (isLidarRigCapture(entry)) {
+                        expanded.push_back(entry);
+                        continue;
+                    }
                     auto discovered = lfs::core::discover_slam_video_files(entry);
                     if (discovered.empty())
                         throw std::invalid_argument("No video files found in directory");
@@ -5364,6 +5368,10 @@ namespace lfs::slam {
                 for (const auto& entry : options.videos) {
                     std::error_code ec;
                     if (core::native_fs::is_directory(entry, ec)) {
+                        if (isLidarRigCapture(entry)) {
+                            videos.push_back(entry);
+                            continue;
+                        }
                         auto discovered = core::discover_slam_video_files(entry);
                         if (discovered.empty())
                             return fail("No video files found in directory");
@@ -5428,18 +5436,18 @@ namespace lfs::slam {
                     active_lenses.push_back(multi_rig->uses_sensor(i));
                 }
                 lens_paths = candidate_videos;
-            } else if (isTersusMvpS1Capture(video)) {
-                const auto cap = loadTersusMvpS1Capture(video);
-                const auto summary = io::readMcapSummary(cap.mcap_path);
+            } else if (isLidarRigCapture(video)) {
+                const auto cap = loadLidarRigCapture(video);
                 lens_count = cap.cameras.size();
                 lens_names.reserve(lens_count);
                 active_lenses.reserve(lens_count);
-                for (const auto& c : cap.cameras) {
-                    lens_names.push_back(c.name);
-                    const auto cid = summary.findChannelByTopic(c.topic);
-                    const bool recorded =
-                        cid.has_value() &&
-                        (summary.channel_message_counts.empty() || summary.channelMessageCount(*cid) > 0);
+                const ResolvedLidarChannels channels =
+                    cap.isRos1Bag() ? resolveLidarRigChannels(cap, io::readRosbagSummary(cap.mcap_path))
+                                    : resolveLidarRigChannels(cap, io::readMcapSummary(cap.mcap_path));
+                for (size_t i = 0; i < cap.cameras.size(); ++i) {
+                    lens_names.push_back(cap.cameras[i].name);
+                    const bool recorded = i < channels.cameras.size() && channels.cameras[i].has_value() &&
+                                          (!channels.has_stats || channels.camera_counts[i] > 0);
                     active_lenses.push_back(recorded);
                 }
             } else if (isImageSequenceDirectory(video)) {

@@ -700,13 +700,14 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] std::vector<DialogFilter> slamCaptureFilters() {
             std::vector<std::string> extensions;
-            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 3);
+            extensions.reserve(lfs::io::video::kSupportedVideoExtensions.size() + 4);
             for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
                 extensions.emplace_back(ext);
             extensions.emplace_back(".insv");
             extensions.emplace_back(".osv");
             extensions.emplace_back(".mcap");
-            return {makeFilter("Video & MCAP Captures", std::move(extensions))};
+            extensions.emplace_back(".bag");
+            return {makeFilter("Video, MCAP & ROS Bag Captures", std::move(extensions))};
         }
 
         [[nodiscard]] std::vector<DialogFilter> newProjectSourceFilters() {
@@ -718,6 +719,7 @@ namespace lfs::vis::gui {
             all_extensions.emplace_back(".insv");
             all_extensions.emplace_back(".osv");
             all_extensions.emplace_back(".mcap");
+            all_extensions.emplace_back(".bag");
             auto filters = std::vector<DialogFilter>{makeFilter("Supported Files", std::move(all_extensions))};
             auto splat = pointCloudFilters();
             auto captures = slamCaptureFilters();

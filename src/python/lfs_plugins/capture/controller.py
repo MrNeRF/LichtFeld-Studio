@@ -295,6 +295,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.metadata: dict[str, Any] = {}
         self.lenses: list[dict[str, Any]] = []
         self.lens_count = 1
+        self._timeline_lens = 0
         self.is_fisheye = False
         self.frame_count = 0
         self.duration = 0.0
@@ -314,6 +315,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_preview_failed = False
         self._frame_preview_error_dismissed = False
         self.displayed: tuple[int, lf.Tensor | None, lf.Tensor | None] = (-1, None, None)
+        self._displayed_lens_frames: tuple[int | None, int | None] = (None, None)
 
         # Canonical CaptureRange
         self.capture_range = lf.capture.CaptureRange()
@@ -631,7 +633,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         for path in picked:
             normalized = os.path.abspath(logical_path(path))
             key = os.path.normcase(normalized)
-            if Path(normalized).suffix.lower() != ".mcap" and key not in seen:
+            if Path(normalized).suffix.lower() not in (".mcap", ".bag") and key not in seen:
                 seen.add(key)
                 merged.append(normalized)
         if merged != existing:
@@ -849,7 +851,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             time_range.in_time = self.capture_range.in_time
             time_range.out_time = self.capture_range.out_time
             time_range.excluded_spans = self.capture_range.excluded_spans
-            self._mask_review_frames = self.source.select_frames(time_range) if self.source is not None else []
+            self._mask_review_frames = (
+                self._select_frames_for_lens(self.source, time_range, self._active_timeline_lens())
+                if self.source is not None
+                else []
+            )
             self._mask_review_revision = self.range_rev
         span = self._clip_span(index) if self.clips else (0, len(self.frame_times))
         if span is None:
@@ -978,7 +984,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._begin_clip_edits()
         first, stop = span
         begin, end = self._clip_trims.get(index, span)
-        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(self._active_timeline_lens(), seconds))))
         if edge == "in":
             begin = min(frame, end - 1)
         else:
@@ -1051,7 +1057,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         draft = self.range_draft()
         first, stop = self.review_clip_span() or (0, len(self.frame_times))
         if value is None:
-            frame = int(self.source.nearest_frame(0, self.playhead))
+            frame = int(self.source.nearest_frame(self._active_timeline_lens(), self.playhead))
             if not first <= frame < stop:
                 self._set_range_editor_error(lf.ui.tr("video_extractor.playhead_outside_clip"))
                 return
@@ -1107,7 +1113,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if not intervals or self.source is None:
             return
         first, stop = span or (0, len(self.frame_times))
-        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, self.playhead))))
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(self._active_timeline_lens(), self.playhead))))
         if edge == "in":
             old = next((interval for interval in intervals if frame < interval[1]), intervals[-1])
             new = min(frame, old[1] - 1), old[1]
@@ -1354,6 +1360,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     b_videos = list(bundle.get("videos", []) or [])
                     b_mcap = list(bundle.get("mcap", []) or [])
                     b_seq = list(bundle.get("image_sequences", []) or [])
+                    if len(b_mcap) > 1 or (b_mcap and (b_videos or b_seq)):
+                        self.error = (
+                            "Multiple LiDAR rig recordings or mixed video and LiDAR captures cannot be opened together; "
+                            "select a single capture folder or recording file."
+                        )
+                        if self.source is None:
+                            self.status[1] = "error"
+                        self.touch()
+                        return
                     if b_videos:
                         # Keep explicit selections (including videos discovered inside dropped
                         # folders) in timeline drop order. The classifier naturally sorts sources
@@ -1410,6 +1425,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 norm = os.path.abspath(logical_path(raw_list[0]))
             else:
                 seen_multi: set[str] = set()
+                rig_containers: list[str] = []
                 for item in raw_list:
                     n = os.path.abspath(logical_path(item))
                     if not Path(n).exists():
@@ -1418,13 +1434,25 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                             self.status[1] = "error"
                         self.touch()
                         return
-                    if Path(n).suffix.lower() == ".mcap":
+                    if Path(n).suffix.lower() in (".mcap", ".bag"):
+                        if n not in seen_multi:
+                            seen_multi.add(n)
+                            rig_containers.append(n)
                         continue
                     if n not in seen_multi:
                         seen_multi.add(n)
                         multi_paths.append(n)
+                if len(rig_containers) > 1 or (rig_containers and multi_paths):
+                    self.error = (
+                        "Multiple LiDAR rig recordings cannot be opened together; "
+                        "select a single capture folder or recording file."
+                    )
+                    if self.source is None:
+                        self.status[1] = "error"
+                    self.touch()
+                    return
                 if not multi_paths:
-                    norm = os.path.abspath(logical_path(raw_list[0]))
+                    norm = rig_containers[0] if rig_containers else os.path.abspath(logical_path(raw_list[0]))
                 elif len(multi_paths) == 1:
                     norm = multi_paths[0]
                     multi_paths = []
@@ -1493,7 +1521,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 src = lf.capture.open(multi_paths or norm, cancellation=cancellation)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
-            times = [float(t) for t in src.frame_times(0)]
+            timeline_lens = self._select_timeline_lens(src)
+            times = [float(t) for t in src.frame_times(timeline_lens)]
             vpaths = list(getattr(src, "video_paths", []) or multi_paths)
             clips = list(src.clips()) if hasattr(src, "clips") else []
             if meta.get("packed_fisheye_layout"):
@@ -1527,7 +1556,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     resolved = lf.slam.resolve_capture_path(norm) or norm
                 except Exception:
                     pass
-            rep = meta if src.kind == "video" else {}
+            rep = meta if meta else {}
             if not rep:
                 try:
                     rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
@@ -1602,7 +1631,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         estimate_occluders = self.is_fisheye and self.frame_count >= 16
         is_video = self.source_kind == "video"
 
-        frame_count = src.frame_count(0)
+        timeline_lens = self._active_timeline_lens(src)
+        frame_count = src.frame_count(timeline_lens)
         stride = max(1, frame_count // 48)
         self.sharpness = [math.nan] * frame_count
         self.sharpness_progress = (0, 0)
@@ -1641,13 +1671,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.post(_apply_occ)
             if not is_video:
                 if self.source is src and getattr(self, "color_revision", 0) == color_rev:
-                    scores = src.compute_sharpness(0, 160, stride)
+                    scores = src.compute_sharpness(timeline_lens, 160, stride)
                     self.post(lambda: _publish_sharpness(0, scores))
                 return
             for completed, index in enumerate(indices, 1):
                 if self.source is not src or getattr(self, "color_revision", 0) != color_rev:
                     return
-                score = src.compute_sharpness(0, 160, 1, index, index + 1)
+                score = src.compute_sharpness(timeline_lens, 160, 1, index, index + 1)
                 self.post(lambda index=index, score=score, completed=completed:
                           _publish_sharpness(index, score, completed))
 
@@ -1687,18 +1717,19 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                  opening_input_color, opened_color) = job.result()
                 duration = float(src.duration)
                 source_kind = str(src.kind).split(".")[-1].lower()
-                frame_count = int(src.frame_count(0))
+                lens_count = max(1, int(src.lens_count))
+                frame_count = max((int(src.frame_count(l)) for l in range(min(2, lens_count))), default=0)
                 capture_range = lf.capture.CaptureRange()
                 capture_range.reset(duration)
                 circles = [None, None]
-                lens_count = max(1, int(src.lens_count))
                 for lens in range(min(2, lens_count)):
                     spec = lenses[lens] if lens < len(lenses) else None
                     frame = first[lens]
                     h, w = (int(frame.shape[0]), int(frame.shape[1])) if frame is not None else (mk.PREVIEW_PX, mk.PREVIEW_PX)
                     if spec is not None and spec.get("is_fisheye", False):
                         circles[lens] = mk.lens_circle(
-                            float(spec["cx"]), float(spec["cy"]), int(spec["width"]), int(spec["height"]), w, h
+                            float(spec["cx"]), float(spec["cy"]), int(spec["width"]), int(spec["height"]), w, h,
+                            radius_fraction=float(spec.get("circle_radius_fraction", mk.ENGINE_CIRCLE_FRAC)),
                         )
                     else:
                         circles[lens] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
@@ -1739,6 +1770,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     opening_input_color, opening_clip_colors, clips)
                 self._sync_source_color_options()
                 self.lens_count = lens_count
+                self._timeline_lens = self._select_timeline_lens(src)
                 self.is_fisheye = is_fisheye
                 self.frame_count = frame_count
                 self.duration = duration
@@ -2082,13 +2114,127 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return True
 
     @staticmethod
-    def _decode_frame_preview(source, index, max_dim=0):
+    def _available_lenses(source) -> list[int]:
+        if source is None:
+            return []
+        lens_count = min(2, max(1, int(getattr(source, "lens_count", 1))))
+        fc = getattr(source, "frame_count", None)
+        if not callable(fc):
+            return list(range(lens_count))
+        return [l for l in range(lens_count) if int(fc(l)) > 0]
+
+    @classmethod
+    def _select_timeline_lens(cls, source, *, fallback_lens_count: int = 1) -> int:
+        if source is None:
+            return 0
+        raw_lc = getattr(source, "lens_count", None)
+        lens_count = min(2, max(1, int(raw_lc if raw_lc is not None else fallback_lens_count)))
+        fc = getattr(source, "frame_count", None)
+        if not callable(fc):
+            return 0
+        best_lens = 0
+        best_count = -1
+        for lens in range(lens_count):
+            cnt = int(fc(lens))
+            if cnt > best_count:
+                best_count = cnt
+                best_lens = lens
+        return best_lens if best_count > 0 else 0
+
+    def _active_timeline_lens(self, source=None) -> int:
+        src = self.source if source is None else source
+        if src is None:
+            return 0
+        if src is self.source:
+            tl = getattr(self, "_timeline_lens", None)
+            if isinstance(tl, int) and tl >= 0:
+                fc = getattr(src, "frame_count", None)
+                if not callable(fc) or int(fc(tl)) > 0:
+                    return tl
+        return self._select_timeline_lens(src)
+
+    @staticmethod
+    def _select_frames_for_lens(source, capture_range, lens: int) -> list[int]:
+        if source is None:
+            return []
+        if lens != 0:
+            try:
+                return list(source.select_frames(capture_range, lens))
+            except TypeError:
+                pass
+        return list(source.select_frames(capture_range))
+
+    @classmethod
+    def _lens_frame_index(cls, source, lens: int, timeline_index: int, *,
+                          fallback_lens_count: int | None = None) -> int | None:
+        if source is None or lens < 0:
+            return None
+        raw_lc = getattr(source, "lens_count", None)
+        fc = getattr(source, "frame_count", None)
+        if raw_lc is not None:
+            lens_count = min(2, max(1, int(raw_lc)))
+        elif fallback_lens_count is not None:
+            lens_count = min(2, max(1, int(fallback_lens_count)))
+        else:
+            lens_count = 2
+        if lens >= lens_count:
+            return None
+        if not callable(fc):
+            return int(timeline_index)
+        cnt = int(fc(lens))
+        if cnt <= 0:
+            return None
+        primary_lens = cls._select_timeline_lens(source, fallback_lens_count=lens_count)
+        primary_cnt = int(fc(primary_lens))
+        idx = int(timeline_index)
+        if lens != primary_lens and cnt != primary_cnt and primary_cnt > 0:
+            ft = getattr(source, "frame_time", None)
+            nf = getattr(source, "nearest_frame", None)
+            if callable(ft) and callable(nf):
+                t = float(ft(primary_lens, max(0, min(primary_cnt - 1, idx))))
+                idx = int(nf(lens, t))
+        return max(0, min(cnt - 1, idx))
+
+    def _source_frame_for_lens(self, lens: int, timeline_index: int | None = None) -> int | None:
+        t_idx = self.frame if timeline_index is None else int(timeline_index)
+        if t_idx == self.displayed[0]:
+            df = getattr(self, "_displayed_lens_frames", None)
+            if df is not None and 0 <= lens < len(df) and df[lens] is not None:
+                return int(df[lens])
+        if self.source is None:
+            return t_idx if 0 <= lens < min(2, max(1, int(getattr(self, "lens_count", 1) or 1))) else None
+        fallback_lc = max(int(getattr(self, "lens_count", 1) or 1), lens + 1) if getattr(self.source, "lens_count", None) is None and not callable(getattr(self.source, "frame_count", None)) else int(getattr(self, "lens_count", 1) or 1)
+        return self._lens_frame_index(self.source, lens, t_idx, fallback_lens_count=fallback_lc)
+
+    def _lens_frame_is_kept(self, lens: int, lens_frame: int) -> bool:
+        if self.source is not None and lens != self._active_timeline_lens():
+            fc = getattr(self.source, "frame_count", None)
+            ft = getattr(self.source, "frame_time", None)
+            if callable(fc) and callable(ft):
+                cnt = int(fc(lens))
+                if not 0 <= lens_frame < cnt:
+                    return False
+                return bool(self.capture_range.is_time_kept(float(ft(lens, lens_frame))))
+        return self.mask_frame_is_kept(lens_frame)
+
+    @classmethod
+    def _decode_frame_preview(cls, source, index, max_dim=0):
         try:
-            dual_lens = source.lens_count > 1
+            lens_count = min(2, max(1, int(getattr(source, "lens_count", 1))))
+            dual_lens = lens_count > 1
             max_dim = max_dim or (mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM)
-            left = source.read_preview(0, index, max_dim)
-            right = source.read_preview(1, index, max_dim) if dual_lens else None
-            return left, right
+            fc = getattr(source, "frame_count", None)
+            if not callable(fc):
+                left = source.read_preview(0, index, max_dim)
+                right = source.read_preview(1, index, max_dim) if dual_lens else None
+                return left, right
+            imgs: list[Any] = [None, None]
+            for lens in range(lens_count):
+                lens_idx = cls._lens_frame_index(source, lens, int(index))
+                if lens_idx is None:
+                    continue
+                imgs[lens] = source.read_preview(lens, lens_idx, max_dim)
+            return imgs[0], imgs[1]
         except Exception:
             return None, None
 
@@ -2128,13 +2274,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _accept_frame_preview(self, source, index, left, right) -> bool:
         if source is not self.source or index != self.frame:
             return False
-        if left is None or (source.lens_count > 1 and right is None):
+        avail = self._available_lenses(source)
+        need_left = (0 in avail) if avail else True
+        need_right = (1 in avail) if avail else (source.lens_count > 1)
+        if (need_left and left is None) or (need_right and right is None):
             if self.frame_preview_failed:
                 return False
             self.frame_preview_failed = True
             self._frame_preview_error_dismissed = False
             return True
         self.displayed = (index, left, right)
+        self._displayed_lens_frames = (
+            self._lens_frame_index(source, 0, index) if left is not None else None,
+            self._lens_frame_index(source, 1, index) if right is not None else None,
+        )
         self.displayed_color_revision = getattr(self, "color_revision", 0)
         self.frame_preview_failed = False
         self.frame_preview_revision += 1
@@ -2149,7 +2302,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         previous_clip = self.active_clip_index() if self.stage == 2 and len(self.clips) > 1 else None
         playhead = float(max(0.0, min(self.duration, seconds)))
-        idx = int(self.source.nearest_frame(0, playhead))
+        idx = int(self.source.nearest_frame(self._active_timeline_lens(), playhead))
         if self.timeline_mode == "mask" and not self.mask_frame_is_kept(idx):
             target = self.mask_review_frame(idx, self._mask_clip(idx))
             if target is None:
@@ -3279,7 +3432,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
             return []
-        return list(self.source.select_frames(self.capture_range)) if self.source is not None else []
+        return (
+            self._select_frames_for_lens(self.source, self.capture_range, self._active_timeline_lens())
+            if self.source is not None
+            else []
+        )
 
     def kept_count(self) -> int:
         return len(self.kept_indices())
@@ -3352,7 +3509,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _combined_erase_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         st_erase = self._static_erase_for(frame_idx)[lens]
-        fr_erase = self.frame_erase.get((lens, frame_idx))
+        src_idx = self._source_frame_for_lens(lens, frame_idx)
+        fr_erase = self.frame_erase.get((lens, src_idx)) if src_idx is not None else None
         if st_erase is None:
             return fr_erase
         if fr_erase is None:
@@ -3375,11 +3533,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         if not self.sam_enabled_for(frame_idx):
             return None
+        src_idx = self._source_frame_for_lens(lens, frame_idx)
+        if src_idx is None:
+            return None
         h, w = self._lens_shape(lens)
-        key = (lens, frame_idx)
+        key = (lens, src_idx)
         single = self.sam_single.get(key)
         job = self.mask_range_jobs.get((self._mask_clip(frame_idx), lens))
-        tracked = mk.valid_to_masked(job.preview_mask(int(frame_idx)), h, w) if job is not None else None
+        tracked = mk.valid_to_masked(job.preview_mask(int(src_idx)), h, w) if job is not None else None
         erase = self._combined_erase_for(lens, frame_idx)
         base = single if tracked is None else (
             tracked if single is None else lf.capture.combine_paint_masked_u8(h, w, tracked, single, None)
@@ -4475,8 +4636,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def user_paint(self, lens: int, frame_idx: int, *, include_people: bool = False,
                    include_external: bool = True) -> lf.Tensor | None:
         st = self._static_paint_for(frame_idx)[lens]
-        add = self.frame_add.get((lens, frame_idx))
-        erase = self.frame_erase.get((lens, frame_idx))
+        src_idx = self._source_frame_for_lens(lens, frame_idx)
+        add = self.frame_add.get((lens, src_idx)) if src_idx is not None else None
+        erase = self.frame_erase.get((lens, src_idx)) if src_idx is not None else None
         people = self.people_preview_for(lens, frame_idx) if include_people else None
         if people is not None:
             add = self._merge_people_paint(lens, add, people)
@@ -4749,7 +4911,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             tracked = self.tracked_overlay_mask_for(lens, idx)
             if tracked is not None and mk.any_nonzero(tracked):
                 return True
-            if (lens, idx) in self.sam_points or (lens, idx) in self.sam_boxes:
+            src_idx = self._source_frame_for_lens(lens, idx)
+            if src_idx is not None and ((lens, src_idx) in self.sam_points or (lens, src_idx) in self.sam_boxes):
                 return True
         return False
 
@@ -4943,16 +5106,39 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         clip = self._mask_clip(frame)
         n_lenses = min(2, self.lens_count)
-        before_add = {l: self.frame_add[(l, frame)].clone() for l in range(n_lenses) if (l, frame) in self.frame_add}
-        before_erase = {l: self.frame_erase[(l, frame)].clone() for l in range(n_lenses) if (l, frame) in self.frame_erase}
-        before_pts = {l: list(self.sam_points[(l, frame)]) for l in range(n_lenses) if (l, frame) in self.sam_points}
-        before_box = {l: self.sam_boxes[(l, frame)] for l in range(n_lenses) if (l, frame) in self.sam_boxes}
-        before_single = {l: self.sam_single[(l, frame)] for l in range(n_lenses) if (l, frame) in self.sam_single}
+        lens_frames = {l: self._source_frame_for_lens(l, frame) for l in range(n_lenses)}
+        before_add = {
+            l: self.frame_add[(l, lens_frames[l])].clone()
+            for l in range(n_lenses)
+            if lens_frames[l] is not None and (l, lens_frames[l]) in self.frame_add
+        }
+        before_erase = {
+            l: self.frame_erase[(l, lens_frames[l])].clone()
+            for l in range(n_lenses)
+            if lens_frames[l] is not None and (l, lens_frames[l]) in self.frame_erase
+        }
+        before_pts = {
+            l: list(self.sam_points[(l, lens_frames[l])])
+            for l in range(n_lenses)
+            if lens_frames[l] is not None and (l, lens_frames[l]) in self.sam_points
+        }
+        before_box = {
+            l: self.sam_boxes[(l, lens_frames[l])]
+            for l in range(n_lenses)
+            if lens_frames[l] is not None and (l, lens_frames[l]) in self.sam_boxes
+        }
+        before_single = {
+            l: self.sam_single[(l, lens_frames[l])]
+            for l in range(n_lenses)
+            if lens_frames[l] is not None and (l, lens_frames[l]) in self.sam_single
+        }
         before_seed = self.sam_seeds.get(clip)
 
         after_erase: dict[int, lf.Tensor] = {}
         st_paint = self._static_paint_for(frame)
         for l in range(n_lenses):
+            if lens_frames[l] is None:
+                continue
             has_static = st_paint[l] is not None and mk.any_nonzero(st_paint[l])
             has_rim = bool(self.mask_presets.get("rim", False) and l < len(self.occluders) and self.occluders[l] is not None)
             has_tracked = bool(self.sam_enabled_for(frame) and (clip, l) in self.mask_range_jobs)
@@ -4962,7 +5148,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 after_erase[l] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
 
         snap_color_rev = getattr(self, "color_revision", 0)
-        after_seed = None if (before_seed is not None and before_seed[1] == frame) else before_seed
+        after_seed = (
+            None
+            if (before_seed is not None and lens_frames.get(before_seed[0]) == before_seed[1])
+            else before_seed
+        )
         before = (before_add, before_erase, before_pts, before_box, before_single, before_seed, snap_color_rev)
         after = ({}, after_erase, {}, {}, {}, after_seed, snap_color_rev)
 
@@ -4971,10 +5161,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             singles_rev = rest[0] if rest else getattr(owner, "color_revision", 0)
             same_color = singles_rev == getattr(owner, "color_revision", 0)
             pending = getattr(owner, "_pending_sam_preview", None)
-            if pending is not None and pending[1] == frame:
+            if pending is not None and lens_frames.get(pending[0]) == pending[1]:
                 owner._pending_sam_preview = None
             for l in range(n_lenses):
-                key = (l, frame)
+                lf_idx = lens_frames[l]
+                if lf_idx is None:
+                    continue
+                key = (l, lf_idx)
                 if l in f_add:
                     owner.frame_add[key] = f_add[l].clone()
                 else:
@@ -5018,14 +5211,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         self.brush_end()
         scope, frame = self.paint_scope, self.frame
-        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(min(2, self.lens_count)))
+        n_lenses = min(2, self.lens_count)
+        target_frames = [
+            (self._source_frame_for_lens(lens, frame) if scope == "frame" else frame)
+            for lens in range(n_lenses)
+        ]
+        before = tuple(
+            self._brush_buffers(scope, lens, tf) if tf is not None else (None, None)
+            for lens, tf in enumerate(target_frames)
+        )
         if not any(buffer is not None for buffers in before for buffer in buffers):
             return
         after = tuple((None,) * len(buffers) for buffers in before)
 
         def restore(owner, values):
             for lens, buffers in enumerate(values):
-                owner._restore_brush_stroke(scope, lens, frame, buffers)
+                tf = target_frames[lens]
+                if tf is not None:
+                    owner._restore_brush_stroke(scope, lens, tf, buffers)
 
         restore(self, after)
         self._record_mask_edit(
@@ -5145,7 +5348,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     erase_list[lens] = mk.paint_buffer_for_frame(erase_list[lens], h, w)
                     mk.stamp_segment(erase_list[lens], p0, p1, radius, False, clip)
         else:
-            key = (lens, self.frame)
+            src_frame = self._source_frame_for_lens(lens, self.frame)
+            if src_frame is None:
+                return
+            key = (lens, src_frame)
             if erase:
                 if key in self.frame_add:
                     self.frame_add[key] = mk.paint_buffer_for_frame(self.frame_add[key], h, w)
@@ -5248,7 +5454,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.cancel_people()
         self.brush_end()
         p = (u, v)
-        scope, frame = ("people" if editing_people else self.paint_scope), self.frame
+        scope = "people" if editing_people else self.paint_scope
+        frame = self.frame
+        if scope == "frame":
+            src_frame = self._source_frame_for_lens(lens, self.frame)
+            if src_frame is None:
+                return
+            frame = src_frame
         effective_erase = (self.mask_tool == "erase") if erase is None else bool(erase)
         label = "capture.mask_erase" if effective_erase else "capture.mask_brush"
         if scope == "people":
@@ -5262,6 +5474,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             # Later strokes edit private copies so the shared undo entries stay immutable.
             self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
             self._stroke_history = (scope, lens, frame, label, before)
+        self._stroke_timeline_frame = self.frame
         self._stroke_erase = effective_erase
         self._stroke = (lens, p)
         self._stamp(lens, p, p, erase=effective_erase)
@@ -5275,7 +5488,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self._stroke is None:
             return
         scope, _, frame, _, _ = self._stroke_history
-        if frame != self.frame or (scope == "people" and not self.can_brush_people_proposal()) or (
+        stroke_timeline_frame = getattr(self, "_stroke_timeline_frame", frame)
+        if stroke_timeline_frame != self.frame or (scope == "people" and not self.can_brush_people_proposal()) or (
             scope != "people" and scope != self.paint_scope
         ):
             self.brush_end()
@@ -5411,13 +5625,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if self.source is None or not self.can_edit_masks():
             return
-        key = (lens, self.frame)
+        src_frame = self._source_frame_for_lens(lens, self.frame)
+        if src_frame is None:
+            return
+        key = (lens, src_frame)
         pts = self.sam_points.setdefault(key, [])
         pts.append((float(x), float(y), bool(positive)))
-        self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
+        self.sam_seeds[self._mask_clip(self.frame)] = key
         self.set_mask_preset("operator", True)
         self.lanes_rev += 1
-        self._submit_sam_preview(lens, self.frame)
+        self._submit_sam_preview(lens, src_frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
         if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
@@ -5428,15 +5645,25 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         by0, by1 = sorted((max(0.0, min(1.0, float(y0))), max(0.0, min(1.0, float(y1)))))
         if (bx1 - bx0) < 0.01 or (by1 - by0) < 0.01:
             return
-        key = (lens, self.frame)
+        src_frame = self._source_frame_for_lens(lens, self.frame)
+        if src_frame is None:
+            return
+        key = (lens, src_frame)
         self._edit_mask_box(key, (bx0, by0, bx1, by1))
 
     def _current_mask_box_key(self):
         seed = self.sam_seeds.get(self._mask_clip(self.frame))
-        if seed is not None and seed[1] == self.frame and seed in self.sam_boxes:
+        if (
+            seed is not None
+            and self._source_frame_for_lens(seed[0], self.frame) == seed[1]
+            and seed in self.sam_boxes
+        ):
             return seed
-        return next(((lens, self.frame) for lens in range(self.lens_count)
-                     if (lens, self.frame) in self.sam_boxes), None)
+        for lens in range(self.lens_count):
+            src_frame = self._source_frame_for_lens(lens, self.frame)
+            if src_frame is not None and (lens, src_frame) in self.sam_boxes:
+                return (lens, src_frame)
+        return None
 
     def has_mask_box(self) -> bool:
         return self._current_mask_box_key() is not None
@@ -5486,7 +5713,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         has_prompt = box is not None or bool(self.sam_points.get(key))
         if self._pending_sam_preview == key and (mask is not None or not has_prompt):
             self._pending_sam_preview = None
-        if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
+        is_current = self._source_frame_for_lens(lens, self.frame) == frame
+        if self.sam.key == key or (is_current and self.sam.phase == "queued"):
             self.sam.close()
         if box is None:
             self.sam_boxes.pop(key, None)
@@ -5500,7 +5728,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.sam_seeds.pop(clip, None)
         else:
             self.sam_seeds[clip] = seed
-        if frame == self.frame and has_prompt:
+        if is_current and has_prompt:
             if box is not None:
                 self.set_mask_preset("operator", True)
             if mask is None:
@@ -5513,7 +5741,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if getattr(self, "displayed_color_revision", current_rev) != current_rev:
                 return None
             displayed_idx, *frames = self.displayed
-            return frames[lens] if displayed_idx == frame_idx and lens < len(frames) else None
+            return (
+                frames[lens]
+                if self._source_frame_for_lens(lens, displayed_idx) == frame_idx and lens < len(frames)
+                else None
+            )
         if source.kind == "image_folder":
             return source.image_frame_path(lens, frame_idx)
         return bytes(source.read_encoded(lens, frame_idx))
@@ -5594,9 +5826,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         # A deferred prompt belongs to its frame. Resolve its image again after
         # the worker and the currently displayed color revision are ready.
-        if (self.stage != 3 or self.frame != frame
+        if (self.stage != 3 or self._source_frame_for_lens(lens, self.frame) != frame
                 or not self.can_edit_masks() or self.mask_edit_locked()
-                or not self.mask_frame_is_kept(frame) or self.sam.busy):
+                or not self._lens_frame_is_kept(lens, frame) or self.sam.busy):
             return
         if self.source.kind == "video" and self._sam_preview_input(lens, frame) is None:
             return
@@ -5666,7 +5898,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return bool(self.can_edit_masks() and self.source is not None
                     and self.people_proposal is None and self._active_range_job is None and not self.sam.busy
                     and not self.operator_mask_running()
-                    and key is not None and self.sam_enabled_for(key[1]) and self.mask_frame_is_kept(key[1])
+                    and key is not None and self.sam_enabled_for(key[1]) and self._lens_frame_is_kept(key[0], key[1])
                     and (self.sam_points.get(key) or self.sam_boxes.get(key)))
 
     def apply_mask_range(
@@ -5681,10 +5913,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.people_proposal is not None or self._active_range_job is not None:
             return False
         current_clip = self._mask_clip(self.frame)
-        default_lens, default_frame = self.sam_seeds.get(current_clip, (0, self.frame))
+        tl = self._active_timeline_lens()
+        default_lens, default_frame = self.sam_seeds.get(current_clip, (tl, self.frame))
         key = (int(default_lens if lens is None else lens), int(default_frame if seed_frame is None else seed_frame))
         lens, seed_frame = key
-        if not self.mask_frame_is_kept(seed_frame):
+        if not self._lens_frame_is_kept(lens, seed_frame):
             return False
         clip = self._mask_clip(seed_frame)
         if len(self.clips) > 1:
@@ -5724,13 +5957,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.touch()
             return False
 
+    def _lens_circle_radius_fraction(self, lens: int = 0) -> float:
+        if 0 <= lens < len(self.lenses):
+            return float(self.lenses[lens].get("circle_radius_fraction", mk.ENGINE_CIRCLE_FRAC))
+        return float(mk.ENGINE_CIRCLE_FRAC)
+
     def _launch_mask_range(self, lens, seed_frame, frame_window, *, selection, **prompt):
         reviewed = prompt.get("reviewed_border_offset") is not None
         return lf.capture.mask_range(
             source=self.source, range=selection, lens=lens, seed_frame=seed_frame,
             frame_window=frame_window, dilation=8,
             apply_lens_circle=not reviewed and self.mask_presets.get("circle", True) and self.is_fisheye,
-            circle_radius_fraction=mk.ENGINE_CIRCLE_FRAC, preview_mask_size=mk.PREVIEW_PX,
+            circle_radius_fraction=self._lens_circle_radius_fraction(lens), preview_mask_size=mk.PREVIEW_PX,
             cache_dir=_work_root(), **self.color_arguments(), **prompt,
         )
 
@@ -5770,6 +6008,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             sam_single_masks={key: mask for key, mask in self.sam_single.items() if self.sam_enabled_for(key[1])},
             range_jobs={key: job for key, job in self.mask_range_jobs.items() if self._sam_enabled_in_clip(key[0])},
             rim_occluders=self.occluders,
+            lens_circle_radius_fraction=self._lens_circle_radius_fraction(0),
+            lens_circle_radius_fractions=[
+                self._lens_circle_radius_fraction(l) for l in range(min(2, self.lens_count))
+            ],
         )
         if spec is not None and self.operator_mask_has_masks() and hasattr(spec, "merge_operator_job"):
             spec.merge_operator_job(self._operator_mask_job)
@@ -5863,7 +6105,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             tracked = self.tracked_mask_count()
             if tracked > 0:
                 parts.append(f"SAM 2 ({tracked} frames)")
-            elif any((lens, self.frame) in self.sam_single for lens in range(self.lens_count)):
+            elif any(
+                (src_f := self._source_frame_for_lens(lens, self.frame)) is not None
+                and (lens, src_f) in self.sam_single
+                for lens in range(self.lens_count)
+            ):
                 parts.append("SAM 2")
         return " · ".join(parts) if parts else "None"
 

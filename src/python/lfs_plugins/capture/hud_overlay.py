@@ -123,7 +123,11 @@ class CaptureHudOverlay(lf.ui.Panel):
     @staticmethod
     def _badge(s) -> str:
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
-            model = str((s.metadata or {}).get("device_model") or "MVP-S1")
+            meta = s.metadata or {}
+            vendor = str(meta.get("vendor") or "")
+            model = str(meta.get("device_model") or meta.get("model") or ("SHARE C1" if vendor == "share_c1" else "MVP-S1"))
+            if vendor == "share_c1" or model.lower().startswith("share"):
+                return model if model.lower().startswith("share") else f"SHARE {model}"
             return f"Tersus {model}"
         return lf.ui.tr("capture.tab_label")
 

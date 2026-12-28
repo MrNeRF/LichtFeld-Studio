@@ -2770,7 +2770,7 @@ if(TARGET lfs_slam)
     set_tests_properties(video_color_lut_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;fast" TIMEOUT 120)
 
     add_executable(slam_lidar_tests test_slam_lidar.cpp)
-    target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam ${PROJECT_SOURCE_DIR}/src/preprocessing/include)
     if(TARGET zstd::libzstd)
         set(_test_zstd_target zstd::libzstd)
     else()

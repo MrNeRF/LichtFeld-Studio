@@ -3825,7 +3825,8 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
-            if (!dropped_is_dir && (extension == ".mcap" || extension == ".insv" || extension == ".osv")) {
+            if (!dropped_is_dir &&
+                (extension == ".mcap" || extension == ".bag" || extension == ".insv" || extension == ".osv")) {
                 cmd::OpenSlamCapture{.path = dropped_path}.emit();
                 LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
@@ -3881,7 +3882,20 @@ namespace lfs::vis {
                 }
                 std::filesystem::path primary;
                 std::vector<std::filesystem::path> capture_paths;
-                if (!bundle.videos.empty()) {
+                if (bundle.has_conflicting_lidar_drop()) {
+                    // Preserve all conflicting source kinds so CaptureController displays an explicit error
+                    // instead of silently discarding dropped LiDAR recordings in favor of videos.
+                    capture_paths.reserve(
+                        bundle.videos.size() + bundle.mcap_paths.size() + bundle.image_sequence_dirs.size());
+                    for (auto& p : bundle.videos)
+                        capture_paths.push_back(std::move(p));
+                    for (auto& p : bundle.mcap_paths)
+                        capture_paths.push_back(std::move(p));
+                    for (auto& p : bundle.image_sequence_dirs)
+                        capture_paths.push_back(std::move(p));
+                    if (!capture_paths.empty())
+                        primary = capture_paths.front();
+                } else if (!bundle.videos.empty()) {
                     primary = bundle.videos.front();
                     capture_paths = std::move(bundle.videos);
                 } else if (!bundle.mcap_paths.empty()) {
@@ -3915,7 +3929,7 @@ namespace lfs::vis {
                     return static_cast<char>(std::tolower(character));
                 });
 
-            if ((ext == ".licht" || ext == ".mcap" || ext == ".insv" || ext == ".osv" ||
+            if ((ext == ".licht" || ext == ".mcap" || ext == ".bag" || ext == ".insv" || ext == ".osv" ||
                  lfs::io::video::is_supported_video_extension(ext)) &&
                 !lfs::core::native_fs::is_directory(filepath)) {
                 skipped_files.push_back(path_str);

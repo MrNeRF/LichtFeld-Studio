@@ -11,11 +11,14 @@
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
 #include "slam/capture_ops.hpp"
+#include "slam/capture_source.hpp"
 #include "tersus_mvp_s1.hpp"
 #include <core/image_io.hpp>
 #include <core/point_cloud.hpp>
+#include <core/slam_capture_path.hpp>
 #include <io/loader.hpp>
 #include <io/mcap_reader.hpp>
+#include <io/rosbag_reader.hpp>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -4151,4 +4154,1470 @@ TEST(LoopClosureAndGravityTest, MultiFloorSlabClearanceAndMicroSplitFlush) {
         builder.feedScan(40'000'000'000ULL + uint64_t(i) * 100'000'000ULL, dense_scan, kf0.R_WI, kf0.p_WI, uint32_t(i + 6), 10, calm_up, kf0);
     builder.flush();
     EXPECT_EQ(builder.submaps().size(), 2u);
+}
+
+namespace {
+    struct SyntheticRosbagMsg {
+        uint32_t conn_id = 0;
+        uint64_t log_time_ns = 0;
+        std::vector<uint8_t> data;
+    };
+
+    struct SyntheticRosbagConn {
+        uint32_t id = 0;
+        std::string topic;
+        std::string type;
+    };
+
+    std::vector<uint8_t> makeRosbagHeaderField(const std::string& key, const std::vector<uint8_t>& val) {
+        std::vector<uint8_t> out;
+        const uint32_t flen = static_cast<uint32_t>(key.size() + 1 + val.size());
+        appendLe<uint32_t>(out, flen);
+        out.insert(out.end(), key.begin(), key.end());
+        out.push_back('=');
+        out.insert(out.end(), val.begin(), val.end());
+        return out;
+    }
+
+    std::vector<uint8_t> makeRosbagHeaderFieldU8(const std::string& k, const uint8_t v) {
+        return makeRosbagHeaderField(k, {v});
+    }
+    std::vector<uint8_t> makeRosbagHeaderFieldU32(const std::string& k, const uint32_t v) {
+        std::vector<uint8_t> b(4);
+        std::memcpy(b.data(), &v, 4);
+        return makeRosbagHeaderField(k, b);
+    }
+    std::vector<uint8_t> makeRosbagHeaderFieldU64(const std::string& k, const uint64_t v) {
+        std::vector<uint8_t> b(8);
+        std::memcpy(b.data(), &v, 8);
+        return makeRosbagHeaderField(k, b);
+    }
+    std::vector<uint8_t> makeRosbagHeaderFieldTime(const std::string& k, const uint64_t ns) {
+        std::vector<uint8_t> b(8);
+        const uint32_t sec = static_cast<uint32_t>(ns / 1'000'000'000ULL);
+        const uint32_t nsec = static_cast<uint32_t>(ns % 1'000'000'000ULL);
+        std::memcpy(b.data(), &sec, 4);
+        std::memcpy(b.data() + 4, &nsec, 4);
+        return makeRosbagHeaderField(k, b);
+    }
+    std::vector<uint8_t> makeRosbagHeaderFieldStr(const std::string& k, const std::string& s) {
+        return makeRosbagHeaderField(k, std::vector<uint8_t>(s.begin(), s.end()));
+    }
+
+    void appendRosbagRecord(std::vector<uint8_t>& dst, const std::vector<uint8_t>& hdr, const std::vector<uint8_t>& data) {
+        appendLe<uint32_t>(dst, static_cast<uint32_t>(hdr.size()));
+        dst.insert(dst.end(), hdr.begin(), hdr.end());
+        appendLe<uint32_t>(dst, static_cast<uint32_t>(data.size()));
+        dst.insert(dst.end(), data.begin(), data.end());
+    }
+
+    void writeSyntheticRos1Bag(
+        const std::filesystem::path& path,
+        const std::vector<SyntheticRosbagConn>& conns,
+        const std::vector<std::vector<SyntheticRosbagMsg>>& chunks) {
+        std::vector<uint8_t> out;
+        const std::string magic = "#ROSBAG V2.0\n";
+        out.insert(out.end(), magic.begin(), magic.end());
+
+        // Reserve fixed-size bag header record (updated once index_pos is known).
+        const size_t bag_hdr_pos = out.size();
+        auto makeBagHeader = [&](const uint64_t index_pos) {
+            std::vector<uint8_t> h;
+            auto add = [&](const std::vector<uint8_t>& f) { h.insert(h.end(), f.begin(), f.end()); };
+            add(makeRosbagHeaderFieldU8("op", 0x03));
+            add(makeRosbagHeaderFieldU64("index_pos", index_pos));
+            add(makeRosbagHeaderFieldU32("conn_count", static_cast<uint32_t>(conns.size())));
+            add(makeRosbagHeaderFieldU32("chunk_count", static_cast<uint32_t>(chunks.size())));
+            return h;
+        };
+        const auto placeholder_hdr = makeBagHeader(0);
+        appendRosbagRecord(out, placeholder_hdr, {});
+
+        struct BuiltChunkInfo {
+            uint64_t chunk_pos = 0;
+            uint64_t start_ns = 0;
+            uint64_t end_ns = 0;
+            std::map<uint32_t, std::vector<std::pair<uint64_t, uint32_t>>> per_conn_index;
+        };
+        std::vector<BuiltChunkInfo> built_chunks;
+        built_chunks.reserve(chunks.size());
+
+        for (const auto& cmsgs : chunks) {
+            BuiltChunkInfo bi;
+            bi.chunk_pos = out.size();
+            bi.start_ns = std::numeric_limits<uint64_t>::max();
+            bi.end_ns = 0;
+
+            std::vector<uint8_t> inner;
+            for (const auto& m : cmsgs) {
+                const uint32_t off = static_cast<uint32_t>(inner.size());
+                bi.start_ns = std::min(bi.start_ns, m.log_time_ns);
+                bi.end_ns = std::max(bi.end_ns, m.log_time_ns);
+                bi.per_conn_index[m.conn_id].emplace_back(m.log_time_ns, off);
+
+                std::vector<uint8_t> mh;
+                auto add = [&](const std::vector<uint8_t>& f) { mh.insert(mh.end(), f.begin(), f.end()); };
+                add(makeRosbagHeaderFieldU8("op", 0x02));
+                add(makeRosbagHeaderFieldU32("conn", m.conn_id));
+                add(makeRosbagHeaderFieldTime("time", m.log_time_ns));
+                appendRosbagRecord(inner, mh, m.data);
+            }
+            if (bi.start_ns == std::numeric_limits<uint64_t>::max())
+                bi.start_ns = 0;
+
+            std::vector<uint8_t> ch;
+            auto addc = [&](const std::vector<uint8_t>& f) { ch.insert(ch.end(), f.begin(), f.end()); };
+            addc(makeRosbagHeaderFieldU8("op", 0x05));
+            addc(makeRosbagHeaderFieldStr("compression", "none"));
+            addc(makeRosbagHeaderFieldU32("size", static_cast<uint32_t>(inner.size())));
+            appendRosbagRecord(out, ch, inner);
+
+            // Emit op=0x04 IndexData records right after chunk for O(index) random access.
+            for (const auto& [cid, entries] : bi.per_conn_index) {
+                std::vector<uint8_t> ih;
+                auto addi = [&](const std::vector<uint8_t>& f) { ih.insert(ih.end(), f.begin(), f.end()); };
+                addi(makeRosbagHeaderFieldU8("op", 0x04));
+                addi(makeRosbagHeaderFieldU32("ver", 1));
+                addi(makeRosbagHeaderFieldU32("conn", cid));
+                addi(makeRosbagHeaderFieldU32("count", static_cast<uint32_t>(entries.size())));
+                std::vector<uint8_t> ibuf;
+                for (const auto& [ts, off] : entries) {
+                    appendLe<uint32_t>(ibuf, static_cast<uint32_t>(ts / 1'000'000'000ULL));
+                    appendLe<uint32_t>(ibuf, static_cast<uint32_t>(ts % 1'000'000'000ULL));
+                    appendLe<uint32_t>(ibuf, off);
+                }
+                appendRosbagRecord(out, ih, ibuf);
+            }
+            built_chunks.push_back(std::move(bi));
+        }
+
+        const uint64_t index_pos = out.size();
+        // Patch bag header with real index_pos.
+        const auto final_hdr = makeBagHeader(index_pos);
+        ASSERT_EQ(final_hdr.size(), placeholder_hdr.size());
+        std::memcpy(out.data() + bag_hdr_pos + 4, final_hdr.data(), final_hdr.size());
+
+        // Write Connection records.
+        for (const auto& c : conns) {
+            std::vector<uint8_t> ch;
+            auto addc = [&](const std::vector<uint8_t>& f) { ch.insert(ch.end(), f.begin(), f.end()); };
+            addc(makeRosbagHeaderFieldU8("op", 0x07));
+            addc(makeRosbagHeaderFieldU32("conn", c.id));
+            addc(makeRosbagHeaderFieldStr("topic", c.topic));
+            std::vector<uint8_t> cdata;
+            auto addd = [&](const std::vector<uint8_t>& f) { cdata.insert(cdata.end(), f.begin(), f.end()); };
+            addd(makeRosbagHeaderFieldStr("topic", c.topic));
+            addd(makeRosbagHeaderFieldStr("type", c.type));
+            addd(makeRosbagHeaderFieldStr("md5sum", "00000000000000000000000000000000"));
+            appendRosbagRecord(out, ch, cdata);
+        }
+        // Write ChunkInfo records.
+        for (const auto& bi : built_chunks) {
+            std::vector<uint8_t> cih;
+            auto addci = [&](const std::vector<uint8_t>& f) { cih.insert(cih.end(), f.begin(), f.end()); };
+            addci(makeRosbagHeaderFieldU8("op", 0x06));
+            addci(makeRosbagHeaderFieldU32("ver", 1));
+            addci(makeRosbagHeaderFieldU64("chunk_pos", bi.chunk_pos));
+            addci(makeRosbagHeaderFieldTime("start_time", bi.start_ns));
+            addci(makeRosbagHeaderFieldTime("end_time", bi.end_ns));
+            addci(makeRosbagHeaderFieldU32("count", static_cast<uint32_t>(bi.per_conn_index.size())));
+            std::vector<uint8_t> cibuf;
+            for (const auto& [cid, entries] : bi.per_conn_index) {
+                appendLe<uint32_t>(cibuf, cid);
+                appendLe<uint32_t>(cibuf, static_cast<uint32_t>(entries.size()));
+            }
+            appendRosbagRecord(out, cih, cibuf);
+        }
+
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    }
+
+    void appendShareSignatureTrailer(const std::filesystem::path& path) {
+        std::ofstream f(path, std::ios::binary | std::ios::app);
+        f << "\n===SCXOS_BAG_SIGNATURE_V2===\n"
+          << R"({"device_sn":"EC1TEST001","version":"2.0"})"
+          << "\n===SCXOS_BAG_SIGNATURE_V2===\n";
+    }
+
+    std::vector<uint8_t> encodeRos1HeaderPayload(const uint32_t seq, const uint64_t stamp_ns,
+                                                 const std::string& frame_id) {
+        std::vector<uint8_t> b;
+        appendLe<uint32_t>(b, seq);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(stamp_ns / 1'000'000'000ULL));
+        appendLe<uint32_t>(b, static_cast<uint32_t>(stamp_ns % 1'000'000'000ULL));
+        appendStr(b, frame_id);
+        return b;
+    }
+
+    std::vector<uint8_t> encodeShareSyncMsg(const uint64_t sync_ns, const uint64_t pps_ns) {
+        auto b = encodeRos1HeaderPayload(1, pps_ns, "sync");
+        appendLe<uint16_t>(b, 1);
+        appendLe<uint16_t>(b, 2);
+        appendLe<uint32_t>(b, static_cast<uint32_t>(sync_ns / 1'000'000'000ULL));
+        appendLe<uint32_t>(b, static_cast<uint32_t>(sync_ns % 1'000'000'000ULL));
+        appendStr(b, "sync");
+        appendLe<uint32_t>(b, 0);
+        appendLe<uint32_t>(b, 0);
+        appendStr(b, "");
+        appendLe<uint32_t>(b, static_cast<uint32_t>(pps_ns / 1'000'000'000ULL));
+        appendLe<uint32_t>(b, static_cast<uint32_t>(pps_ns % 1'000'000'000ULL));
+        appendStr(b, "pps");
+        return b;
+    }
+
+    std::vector<uint8_t> encodeShareLidarBaseInfo(const uint64_t stamp_ns, const int16_t core_temp_raw,
+                                                  const int16_t time_sync_type) {
+        auto b = encodeRos1HeaderPayload(1, stamp_ns, "livox");
+        appendLe<int16_t>(b, 1);              // cur_work_state
+        appendLe<int16_t>(b, core_temp_raw);  // core_temp (0.01 C)
+        appendLe<int64_t>(b, 0);              // last_sync_time
+        appendLe<int64_t>(b, 0);              // local_time_now
+        appendLe<int64_t>(b, -7950);          // time_offset
+        appendLe<int16_t>(b, time_sync_type); // 2 = GPS/PPS
+        appendLe<uint16_t>(b, 0);             // lidar_diag_status
+        for (int i = 0; i < 8; ++i)
+            appendLe<uint32_t>(b, 0);
+        return b;
+    }
+
+    std::vector<uint8_t> encodeRos1CompressedImagePayload(const uint64_t stamp_ns,
+                                                          const std::vector<uint8_t>& jpeg_bytes) {
+        auto b = encodeRos1HeaderPayload(1, stamp_ns, "cam");
+        appendStr(b, "jpeg");
+        appendLe<uint32_t>(b, static_cast<uint32_t>(jpeg_bytes.size()));
+        b.insert(b.end(), jpeg_bytes.begin(), jpeg_bytes.end());
+        return b;
+    }
+} // namespace
+
+TEST(SlamLidarTest, ShareC1PolyFisheyeFitDomainAndRectangularColorization) {
+    // Exact factory POLYFISHEYE parameters from SHARE C1 StAndrews calibration.yaml.
+    const std::array<double, 6> k_left = {
+        -1.4030199487616990e-02, 3.1807189284775481e-02, -9.2075770146589825e-02,
+        8.1478001158531363e-02, -3.8017135085772265e-02, 5.4661279251991789e-03};
+    const std::array<double, 6> k_right = {
+        6.2427827414271919e-03, -4.7126249167536625e-02, 6.1470911547403924e-02,
+        -7.4913589091253119e-02, 4.2342678679588838e-02, -1.0884105069880306e-02};
+
+    TersusCameraCalibration left, right;
+    ASSERT_TRUE(fitPolyFisheyeToOpenCvFisheye(
+        k_left, 636.96450423255123, -0.017671144159044461, 636.96801724603415,
+        961.49358628954531, 594.51938204973385, 1920, 1200, 120.0, left));
+    ASSERT_TRUE(fitPolyFisheyeToOpenCvFisheye(
+        k_right, 638.13494931286232, -0.00030204732851442742, 638.12328651852988,
+        971.17679545559406, 594.10582562826505, 1920, 1200, 120.0, right));
+
+    for (const auto& cam : {left, right}) {
+        EXPECT_TRUE(cam.cropped_rectangular_fisheye);
+        EXPECT_LT(cam.poly_fit_rms_px, 0.03);
+        EXPECT_LT(cam.poly_fit_max_px, 0.06);
+        EXPECT_GT(cam.circle_radius_fraction, 0.78);
+        EXPECT_GT(cam.validCircleRadiusPx(), 940.0);
+        EXPECT_GT(cam.theta_max, 1.75);
+        // Domain helper used by Visual-LiDAR BA MUST NOT crush 1920x1200 to 0.97 rad!
+        EXPECT_GT(cam.computeDomainThetaMax(cam.k, std::min(cam.fx, cam.fy)), 1.75);
+    }
+
+    // Rectangular colorization MUST sample pixels at wide horizontal offsets (u ~ 1800, r ~ 840 px)
+    // that the old Tersus 0.455*min(W,H) = 546 px mask would wrongly reject.
+    PreviewImageBuffer img;
+    img.width = 480;
+    img.height = 300;
+    img.rgb.assign(size_t(img.width) * size_t(img.height) * 3, 200);
+    img.R_WC = Eigen::Matrix3d::Identity();
+    img.C_W = Eigen::Vector3d::Zero();
+
+    std::vector<uint8_t> lowres_mask;
+    int mw = 0, mh = 0;
+    const auto native_mask = buildNativeFisheyeMask(left, {&img}, lowres_mask, mw, mh);
+    ASSERT_EQ(native_mask.shape()[0], 1200u);
+    ASSERT_EQ(native_mask.shape()[1], 1920u);
+    // Horizontal edge (x=1850, y=600) is inside the lens barrel (r=889 < 969) -> valid!
+    EXPECT_EQ(native_mask.ptr<uint8_t>()[600 * 1920 + 1850], 255u);
+    // Far dark barrel corner (x=10, y=10) is outside (r=1119 > 969) -> masked!
+    EXPECT_EQ(native_mask.ptr<uint8_t>()[10 * 1920 + 10], 0u);
+
+    // Unproject a wide-angle horizontal pixel (1820, 600) and verify sampleColorFromImage accepts it.
+    const auto ray = rig::unproject(left.toRigLensCalibration(), Eigen::Vector2d(1820.0, 600.0));
+    ASSERT_TRUE(ray.has_value());
+    Eigen::Vector3f rgb;
+    float weight = 0.0f;
+    EXPECT_TRUE(sampleColorFromImage(img, left, (*ray) * 5.0, lowres_mask.data(), mw, mh, rgb, weight));
+    EXPECT_GT(weight, 0.0f);
+}
+
+TEST(SlamLidarTest, ShareC1ClockMappingPpsInterpolationAndFallback) {
+    LidarRigClock clk;
+    clk.first_log_ns = 1'792'889'598'000'000'000ULL;
+    clk.has_split_clock = true;
+    const uint64_t mcu0 = 1'735'725'826'000'000'000ULL;
+    const uint64_t off0 = 57'163'771'810'000'000ULL;
+    // Simulate 10 ms drift over 400 s
+    clk.pps_anchors = {
+        {mcu0, mcu0 + off0},
+        {mcu0 + 400'000'000'000ULL, mcu0 + 400'000'000'000ULL + off0 + 10'000'000ULL},
+    };
+    // Midpoint at +200 s should interpolate +5 ms offset cleanly.
+    const uint64_t mid_mcu = mcu0 + 200'000'000'000ULL;
+    const auto mapped = clk.sensorToHostNs(mid_mcu);
+    ASSERT_TRUE(mapped.has_value());
+    EXPECT_EQ(*mapped, mid_mcu + off0 + 5'000'000ULL);
+    EXPECT_NEAR(clk.sensorSeconds(mid_mcu), 199.815, 1e-6);
+
+    // Fallback when auxiliary info bag is absent.
+    LidarRigClock fb;
+    fb.first_log_ns = clk.first_log_ns;
+    fb.has_split_clock = true;
+    fb.setFallbackAnchorIfEmpty(mcu0, clk.first_log_ns + 500'000ULL);
+    EXPECT_NEAR(fb.sensorSeconds(mcu0 + 12'500'000'000ULL), 12.5005, 1e-6);
+}
+
+TEST(SlamLidarTest, ShareC1ExposureOffsetVisualBaConvergence) {
+    // Verify Visual-LiDAR BA preserves individual exposure poses (frame_dR/frame_dp) under stereo skew.
+    TersusCameraCalibration cam_l, cam_r;
+    cam_l.name = "left";
+    cam_l.width = 1920;
+    cam_l.height = 1200;
+    cam_l.fx = 640.0;
+    cam_l.fy = 640.0;
+    cam_l.cx = 960.0;
+    cam_l.cy = 600.0;
+    cam_l.k = {0.0, 0.0, 0.0, 0.0};
+    cam_l.theta_max = 1.85;
+    cam_l.cropped_rectangular_fisheye = true;
+    cam_l.circle_radius_fraction = 0.80;
+    cam_l.R_cam_imu = Eigen::Matrix3d::Identity();
+    cam_l.t_cam_imu = Eigen::Vector3d(-0.05, 0.0, 0.0);
+
+    cam_r = cam_l;
+    cam_r.name = "right";
+    cam_r.t_cam_imu = Eigen::Vector3d(0.05, 0.0, 0.0);
+
+    // 12 rig pairs moving forward along +Z with a large 1.5 deg yaw skew between left and right exposures.
+    const Eigen::Matrix3d dR_skew_l = Eigen::AngleAxisd(-0.013, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3d dR_skew_r = Eigen::AngleAxisd(+0.013, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d dp_skew_l(0.0, 0.0, -0.02);
+    const Eigen::Vector3d dp_skew_r(0.0, 0.0, +0.02);
+
+    std::vector<CapturedRigPair> pairs(12);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        pairs[k].pair_index = k;
+        pairs[k].timestamp_ns = uint64_t(k) * 500'000'000ULL;
+        pairs[k].R_WI_lidar = Eigen::AngleAxisd(0.05 * double(k), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        pairs[k].p_WI_lidar = Eigen::Vector3d(0.2 * std::sin(0.4 * double(k)), 0.0, 0.6 * double(k));
+        pairs[k].R_WI = pairs[k].R_WI_lidar;
+        pairs[k].p_WI = pairs[k].p_WI_lidar;
+        pairs[k].frame_dR = {dR_skew_l, dR_skew_r};
+        pairs[k].frame_dp = {dp_skew_l, dp_skew_r};
+    }
+
+    // Generate 80 3D points observed cleanly at each lens's exact exposure pose, then perturb initial poses.
+    std::vector<VisualTrack> tracks;
+    const std::vector<TersusCameraCalibration> cams = {cam_l, cam_r};
+    for (int ix = -4; ix <= 4; ++ix) {
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const Eigen::Vector3d X_gt(double(ix) * 1.1 + 0.15, double(iy) * 0.9 - 0.1, 4.0 + double(iz) * 4.5);
+                VisualTrack tr;
+                tr.X = X_gt + Eigen::Vector3d(0.02, -0.01, 0.02);
+                tr.active = true;
+                for (size_t k = 0; k < pairs.size(); ++k) {
+                    for (size_t l = 0; l < 2; ++l) {
+                        Eigen::Matrix3d R_wc;
+                        Eigen::Vector3d C_w;
+                        computeLensPoseWorld(pairs[k], l, cams[l], R_wc, C_w);
+                        const Eigen::Vector3d p_c = R_wc.transpose() * (X_gt - C_w);
+                        double u = 0.0, v = 0.0;
+                        if (projectFisheyeWithJacobian(cams[l], p_c, u, v, nullptr))
+                            tr.obs.push_back({k, l, Eigen::Vector2d(u, v)});
+                    }
+                }
+                if (tr.obs.size() >= 6)
+                    tracks.push_back(std::move(tr));
+            }
+        }
+    }
+    ASSERT_GE(tracks.size(), 40u);
+
+    // Perturb rig translations slightly (1.5 cm) and confirm BA converges cleanly below 0.1 px.
+    for (size_t k = 1; k < pairs.size(); ++k)
+        pairs[k].p_WI += Eigen::Vector3d(0.012, -0.008, 0.010);
+
+    const auto stats = optimizeVisualLidarBa(pairs, cams, tracks, {}, nullptr);
+    EXPECT_GT(stats.reproj_before_median_px, 0.5);
+    EXPECT_LT(stats.reproj_after_median_px, 0.10);
+    EXPECT_LT(stats.reproj_after_rmse_px, 0.15);
+}
+
+TEST(SlamLidarTest, ShareC1SyntheticCaptureDetectionMetadataCaptureSourceAndEndToEndSlam) {
+    ScopedTempDir tmp("share_c1_e2e");
+    const auto root = tmp.path / "StAndrews_synth";
+    const auto info_dir = root / "info";
+    const auto pcd_dir = root / "pointcloud.pcd";
+    const auto decoy_dir = root / "Q3U3D180";
+    std::filesystem::create_directories(info_dir);
+    std::filesystem::create_directories(pcd_dir);
+    std::filesystem::create_directories(decoy_dir);
+
+    // Decoy nested MP4 must never hijack SHARE C1 capture discovery.
+    {
+        std::ofstream decoy(decoy_dir / "stray.mp4", std::ios::binary);
+        decoy << "not a real mp4";
+    }
+
+    // Write calibration.yaml matching real SHARE C1 OpenCV YAML schema (with CRLF).
+    {
+        std::ofstream cal(info_dir / "calibration.yaml", std::ios::binary);
+        cal << "%YAML:1.0\r\n---\r\n"
+               "intrinsic:\r\n"
+               "   fisheye_left:\r\n"
+               "      model_type: POLYFISHEYE\r\n"
+               "      camera_name: left\r\n"
+               "      image_width: 1920\r\n"
+               "      image_height: 1200\r\n"
+               "      projection_parameters:\r\n"
+               "         k2: -1.4030199487616990e-02\r\n"
+               "         k3: 3.1807189284775481e-02\r\n"
+               "         k4: -9.2075770146589825e-02\r\n"
+               "         k5: 8.1478001158531363e-02\r\n"
+               "         k6: -3.8017135085772265e-02\r\n"
+               "         k7: 5.4661279251991789e-03\r\n"
+               "         p1: 0.\r\n"
+               "         p2: 0.\r\n"
+               "         A11: 6.3696450423255123e+02\r\n"
+               "         A12: -1.7671144159044461e-02\r\n"
+               "         A22: 6.3696801724603415e+02\r\n"
+               "         u0: 9.6149358628954531e+02\r\n"
+               "         v0: 5.9451938204973385e+02\r\n"
+               "         maxIncidentAngle: 120.\r\n"
+               "   fisheye_right:\r\n"
+               "      model_type: POLYFISHEYE\r\n"
+               "      camera_name: right\r\n"
+               "      image_width: 1920\r\n"
+               "      image_height: 1200\r\n"
+               "      projection_parameters:\r\n"
+               "         k2: 6.2427827414271919e-03\r\n"
+               "         k3: -4.7126249167536625e-02\r\n"
+               "         k4: 6.1470911547403924e-02\r\n"
+               "         k5: -7.4913589091253119e-02\r\n"
+               "         k6: 4.2342678679588838e-02\r\n"
+               "         k7: -1.0884105069880306e-02\r\n"
+               "         p1: 0.\r\n"
+               "         p2: 0.\r\n"
+               "         A11: 6.3813494931286232e+02\r\n"
+               "         A12: -3.0204732851442742e-04\r\n"
+               "         A22: 6.3812328651852988e+02\r\n"
+               "         u0: 9.7117679545559406e+02\r\n"
+               "         v0: 5.9410582562826505e+02\r\n"
+               "         maxIncidentAngle: 120.\r\n"
+               "extrinsic:\r\n"
+               "   lidar_leftcamera: !!opencv-matrix\r\n"
+               "      rows: 4\r\n"
+               "      cols: 4\r\n"
+               "      dt: d\r\n"
+               "      data: [ 0., -1., 0., 0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\r\n"
+               "   lidar_rightcamera: !!opencv-matrix\r\n"
+               "      rows: 4\r\n"
+               "      cols: 4\r\n"
+               "      dt: d\r\n"
+               "      data: [ 0., -1., 0., -0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\r\n"
+               "RTK_offset: [ -0.06, 0., 0.039 ]\r\n"
+               "LIDAR_BASE_offset: [ 0.138, 0., -0.242 ]\r\n"
+               "LIDAR_IMU_T: [ -0.011, -0.02329, 0.04412 ]\r\n"
+               "LIDAR_IMU_R: !!opencv-matrix\r\n"
+               "   rows: 3\r\n"
+               "   cols: 3\r\n"
+               "   dt: d\r\n"
+               "   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\r\n"
+               "IMU_time_offset: -1.1e-02\r\n";
+    }
+
+    // Write project_info.json (matching real SHARE C1 schema where create_time is an integer Unix epoch).
+    {
+        std::ofstream pj(root / "project_info.json", std::ios::binary);
+        pj << R"({"device_model":"SHARE C1","device_sn":"EC1TEST001","lidar_model":"MID-360","project_name":"StAndrewsSynth","create_time":1792889580,"rk_app_ver":"1.2.3","valid_rtk_count":0,"human-readable":{"create_time":"2026-10-25 08:53:00"}})";
+    }
+
+    // Write pointcloud.pcd/{0.pcd, 1.pcd}
+    for (int f = 0; f < 2; ++f) {
+        std::ofstream pcd(pcd_dir / (std::to_string(f) + ".pcd"), std::ios::binary);
+        pcd << "VERSION .7\nFIELDS x y z rgba\nSIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\n"
+               "WIDTH 3\nHEIGHT 1\nPOINTS 3\nDATA binary\n";
+        for (int i = 0; i < 3; ++i) {
+            const float xyz[3] = {float(f * 3 + i), 1.0f, 0.5f};
+            const uint32_t rgba = 0xFF80A0C0u;
+            pcd.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            pcd.write(reinterpret_cast<const char*>(&rgba), sizeof(rgba));
+        }
+    }
+
+    // Split clocks: 57.16M s offset between 2026 host clock and 2025 MCU sensor clock!
+    const uint64_t host_t0 = 1'792'889'598'000'000'000ULL;
+    const uint64_t mcu_t0 = 1'735'725'826'000'000'000ULL;
+    const uint64_t clock_off = host_t0 - mcu_t0;
+
+    // Write frame_pose.txt on host clock (including negative preroll sample)
+    {
+        std::ofstream fp(root / "frame_pose.txt", std::ios::binary);
+        fp << "# timestamp tx ty tz qx qy qz qw rtk_status\n";
+        fp << "1792889595.000000000 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0\n";
+        for (int i = 0; i < 20; ++i) {
+            const double t = 1792889598.0 + 0.1 * double(i);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%.9f %.3f 0.0 0.0 0.0 0.0 0.0 1.0 0\n", t, 0.1 * double(i));
+            fp << buf;
+        }
+    }
+
+    // Write info/info_2026-10-25-08-53-17.bag with PPS anchors and Livox base_info.
+    const auto info_bag_path = info_dir / "info_2026-10-25-08-53-17.bag";
+    {
+        const std::vector<SyntheticRosbagConn> info_conns = {
+            {0, "/ssync/sync_time", "share_sync/ShareSyncMsg"},
+            {1, "/livox/base_info", "app_osd/LidarBaseInfoMsg"},
+            {2, "/app_osd/sys_info", "app_osd/AppSysInfoMsg"},
+        };
+        std::vector<SyntheticRosbagMsg> imsgs;
+        for (int s = 0; s <= 4; ++s) {
+            const uint64_t dt = uint64_t(s) * 1'000'000'000ULL;
+            imsgs.push_back({0, host_t0 + dt, encodeShareSyncMsg(mcu_t0 + dt, host_t0 + dt)});
+            imsgs.push_back({1, host_t0 + dt, encodeShareLidarBaseInfo(host_t0 + dt, 5425, 2)});
+        }
+        imsgs.push_back({2, host_t0, encodeRos1HeaderPayload(1, host_t0, "SHARE C1")});
+        writeSyntheticRos1Bag(info_bag_path, info_conns, {imsgs});
+    }
+
+    // Create a valid tiny JPEG in memory using core::save_image_u8.
+    std::vector<uint8_t> valid_jpeg;
+    {
+        const auto jpg_tmp = tmp.path / "tiny.jpg";
+        auto img = lfs::core::Tensor::full({64, 96, 3}, uint8_t(140), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        lfs::core::save_image_u8(jpg_tmp, img, 85);
+        std::ifstream jin(jpg_tmp, std::ios::binary | std::ios::ate);
+        const auto sz = jin.tellg();
+        ASSERT_GT(sz, 0);
+        valid_jpeg.resize(static_cast<size_t>(sz));
+        jin.seekg(0, std::ios::beg);
+        jin.read(reinterpret_cast<char*>(valid_jpeg.data()), sz);
+    }
+
+    // Build main all_2026-10-25-08-53-17.bag with 2 overlapping chunks and connection ID 0 = IMU.
+    const auto main_bag_path = root / "all_2026-10-25-08-53-17.bag";
+    {
+        const std::vector<SyntheticRosbagConn> conns = {
+            {0, "/livox/imu", "sensor_msgs/Imu"},
+            {1, "/livox/lidar", "livox_ros_driver2/CustomMsg"},
+            {2, "/camera_agent/img_left/compressed", "sensor_msgs/CompressedImage"},
+            {3, "/camera_agent/img_right/compressed", "sensor_msgs/CompressedImage"},
+        };
+
+        // 2.2 s synthetic stationary box room at 200 Hz IMU (in g units!) + 10 Hz LiDAR + 2 Hz stereo cameras.
+        std::vector<SyntheticRosbagMsg> all_msgs;
+        for (int i = 0; i <= 440; ++i) {
+            const uint64_t dt = uint64_t(i) * 5'000'000ULL;
+            // Raw IMU header has +11 ms offset so applying IMU_time_offset (-11 ms) aligns it to mcu_t0 + dt.
+            const uint64_t raw_imu_ts = mcu_t0 + dt + 11'000'000ULL;
+            std::vector<uint8_t> b = encodeRos1HeaderPayload(uint32_t(i), raw_imu_ts, "livox_frame");
+            // orientation (4 doubles) + cov (9 doubles) = 104 bytes
+            for (int k = 0; k < 13; ++k)
+                appendLe<double>(b, k == 3 ? 1.0 : 0.0);
+            // angular velocity (3 doubles) + cov (9 doubles)
+            for (int k = 0; k < 12; ++k)
+                appendLe<double>(b, 0.0);
+            // linear accel in g units: (0, 0, +1.0) + cov (9 doubles)
+            appendLe<double>(b, 0.0);
+            appendLe<double>(b, 0.0);
+            appendLe<double>(b, 1.0);
+            for (int k = 0; k < 9; ++k)
+                appendLe<double>(b, 0.0);
+            all_msgs.push_back({0, mcu_t0 + dt + clock_off + 600'000ULL, std::move(b)});
+        }
+
+        // Box room walls + floor for IESKF planar surfels.
+        std::vector<Eigen::Vector3f> room_pts;
+        for (float u = -3.0f; u <= 3.0f; u += 0.35f) {
+            for (float v = -1.5f; v <= 1.5f; v += 0.35f) {
+                room_pts.emplace_back(4.0f, u, v);
+                room_pts.emplace_back(-4.0f, u, v);
+                room_pts.emplace_back(u, 4.0f, v);
+                room_pts.emplace_back(u, -4.0f, v);
+                room_pts.emplace_back(u, v, -1.5f);
+            }
+        }
+        for (int s = 0; s < 20; ++s) {
+            const uint64_t dt = uint64_t(s) * 100'000'000ULL;
+            const uint64_t scan_ts = mcu_t0 + dt;
+            std::vector<uint8_t> b = encodeRos1HeaderPayload(uint32_t(s), scan_ts, "livox_frame");
+            appendLe<uint64_t>(b, scan_ts); // timebase
+            appendLe<uint32_t>(b, static_cast<uint32_t>(room_pts.size()));
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint32_t>(b, static_cast<uint32_t>(room_pts.size())); // vector length
+            for (size_t pi = 0; pi < room_pts.size(); ++pi) {
+                const uint32_t off_ns = static_cast<uint32_t>((pi * 90'000'000ULL) / std::max<size_t>(1, room_pts.size()));
+                appendLe<uint32_t>(b, off_ns);
+                appendLe<float>(b, room_pts[pi].x());
+                appendLe<float>(b, room_pts[pi].y());
+                appendLe<float>(b, room_pts[pi].z());
+                appendLe<uint8_t>(b, 128);
+                appendLe<uint8_t>(b, 0);
+                appendLe<uint8_t>(b, 0);
+            }
+            all_msgs.push_back({1, scan_ts + 95'000'000ULL + clock_off, std::move(b)});
+        }
+
+        // 3 stereo camera pairs (0.8 s, 1.3 s, 1.8 s) with 6.5 ms L-R skew (keeps <4 pairs so GPU PopSIFT is skipped on CPU).
+        for (int c = 0; c < 3; ++c) {
+            const uint64_t dt_l = 800'000'000ULL + uint64_t(c) * 500'000'000ULL;
+            const uint64_t dt_r = dt_l + 6'500'000ULL;
+            all_msgs.push_back({2, mcu_t0 + dt_l + clock_off + 50'000'000ULL,
+                                encodeRos1CompressedImagePayload(mcu_t0 + dt_l, valid_jpeg)});
+            all_msgs.push_back({3, mcu_t0 + dt_r + clock_off + 56'000'000ULL,
+                                encodeRos1CompressedImagePayload(mcu_t0 + dt_r, valid_jpeg)});
+        }
+
+        std::sort(all_msgs.begin(), all_msgs.end(),
+                  [](const SyntheticRosbagMsg& a, const SyntheticRosbagMsg& b) { return a.log_time_ns < b.log_time_ns; });
+
+        // Split into 2 slightly overlapping chunks (chunk 0 takes even indices in overlap zone, chunk 1 odd).
+        const size_t mid = all_msgs.size() / 2;
+        std::vector<SyntheticRosbagMsg> c0(all_msgs.begin(), all_msgs.begin() + ptrdiff_t(mid - 4));
+        std::vector<SyntheticRosbagMsg> c1;
+        for (size_t i = mid - 4; i < mid + 4; ++i) {
+            if ((i & 1u) == 0u)
+                c0.push_back(all_msgs[i]);
+            else
+                c1.push_back(all_msgs[i]);
+        }
+        c1.insert(c1.end(), all_msgs.begin() + ptrdiff_t(mid + 4), all_msgs.end());
+        writeSyntheticRos1Bag(main_bag_path, conns, {c0, c1});
+        // Real SHARE C1 bags append an SCXOS_BAG_SIGNATURE_V2 trailer after the declared ROS1 index records.
+        appendShareSignatureTrailer(main_bag_path);
+    }
+
+    // 1. Capture detection & precedence (decoy MP4 subfolder ignored; info_*.bag rejected).
+    EXPECT_TRUE(isShareC1Capture(root));
+    EXPECT_TRUE(isShareC1Capture(main_bag_path));
+    EXPECT_TRUE(isLidarRigCapture(root));
+    EXPECT_FALSE(isShareC1Capture(info_bag_path));
+    EXPECT_FALSE(isTersusMvpS1Capture(root));
+    const auto resolved = lfs::core::resolve_slam_capture_path(root);
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(*resolved, root);
+
+    // 2. Load capture & metadata.
+    const auto cap = loadLidarRigCapture(root);
+    EXPECT_TRUE(cap.isShareC1());
+    EXPECT_TRUE(cap.isRos1Bag());
+    EXPECT_EQ(cap.imu_time_offset_ns, -11'000'000LL);
+    EXPECT_FALSE(cap.has_gnss_lever_arm);
+    ASSERT_EQ(cap.cameras.size(), 2u);
+    EXPECT_GT(cap.cameras[0].circle_radius_fraction, 0.78);
+
+    const auto meta = readLidarRigMetadata(root, CameraVendor::Auto);
+    EXPECT_EQ(meta.report.at("vendor").get<std::string>(), "share_c1");
+    EXPECT_EQ(meta.report.at("container_kind").get<std::string>(), "ros1_bag");
+    EXPECT_EQ(meta.report.at("input_kind").get<std::string>(), "lidar_rig_mcap");
+    EXPECT_EQ(meta.report.at("device_model").get<std::string>(), "SHARE C1");
+    EXPECT_TRUE(meta.report.at("has_lidar").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_imu").get<bool>());
+    EXPECT_FALSE(meta.report.at("has_gnss").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_system_info").get<bool>());
+    EXPECT_TRUE(meta.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_TRUE(meta.report.at("rig_extrinsics_validated").get<bool>());
+    EXPECT_EQ(meta.report.at("clock_source").get<std::string>(), "pps_sync");
+    EXPECT_EQ(meta.report.at("active_camera_streams").get<size_t>(), 2u);
+    EXPECT_EQ(meta.report.at("pps_anchor_count").get<size_t>(), 5u);
+    EXPECT_NEAR(meta.report.at("system_info").at("lidar_temp_min_c").get<double>(), 54.25, 1e-3);
+
+    // 3. CaptureSource random access over ROS 1 bag + multi-PCD preview + clipped odometry.
+    const auto src = CaptureSource::open(root);
+    ASSERT_NE(src, nullptr);
+    EXPECT_EQ(src->kind(), CaptureSourceKind::TersusMcap);
+    EXPECT_EQ(src->lensCount(), 2u);
+    EXPECT_EQ(src->frameCount(0), 3u);
+    EXPECT_EQ(src->frameCount(1), 3u);
+    EXPECT_GT(src->lenses()[0].circle_radius_fraction, 0.78);
+    EXPECT_EQ(src->readEncoded(0, 0), valid_jpeg);
+    EXPECT_EQ(src->readEncoded(1, 2), valid_jpeg);
+    EXPECT_TRUE(src->hasPreviewPointCloud());
+    const auto [pc_pos, pc_col] = src->loadPreviewPointCloud(1);
+    EXPECT_EQ(pc_pos.shape()[0], 6u);
+    ASSERT_TRUE(src->odometry().has_value());
+    EXPECT_GE(src->odometry()->times_s.front(), 0.0);
+    EXPECT_NEAR(src->odometry()->path_length_m, 1.9, 0.05);
+
+    // 4. End-to-end LiDAR-Inertial-Visual SLAM over split-clock ROS 1 bag!
+    Options opts;
+    opts.video = root;
+    opts.realtime = false;
+    opts.work_directory = tmp.path / "work";
+    Snapshot state;
+    std::stop_source stop_src;
+    runLidarInertialSession(
+        opts, meta, state, stop_src.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {}, nullptr);
+
+    EXPECT_EQ(state.phase, SlamPhase::Finished);
+    EXPECT_NE(state.calibration_source.find("SHARE"), std::string::npos);
+    EXPECT_NE(state.calibration_source.find("LiDAR"), std::string::npos);
+    EXPECT_TRUE(state.rig_telemetry.available);
+    EXPECT_NEAR(state.rig_telemetry.lidar_temp_min_c, 54.25, 1e-3);
+    EXPECT_FALSE(state.trajectory.empty());
+    ASSERT_EQ(state.cameras.size(), 6u);
+    // Split clock MUST map exact exposure timestamps (within 2 ms of host-aligned schedule:
+    // left = 0.800, 1.300, 1.800 s; right = 0.8065, 1.3065, 1.8065 s; first bag msg is at host_t0 + 0.6 ms).
+    for (const auto& cam_s : state.cameras) {
+        const double expected_t =
+            0.800 + 0.500 * double(cam_s.source_frame_index) + (cam_s.lens_index == 1 ? 0.0065 : 0.0) - 0.0006;
+        EXPECT_NEAR(cam_s.timestamp, expected_t, 0.002);
+        EXPECT_GT(cam_s.theta_max_rad, 1.75);
+        EXPECT_EQ(cam_s.colmap_model_id, 5);
+        EXPECT_EQ(cam_s.colmap_params.size(), 8u);
+        EXPECT_TRUE(std::filesystem::is_regular_file(cam_s.source_image_path));
+    }
+    EXPECT_GT(state.depth_point_count, 50u);
+
+    // 5. Missing info_*.bag fallback: remove info bag and verify IMU-median clock aligns exact timestamps within 3 ms!
+    std::filesystem::remove(info_bag_path);
+    const auto meta_fallback = readLidarRigMetadata(root, CameraVendor::Auto);
+    EXPECT_EQ(meta_fallback.report.at("clock_source").get<std::string>(), "imu_fallback");
+    Snapshot state_fallback;
+    runLidarInertialSession(
+        opts, meta_fallback, state_fallback, stop_src.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {}, nullptr);
+    EXPECT_EQ(state_fallback.phase, SlamPhase::Finished);
+    ASSERT_EQ(state_fallback.cameras.size(), 6u);
+    for (const auto& cam_s : state_fallback.cameras) {
+        const double expected_t =
+            0.800 + 0.500 * double(cam_s.source_frame_index) + (cam_s.lens_index == 1 ? 0.0065 : 0.0);
+        EXPECT_NEAR(cam_s.timestamp, expected_t, 0.003);
+    }
+
+    // 6. Ambiguous multiple main bags in one directory must be detected as SHARE C1 and rejected explicitly on load.
+    const auto second_bag = root / "all_2026-10-25-09-00-00.bag";
+    std::filesystem::copy_file(main_bag_path, second_bag);
+    EXPECT_TRUE(isShareC1Capture(root));
+    EXPECT_THROW((void)loadShareC1Capture(root), std::runtime_error);
+}
+
+TEST(SlamLidarTest, ShareC1RealDatasetMetadataAndCaptureSourceSmoke) {
+    const char* env_dir = std::getenv("LFS_TEST_SHARE_C1_DIR");
+    if (!env_dir || env_dir[0] == '\0')
+        GTEST_SKIP() << "Set LFS_TEST_SHARE_C1_DIR to run real SHARE C1 read-only smoke test";
+    const std::filesystem::path root(env_dir);
+    ASSERT_TRUE(std::filesystem::exists(root));
+
+    EXPECT_TRUE(isShareC1Capture(root));
+    EXPECT_TRUE(isLidarRigCapture(root));
+    const auto resolved = lfs::core::resolve_slam_capture_path(root);
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(*resolved, root);
+
+    const auto cap = loadLidarRigCapture(root);
+    EXPECT_TRUE(cap.isShareC1());
+    EXPECT_TRUE(cap.isRos1Bag());
+    EXPECT_EQ(cap.imu_time_offset_ns, -11'000'000LL);
+    EXPECT_FALSE(cap.has_gnss_lever_arm);
+    ASSERT_EQ(cap.cameras.size(), 2u);
+    for (const auto& c : cap.cameras) {
+        EXPECT_TRUE(c.cropped_rectangular_fisheye);
+        EXPECT_LT(c.poly_fit_rms_px, 0.03);
+        EXPECT_LT(c.poly_fit_max_px, 0.06);
+        EXPECT_GT(c.circle_radius_fraction, 0.78);
+    }
+
+    const auto meta = readLidarRigMetadata(root, CameraVendor::Auto);
+    EXPECT_EQ(meta.report.at("vendor").get<std::string>(), "share_c1");
+    EXPECT_EQ(meta.report.at("container_kind").get<std::string>(), "ros1_bag");
+    EXPECT_EQ(meta.report.at("input_kind").get<std::string>(), "lidar_rig_mcap");
+    EXPECT_TRUE(meta.report.at("has_lidar").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_imu").get<bool>());
+    EXPECT_FALSE(meta.report.at("has_gnss").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_system_info").get<bool>());
+    EXPECT_EQ(meta.report.at("pps_anchor_count").get<size_t>(), 483u);
+    EXPECT_EQ(meta.report.at("frame_count").get<uint64_t>(), 956u);
+
+    const auto src = CaptureSource::open(root);
+    ASSERT_NE(src, nullptr);
+    EXPECT_EQ(src->lensCount(), 2u);
+    EXPECT_EQ(src->frameCount(0), 956u);
+    EXPECT_EQ(src->frameCount(1), 956u);
+    EXPECT_GT(src->lenses()[0].circle_radius_fraction, 0.78);
+    const auto jpg0 = src->readEncoded(0, 0);
+    ASSERT_GT(jpg0.size(), 4096u);
+    EXPECT_EQ(jpg0[0], 0xFFu);
+    EXPECT_EQ(jpg0[1], 0xD8u);
+    // Verify EXIF marker is preserved untouched in raw JPEG bytes.
+    const std::string_view jpg_sv(reinterpret_cast<const char*>(jpg0.data()), std::min<size_t>(jpg0.size(), 4096));
+    EXPECT_NE(jpg_sv.find("Exif"), std::string_view::npos);
+    EXPECT_TRUE(src->hasPreviewPointCloud());
+    const auto [pc_pos, pc_col] = src->loadPreviewPointCloud(10);
+    EXPECT_EQ(pc_pos.shape()[0], 253427u);
+    EXPECT_EQ(pc_col.shape()[0], 253427u);
+    ASSERT_TRUE(src->odometry().has_value());
+    EXPECT_GE(src->odometry()->times_s.front(), 0.0);
+    EXPECT_GT(src->odometry()->path_length_m, 100.0);
+}
+
+TEST(SlamLidarTest, ShareC1ExposureAwareTrackFilterAndLandmarkExport) {
+    // Regression test for P0.1: under ±0.013 rad stereo exposure skew (fx=640 -> ~8.32 px midpoint shift,
+    // exceeding both the 8 px initial inlier filter and 4 px final landmark threshold), both Stage 5
+    // filters MUST project through computeLensPoseWorld() and retain exposure-consistent observations.
+    TersusCameraCalibration cam_l;
+    cam_l.name = "left";
+    cam_l.width = 1920;
+    cam_l.height = 1200;
+    cam_l.fx = 640.0;
+    cam_l.fy = 640.0;
+    cam_l.cx = 960.0;
+    cam_l.cy = 600.0;
+    cam_l.k = {0.0, 0.0, 0.0, 0.0};
+    cam_l.theta_max = 1.85;
+    cam_l.native_theta_max = 1.90;
+    cam_l.cropped_rectangular_fisheye = true;
+    cam_l.circle_radius_fraction = 0.80;
+    cam_l.R_cam_imu = Eigen::Matrix3d::Identity();
+    cam_l.t_cam_imu = Eigen::Vector3d(-0.05, 0.0, 0.0);
+
+    TersusCameraCalibration cam_r = cam_l;
+    cam_r.name = "right";
+    cam_r.t_cam_imu = Eigen::Vector3d(0.05, 0.0, 0.0);
+    const std::vector<TersusCameraCalibration> cams = {cam_l, cam_r};
+    const std::array<TersusCameraCalibration, 2> cams_arr = {cam_l, cam_r};
+
+    const Eigen::Matrix3d dR_l = Eigen::AngleAxisd(-0.013, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3d dR_r = Eigen::AngleAxisd(+0.013, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d dp_l(0.0, 0.0, -0.02);
+    const Eigen::Vector3d dp_r(0.0, 0.0, +0.02);
+
+    std::vector<CapturedRigPair> pairs(6);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        pairs[k].pair_index = k;
+        pairs[k].timestamp_ns = uint64_t(k) * 500'000'000ULL;
+        pairs[k].R_WI = Eigen::Matrix3d::Identity();
+        pairs[k].p_WI = Eigen::Vector3d(0.6 * double(k), 0.0, 0.0);
+        pairs[k].R_WI_lidar = pairs[k].R_WI;
+        pairs[k].p_WI_lidar = pairs[k].p_WI;
+        pairs[k].frame_dR = {dR_l, dR_r};
+        pairs[k].frame_dp = {dp_l, dp_r};
+    }
+
+    const Eigen::Vector3d X_mid(1.5, 0.2, 12.0);
+    const Eigen::Vector3d X_far(1.5, -0.3, 35.0);
+    auto buildTrack = [&](const Eigen::Vector3d& X) {
+        VisualTrack tr;
+        tr.X = X;
+        tr.active = true;
+        tr.rgb = {120, 180, 220};
+        for (size_t k = 0; k < pairs.size(); ++k) {
+            for (size_t l = 0; l < 2; ++l) {
+                Eigen::Matrix3d R_wc;
+                Eigen::Vector3d C_w;
+                computeLensPoseWorld(pairs[k], l, cams[l], R_wc, C_w);
+                double u = 0.0, v = 0.0;
+                if (projectFisheyeWithJacobian(cams[l], R_wc.transpose() * (X - C_w), u, v, nullptr))
+                    tr.obs.push_back({k, l, Eigen::Vector2d(u, v)});
+            }
+        }
+        return tr;
+    };
+
+    VisualTrack tr_mid = buildTrack(X_mid);
+    VisualTrack tr_far = buildTrack(X_far);
+    ASSERT_EQ(tr_mid.obs.size(), 12u);
+    ASSERT_EQ(tr_far.obs.size(), 12u);
+
+    // Add one gross outlier observation; exposure filter must keep all 12 inliers and drop only the outlier.
+    std::vector<VisualTrackObs> with_outlier = tr_mid.obs;
+    with_outlier.push_back({0, 0, tr_mid.obs[0].uv + Eigen::Vector2d(25.0, 0.0)});
+    const auto filtered = filterTrackObservationsAtExposure(with_outlier, X_mid, pairs, cams, 8.0);
+    EXPECT_EQ(filtered.size(), 12u);
+
+    // Post-BA landmark selection must retain BOTH mid-field (12 m) and far-field (35 m) landmarks.
+    std::vector<Eigen::Vector3f> vis_pts;
+    std::vector<std::array<uint8_t, 3>> vis_cols;
+    collectRefinedVisualLandmarks({tr_mid, tr_far}, pairs, cams_arr, vis_pts, vis_cols);
+    ASSERT_EQ(vis_pts.size(), 2u);
+    ASSERT_EQ(vis_cols.size(), 2u);
+    EXPECT_NEAR(vis_pts[0].z(), 12.0f, 1e-4f);
+    EXPECT_NEAR(vis_pts[1].z(), 35.0f, 1e-4f);
+}
+
+TEST(SlamLidarTest, ShareC1ClockContractPpsSlopeOverlapAndImuMedianFallback) {
+    // 1. Checked integer arithmetic boundary contract (no UB on INT64_MIN, overflow, or underflow).
+    uint64_t out_u64 = 0;
+    EXPECT_FALSE(checkedAddSignedNs(100ULL, -101LL, out_u64));
+    EXPECT_FALSE(checkedAddSignedNs(std::numeric_limits<uint64_t>::max() - 5ULL, 10LL, out_u64));
+    EXPECT_FALSE(checkedAddSignedNs(100ULL, std::numeric_limits<int64_t>::min(), out_u64));
+    EXPECT_TRUE(checkedAddSignedNs(std::numeric_limits<uint64_t>::max(), std::numeric_limits<int64_t>::min(), out_u64));
+    EXPECT_EQ(out_u64, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+
+    int64_t out_i64 = 0;
+    EXPECT_FALSE(checkedSubNs(std::numeric_limits<uint64_t>::max(), 0ULL, out_i64));
+    EXPECT_FALSE(checkedSubNs(0ULL, std::numeric_limits<uint64_t>::max(), out_i64));
+    EXPECT_TRUE(checkedSubNs(1000ULL, 1500ULL, out_i64));
+    EXPECT_EQ(out_i64, -500LL);
+
+    // 2. hostToSensorNs exact inverse of sensorToHostNs across interpolated PPS segment.
+    LidarRigClock clk;
+    clk.first_log_ns = 1'792'889'598'000'000'000ULL;
+    clk.has_split_clock = true;
+    const uint64_t mcu0 = 1'735'725'826'000'000'000ULL;
+    const uint64_t off0 = 57'163'771'810'000'000ULL;
+    clk.pps_anchors = {
+        {mcu0, mcu0 + off0},
+        {mcu0 + 100'000'000'000ULL, mcu0 + 100'000'000'000ULL + off0 + 4'000'000ULL},
+    };
+    const uint64_t q_sensor = mcu0 + 25'000'000'000ULL;
+    const auto q_host = clk.sensorToHostNs(q_sensor);
+    ASSERT_TRUE(q_host.has_value());
+    EXPECT_EQ(*q_host, q_sensor + off0 + 1'000'000ULL);
+    const auto inv_sensor = clk.hostToSensorNs(*q_host);
+    ASSERT_TRUE(inv_sensor.has_value());
+    EXPECT_NEAR(double(int64_t(*inv_sensor) - int64_t(q_sensor)), 0.0, 2.0);
+
+    // 3. Median-of-16 IMU fallback rejects a single 95 ms outlier delay.
+    LidarRigClock fb;
+    fb.first_log_ns = clk.first_log_ns;
+    fb.has_split_clock = true;
+    fb.recordFallbackImuSample(mcu0, mcu0 + off0 + 95'000'000ULL); // single outlier
+    for (int i = 1; i <= 10; ++i) {
+        const uint64_t s_ts = mcu0 + uint64_t(i) * 5'000'000ULL;
+        fb.recordFallbackImuSample(s_ts, s_ts + off0 + 600'000ULL);
+    }
+    const auto fb_host = fb.sensorToHostNs(mcu0 + 1'000'000'000ULL);
+    ASSERT_TRUE(fb_host.has_value());
+    EXPECT_EQ(*fb_host, mcu0 + 1'000'000'000ULL + off0 + 600'000ULL);
+
+    // 4. PPS host overlap gate rejects unrelated auxiliary bag and slope filter rejects >1% clock jump.
+    EXPECT_TRUE(validateSharePpsOverlap(clk.pps_anchors, mcu0 + off0, mcu0 + off0 + 50'000'000'000ULL));
+    EXPECT_FALSE(validateSharePpsOverlap(clk.pps_anchors, mcu0 + off0 + 500'000'000'000ULL,
+                                         mcu0 + off0 + 600'000'000'000ULL));
+
+    ScopedTempDir tmp("share_c1_pps_slope");
+    const auto bad_info = tmp.path / "info_bad_slope.bag";
+    const std::vector<SyntheticRosbagConn> conns = {{0, "/ssync/sync_time", "share_sync/ShareSyncMsg"}};
+    std::vector<SyntheticRosbagMsg> msgs;
+    msgs.push_back({0, mcu0 + off0, encodeShareSyncMsg(mcu0, mcu0 + off0)});
+    // 200 ms clock jump over 1 s (> 1% + 50 ms limit -> MUST be rejected!)
+    msgs.push_back({0, mcu0 + 1'000'000'000ULL + off0 + 200'000'000ULL,
+                    encodeShareSyncMsg(mcu0 + 1'000'000'000ULL, mcu0 + 1'000'000'000ULL + off0 + 200'000'000ULL)});
+    // Normal anchor 2 s later (within 10 ppm of first anchor -> accepted!)
+    msgs.push_back({0, mcu0 + 2'000'000'000ULL + off0 + 20'000ULL,
+                    encodeShareSyncMsg(mcu0 + 2'000'000'000ULL, mcu0 + 2'000'000'000ULL + off0 + 20'000ULL)});
+    writeSyntheticRos1Bag(bad_info, conns, {msgs});
+    const auto tel = readShareInfoBag(bad_info);
+    EXPECT_EQ(tel.pps_anchors.size(), 2u);
+}
+
+TEST(SlamLidarTest, ShareC1CalibrationAndYamlHardeningRejections) {
+    // 1. POLYFISHEYE fit rejects large tangential distortion (> 2 px 2D error) and honors immutable native_theta_max.
+    const std::array<double, 6> k_left = {
+        -1.4030199487616990e-02, 3.1807189284775481e-02, -9.2075770146589825e-02,
+        8.1478001158531363e-02, -3.8017135085772265e-02, 5.4661279251991789e-03};
+    TersusCameraCalibration cam;
+    EXPECT_FALSE(fitPolyFisheyeToOpenCvFisheye(
+        k_left, 636.96, 0.0, 636.96, 960.0, 600.0, 1920, 1200, 120.0, cam, /*p1=*/0.08, /*p2=*/0.0));
+    ASSERT_TRUE(fitPolyFisheyeToOpenCvFisheye(
+        k_left, 636.96, 0.0, 636.96, 960.0, 600.0, 1920, 1200, 120.0, cam));
+    // Candidate domain must NEVER exceed native_theta_max and must return 0.0 when polynomial collapses.
+    EXPECT_LE(cam.computeDomainThetaMax({0.0, 0.0, 0.0, 0.0}, cam.fx), cam.native_theta_max + 1e-12);
+    EXPECT_DOUBLE_EQ(cam.computeDomainThetaMax({-5.0, 0.0, 0.0, 0.0}, cam.fx), 0.0);
+
+    // Helper to build a minimal SHARE C1 directory with custom calibration.yaml.
+    auto tryLoadYaml = [](const std::string& tag, const std::string& yaml_body) {
+        ScopedTempDir tmp(tag);
+        const auto root = tmp.path / "cap";
+        std::filesystem::create_directories(root / "info");
+        {
+            std::ofstream cal(root / "info" / "calibration.yaml", std::ios::binary);
+            cal << yaml_body;
+        }
+        const std::vector<SyntheticRosbagConn> conns = {
+            {0, "/livox/imu", "sensor_msgs/Imu"},
+            {1, "/livox/lidar", "livox_ros_driver2/CustomMsg"},
+        };
+        writeSyntheticRos1Bag(root / "all_2026-10-25-08-53-17.bag", conns, {{{0, 1'700'000'000'000'000'000ULL, {1}}}});
+        return loadShareC1Capture(root);
+    };
+
+    const std::string base_intrinsics =
+        "%YAML:1.0\n---\n"
+        "intrinsic:\n"
+        "   fisheye_left:\n"
+        "      model_type: POLYFISHEYE\n"
+        "      camera_name: \"left # \\\"escaped\\\"\"\n"
+        "      image_width: 1920\n"
+        "      image_height: 1200\n"
+        "      projection_parameters:\n"
+        "         k2: -1.4030199487616990e-02\n"
+        "         k3: 3.1807189284775481e-02\n"
+        "         k4: -9.2075770146589825e-02\n"
+        "         k5: 8.1478001158531363e-02\n"
+        "         k6: -3.8017135085772265e-02\n"
+        "         k7: 5.4661279251991789e-03\n"
+        "         p1: 0.\n"
+        "         p2: 0.\n"
+        "         A11: 636.9645\n"
+        "         A12: 0.\n"
+        "         A22: 636.9680\n"
+        "         u0: 961.49\n"
+        "         v0: 594.52\n"
+        "         maxIncidentAngle: 120.\n"
+        "   fisheye_right:\n"
+        "      model_type: POLYFISHEYE\n"
+        "      camera_name: right\n"
+        "      image_width: 1920\n"
+        "      image_height: 1200\n"
+        "      projection_parameters:\n"
+        "         k2: 6.2427827414271919e-03\n"
+        "         k3: -4.7126249167536625e-02\n"
+        "         k4: 6.1470911547403924e-02\n"
+        "         k5: -7.4913589091253119e-02\n"
+        "         k6: 4.2342678679588838e-02\n"
+        "         k7: -1.0884105069880306e-02\n"
+        "         p1: 0.\n"
+        "         p2: 0.\n"
+        "         A11: 638.1349\n"
+        "         A12: 0.\n"
+        "         A22: 638.1233\n"
+        "         u0: 971.18\n"
+        "         v0: 594.11\n"
+        "         maxIncidentAngle: 120.\n"
+        "extrinsic:\n"
+        "   lidar_leftcamera: !!opencv-matrix\n"
+        "      rows: 4\n"
+        "      cols: 4\n"
+        "      dt: d\n"
+        "      data: [ 0., -1., 0., 0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\n"
+        "   lidar_rightcamera: !!opencv-matrix\n"
+        "      rows: 4\n"
+        "      cols: 4\n"
+        "      dt: d\n"
+        "      data: [ 0., -1., 0., -0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\n";
+
+    // Valid YAML with escaped quotes + '#' inside quoted camera_name + complete LIDAR_IMU_T & LIDAR_IMU_R.
+    const auto valid_cap = tryLoadYaml(
+        "share_yaml_ok",
+        base_intrinsics +
+            "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+            "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n");
+    EXPECT_TRUE(valid_cap.imu_calibrated);
+    EXPECT_EQ(valid_cap.cameras[0].name, "left # \"escaped\"");
+
+    // Incomplete IMU extrinsics (LIDAR_IMU_T without LIDAR_IMU_R) MUST throw!
+    EXPECT_THROW((void)tryLoadYaml("share_yaml_partial_imu", base_intrinsics + "LIDAR_IMU_T: [ 0., 0., 0. ]\n"),
+                 std::runtime_error);
+
+    // Reflection matrix (det = -1) MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_refl",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ -1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Non-orthogonal rotation MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_nonortho",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 2., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Unsupported matrix dt ('i') MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_bad_dt",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: i\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Trailing content after ']' MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_trailing",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ] trailing_junk\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Duplicate scoped key MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_dupkey",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Missing !!opencv-matrix tag MUST throw (even if a user scalar named __tag attempts to spoof it)!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_missing_tag",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R:\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_spoofed_tag",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R:\n   __tag: \"!!opencv-matrix\"\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Mixed video + ROS1 bag drop must be flagged as a conflicting LiDAR drop by native drop classification.
+    {
+        ScopedTempDir mix_tmp("share_mixed_drop");
+        const auto vid_p = mix_tmp.path / "mixed_vid.mp4";
+        const auto bag_p = mix_tmp.path / "mixed_capture.bag";
+        {
+            std::ofstream vf(vid_p, std::ios::binary);
+            vf << "mp4";
+            std::ofstream bf(bag_p, std::ios::binary);
+            bf << "#ROSBAG V2.0\n";
+        }
+        const auto bundle = lfs::core::classify_slam_capture_drop({vid_p, bag_p});
+        EXPECT_TRUE(bundle.has_conflicting_lidar_drop());
+    }
+
+    // Missing dt field on calibration matrix MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_missing_dt",
+                          base_intrinsics +
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Repeated mapping scope with disjoint children MUST throw!
+    EXPECT_THROW(
+        (void)tryLoadYaml("share_yaml_dup_mapping_scope",
+                          base_intrinsics +
+                              "extrinsic:\n   extra_child: 1.0\n"
+                              "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+                              "LIDAR_IMU_R: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"),
+        std::runtime_error);
+
+    // Non-cropped lens computeDomainThetaMax must return 0.0 on a collapsed polynomial (never lower-clamp to 0.8).
+    TersusCameraCalibration non_cropped;
+    non_cropped.width = 2000;
+    non_cropped.height = 2000;
+    non_cropped.fx = 600.0;
+    non_cropped.fy = 600.0;
+    non_cropped.cx = 1000.0;
+    non_cropped.cy = 1000.0;
+    non_cropped.cropped_rectangular_fisheye = false;
+    non_cropped.native_theta_max = 1.95;
+    EXPECT_DOUBLE_EQ(non_cropped.computeDomainThetaMax({-50.0, 0.0, 0.0, 0.0}, 600.0), 0.0);
+}
+
+TEST(SlamLidarTest, ShareC1AsymmetricPerLensMaskPolicyAndStage4Consistency) {
+    const std::array<double, 6> k_left = {
+        -1.4030199487616990e-02, 3.1807189284775481e-02, -9.2075770146589825e-02,
+        8.1478001158531363e-02, -3.8017135085772265e-02, 5.4661279251991789e-03};
+    TersusCameraCalibration left;
+    ASSERT_TRUE(fitPolyFisheyeToOpenCvFisheye(
+        k_left, 636.9645, -0.01767, 636.9680, 961.49, 594.52, 1920, 1200, 120.0, left));
+
+    CaptureMaskSpec spec;
+    // Untouched default spec preserves calibrated per-lens fractions.
+    EXPECT_NEAR(spec.effectiveCircleRadiusFraction(0, left.circle_radius_fraction), left.circle_radius_fraction, 1e-9);
+    // Asymmetric per-lens overrides preserve exact left vs right fractions AND allow intentional narrow (<0.50) overrides!
+    spec.setLensCircleRadiusFraction(0, 0.35);
+    spec.setLensCircleRadiusFraction(1, 0.801755);
+    EXPECT_DOUBLE_EQ(spec.effectiveCircleRadiusFraction(0, left.circle_radius_fraction), 0.35);
+    EXPECT_DOUBLE_EQ(spec.effectiveCircleRadiusFraction(1, 0.808), 0.801755);
+
+    const CaptureMaskSpec cloned = spec.clone();
+    EXPECT_DOUBLE_EQ(cloned.effectiveCircleRadiusFraction(0, left.circle_radius_fraction), 0.35);
+    EXPECT_DOUBLE_EQ(cloned.effectiveCircleRadiusFraction(1, 0.808), 0.801755);
+
+    // Stage 4 buildNativeFisheyeMask and sampleColorFromImage honor the narrow 0.35 override (r = 420 px)!
+    PreviewImageBuffer img;
+    img.width = 480;
+    img.height = 300;
+    img.rgb.assign(size_t(img.width) * size_t(img.height) * 3, 200);
+    img.R_WC = Eigen::Matrix3d::Identity();
+    img.C_W = Eigen::Vector3d::Zero();
+
+    std::vector<uint8_t> lowres;
+    int mw = 0, mh = 0;
+    const auto narrow_mask = buildNativeFisheyeMask(left, {&img}, lowres, mw, mh, /*override=*/0.35);
+    // x=1500, y=595 -> r ~ 538 px (> 420 px) -> MUST be masked under 0.35 override!
+    EXPECT_EQ(narrow_mask.ptr<uint8_t>()[595 * 1920 + 1500], 0u);
+    // x=1200, y=595 -> r ~ 238 px (< 420 px) -> MUST remain valid!
+    EXPECT_EQ(narrow_mask.ptr<uint8_t>()[595 * 1920 + 1200], 255u);
+
+    const auto ray_out = rig::unproject(left.toRigLensCalibration(), Eigen::Vector2d(1500.0, 595.0));
+    const auto ray_in = rig::unproject(left.toRigLensCalibration(), Eigen::Vector2d(1200.0, 595.0));
+    ASSERT_TRUE(ray_out.has_value());
+    ASSERT_TRUE(ray_in.has_value());
+    Eigen::Vector3f rgb;
+    float w = 0.0f;
+    EXPECT_FALSE(sampleColorFromImage(img, left, (*ray_out) * 5.0, nullptr, 0, 0, rgb, w, nullptr, 0.35));
+    EXPECT_TRUE(sampleColorFromImage(img, left, (*ray_in) * 5.0, nullptr, 0, 0, rgb, w, nullptr, 0.35));
+
+    // When enable_lens_circle is disabled (0.0 passed to sampleColorFromImage), even pixels outside both
+    // explicit per-lens override (0.35) and camera default circle must remain colorizable!
+    spec.enable_lens_circle = false;
+    const double disabled_frac = spec.enable_lens_circle ? spec.effectiveCircleRadiusFraction(0, left.circle_radius_fraction) : 0.0;
+    EXPECT_DOUBLE_EQ(disabled_frac, 0.0);
+    EXPECT_TRUE(sampleColorFromImage(img, left, (*ray_out) * 5.0, nullptr, 0, 0, rgb, w, nullptr, disabled_frac));
+}
+
+TEST(SlamLidarTest, ShareC1ChannelReadinessRightOnlyAndZeroCamTimestampFallback) {
+    ScopedTempDir tmp("share_c1_channels_zero_ts");
+    const auto root = tmp.path / "cap_right_only";
+    std::filesystem::create_directories(root / "info");
+    {
+        std::ofstream cal(root / "info" / "calibration.yaml", std::ios::binary);
+        cal << "%YAML:1.0\n---\n"
+               "intrinsic:\n"
+               "   fisheye_left:\n"
+               "      model_type: POLYFISHEYE\n"
+               "      camera_name: left\n"
+               "      image_width: 1920\n"
+               "      image_height: 1200\n"
+               "      projection_parameters:\n"
+               "         k2: -1.4030199487616990e-02\n"
+               "         k3: 3.1807189284775481e-02\n"
+               "         k4: -9.2075770146589825e-02\n"
+               "         k5: 8.1478001158531363e-02\n"
+               "         k6: -3.8017135085772265e-02\n"
+               "         k7: 5.4661279251991789e-03\n"
+               "         p1: 0.\n"
+               "         p2: 0.\n"
+               "         A11: 636.9645\n"
+               "         A12: 0.\n"
+               "         A22: 636.9680\n"
+               "         u0: 961.49\n"
+               "         v0: 594.52\n"
+               "         maxIncidentAngle: 120.\n"
+               "   fisheye_right:\n"
+               "      model_type: POLYFISHEYE\n"
+               "      camera_name: right\n"
+               "      image_width: 1920\n"
+               "      image_height: 1200\n"
+               "      projection_parameters:\n"
+               "         k2: 6.2427827414271919e-03\n"
+               "         k3: -4.7126249167536625e-02\n"
+               "         k4: 6.1470911547403924e-02\n"
+               "         k5: -7.4913589091253119e-02\n"
+               "         k6: 4.2342678679588838e-02\n"
+               "         k7: -1.0884105069880306e-02\n"
+               "         p1: 0.\n"
+               "         p2: 0.\n"
+               "         A11: 638.1349\n"
+               "         A12: 0.\n"
+               "         A22: 638.1233\n"
+               "         u0: 971.18\n"
+               "         v0: 594.11\n"
+               "         maxIncidentAngle: 120.\n"
+               "extrinsic:\n"
+               "   lidar_leftcamera: !!opencv-matrix\n"
+               "      rows: 4\n"
+               "      cols: 4\n"
+               "      dt: d\n"
+               "      data: [ 0., -1., 0., 0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\n"
+               "   lidar_rightcamera: !!opencv-matrix\n"
+               "      rows: 4\n"
+               "      cols: 4\n"
+               "      dt: d\n"
+               "      data: [ 0., -1., 0., -0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\n"
+               "LIDAR_IMU_T: [ 0., 0., 0. ]\n"
+               "LIDAR_IMU_R: !!opencv-matrix\n"
+               "   rows: 3\n"
+               "   cols: 3\n"
+               "   dt: d\n"
+               "   data: [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n"
+               "IMU_time_offset: -1.1e-02\n";
+    }
+
+    std::vector<uint8_t> valid_jpeg;
+    {
+        const auto jpg_tmp = tmp.path / "tiny.jpg";
+        auto img = lfs::core::Tensor::full({64, 96, 3}, uint8_t(120), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        lfs::core::save_image_u8(jpg_tmp, img, 85);
+        std::ifstream jin(jpg_tmp, std::ios::binary | std::ios::ate);
+        const auto sz = jin.tellg();
+        valid_jpeg.resize(static_cast<size_t>(sz));
+        jin.seekg(0, std::ios::beg);
+        jin.read(reinterpret_cast<char*>(valid_jpeg.data()), sz);
+    }
+
+    const uint64_t host_t0 = 1'792'889'598'000'000'000ULL;
+    const uint64_t mcu_t0 = 1'735'725'826'000'000'000ULL;
+    const uint64_t clock_off = host_t0 - mcu_t0;
+
+    // 1. Right-only bag where left topic has WRONG message type (std_msgs/String) and right camera frames
+    //    have ZERO ROS header timestamp (must resolve via hostToSensorNs(log_time_ns)!).
+    const auto bag_path = root / "all_2026-10-25-08-53-17.bag";
+    {
+        const std::vector<SyntheticRosbagConn> conns = {
+            {0, "/livox/imu", "sensor_msgs/Imu"},
+            {1, "/livox/lidar", "livox_ros_driver2/CustomMsg"},
+            {2, "/camera_agent/img_left/compressed", "std_msgs/String"}, // invalid type -> MUST be rejected!
+            {3, "/camera_agent/img_right/compressed", "sensor_msgs/CompressedImage"},
+        };
+        std::vector<SyntheticRosbagMsg> msgs;
+        for (int i = 0; i <= 400; ++i) {
+            const uint64_t dt = uint64_t(i) * 5'000'000ULL;
+            std::vector<uint8_t> b = encodeRos1HeaderPayload(uint32_t(i), mcu_t0 + dt + 11'000'000ULL, "livox");
+            for (int k = 0; k < 13; ++k)
+                appendLe<double>(b, k == 3 ? 1.0 : 0.0);
+            for (int k = 0; k < 12; ++k)
+                appendLe<double>(b, 0.0);
+            appendLe<double>(b, 0.0);
+            appendLe<double>(b, 0.0);
+            appendLe<double>(b, 1.0);
+            for (int k = 0; k < 9; ++k)
+                appendLe<double>(b, 0.0);
+            msgs.push_back({0, mcu_t0 + dt + clock_off + 600'000ULL, std::move(b)});
+        }
+        std::vector<Eigen::Vector3f> room_pts;
+        for (float u = -3.0f; u <= 3.0f; u += 0.4f) {
+            for (float v = -1.5f; v <= 1.5f; v += 0.4f) {
+                room_pts.emplace_back(4.0f, u, v);
+                room_pts.emplace_back(-4.0f, u, v);
+                room_pts.emplace_back(u, 4.0f, v);
+                room_pts.emplace_back(u, -4.0f, v);
+                room_pts.emplace_back(u, v, -1.5f);
+            }
+        }
+        for (int s = 0; s < 18; ++s) {
+            const uint64_t scan_ts = mcu_t0 + uint64_t(s) * 100'000'000ULL;
+            std::vector<uint8_t> b = encodeRos1HeaderPayload(uint32_t(s), scan_ts, "livox");
+            appendLe<uint64_t>(b, scan_ts);
+            appendLe<uint32_t>(b, static_cast<uint32_t>(room_pts.size()));
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint8_t>(b, 0);
+            appendLe<uint32_t>(b, static_cast<uint32_t>(room_pts.size()));
+            for (size_t pi = 0; pi < room_pts.size(); ++pi) {
+                appendLe<uint32_t>(b, static_cast<uint32_t>((pi * 80'000'000ULL) / room_pts.size()));
+                appendLe<float>(b, room_pts[pi].x());
+                appendLe<float>(b, room_pts[pi].y());
+                appendLe<float>(b, room_pts[pi].z());
+                appendLe<uint8_t>(b, 128);
+                appendLe<uint8_t>(b, 0);
+                appendLe<uint8_t>(b, 0);
+            }
+            msgs.push_back({1, scan_ts + 95'000'000ULL + clock_off, std::move(b)});
+        }
+        // Right camera frames with ZERO header stamp (0ULL); log_time_ns is at 0.900s and 1.400s on host clock.
+        msgs.push_back({3, host_t0 + 900'000'000ULL, encodeRos1CompressedImagePayload(0ULL, valid_jpeg)});
+        msgs.push_back({3, host_t0 + 1'400'000'000ULL, encodeRos1CompressedImagePayload(0ULL, valid_jpeg)});
+        std::sort(msgs.begin(), msgs.end(),
+                  [](const SyntheticRosbagMsg& a, const SyntheticRosbagMsg& b) { return a.log_time_ns < b.log_time_ns; });
+        writeSyntheticRos1Bag(bag_path, conns, {msgs});
+    }
+
+    const auto meta = readLidarRigMetadata(root, CameraVendor::Auto);
+    EXPECT_TRUE(meta.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_TRUE(meta.report.at("rig_extrinsics_validated").get<bool>());
+    EXPECT_EQ(meta.report.at("active_camera_streams").get<size_t>(), 1u);
+
+    const auto src = CaptureSource::open(root);
+    ASSERT_NE(src, nullptr);
+    EXPECT_EQ(src->frameCount(0), 0u);
+    EXPECT_EQ(src->frameCount(1), 2u);
+
+    // Right-only frame selection and export must write BOTH right-lens frames even though lens 0 has 0 frames!
+    lfs::io::CaptureRange full_range;
+    full_range.reset(src->duration());
+    EXPECT_EQ(src->selectFrames(full_range, 0).size(), 0u);
+    EXPECT_EQ(src->selectFrames(full_range, 1).size(), 2u);
+    const auto export_dir = tmp.path / "exported_right_only";
+    const auto exp = src->exportFrames(full_range, export_dir, "jpg", 90);
+    EXPECT_EQ(exp.written_frames, 2u);
+    EXPECT_TRUE(std::filesystem::is_regular_file(export_dir / "rig_000000_lens2.jpg"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(export_dir / "rig_000001_lens2.jpg"));
+
+    // End-to-end SLAM must recover BOTH zero-timestamp right camera frames via hostToSensorNs()!
+    Options opts;
+    opts.video = root;
+    opts.realtime = false;
+    opts.work_directory = tmp.path / "work_zero_ts";
+    Snapshot state;
+    std::stop_source stop_src;
+    runLidarInertialSession(
+        opts, meta, state, stop_src.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {}, nullptr);
+    EXPECT_EQ(state.phase, SlamPhase::Finished);
+    ASSERT_EQ(state.cameras.size(), 2u);
+    EXPECT_EQ(state.cameras[0].lens_index, 1u);
+    EXPECT_EQ(state.cameras[1].lens_index, 1u);
+    EXPECT_NEAR(state.cameras[0].timestamp, 0.900, 0.005);
+    EXPECT_NEAR(state.cameras[1].timestamp, 1.400, 0.005);
+
+    // 2. LiDAR+IMU-only bag (no usable camera streams) -> tracking_calibration_ready=true, rig_extrinsics_validated=false.
+    {
+        const std::vector<SyntheticRosbagConn> conns_no_cam = {
+            {0, "/livox/imu", "sensor_msgs/Imu"},
+            {1, "/livox/lidar", "livox_ros_driver2/CustomMsg"},
+        };
+        writeSyntheticRos1Bag(bag_path, conns_no_cam,
+                              {{{0, host_t0, {1}}, {1, host_t0 + 10'000'000ULL, {1}}}});
+    }
+    const auto meta_no_cam = readLidarRigMetadata(root, CameraVendor::Auto);
+    EXPECT_TRUE(meta_no_cam.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_FALSE(meta_no_cam.report.at("rig_extrinsics_validated").get<bool>());
+    EXPECT_EQ(meta_no_cam.report.at("active_camera_streams").get<size_t>(), 0u);
+
+    // 3. Omitting BOTH LIDAR_IMU_T and LIDAR_IMU_R allows metadata inspection (tracking_calibration_ready=false)
+    //    but MUST reject actual SLAM execution in runLidarInertialSession()!
+    const auto uncal_root = tmp.path / "cap_uncal_imu";
+    std::filesystem::create_directories(uncal_root / "info");
+    std::filesystem::copy_file(bag_path, uncal_root / bag_path.filename());
+    {
+        std::ofstream cal(uncal_root / "info" / "calibration.yaml", std::ios::binary);
+        cal << "%YAML:1.0\n---\n"
+               "intrinsic:\n"
+               "   fisheye_left:\n"
+               "      model_type: POLYFISHEYE\n"
+               "      camera_name: left\n"
+               "      image_width: 1920\n"
+               "      image_height: 1200\n"
+               "      projection_parameters:\n"
+               "         k2: -1.4030199487616990e-02\n"
+               "         k3: 3.1807189284775481e-02\n"
+               "         k4: -9.2075770146589825e-02\n"
+               "         k5: 8.1478001158531363e-02\n"
+               "         k6: -3.8017135085772265e-02\n"
+               "         k7: 5.4661279251991789e-03\n"
+               "         p1: 0.\n"
+               "         p2: 0.\n"
+               "         A11: 636.9645\n"
+               "         A12: 0.\n"
+               "         A22: 636.9680\n"
+               "         u0: 961.49\n"
+               "         v0: 594.52\n"
+               "         maxIncidentAngle: 120.\n"
+               "extrinsic:\n"
+               "   lidar_leftcamera: !!opencv-matrix\n"
+               "      rows: 4\n"
+               "      cols: 4\n"
+               "      dt: d\n"
+               "      data: [ 0., -1., 0., 0.02, 0., 0., -1., -0.08, 1., 0., 0., -0.03, 0., 0., 0., 1. ]\n";
+    }
+    const auto uncal_cap = loadShareC1Capture(uncal_root);
+    EXPECT_FALSE(uncal_cap.imu_calibrated);
+    const auto uncal_meta = readLidarRigMetadata(uncal_root, CameraVendor::Auto);
+    EXPECT_FALSE(uncal_meta.report.at("tracking_calibration_ready").get<bool>());
+
+    Options uncal_opts;
+    uncal_opts.video = uncal_root;
+    uncal_opts.realtime = false;
+    uncal_opts.work_directory = tmp.path / "work_uncal_imu";
+    Snapshot uncal_state;
+    std::stop_source uncal_stop;
+    EXPECT_THROW(
+        runLidarInertialSession(
+            uncal_opts, uncal_meta, uncal_state, uncal_stop.get_token(), std::chrono::steady_clock::now(),
+            [](Snapshot&) {}, [](std::stop_token) {}, nullptr),
+        std::runtime_error);
 }

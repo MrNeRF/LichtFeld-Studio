@@ -25,8 +25,12 @@ MATCH_ASPECT = 1.0
 LANE_IDS = ("film", "film2", "slam_loops", "motion", "sharp", "mask", "range", "slam_fit")
 
 
+def _has_any_displayed_frame(studio) -> bool:
+    return studio.displayed[1] is not None or studio.displayed[2] is not None
+
+
 def _show_well_footer(studio):
-    return studio.timeline_mode in ("range", "mask") and studio.displayed[1] is not None
+    return studio.timeline_mode in ("range", "mask") and _has_any_displayed_frame(studio)
 
 
 @panel_class("capture_timeline")
@@ -113,7 +117,7 @@ class CaptureTimelinePanel(Panel):
         b("can_panorama", lambda: self._can_panorama(st()))
         b("panorama_active", lambda: self._panorama_active)
         b("has_frames", lambda: (
-            st().displayed[1] is not None
+            _has_any_displayed_frame(st())
             or st().timeline_mode == "match"
             or (callable(getattr(st(), "operator_mask_running", None)) and st().operator_mask_running())
         ))
@@ -920,11 +924,12 @@ class CaptureTimelinePanel(Panel):
         fh, fw = int(frame.shape[0]), int(frame.shape[1])
         aspect = float(fw) / max(1.0, float(fh))
         if mode == "mask":
+            lens_idx = s._source_frame_for_lens(lens, idx) if hasattr(s, "_source_frame_for_lens") else idx
             box = None
             if self._drag and self._drag[0] == "box" and self._drag[1] == lens:
                 box = (self._drag[2], self._drag[3], self._drag[4], self._drag[5])
-            elif (lens, idx) in s.sam_boxes:
-                box = s.sam_boxes[(lens, idx)]
+            elif lens_idx is not None and (lens, lens_idx) in s.sam_boxes:
+                box = s.sam_boxes[(lens, lens_idx)]
             pal = s.palette()
             error_rgb = controller_mod._rgb255(pal["error"])
             warning_rgb = controller_mod._rgb255(pal["warning"])
@@ -945,7 +950,11 @@ class CaptureTimelinePanel(Panel):
                 if hasattr(s, "tracked_overlay_mask_for")
                 else s.sam_mask_for(lens, idx)
             )
-            pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
+            pts = (
+                s.sam_points.get((lens, lens_idx), [])
+                if (s.mask_show and lens_idx is not None)
+                else []
+            )
             paint = s.user_paint(lens, idx, include_people=s.mask_show)
             static = s.static_overlay_for(lens, idx) if hasattr(s, "static_overlay_for") else s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
@@ -1743,7 +1752,8 @@ class CaptureTimelinePanel(Panel):
 
     def _interval_frame(self, s, timestamp):
         first, stop = s.review_clip_span() or (0, len(s.frame_times))
-        return min(stop - 1, max(first, int(s.source.nearest_frame(0, timestamp))))
+        tl = s._active_timeline_lens() if hasattr(s, "_active_timeline_lens") else 0
+        return min(stop - 1, max(first, int(s.source.nearest_frame(tl, timestamp))))
 
     def _interval_drag_valid(self, s):
         return self._can_edit_intervals(s) and self._drag[-1] == self._interval_context(s)
@@ -2032,15 +2042,6 @@ class CaptureTimelinePanel(Panel):
         times = getattr(s, "frame_times", ()) or ()
         lo_t, hi_t = t - half_window_s, t + half_window_s
 
-        frame_lo = bisect.bisect_left(times, lo_t) if times else 0
-        frame_hi = bisect.bisect_right(times, hi_t) if times else 0
-        nearest_frame = None
-        if times:
-            idx = bisect.bisect_left(times, t)
-            cands = [i for i in (idx - 1, idx) if 0 <= i < len(times)]
-            if cands:
-                nearest_frame = min(cands, key=lambda i: abs(times[i] - t))
-
         any_missing = False
         lbl_masked = self._tr("capture.mask_status_masked", "Masked")
         lbl_missing = self._tr("capture.mask_status_missing", "Missing mask")
@@ -2055,16 +2056,22 @@ class CaptureTimelinePanel(Panel):
             )
             state = 1 if has_static else 0
             edited = False
-            if times:
-                for fi in range(frame_lo, frame_hi):
+            lens_times = lanes_mod.LaneRenderer._lens_frame_times(s, lens)
+            if lens_times:
+                l_lo = bisect.bisect_left(lens_times, lo_t)
+                l_hi = bisect.bisect_right(lens_times, hi_t)
+                l_idx = bisect.bisect_left(lens_times, t)
+                l_cands = [i for i in (l_idx - 1, l_idx) if 0 <= i < len(lens_times)]
+                l_nearest = min(l_cands, key=lambda i: abs(lens_times[i] - t)) if l_cands else None
+                for fi in range(l_lo, l_hi):
                     if (lens, fi) in manual_edits:
                         edited = True
                     if (lens, fi) in manual_masked and state == 0:
                         state = 1
-                if nearest_frame is not None and abs(times[nearest_frame] - t) <= max(half_window_s, 0.15):
-                    if (lens, nearest_frame) in manual_edits:
+                if l_nearest is not None and abs(lens_times[l_nearest] - t) <= max(half_window_s, 0.15):
+                    if (lens, l_nearest) in manual_edits:
                         edited = True
-                    if (lens, nearest_frame) in manual_masked and state == 0:
+                    if (lens, l_nearest) in manual_masked and state == 0:
                         state = 1
 
             entries = cov_by_lens.get(lens, ())
@@ -2503,7 +2510,8 @@ class CaptureTimelinePanel(Panel):
         if snapshot is None or self._transport.has_pending_seek(snapshot.revision):
             return None
         clip_start = float(s.clips[self._transport_clip]["start_time"])
-        return snapshot if s.source.nearest_frame(0, clip_start + snapshot.timestamp) == s.frame else None
+        tl = s._active_timeline_lens() if hasattr(s, "_active_timeline_lens") else 0
+        return snapshot if s.source.nearest_frame(tl, clip_start + snapshot.timestamp) == s.frame else None
 
     @staticmethod
     def _clip_playback_window(s, clip_index=None):
@@ -2569,7 +2577,8 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _mask_playback_time(s, timestamp, clip_index) -> float:
-        frame = s.source.nearest_frame(0, timestamp)
+        tl = s._active_timeline_lens() if hasattr(s, "_active_timeline_lens") else 0
+        frame = s.source.nearest_frame(tl, timestamp)
         if s.mask_frame_is_kept(frame):
             return timestamp
         target = s.mask_review_frame(frame, clip_index, direction=1)

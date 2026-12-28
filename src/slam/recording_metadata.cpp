@@ -304,8 +304,8 @@ namespace lfs::slam {
             if (const auto resolved = lfs::core::resolve_slam_capture_path(video); resolved && *resolved != video)
                 video = *resolved;
         }
-        if (isTersusMvpS1Capture(video))
-            return readTersusMvpS1Metadata(video, vendor, stop);
+        if (isLidarRigCapture(video))
+            return readLidarRigMetadata(video, vendor, stop);
         if (isViMcapCapture(video))
             return readViMcapMetadata(video, vendor, stop);
         std::error_code dir_ec;

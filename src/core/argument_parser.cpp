@@ -859,7 +859,7 @@ namespace {
             // =============================================================================
             ::args::Group paths_sep(parser, " ");
             ::args::Group paths_group(parser, "TRAINING PATHS:");
-            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)", {'d', "data-path"});
+            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, .bag, or capture/image folder)", {'d', "data-path"});
             ::args::Flag temporal_training(paths_group, "temporal", "Train headless 4D splats from a capture manifest passed to --data-path.", {"temporal"});
             ::args::ValueFlag<std::string> output_path(paths_group, "output_path", "Directory for the project file and --export files", {'o', "output-path"});
             ::args::ValueFlag<std::string> output_name(paths_group, "output_name", "Name of the project file and --export files (default project.licht and splat_ITER)", {"output-name"});
@@ -1397,7 +1397,7 @@ namespace {
                     lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)));
                 if (!resolved_capture) {
                     return std::unexpected(std::format(
-                        "ERROR: --slam requires a SLAM capture --data-path (.mp4, .mov, .insv, .osv, .mcap, capture directory, or image-sequence directory): '{}'",
+                        "ERROR: --slam requires a SLAM capture --data-path (.mp4, .mov, .insv, .osv, .mcap, .bag, capture directory, or image-sequence directory): '{}'",
                         ::args::get(data_path)));
                 }
                 params.slam_only = true;

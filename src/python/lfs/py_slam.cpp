@@ -128,6 +128,7 @@ namespace lfs::python {
             for (const auto& sample : samples) {
                 nb::dict item;
                 item["pair_index"] = sample.pair_index;
+                item["source_frame_index"] = sample.source_frame_index;
                 item["sample_revision"] = sample.sample_revision;
                 item["pose_revision"] = sample.pose_revision;
                 item["timestamp_s"] = sample.timestamp;
@@ -147,6 +148,7 @@ namespace lfs::python {
                 item["fy"] = sample.fy;
                 item["cx"] = sample.cx;
                 item["cy"] = sample.cy;
+                item["theta_max_rad"] = sample.theta_max_rad;
                 const auto c2w = slam::cameraToWorldRowMajor(sample);
                 nb::list matrix;
                 for (double value : c2w)
@@ -265,7 +267,7 @@ namespace lfs::python {
                 return resolved ? core::path_to_utf8(*resolved) : std::string{};
             },
             nb::arg("path"),
-            "Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
+            "Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, .bag, Tersus/SHARE folder, multi-video folder, or image sequence) without matching training datasets.");
 
         module.def(
             "classify_capture_drop",
@@ -296,7 +298,7 @@ namespace lfs::python {
                 return d;
             },
             nb::arg("paths"),
-            "Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.");
+            "Classify a mixed drag-and-drop list into SLAM videos, LiDAR containers (.mcap/.bag), image sequences, calibration JSON, and masks.");
 
         nb::class_<slam::Session>(module, "Session")
             .def(nb::init<>())

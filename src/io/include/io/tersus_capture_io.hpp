@@ -6,6 +6,7 @@
 
 #include "io/pcd.hpp"
 
+#include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 
 #include <array>
@@ -75,8 +76,18 @@ namespace lfs::io {
                                                     double at_rest_speed_mps = 0.08,
                                                     double at_rest_min_s = 2.0);
 
+    // Parses SHARE C1 frame_pose.txt (# timestamp tx ty tz qx qy qz qw rtk_status in host seconds).
+    // Preserves signed relative times (negative preroll before start_ns) and splits speed/rest at gaps.
+    [[nodiscard]] TersusOdometry loadShareOdometry(const std::filesystem::path& txt_path,
+                                                   uint64_t start_ns,
+                                                   double at_rest_speed_mps = 0.08,
+                                                   double at_rest_min_s = 2.0);
+
     [[nodiscard]] inline BinaryPcdCloud loadTersusPreviewCloud(const std::filesystem::path& path,
                                                                const int keep_every = 1) {
+        std::error_code ec;
+        if (core::native_fs::is_directory(path, ec))
+            return loadBinaryPcdDirectory(path, keep_every, kZUpWorldToDatasetRotation);
         std::string ext = core::path_to_utf8(path.extension());
         for (char& c : ext) {
             if (c >= 'A' && c <= 'Z')

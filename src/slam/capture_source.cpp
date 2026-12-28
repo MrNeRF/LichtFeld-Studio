@@ -29,6 +29,7 @@
 #include <core/uuid.hpp>
 #include <cuda_runtime.h>
 #include <io/mcap_reader.hpp>
+#include <io/rosbag_reader.hpp>
 #include <io/sharpness_score.hpp>
 #include <io/tersus_capture_io.hpp>
 #include <nlohmann/json.hpp>
@@ -188,10 +189,12 @@ namespace lfs::slam {
         std::optional<CaptureOdometryData> odometry;
         std::filesystem::path preview_cloud_path;
 
-        // Tersus MCAP backend
+        // LiDAR rig MCAP / ROS 1 bag backend (Tersus MVP-S1 & SHARE C1)
         std::optional<TersusMvpS1Capture> tersus_cap;
         std::unique_ptr<McapRandomReader> mcap_reader;
         std::vector<McapChannelIndex> mcap_channels;
+        std::unique_ptr<RosbagRandomReader> rosbag_reader;
+        std::vector<RosbagChannelIndex> rosbag_channels;
 
         // Visual-inertial MCAP / ROS1 bag backend
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
@@ -623,19 +626,104 @@ namespace lfs::slam {
         auto impl = std::make_unique<Impl>();
         impl->path = path;
 
-        if (isTersusMvpS1Capture(path)) {
+        if (isLidarRigCapture(path)) {
             impl->kind = CaptureSourceKind::TersusMcap;
-            auto cap = loadTersusMvpS1Capture(path);
-            auto meta = readTersusMvpS1Metadata(path, vendor);
-            impl->metadata_json = meta.report.dump();
+            auto cap = loadLidarRigCapture(path);
             impl->preview_cloud_path = cap.preview_cloud_path;
 
-            const auto summary = readMcapSummary(cap.mcap_path);
-            impl->start_time_ns = summary.start_time_ns;
-            impl->duration_s = summary.durationSeconds();
+            if (cap.isRos1Bag()) {
+                const auto summary = readRosbagSummary(cap.mcap_path);
+                const auto channels = resolveLidarRigChannels(cap, summary);
+                impl->start_time_ns = summary.start_time_ns;
+                impl->duration_s = summary.durationSeconds();
 
-            if (!cap.odometry_path.empty()) {
-                const auto odo = loadTersusOdometry(cap.odometry_path, summary.start_time_ns);
+                const io::TersusOdometry odo =
+                    !cap.odometry_path.empty() ? loadShareOdometry(cap.odometry_path, summary.start_time_ns)
+                                               : io::TersusOdometry{};
+                auto meta = buildShareC1Metadata(cap, summary, channels, odo, vendor, stop);
+                impl->metadata_json = meta.report.dump();
+
+                if (!odo.samples.empty()) {
+                    CaptureOdometryData od;
+                    for (const auto& [t0, t1] : odo.at_rest_spans) {
+                        const double c0 = std::clamp(t0, 0.0, impl->duration_s);
+                        const double c1 = std::clamp(t1, 0.0, impl->duration_s);
+                        if (c1 - c0 >= 2.0)
+                            od.at_rest_spans.emplace_back(c0, c1);
+                    }
+                    od.times_s.reserve(odo.samples.size());
+                    od.positions_world.reserve(odo.samples.size());
+                    od.positions_dataset.reserve(odo.samples.size());
+                    od.yaws_rad.reserve(odo.samples.size());
+                    od.speeds_mps.reserve(odo.samples.size());
+                    double clipped_path_len = 0.0;
+                    for (const auto& s : odo.samples) {
+                        if (s.time_s < -0.05 || s.time_s > impl->duration_s + 0.05)
+                            continue;
+                        const double clamped_t = std::clamp(s.time_s, 0.0, impl->duration_s);
+                        if (!od.times_s.empty()) {
+                            const double dt = clamped_t - od.times_s.back();
+                            if (dt > 0.0 && dt <= 1.5) {
+                                const auto& prev_p = od.positions_world.back();
+                                const double dx = s.pos_world[0] - prev_p[0];
+                                const double dy = s.pos_world[1] - prev_p[1];
+                                const double dz = s.pos_world[2] - prev_p[2];
+                                clipped_path_len += std::sqrt(dx * dx + dy * dy + dz * dz);
+                            }
+                        }
+                        od.times_s.push_back(clamped_t);
+                        od.positions_world.push_back(s.pos_world);
+                        od.positions_dataset.push_back(s.pos_dataset);
+                        od.yaws_rad.push_back(s.yaw_rad);
+                        od.speeds_mps.push_back(s.speed_mps);
+                    }
+                    od.path_length_m = clipped_path_len;
+                    if (!od.times_s.empty())
+                        impl->odometry = std::move(od);
+                }
+
+                impl->rosbag_channels.reserve(cap.cameras.size());
+                impl->lenses.reserve(cap.cameras.size());
+                impl->frame_times.reserve(cap.cameras.size());
+                for (size_t i = 0; i < cap.cameras.size(); ++i) {
+                    const auto& cam = cap.cameras[i];
+                    CaptureLensInfo li;
+                    li.name = cam.name;
+                    li.width = cam.width;
+                    li.height = cam.height;
+                    li.fx = cam.fx;
+                    li.fy = cam.fy;
+                    li.cx = cam.cx;
+                    li.cy = cam.cy;
+                    li.k = cam.k;
+                    li.is_fisheye = true;
+                    li.circle_radius_fraction = cam.circle_radius_fraction;
+                    impl->lenses.push_back(std::move(li));
+
+                    const auto cid = i < channels.cameras.size() ? channels.cameras[i] : std::nullopt;
+                    RosbagChannelIndex idx;
+                    if (cid)
+                        idx = buildRosbagChannelIndex(cap.mcap_path, summary, *cid);
+                    std::vector<double> times;
+                    times.reserve(idx.size());
+                    for (size_t j = 0; j < idx.size(); ++j)
+                        times.push_back(idx.entryTimeSeconds(j));
+                    impl->frame_times.push_back(std::move(times));
+                    impl->rosbag_channels.push_back(std::move(idx));
+                }
+                impl->rosbag_reader = std::make_unique<RosbagRandomReader>(cap.mcap_path, summary);
+            } else {
+                const auto summary = readMcapSummary(cap.mcap_path);
+                const auto channels = resolveLidarRigChannels(cap, summary);
+                impl->start_time_ns = summary.start_time_ns;
+                impl->duration_s = summary.durationSeconds();
+
+                const io::TersusOdometry odo =
+                    !cap.odometry_path.empty() ? loadTersusOdometry(cap.odometry_path, summary.start_time_ns)
+                                               : io::TersusOdometry{};
+                auto meta = buildTersusMvpS1Metadata(cap, summary, channels, odo, vendor, stop);
+                impl->metadata_json = meta.report.dump();
+
                 if (!odo.samples.empty()) {
                     CaptureOdometryData od;
                     od.path_length_m = odo.path_length_m;
@@ -654,36 +742,38 @@ namespace lfs::slam {
                     }
                     impl->odometry = std::move(od);
                 }
-            }
 
-            impl->mcap_channels.reserve(cap.cameras.size());
-            impl->lenses.reserve(cap.cameras.size());
-            impl->frame_times.reserve(cap.cameras.size());
-            for (const auto& cam : cap.cameras) {
-                CaptureLensInfo li;
-                li.name = cam.name;
-                li.width = cam.width;
-                li.height = cam.height;
-                li.fx = cam.fx;
-                li.fy = cam.fy;
-                li.cx = cam.cx;
-                li.cy = cam.cy;
-                li.k = cam.k;
-                li.is_fisheye = true;
-                impl->lenses.push_back(std::move(li));
+                impl->mcap_channels.reserve(cap.cameras.size());
+                impl->lenses.reserve(cap.cameras.size());
+                impl->frame_times.reserve(cap.cameras.size());
+                for (size_t i = 0; i < cap.cameras.size(); ++i) {
+                    const auto& cam = cap.cameras[i];
+                    CaptureLensInfo li;
+                    li.name = cam.name;
+                    li.width = cam.width;
+                    li.height = cam.height;
+                    li.fx = cam.fx;
+                    li.fy = cam.fy;
+                    li.cx = cam.cx;
+                    li.cy = cam.cy;
+                    li.k = cam.k;
+                    li.is_fisheye = true;
+                    li.circle_radius_fraction = cam.circle_radius_fraction;
+                    impl->lenses.push_back(std::move(li));
 
-                const auto cid = summary.findChannelByTopic(cam.topic);
-                McapChannelIndex idx;
-                if (cid)
-                    idx = buildMcapChannelIndex(cap.mcap_path, summary, *cid);
-                std::vector<double> times;
-                times.reserve(idx.size());
-                for (size_t i = 0; i < idx.size(); ++i)
-                    times.push_back(idx.entryTimeSeconds(i));
-                impl->frame_times.push_back(std::move(times));
-                impl->mcap_channels.push_back(std::move(idx));
+                    const auto cid = i < channels.cameras.size() ? channels.cameras[i] : std::nullopt;
+                    McapChannelIndex idx;
+                    if (cid && *cid <= std::numeric_limits<uint16_t>::max())
+                        idx = buildMcapChannelIndex(cap.mcap_path, summary, static_cast<uint16_t>(*cid));
+                    std::vector<double> times;
+                    times.reserve(idx.size());
+                    for (size_t j = 0; j < idx.size(); ++j)
+                        times.push_back(idx.entryTimeSeconds(j));
+                    impl->frame_times.push_back(std::move(times));
+                    impl->mcap_channels.push_back(std::move(idx));
+                }
+                impl->mcap_reader = std::make_unique<McapRandomReader>(cap.mcap_path, summary);
             }
-            impl->mcap_reader = std::make_unique<McapRandomReader>(cap.mcap_path, summary);
             impl->tersus_cap = std::move(cap);
             return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
         }
@@ -843,6 +933,12 @@ namespace lfs::slam {
 
     std::vector<uint8_t> CaptureSource::readEncoded(const size_t lens, const size_t frame_index) const {
         if (impl_->kind == CaptureSourceKind::TersusMcap) {
+            if (impl_->rosbag_reader && lens < impl_->rosbag_channels.size()) {
+                Ros1CompressedImage img;
+                if (!impl_->rosbag_reader->readCompressedImage(impl_->rosbag_channels[lens], frame_index, img))
+                    return {};
+                return std::move(img.data);
+            }
             if (!impl_->mcap_reader || lens >= impl_->mcap_channels.size())
                 return {};
             Ros1CompressedImage img;
@@ -1023,23 +1119,28 @@ namespace lfs::slam {
     std::array<core::Tensor, 2> CaptureSource::estimateRimOccluders(const int max_dim, const int num_samples) const {
         std::array<core::Tensor, 2> masks;
         const size_t lc = std::min<size_t>(2, impl_->lenses.size());
-        const size_t fc0 = lc > 0 ? frameCount(0) : 0;
-        if (lc == 0 || fc0 < 10)
+        size_t max_fc = 0;
+        for (size_t l = 0; l < lc; ++l)
+            max_fc = std::max(max_fc, frameCount(l));
+        if (lc == 0 || max_fc < 10)
             return masks;
 
-        const int count = std::min<int>(std::max(1, num_samples), static_cast<int>(fc0));
+        const int count = std::min<int>(std::max(1, num_samples), static_cast<int>(max_fc));
         std::array<std::vector<core::Tensor>, 2> previews;
         for (size_t l = 0; l < lc; ++l)
             previews[l].reserve(size_t(count));
-        // Read both lenses at each sampled frame together so dual-lens MCAP frames share the same chunk cache hit.
+        // Read active lenses at each sample step together so dual-lens MCAP/bag frames share chunk cache hits.
         for (int k = 0; k < count; ++k) {
-            const size_t idx = count > 1
-                                   ? static_cast<size_t>(std::llround(double(k) * double(fc0 - 1) / double(count - 1)))
-                                   : 0;
             for (size_t l = 0; l < lc; ++l) {
                 const size_t lfc = frameCount(l);
-                if (lfc == 0)
+                if (lfc < 10)
                     continue;
+                const size_t l_count = std::min<size_t>(size_t(count), lfc);
+                if (size_t(k) >= l_count)
+                    continue;
+                const size_t idx =
+                    l_count > 1 ? static_cast<size_t>(std::llround(double(k) * double(lfc - 1) / double(l_count - 1)))
+                                : 0;
                 auto img = readPreview(l, std::min(idx, lfc - 1), max_dim);
                 if (img.is_valid() && img.ndim() == 3 && img.shape()[2] >= 3)
                     previews[l].push_back(img.cpu().contiguous());
@@ -1056,7 +1157,7 @@ namespace lfs::slam {
             const size_t m = previews[l].size();
             const double cxl = L.cx * double(lw) / double(L.width);
             const double cyl = L.cy * double(lh) / double(L.height);
-            const double max_r = 0.455 * double(std::min(lw, lh));
+            const double max_r = L.circle_radius_fraction * double(std::min(lw, lh));
             const double min_r = 0.28 * double(std::min(lw, lh));
 
             std::vector<uint8_t> occ(n_px, 0);
@@ -1215,21 +1316,20 @@ namespace lfs::slam {
         const std::optional<io::video::VideoColorOptions> color) const {
         const io::video::VideoColorOptions resolved_color = color.value_or(colorOptions());
         io::video::validateVideoColorOptions(resolved_color);
-        const auto selected = selectFrames(range);
         CaptureExportResult res;
         res.output_dir = output_dir;
 
         const size_t nlenses = std::max<size_t>(1, lensCount());
-        const auto& times = frameTimes(0);
-        if (times.empty()) {
-            core::native_fs::create_directories(output_dir);
-            return res;
-        }
-
-        const size_t total = selected.size() * nlenses;
         size_t done = 0;
 
         if (impl_->kind == CaptureSourceKind::Video && !impl_->clips.empty()) {
+            const auto selected = selectFrames(range, 0);
+            const auto& times = frameTimes(0);
+            if (times.empty()) {
+                core::native_fs::create_directories(output_dir);
+                return res;
+            }
+            const size_t total = selected.size() * nlenses;
             const bool multi_clip = impl_->clips.size() > 1;
             const std::string ext = (format == "png" || format == "PNG") ? ".png" : ".jpg";
             std::vector<std::vector<size_t>> by_clip(impl_->clips.size());
@@ -1338,12 +1438,28 @@ namespace lfs::slam {
             return res;
         }
 
+        std::vector<std::vector<size_t>> selected_per_lens(nlenses);
+        size_t total = 0;
+        size_t max_selected_len = 0;
+        for (size_t l = 0; l < nlenses; ++l) {
+            if (frameCount(l) == 0)
+                continue;
+            selected_per_lens[l] = selectFrames(range, l);
+            total += selected_per_lens[l].size();
+            max_selected_len = std::max(max_selected_len, selected_per_lens[l].size());
+        }
         core::native_fs::create_directories(output_dir);
+        if (total == 0)
+            return res;
+
         const bool want_png = (format == "png" || format == "PNG");
-        for (const size_t fi : selected) {
+        for (size_t k = 0; k < max_selected_len; ++k) {
             if (cancel && cancel())
                 break;
             for (size_t l = 0; l < nlenses; ++l) {
+                if (k >= selected_per_lens[l].size())
+                    continue;
+                const size_t fi = selected_per_lens[l][k];
                 if (fi >= frameCount(l))
                     continue;
                 const auto encoded = readEncoded(l, fi);
@@ -1353,7 +1469,8 @@ namespace lfs::slam {
                                        ? std::format("rig_{:06}_lens{}{}", fi, l + 1, want_png ? ".png" : ".jpg")
                                        : std::format("frame_{:06}{}", fi, want_png ? ".png" : ".jpg");
                 const auto out_path = output_dir / fname;
-                if (!want_png && impl_->kind == CaptureSourceKind::TersusMcap) {
+                const bool is_raw_jpeg = encoded.size() >= 2 && encoded[0] == 0xFF && encoded[1] == 0xD8;
+                if (!want_png && impl_->kind == CaptureSourceKind::TersusMcap && is_raw_jpeg) {
                     std::ofstream out(lfs::core::native_fs::native_path(out_path), std::ios::binary);
                     if (!out)
                         throw std::runtime_error("Cannot write exported frame: " + core::path_to_utf8(out_path));
@@ -1766,7 +1883,7 @@ namespace lfs::slam {
                         if (source->kind() == CaptureSourceKind::TersusMcap) {
                             const auto bytes = source->readEncoded(req.lens, src_idx);
                             if (bytes.empty())
-                                throw std::runtime_error("Failed reading MCAP frame " + std::to_string(src_idx));
+                                throw std::runtime_error("Failed reading capture frame " + std::to_string(src_idx));
                             img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
                             std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
                             if (!out)
@@ -1818,10 +1935,13 @@ namespace lfs::slam {
                 preprocessing::ImageCircle circle{};
                 if (req.apply_lens_circle && lens_info.is_fisheye && frame_w > 0 && frame_h > 0) {
                     const double min_d = double(std::min(frame_w, frame_h));
+                    const double eff_frac = (req.circle_radius_fraction && *req.circle_radius_fraction > 0.0)
+                                                ? *req.circle_radius_fraction
+                                                : lens_info.circle_radius_fraction;
                     circle.center_x = lens_info.cx > 0.0 ? (lens_info.cx / double(frame_w)) : 0.5;
                     circle.center_y = lens_info.cy > 0.0 ? (lens_info.cy / double(frame_h)) : 0.5;
-                    circle.radius_x = req.circle_radius_fraction * min_d / double(frame_w);
-                    circle.radius_y = req.circle_radius_fraction * min_d / double(frame_h);
+                    circle.radius_x = eff_frac * min_d / double(frame_w);
+                    circle.radius_y = eff_frac * min_d / double(frame_h);
                 }
 
                 preprocessing::VideoMaskOptions vm_opts;

@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "io/rosbag_reader.hpp"
 
+#include "io/mcap_reader.hpp"
+
 #include <bzlib.h>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -176,15 +179,17 @@ namespace lfs::io {
         }
 
         std::vector<uint8_t> decompressBz2Bounded(std::span<const uint8_t> compressed,
-                                                  const std::optional<uint32_t> declared_size) {
-            if (declared_size && *declared_size > kMaxChunkBytes)
-                throw std::runtime_error("ROS1 bag bz2 chunk declared size exceeds safety cap");
+                                                  const std::optional<uint32_t> declared_size,
+                                                  const uint64_t max_allowed_bytes = kMaxChunkBytes) {
+            const uint64_t effective_cap = std::min<uint64_t>(kMaxChunkBytes, max_allowed_bytes);
+            if (declared_size && static_cast<uint64_t>(*declared_size) > effective_cap)
+                throw std::runtime_error("ROS1 bag bz2 chunk declared size exceeds memory budget");
             if (compressed.size() > static_cast<size_t>(kMaxChunkBytes) ||
                 compressed.size() > std::numeric_limits<unsigned int>::max()) {
                 throw std::runtime_error("ROS1 bag bz2 compressed payload exceeds safety cap");
             }
             const size_t max_out = declared_size ? static_cast<size_t>(*declared_size)
-                                                 : static_cast<size_t>(kMaxChunkBytes);
+                                                 : static_cast<size_t>(effective_cap);
             bz_stream strm{};
             if (BZ2_bzDecompressInit(&strm, 0, 0) != BZ_OK)
                 throw std::runtime_error("Failed to initialize bzip2 decoder for ROS1 bag");
@@ -196,7 +201,7 @@ namespace lfs::io {
             // Allocate at least 1 probe byte when declared_size == 0 so BZ2 can detect any illegal nonempty output.
             const size_t initial_alloc = declared_size
                                              ? std::max<size_t>(static_cast<size_t>(*declared_size), 1u)
-                                             : 65536u;
+                                             : std::max<size_t>(1u, std::min<size_t>(65536u, max_out));
             std::vector<uint8_t> out(initial_alloc);
             strm.next_in = reinterpret_cast<char*>(const_cast<uint8_t*>(compressed.data()));
             strm.avail_in = static_cast<unsigned int>(compressed.size());
@@ -234,7 +239,9 @@ namespace lfs::io {
 
         std::vector<uint8_t> readAndDecodeRosbagChunk(std::ifstream& in,
                                                       const uint64_t file_size,
-                                                      const RosbagChunkInfo& ci) {
+                                                      const RosbagChunkInfo& ci,
+                                                      const uint64_t max_allowed_bytes = kMaxChunkBytes) {
+            const uint64_t effective_cap = std::min<uint64_t>(kMaxChunkBytes, max_allowed_bytes);
             BagRecordHeader hdr;
             if (!readBagRecordHeader(in, file_size, ci.chunk_pos, hdr))
                 throw std::runtime_error("Cannot read ROS1 bag chunk header");
@@ -245,8 +252,10 @@ namespace lfs::io {
 
             const std::string comp = hdr.header.getString("compression");
             const std::optional<uint32_t> declared_uncomp = hdr.header.getU32("size");
-            if (declared_uncomp && *declared_uncomp > kMaxChunkBytes)
-                throw std::runtime_error("ROS1 bag chunk uncompressed size exceeds safety cap");
+            if (declared_uncomp && static_cast<uint64_t>(*declared_uncomp) > effective_cap)
+                throw std::runtime_error("ROS1 bag chunk uncompressed size exceeds memory budget");
+            if ((comp.empty() || comp == "none") && static_cast<uint64_t>(hdr.data_len) > effective_cap)
+                throw std::runtime_error("ROS1 bag uncompressed chunk exceeds memory budget");
 
             std::vector<uint8_t> raw(hdr.data_len);
             if (hdr.data_len > 0) {
@@ -261,7 +270,7 @@ namespace lfs::io {
                 return raw;
             }
             if (comp == "bz2")
-                return decompressBz2Bounded(raw, declared_uncomp);
+                return decompressBz2Bounded(raw, declared_uncomp, effective_cap);
             throw std::runtime_error("Unsupported ROS1 bag chunk compression: " + comp);
         }
     } // namespace
@@ -330,20 +339,46 @@ namespace lfs::io {
 
         RosbagSummary summary;
         summary.index_pos = bag_hdr.header.getU64("index_pos").value_or(0);
-        const uint32_t expected_chunks = bag_hdr.header.getU32("chunk_count").value_or(0);
+        const std::optional<uint32_t> expected_conns_opt = bag_hdr.header.getU32("conn_count");
+        const std::optional<uint32_t> expected_chunks_opt = bag_hdr.header.getU32("chunk_count");
+        const uint32_t expected_chunks = expected_chunks_opt.value_or(0);
         if (expected_chunks > kMaxChunks)
             throw std::runtime_error("ROS1 bag chunk_count exceeds safety cap");
 
-        if (summary.index_pos >= bag_hdr.next_record_offset && summary.index_pos < file_size) {
+        if (summary.index_pos != 0) {
+            if (summary.index_pos < bag_hdr.next_record_offset || summary.index_pos >= file_size)
+                throw std::runtime_error("ROS1 bag header index_pos points outside valid file bounds");
             std::unordered_set<uint64_t> seen_chunk_positions;
+            std::unordered_set<uint32_t> seen_conn_ids;
             constexpr size_t kMaxTotalChunkConnEntries = 2'000'000;
             size_t total_chunk_conn_entries = 0;
+            uint32_t parsed_conns = 0;
+            uint32_t parsed_chunks = 0;
             uint64_t cur = summary.index_pos;
             while (cur < file_size) {
                 BagRecordHeader rec;
-                if (!readBagRecordHeader(in, file_size, cur, rec))
+                if (!readBagRecordHeader(in, file_size, cur, rec)) {
+                    const bool declared_index_complete =
+                        expected_conns_opt.has_value() && expected_chunks_opt.has_value() &&
+                        (*expected_conns_opt > 0 || *expected_chunks_opt > 0) &&
+                        parsed_conns == *expected_conns_opt && parsed_chunks == *expected_chunks_opt;
+                    if (declared_index_complete) {
+                        // Permit known vendor EOF signature trailers (e.g. SHARE C1 SCXOS_BAG_SIGNATURE_V2)
+                        // only after every declared connection and chunk_info record has been verified.
+                        const size_t probe_len = static_cast<size_t>(std::min<uint64_t>(file_size - cur, 64ULL));
+                        std::string tail_probe(probe_len, '\0');
+                        in.clear();
+                        in.seekg(static_cast<std::streamoff>(cur), std::ios::beg);
+                        in.read(tail_probe.data(), static_cast<std::streamsize>(probe_len));
+                        if (in && tail_probe.find("SCXOS_BAG_SIGNATURE") != std::string::npos)
+                            break;
+                    }
                     throw std::runtime_error("Corrupt record in ROS1 bag index section");
-                const uint8_t op = rec.header.getU8("op").value_or(0);
+                }
+                const auto op_opt = rec.header.getU8("op");
+                if (!op_opt)
+                    throw std::runtime_error("ROS1 bag index record missing op field");
+                const uint8_t op = *op_opt;
                 if (op == kOpConnection) {
                     if (summary.connections.size() >= kMaxConnections)
                         throw std::runtime_error("ROS1 bag exceeds maximum connection count");
@@ -355,17 +390,24 @@ namespace lfs::io {
                     if (!in || static_cast<uint32_t>(in.gcount()) != rec.data_len)
                         throw std::runtime_error("Short read in ROS1 bag connection record");
                     RosbagConnection conn;
-                    if (parseConnectionRecord(rec.header, data, conn))
-                        summary.connections[conn.id] = std::move(conn);
+                    if (!parseConnectionRecord(rec.header, data, conn))
+                        throw std::runtime_error("Malformed ROS1 bag connection record");
+                    if (!seen_conn_ids.insert(conn.id).second)
+                        throw std::runtime_error("ROS1 bag index section contains duplicate connection id");
+                    ++parsed_conns;
+                    summary.connections.emplace(conn.id, std::move(conn));
                 } else if (op == kOpChunkInfo) {
+                    ++parsed_chunks;
                     if (summary.chunks.size() >= kMaxChunks)
                         throw std::runtime_error("ROS1 bag chunk info count exceeds safety cap");
                     const auto chunk_pos = rec.header.getU64("chunk_pos");
                     const auto st = rec.header.getTimeNs("start_time");
                     const auto et = rec.header.getTimeNs("end_time");
                     const uint32_t cnt = rec.header.getU32("count").value_or(0);
-                    if (!chunk_pos || !st || !et || cnt > kMaxConnections || uint64_t(cnt) * 8 > rec.data_len)
+                    if (!chunk_pos || !st || !et || *et < *st || cnt > kMaxConnections ||
+                        uint64_t(cnt) * 8 > rec.data_len) {
                         throw std::runtime_error("Malformed ROS1 bag chunk info record");
+                    }
                     if (*chunk_pos < bag_hdr.next_record_offset || *chunk_pos >= file_size)
                         throw std::runtime_error("ROS1 bag chunk info points outside valid data region");
                     if (!seen_chunk_positions.insert(*chunk_pos).second)
@@ -374,6 +416,7 @@ namespace lfs::io {
                     ci.chunk_pos = *chunk_pos;
                     ci.start_time_ns = *st;
                     ci.end_time_ns = *et;
+                    ci.has_time_bounds = true;
                     if (cnt > 0) {
                         if (cnt > kMaxTotalChunkConnEntries - total_chunk_conn_entries)
                             throw std::runtime_error("ROS1 bag aggregate chunk_info connection entries exceed safety limit");
@@ -388,7 +431,7 @@ namespace lfs::io {
                             uint32_t cid = 0, mc = 0;
                             readLe(buf.data(), buf.size(), off, cid);
                             readLe(buf.data(), buf.size(), off, mc);
-                            ci.conn_counts[cid] = mc;
+                            ci.conn_counts[cid] += mc;
                             summary.connection_message_counts[cid] += mc;
                             summary.message_count += mc;
                         }
@@ -405,6 +448,14 @@ namespace lfs::io {
                     summary.chunks.push_back(std::move(ci));
                 }
                 cur = rec.next_record_offset;
+            }
+            if (expected_conns_opt && parsed_conns != *expected_conns_opt) {
+                throw std::runtime_error(
+                    "ROS1 bag index section connection count does not match bag header conn_count");
+            }
+            if (expected_chunks_opt && parsed_chunks != *expected_chunks_opt) {
+                throw std::runtime_error(
+                    "ROS1 bag index section chunk_info count does not match bag header chunk_count");
             }
         } else {
             // Unindexed or unchunked bag: scan top-level records safely.
@@ -507,16 +558,20 @@ namespace lfs::io {
                 const auto& ci = summary.chunks[cidx];
                 if (!seen_chunk_positions.insert(ci.chunk_pos).second)
                     throw std::runtime_error("ROS1 bag summary contains duplicate chunk_pos during indexing");
-                if (!ci.conn_counts.empty() && !ci.conn_counts.contains(conn_id))
+                const auto cc_it = ci.conn_counts.find(conn_id);
+                if (!ci.conn_counts.empty() && cc_it == ci.conn_counts.end())
                     continue;
+                const std::optional<uint32_t> expected_chunk_count =
+                    (cc_it != ci.conn_counts.end()) ? std::optional<uint32_t>(cc_it->second) : std::nullopt;
 
                 // Try reading op=0x04 IndexData records right after the Chunk record first (O(index) fast path).
                 BagRecordHeader chunk_hdr;
                 if (!readBagRecordHeader(in, file_size, ci.chunk_pos, chunk_hdr) ||
                     chunk_hdr.header.getU8("op") != kOpChunk) {
-                    continue;
+                    throw std::runtime_error("ROS1 bag chunk info does not reference a valid chunk record");
                 }
-                bool found_index_records = false;
+                bool found_conn_index = false;
+                size_t chunk_indexed_count = 0;
                 uint64_t cur = chunk_hdr.next_record_offset;
                 while (cur < file_size) {
                     BagRecordHeader rec;
@@ -525,60 +580,108 @@ namespace lfs::io {
                     const uint8_t op = rec.header.getU8("op").value_or(0);
                     if (op != kOpIndexData)
                         break;
-                    found_index_records = true;
                     if (rec.header.getU32("conn") == conn_id) {
-                        const uint32_t count = rec.header.getU32("count").value_or(0);
+                        found_conn_index = true;
+                        const auto count_opt = rec.header.getU32("count");
+                        if (!count_opt) {
+                            throw std::runtime_error("ROS1 bag IndexData record missing count field at offset " +
+                                                     std::to_string(cur));
+                        }
+                        const uint32_t count = *count_opt;
                         if (count > kMaxIndexEntries - out.entries.size())
                             throw std::runtime_error("ROS1 bag channel index exceeds cumulative entry cap");
-                        if (uint64_t(count) * 12 <= rec.data_len) {
+                        if (uint64_t(count) * 12ULL > rec.data_len) {
+                            throw std::runtime_error("ROS1 bag IndexData payload truncated at offset " +
+                                                     std::to_string(cur));
+                        }
+                        if (count > 0) {
                             std::vector<uint8_t> buf(static_cast<size_t>(count) * 12);
                             in.seekg(static_cast<std::streamoff>(rec.data_offset), std::ios::beg);
                             in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-                            if (in && static_cast<size_t>(in.gcount()) == buf.size()) {
-                                out.entries.reserve(out.entries.size() + count);
-                                size_t off = 0;
-                                for (uint32_t i = 0; i < count; ++i) {
-                                    uint32_t sec = 0, nsec = 0, msg_off = 0;
-                                    readLe(buf.data(), buf.size(), off, sec);
-                                    readLe(buf.data(), buf.size(), off, nsec);
-                                    readLe(buf.data(), buf.size(), off, msg_off);
-                                    const uint64_t ts = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
-                                    out.entries.push_back({ts, cidx, msg_off});
-                                }
+                            if (!in || static_cast<size_t>(in.gcount()) != buf.size()) {
+                                throw std::runtime_error("Short read in ROS1 bag IndexData payload at offset " +
+                                                         std::to_string(cur));
                             }
+                            out.entries.reserve(out.entries.size() + count);
+                            size_t off = 0;
+                            for (uint32_t i = 0; i < count; ++i) {
+                                uint32_t sec = 0, nsec = 0, msg_off = 0;
+                                readLe(buf.data(), buf.size(), off, sec);
+                                readLe(buf.data(), buf.size(), off, nsec);
+                                readLe(buf.data(), buf.size(), off, msg_off);
+                                const uint64_t ts = uint64_t(sec) * 1'000'000'000ULL + uint64_t(nsec);
+                                out.entries.push_back({ts, cidx, msg_off});
+                            }
+                            chunk_indexed_count += count;
                         }
                     }
                     cur = rec.next_record_offset;
                 }
 
-                if (!found_index_records) {
+                if (found_conn_index) {
+                    if (expected_chunk_count && chunk_indexed_count != *expected_chunk_count) {
+                        throw std::runtime_error(
+                            "ROS1 bag IndexData entry count does not match ChunkInfo count at offset " +
+                            std::to_string(ci.chunk_pos));
+                    }
+                } else {
                     // Fallback: decompress and scan chunk records under a cumulative byte cap.
                     const auto decoded = readAndDecodeRosbagChunk(in, file_size, ci);
                     if (decoded.size() > kMaxTotalDecodedIndexBytes - cumulative_decoded_bytes)
                         throw std::runtime_error("ROS1 bag fallback index scan exceeds cumulative decoded byte cap");
                     cumulative_decoded_bytes += decoded.size();
+                    size_t chunk_scanned_count = 0;
                     size_t pos = 0;
-                    while (hasBytes(decoded.size(), pos, 8)) {
+                    while (pos < decoded.size()) {
                         const size_t rec_start = pos;
                         uint32_t hlen = 0;
                         if (!readLe(decoded.data(), decoded.size(), pos, hlen) ||
-                            !hasBytes(decoded.size(), pos, hlen + 4ULL))
-                            break;
+                            !hasBytes(decoded.size(), pos, uint64_t(hlen) + 4ULL)) {
+                            throw std::runtime_error(
+                                "Truncated ROS1 bag inner record header during fallback index scan at offset " +
+                                std::to_string(ci.chunk_pos));
+                        }
                         HeaderFields inner_hdr;
-                        if (!parseHeaderFields(std::span<const uint8_t>(decoded.data() + pos, hlen), inner_hdr))
-                            break;
+                        if (!parseHeaderFields(std::span<const uint8_t>(decoded.data() + pos, hlen), inner_hdr)) {
+                            throw std::runtime_error(
+                                "Corrupt ROS1 bag inner record header during fallback index scan at offset " +
+                                std::to_string(ci.chunk_pos));
+                        }
                         pos += hlen;
                         uint32_t dlen = 0;
                         if (!readLe(decoded.data(), decoded.size(), pos, dlen) ||
-                            !hasBytes(decoded.size(), pos, dlen))
-                            break;
-                        if (inner_hdr.getU8("op") == kOpMsgData && inner_hdr.getU32("conn") == conn_id) {
-                            if (out.entries.size() >= kMaxIndexEntries)
-                                throw std::runtime_error("ROS1 bag channel index exceeds cumulative entry cap");
-                            const uint64_t ts = inner_hdr.getTimeNs("time").value_or(0);
-                            out.entries.push_back({ts, cidx, static_cast<uint64_t>(rec_start)});
+                            !hasBytes(decoded.size(), pos, dlen)) {
+                            throw std::runtime_error(
+                                "Truncated ROS1 bag inner record payload during fallback index scan at offset " +
+                                std::to_string(ci.chunk_pos));
+                        }
+                        const auto op = inner_hdr.getU8("op");
+                        if (!op) {
+                            throw std::runtime_error(
+                                "ROS1 bag inner record missing op field during fallback index scan at offset " +
+                                std::to_string(ci.chunk_pos));
+                        }
+                        if (*op == kOpMsgData) {
+                            const auto cid = inner_hdr.getU32("conn");
+                            const auto ts = inner_hdr.getTimeNs("time");
+                            if (!cid || !ts) {
+                                throw std::runtime_error(
+                                    "ROS1 bag message record missing conn/time during fallback index scan at offset " +
+                                    std::to_string(ci.chunk_pos));
+                            }
+                            if (*cid == conn_id) {
+                                if (out.entries.size() >= kMaxIndexEntries)
+                                    throw std::runtime_error("ROS1 bag channel index exceeds cumulative entry cap");
+                                out.entries.push_back({*ts, cidx, static_cast<uint64_t>(rec_start)});
+                                ++chunk_scanned_count;
+                            }
                         }
                         pos += dlen;
+                    }
+                    if (expected_chunk_count && chunk_scanned_count != *expected_chunk_count) {
+                        throw std::runtime_error(
+                            "ROS1 bag fallback chunk scan count does not match ChunkInfo count at offset " +
+                            std::to_string(ci.chunk_pos));
                     }
                 }
             }
@@ -691,11 +794,28 @@ namespace lfs::io {
         return true;
     }
 
+    bool RosbagRandomReader::readCompressedImage(const RosbagChannelIndex& index,
+                                                 const size_t frame_index,
+                                                 Ros1CompressedImage& out) const {
+        if (frame_index >= index.entries.size())
+            return false;
+        std::vector<uint8_t> payload;
+        uint64_t log_ts = index.entries[frame_index].log_time_ns;
+        if (!readMessagePayload(index.entries[frame_index], payload, &log_ts))
+            return false;
+        if (!decodeRos1CompressedImage(payload, /*is_foxglove_schema=*/false, out))
+            return false;
+        if (out.timestamp_ns == 0)
+            out.timestamp_ns = log_ts;
+        return true;
+    }
+
     void streamRosbagMessages(const std::filesystem::path& path,
                               const RosbagSummary& summary,
                               const std::vector<uint32_t>& wanted_connections,
                               const std::function<bool(const RosbagMessageView&)>& callback,
-                              const std::stop_token stop) {
+                              const std::stop_token stop,
+                              const uint64_t max_active_bytes) {
         std::ifstream in(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
         if (!in)
             throw std::runtime_error("Cannot open ROS1 bag for streaming: " + core::path_to_utf8(path));
@@ -738,60 +858,219 @@ namespace lfs::io {
             return;
         }
 
-        for (const auto& ci : summary.chunks) {
-            if (stop.stop_requested())
-                return;
-            if (!wanted.empty() && !ci.conn_counts.empty()) {
-                bool any = false;
-                for (const uint32_t cid : wanted) {
-                    if (ci.conn_counts.contains(cid)) {
-                        any = true;
-                        break;
-                    }
-                }
-                if (!any)
-                    continue;
+        // Watermark-based chronological merge across overlapping chunks:
+        // Never emits a message at time T while any unread eligible chunk starts at <= T.
+        // Enforces an explicit combined allocated payload + metadata memory budget even for the first chunk.
+        constexpr size_t kMaxActiveChunks = 16;
+        struct InnerMsg {
+            uint32_t conn_id = 0;
+            uint64_t log_time_ns = 0;
+            size_t offset = 0;
+            size_t size = 0;
+        };
+        struct ActiveChunk {
+            size_t chunk_order = 0;
+            std::vector<uint8_t> buf;
+            std::vector<InnerMsg> msgs;
+            size_t cursor = 0;
+            uint64_t mem_bytes = 0;
+            bool in_use = false;
+        };
+        struct HeapEntry {
+            uint64_t log_time_ns = 0;
+            size_t chunk_order = 0;
+            size_t msg_index = 0;
+            size_t slot = 0;
+            bool operator>(const HeapEntry& o) const noexcept {
+                if (log_time_ns != o.log_time_ns)
+                    return log_time_ns > o.log_time_ns;
+                if (chunk_order != o.chunk_order)
+                    return chunk_order > o.chunk_order;
+                return msg_index > o.msg_index;
             }
-            const auto decoded = readAndDecodeRosbagChunk(in, file_size, ci);
-            struct MsgRef {
-                uint32_t conn_id = 0;
-                uint64_t log_time_ns = 0;
-                size_t offset = 0;
-                size_t size = 0;
-            };
-            std::vector<MsgRef> msgs;
+        };
+
+        auto chunkHasWanted = [&](const RosbagChunkInfo& ci) -> bool {
+            if (wanted.empty() || ci.conn_counts.empty())
+                return true;
+            for (const uint32_t cid : wanted) {
+                if (ci.conn_counts.contains(cid))
+                    return true;
+            }
+            return false;
+        };
+
+        std::vector<ActiveChunk> slots;
+        std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> heap;
+        size_t active_chunk_count = 0;
+        uint64_t active_mem_bytes = 0;
+        size_t next_chunk_idx = 0;
+        size_t next_chunk_order = 0;
+        bool has_emitted = false;
+        uint64_t last_emitted_ns = 0;
+
+        auto advanceToNextEligibleChunk = [&]() {
+            while (next_chunk_idx < summary.chunks.size() && !chunkHasWanted(summary.chunks[next_chunk_idx]))
+                ++next_chunk_idx;
+        };
+
+        auto loadNextEligibleChunk = [&]() {
+            if (active_chunk_count >= kMaxActiveChunks || active_mem_bytes >= max_active_bytes) {
+                throw std::runtime_error("Overlapping ROS1 bag chunks exceed chronological merge memory budget");
+            }
+            const auto& ci = summary.chunks[next_chunk_idx++];
+            const uint64_t remaining_budget = max_active_bytes - active_mem_bytes;
+            if (static_cast<uint64_t>(ci.uncompressed_size) > remaining_budget) {
+                throw std::runtime_error("ROS1 bag chunk exceeds chronological merge memory budget");
+            }
+            auto decoded = readAndDecodeRosbagChunk(in, file_size, ci, remaining_budget);
+            const uint64_t decoded_cap_bytes = static_cast<uint64_t>(decoded.capacity());
+            if (decoded_cap_bytes > remaining_budget) {
+                throw std::runtime_error("ROS1 bag chunk allocation exceeds chronological merge memory budget");
+            }
+
+            const bool has_declared_bounds = ci.has_time_bounds || (summary.index_pos != 0);
+            std::vector<InnerMsg> msgs;
             size_t pos = 0;
-            while (hasBytes(decoded.size(), pos, 8)) {
+            while (pos < decoded.size()) {
                 uint32_t hlen = 0;
                 if (!readLe(decoded.data(), decoded.size(), pos, hlen) ||
-                    !hasBytes(decoded.size(), pos, hlen + 4ULL))
-                    break;
+                    !hasBytes(decoded.data() ? decoded.size() : 0, pos, uint64_t(hlen) + 4ULL)) {
+                    throw std::runtime_error("Truncated ROS1 bag inner record header in chunk at offset " +
+                                             std::to_string(ci.chunk_pos));
+                }
                 HeaderFields hdr;
-                if (!parseHeaderFields(std::span<const uint8_t>(decoded.data() + pos, hlen), hdr))
-                    break;
+                if (!parseHeaderFields(std::span<const uint8_t>(decoded.data() + pos, hlen), hdr)) {
+                    throw std::runtime_error("Corrupt ROS1 bag inner record header in chunk at offset " +
+                                             std::to_string(ci.chunk_pos));
+                }
                 pos += hlen;
                 uint32_t dlen = 0;
                 if (!readLe(decoded.data(), decoded.size(), pos, dlen) ||
-                    !hasBytes(decoded.size(), pos, dlen))
-                    break;
-                if (hdr.getU8("op") == kOpMsgData) {
-                    const uint32_t cid = hdr.getU32("conn").value_or(0);
-                    if (is_wanted(cid)) {
-                        msgs.push_back({cid, hdr.getTimeNs("time").value_or(0), pos, dlen});
+                    !hasBytes(decoded.size(), pos, dlen)) {
+                    throw std::runtime_error("Truncated ROS1 bag inner record payload in chunk at offset " +
+                                             std::to_string(ci.chunk_pos));
+                }
+                const auto op = hdr.getU8("op");
+                if (!op) {
+                    throw std::runtime_error("ROS1 bag inner record missing op field in chunk at offset " +
+                                             std::to_string(ci.chunk_pos));
+                }
+                if (*op == kOpMsgData) {
+                    const auto cid = hdr.getU32("conn");
+                    const auto ts = hdr.getTimeNs("time");
+                    if (!cid || !ts) {
+                        throw std::runtime_error("ROS1 bag message record missing required conn/time fields in chunk at offset " +
+                                                 std::to_string(ci.chunk_pos));
+                    }
+                    if (has_declared_bounds && (*ts < ci.start_time_ns || *ts > ci.end_time_ns)) {
+                        throw std::runtime_error(
+                            "ROS1 bag inner message timestamp outside declared ChunkInfo bounds at offset " +
+                            std::to_string(ci.chunk_pos));
+                    }
+                    if (is_wanted(*cid)) {
+                        const size_t next_cap = msgs.size() < msgs.capacity()
+                                                    ? msgs.capacity()
+                                                    : std::max<size_t>(1u, msgs.capacity() * 2u);
+                        const uint64_t est_msg_bytes = static_cast<uint64_t>(next_cap) * sizeof(InnerMsg);
+                        if (est_msg_bytes > remaining_budget - decoded_cap_bytes) {
+                            throw std::runtime_error(
+                                "ROS1 bag chunk message index exceeds chronological merge memory budget");
+                        }
+                        msgs.push_back({*cid, *ts, pos, dlen});
+                        const uint64_t actual_msg_bytes = static_cast<uint64_t>(msgs.capacity()) * sizeof(InnerMsg);
+                        if (actual_msg_bytes > remaining_budget - decoded_cap_bytes) {
+                            throw std::runtime_error(
+                                "ROS1 bag chunk message index exceeds chronological merge memory budget");
+                        }
                     }
                 }
                 pos += dlen;
             }
+            if (msgs.empty())
+                return;
+
             std::stable_sort(msgs.begin(), msgs.end(),
-                             [](const MsgRef& a, const MsgRef& b) { return a.log_time_ns < b.log_time_ns; });
-            for (const auto& m : msgs) {
-                if (stop.stop_requested())
-                    return;
-                RosbagMessageView view{m.conn_id, m.log_time_ns,
-                                       std::span<const uint8_t>(decoded.data() + m.offset, m.size)};
-                if (!callback(view))
-                    return;
+                             [](const InnerMsg& a, const InnerMsg& b) { return a.log_time_ns < b.log_time_ns; });
+
+            if (has_emitted && msgs.front().log_time_ns < last_emitted_ns) {
+                throw std::runtime_error("ROS1 bag ChunkInfo start_time inconsistent with inner message timestamps at offset " +
+                                         std::to_string(ci.chunk_pos));
             }
+
+            const uint64_t chunk_mem =
+                static_cast<uint64_t>(decoded.capacity()) + static_cast<uint64_t>(msgs.capacity()) * sizeof(InnerMsg);
+            if (active_chunk_count >= kMaxActiveChunks || chunk_mem > remaining_budget) {
+                throw std::runtime_error("Overlapping ROS1 bag chunks exceed chronological merge memory budget");
+            }
+
+            size_t slot_idx = slots.size();
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (!slots[i].in_use) {
+                    slot_idx = i;
+                    break;
+                }
+            }
+            if (slot_idx == slots.size())
+                slots.emplace_back();
+
+            auto& sl = slots[slot_idx];
+            sl.chunk_order = next_chunk_order++;
+            sl.buf = std::move(decoded);
+            sl.msgs = std::move(msgs);
+            sl.cursor = 0;
+            sl.mem_bytes = chunk_mem;
+            sl.in_use = true;
+            ++active_chunk_count;
+            active_mem_bytes += chunk_mem;
+            heap.push({sl.msgs[0].log_time_ns, sl.chunk_order, 0, slot_idx});
+        };
+
+        advanceToNextEligibleChunk();
+        while (!stop.stop_requested()) {
+            const uint64_t watermark_ns =
+                next_chunk_idx < summary.chunks.size()
+                    ? summary.chunks[next_chunk_idx].start_time_ns
+                    : std::numeric_limits<uint64_t>::max();
+
+            if (heap.empty()) {
+                if (next_chunk_idx >= summary.chunks.size())
+                    break;
+                loadNextEligibleChunk();
+                advanceToNextEligibleChunk();
+                continue;
+            }
+
+            if (next_chunk_idx < summary.chunks.size() && heap.top().log_time_ns >= watermark_ns) {
+                loadNextEligibleChunk();
+                advanceToNextEligibleChunk();
+                continue;
+            }
+
+            const HeapEntry top = heap.top();
+            heap.pop();
+            auto& sl = slots[top.slot];
+            const auto& m = sl.msgs[top.msg_index];
+            has_emitted = true;
+            last_emitted_ns = m.log_time_ns;
+            RosbagMessageView view{m.conn_id, m.log_time_ns,
+                                   std::span<const uint8_t>(sl.buf.data() + m.offset, m.size)};
+            const bool keep_going = callback(view);
+            sl.cursor = top.msg_index + 1;
+            if (sl.cursor < sl.msgs.size()) {
+                heap.push({sl.msgs[sl.cursor].log_time_ns, sl.chunk_order, sl.cursor, top.slot});
+            } else {
+                active_mem_bytes -= std::min(active_mem_bytes, sl.mem_bytes);
+                --active_chunk_count;
+                sl.buf.clear();
+                sl.buf.shrink_to_fit();
+                sl.msgs.clear();
+                sl.msgs.shrink_to_fit();
+                sl.mem_bytes = 0;
+                sl.in_use = false;
+            }
+            if (!keep_going)
+                return;
         }
     }
 

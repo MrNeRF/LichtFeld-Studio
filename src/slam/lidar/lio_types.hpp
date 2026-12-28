@@ -311,13 +311,60 @@ namespace lfs::slam::lidar {
 
     struct CapturedRigPair {
         size_t pair_index = 0;
-        uint64_t source_pair_index = 0;
         uint64_t timestamp_ns = 0;
         Eigen::Matrix3d R_WI_lidar = Eigen::Matrix3d::Identity();
         Eigen::Vector3d p_WI_lidar = Eigen::Vector3d::Zero();
         Eigen::Matrix3d R_WI = Eigen::Matrix3d::Identity();
         Eigen::Vector3d p_WI = Eigen::Vector3d::Zero();
+        // Relative IMU motion from pair timestamp to each lens's individual exposure timestamp:
+        // R_WI_frame = R_WI * frame_dR[l],  p_WI_frame = p_WI + R_WI * frame_dp[l].
+        std::array<Eigen::Matrix3d, 2> frame_dR{Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+        std::array<Eigen::Vector3d, 2> frame_dp{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
         std::array<std::optional<size_t>, 2> cam_frame_idx;
     };
+
+    inline void computeLensPoseWorld(
+        const CapturedRigPair& rp,
+        const size_t lens,
+        const TersusCameraCalibration& cam,
+        Eigen::Matrix3d& R_wc_out,
+        Eigen::Vector3d& C_w_out) noexcept {
+        const Eigen::Matrix3d R_wi_f = lens < 2 ? (rp.R_WI * rp.frame_dR[lens]) : rp.R_WI;
+        const Eigen::Vector3d p_wi_f = lens < 2 ? (rp.p_WI + rp.R_WI * rp.frame_dp[lens]) : rp.p_WI;
+        R_wc_out = R_wi_f * cam.R_cam_imu.transpose();
+        C_w_out = p_wi_f - R_wc_out * cam.t_cam_imu;
+    }
+
+    inline void updateRigPairFrameOffsets(
+        std::vector<CapturedRigPair>& rig_pairs,
+        const std::vector<CapturedCameraFrame>& cam_frames,
+        const std::vector<TimedPose>& continuous_poses,
+        const int64_t opt_dt_ns,
+        const uint64_t tolerance_ns) noexcept {
+        for (auto& rp : rig_pairs) {
+            uint64_t tp_shifted = 0;
+            Eigen::Matrix3d R_p = rp.R_WI_lidar;
+            Eigen::Vector3d p_p = rp.p_WI_lidar;
+            const bool have_pair = checkedAddSignedNs(rp.timestamp_ns, opt_dt_ns, tp_shifted) &&
+                                   interpolatePose(continuous_poses, tp_shifted, R_p, p_p, tolerance_ns);
+            for (size_t l = 0; l < 2; ++l) {
+                rp.frame_dR[l] = Eigen::Matrix3d::Identity();
+                rp.frame_dp[l] = Eigen::Vector3d::Zero();
+                if (!have_pair || !rp.cam_frame_idx[l] || *rp.cam_frame_idx[l] >= cam_frames.size())
+                    continue;
+                const auto& cf = cam_frames[*rp.cam_frame_idx[l]];
+                if (cf.timestamp_ns == rp.timestamp_ns)
+                    continue;
+                uint64_t tf_shifted = 0;
+                Eigen::Matrix3d R_f;
+                Eigen::Vector3d p_f;
+                if (checkedAddSignedNs(cf.timestamp_ns, opt_dt_ns, tf_shifted) &&
+                    interpolatePose(continuous_poses, tf_shifted, R_f, p_f, tolerance_ns)) {
+                    rp.frame_dR[l] = engine::orthonormalizeSO3(R_p.transpose() * R_f);
+                    rp.frame_dp[l] = R_p.transpose() * (p_f - p_p);
+                }
+            }
+        }
+    }
 
 } // namespace lfs::slam::lidar

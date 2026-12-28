@@ -57,6 +57,23 @@ namespace lfs::slam::lidar {
         std::vector<std::array<uint8_t, 3>> visual_colors;
     };
 
+    // Filters candidate track observations against each lens's exact exposure pose (R_WI * frame_dR, p_WI + R_WI * frame_dp).
+    [[nodiscard]] std::vector<VisualTrackObs> filterTrackObservationsAtExposure(
+        const std::vector<VisualTrackObs>& obs,
+        const Eigen::Vector3d& X,
+        const std::vector<CapturedRigPair>& rig_pairs,
+        const std::vector<TersusCameraCalibration>& cameras,
+        double max_reproj_px = 8.0);
+
+    // Selects well-conditioned BA-refined visual landmarks (>= 3 valid exposure-pose observations,
+    // distance 6..250 m, parallax >= 1.5 deg mid-field / >= 0.5 deg far-field) for Zone-B export.
+    void collectRefinedVisualLandmarks(
+        const std::vector<VisualTrack>& tracks,
+        const std::vector<CapturedRigPair>& rig_pairs,
+        const std::array<TersusCameraCalibration, 2>& cameras,
+        std::vector<Eigen::Vector3f>& visual_points_out,
+        std::vector<std::array<uint8_t, 3>>& visual_colors_out);
+
     // Pure CPU deterministic split-Schur fisheye bundle adjuster for a stereo camera rig.
     // Jointly refines rig poses (anchored to LiDAR poses), per-lens camera-to-IMU extrinsics
     // and factory-regularized OPENCV_FISHEYE intrinsics, and 3D landmarks constrained by

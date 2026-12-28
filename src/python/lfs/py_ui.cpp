@@ -3875,7 +3875,7 @@ namespace lfs::python {
                 auto result = run_native_dialog([] { return lfs::vis::gui::OpenSlamCaptureFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
-            "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
+            "Open a file dialog to select a video, MCAP, or ROS bag SLAM capture. Returns empty string if cancelled.");
 
         m.def(
             "open_slam_capture_files_dialog",
@@ -3889,7 +3889,7 @@ namespace lfs::python {
                 }
                 return out;
             },
-            "Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.");
+            "Open a multi-file dialog to select one or more videos or an MCAP/ROS bag SLAM capture. Returns empty list if cancelled.");
 
         m.def(
             "open_new_project_file_dialog",
@@ -3899,7 +3899,7 @@ namespace lfs::python {
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
-            "Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or .mcap capture.");
+            "Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or LiDAR capture (.mcap, .bag).");
 
         m.def(
             "open_url",

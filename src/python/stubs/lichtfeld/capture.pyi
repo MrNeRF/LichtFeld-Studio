@@ -160,6 +160,14 @@ class CaptureMaskSpec:
     @lens_circle_radius_fraction.setter
     def lens_circle_radius_fraction(self, arg: float, /) -> None: ...
 
+    def set_lens_circle_radius_fraction(self, lens: int, fraction: float) -> None:
+        """
+        Set an explicit per-lens valid circle radius fraction relative to min(width, height).
+        """
+
+    def effective_circle_radius_fraction(self, lens: int, default_fraction: float = 0.0) -> float:
+        """Resolve the effective valid circle radius fraction for a lens."""
+
     @property
     def enable_rim_occluder(self) -> bool: ...
 
@@ -365,14 +373,14 @@ class CaptureSource:
 
     def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> dict: ...
 
-    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob: ...
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float | None = None, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob: ...
 
     def find_operator_masks(self, range: CaptureRange, fps: float = 30.0, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureOperatorMaskJob: ...
 
 @overload
 def open(path: str, camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
     """
-    Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.
+    Open a capture directory, MCAP/ROS bag recording, video, folder of videos, or image folder as a unified CaptureSource.
     """
 
 @overload
@@ -381,7 +389,7 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCa
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob:
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float | None = None, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
     """

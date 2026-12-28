@@ -92,7 +92,7 @@ namespace lfs::python {
             const std::string& weights,
             const int dilation,
             const bool apply_lens_circle,
-            const double circle_radius_fraction,
+            const std::optional<double> circle_radius_fraction,
             const std::string& direction,
             const bool keep_subject,
             const int preview_mask_size,
@@ -212,6 +212,22 @@ namespace lfs::python {
             .def(nb::init<>())
             .def_rw("enable_lens_circle", &slam::CaptureMaskSpec::enable_lens_circle)
             .def_rw("lens_circle_radius_fraction", &slam::CaptureMaskSpec::lens_circle_radius_fraction)
+            .def(
+                "set_lens_circle_radius_fraction",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const double fraction) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    spec.setLensCircleRadiusFraction(lens, fraction);
+                },
+                nb::arg("lens"), nb::arg("fraction"),
+                "Set an explicit per-lens valid circle radius fraction relative to min(width, height).")
+            .def(
+                "effective_circle_radius_fraction",
+                [](const slam::CaptureMaskSpec& spec, const size_t lens, const double default_fraction) {
+                    return spec.effectiveCircleRadiusFraction(lens, default_fraction);
+                },
+                nb::arg("lens"), nb::arg("default_fraction") = 0.0,
+                "Resolve the effective valid circle radius fraction for a lens.")
             .def_rw("enable_rim_occluder", &slam::CaptureMaskSpec::enable_rim_occluder)
             .def(
                 "set_static_lens_mask",
@@ -560,6 +576,7 @@ namespace lfs::python {
                     d["cy"] = l.cy;
                     d["k"] = l.k;
                     d["is_fisheye"] = l.is_fisheye;
+                    d["circle_radius_fraction"] = l.circle_radius_fraction;
                     out.append(d);
                 }
                 return out; })
@@ -640,7 +657,7 @@ namespace lfs::python {
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
                     return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
-            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = std::nullopt, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("find_operator_masks", &launchOperatorMask, nb::arg("range"), nb::arg("fps") = 30.0, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{});
 
         m.def(
@@ -652,7 +669,7 @@ namespace lfs::python {
                 return slam::CaptureSource::open(p, vendor, cancellation ? cancellation->get_token() : std::stop_token{});
             },
             nb::arg("path"), nb::arg("camera_vendor") = "auto", nb::arg("cancellation").none() = nb::none(),
-            "Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.");
+            "Open a capture directory, MCAP/ROS bag recording, video, folder of videos, or image folder as a unified CaptureSource.");
 
         m.def(
             "open",
@@ -682,7 +699,7 @@ namespace lfs::python {
               nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{},
               nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt,
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
-              nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
+              nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = std::nullopt,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
               nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(),
               nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{},

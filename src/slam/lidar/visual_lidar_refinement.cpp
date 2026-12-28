@@ -133,8 +133,10 @@ namespace lfs::slam::lidar {
                         continue;
                     const auto& rp = rig_pairs[o.pair_idx];
                     const auto& cam = opt_cams[o.lens_idx];
-                    const Eigen::Vector3d p_C =
-                        cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
+                    const Eigen::Vector3d p_I_pair = rp.R_WI.transpose() * (tr.X - rp.p_WI);
+                    const Eigen::Vector3d p_I_f =
+                        rp.frame_dR[o.lens_idx].transpose() * (p_I_pair - rp.frame_dp[o.lens_idx]);
+                    const Eigen::Vector3d p_C = cam.R_cam_imu * p_I_f + cam.t_cam_imu;
                     double u = 0.0, v = 0.0;
                     if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr))
                         continue;
@@ -242,8 +244,10 @@ namespace lfs::slam::lidar {
                             continue;
                         const auto& rp = rig_pairs[o.pair_idx];
                         const auto& cam = opt_cams[o.lens_idx];
-                        const Eigen::Vector3d p_C =
-                            cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
+                        const Eigen::Vector3d p_I_pair = rp.R_WI.transpose() * (tr.X - rp.p_WI);
+                        const Eigen::Vector3d p_I_f =
+                            rp.frame_dR[o.lens_idx].transpose() * (p_I_pair - rp.frame_dp[o.lens_idx]);
+                        const Eigen::Vector3d p_C = cam.R_cam_imu * p_I_f + cam.t_cam_imu;
                         double u = 0.0, v = 0.0;
                         if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr)) {
                             c += kCappedObsCost;
@@ -343,8 +347,10 @@ namespace lfs::slam::lidar {
                                 continue;
                             const auto& rp = rig_pairs[o.pair_idx];
                             const auto& cam = opt_cams[o.lens_idx];
-                            const Eigen::Vector3d p_I = rp.R_WI.transpose() * (tr.X - rp.p_WI);
-                            const Eigen::Vector3d p_C = cam.R_cam_imu * p_I + cam.t_cam_imu;
+                            const Eigen::Matrix3d dR_T = rp.frame_dR[o.lens_idx].transpose();
+                            const Eigen::Vector3d p_I_pair = rp.R_WI.transpose() * (tr.X - rp.p_WI);
+                            const Eigen::Vector3d p_I_f = dR_T * (p_I_pair - rp.frame_dp[o.lens_idx]);
+                            const Eigen::Vector3d p_C = cam.R_cam_imu * p_I_f + cam.t_cam_imu;
                             double u = 0.0, v = 0.0;
                             Eigen::Matrix<double, 2, 3> J_proj;
                             Eigen::Matrix<double, 2, 8> J_intr = Eigen::Matrix<double, 2, 8>::Zero();
@@ -357,14 +363,15 @@ namespace lfs::slam::lidar {
                                 continue;
                             const double w = e <= kHuberPx ? 1.0 : (kHuberPx / e);
 
-                            const Eigen::Matrix3d dpc_dX = cam.R_cam_imu * rp.R_WI.transpose();
+                            const Eigen::Matrix3d R_eff = cam.R_cam_imu * dR_T;
+                            const Eigen::Matrix3d dpc_dX = R_eff * rp.R_WI.transpose();
                             const Eigen::Matrix<double, 2, 3> Jp = J_proj * dpc_dX;
 
                             Eigen::Matrix<double, 2, 6> Jrig;
-                            Jrig.leftCols<3>() = J_proj * (cam.R_cam_imu * engine::skew(p_I));
+                            Jrig.leftCols<3>() = J_proj * (R_eff * engine::skew(p_I_pair));
                             Jrig.rightCols<3>() = -Jp;
 
-                            const Eigen::Vector3d RpI = cam.R_cam_imu * p_I;
+                            const Eigen::Vector3d RpI = cam.R_cam_imu * p_I_f;
                             Eigen::Matrix<double, 2, 6> Jext;
                             Jext.leftCols<3>() = -J_proj * engine::skew(RpI);
                             Jext.rightCols<3>() = J_proj;
@@ -591,10 +598,13 @@ namespace lfs::slam::lidar {
                             intr_ok = false;
                             break;
                         }
-                        cand_cams[l].theta_max = computeFisheyeThetaMax(
-                            cand_cams[l].k, std::min(cand_cams[l].fx, cand_cams[l].fy),
-                            std::min(cand_cams[l].width, cand_cams[l].height));
-                        if (!(cand_cams[l].theta_max >= 1.35) || !std::isfinite(cand_cams[l].theta_max)) {
+                        cand_cams[l].theta_max = cand_cams[l].computeDomainThetaMax(
+                            cand_cams[l].k, std::min(cand_cams[l].fx, cand_cams[l].fy));
+                        const double min_theta_ok = std::min(1.35, 0.85 * fac_cams[l].theta_max);
+                        if (!(cand_cams[l].theta_max >= min_theta_ok) || !std::isfinite(cand_cams[l].theta_max) ||
+                            !rig::unproject(cand_cams[l].toRigLensCalibration(),
+                                            Eigen::Vector2d(cand_cams[l].cx, cand_cams[l].cy))
+                                 .has_value()) {
                             intr_ok = false;
                             break;
                         }
@@ -667,8 +677,10 @@ namespace lfs::slam::lidar {
                     continue;
                 const auto& rp = rig_pairs[o.pair_idx];
                 const auto& cam = opt_cams[o.lens_idx];
-                const Eigen::Vector3d p_C =
-                    cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
+                const Eigen::Vector3d p_I_pair = rp.R_WI.transpose() * (tr.X - rp.p_WI);
+                const Eigen::Vector3d p_I_f =
+                    rp.frame_dR[o.lens_idx].transpose() * (p_I_pair - rp.frame_dp[o.lens_idx]);
+                const Eigen::Vector3d p_C = cam.R_cam_imu * p_I_f + cam.t_cam_imu;
                 double u = 0.0, v = 0.0;
                 if (projectFisheyeWithJacobian(cam, p_C, u, v, nullptr) &&
                     std::hypot(u - o.uv.x(), v - o.uv.y()) < 3.0) {
@@ -715,6 +727,101 @@ namespace lfs::slam::lidar {
         stats.num_observations = obs_after;
         stats.max_rig_shift_mm = max_shift_mm;
         return stats;
+    }
+
+    std::vector<VisualTrackObs> filterTrackObservationsAtExposure(
+        const std::vector<VisualTrackObs>& obs,
+        const Eigen::Vector3d& X,
+        const std::vector<CapturedRigPair>& rig_pairs,
+        const std::vector<TersusCameraCalibration>& cameras,
+        const double max_reproj_px) {
+        std::vector<VisualTrackObs> inlier_obs;
+        inlier_obs.reserve(obs.size());
+        for (const auto& o : obs) {
+            if (o.pair_idx >= rig_pairs.size() || o.lens_idx >= cameras.size())
+                continue;
+            const auto& rp = rig_pairs[o.pair_idx];
+            const auto& cam = cameras[o.lens_idx];
+            Eigen::Matrix3d R_WC;
+            Eigen::Vector3d C_W;
+            computeLensPoseWorld(rp, o.lens_idx, cam, R_WC, C_W);
+            const Eigen::Vector3d p_C = R_WC.transpose() * (X - C_W);
+            const double dist = p_C.norm();
+            if (dist < 0.5 || dist > 250.0)
+                continue;
+            double u = 0.0, v = 0.0;
+            if (projectFisheyeWithJacobian(cam, p_C, u, v, nullptr) &&
+                std::hypot(u - o.uv.x(), v - o.uv.y()) < max_reproj_px) {
+                inlier_obs.push_back(o);
+            }
+        }
+        return inlier_obs;
+    }
+
+    void collectRefinedVisualLandmarks(
+        const std::vector<VisualTrack>& tracks,
+        const std::vector<CapturedRigPair>& rig_pairs,
+        const std::array<TersusCameraCalibration, 2>& cameras,
+        std::vector<Eigen::Vector3f>& visual_points_out,
+        std::vector<std::array<uint8_t, 3>>& visual_colors_out) {
+        constexpr double kMaxCosParallaxMid = 0.9996573249755573; // cos(1.5 deg)
+        constexpr double kMaxCosParallaxFar = 0.9999619230641713; // cos(0.5 deg)
+        visual_points_out.reserve(visual_points_out.size() + tracks.size());
+        visual_colors_out.reserve(visual_colors_out.size() + tracks.size());
+        for (const auto& tr : tracks) {
+            if (!tr.active || tr.obs.size() < 3 || !tr.X.allFinite())
+                continue;
+            double min_dist = 1e9;
+            double err_sum = 0.0;
+            size_t valid_obs = 0;
+            std::vector<Eigen::Vector3d> rays_w;
+            rays_w.reserve(tr.obs.size());
+            for (const auto& o : tr.obs) {
+                if (o.pair_idx >= rig_pairs.size() || o.lens_idx >= cameras.size())
+                    continue;
+                const auto& rp = rig_pairs[o.pair_idx];
+                const auto& cam = cameras[o.lens_idx];
+                Eigen::Matrix3d R_WC;
+                Eigen::Vector3d C_W;
+                computeLensPoseWorld(rp, o.lens_idx, cam, R_WC, C_W);
+                const Eigen::Vector3d p_C = R_WC.transpose() * (tr.X - C_W);
+                const double d = p_C.norm();
+                if (!(d >= 0.5 && d <= 250.0))
+                    continue;
+                double u = 0.0, v = 0.0;
+                if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr))
+                    continue;
+                const double e = std::hypot(u - o.uv.x(), v - o.uv.y());
+                if (e > 4.0)
+                    continue;
+                min_dist = std::min(min_dist, d);
+                err_sum += e;
+                ++valid_obs;
+                const Eigen::Vector3d r = tr.X - C_W;
+                const double rn = r.norm();
+                if (rn > 1e-6)
+                    rays_w.push_back(r / rn);
+            }
+            const double mean_err = (valid_obs > 0) ? (err_sum / double(valid_obs)) : 1e9;
+            const bool is_far = (min_dist >= 20.0);
+            const double max_err = is_far ? 2.0 : 3.0;
+            const double max_cos_parallax = is_far ? kMaxCosParallaxFar : kMaxCosParallaxMid;
+            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 250.0 || mean_err >= max_err)
+                continue;
+            bool parallax_ok = false;
+            for (size_t a = 0; a < rays_w.size() && !parallax_ok; ++a) {
+                for (size_t b = a + 1; b < rays_w.size(); ++b) {
+                    if (rays_w[a].dot(rays_w[b]) <= max_cos_parallax) {
+                        parallax_ok = true;
+                        break;
+                    }
+                }
+            }
+            if (!parallax_ok)
+                continue;
+            visual_points_out.push_back(tr.X.cast<float>());
+            visual_colors_out.push_back(tr.rgb);
+        }
     }
 
     VisualRefinementStats runVisualLidarRefinement(
@@ -839,7 +946,9 @@ namespace lfs::slam::lidar {
                         Eigen::Vector3d ray;
                         if (!unprojectFisheyeRay(rcal, u, v, ray))
                             continue;
-                        if (std::acos(std::clamp(ray.z(), -1.0, 1.0)) > 1.48)
+                        const double kp_theta_limit =
+                            cam.cropped_rectangular_fisheye ? std::min(cam.theta_max - 0.08, 1.80) : 1.48;
+                        if (std::acos(std::clamp(ray.z(), -1.0, 1.0)) > kp_theta_limit)
                             continue;
                         if (capture_masks &&
                             !capture_masks->isPixelValid(cf.lens_index, cf.source_frame_index, u_norm, v_norm,
@@ -976,15 +1085,17 @@ namespace lfs::slam::lidar {
                 const auto& fb = cam_frames[pr.second];
                 if (fa.lens_index != fb.lens_index)
                     continue;
-                const int64_t ta_signed = int64_t(fa.timestamp_ns) + dt_ns;
-                const int64_t tb_signed = int64_t(fb.timestamp_ns) + dt_ns;
-                if (ta_signed < 0 || tb_signed < 0)
+                uint64_t ta_shifted = 0;
+                uint64_t tb_shifted = 0;
+                if (!checkedAddSignedNs(fa.timestamp_ns, dt_ns, ta_shifted) ||
+                    !checkedAddSignedNs(fb.timestamp_ns, dt_ns, tb_shifted)) {
                     continue;
+                }
 
                 Eigen::Matrix3d Ra, Rb;
                 Eigen::Vector3d pa, pb;
-                if (!interpolatePose(continuous_poses, uint64_t(ta_signed), Ra, pa, params.pose_interp_tolerance_ns) ||
-                    !interpolatePose(continuous_poses, uint64_t(tb_signed), Rb, pb, params.pose_interp_tolerance_ns)) {
+                if (!interpolatePose(continuous_poses, ta_shifted, Ra, pa, params.pose_interp_tolerance_ns) ||
+                    !interpolatePose(continuous_poses, tb_shifted, Rb, pb, params.pose_interp_tolerance_ns)) {
                     continue;
                 }
                 const auto& cam = cap.cameras[fa.lens_index];
@@ -1065,14 +1176,15 @@ namespace lfs::slam::lidar {
 
         const int64_t opt_dt_ns = static_cast<int64_t>(std::llround(best_dt * 1e9));
         for (auto& rp : rig_pairs) {
-            const int64_t ts = int64_t(rp.timestamp_ns) + opt_dt_ns;
-            if (ts >= 0 &&
-                interpolatePose(continuous_poses, uint64_t(ts), rp.R_WI_lidar, rp.p_WI_lidar,
+            uint64_t ts = 0;
+            if (checkedAddSignedNs(rp.timestamp_ns, opt_dt_ns, ts) &&
+                interpolatePose(continuous_poses, ts, rp.R_WI_lidar, rp.p_WI_lidar,
                                 params.pose_interp_tolerance_ns)) {
                 rp.R_WI = rp.R_WI_lidar;
                 rp.p_WI = rp.p_WI_lidar;
             }
         }
+        updateRigPairFrameOffsets(rig_pairs, cam_frames, continuous_poses, opt_dt_ns, params.pose_interp_tolerance_ns);
 
         if (stop.stop_requested())
             return stats;
@@ -1112,8 +1224,7 @@ namespace lfs::slam::lidar {
             const auto& cf = cam_frames[i];
             const auto& rp = rig_pairs[cf.pair_index];
             const auto& cam = cap.cameras[cf.lens_index];
-            frame_R_wc[i] = rp.R_WI * cam.R_cam_imu.transpose();
-            frame_C_w[i] = rp.p_WI - frame_R_wc[i] * cam.t_cam_imu;
+            computeLensPoseWorld(rp, cf.lens_index, cam, frame_R_wc[i], frame_C_w[i]);
         }
 
         for (size_t mi = 0; mi < match_pairs.size(); ++mi) {
@@ -1223,22 +1334,8 @@ namespace lfs::slam::lidar {
             if (!triangulateMultiView(origins, dirs, X))
                 continue;
 
-            std::vector<VisualTrackObs> inlier_obs;
-            inlier_obs.reserve(cleaned.size());
-            for (const auto& o : cleaned) {
-                const auto& rp = rig_pairs[o.pair_idx];
-                const auto& cam = cap.cameras[o.lens_idx];
-                const Eigen::Vector3d p_C =
-                    cam.R_cam_imu * (rp.R_WI.transpose() * (X - rp.p_WI)) + cam.t_cam_imu;
-                const double dist = p_C.norm();
-                if (dist < 0.5 || dist > 250.0)
-                    continue;
-                double u = 0.0, v = 0.0;
-                if (projectFisheyeWithJacobian(cam, p_C, u, v, nullptr) &&
-                    std::hypot(u - o.uv.x(), v - o.uv.y()) < 8.0) {
-                    inlier_obs.push_back(o);
-                }
-            }
+            std::vector<VisualTrackObs> inlier_obs =
+                filterTrackObservationsAtExposure(cleaned, X, rig_pairs, cap.cameras, 8.0);
             if (inlier_obs.size() >= 2) {
                 VisualTrack tr;
                 tr.X = X;
@@ -1284,62 +1381,8 @@ namespace lfs::slam::lidar {
         // Retain well-conditioned BA-refined visual landmarks (>=3 views, range 6..250 m,
         // parallax >= 1.5 deg for mid-field and >= 0.5 deg with < 2.0 px reproj for far-field > 20 m)
         // for optional Zone-B sidecar export so distant buildings and skylines are seeded cleanly.
-        constexpr double kMaxCosParallaxMid = 0.9996573249755573; // cos(1.5 deg)
-        constexpr double kMaxCosParallaxFar = 0.9999619230641713; // cos(0.5 deg)
-        ba_stats.visual_points.reserve(tracks.size());
-        ba_stats.visual_colors.reserve(tracks.size());
-        for (const auto& tr : tracks) {
-            if (!tr.active || tr.obs.size() < 3 || !tr.X.allFinite())
-                continue;
-            double min_dist = 1e9;
-            double err_sum = 0.0;
-            size_t valid_obs = 0;
-            std::vector<Eigen::Vector3d> rays_w;
-            rays_w.reserve(tr.obs.size());
-            for (const auto& o : tr.obs) {
-                const auto& rp = rig_pairs[o.pair_idx];
-                const auto& cam = ba_stats.refined_cameras[o.lens_idx];
-                const Eigen::Vector3d p_C =
-                    cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
-                const double d = p_C.norm();
-                if (!(d >= 0.5 && d <= 250.0))
-                    continue;
-                double u = 0.0, v = 0.0;
-                if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr))
-                    continue;
-                const double e = std::hypot(u - o.uv.x(), v - o.uv.y());
-                if (e > 4.0)
-                    continue;
-                min_dist = std::min(min_dist, d);
-                err_sum += e;
-                ++valid_obs;
-                const Eigen::Matrix3d R_WC = rp.R_WI * cam.R_cam_imu.transpose();
-                const Eigen::Vector3d C_W = rp.p_WI - R_WC * cam.t_cam_imu;
-                const Eigen::Vector3d r = tr.X - C_W;
-                const double rn = r.norm();
-                if (rn > 1e-6)
-                    rays_w.push_back(r / rn);
-            }
-            const double mean_err = (valid_obs > 0) ? (err_sum / double(valid_obs)) : 1e9;
-            const bool is_far = (min_dist >= 20.0);
-            const double max_err = is_far ? 2.0 : 3.0;
-            const double max_cos_parallax = is_far ? kMaxCosParallaxFar : kMaxCosParallaxMid;
-            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 250.0 || mean_err >= max_err)
-                continue;
-            bool parallax_ok = false;
-            for (size_t a = 0; a < rays_w.size() && !parallax_ok; ++a) {
-                for (size_t b = a + 1; b < rays_w.size(); ++b) {
-                    if (rays_w[a].dot(rays_w[b]) <= max_cos_parallax) {
-                        parallax_ok = true;
-                        break;
-                    }
-                }
-            }
-            if (!parallax_ok)
-                continue;
-            ba_stats.visual_points.push_back(tr.X.cast<float>());
-            ba_stats.visual_colors.push_back(tr.rgb);
-        }
+        collectRefinedVisualLandmarks(tracks, rig_pairs, ba_stats.refined_cameras,
+                                      ba_stats.visual_points, ba_stats.visual_colors);
 
         const double elapsed = std::chrono::duration<double>(Clock::now() - t_start).count();
         LOG_INFO("LiDAR-Visual BA complete in {:.2f}s: {} tracks ({} obs, {} surfel priors), "

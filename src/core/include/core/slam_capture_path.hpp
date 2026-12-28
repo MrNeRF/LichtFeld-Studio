@@ -454,6 +454,10 @@ namespace lfs::core {
         [[nodiscard]] bool has_auxiliary_slam_inputs() const noexcept {
             return !calibration_json.empty() || !mask_paths.empty();
         }
+        [[nodiscard]] bool has_conflicting_lidar_drop() const noexcept {
+            return mcap_paths.size() > 1 ||
+                   (!mcap_paths.empty() && (!videos.empty() || !image_sequence_dirs.empty()));
+        }
         [[nodiscard]] bool is_clean_slam_drop() const noexcept {
             return unhandled.empty() && has_capture_sources();
         }

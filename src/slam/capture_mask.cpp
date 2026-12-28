@@ -234,6 +234,7 @@ namespace lfs::slam {
         CaptureMaskSpec copy;
         copy.enable_lens_circle = enable_lens_circle;
         copy.lens_circle_radius_fraction = lens_circle_radius_fraction;
+        copy.per_lens_circle_radius_fraction = per_lens_circle_radius_fraction;
         copy.enable_rim_occluder = enable_rim_occluder;
         auto clone_tensor = [](const core::Tensor& t) -> core::Tensor {
             return isValidCpuMaskU8(t) ? t.contiguous().clone() : core::Tensor{};

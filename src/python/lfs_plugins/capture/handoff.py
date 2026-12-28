@@ -160,9 +160,25 @@ class SlamHandoffMixin:
     def can_stop_slam(self) -> bool:
         return self.session is not None and self.slam_in_progress() and self.slam_stop_future is None
 
+    def _lidar_rig_calibration_blocked(self) -> bool:
+        report = getattr(self, "report", None) or {}
+        meta = getattr(self, "metadata", None) or {}
+        is_lidar_rig = (
+            report.get("input_kind") == "lidar_rig_mcap"
+            or meta.get("input_kind") == "lidar_rig_mcap"
+            or getattr(self, "source_kind", "") == "tersusmcap"
+        )
+        if not is_lidar_rig:
+            return False
+        return (
+            report.get("tracking_calibration_ready") is False
+            or meta.get("tracking_calibration_ready") is False
+        )
+
     def can_start_slam(self) -> bool:
         return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
+                and not self._lidar_rig_calibration_blocked()
                 and self._people_range is None
                 and not (self._active_range_job is not None and self.operator_mask_needs_run())
                 and not self.operator_mask_running()

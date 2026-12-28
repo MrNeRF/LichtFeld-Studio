@@ -306,7 +306,7 @@ class LaneRenderer:
                     if state > cols[x]:
                         cols[x] = state
 
-        times = getattr(studio, "frame_times", ()) or ()
+        times = self._lens_frame_times(studio, lens)
         if manual_masked and times:
             frame_w = max(2, min(w, int(math.ceil(w / max(1, n_view)))))
             for l, frame_idx in manual_masked:
@@ -321,6 +321,19 @@ class LaneRenderer:
                     if cols[x] == 0:
                         cols[x] = 1
         return cols
+
+    @staticmethod
+    def _lens_frame_times(studio, lens: int):
+        src = getattr(studio, "source", None)
+        ft_fn = getattr(src, "frame_times", None) if src is not None else None
+        if callable(ft_fn):
+            try:
+                lt = ft_fn(lens)
+                if lt is not None:
+                    return lt
+            except Exception:
+                pass
+        return getattr(studio, "frame_times", ()) or ()
 
     def _draw_mask_row(
         self,
@@ -400,12 +413,15 @@ class LaneRenderer:
             self._mask_lens_columns(studio, lens, w, t0, t1, cov_by_lens.get(lens, ()), manual_masked, n_view)
             for lens in range(lens_count)
         ]
+        lens_times_by_lens = [self._lens_frame_times(studio, lens) for lens in range(lens_count)]
         edit_xs_by_lens: list[set[int]] = [set() for _ in range(lens_count)]
         for lens, frame_idx in manual_edits:
-            if 0 <= lens < lens_count and 0 <= frame_idx < len(times):
-                t = float(times[frame_idx])
-                if t0 <= t <= t1:
-                    edit_xs_by_lens[lens].add(self._x(t, d, w, t0))
+            if 0 <= lens < lens_count:
+                lt = lens_times_by_lens[lens]
+                if 0 <= frame_idx < len(lt):
+                    t = float(lt[frame_idx])
+                    if t0 <= t <= t1:
+                        edit_xs_by_lens[lens].add(self._x(t, d, w, t0))
 
         if lens_count == 2 and h >= 24:
             mid = h // 2

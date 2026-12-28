@@ -330,13 +330,14 @@ def sam_tool_status(s) -> str:
 
 
 def lens_circle(cx: float, cy: float, width: int, height: int,
-                out_w: int = PREVIEW_PX, out_h: int = PREVIEW_PX) -> lf.Tensor:
+                out_w: int = PREVIEW_PX, out_h: int = PREVIEW_PX,
+                radius_fraction: float = ENGINE_CIRCLE_FRAC) -> lf.Tensor:
     """CPU uint8 [out_h, out_w] valid-pixel circle (255=valid, 0=masked)."""
     if width <= 0 or height <= 0:
         return lf.Tensor.full([out_h, out_w], 255.0, dtype="uint8", device="cpu")
     cxl = float(cx) * float(out_w) / float(width)
     cyl = float(cy) * float(out_h) / float(height)
-    return lf.capture.build_fisheye_circle_mask(int(out_w), int(out_h), cxl, cyl, float(ENGINE_CIRCLE_FRAC))
+    return lf.capture.build_fisheye_circle_mask(int(out_w), int(out_h), cxl, cyl, float(radius_fraction))
 
 
 def zero_mask(h: int, w: int) -> lf.Tensor:
@@ -434,11 +435,17 @@ def build_capture_mask_spec(
     sam_single_masks: dict[tuple[int, int], lf.Tensor],
     range_jobs: dict[tuple[int, int], Any],
     rim_occluders: list[lf.Tensor | None] | None = None,
+    lens_circle_radius_fraction: float = ENGINE_CIRCLE_FRAC,
+    lens_circle_radius_fractions: list[float] | tuple[float, ...] | None = None,
 ) -> Any:
     """Build native lf.capture.CaptureMaskSpec fed into SLAM tracking AND COLMAP export."""
     spec = lf.capture.CaptureMaskSpec()
     spec.enable_lens_circle = bool(enable_lens_circle)
-    spec.lens_circle_radius_fraction = float(ENGINE_CIRCLE_FRAC)
+    spec.lens_circle_radius_fraction = float(lens_circle_radius_fraction)
+    if lens_circle_radius_fractions and hasattr(spec, "set_lens_circle_radius_fraction"):
+        for lens_idx, frac in enumerate(lens_circle_radius_fractions):
+            if frac is not None:
+                spec.set_lens_circle_radius_fraction(lens_idx, float(frac))
     spec.enable_rim_occluder = bool(enable_rim_occluder)
 
     for lens in range(min(2, max(1, lens_count))):
