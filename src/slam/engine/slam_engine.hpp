@@ -497,8 +497,10 @@ namespace lfs::slam::engine {
         [[nodiscard]] bool isKeyframeInTrustedMetricComponentLocked(const Keyframe& kf) const;
         [[nodiscard]] bool areEndpointsTrustedMetricLocked(uint32_t kf_a_id, uint32_t kf_b_id) const;
         [[nodiscard]] bool areEndpointsRigidScaleLockedLocked(uint32_t kf_a_id, uint32_t kf_b_id) const;
+        bool preTriangulateKeyframe(uint32_t kf_id, uint64_t expected_warp_epoch);
         bool triangulateWithNeighbors(uint32_t kf_id,
-                                      std::optional<uint64_t> expected_warp_epoch = std::nullopt);
+                                      std::optional<uint64_t> expected_warp_epoch = std::nullopt,
+                                      bool synchronous_pre_mapping = false);
         void seedMonocularDepthLandmarks(uint32_t kf_id,
                                          std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         void applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const;
@@ -694,6 +696,7 @@ namespace lfs::slam::engine {
         std::mutex worker_error_mutex_;
         std::exception_ptr worker_error_;
         std::atomic<bool> worker_failed_{false};
+        std::function<void()> triangulation_before_commit_hook_;
         std::function<void()> mapper_fault_hook_;
         std::function<void()> loop_fault_hook_;
 

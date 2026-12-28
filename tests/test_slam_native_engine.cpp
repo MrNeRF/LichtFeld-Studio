@@ -18219,6 +18219,15 @@ namespace lfs::slam::engine {
         static bool triangulate(SlamEngine& engine, uint32_t kf_id, std::optional<uint64_t> expected_warp) {
             return engine.triangulateWithNeighbors(kf_id, expected_warp);
         }
+        static void setTriangulationBeforeCommit(SlamEngine& engine, std::function<void()> hook) {
+            engine.triangulation_before_commit_hook_ = std::move(hook);
+        }
+        static bool preTriangulate(SlamEngine& engine, uint32_t kf_id, uint64_t warp_epoch) {
+            return engine.preTriangulateKeyframe(kf_id, warp_epoch);
+        }
+        static void mapKeyframe(SlamEngine& engine, uint32_t kf_id, bool pre_triangulated, uint64_t warp_epoch) {
+            engine.processKeyframeMapping(kf_id, pre_triangulated, warp_epoch, false, nullptr, 0);
+        }
         static void seedMonoDepth(SlamEngine& engine, uint32_t kf_id, std::optional<uint64_t> expected_warp) {
             engine.seedMonocularDepthLandmarks(kf_id, expected_warp);
         }
@@ -18726,6 +18735,100 @@ TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth)
     check(1.0, 12.1, 9.5, 0.016, Expected::RecoverNear);
     check(1.0, 12.6, 9.5, 0.016, Expected::RecoverNear);
     check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear, View::NoisyPinhole);
+}
+
+TEST(SlamNativeEngine, OfflineMonoRetriesTriangulationAfterConcurrentPoseChange) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    const Calibration calibration = makePinhole(640, 480, 500.0);
+    const CameraModel camera = CameraModel::fromMono(calibration);
+    EngineConfig config;
+    config.deterministic_ordered_mapping = true;
+    config.enable_loop_closure = false;
+    std::stop_source stop;
+    SlamEngine engine(camera, config, stop.get_token());
+    auto& map = engine.map();
+    auto neighbor = std::make_shared<Keyframe>();
+    auto current = std::make_shared<Keyframe>();
+    current->timestamp = 0.2;
+    current->frame_id = 6;
+    current->pose_cw.t.x() = -0.5;
+    std::vector<Eigen::Vector3d> points;
+    for (size_t i = 0; i < 36; ++i) {
+        const Eigen::Vector3d point((double(i % 6) - 2.5) * 0.35,
+                                    (double(i / 6) - 2.5) * 0.35, 4.0);
+        points.push_back(point);
+        for (const auto& kf : {neighbor, current}) {
+            Observation obs;
+            ASSERT_TRUE(camera.projectRig(0, kf->pose_cw * point, obs.pixel, true));
+            const auto ray = camera.unprojectSensor(0, obs.pixel);
+            ASSERT_TRUE(ray);
+            obs.bearing_sensor = obs.rig_dir = *ray;
+            obs.sigma_px = 1.0f;
+            kf->observations.push_back(obs);
+            QuantizedDesc descriptor{};
+            std::fill_n(descriptor.begin(), 3, uint8_t{255});
+            descriptor[3 + i] = 255;
+            kf->descriptors.insert(kf->descriptors.end(), descriptor.begin(), descriptor.end());
+        }
+    }
+    // A depth observation with no descriptor match remains available for mapper seeding.
+    Observation depth_only;
+    depth_only.pixel = Eigen::Vector2d(40.0, 40.0);
+    const auto depth_ray = camera.unprojectSensor(0, depth_only.pixel);
+    ASSERT_TRUE(depth_ray);
+    depth_only.bearing_sensor = depth_only.rig_dir = *depth_ray;
+    const size_t depth_index = current->observations.size();
+    current->observations.push_back(depth_only);
+    current->descriptors.insert(current->descriptors.end(), kRootSiftDim, uint8_t{0});
+
+    for (const auto& kf : {neighbor, current}) {
+        kf->landmark_ids.assign(kf->observations.size(), 0);
+        kf->grids[0].build(kf->observations, 0, calibration.width, calibration.height);
+        map.addKeyframe(kf);
+    }
+    current->spanning_parent = neighbor->id;
+    current->has_mono_depth = true;
+    current->obs_mono_depth.assign(current->observations.size(), 4.0f);
+    Access::setMonoMetricScaleInit(engine, true);
+    for (uint32_t i = 0; i < 16; ++i) {
+        const auto lm = map.createLandmark(points[i], neighbor->id, {0.5f, 0.5f, 0.5f});
+        map.addObservation(neighbor->id, i, lm->id);
+        map.addObservation(current->id, i, lm->id);
+        map.updateLandmarkGeometry(*lm);
+    }
+    map.updateCovisibility(neighbor->id);
+    map.updateCovisibility(current->id);
+    const auto warp_epoch = map.warp_epoch;
+    int attempts = 0;
+    Access::setTriangulationBeforeCommit(engine, [&] {
+        std::lock_guard lock(map.mutex);
+        if (++attempts == 1) {
+            current->pose_cw.t.x() -= 0.05;
+            ++map.local_ba_epoch;
+        }
+    });
+
+    const bool pre_triangulated = Access::preTriangulate(engine, current->id, warp_epoch);
+    EXPECT_FALSE(pre_triangulated);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(map.warp_epoch, warp_epoch);
+    EXPECT_EQ(map.numLandmarks(), 16u);
+    EXPECT_EQ(current->landmark_ids[16], 0u);
+    EXPECT_EQ(current->landmark_ids[depth_index], 0u);
+
+    Access::mapKeyframe(engine, current->id, pre_triangulated, warp_epoch);
+    EXPECT_EQ(attempts, 2);
+    const auto recovered = map.getLandmark(current->landmark_ids[16]);
+    ASSERT_TRUE(recovered);
+    EXPECT_FALSE(recovered->mono_depth_seeded);
+    EXPECT_EQ(neighbor->landmark_ids[16], recovered->id);
+    const auto seeded = map.getLandmark(current->landmark_ids[depth_index]);
+    ASSERT_TRUE(seeded);
+    EXPECT_TRUE(seeded->mono_depth_seeded);
 }
 
 TEST(SlamNativeEngine, AsyncWarpEpochGuardsLoopAnchorInvalidationAndAsyncNeuralPrior) {
