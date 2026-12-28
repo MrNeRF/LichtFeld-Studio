@@ -837,9 +837,9 @@ namespace fast_lfs::rasterization::kernels {
     // registers, Adam-update, then single re-encode after value bounds reduce. Moments still
     // use the float4-slot cell indexing (48 cells). Value re-encode is the single writer.
     //
-    // Streaming: one float4 slot at a time. Pass 1 applies Adam and reduces bounds
+    // Streaming: one float4 slot at a time. Pass 1 predicts Adam and reduces bounds
     // without storing the 48-cell (u, log_s, pval) workspace. Pass 2 recomputes the
-    // same per-cell Adam from still-original packed moments (and q16 values) and
+    // same per-cell Adam from still-original packed moments and coefficients, then
     // encodes. Slot / cell order is unchanged.
     //
     // GradSource(primitive_idx, k, slot, active_slot) -> float4 cell grads. The fused
@@ -851,7 +851,8 @@ namespace fast_lfs::rasterization::kernels {
         const uint primitive_idx,
         const uint sh_layout_slots,
         GradSource grad_source,
-        const uint colour_reg_mask = 7u) {
+        const uint colour_reg_mask = 7u,
+        const bool report_row = true) {
         using C = lfs::training::joint_adam::DeviceCodec<8>;
         using VC = lfs::core::sh_value::DeviceCodec16;
         constexpr float kInf = 1e30f;
@@ -939,14 +940,6 @@ namespace fast_lfs::rasterization::kernels {
                     const float2 prim = shN_adam_moment_us_from_pair<C>(
                         gci, pair, old_mm, apply_step, active_slot,
                         beta1, beta2, row_step_size, eps, p.bias_correction2_sqrt_rcp, pci);
-                    if (c == 0)
-                        pc.x = pci;
-                    else if (c == 1)
-                        pc.y = pci;
-                    else if (c == 2)
-                        pc.z = pci;
-                    else
-                        pc.w = pci;
                     if (value_q16) {
                         const uint cell_lin = k * 4u + static_cast<uint>(c);
                         if (cell_lin < n_value_cells) {
@@ -958,17 +951,6 @@ namespace fast_lfs::rasterization::kernels {
                     local_u_max = fmaxf(local_u_max, prim.x);
                     local_s_min = fminf(local_s_min, prim.y);
                     local_s_max = fmaxf(local_s_max, prim.y);
-                }
-                if (apply_step && active_slot) {
-                    if (value_f16) {
-                        const uint base = slot * 4u;
-                        param_h[base + 0] = __float2half(pc.x);
-                        param_h[base + 1] = __float2half(pc.y);
-                        param_h[base + 2] = __float2half(pc.z);
-                        param_h[base + 3] = __float2half(pc.w);
-                    } else if (!value_q16) {
-                        param4[slot] = pc;
-                    }
                 }
             }
         }
@@ -1021,11 +1003,9 @@ namespace fast_lfs::rasterization::kernels {
                 const uint slot = shAt(primitive_idx, k, sh_layout_slots);
                 const bool active_slot = k < N_SLOTS;
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
-                float4 pc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (value_q16) {
-                    pc = load_shN_param_slot(true, false, param_u16, param_h, param4,
-                                             primitive_idx, k, slot, n_value_cells, old_vmm);
-                }
+                // Both passes must see the same pre-step value, including IEEE half and float.
+                float4 pc = load_shN_param_slot(value_q16, value_f16, param_u16, param_h, param4,
+                                                primitive_idx, k, slot, n_value_cells, old_vmm);
                 const uint2 m_words = packed_u2[slot];
                 uint2 out_words = make_uint2(0u, 0u);
 #pragma unroll
@@ -1064,7 +1044,21 @@ namespace fast_lfs::rasterization::kernels {
                                 primitive_idx, cell_lin, n_value_cells)] =
                                 VC::encode(pci, new_vmm.x, new_vmm.y);
                         }
+                    } else if (c == 0) {
+                        pc.x = pci;
+                    } else if (c == 1) {
+                        pc.y = pci;
+                    } else if (c == 2) {
+                        pc.z = pci;
+                    } else {
+                        pc.w = pci;
                     }
+                }
+                if (!value_q16 && apply_step && active_slot) {
+                    if (value_f16)
+                        store_shN_f16x4(p.param, slot, pc);
+                    else
+                        param4[slot] = pc;
                 }
                 packed_u2[slot] = out_words;
             }
@@ -1074,7 +1068,9 @@ namespace fast_lfs::rasterization::kernels {
         // rows. This leaves at most one global scalar update per block.
         if constexpr (SEPT_REGULARIZERS)
             if (fused_adam.sh_rest_reg_loss_out != nullptr) {
-                const float block_sum = lfs::core::warp_ops::block_reduce_sum(local_sh_rest_loss);
+                // Rendered-only reporting counts contributing rows, as in sparse SH.
+                const float block_sum = lfs::core::warp_ops::block_reduce_sum(
+                    report_row && (apply_step || !fused_adam.reg_rendered_only) ? local_sh_rest_loss : 0.f);
                 if (threadIdx.x == 0 && block_sum != 0.0f)
                     atomicAdd(fused_adam.sh_rest_reg_loss_out, block_sum);
             }
@@ -1112,7 +1108,7 @@ namespace fast_lfs::rasterization::kernels {
                 fused_adam, primitive_idx, sh_layout_slots,
                 ShNGradFromColor<ACTIVE_SH_BASES>(
                     mean3d, cam_position, grad_color, compute_sh_grads),
-                colour_reg_mask);
+                colour_reg_mask, !fused_adam.reg_rendered_only || compute_sh_grads);
         }
         // Non-joint state is unsupported (joint is the only codec).
     }

@@ -78,6 +78,8 @@ namespace fast_lfs::rasterization::detail {
         const float3* grad_normal_helper;
         const float* grad_normal;
         float3* grad_color_mean_helper;
+        float4* grad_w2c;
+        float3* grad_cam_position;
         float* densification_weight;
         float* densification_error;
         const float* densification_error_map;
@@ -170,7 +172,7 @@ namespace fast_lfs::rasterization::detail {
                                         int n_primitives,
                                         int active_sh_bases,
                                         uint sh_layout_slots,
-                                        cudaStream_t stream);
+                                        cudaStream_t stream, bool before_step = false);
 
     void launch_dense_preprocess_fast_nomip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_fast_mip(const DensePreprocessBackwardArgs& args);

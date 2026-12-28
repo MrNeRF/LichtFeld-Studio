@@ -33,7 +33,7 @@ namespace lfs::training {
         size_t count, const std::function<std::string_view(size_t)>& image_name);
 
     // Secondary-lens extrinsics policy for coupled dual-lens rigs:
-    // - Auto: elastic (slot 1) for undistorted/pinhole views, rigid-shared-only (slot 3) for native calibrated lenses.
+    // - Auto: elastic (slot 1) for undistorted/pinhole views, locked (slot 2) for native calibrated lenses.
     // - Elastic: learn global shared_rho + shared_trans plus bounded per-frame sec_trans (slot 1).
     // - RigidSharedOnly: learn global 6-DoF shared_rho + shared_trans (<= 0.05 m), keeping per-frame sec_trans == 0 (slot 3).
     // - Locked: freeze inter-lens extrinsics at measured poses, ignoring shared_rho/shared_trans/sec_trans (slot 2).
@@ -75,6 +75,8 @@ namespace lfs::training {
         [[nodiscard]] float* grad_w2c() { return grad_w2c_.ptr<float>(); }
         [[nodiscard]] float* grad_cam_position() { return grad_cam_position_.ptr<float>(); }
 
+        // Refresh the whole rig on the render stream when another row changed calibration.
+        void sync_camera_pose(const core::Camera& camera, cudaStream_t stream);
         // One Adam step of the drawn camera's photograph (or coupled rig), on the backward's stream.
         void step(const core::Camera& camera, float lr_rotation, float lr_translation, cudaStream_t stream,
                   float lr_shared_rot = 0.0f, float lr_shared_trans = 0.0f, float lr_sec_trans = 0.0f);
@@ -121,6 +123,9 @@ namespace lfs::training {
         std::vector<uint8_t> draw_lens_slot_host_;
         core::Tensor draw_lens_slot_;
         std::vector<int> draw_member_idx_;
+        std::uint64_t shared_revision_ = 0;
+        std::vector<std::uint64_t> last_synced_revision_;
+        void publish_row(int row, cudaStream_t stream);
         void set_row_pose(size_t row, const float* owner_pose, const float* owner_center,
                           const float* shared_rho, const float* shared_trans, const float* sec_trans);
         void restore_row_pose(size_t row);
@@ -162,6 +167,9 @@ namespace lfs::training {
 
         // Asks the coming backward for the camera gradient while the rate is above zero.
         void bind_gradients(FastGSFusedExtraGradients& extra, int iteration);
+        void sync_camera_pose(const core::Camera& camera, cudaStream_t stream) {
+            offsets_.sync_camera_pose(camera, stream);
+        }
         // After the backward of `camera`; `stream` is the backward's.
         void step(const lfs::core::Camera& camera, int iteration, cudaStream_t stream);
         void commit() { offsets_.commit(); }

@@ -48,6 +48,8 @@ namespace lfs::training {
         constexpr float kSecTransLrScale = 0.5f;
         constexpr float kMaxSecTransMeters = 0.006f;
         constexpr float kSecTransSpring = 0.005f;
+        // Per shared calibration update at full rate. Decay tapers with the pose schedule.
+        constexpr float kSharedSpring = 0.001f;
         constexpr float kDefaultHalvings = 7.0f;
         constexpr int kRefitSteps = 200;
         constexpr double kMaxRigBaselineMeters = 0.5;
@@ -420,7 +422,7 @@ namespace lfs::training {
                     break;
                 case RigExtrinsicsMode::Auto:
                 default:
-                    sec_slot = is_native ? 3u : 1u;
+                    sec_slot = is_native ? 2u : 1u;
                     break;
                 }
                 row_group.drawn.insert(row_group.drawn.end(), groups[j].drawn.begin(), groups[j].drawn.end());
@@ -440,6 +442,9 @@ namespace lfs::training {
         }
 
         const size_t rows = groups_.size();
+        last_synced_revision_.resize(rows);
+        if (initial_shared_rho != std::array<float, 3>{} || initial_shared_trans != std::array<float, 3>{})
+            ++shared_revision_;
         size_t max_draws = 1;
         start_host_.reserve(rows * 16);
         for (size_t row = 0; row < rows; ++row) {
@@ -506,6 +511,34 @@ namespace lfs::training {
         grad_cam_position_ = Tensor::zeros({3}, Device::CUDA);
         refined_w2c_ = Tensor::zeros({max_draws, 16}, Device::CUDA);
         refined_cam_position_ = Tensor::zeros({max_draws, 3}, Device::CUDA);
+        stream_ = core::getCurrentCUDAStream();
+    }
+
+    void CameraPoseOffsets::publish_row(const int row, cudaStream_t stream) {
+        const auto& drawn = groups_[row].drawn;
+        for (size_t i = 0; i < drawn.size(); ++i)
+            drawn[i]->set_device_pose(refined_w2c_.ptr<float>() + 16 * i,
+                                      refined_cam_position_.ptr<float>() + 3 * i, stream);
+        last_synced_revision_[row] = shared_revision_;
+        stream_ = stream;
+    }
+
+    void CameraPoseOffsets::sync_camera_pose(const core::Camera& camera, cudaStream_t stream) {
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        if (stream != stream_)
+            core::waitForCUDAStream(stream, stream_);
+        if (!rigid_coupled_ || shared_revision_ == 0)
+            return;
+        const int row = draw_of_uid_.at(camera.uid()).row;
+        if (last_synced_revision_[row] == shared_revision_ || members_[row].size() < 2 ||
+            members_[row][1].lens_slot == 2u)
+            return;
+        kernels::launch_camera_pose_recompose(
+            start_.ptr<float>(), offsets_.ptr<float>(), rotations_.ptr<float>(), lens_to_owner_.ptr<float>(),
+            draw_offset_.ptr<float>(), draw_lens_slot_.ptr<uint8_t>(), shared_rho_.ptr<float>(),
+            shared_trans_.ptr<float>(), sec_trans_.ptr<float>(), refined_w2c_.ptr<float>(),
+            refined_cam_position_.ptr<float>(), row, first_draw_[row], static_cast<int>(groups_[row].drawn.size()), stream);
+        publish_row(row, stream);
     }
 
     void CameraPoseOffsets::step(const core::Camera& camera, const float lr_rotation, const float lr_translation,
@@ -533,7 +566,13 @@ namespace lfs::training {
         adam.lr_sec_trans = allow_sec_trans ? lr_sec_trans : 0.0f;
         adam.max_sec_trans = kMaxSecTransMeters;
         adam.sec_trans_spring = kSecTransSpring;
+        if (slot == 3u) {
+            const float rate = std::max(adam.lr_shared_rot / kSharedRotLr, adam.lr_shared_trans / kSharedTransLr);
+            adam.shared_spring = kSharedSpring * std::clamp(rate, 0.f, 1.f);
+        }
         stream = stream ? stream : core::getCurrentCUDAStream();
+        if (stream != stream_)
+            core::waitForCUDAStream(stream, stream_);
         kernels::launch_camera_pose_adam_step(
             start_.ptr<float>(), offsets_.ptr<float>(), adam_m_.ptr<float>(), adam_v_.ptr<float>(), steps_.ptr<float>(),
             rotations_.ptr<float>(), grad_w2c_.ptr<float>(), grad_cam_position_.ptr<float>(), refined_w2c_.ptr<float>(),
@@ -553,10 +592,11 @@ namespace lfs::training {
             rigid_coupled_ ? sec_trans_m_.ptr<float>() : nullptr,
             rigid_coupled_ ? sec_trans_v_.ptr<float>() : nullptr,
             rigid_coupled_ ? sec_trans_step_.ptr<float>() : nullptr);
-        for (size_t i = 0; i < drawn.size(); ++i)
-            drawn[i]->set_device_pose(refined_w2c_.ptr<float>() + 16 * i,
-                                      refined_cam_position_.ptr<float>() + 3 * i, stream);
-        stream_ = stream;
+        // Conservatively invalidate on an eligible launch. A rejected nonfinite gradient
+        // costs only a redundant refresh, without a device-to-host synchronization.
+        if (adam.lr_shared_rot > 0.f || adam.lr_shared_trans > 0.f)
+            ++shared_revision_;
+        publish_row(row, stream);
     }
 
     CameraPoseOffsets::HostState CameraPoseOffsets::download() const {
@@ -691,9 +731,12 @@ namespace lfs::training {
 
     void CameraPoseOffsets::commit() {
         commit(download());
+        std::ranges::fill(last_synced_revision_, shared_revision_);
     }
 
     void CameraPoseOffsets::commit(const HostState& state) {
+        // An arbitrary host snapshot need not match the live device optimizer.
+        std::ranges::fill(last_synced_revision_, 0);
         const bool has_shared =
             rigid_coupled_ && (state.shared_rho[0] != 0.0f || state.shared_rho[1] != 0.0f ||
                                state.shared_rho[2] != 0.0f || state.shared_trans[0] != 0.0f ||
@@ -716,6 +759,7 @@ namespace lfs::training {
     }
 
     void CameraPoseOffsets::restore_start_poses() {
+        std::ranges::fill(last_synced_revision_, 0);
         LFS_CUDA_TRY(cudaStreamSynchronize(stream_), stream_, "camera pose restore");
         for (size_t row = 0; row < groups_.size(); ++row)
             restore_row_pose(row);
@@ -991,6 +1035,7 @@ namespace lfs::training {
         for (int k = 0; k < refit_steps; ++k) {
             const auto draw = k % drawn.size();
             auto& camera = *drawn[draw];
+            offsets.sync_camera_pose(camera, core::getCurrentCUDAStream());
             const auto& target = targets[draw];
             const auto& weight = weights[draw];
             Tensor bg_image;

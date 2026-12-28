@@ -283,7 +283,6 @@ bool fast_lfs::rasterization::backward(
             ok_geom16(fused_adam.scaling) &&
             ok_geom16(fused_adam.rotation) &&
             ok_geom16(fused_adam.opacity) &&
-            grad_w2c == nullptr &&
             !force_generic_preprocess_for_testing();
 
         if (can_use_sparse) {
@@ -315,6 +314,8 @@ bool fast_lfs::rasterization::backward(
                 .grad_normal_helper = grad_normal_helper,
                 .grad_normal = grad_normal,
                 .grad_color_mean_helper = sparse_color_mean_helper,
+                .grad_w2c = grad_w2c,
+                .grad_cam_position = grad_cam_position,
                 .densification_weight = densification_weight,
                 .densification_error = densification_error,
                 .densification_error_map = densification_error_map,
@@ -350,6 +351,13 @@ bool fast_lfs::rasterization::backward(
             check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess_backward_sparse", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
             sync_fastgs_phase_if_requested("preprocess_backward_sparse", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
             return true;
+        }
+
+        // Settle only completed steps. Dense Adam consumes the current gradient below.
+        if (fused_adam.enabled && fused_adam.step_seed > 1u &&
+            (fused_adam.geom_last_step || fused_adam.lazy_last_step)) {
+            detail::launch_flush_lazy_adam_kernels(fused_adam, n_primitives, active_sh_bases, sh_layout_slots,
+                                                   stream, /*before_step=*/true);
         }
 
         const detail::DensePreprocessBackwardArgs dense_args{

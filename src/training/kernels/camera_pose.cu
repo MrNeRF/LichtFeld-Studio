@@ -9,6 +9,50 @@
 
 namespace lfs::training::kernels {
     namespace {
+        __device__ void compose_rig_row(
+            const float* start, const float* off, const float* draw_to_owner,
+            const float* lens_to_owner, const float* draw_offset, const uint8_t* draw_lens_slot,
+            const float* shared_rho, const float* shared_trans, const float* sec_row,
+            float* w2c, float* cam_position, int first_draw, int draw_count) {
+            float owner_pose[16], owner_center[3];
+            camera_pose::compose(start, off, owner_pose, owner_center);
+            for (int i = 0; i < draw_count; ++i) {
+                const int d = first_draw + i;
+                const bool elastic_draw = (draw_lens_slot[d] == 1u);
+                float d_off[3] = {draw_offset[3 * d + 0], draw_offset[3 * d + 1], draw_offset[3 * d + 2]};
+                if (elastic_draw) {
+                    if (shared_trans != nullptr) {
+                        d_off[0] += shared_trans[0];
+                        d_off[1] += shared_trans[1];
+                        d_off[2] += shared_trans[2];
+                    }
+                    if (sec_row != nullptr) {
+                        d_off[0] += sec_row[0];
+                        d_off[1] += sec_row[1];
+                        d_off[2] += sec_row[2];
+                    }
+                }
+                camera_pose::compose_rigid_draw(
+                    owner_pose, owner_center,
+                    draw_to_owner + 9 * d,
+                    lens_to_owner + 9 * d,
+                    d_off,
+                    shared_rho,
+                    elastic_draw,
+                    w2c + 16 * i,
+                    cam_position + 3 * i);
+            }
+        }
+
+        __global__ void camera_pose_recompose_kernel(
+            const float* start, const float* off, const float* draw_to_owner,
+            const float* lens_to_owner, const float* draw_offset, const uint8_t* draw_lens_slot,
+            const float* shared_rho, const float* shared_trans, const float* sec_row,
+            float* w2c, float* cam_position, int first_draw, int draw_count) {
+            compose_rig_row(start, off, draw_to_owner, lens_to_owner, draw_offset, draw_lens_slot,
+                            shared_rho, shared_trans, sec_row, w2c, cam_position, first_draw, draw_count);
+        }
+
         __global__ void camera_pose_adam_step_kernel(
             const float* w2c0,
             float* offsets,
@@ -196,6 +240,7 @@ namespace lfs::training::kernels {
                 const float b1 = 1.0f - powf(step.beta1, ts);
                 const float b2 = 1.0f - powf(step.beta2, ts);
                 for (int k = 0; k < 3; ++k) {
+                    shared_rho[k] *= fmaxf(0.f, 1.f - step.shared_spring);
                     adam_update_scalar(shared_rho[k], shared_m[k], shared_v[k], grad_rho[k],
                                        step.lr_shared_rot, step.beta1, step.beta2, b1, b2, step.eps);
                 }
@@ -217,6 +262,7 @@ namespace lfs::training::kernels {
                 const float b1 = 1.0f - powf(step.beta1, tst);
                 const float b2 = 1.0f - powf(step.beta2, tst);
                 for (int k = 0; k < 3; ++k) {
+                    shared_trans[k] *= fmaxf(0.f, 1.f - step.shared_spring);
                     adam_update_scalar(shared_trans[k], shared_trans_m[k], shared_trans_v[k], grad_oe[k],
                                        step.lr_shared_trans, step.beta1, step.beta2, b1, b2, step.eps);
                 }
@@ -255,36 +301,22 @@ namespace lfs::training::kernels {
                 sec_trans_step[row] = ts2;
             }
 
-            float owner_pose[16], owner_center[3];
-            camera_pose::compose(start, off, owner_pose, owner_center);
-            for (int i = 0; i < step.draw_count; ++i) {
-                const int d = step.first_draw + i;
-                const bool elastic_draw = (draw_lens_slot[d] == 1u);
-                float d_off[3] = {draw_offset[3 * d + 0], draw_offset[3 * d + 1], draw_offset[3 * d + 2]};
-                if (elastic_draw) {
-                    if (shared_trans != nullptr) {
-                        d_off[0] += shared_trans[0];
-                        d_off[1] += shared_trans[1];
-                        d_off[2] += shared_trans[2];
-                    }
-                    if (sec_row != nullptr) {
-                        d_off[0] += sec_row[0];
-                        d_off[1] += sec_row[1];
-                        d_off[2] += sec_row[2];
-                    }
-                }
-                camera_pose::compose_rigid_draw(
-                    owner_pose, owner_center,
-                    draw_to_owner + 9 * d,
-                    lens_to_owner + 9 * d,
-                    d_off,
-                    shared_rho,
-                    elastic_draw,
-                    w2c + 16 * i,
-                    cam_position + 3 * i);
-            }
+            compose_rig_row(start, off, draw_to_owner, lens_to_owner, draw_offset, draw_lens_slot,
+                            shared_rho, shared_trans, sec_row, w2c, cam_position, step.first_draw, step.draw_count);
         }
     } // namespace
+
+    void launch_camera_pose_recompose(
+        const float* w2c0, const float* offsets, const float* draw_to_owner,
+        const float* lens_to_owner, const float* draw_offset, const uint8_t* draw_lens_slot,
+        const float* shared_rho, const float* shared_trans, const float* sec_trans,
+        float* w2c, float* cam_position, int row, int first_draw, int draw_count, cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        camera_pose_recompose_kernel<<<1, 1, 0, stream>>>(
+            w2c0 + 16 * row, offsets + 6 * row, draw_to_owner, lens_to_owner, draw_offset, draw_lens_slot,
+            shared_rho, shared_trans, sec_trans + 3 * row, w2c, cam_position, first_draw, draw_count);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.camera_pose.recompose");
+    }
 
     void launch_camera_pose_adam_step(
         const float* w2c0,

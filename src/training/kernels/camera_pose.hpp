@@ -22,10 +22,18 @@ namespace lfs::training::kernels {
         float lr_sec_trans = 0.0f;          // scene units per step for bounded per-rig secondary translation slack
         float max_sec_trans = 0.006f;       // 6 mm clamp on |dt2_local|
         float sec_trans_spring = 0.005f;    // elastic L2 decay toward 0 on dt2_local
+        float shared_spring = 0.0f;       // decoupled L2 decay of both shared calibration residuals
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float eps = 1e-8f;
     };
+
+    // Refresh a coupled row from the current offsets without touching optimizer state.
+    void launch_camera_pose_recompose(
+        const float* w2c0, const float* offsets, const float* draw_to_owner,
+        const float* lens_to_owner, const float* draw_offset, const uint8_t* draw_lens_slot,
+        const float* shared_rho, const float* shared_trans, const float* sec_trans,
+        float* w2c, float* cam_position, int row, int first_draw, int draw_count, cudaStream_t stream);
 
     // One Adam step of camera `row`'s offset (offsets, adam_m, adam_v [N, 6], steps [N]) from the rasterizer's gradient of
     // the pose it drew, compose(w2c0[row], offset) (camera_pose_math.hpp). Supports optional rigid multi-lens coupling

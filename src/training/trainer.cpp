@@ -10838,6 +10838,8 @@ namespace lfs::training {
                                           ? static_cast<int>(gt_image.shape()[gt_image.ndim() - 1])
                                           : cam->image_width();
                 const bool step_skybox_active = skybox_active();
+                if (pose_refinement_ && (step_skybox_active || effective_bg_mode(step_params) == lfs::core::param::BackgroundMode::Equirectangular))
+                    pose_refinement_->sync_camera_pose(*cam, training_stream_);
                 // A skybox switched on during the run ends the curriculum for the rest of it.
                 if (step_skybox_active || lidar_priors_active_ || temporal_sample)
                     coarse_curriculum_allowed_for_run_ = false;
@@ -11936,6 +11938,8 @@ namespace lfs::training {
                             unsigned forward_attempts = 0;
                             for (;;) {
                                 ++forward_attempts;
+                                if (pose_refinement_)
+                                    pose_refinement_->sync_camera_pose(*cam, training_stream_);
                                 auto rasterize_result = fast_rasterize_forward(
                                     *cam, strategy_->get_model(), bg,
                                     0, 0, 0, 0,
@@ -14926,7 +14930,7 @@ namespace lfs::training {
                                         // reads the model between this backward and that post_backward.
                                         const int total_iterations = get_total_iterations();
                                         const bool allow_noise =
-                                            !pose_refinement_ && iter < total_iterations &&
+                                            iter < total_iterations &&
                                             !(evaluator_->is_enabled() && evaluator_->should_evaluate(iter, total_iterations)) &&
                                             std::find(step_params.save_steps.begin(), step_params.save_steps.end(),
                                                       static_cast<size_t>(iter)) == step_params.save_steps.end() &&
