@@ -30,6 +30,10 @@ namespace lfs::slam::engine {
         constexpr int32_t kMinMatchDot = 178000;    // cos > ~0.68 (angular < ~0.82 rad)
         constexpr int32_t kStrictMatchDot = 192000; // cos > ~0.73 (angular < ~0.75 rad)
         constexpr int32_t kFuseMatchDot = 198000;   // cos > ~0.755 (angular < ~0.71 rad)
+        constexpr size_t kFirstMonoCalibrationKeyframes = 15;
+        // Heuristics: leave sparse bootstrap alone and judge translation relative to scene scale.
+        constexpr size_t kMinShortBaselineLandmarks = 110;
+        constexpr double kShortBaselineRangeRatio = 0.01;
         // Shared 3D bearing-cone concentration thresholds for rejecting symmetry-aliased
         // loop candidates on 360-degree / multi-camera rigs.
         constexpr double kRigNarrowConeRbar = 0.88;
@@ -3010,7 +3014,7 @@ namespace lfs::slam::engine {
                         const bool auto_due =
                             auto_est &&
                             ((early_mono_calib_passes_ == 0 &&
-                              (n_kfs == 15 || n_kfs == 20 ||
+                              (n_kfs == kFirstMonoCalibrationKeyframes || n_kfs == 20 ||
                                (n_kfs >= 25 && n_kfs <= 85 && (n_kfs % 10 == 5)))) ||
                              (early_mono_calib_passes_ >= 1 && early_mono_calib_passes_ < 4 &&
                               n_kfs >= 28 && n_kfs <= 95 && (n_kfs % 10 == 8)));
@@ -5818,6 +5822,7 @@ namespace lfs::slam::engine {
         };
         KfSnap cur;
         std::vector<KfSnap> neighbors;
+        double short_baseline = 0.0;
         uint64_t snap_warp = 0;
 
         {
@@ -5829,6 +5834,25 @@ namespace lfs::slam::engine {
             if (!kf)
                 return true;
             cur = {kf->id, kf->pose_cw, kf->observations, kf->descriptors, kf->landmark_ids};
+            // Before focal refinement is possible, a turn can mimic translation.
+            // Bound this to the initial keyframes even if calibration never succeeds.
+            if (kf_id < kFirstMonoCalibrationKeyframes && !camera_.isRig() && !camera_.isFisheye() &&
+                camera_.monoCameraCount() == 1 && camera_.monoCalibration().isAutoEstimated()) {
+                std::vector<double> ranges;
+                ranges.reserve(cur.lm_ids.size());
+                const Eigen::Vector3d center = cur.pose_cw.center();
+                for (const auto id : cur.lm_ids) {
+                    if (id == 0)
+                        continue;
+                    if (const auto lm = map_.getLandmark(id)) {
+                        const double range = (lm->position - center).norm();
+                        if (std::isfinite(range) && range > 0.0)
+                            ranges.push_back(range);
+                    }
+                }
+                if (ranges.size() >= kMinShortBaselineLandmarks)
+                    short_baseline = kShortBaselineRangeRatio * medianOf(std::move(ranges));
+            }
             const bool lean_rig_vi =
                 asyncRigMapping() && live_vi_state_.valid && offlineRigWithFinalBA() && !camera_.isMultiCameraRig();
             auto nb_ids = kf->topCovisibles(lean_rig_vi ? 3 : (asyncRigMapping() ? 4 : 6));
@@ -6122,6 +6146,8 @@ namespace lfs::slam::engine {
             if (matches.size() < min_nb_matches)
                 continue;
             const auto& nb = neighbors[n];
+            const bool small_translation = short_baseline > 0.0 &&
+                                           (cur.pose_cw.center() - nb.pose_cw.center()).norm() < short_baseline;
             for (const auto& [ci, ni] : matches) {
                 const auto& o1 = cur.obs[ci];
                 const auto& o2 = nb.obs[ni];
@@ -6152,8 +6178,9 @@ namespace lfs::slam::engine {
                 const double lim2 = std::min(6.25, 4.0 * double(o2.sigma_px) * double(o2.sigma_px));
                 if (err1_sq > lim1 || err2_sq > lim2)
                     continue;
-                // Tighter reprojection gate for low-parallax far points.
-                if (parallax_deg < 1.5 && (err1_sq > 2.0 || err2_sq > 2.0))
+                // Weak parallax needs tighter reprojection. During an initial turn even a small
+                // pose error can mimic it, so wait for a wider baseline in that case.
+                if (parallax_deg < 1.5 && (small_translation || err1_sq > 2.0 || err2_sq > 2.0))
                     continue;
                 // Scale consistency check across octaves.
                 const double depth_ratio = tri.depth1 / std::max(1e-6, tri.depth2);
@@ -7312,7 +7339,7 @@ namespace lfs::slam::engine {
                                     gps_fit.median_err_m, gps_fit.span_m};
             }
             const bool use_gps = live_gps_anchor_.valid;
-            const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? 15 : 28);
+            const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? kFirstMonoCalibrationKeyframes : 28);
             if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_est)) {
                 return;
             }
@@ -7430,7 +7457,7 @@ namespace lfs::slam::engine {
                 ba_poses[0].fixed = false;
         }
 
-        const size_t min_ba_kfs = live_gps_anchor_.valid ? 25 : (early_mono_calib_passes_ == 0 ? 15 : 28);
+        const size_t min_ba_kfs = live_gps_anchor_.valid ? 25 : (early_mono_calib_passes_ == 0 ? kFirstMonoCalibrationKeyframes : 28);
         const size_t min_ba_pts = 250;
         size_t multi_view_pts = 0;
         if (!live_gps_anchor_.valid && auto_est) {

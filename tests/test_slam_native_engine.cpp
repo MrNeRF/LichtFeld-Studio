@@ -18737,6 +18737,110 @@ TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth)
     check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear, View::NoisyPinhole);
 }
 
+TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    EngineConfig config;
+    config.deterministic_ordered_mapping = true;
+    config.enable_loop_closure = false;
+    enum class View { Automatic,
+                      Calibrated,
+                      Fisheye,
+                      Rig };
+    const auto check = [&](const size_t background, const double baseline, const bool defer,
+                           const View view = View::Automatic, const uint32_t current_id = 2) {
+        SCOPED_TRACE(::testing::Message() << background << " landmarks, baseline " << baseline << ", KF " << current_id << ", view " << int(view));
+        auto calibration = makePinhole(640, 480, 500.0);
+        if (view == View::Fisheye) {
+            calibration = makeFisheye(640, 480);
+            calibration.fx = calibration.fy = 500.0;
+            calibration.source = "Automatic circular fisheye";
+        } else if (view != View::Calibrated) {
+            calibration.source = "Automatic pinhole";
+        }
+        const auto camera = [&]() {
+            if (view != View::Rig)
+                return CameraModel::fromMono(calibration);
+            MultiCameraRigOptions opts;
+            MultiCameraRigSensor sensor;
+            sensor.name = "center";
+            sensor.calibration = calibration;
+            sensor.R_sr.setIdentity();
+            sensor.t_sr.setZero();
+            opts.sensors.push_back(sensor);
+            return CameraModel::fromMultiCameraRig(opts);
+        }();
+        std::stop_source stop;
+        SlamEngine engine(camera, config, stop.get_token());
+        auto& map = engine.map();
+        map.next_kf_id = current_id - 1;
+
+        // Leave enough weak matches for the mapper to retry on a subsequent view.
+        const size_t weak_end = background + 6;
+        const size_t count = weak_end + 6;
+        const double weak_depth = baseline * 50.0;
+        std::shared_ptr<Keyframe> first;
+        for (size_t j = 0; j < (defer ? 3u : 2u); ++j) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->timestamp = 0.1 * j;
+            kf->frame_id = 3 * j;
+            kf->pose_cw.t.x() = j == 2 ? -0.25 : -baseline * j;
+            kf->landmark_ids.resize(count);
+            map.addKeyframe(kf);
+            if (j == 0)
+                first = kf;
+            for (size_t i = 0; i < count; ++i) {
+                const double z = i < background ? 20.0 : (i < weak_end ? weak_depth : 2.0);
+                const Eigen::Vector3d point((double(i % 12) - 5.5) * z * 0.05, (double(i / 12) - 5.0) * z * 0.05, z);
+                Observation obs;
+                ASSERT_TRUE(camera.projectRig(0, kf->pose_cw * point, obs.pixel, true));
+                const auto ray = camera.unprojectSensor(0, obs.pixel);
+                ASSERT_TRUE(ray);
+                obs.bearing_sensor = obs.rig_dir = *ray;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                QuantizedDesc descriptor{};
+                std::fill_n(descriptor.begin(), 3, uint8_t{255});
+                descriptor[3 + i] = 255;
+                kf->descriptors.insert(kf->descriptors.end(), descriptor.begin(), descriptor.end());
+                if (j == 0 && i < background)
+                    map.addObservation(kf->id, i, map.createLandmark(point, kf->id, {0.5f, 0.5f, 0.5f})->id);
+                else if (first->landmark_ids[i] != 0)
+                    map.addObservation(kf->id, i, first->landmark_ids[i]);
+            }
+            kf->grids[0].build(kf->observations, 0, calibration.width, calibration.height);
+            map.updateCovisibility(kf->id);
+            if (j == 0)
+                continue;
+            if (j == 1) {
+                ASSERT_TRUE(Access::preTriangulate(engine, kf->id, map.warp_epoch));
+            } else {
+                ASSERT_TRUE(Access::triangulate(engine, kf->id, map.warp_epoch));
+            }
+            for (size_t i = background; i < count; ++i) {
+                if (defer && j == 1 && i < weak_end) {
+                    EXPECT_EQ(kf->landmark_ids[i], 0u);
+                    continue;
+                }
+                const auto lm = map.getLandmark(kf->landmark_ids[i]);
+                ASSERT_TRUE(lm);
+                EXPECT_NEAR(lm->position.z(), i < weak_end ? weak_depth : 2.0, 1e-4);
+            }
+        }
+    };
+    check(109, 0.07, false);
+    check(110, 0.07, true);
+    check(112, 0.25, false);
+    check(112, 0.07, false, View::Calibrated);
+    check(112, 0.07, false, View::Fisheye);
+    check(112, 0.07, false, View::Rig);
+    check(112, 0.07, true, View::Automatic, 14);
+    check(112, 0.07, false, View::Automatic, 15);
+}
+
 TEST(SlamNativeEngine, OfflineMonoRetriesTriangulationAfterConcurrentPoseChange) {
     using Access = lfs::slam::engine::SlamEngineTestAccess;
     int devices = 0;
