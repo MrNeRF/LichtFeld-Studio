@@ -3535,6 +3535,18 @@
     "training_session_not_ready": "La sessione di training non è pronta per essere ripresa."
   },
   "align": {
+    "auto_level_label": "Livella automaticamente",
+    "auto_level": "Livella automaticamente: trova il pavimento dalle superfici piane e dalle foto, poi mostra un’anteprima.",
+    "auto_level_next": "Pavimento sbagliato? Prova la direzione successiva.",
+    "auto_level_found": "Pavimento trovato. Controlla, poi applica.",
+    "auto_level_uncertain": "Stima migliore. Controlla che il pavimento sia in basso prima di applicare.",
+    "auto_level_photos_disagree": "Alcune foto sono capovolte rispetto alle altre; il calcolo delle camere potrebbe essere errato.",
+    "auto_level_original": "Scena originale. Attiva «Anteprima allineamento» per vedere il risultato livellato.",
+    "auto_level_help": "Premi di nuovo Livella automaticamente per un’altra direzione. Applica mantiene il risultato. {0}: ripristina l’originale.",
+    "auto_level_no_height": "Nessuna superficie chiara del pavimento: l’altezza resta invariata.",
+    "auto_level_direction": "Direzione {0} di {1}",
+    "auto_level_failed": "Punti o foto insufficienti per trovare il pavimento.",
+    "auto_level_moved": "La selezione si è spostata. Esegui di nuovo il livellamento automatico.",
     "pair_recover_help": "{0}: ripristina i punti precedenti.",
     "pair_edit_help": "Trascina un punto per spostarlo. {0}: elimina la coppia selezionata. {1}: annulla l’ultima modifica. {2}: esci senza applicare.",
     "history_unavailable": "Termina l’allineamento dei modelli prima di modificare la cronologia della scena.",

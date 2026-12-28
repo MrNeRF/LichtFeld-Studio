@@ -226,6 +226,8 @@ namespace lfs::vis {
         void handleFileDrop(const std::vector<std::string>& paths);
         void onWindowFocusLost();
         bool focusSelection();
+        // Lets a toolbar action hand the keys back, so that the shortcuts of the tool it started work at once.
+        void focusViewportKeyboard();
         [[nodiscard]] bool beginFocusPick();
         [[nodiscard]] bool focusPickPending() const { return focus_pick_pending_; }
         bool frameVisibleNode(Viewport& viewport, const core::Scene& scene, const core::SceneNode& node,

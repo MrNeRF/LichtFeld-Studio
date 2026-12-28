@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "La session d’entraînement n’est pas prête à reprendre."
   },
   "align": {
+    "auto_level_label": "Niveler automatiquement",
+    "auto_level": "Niveler automatiquement : trouve le sol d’après les surfaces planes et les photos, puis affiche un aperçu.",
+    "auto_level_next": "Mauvais sol ? Essayez la direction suivante.",
+    "auto_level_found": "Sol trouvé. Vérifiez, puis appliquez.",
+    "auto_level_uncertain": "Meilleure estimation. Vérifiez que le sol est en bas avant d’appliquer.",
+    "auto_level_photos_disagree": "Certaines photos sont à l’envers par rapport aux autres ; le calcul des caméras est peut-être erroné.",
+    "auto_level_original": "Scène d’origine. Activez « Aperçu de l’alignement » pour voir le résultat nivelé.",
+    "auto_level_help": "Cliquez de nouveau sur Niveler automatiquement pour une autre direction. Appliquer conserve le résultat. {0} : restaurer l’original.",
+    "auto_level_no_height": "Aucune surface de sol nette : la hauteur reste inchangée.",
+    "auto_level_direction": "Direction {0} sur {1}",
+    "auto_level_failed": "Pas assez de points ou de photos pour trouver le sol.",
+    "auto_level_moved": "La sélection a bougé. Relancez le nivellement automatique.",
     "pair_recover_help": "{0} : restaurer les points précédents.",
     "pair_edit_help": "Faites glisser un point pour le déplacer. {0} : supprimer la paire sélectionnée. {1} : annuler la dernière modification. {2} : quitter sans appliquer.",
     "history_unavailable": "Terminez l’alignement des modèles avant de modifier l’historique de la scène.",

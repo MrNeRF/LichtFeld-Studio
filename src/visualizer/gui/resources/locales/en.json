@@ -3534,6 +3534,18 @@
     "training_session_not_ready": "The training session is not ready to resume."
   },
   "align": {
+    "auto_level_label": "Auto level",
+    "auto_level": "Level automatically: finds the floor from flat surfaces and the photos, then shows a preview.",
+    "auto_level_next": "Wrong floor? Try the next direction.",
+    "auto_level_found": "Floor found. Check it, then apply.",
+    "auto_level_uncertain": "Best guess. Check that the floor is down before you apply.",
+    "auto_level_photos_disagree": "Some photos are upside down against the others, so the camera solve may be wrong.",
+    "auto_level_original": "Original scene. Turn on Preview alignment to see it leveled.",
+    "auto_level_help": "Press Auto level again for another direction. Apply keeps the result. {0}: restore original.",
+    "auto_level_no_height": "No clear floor surface: the height stays as it is.",
+    "auto_level_direction": "Direction {0} of {1}",
+    "auto_level_failed": "Not enough points or photos to find the floor.",
+    "auto_level_moved": "The selection moved. Run Auto level again.",
     "pair_recover_help": "{0}: restore the previous points.",
     "pair_edit_help": "Drag a marker to move it. {0}: delete the selected pair. {1}: undo the last edit. {2}: exit without applying.",
     "history_unavailable": "Finish model alignment before changing scene history.",

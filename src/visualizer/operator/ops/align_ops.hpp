@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include "geometry/level_estimation.hpp"
 #include "point_pick_operator.hpp"
 #include <glm/glm.hpp>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace lfs::vis::op {
@@ -33,6 +35,23 @@ namespace lfs::vis::op {
         [[nodiscard]] const OperatorDescriptor& descriptor() const override { return DESCRIPTOR; }
         [[nodiscard]] bool poll(const OperatorContext& ctx, const OperatorProperties* props = nullptr) const override;
 
+        // Starts without a point when the "auto_level" property is set, and only if it finds a level.
+        OperatorResult invoke(OperatorContext& ctx, OperatorProperties& props) override;
+
+        // The floor found from the scene itself instead of three picked points.
+        struct AutoLevel {
+            struct Choice {
+                glm::mat4 transform; // Visualizer world to leveled visualizer world.
+                bool floor_found = false;
+            };
+            std::vector<Choice> choices; // Best first.
+            std::size_t current = 0;
+            geometry::LevelConfidence confidence = geometry::LevelConfidence::Uncertain;
+            // Where the targets stood. The choices are void once one of them moves.
+            std::vector<std::pair<core::Uuid, glm::mat4>> targets;
+        };
+        [[nodiscard]] const std::optional<AutoLevel>& autoLevel() const { return auto_level_; }
+
         // View captured with the last accepted pick; review, preview and apply orient the normal with it.
         [[nodiscard]] AlignViewFacing capturedFacing() const;
         // View a pick made now would capture: the pick panel's camera, not the panel under the mouse.
@@ -48,11 +67,18 @@ namespace lfs::vis::op {
             glm::mat4 world;
         };
         std::vector<PreviewTarget> preview_targets_;
+        std::optional<AutoLevel> auto_level_;
         std::optional<glm::mat4> preview_snap_world_;
         AlignViewFacing preview_facing_{};
         // The camera position of a pick lives in Services; these complete its facing.
         glm::vec3 pick_camera_backward_{0.0f, 0.0f, 1.0f};
         bool pick_orthographic_ = false;
+        // Finds the floor and previews it. While it is previewed, goes on to the next direction.
+        void autoLevelOrNext(OperatorContext& ctx);
+        // Drops a level that was found for another selection, or for one that has moved since.
+        void dropStaleAutoLevel(OperatorContext& ctx);
+        void pointsWillChange() override { auto_level_.reset(); }
+        void pointsCleared() override;
         void restorePreview(OperatorContext& ctx);
         [[nodiscard]] bool updatePreview(OperatorContext& ctx);
         [[nodiscard]] bool applyAlignment(OperatorContext& ctx);
@@ -64,6 +90,9 @@ namespace lfs::vis::op {
         void handleToolUiAction(OperatorContext& ctx, PointPickState::UiAction action) override;
         OperatorResult handleToolAction(OperatorContext& ctx, input::Action action) override;
     };
+
+    // Whether the selection holds splats, points or photos, which Auto level needs. Meshes alone do not count.
+    [[nodiscard]] LFS_VIS_API bool canAutoLevel(const OperatorContext& ctx);
 
     void registerAlignOperators();
     void unregisterAlignOperators();
@@ -85,6 +114,14 @@ namespace lfs::vis::op {
     [[nodiscard]] LFS_VIS_API glm::mat4 alignEdgeToWorldXRotation(const glm::mat4& up_rotation,
                                                                   const glm::vec3& p0,
                                                                   const glm::vec3& p1);
+
+    // Rotation that turns a direction onto +Y by the shortest way. Identity for a zero or non-finite one.
+    [[nodiscard]] LFS_VIS_API glm::mat4 rotationToWorldUp(const glm::vec3& up);
+
+    // Levels a scene around its center. With a floor height, measured along -down, the floor lands on y = 0;
+    // without one the center stays where it is. Identity for input that is not finite or has no direction.
+    [[nodiscard]] LFS_VIS_API glm::mat4 computeLevelTransform(const glm::vec3& down, const glm::vec3& center,
+                                                              std::optional<float> floor_height);
 
     struct AlignTransformInputs {
         glm::vec3 p0{};

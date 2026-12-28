@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "Die Trainingssitzung kann noch nicht fortgesetzt werden."
   },
   "align": {
+    "auto_level_label": "Automatisch nivellieren",
+    "auto_level": "Automatisch nivellieren: findet den Boden anhand ebener Flächen und der Fotos und zeigt dann eine Vorschau.",
+    "auto_level_next": "Falscher Boden? Nächste Richtung versuchen.",
+    "auto_level_found": "Boden gefunden. Prüfen, dann anwenden.",
+    "auto_level_uncertain": "Beste Schätzung. Vor dem Anwenden prüfen, ob der Boden unten liegt.",
+    "auto_level_photos_disagree": "Einige Fotos stehen gegenüber den anderen auf dem Kopf; die Kameraberechnung ist möglicherweise falsch.",
+    "auto_level_original": "Originalszene. „Ausrichtung vorschauen“ einschalten, um das nivellierte Ergebnis zu sehen.",
+    "auto_level_help": "Für eine andere Richtung erneut auf „Automatisch nivellieren“ klicken. „Anwenden“ behält das Ergebnis. {0}: Original wiederherstellen.",
+    "auto_level_no_height": "Keine klare Bodenfläche: Die Höhe bleibt unverändert.",
+    "auto_level_direction": "Richtung {0} von {1}",
+    "auto_level_failed": "Zu wenige Punkte oder Fotos, um den Boden zu finden.",
+    "auto_level_moved": "Die Auswahl wurde bewegt. Automatisches Nivellieren erneut ausführen.",
     "pair_recover_help": "{0}: vorherige Punkte wiederherstellen.",
     "pair_edit_help": "Marker zum Verschieben ziehen. {0}: ausgewähltes Paar löschen. {1}: letzte Änderung rückgängig machen. {2}: ohne Anwenden beenden.",
     "history_unavailable": "Modellausrichtung beenden, bevor der Szenenverlauf geändert wird.",

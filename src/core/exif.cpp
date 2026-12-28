@@ -19,6 +19,7 @@ namespace lfs::core {
     namespace {
 
         constexpr std::size_t kMaxScanBytes = 64 * 1024;
+        constexpr std::uint16_t kTagOrientation = 0x0112;
         constexpr std::uint16_t kTagExifIfd = 0x8769;
         constexpr std::uint16_t kTagExposureTime = 0x829A;
         constexpr std::uint16_t kTagFNumber = 0x829D;
@@ -251,6 +252,7 @@ namespace lfs::core {
             std::optional<double> shutter_speed_apex;
             std::optional<double> aperture_apex;
             std::optional<std::uint32_t> exif_ifd_offset;
+            std::optional<double> orientation;
             std::string_view date_original;
             std::string_view subsec_original;
         };
@@ -263,6 +265,9 @@ namespace lfs::core {
                 break;
             case 0x9291: // SubSecTimeOriginal
                 tags.subsec_original = exif_ascii(tiff, entry, entry_offset);
+                break;
+            case kTagOrientation:
+                tags.orientation = read_unsigned_number(tiff, entry, entry_offset, little);
                 break;
             case kTagExifIfd: {
                 if (entry.type == kTypeLong || entry.type == kTypeShort) {
@@ -400,6 +405,8 @@ namespace lfs::core {
             PhotoExif result;
             result.exposure_ev = ev_from_tags(tags, result.complete_exposure);
             result.capture_time = capture_timestamp(tags.date_original, tags.subsec_original);
+            if (tags.orientation && *tags.orientation >= 1.0 && *tags.orientation <= 8.0)
+                result.orientation = static_cast<int>(*tags.orientation);
             return result;
         }
 
@@ -447,22 +454,31 @@ namespace lfs::core {
             return {};
         }
 
-        PhotoExif read_photo_exif(const std::filesystem::path& image) {
-            std::ifstream file;
-            if (!open_file_for_read(image, std::ios::in | std::ios::binary, file)) {
-                return {};
-            }
-            std::vector<std::uint8_t> buffer(kMaxScanBytes);
-            file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-            const auto nread = static_cast<std::size_t>(file.gcount());
-            if (nread < 2) {
-                return {};
-            }
-            buffer.resize(nread);
-            return parse_jpeg(buffer);
-        }
-
     } // namespace
+
+    PhotoExif read_photo_exif(const std::filesystem::path& image) {
+        std::ifstream file;
+        if (!open_file_for_read(image, std::ios::in | std::ios::binary, file)) {
+            return {};
+        }
+        std::vector<std::uint8_t> buffer(kMaxScanBytes);
+        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        const auto nread = static_cast<std::size_t>(file.gcount());
+        if (nread < 2) {
+            return {};
+        }
+        buffer.resize(nread);
+        return parse_jpeg(buffer);
+    }
+
+    std::vector<std::optional<int>> photo_orientations(const std::span<const std::filesystem::path> images) {
+        std::vector<std::optional<int>> orientations(images.size());
+        const auto count = static_cast<std::ptrdiff_t>(images.size());
+#pragma omp parallel for schedule(dynamic, 4)
+        for (std::ptrdiff_t i = 0; i < count; ++i)
+            orientations[static_cast<size_t>(i)] = read_photo_exif(images[static_cast<size_t>(i)]).orientation;
+        return orientations;
+    }
 
     std::optional<double> exif_exposure_ev(const std::filesystem::path& image) {
         return read_photo_exif(image).exposure_ev;

@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "Sesja treningowa nie jest gotowa do wznowienia."
   },
   "align": {
+    "auto_level_label": "Poziomuj automatycznie",
+    "auto_level": "Poziomuj automatycznie: znajduje podłogę na podstawie płaskich powierzchni i zdjęć, a potem pokazuje podgląd.",
+    "auto_level_next": "Zła podłoga? Wypróbuj następny kierunek.",
+    "auto_level_found": "Znaleziono podłogę. Sprawdź ją i zastosuj.",
+    "auto_level_uncertain": "Najlepsze przybliżenie. Przed zastosowaniem sprawdź, czy podłoga jest na dole.",
+    "auto_level_photos_disagree": "Niektóre zdjęcia są odwrócone względem pozostałych; obliczone położenia kamer mogą być błędne.",
+    "auto_level_original": "Oryginalna scena. Włącz „Podgląd wyrównania”, aby zobaczyć wypoziomowany wynik.",
+    "auto_level_help": "Kliknij ponownie Poziomuj automatycznie, aby wypróbować inny kierunek. Zastosuj zachowuje wynik. {0}: przywróć oryginał.",
+    "auto_level_no_height": "Brak wyraźnej powierzchni podłogi: wysokość pozostaje bez zmian.",
+    "auto_level_direction": "Kierunek {0} z {1}",
+    "auto_level_failed": "Za mało punktów lub zdjęć, aby znaleźć podłogę.",
+    "auto_level_moved": "Zaznaczenie zostało przesunięte. Uruchom poziomowanie ponownie.",
     "pair_recover_help": "{0}: przywróć poprzednie punkty.",
     "pair_edit_help": "Przeciągnij punkt, aby go przesunąć. {0}: usuń wybraną parę. {1}: cofnij ostatnią zmianę. {2}: wyjdź bez stosowania.",
     "history_unavailable": "Zakończ wyrównywanie modeli przed zmianą historii sceny.",

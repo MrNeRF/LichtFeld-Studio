@@ -4423,6 +4423,11 @@ namespace lfs::vis {
         depth_range_initialized_ = true;
     }
 
+    void InputController::focusViewportKeyboard() {
+        if (input_router_)
+            input_router_->focusViewportKeyboard();
+    }
+
     bool InputController::focusSelection() {
         return handleFocusSelection(activeKeyboardViewport());
     }

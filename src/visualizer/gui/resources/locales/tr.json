@@ -3534,6 +3534,18 @@
     "training_session_not_ready": "Eğitim oturumu devam ettirilmeye hazır değil."
   },
   "align": {
+    "auto_level_label": "Otomatik seviyele",
+    "auto_level": "Otomatik seviyele: zemini düz yüzeylerden ve fotoğraflardan bulur, sonra önizlemesini gösterir.",
+    "auto_level_next": "Zemin yanlış mı? Sıradaki yönü dene.",
+    "auto_level_found": "Zemin bulundu. Kontrol et, sonra uygula.",
+    "auto_level_uncertain": "En iyi tahmin. Uygulamadan önce zeminin altta olduğunu kontrol et.",
+    "auto_level_photos_disagree": "Bazı fotoğraflar diğerlerine göre baş aşağı; kamera çözümü hatalı olabilir.",
+    "auto_level_original": "İlk hali. Seviyelenmiş halini görmek için Hizalamayı önizle seçeneğini aç.",
+    "auto_level_help": "Başka bir yön için Otomatik seviyele düğmesine tekrar bas. Uygula sonucu korur. {0}: ilk hale dön.",
+    "auto_level_no_height": "Belirgin bir zemin yüzeyi yok: yükseklik değişmedi.",
+    "auto_level_direction": "Yön {0} / {1}",
+    "auto_level_failed": "Zemini bulmak için yeterli nokta veya fotoğraf yok.",
+    "auto_level_moved": "Seçim hareket etti. Otomatik seviyelemeyi yeniden çalıştır.",
     "pair_recover_help": "{0}: önceki noktaları geri yükle.",
     "pair_edit_help": "Taşımak için bir işaretçiyi sürükleyin. {0}: seçili çifti sil. {1}: son düzenlemeyi geri al. {2}: uygulamadan çık.",
     "history_unavailable": "Sahne geçmişini değiştirmeden önce model hizalamayı bitirin.",

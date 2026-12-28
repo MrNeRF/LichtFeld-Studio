@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "De trainingssessie is nog niet klaar om te hervatten."
   },
   "align": {
+    "auto_level_label": "Automatisch waterpas",
+    "auto_level": "Automatisch waterpas zetten: vindt de vloer aan de hand van vlakke oppervlakken en de foto’s en toont daarna een voorbeeld.",
+    "auto_level_next": "Verkeerde vloer? Probeer de volgende richting.",
+    "auto_level_found": "Vloer gevonden. Controleer en pas dan toe.",
+    "auto_level_uncertain": "Beste schatting. Controleer of de vloer onder ligt voordat je toepast.",
+    "auto_level_photos_disagree": "Sommige foto’s staan ondersteboven ten opzichte van de andere; de cameraberekening klopt mogelijk niet.",
+    "auto_level_original": "Originele scène. Zet ‘Uitlijning vooraf bekijken’ aan om het waterpas resultaat te zien.",
+    "auto_level_help": "Klik nogmaals op Automatisch waterpas voor een andere richting. Toepassen behoudt het resultaat. {0}: origineel herstellen.",
+    "auto_level_no_height": "Geen duidelijk vloeroppervlak: de hoogte blijft gelijk.",
+    "auto_level_direction": "Richting {0} van {1}",
+    "auto_level_failed": "Te weinig punten of foto’s om de vloer te vinden.",
+    "auto_level_moved": "De selectie is verplaatst. Voer Automatisch waterpas opnieuw uit.",
     "pair_recover_help": "{0}: herstel de vorige punten.",
     "pair_edit_help": "Sleep een punt om het te verplaatsen. {0}: geselecteerd paar verwijderen. {1}: laatste wijziging ongedaan maken. {2}: afsluiten zonder toepassen.",
     "history_unavailable": "Beëindig de modeluitlijning voordat u de scènegeschiedenis wijzigt.",

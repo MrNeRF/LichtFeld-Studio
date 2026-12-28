@@ -304,6 +304,17 @@ TEST(ExifExposureTest, ReadsCaptureTimeAndExposureTogether) {
     EXPECT_TRUE(meta.complete_exposure);
 }
 
+TEST(ExifExposureTest, ReadsPhotoOrientation) {
+    for (const auto endian : {Endian::Little, Endian::Big}) {
+        for (const std::uint32_t value : {0u, 1u, 6u, 8u, 9u}) {
+            const auto file = write_temp("orientation.jpg", wrap_jpeg(build_tiff(endian, {{0x0112, kTypeShort, value, 0, ""}})));
+            const auto orientation = lfs::core::read_photo_exif(file).orientation;
+            EXPECT_EQ(orientation, value >= 1 && value <= 8 ? std::optional<int>(static_cast<int>(value)) : std::nullopt);
+        }
+    }
+    EXPECT_FALSE(lfs::core::read_photo_exif(write_temp("no_orientation.jpg", wrap_jpeg(build_tiff(Endian::Little, kDirectTags)))).orientation);
+}
+
 TEST(ExifExposureTest, MissingMetadataUsesOriginalPhotoFolder) {
     auto tags = kDirectTags;
     tags.push_back({0x9003, 2, 0, 0, "2018:04:12 08:15:16"});

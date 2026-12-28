@@ -3522,6 +3522,18 @@
     "training_session_not_ready": "La sesión de entrenamiento no está lista para reanudarse."
   },
   "align": {
+    "auto_level_label": "Nivelar automáticamente",
+    "auto_level": "Nivelar automáticamente: encuentra el suelo a partir de las superficies planas y las fotos, y muestra una vista previa.",
+    "auto_level_next": "¿Suelo incorrecto? Prueba la siguiente dirección.",
+    "auto_level_found": "Suelo encontrado. Compruébalo y aplica.",
+    "auto_level_uncertain": "Mejor estimación. Comprueba que el suelo esté abajo antes de aplicar.",
+    "auto_level_photos_disagree": "Algunas fotos están al revés respecto a las demás; el cálculo de las cámaras puede ser erróneo.",
+    "auto_level_original": "Escena original. Activa «Vista previa de alineación» para ver el resultado nivelado.",
+    "auto_level_help": "Pulsa Nivelar automáticamente otra vez para probar otra dirección. Aplicar conserva el resultado. {0}: restaurar el original.",
+    "auto_level_no_height": "No hay una superficie de suelo clara: la altura no cambia.",
+    "auto_level_direction": "Dirección {0} de {1}",
+    "auto_level_failed": "No hay suficientes puntos o fotos para encontrar el suelo.",
+    "auto_level_moved": "La selección se ha movido. Vuelve a nivelar automáticamente.",
     "pair_recover_help": "{0}: restaura los puntos anteriores.",
     "pair_edit_help": "Arrastra un punto para moverlo. {0}: elimina la pareja seleccionada. {1}: deshaz el último cambio. {2}: sal sin aplicar.",
     "history_unavailable": "Finaliza la alineación de modelos antes de cambiar el historial de la escena.",
