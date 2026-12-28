@@ -3540,9 +3540,6 @@ namespace lfs::slam::engine {
             return reject(KltCommitStatus::PoseRejected);
 
         frame.pose_cw = opt.pose_cw;
-        frame.pose_valid = true;
-        if (seed.imu_prior_used)
-            frame.motion.tracking_rotation_prior = true;
 
         // If a keyframe should be inserted here, decline the KLT shortcut BEFORE mutating any map
         // or velocity state so the caller runs full PopSIFT and inserts a full SIFT keyframe.
@@ -3556,6 +3553,12 @@ namespace lfs::slam::engine {
 
         // Record non-KF trajectory pose & landmark anchors under a brief map lock.
         uint32_t best_ref = last_kf_id_;
+        struct DetachedLandmark {
+            size_t index;
+            bool keep_anchor;
+        };
+        std::vector<DetachedLandmark> detached;
+        double rmse_px = opt.rmse_px;
         std::vector<double> tracked_depths;
         tracked_depths.reserve(accepted_inliers);
         SE3 resolved_prev_pose = seed.prev_pose_cw.finite() ? seed.prev_pose_cw : prev_frame_.pose_cw;
@@ -3567,7 +3570,8 @@ namespace lfs::slam::engine {
             if (map_.warp_epoch != seed.start_warp_epoch)
                 return reject(KltCommitStatus::WarpChanged);
             committed_ba_epoch = map_.local_ba_epoch;
-            if (committed_ba_epoch != seed.start_ba_epoch) {
+            const bool ba_changed = committed_ba_epoch != seed.start_ba_epoch;
+            if (ba_changed) {
                 const auto rkf = seed.traj_ref_kf_id != 0 ? map_.getKeyframe(seed.traj_ref_kf_id) : nullptr;
                 if (!rkf || !seed.traj_ref_pose_before.finite())
                     return reject(KltCommitStatus::WarpChanged);
@@ -3584,15 +3588,39 @@ namespace lfs::slam::engine {
                 resolved_prev_pose = rebased_prev;
             }
 
+            // Rebasing follows the reference camera, but local BA can also move
+            // landmarks independently. Check the fit against the same map used for voting.
+            double error_sq = 0.0;
             std::unordered_map<uint32_t, uint32_t> votes;
-            for (const uint32_t lm_id : frame.landmark_ids) {
-                if (const auto lm = map_.getLandmark(lm_id); lm && !lm->erased) {
-                    const double d = (frame.pose_cw * lm->position).norm();
-                    if (std::isfinite(d) && d > 1e-3)
-                        tracked_depths.push_back(d);
-                    for (const auto& [kf_id, oidx] : lm->observations)
-                        ++votes[kf_id];
+            for (size_t i = 0; i < frame.landmark_ids.size(); ++i) {
+                const auto lm = map_.getLandmark(frame.landmark_ids[i]);
+                if (!lm) {
+                    detached.push_back({i, true});
+                    continue;
                 }
+                const Eigen::Vector3d p_rig = frame.pose_cw * lm->position;
+                if (ba_changed) {
+                    const auto& obs = frame.observations[i];
+                    Eigen::Vector2d uv;
+                    if (!camera_.projectRig(obs.sensor, p_rig, uv, true)) {
+                        detached.push_back({i, false});
+                        continue;
+                    }
+                    error_sq += (uv - obs.pixel).squaredNorm();
+                }
+                const double d = p_rig.norm();
+                if (std::isfinite(d) && d > 1e-3)
+                    tracked_depths.push_back(d);
+                for (const auto& [kf_id, oidx] : lm->observations)
+                    ++votes[kf_id];
+            }
+            const size_t live_inliers = accepted_inliers - detached.size();
+            if (live_inliers < min_ratio_inliers)
+                return reject(KltCommitStatus::WarpChanged);
+            if (ba_changed) {
+                rmse_px = std::sqrt(error_sq / double(live_inliers));
+                if (!(rmse_px < max_rmse_px))
+                    return reject(KltCommitStatus::WarpChanged);
             }
             uint32_t best_votes = 0;
             const bool same_clip_recency = (last_kf_clip_id_ == frame.clip_id);
@@ -3658,8 +3686,14 @@ namespace lfs::slam::engine {
             const size_t cap = std::min(accepted_inliers, kMaxAnchors);
             std::vector<TrackedPoseAnchor> anchors;
             anchors.reserve(cap);
+            for (const auto& point : detached) {
+                if (!point.keep_anchor)
+                    frame.landmark_ids[point.index] = 0;
+            }
             for (size_t k = 0; k < cap; ++k) {
                 const size_t oi = (k * accepted_inliers) / cap;
+                if (frame.landmark_ids[oi] == 0)
+                    continue;
                 const auto& obs = frame.observations[oi];
                 anchors.push_back({frame.landmark_ids[oi], float(obs.pixel.x()), float(obs.pixel.y()),
                                    obs.sigma_px, obs.sensor});
@@ -3668,6 +3702,13 @@ namespace lfs::slam::engine {
                                    frame.clip_id, frame.mono_camera_index, &meta, std::move(anchors));
         }
 
+        // Missing IDs can still resolve through the trajectory's replacement lookup.
+        // The next seed uses only landmarks that were live and projected successfully.
+        for (const auto& point : detached)
+            frame.landmark_ids[point.index] = 0;
+        frame.pose_valid = true;
+        if (seed.imu_prior_used)
+            frame.motion.tracking_rotation_prior = true;
         if (!tracked_depths.empty())
             prev_median_depth_ = medianOf(std::move(tracked_depths));
         last_tracked_ref_kf_ = best_ref;
@@ -3694,8 +3735,10 @@ namespace lfs::slam::engine {
         processed_frames_.fetch_add(1, std::memory_order_relaxed);
 
         metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
-        for (const auto& obs : frame.observations) {
-            const unsigned s = camera_.isRig() ? unsigned(obs.sensor) : 0u;
+        for (size_t i = 0; i < frame.observations.size(); ++i) {
+            if (frame.landmark_ids[i] == 0)
+                continue;
+            const unsigned s = camera_.isRig() ? unsigned(frame.observations[i].sensor) : 0u;
             if (s < metrics.sensor_inliers.size())
                 ++metrics.sensor_inliers[s];
         }
@@ -3708,8 +3751,8 @@ namespace lfs::slam::engine {
         metrics.status = TrackingStatus::Tracking;
         metrics.pose_valid = true;
         metrics.inserted_keyframe = false;
-        metrics.inliers = accepted_inliers;
-        metrics.rmse_px = opt.rmse_px;
+        metrics.inliers = accepted_inliers - detached.size();
+        metrics.rmse_px = rmse_px;
         metrics.pose_cw = frame.pose_cw;
         metrics.ref_keyframe_id = frame.ref_keyframe_id;
         curr_frame_ = frame;

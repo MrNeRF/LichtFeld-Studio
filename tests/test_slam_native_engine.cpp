@@ -36,6 +36,7 @@
 #include "video.hpp"
 #include <core/nn/models/anycalib.hpp>
 
+#include <algorithm>
 #include <core/camera.hpp>
 #include <core/event_bridge/localization_manager.hpp>
 #include <core/exif.hpp>
@@ -17918,7 +17919,10 @@ TEST(SlamCudaKltSe2, EdgeCasesOddSizeEmptyMismatchAndNullWorkspace) {
     EXPECT_EQ(out[2].valid, 0u);
 }
 
-TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
+class KltGeometryEpochTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(KltGeometryEpochTest, TracksNonKeyframesAndRespectsRejects) {
+    const bool local_ba_changed = GetParam();
     // End-to-end SlamEngine hybrid KLT contract test:
     // 1. Initialize monocular map with two synthetic SIFT frames -> frames_since_kf_ == 0 disables KLT.
     // 2. Process 1 post-KF SIFT frame -> canUseKltNonKeyframe() becomes true.
@@ -18080,6 +18084,72 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
         if (cam.projectRig(0, klt_pose * seed.points[i].position, uv, true, 4.0))
             good.push_back({i, uv});
     }
+    // Local BA can move points between the KLT snapshot and commit without a global warp.
+    // Keep the tracked pixels fixed and move their projections by a known horizontal offset.
+    ASSERT_NE(seed.traj_ref_kf_id, 0u);
+    auto shift_projections = [&](double pixels, double reference_shift = 0.0) {
+        std::lock_guard lock(engine.map().mutex);
+        const auto ref = engine.map().getKeyframe(seed.traj_ref_kf_id);
+        ASSERT_TRUE(ref);
+        const Eigen::Vector3d shift(reference_shift, 0, 0);
+        ref->pose_cw = seed.traj_ref_pose_before;
+        ref->pose_cw.t -= ref->pose_cw.R * shift;
+        for (const auto& point : seed.points) {
+            const auto lm = engine.map().getLandmark(point.landmark_id);
+            ASSERT_TRUE(lm);
+            const double dx = pixels * (klt_pose * point.position).z() / cal.fx;
+            lm->position = point.position + shift + klt_pose.R.transpose() * Eigen::Vector3d(dx, 0, 0);
+        }
+        ++engine.map().local_ba_epoch;
+        engine.map().bumpGeometryVersion();
+    };
+    auto expect_stale = [&] {
+        FrameData stale;
+        stale.frame_id = next_fid;
+        stale.timestamp = ts_klt;
+        TrackingMetrics metrics;
+        SlamEngine::KltCommitStatus status{};
+        ASSERT_FALSE(engine.commitKltFrame(stale, seed, good, metrics, false, &status));
+        EXPECT_EQ(status, SlamEngine::KltCommitStatus::WarpChanged);
+        EXPECT_FALSE(metrics.pose_valid);
+        EXPECT_FALSE(stale.pose_valid);
+        EXPECT_EQ(engine.map().trajectory.size(), traj_before);
+        EXPECT_EQ(engine.currentFrame().frame_id, f_sift.frame_id);
+    };
+    if (local_ba_changed) {
+        ASSERT_NO_FATAL_FAILURE(shift_projections(3.0));
+        ASSERT_NO_FATAL_FAILURE(expect_stale());
+        ASSERT_NO_FATAL_FAILURE(shift_projections(0.0));
+    }
+
+    // Even a perfect fit on the remaining points cannot replace the minimum support.
+    ASSERT_GT(good.size(), 80u);
+    const auto landmarks = engine.map().landmarks;
+    auto retain = [&](size_t count) {
+        std::lock_guard lock(engine.map().mutex);
+        engine.map().landmarks = landmarks;
+        for (size_t i = count; i < good.size(); ++i)
+            engine.map().landmarks.erase(seed.points[good[i].seed_index].landmark_id);
+        engine.map().bumpGeometryVersion();
+    };
+    retain(20);
+    ASSERT_NO_FATAL_FAILURE(expect_stale());
+    retain(good.size());
+
+    const uint32_t invalid_projection_id = seed.points[good.front().seed_index].landmark_id;
+    const uint32_t missing_id = seed.points[good[80].seed_index].landmark_id;
+    if (local_ba_changed) {
+        // Common motion is accounted for by the reference-camera rebase.
+        // The fit has enough support to commit, but fewer than 80 points for the next seed.
+        ASSERT_NO_FATAL_FAILURE(shift_projections(0.25, 0.01));
+        retain(80);
+        // A single landmark moved behind the camera must not discard the valid fit.
+        std::lock_guard lock(engine.map().mutex);
+        const auto lm = engine.map().getLandmark(invalid_projection_id);
+        ASSERT_TRUE(lm);
+        lm->position = klt_pose.inverse() * Eigen::Vector3d(0, 0, -1);
+        engine.map().bumpGeometryVersion();
+    }
     FrameData f_klt;
     f_klt.frame_id = next_fid++;
     f_klt.timestamp = ts_klt;
@@ -18090,8 +18160,22 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
     EXPECT_EQ(m_klt.status, TrackingStatus::Tracking);
     EXPECT_TRUE(m_klt.pose_valid);
     EXPECT_FALSE(m_klt.inserted_keyframe);
-    EXPECT_LT(m_klt.rmse_px, 0.5);
-    EXPECT_EQ(engine.map().trajectory.size(), traj_before + 1u);
+    ASSERT_FALSE(m_klt.sensor_inliers.empty());
+    EXPECT_EQ(m_klt.sensor_inliers[0], m_klt.inliers);
+    ASSERT_EQ(engine.map().trajectory.size(), traj_before + 1u);
+    if (local_ba_changed) {
+        EXPECT_NEAR(m_klt.rmse_px, 0.25, 1e-3);
+        EXPECT_EQ(m_klt.inliers, 79u);
+        EXPECT_FALSE(engine.canUseKltNonKeyframe(0, 0));
+        const auto& anchors = engine.map().trajectory.back().anchors;
+        EXPECT_TRUE(std::ranges::none_of(anchors, [&](const auto& anchor) { return anchor.lm_id == invalid_projection_id; }));
+        EXPECT_TRUE(std::ranges::any_of(anchors, [&](const auto& anchor) { return anchor.lm_id == missing_id; }));
+        retain(good.size());
+        ASSERT_NO_FATAL_FAILURE(shift_projections(0.0));
+    } else {
+        EXPECT_LT(m_klt.rmse_px, 0.5);
+        EXPECT_EQ(m_klt.inliers, good.size());
+    }
     EXPECT_EQ(f_klt.descriptors.size(), f_klt.observations.size() * kRootSiftDim);
 
     // 4. Subsequent SIFT frame tracks seamlessly against KLT-populated prev_frame_.
@@ -18121,6 +18205,9 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
         lfs::core::Tensor::empty({64, 64}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
     EXPECT_FALSE(partial_pyr.valid());
 }
+
+INSTANTIATE_TEST_SUITE_P(KltCommit, KltGeometryEpochTest, ::testing::Bool(),
+                         [](const auto& info) { return info.param ? "LocalBAChanged" : "UnchangedBA"; });
 
 namespace lfs::slam::engine {
     struct SlamEngineTestAccess {

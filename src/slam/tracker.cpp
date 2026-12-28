@@ -2087,7 +2087,8 @@ namespace lfs::slam {
                         p.image_points.reserve(klt_fdata.observations.size());
                         for (size_t i = 0; i < klt_fdata.observations.size(); ++i) {
                             const auto& obs = klt_fdata.observations[i];
-                            p.image_points.push_back({{float(obs.pixel.x()), float(obs.pixel.y())}, true});
+                            p.image_points.push_back({{float(obs.pixel.x()), float(obs.pixel.y())},
+                                                      klt_fdata.landmark_ids[i] != 0});
                         }
                         const auto pub_start = std::chrono::steady_clock::now();
                         p.publishMonoSnapshot(state, false);
