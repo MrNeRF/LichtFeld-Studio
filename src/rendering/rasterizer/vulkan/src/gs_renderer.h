@@ -82,6 +82,8 @@ static_assert(sizeof(VulkanGSOutlineStyle) == 28);
 // buffer is the one-word dummy (raster overlays idle).
 constexpr uint32_t kLodEnabledWriteOverlayFlags = LFS_VK_OVERLAY_WRITE_BIT;
 constexpr uint32_t kLodEnabledDeletedMask = 128u;
+// uniforms.camera_model bit 16 (RAYQUAD_MODE_FLAG in utils.slang): Ray-Quad projection and raster.
+constexpr uint32_t kCameraModelRayQuadFlag = 1u << 16;
 
 PACK_STRUCT(struct VulkanGSRendererUniforms {
     uint32_t image_height;
@@ -321,6 +323,8 @@ struct VulkanGSRendererBase::Builtins {
     _ComputePipeline pipeline_stochastic_reuse = _ComputePipeline(6);
     _ComputePipeline pipeline_stochastic_resolve = _ComputePipeline(6);
     _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut_rayquad = _ComputePipelinePair(24);
+    _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain_rayquad = _ComputePipelinePair(24);
     _ComputePipelinePair pipeline_rasterize_forward_3dgut_rad = _ComputePipelinePair(24);
     _ComputePipelinePair pipeline_rasterize_forward_3dgut_plain_rad = _ComputePipelinePair(24);
     _ComputePipelinePair pipeline_rasterize_forward_light = _ComputePipelinePair(15);

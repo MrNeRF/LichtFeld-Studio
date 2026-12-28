@@ -889,7 +889,8 @@ namespace lfs::python {
                  false);
         add_int_enum(&Proxy::raster_backend, "raster_backend", "Raster Backend", "Gaussian rasterization backend",
                      {{"3DGS", "3dgs", 2},
-                      {"3DGUT", "3dgut", 3}},
+                      {"3DGUT", "3dgut", 3},
+                      {"Ray-Quad", "rayquad", 4}},
                      2);
         add_int_enum(&Proxy::transparency_mode, "transparency_mode", "Transparency", "3DGS transparency mode",
                      {{"Alpha blend", "alpha_blend", 0},

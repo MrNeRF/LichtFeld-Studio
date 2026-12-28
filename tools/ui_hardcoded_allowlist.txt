@@ -33,6 +33,7 @@ Esc
 owner/repo
 3DGS
 3DGUT
+Ray-Quad
 
 # CSS class passed through the widget helper; it is not user-facing copy.
 setting-row__control-col

@@ -16,6 +16,9 @@ namespace lfs::rendering {
     enum class GaussianRasterBackend : int {
         ThreeDgs = 2,
         ThreeDgut = 3,
+        // 3DGUT chain with exact pinhole ray-quadric evaluation, per-pixel hit distance
+        // and exact tile bounds (falls back to 3DGUT on other camera models).
+        RayQuad = 4,
     };
 
     enum class GaussianTransparencyMode : int {
@@ -51,13 +54,19 @@ namespace lfs::rendering {
         Grayscale = 1,
     };
 
+    // Ray-Quad runs on the 3DGUT pipelines, so it counts as a GUT backend.
     inline bool isGutBackend(const GaussianRasterBackend backend) {
-        return backend == GaussianRasterBackend::ThreeDgut;
+        return backend == GaussianRasterBackend::ThreeDgut || backend == GaussianRasterBackend::RayQuad;
+    }
+
+    inline bool isRayQuadBackend(const GaussianRasterBackend backend) {
+        return backend == GaussianRasterBackend::RayQuad;
     }
 
     inline bool isVkSplatBackend(const GaussianRasterBackend backend) {
         return backend == GaussianRasterBackend::ThreeDgs ||
-               backend == GaussianRasterBackend::ThreeDgut;
+               backend == GaussianRasterBackend::ThreeDgut ||
+               backend == GaussianRasterBackend::RayQuad;
     }
 
     inline GaussianRasterBackend normalizeViewerRasterBackend(const GaussianRasterBackend backend,
@@ -65,6 +74,7 @@ namespace lfs::rendering {
         switch (backend) {
         case GaussianRasterBackend::ThreeDgs:
         case GaussianRasterBackend::ThreeDgut:
+        case GaussianRasterBackend::RayQuad:
             return backend;
         }
         return gut ? GaussianRasterBackend::ThreeDgut : GaussianRasterBackend::ThreeDgs;
@@ -76,16 +86,21 @@ namespace lfs::rendering {
 
     inline constexpr std::string_view THREE_DGS_BACKEND_ID = "3dgs";
     inline constexpr std::string_view THREE_DGUT_BACKEND_ID = "3dgut";
+    inline constexpr std::string_view RAY_QUAD_BACKEND_ID = "rayquad";
 
     inline bool isGaussianRasterBackendId(const std::string_view id) {
-        return id == THREE_DGS_BACKEND_ID || id == THREE_DGUT_BACKEND_ID;
+        return id == THREE_DGS_BACKEND_ID || id == THREE_DGUT_BACKEND_ID || id == RAY_QUAD_BACKEND_ID;
     }
 
     inline std::string_view gaussianRasterBackendId(const GaussianRasterBackend backend) {
+        if (isRayQuadBackend(backend))
+            return RAY_QUAD_BACKEND_ID;
         return isGutBackend(backend) ? THREE_DGUT_BACKEND_ID : THREE_DGS_BACKEND_ID;
     }
 
     inline GaussianRasterBackend gaussianRasterBackendFromId(const std::string_view id) {
+        if (id == RAY_QUAD_BACKEND_ID)
+            return GaussianRasterBackend::RayQuad;
         return id == THREE_DGUT_BACKEND_ID ? GaussianRasterBackend::ThreeDgut
                                            : GaussianRasterBackend::ThreeDgs;
     }

@@ -153,7 +153,7 @@ SELECT_PROPS = [
     "grid_plane", "sh_degree", "raster_backend", "camera_metrics_mode", "mesh_shadow_resolution", "color_tonemapping",
     "transparency_mode",
 ]
-RASTER_BACKENDS = {"3dgs", "3dgut"}
+RASTER_BACKENDS = {"3dgs", "3dgut", "rayquad"}
 
 ENVIRONMENT_PRESET_PATHS = (
     "environments/kloofendal_48d_partly_cloudy_puresky_1k.hdr",

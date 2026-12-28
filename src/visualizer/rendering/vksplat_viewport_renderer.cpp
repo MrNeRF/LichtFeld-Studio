@@ -91,6 +91,7 @@ namespace lfs::vis {
         constexpr std::uint32_t kVkSplatCameraModelEquirectangular = 3u;
         constexpr std::uint32_t kVkSplatProjectionModeShift = 8u;
         constexpr std::uint32_t kVkSplatProjectionModeGut = 1u;
+        constexpr std::uint32_t kVkSplatRayQuadFlag = kCameraModelRayQuadFlag;
         constexpr std::uint32_t kRingPickNoHit = std::numeric_limits<std::uint32_t>::max();
         constexpr std::uint32_t kRingPickPhaseNone = 0u;
         constexpr std::uint32_t kRingPickPhaseFindMin = 1u;
@@ -663,9 +664,13 @@ namespace lfs::vis {
         [[nodiscard]] std::uint32_t packedVksplatCameraModel(
             const lfs::rendering::FrameView& frame_view,
             const bool equirectangular,
-            const bool gut) {
-            return vksplatBaseCameraModel(frame_view, equirectangular) |
-                   (gut ? (kVkSplatProjectionModeGut << kVkSplatProjectionModeShift) : 0u);
+            const bool gut,
+            const bool ray_quad = false) {
+            const std::uint32_t base = vksplatBaseCameraModel(frame_view, equirectangular);
+            // Ray-Quad evaluates exact pinhole rays; other camera models keep the 3DGUT path.
+            const bool rq = gut && ray_quad && base == kVkSplatCameraModelPinhole;
+            return base | (gut ? (kVkSplatProjectionModeGut << kVkSplatProjectionModeShift) : 0u) |
+                   (rq ? kVkSplatRayQuadFlag : 0u);
         }
 
         [[nodiscard]] std::uint32_t shLayoutSlotsForDegree(const int layout_sh_degree) {
@@ -810,6 +815,10 @@ namespace lfs::vis {
                 {"rasterize_forward_plain", lfs::core::path_to_utf8((root / "generated/rasterize_forward_plain.spv"))},
                 {"rasterize_forward_3dgut_plain",
                  lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_plain.spv"))},
+                {"rasterize_forward_3dgut_rayquad",
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_rayquad.spv"))},
+                {"rasterize_forward_3dgut_plain_rayquad",
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_plain_rayquad.spv"))},
                 {"rasterize_forward_3dgut_rad",
                  lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_rad.spv"))},
                 {"rasterize_forward_3dgut_plain_rad",
@@ -1887,7 +1896,8 @@ namespace lfs::vis {
             const bool equirectangular,
             const bool gut,
             const bool mip_filter,
-            const float eye_setback = 0.0f) {
+            const float eye_setback = 0.0f,
+            const bool ray_quad = false) {
             uniforms = {};
             uniforms.image_width = static_cast<std::uint32_t>(frame_view.size.x);
             uniforms.image_height = static_cast<std::uint32_t>(frame_view.size.y);
@@ -1903,7 +1913,7 @@ namespace lfs::vis {
                 std::min<std::size_t>(model_num_splats, std::numeric_limits<std::uint32_t>::max()));
             uniforms.active_sh = static_cast<std::uint32_t>(active_sh_degree);
             uniforms.shN_layout_slots = shN_layout_slots;
-            uniforms.camera_model = packedVksplatCameraModel(frame_view, equirectangular, gut);
+            uniforms.camera_model = packedVksplatCameraModel(frame_view, equirectangular, gut, ray_quad);
             uniforms.mip_filter = mip_filter ? 1u : 0u;
             uniforms.rasterization_scale =
                 std::isfinite(frame_view.rasterization_scale) && frame_view.rasterization_scale > 0.0f
@@ -9373,7 +9383,10 @@ namespace lfs::vis {
                                           request.equirectangular
                                               ? 0.0f
                                               : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
-                                                                       false));
+                                                                       false),
+                                          // Reveal and custom effects run on the 3DGUT kernels.
+                                          lfs::rendering::isRayQuadBackend(request.raster_backend) &&
+                                              !request.reveal.has_value() && !request.custom_effect.has_value());
             uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
             uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
             uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
@@ -10112,7 +10125,10 @@ namespace lfs::vis {
                                           request.equirectangular
                                               ? 0.0f
                                               : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
-                                                                       force_input_upload));
+                                                                       force_input_upload),
+                                          // Reveal and custom effects run on the 3DGUT kernels.
+                                          lfs::rendering::isRayQuadBackend(request.raster_backend) &&
+                                              !request.reveal.has_value() && !request.custom_effect.has_value());
             uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
             uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
             uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;

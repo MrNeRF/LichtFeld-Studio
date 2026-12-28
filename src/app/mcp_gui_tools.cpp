@@ -1288,10 +1288,10 @@ namespace lfs::app {
                     return {};
                 const auto& value = args["raster_backend"];
                 if (!value.is_string())
-                    return std::unexpected("Field 'raster_backend' must be '3dgs' or '3dgut'");
+                    return std::unexpected("Field 'raster_backend' must be '3dgs', '3dgut' or 'rayquad'");
                 const std::string backend_id = value.get<std::string>();
                 if (!lfs::rendering::isGaussianRasterBackendId(backend_id))
-                    return std::unexpected("Field 'raster_backend' must be '3dgs' or '3dgut'");
+                    return std::unexpected("Field 'raster_backend' must be '3dgs', '3dgut' or 'rayquad'");
                 const auto backend = lfs::rendering::gaussianRasterBackendFromId(backend_id);
                 settings.raster_backend = static_cast<int>(backend);
                 settings.gut = lfs::rendering::isGutBackend(backend);
@@ -3973,7 +3973,7 @@ namespace lfs::app {
                         {"environment_map_path", json{{"type", "string"}}},
                         {"environment_exposure", json{{"type", "number"}}},
                         {"environment_rotation_degrees", json{{"type", "number"}}},
-                        {"raster_backend", json{{"type", "string"}, {"enum", json::array({"3dgs", "3dgut"})}}},
+                        {"raster_backend", json{{"type", "string"}, {"enum", json::array({"3dgs", "3dgut", "rayquad"})}}},
                         {"transparency_mode", json{{"type", "string"}, {"enum", json::array({"alpha_blend", "stochastic", "steady_splats"})}}},
                         {"stochastic_max_frames", json{{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
                         {"antialiasing", json{{"type", "boolean"}}},
