@@ -26,7 +26,8 @@ class ShaderHeaderTargetTests(unittest.TestCase):
         self.build = self.root / "b"
         self.outputs = [self.build / "generated/first.spv.h",
                         self.build / "generated/second.spv.h"]
-        self.calls = self.root / "calls.txt"
+        self.call_logs = self.root / "calls"
+        self.call_logs.mkdir()
         # An imported Python wrapper stands in for lfs_shader_compiler. No C++,
         # CUDA, or GLSL compiler is configured or invoked by this fixture.
         script = self.root / "fake_shader.py"
@@ -40,7 +41,8 @@ class ShaderHeaderTargetTests(unittest.TestCase):
             "    raise SystemExit(42)\n"
             "output = Path(a.output)\noutput.parent.mkdir(parents=True, exist_ok=True)\n"
             "output.write_text(a.symbol + '\\n', encoding='utf-8')\n"
-            f"with Path({str(self.calls)!r}).open('a', encoding='utf-8') as calls:\n"
+            # Parallel Ninja jobs must not append to the same log on Windows.
+            f"with (Path({str(self.call_logs)!r}) / output.name).open('a', encoding='utf-8') as calls:\n"
             "    calls.write(a.symbol + '\\n')\n",
             encoding="utf-8",
         )
@@ -88,21 +90,28 @@ class ShaderHeaderTargetTests(unittest.TestCase):
     def generate(self):
         return self.command("--build", str(self.build), "--target", "lfs_shader_headers")
 
+    def recorded_calls(self):
+        return [
+            name
+            for log in self.call_logs.iterdir()
+            for name in log.read_text(encoding="utf-8").splitlines()
+        ]
+
     def test_header_target_generates_missing_outputs_without_building_consumer(self):
         self.assertFalse(any(path.exists() for path in self.outputs))
         result = self.generate()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual(["First", "Second"], sorted(self.calls.read_text().splitlines()))
+        self.assertEqual(["First", "Second"], sorted(self.recorded_calls()))
         self.assertTrue(all(path.is_file() for path in self.outputs))
         self.assertFalse((self.build / "consumer-ran").exists())
         # No-op builds reuse outputs; deleting one header regenerates only it.
         result = self.generate()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual(2, len(self.calls.read_text().splitlines()))
+        self.assertEqual(2, len(self.recorded_calls()))
         self.outputs[0].unlink()
         result = self.generate()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual(["First", "First", "Second"], sorted(self.calls.read_text().splitlines()))
+        self.assertEqual(["First", "First", "Second"], sorted(self.recorded_calls()))
         self.assertFalse((self.build / "consumer-ran").exists())
 
     def test_failed_generation_fails_the_prerequisite_target(self):
@@ -119,7 +128,8 @@ class ShaderHeaderTargetTests(unittest.TestCase):
         shader = source / "slang/test.slang"
         shader.parent.mkdir()
         shader.write_text("fixture", encoding="utf-8")
-        self.calls.write_text("", encoding="utf-8")
+        self.call_logs = source / "calls"
+        self.call_logs.mkdir()
         (self.root / "fake_shader.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             "if '-o' in sys.argv:\n"
@@ -128,7 +138,7 @@ class ShaderHeaderTargetTests(unittest.TestCase):
             "else:\n"
             "    output = Path(sys.argv[1])\n"
             "    assert output.read_text(encoding='utf-8') == 'compiled'\n"
-            f"    with Path({str(self.calls)!r}).open('a', encoding='utf-8') as calls:\n"
+            f"    with (Path({str(self.call_logs)!r}) / output.name).open('a', encoding='utf-8') as calls:\n"
             "        calls.write(output.name + '\\n')\n"
             f"    if {bool(rejected_suffix)!r} and output.name.endswith({rejected_suffix!r}):\n"
             "        raise SystemExit(42)\n",
@@ -189,7 +199,7 @@ class ShaderHeaderTargetTests(unittest.TestCase):
                 result = self.command("--build", str(build), "--target", "shaders", "--parallel", "1")
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assertEqual(expected, {path.name for path in (build / "generated").glob("*.spv")})
-                calls = self.calls.read_text().splitlines()
+                calls = self.recorded_calls()
                 self.assertEqual(sorted(expected) if enabled else [], sorted(calls))
 
     def test_vulkan_reveal_validation_failure_fails_shader_target(self):
@@ -198,7 +208,7 @@ class ShaderHeaderTargetTests(unittest.TestCase):
                 build = self.configure_vulkan_validation(True, suffix)
                 result = self.command("--build", str(build), "--target", "shaders", "--parallel", "1")
                 self.assertNotEqual(0, result.returncode)
-                self.assertTrue(any(name.endswith(suffix) for name in self.calls.read_text().splitlines()))
+                self.assertTrue(any(name.endswith(suffix) for name in self.recorded_calls()))
 
 
 if __name__ == "__main__":
