@@ -669,7 +669,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor PPISP::apply_neutral_overrides(const lfs::core::Tensor& rgb, const PPISPRenderOverrides& ov,
-                                                      const PPISPRegion& region) {
+                                                     const PPISPRegion& region) {
         return apply_overridden(rgb, -1, ov.exposure_offset, identity_color_, ov, region);
     }
 

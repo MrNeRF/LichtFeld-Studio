@@ -448,7 +448,9 @@ TEST(MrnfAutomaticScheduleTest, TrainableMrnfGeometryQualifiesWithOrWithoutLidar
 
 TEST(MrnfAutomaticScheduleTest, LidarUsesFastStepsAndRestoresEveryLinearSetting) {
     for (const auto [views, steps] : std::initializer_list<std::pair<size_t, size_t>>{
-             {300, 16'000}, {600, 24'300}, {3'000, 63'700}}) {
+             {300, 16'000},
+             {600, 24'300},
+             {3'000, 63'700}}) {
         SCOPED_TRACE(views);
         auto params = OptimizationParameters::lidar_defaults();
         params.apply_automatic_schedule(views);
@@ -554,7 +556,8 @@ TEST(MrnfAutomaticScheduleTest, FastLidarStartsAtHalfAndFullCapacityWithoutBoost
 
 TEST(MrnfAutomaticScheduleTest, LidarCliFollowsTheScheduleUnlessTheUserSetsSteps) {
     for (const auto& flags : std::vector<std::vector<std::string>>{
-             {"--profile", "lidar"}, {"--profile", "lidar", "--schedule", "fast"}}) {
+             {"--profile", "lidar"},
+             {"--profile", "lidar", "--schedule", "fast"}}) {
         const auto parsed = parse_cli(flags);
         ASSERT_TRUE(parsed);
         EXPECT_FALSE(steps_are_pinned(*parsed));
@@ -574,7 +577,8 @@ TEST(MrnfAutomaticScheduleTest, LidarCliFollowsTheScheduleUnlessTheUserSetsSteps
     EXPECT_FALSE(scaled.fast_schedule);
     EXPECT_TRUE(scaled.validate().empty()) << scaled.validate();
     for (const auto& flags : std::vector<std::vector<std::string>>{
-             {"--profile", "lidar", "--iter", "15000"}, {"--profile", "lidar", "--steps-scaler", "0.5"}}) {
+             {"--profile", "lidar", "--iter", "15000"},
+             {"--profile", "lidar", "--steps-scaler", "0.5"}}) {
         const auto parsed = parse_cli(flags);
         ASSERT_TRUE(parsed);
         EXPECT_TRUE(steps_are_pinned(*parsed));

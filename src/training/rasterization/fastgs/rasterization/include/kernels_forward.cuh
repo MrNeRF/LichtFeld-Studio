@@ -11,8 +11,8 @@
 #include "instance_sort.cuh"
 #include "kernel_utils.cuh"
 #include "lfs/training/screen_share.cuh"
-#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
+#include "rolling_shutter.cuh"
 #include "utils.h"
 #include <cooperative_groups.h>
 #include <cstdint>

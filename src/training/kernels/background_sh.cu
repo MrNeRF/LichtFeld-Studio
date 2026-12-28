@@ -567,7 +567,7 @@ namespace lfs::training::kernels {
                 for (int c = 0; c < 3; ++c) {
                     const float range = rgb[c] - fminf(1.f, fmaxf(0.08f, rgb[c]));
                     grad[idx * 3u + c] += 2.e-5f * range +
-                        (0.5e-6f + weak * 2.e-6f) * (delta[c] + (delta[c] - mean));
+                                          (0.5e-6f + weak * 2.e-6f) * (delta[c] + (delta[c] - mean));
                 }
             }
             const float eps2 = adam.tv_eps * adam.tv_eps;
@@ -591,8 +591,7 @@ namespace lfs::training::kernels {
             for (int c = 0; c < 3; ++c) {
                 const size_t p = idx * 3u + static_cast<size_t>(c);
                 const float g_tv =
-                    adam.lambda_tv * (1.f + 0.5f * weak) * (wl * (rc[c] - rl[c]) + wr * (rc[c] - rr[c]) +
-                                      wd * (rc[c] - rd[c]) + wu * (rc[c] - ru[c]));
+                    adam.lambda_tv * (1.f + 0.5f * weak) * (wl * (rc[c] - rl[c]) + wr * (rc[c] - rr[c]) + wd * (rc[c] - rd[c]) + wu * (rc[c] - ru[c]));
                 grad[p] += g_tv;
             }
         }

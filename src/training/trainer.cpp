@@ -12950,16 +12950,15 @@ namespace lfs::training {
                                     if (exposure_correction && grid_active_this_iter && ppisp_on) {
                                         corrected_sky = core::Tensor::empty(bg_image.shape(), core::Device::CUDA, half);
                                         bilateral_grid_->apply_after_ppisp(
-                                            bg_image, corrected_sky, make_ppisp_params_view(
-                                                *ppisp_, cam->camera_id(), ppisp_uid, core::getCurrentCUDAStream()),
+                                            bg_image, corrected_sky, make_ppisp_params_view(*ppisp_, cam->camera_id(), ppisp_uid, core::getCurrentCUDAStream()),
                                             cam->photograph_uid(), coordinates, true);
                                     } else {
                                         const auto sky_input = grid_active_this_iter
-                                            ? bilateral_grid_->apply(bg_image, cam->photograph_uid(), coordinates, half, !ppisp_on)
-                                            : bg_image;
+                                                                   ? bilateral_grid_->apply(bg_image, cam->photograph_uid(), coordinates, half, !ppisp_on)
+                                                                   : bg_image;
                                         corrected_sky = ppisp_on
-                                            ? ppisp_->apply(sky_input, cam->camera_id(), ppisp_uid, {}, half, true)
-                                            : sky_input;
+                                                            ? ppisp_->apply(sky_input, cam->camera_id(), ppisp_uid, {}, half, true)
+                                                            : sky_input;
                                     }
                                 }
                                 if (skybox_->accumulate_sfm_sky_evidence(

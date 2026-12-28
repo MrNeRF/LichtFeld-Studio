@@ -22,7 +22,7 @@ namespace lfs::training::kernels {
         float lr_sec_trans = 0.0f;          // scene units per step for bounded per-rig secondary translation slack
         float max_sec_trans = 0.006f;       // 6 mm clamp on |dt2_local|
         float sec_trans_spring = 0.005f;    // elastic L2 decay toward 0 on dt2_local
-        float shared_spring = 0.0f;       // decoupled L2 decay of both shared calibration residuals
+        float shared_spring = 0.0f;         // decoupled L2 decay of both shared calibration residuals
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float eps = 1e-8f;

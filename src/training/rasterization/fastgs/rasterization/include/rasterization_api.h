@@ -6,8 +6,8 @@
 
 #include "fused_adam_types.h"
 #include "lfs/training/fastgs_phase_memory.hpp"
-#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
+#include "rolling_shutter.cuh"
 #include <cstddef> // Added for size_t
 #include <cstdint>
 #include <functional>

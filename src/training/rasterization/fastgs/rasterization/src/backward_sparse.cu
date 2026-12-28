@@ -269,7 +269,7 @@ namespace fast_lfs::rasterization::detail {
                                           const NativeLensArg&... native_lens) {
                 auto launch = [&]<bool REPORT_LOSS, bool CAMERA_GRAD>() {
                     kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, REPORT_LOSS,
-                                                                         HAS_DEPTH_PLANE, CAMERA_GRAD, NativeLensArg...>
+                                                                          HAS_DEPTH_PLANE, CAMERA_GRAD, NativeLensArg...>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.scales_raw, args.rotations_raw, args.w2c, args.cam_position,
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,

@@ -249,7 +249,8 @@ TEST(CameraPoseGradientTest, SparseMatrixAndCenterMatchDenseAndIndependentFinite
             auto extra = pose.bind();
             extra.value_only_geometry_grad = isolated;
             auto f = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, geometry, geometry,
-                                            1.f, false, nullptr, geometry).value();
+                                            1.f, false, nullptr, geometry)
+                         .value();
             fast_rasterize_backward(f.second, rgb, model, opt, {}, {}, DensificationType::None, 1, extra,
                                     geometry ? Tensor::ones({kHeight, kWidth}, Device::CUDA) : Tensor{},
                                     geometry ? rgb : Tensor{});
@@ -392,7 +393,8 @@ TEST(CameraPoseGradientTest, HeldMeanAndLazyGeometrySurviveSparseDenseFlush) {
             auto& buffer = opt.geom_last_step_mutable();
             std::vector<std::uint16_t> values(model.size());
             EXPECT_EQ(cudaMemcpy(values.data(), buffer.ptr<uint8_t>(), values.size() * sizeof(std::uint16_t),
-                                 cudaMemcpyDeviceToHost), cudaSuccess);
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
             return values;
         };
         const auto snapshot = [&] {

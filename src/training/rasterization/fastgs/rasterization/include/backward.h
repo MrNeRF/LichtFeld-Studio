@@ -6,8 +6,8 @@
 
 #include "fused_adam_types.h"
 #include "helper_math.h"
-#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
+#include "rolling_shutter.cuh"
 #include <cuda_runtime.h>
 #include <functional>
 
