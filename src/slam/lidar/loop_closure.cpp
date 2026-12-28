@@ -511,15 +511,15 @@ namespace lfs::slam::lidar {
             std::vector<Peak> top_coarse;
             top_coarse.reserve(5);
             for (const auto& p : coarse_all) {
-                bool near = false;
+                bool duplicate_peak = false;
                 for (const auto& kept : top_coarse) {
                     const float d2 = (p.dx - kept.dx) * (p.dx - kept.dx) + (p.dy - kept.dy) * (p.dy - kept.dy);
                     if (d2 < 2.4f * 2.4f && std::abs(p.yaw - kept.yaw) < 3.0f * kYawStep) {
-                        near = true;
+                        duplicate_peak = true;
                         break;
                     }
                 }
-                if (!near) {
+                if (!duplicate_peak) {
                     top_coarse.push_back(p);
                     if (top_coarse.size() >= 5)
                         break;
@@ -576,15 +576,15 @@ namespace lfs::slam::lidar {
             // Deduplicate refined peaks and compute distinct second-best ratio.
             std::vector<Peak> unique_ref;
             for (const auto& p : refined) {
-                bool near = false;
+                bool duplicate_peak = false;
                 for (const auto& kept : unique_ref) {
                     const float d2 = (p.dx - kept.dx) * (p.dx - kept.dx) + (p.dy - kept.dy) * (p.dy - kept.dy);
                     if (d2 < 2.4f * 2.4f && std::abs(p.yaw - kept.yaw) < 3.0f * kYawStep) {
-                        near = true;
+                        duplicate_peak = true;
                         break;
                     }
                 }
-                if (!near)
+                if (!duplicate_peak)
                     unique_ref.push_back(p);
             }
             if (unique_ref.empty())
