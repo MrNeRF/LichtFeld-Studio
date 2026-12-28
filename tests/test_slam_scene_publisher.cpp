@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
@@ -1902,6 +1903,33 @@ TEST(SlamScenePublisherTest, ParallelFollowedStateGhostCameraPoseEaseResetAndTro
     auto ov3 = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_FALSE(ov3.tracking_lost);
     EXPECT_FALSE(ov3.live_camera_ghost);
+}
+
+TEST(CameraFrustumStyleTest, StylesOutliveTheSweepsOfExpiredCameras) {
+    const auto make_camera = [](const int uid) {
+        return std::make_shared<lfs::core::Camera>(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU), lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            500.0f, 500.0f, 320.0f, 240.0f, lfs::core::Tensor::empty({0}, lfs::core::Device::CPU),
+            lfs::core::Tensor::empty({0}, lfs::core::Device::CPU), lfs::core::CameraModelType::PINHOLE,
+            "camera.jpg", std::filesystem::path{}, std::filesystem::path{}, 640, 480, uid);
+    };
+    // Enough cameras to sweep the style table several times; every other one is already gone by then.
+    constexpr int kCameras = 600;
+    std::vector<std::shared_ptr<lfs::core::Camera>> live;
+    for (int i = 0; i < kCameras; ++i) {
+        auto camera = make_camera(i);
+        lfs::vis::setCameraFrustumStyle(camera, {.scale = 1.0f + static_cast<float>(i)});
+        if (i % 2 == 0)
+            live.push_back(std::move(camera));
+    }
+    for (size_t i = 0; i < live.size(); ++i)
+        EXPECT_FLOAT_EQ(lfs::vis::cameraFrustumStyle(*live[i]).scale, 1.0f + static_cast<float>(2 * i));
+
+    // An entry whose camera has expired is ignored until a sweep drops it.
+    const auto camera = make_camera(0);
+    lfs::vis::setCameraFrustumStyle(
+        std::shared_ptr<lfs::core::Camera>(camera.get(), [](lfs::core::Camera*) {}), {.scale = 5.0f});
+    EXPECT_FLOAT_EQ(lfs::vis::cameraFrustumStyle(*camera).scale, lfs::vis::CameraFrustumStyle{}.scale);
 }
 
 TEST(SlamScenePublisherTest, TimelineHoverAndLegendBucketHoverUpdateOverlayAndFrustumStyles) {

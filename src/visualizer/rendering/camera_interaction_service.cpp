@@ -7,6 +7,7 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
 #include "scene/scene_manager.hpp"
+#include <algorithm>
 #include <map>
 #include <unordered_map>
 
@@ -23,8 +24,14 @@ namespace lfs::vis {
     } // namespace
 
     void setCameraFrustumStyle(const std::shared_ptr<const core::Camera>& camera, CameraFrustumStyle style) {
+        constexpr std::size_t MIN_PURGE_SIZE = 64;
+        static std::size_t purge_size = MIN_PURGE_SIZE;
         auto& styles = cameraStyles();
-        std::erase_if(styles, [](const auto& entry) { return entry.second.camera.expired(); });
+        // Sweep only after the table doubles, so styling N cameras stays linear in N.
+        if (styles.size() >= purge_size) {
+            std::erase_if(styles, [](const auto& entry) { return entry.second.camera.expired(); });
+            purge_size = std::max(MIN_PURGE_SIZE, styles.size() * 2);
+        }
         styles[camera.get()] = {camera, style};
     }
 
