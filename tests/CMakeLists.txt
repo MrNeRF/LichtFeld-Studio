@@ -1268,6 +1268,7 @@ set(TEST_FILES
     test_mask_rgb_cache.cpp
     test_mask_cache_endpoints.cpp
     test_mask_color_consistency.cpp
+    test_camera_construction.cpp
     test_camera_mask_dataset.cpp
     test_camera_mask_threshold.cpp
     test_camera_thumbnail_policy.cpp
