@@ -702,7 +702,7 @@ namespace lfs::core {
                 fields.at("exposure_correction_grid_start_iter").get_to(p.exposure_correction_grid_start_iter);
                 fields.at("ppisp_warmup_steps").get_to(p.ppisp_warmup_steps);
             } else if (p.fast_schedule) {
-                const auto defaults = OptimizationParameters::defaults_for_strategy(p.strategy);
+                const auto defaults = p.defaults_for_profile();
                 p.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
                 p.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
             }
@@ -822,8 +822,7 @@ namespace lfs::core {
         }
 
         bool OptimizationParameters::supports_automatic_schedule() const {
-            return is_mrnf_strategy(strategy) && !gut && !use_lidar_priors && !colors_only &&
-                   canonical_training_profile_name(training_profile) != kTrainingProfileLidar;
+            return is_mrnf_strategy(strategy) && !gut && !colors_only;
         }
 
         void OptimizationParameters::apply_automatic_schedule(
@@ -833,7 +832,7 @@ namespace lfs::core {
             const auto given = [overrides](const std::string_view key) {
                 return overrides && overrides->has_optimization_key(key);
             };
-            const auto defaults = mrnf_defaults();
+            const auto defaults = defaults_for_profile();
             for (const auto& field : step_counts) {
                 if (!given(field.name))
                     this->*field.member = defaults.*field.member;
@@ -868,7 +867,7 @@ namespace lfs::core {
             fast_schedule = false;
             if (!is_mrnf_strategy(strategy))
                 return;
-            const auto defaults = mrnf_defaults();
+            const auto defaults = defaults_for_profile();
             for (const auto& field : step_counts)
                 this->*field.member = defaults.*field.member;
             for (const auto& field : step_lists)
@@ -1816,6 +1815,12 @@ namespace lfs::core {
             return p;
         }
 
+        OptimizationParameters OptimizationParameters::defaults_for_profile() const {
+            return canonical_training_profile_name(training_profile) == kTrainingProfileLidar
+                       ? lidar_defaults(strategy)
+                       : defaults_for_strategy(strategy);
+        }
+
         void OptimizationParameters::apply_training_profile(const std::string_view profile) {
             const auto canonical = canonical_training_profile_name(profile);
             const auto base = defaults_for_strategy(strategy);
@@ -1832,6 +1837,11 @@ namespace lfs::core {
                     return std::numeric_limits<size_t>::max();
                 return std::max(static_cast<size_t>(std::llround(product)), minimum);
             };
+            // Fast already owns these steps, including edits. Its image factor is not a linear step multiplier.
+            if (!fast_schedule) {
+                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
+                start_refine = scale_step(canonical == kTrainingProfileLidar ? 0 : base.start_refine, 0);
+            }
             if (canonical == kTrainingProfileLidar) {
                 training_profile = std::string(kTrainingProfileLidar);
                 gut = false;
@@ -1858,10 +1868,8 @@ namespace lfs::core {
                 depth_coherence_reg = 0.06f;
                 lidar_solid_field = true;
                 lidar_solid_opacity = 0.35f;
-                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
                 grow_fraction = is_mrnf ? -1.0f : base.grow_fraction;
                 thin_structure_weight = base.thin_structure_weight;
-                start_refine = scale_step(0, 0);
                 use_lidar_priors = true;
                 use_depth_loss = true;
                 depth_loss_mode = "metric";
@@ -1906,10 +1914,8 @@ namespace lfs::core {
                 depth_coherence_reg = base.depth_coherence_reg;
                 lidar_solid_field = base.lidar_solid_field;
                 lidar_solid_opacity = base.lidar_solid_opacity;
-                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
                 grow_fraction = base.grow_fraction;
                 thin_structure_weight = base.thin_structure_weight;
-                start_refine = scale_step(base.start_refine, 0);
                 use_lidar_priors = base.use_lidar_priors;
                 use_depth_loss = base.use_depth_loss;
                 depth_loss_mode = base.depth_loss_mode;

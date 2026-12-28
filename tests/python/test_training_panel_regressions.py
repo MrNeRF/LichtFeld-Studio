@@ -3618,6 +3618,34 @@ def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
     assert row.count("<option ") == 2
 
 
+@pytest.mark.parametrize("locked", [True, False])
+def test_lidar_schedule_stays_visible_across_profile_changes(training_panel_module, monkeypatch, locked):
+    module = training_panel_module
+    params = _ScheduleParams()
+    params.training_profile = "sfm"
+    params.auto_schedule_locked = locked
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+    model = _ModelStub()
+    panel._bind_visibility(model, lambda: params, lambda: None)
+    panel._bind_select_props(model, lambda: params, lambda: None)
+    get_schedule, set_schedule = model.bindings["training_schedule"]
+    set_profile = model.bindings["training_profile"][1]
+    set_profile("lidar")
+    assert params.training_profile == "lidar"
+    assert model.bindings["show_training_schedule"][0]()
+    assert get_schedule() == "fast"
+    set_schedule("linear")
+    set_profile("sfm")
+    assert get_schedule() == "linear"
+    set_profile("lidar")
+    assert get_schedule() == "linear"
+    assert panel._apply_reset("training_schedule", "fast")
+    assert params.applied == ["linear", "fast"]
+    assert params.auto_schedule_locked is locked
+
+
 def test_training_schedule_row_shows_only_where_both_schedules_apply(training_panel_module):
     module = training_panel_module
     params = _ScheduleParams()

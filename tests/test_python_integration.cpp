@@ -1590,6 +1590,37 @@ TEST_F(PythonIntegrationTest, SetScaledIterationsRecoversExactScheduleAfterSmall
         }
     } scoped(&param_manager, &trainer_manager, &viewer);
 
+    const auto toggled = runPythonTensorSnippet(R"PY(
+import lichtfeld as lf
+p = lf.optimization_params()
+assert p.training_profile == "lidar" and p.supports_training_schedule
+p.training_schedule = "linear"
+p.set("sh_degree_interval", 17)
+p.apply_training_profile("sfm")
+assert not p.use_lidar_priors and not p.lidar_solid_field
+assert p.training_schedule == "linear" and p.iterations == 165000
+assert p.get("sh_degree_interval") == 17
+p.training_profile = "lidar"
+assert p.get("sh_degree_interval") == 17
+p.lidar_depth_weight = 0.002
+p.reset("training_schedule")
+assert p.training_schedule == "fast" and p.iterations == p.builtin_default("iterations")
+assert p.get("start_refine") == 0 and p.use_lidar_priors and p.lidar_solid_field
+assert abs(p.lidar_depth_weight - 0.002) < 1e-7
+p.reset("sh_degree_interval")
+assert p.get("sh_degree_interval") == 1
+p.training_profile = "sfm"
+assert p.training_schedule == "fast" and p.get("sh_degree_interval") == 1
+p.training_profile = "lidar"
+assert p.training_schedule == "fast" and p.get("sh_degree_interval") == 1
+assert abs(p.builtin_default("lidar_depth_weight") - 0.0004) < 1e-7
+result_shape = (1,)
+result_values = [float(p.iterations)]
+)PY");
+    ASSERT_EQ(toggled.values.size(), 1u);
+    EXPECT_FLOAT_EQ(toggled.values[0], 44'500.0F);
+    param_manager.resetToDefaults();
+
     const auto result = runPythonTensorSnippet(R"PY(
 import lichtfeld as lf
 p = lf.optimization_params()

@@ -1285,18 +1285,57 @@ namespace {
         EXPECT_EQ(manager.copyActiveParams().iterations, 16'000u);
     }
 
+    TEST(ParameterManagerTest, LidarAndSfmShareTheSelectedScheduleAndCarryStepEdits) {
+        using lfs::core::param::OptimizationParameters;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.autoScaleSteps(600);
+        const auto sfm = manager.copyActiveParams();
+        const auto profile = [&](const std::string_view name) {
+            manager.modifyActiveParams([&](auto& p) { p.apply_training_profile(name); });
+            manager.autoScaleSteps(600);
+        };
+        profile("lidar");
+        auto lidar = OptimizationParameters::lidar_defaults();
+        lidar.apply_automatic_schedule(600);
+        EXPECT_EQ(manager.copyActiveParams().to_json(), lidar.to_json());
+        profile("sfm");
+        EXPECT_EQ(manager.copyActiveParams().to_json(), sfm.to_json());
+        manager.setTrainingSchedule("linear");
+        const auto linear = manager.copyActiveParams();
+        profile("lidar");
+        lidar.apply_training_schedule("linear");
+        EXPECT_EQ(manager.copyActiveParams().to_json(), lidar.to_json());
+        profile("sfm");
+        EXPECT_EQ(manager.copyActiveParams().to_json(), linear.to_json());
+
+        profile("lidar");
+        manager.modifyActiveParams([](auto& p) {
+            p.lidar_depth_weight = 0.002f;
+            p.lidar_solid_field = false;
+            p.stop_refine = 40'000;
+        });
+        const auto edited = manager.copyActiveParams();
+        manager.setTrainingSchedule("fast");
+        const auto fast = manager.copyActiveParams();
+        EXPECT_EQ(fast.iterations, 24'300u);
+        EXPECT_EQ(fast.stop_refine, 16'200u);
+        EXPECT_FALSE(fast.lidar_solid_field);
+        EXPECT_FLOAT_EQ(fast.lidar_depth_weight, 0.002f);
+        manager.setTrainingSchedule("linear");
+        EXPECT_EQ(manager.copyActiveParams().to_json(), edited.to_json());
+    }
+
     TEST(ParameterManagerTest, TheFastChoiceSurvivesModesThatNeedTheLinearSteps) {
         const auto toggle = [](lfs::vis::ParameterManager& manager, const std::string_view mode, const bool on) {
             manager.modifyActiveParams([&](auto& params) {
                 if (mode == "gut")
                     params.gut = on;
-                else if (mode == "lidar priors")
-                    params.use_lidar_priors = on;
                 else
                     params.colors_only = on;
             });
         };
-        for (const std::string_view mode : {"gut", "lidar priors", "colors only"}) {
+        for (const std::string_view mode : {"gut", "colors only"}) {
             for (const bool fast : {true, false}) {
                 SCOPED_TRACE(std::format("{} {}", mode, fast));
                 lfs::vis::ParameterManager manager;

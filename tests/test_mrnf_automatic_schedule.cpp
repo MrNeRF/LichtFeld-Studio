@@ -427,15 +427,164 @@ TEST(MrnfAutomaticScheduleTest, ApplyingTheScheduleAgainChangesNothing) {
     }
 }
 
-TEST(MrnfAutomaticScheduleTest, OnlyPlainMrnfRunsQualify) {
+TEST(MrnfAutomaticScheduleTest, TrainableMrnfGeometryQualifiesWithOrWithoutLidar) {
     EXPECT_TRUE(OptimizationParameters::mrnf_defaults().supports_automatic_schedule());
     EXPECT_FALSE(OptimizationParameters::mcmc_defaults().supports_automatic_schedule());
     EXPECT_FALSE(OptimizationParameters::igs_plus_defaults().supports_automatic_schedule());
-    for (const auto member : {&OptimizationParameters::gut, &OptimizationParameters::use_lidar_priors,
-                              &OptimizationParameters::colors_only}) {
-        auto params = OptimizationParameters::mrnf_defaults();
-        params.*member = true;
+    auto priors = OptimizationParameters::mrnf_defaults();
+    priors.use_lidar_priors = true;
+    EXPECT_TRUE(priors.supports_automatic_schedule());
+    for (auto params : {OptimizationParameters::mrnf_defaults(), OptimizationParameters::lidar_defaults()}) {
+        EXPECT_TRUE(params.supports_automatic_schedule());
+        params.gut = true;
         EXPECT_FALSE(params.supports_automatic_schedule());
+        params.gut = false;
+        params.colors_only = true;
+        EXPECT_FALSE(params.supports_automatic_schedule());
+    }
+    EXPECT_FALSE(OptimizationParameters::lidar_defaults("mcmc").supports_automatic_schedule());
+    EXPECT_FALSE(OptimizationParameters::lidar_defaults("igs+").supports_automatic_schedule());
+}
+
+TEST(MrnfAutomaticScheduleTest, LidarUsesFastStepsAndRestoresEveryLinearSetting) {
+    for (const auto [views, steps] : std::initializer_list<std::pair<size_t, size_t>>{
+             {300, 16'000}, {600, 24'300}, {3'000, 63'700}}) {
+        SCOPED_TRACE(views);
+        auto params = OptimizationParameters::lidar_defaults();
+        params.apply_automatic_schedule(views);
+        EXPECT_TRUE(params.fast_schedule);
+        EXPECT_EQ(params.training_schedule, "fast");
+        EXPECT_EQ(params.iterations, steps);
+        EXPECT_EQ(params.refine_every, fast_schedule_refine_every(steps));
+        EXPECT_EQ(params.start_refine, 0u);
+        EXPECT_EQ(params.sh_degree_interval, 1u);
+        EXPECT_TRUE(params.use_lidar_priors);
+        EXPECT_TRUE(params.lidar_solid_field);
+        EXPECT_EQ(params.depth_loss_mode, "metric");
+        EXPECT_FLOAT_EQ(params.lidar_depth_weight, 4e-4f);
+        EXPECT_FLOAT_EQ(params.lidar_depth_late_floor, 0.15f);
+        EXPECT_FALSE(params.normal_supervision_active(static_cast<int>(steps / 20) - 1));
+        EXPECT_TRUE(params.normal_supervision_active(static_cast<int>(steps / 20)));
+        EXPECT_FALSE(params.normal_supervision_active(static_cast<int>(steps * 45 / 100)));
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+
+        // Compare every serialized field with the original profile plus just the scheduled steps.
+        auto expected = OptimizationParameters::lidar_defaults();
+        restore_step_schedule(expected, capture_step_schedule(automatic_params(views)));
+        EXPECT_EQ(params.to_json(), expected.to_json());
+        const auto fast = params.to_json();
+        params = OptimizationParameters::from_json(fast);
+        EXPECT_EQ(params.to_json(), fast);
+        params.apply_training_schedule("linear");
+        auto classic = OptimizationParameters::lidar_defaults();
+        classic.training_schedule = "linear";
+        classic.steps_scaler = classic.image_count_scaler = image_count_scaler_for_views(views);
+        classic.apply_step_scaling();
+        EXPECT_EQ(params.to_json(), classic.to_json());
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+        params.apply_training_schedule("fast");
+        EXPECT_EQ(params.to_json(), fast);
+    }
+}
+
+TEST(MrnfAutomaticScheduleTest, FastLidarKeepsNativeRaysAndBoundsDenseSurfelUpdates) {
+    auto lidar = OptimizationParameters::lidar_defaults();
+    lidar.max_cap = 8'000'000;
+    const SchedulePolicy classic(lidar);
+    EXPECT_EQ(classic.lidar_shell_start, 200);
+    EXPECT_EQ(classic.lidar_solid_start, 1'500);
+    EXPECT_EQ(classic.lidar_solid_full, 4'500);
+    EXPECT_EQ(classic.lidar_sky_vote_start, 3'000);
+    EXPECT_EQ(classic.lidar_transient_finalize, (std::array<int, 2>{3'000, 5'500}));
+    EXPECT_EQ(classic.lidar_transient_end, 6'000);
+    EXPECT_EQ(classic.opacity_decay, (OpacityDecayScales{1.0f, 1.0f}));
+    EXPECT_DOUBLE_EQ(classic.refine_rate, 1.0);
+
+    for (const size_t views : {300u, 600u, 3'000u}) {
+        SCOPED_TRACE(views);
+        lidar.apply_automatic_schedule(views);
+        const SchedulePolicy fast(lidar);
+        const auto stage = fast.coarse_stage(1, 2594, 1681);
+        EXPECT_EQ(stage.factor, 1);
+        EXPECT_EQ(stage.width, 2594);
+        EXPECT_EQ(stage.height, 1681);
+        EXPECT_FLOAT_EQ(stage.cap_fraction, 1.0f);
+        EXPECT_EQ(fast.lr_boost, 1.0f);
+        EXPECT_EQ(fast.grow_boost, 1.0f);
+        EXPECT_EQ(fast.early_grow_fraction, 0.0f);
+        const float limit = std::min(1.0f, static_cast<float>(lidar.refine_every) / 163.0f);
+        EXPECT_LE(fast.refine_rate, limit);
+        EXPECT_LE(fast.opacity_decay.haze, limit);
+        EXPECT_LE(fast.opacity_decay.solid, limit);
+        EXPECT_EQ(fast.ppisp_warmup, 100);
+        EXPECT_NEAR(fast.lidar_shell_start, 200 * fast.ramp_scale, 0.51f);
+        EXPECT_NEAR(fast.lidar_solid_start, 1'500 * fast.ramp_scale, 0.51f);
+        EXPECT_NEAR(fast.lidar_solid_full, 4'500 * fast.ramp_scale, 0.51f);
+        EXPECT_FLOAT_EQ(fast.lidar_solid_ramp(fast.lidar_solid_start), 0.0f);
+        EXPECT_FLOAT_EQ(fast.lidar_solid_ramp(fast.lidar_solid_full), 1.0f);
+        EXPECT_LT(fast.lidar_sky_vote_start, fast.sky_prune_start);
+        EXPECT_LT(fast.lidar_solid_start, fast.lidar_transient_finalize.front());
+        EXPECT_LT(fast.lidar_transient_finalize.back(), fast.lidar_transient_end);
+        EXPECT_NEAR(fast.lidar_transient_end, 6'000 * fast.ramp_scale, 0.51f);
+        EXPECT_LT(fast.lidar_transient_end, static_cast<int>(lidar.iterations * 45 / 100));
+    }
+    lidar.ppisp_warmup_steps = 75;
+    EXPECT_EQ(SchedulePolicy(lidar).ppisp_warmup, 75);
+}
+
+TEST(MrnfAutomaticScheduleTest, FastLidarStartsAtHalfAndFullCapacityWithoutBoostingGeometry) {
+    for (const int cap : {32, 16}) {
+        SCOPED_TRACE(cap);
+        auto params = OptimizationParameters::lidar_defaults();
+        params.max_cap = cap;
+        params.apply_automatic_schedule(300);
+        auto splat = make_minimal_splat(16);
+        MRNF strategy(splat);
+        strategy.initialize(params);
+        EXPECT_EQ(strategy.debug_state(1, 16).growth_capacity, cap);
+        EXPECT_FALSE(strategy.is_refining(0));
+        EXPECT_FALSE(strategy.is_refining(124));
+        EXPECT_TRUE(strategy.is_refining(125));
+        const auto& optimizer = strategy.get_optimizer();
+        EXPECT_DOUBLE_EQ(optimizer.get_param_lr(ParamType::Scaling), params.scaling_lr);
+        EXPECT_DOUBLE_EQ(optimizer.get_param_lr(ParamType::Rotation), params.rotation_lr);
+        EXPECT_DOUBLE_EQ(optimizer.get_param_lr(ParamType::Opacity), params.opacity_lr);
+    }
+}
+
+TEST(MrnfAutomaticScheduleTest, LidarCliFollowsTheScheduleUnlessTheUserSetsSteps) {
+    for (const auto& flags : std::vector<std::vector<std::string>>{
+             {"--profile", "lidar"}, {"--profile", "lidar", "--schedule", "fast"}}) {
+        const auto parsed = parse_cli(flags);
+        ASSERT_TRUE(parsed);
+        EXPECT_FALSE(steps_are_pinned(*parsed));
+        const auto opened = opened_in_app(*parsed, 600);
+        EXPECT_TRUE(opened.fast_schedule);
+        EXPECT_TRUE(opened.use_lidar_priors);
+        EXPECT_EQ(opened.iterations, 24'300u);
+        EXPECT_EQ(opened.refine_every, 145u);
+        EXPECT_TRUE(opened.validate().empty()) << opened.validate();
+    }
+    const auto linear = parse_cli({"--profile", "lidar", "--schedule", "linear"});
+    ASSERT_TRUE(linear);
+    EXPECT_FALSE(steps_are_pinned(*linear));
+    const auto scaled = opened_in_app(*linear, 600);
+    EXPECT_EQ(scaled.iterations, 60'000u);
+    EXPECT_EQ(scaled.refine_every, 326u);
+    EXPECT_FALSE(scaled.fast_schedule);
+    EXPECT_TRUE(scaled.validate().empty()) << scaled.validate();
+    for (const auto& flags : std::vector<std::vector<std::string>>{
+             {"--profile", "lidar", "--iter", "15000"}, {"--profile", "lidar", "--steps-scaler", "0.5"}}) {
+        const auto parsed = parse_cli(flags);
+        ASSERT_TRUE(parsed);
+        EXPECT_TRUE(steps_are_pinned(*parsed));
+        const auto opened = opened_in_app(*parsed, 300);
+        EXPECT_EQ(opened.training_schedule, "linear");
+        EXPECT_FALSE(opened.fast_schedule);
+        EXPECT_EQ(opened.iterations, 15'000u);
+        EXPECT_EQ(opened.refine_every, flags[2] == "--iter" ? 163u : 82u);
+        EXPECT_TRUE(opened.lidar_solid_field);
+        EXPECT_TRUE(opened.validate().empty()) << opened.validate();
     }
 }
 

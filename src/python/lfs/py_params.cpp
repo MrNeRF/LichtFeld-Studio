@@ -184,14 +184,11 @@ namespace lfs::python {
     }
 
     std::any resolve_optimization_builtin_default(const PropertyMeta& meta, const OptimizationParameters& active) {
-        auto source = OptimizationParameters::defaults_for_strategy(active.strategy);
+        if (meta.id == "training_profile")
+            return resolve_optimization_default(meta, OptimizationParameters::defaults_for_strategy(active.strategy));
+        auto source = active.defaults_for_profile();
         if (meta.id == "training_schedule")
             return resolve_optimization_default(meta, source);
-        if (meta.id != "training_profile" &&
-            core::param::canonical_training_profile_name(active.training_profile) ==
-                core::param::kTrainingProfileLidar) {
-            source.apply_training_profile(core::param::kTrainingProfileLidar);
-        }
         // Capacity-dependent defaults follow the current capacity, not edited rates.
         if (meta.id != "max_cap")
             source.max_cap = active.max_cap;
@@ -701,6 +698,11 @@ namespace lfs::python {
             modify_params([target = std::string(canonical)](auto& p) {
                 auto candidate = p;
                 candidate.apply_training_profile(target);
+                // The two MRNF profiles share step defaults. Keep any manual Linear edits too.
+                if (is_mrnf_strategy(p.strategy)) {
+                    candidate.start_refine = p.start_refine;
+                    candidate.sh_degree_interval = p.sh_degree_interval;
+                }
                 if (const auto error = candidate.validate(); !error.empty())
                     throw std::invalid_argument(error);
                 if (const auto* tm = get_trainer_manager()) {
@@ -866,11 +868,7 @@ namespace lfs::python {
             }
             auto candidate = source.scaled_to_iterations(target);
             if (selects_schedule && target != p.iterations && source.steps_scaler > 0.0f) {
-                auto baseline = OptimizationParameters::defaults_for_strategy(source.strategy);
-                if (canonical_training_profile_name(source.training_profile) == kTrainingProfileLidar) {
-                    baseline.apply_training_profile(kTrainingProfileLidar);
-                }
-                baseline.fast_schedule = false;
+                const auto baseline = source.defaults_for_profile();
                 const auto previous = baseline.scaled_to_iterations(source.iterations);
                 if (std::abs(source.steps_scaler - previous.steps_scaler) <=
                     1e-4f * previous.steps_scaler + 1e-7f) {
@@ -1119,18 +1117,17 @@ namespace lfs::python {
             return;
         }
         if (prop_id == "training_schedule") {
-            set_active_training_schedule(
-                OptimizationParameters::defaults_for_strategy(params().strategy).training_schedule);
+            set_active_training_schedule(params().defaults_for_profile().training_schedule);
             return;
         }
 
         auto default_source = copy_optimization_default_source();
-        if (core::param::canonical_training_profile_name(params().training_profile) ==
-                core::param::kTrainingProfileLidar &&
-            core::param::canonical_training_profile_name(default_source.training_profile) !=
-                core::param::kTrainingProfileLidar) {
-            default_source.apply_training_profile(core::param::kTrainingProfileLidar);
-        }
+        const auto& active = params();
+        if (canonical_training_profile_name(active.training_profile) !=
+            canonical_training_profile_name(default_source.training_profile))
+            default_source.apply_training_profile(active.training_profile);
+        if (active.fast_schedule && active.use_lidar_priors)
+            default_source.apply_automatic_schedule(views_for_image_count_scaler(active.image_count_scaler));
         std::any default_val = resolve_optimization_default(*meta, default_source);
         if (is_mrnf_strategy(default_source.strategy) &&
             (prop_id == "grow_fraction" || prop_id == "shs_lr")) {
@@ -1840,7 +1837,7 @@ namespace lfs::python {
             .def_prop_rw("training_profile", [](PyOptimizationParams& self) { return self.params().training_profile; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, "Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)")
             .def("apply_training_profile", [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, nb::arg("profile"), "Apply a named training profile ('sfm' or 'lidar')")
             .def_prop_rw("training_schedule", [](PyOptimizationParams& self) { return self.params().training_schedule; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_schedule(v); }, "Training schedule preset: 'fast' (16k steps, sublinear above 300 images) or 'linear' (classic 30k steps, 10k per 100 images)")
-            .def_prop_ro("supports_training_schedule", [](PyOptimizationParams& self) { return self.params().supports_automatic_schedule() && !temporal_training_scene(); }, "Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data")
+            .def_prop_ro("supports_training_schedule", [](PyOptimizationParams& self) { return self.params().supports_automatic_schedule() && !temporal_training_scene(); }, "Fast and Linear are available for static SfM or LiDAR training with MRNF, without GUT or frozen geometry")
             .def_prop_rw("flat_init", [](PyOptimizationParams& self) { return self.params().flat_init; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.flat_init = v; }); }, "Initialize Gaussians as flat surfels aligned to point cloud surface normals")
             .def_prop_rw("flat_init_ratio", [](PyOptimizationParams& self) { return self.params().flat_init_ratio; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_ratio", nb::cast(v)); }, "Initial normal-to-tangent thickness ratio when flat_init is enabled")
             .def_prop_rw("flat_init_tangent_scale", [](PyOptimizationParams& self) { return self.params().flat_init_tangent_scale; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_tangent_scale", nb::cast(v)); }, "Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled")

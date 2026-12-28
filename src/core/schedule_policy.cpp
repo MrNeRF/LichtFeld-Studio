@@ -56,22 +56,6 @@ namespace lfs::core::param {
             refine_rate = std::clamp(kClassicRefinements / refinements, 0.15, 1.50);
             opacity_decay = fast_opacity_decay_scales(static_cast<float>(refine_rate), params.refine_every);
 
-            // Keep small captures on their original schedule even with a short refinement interval.
-            paced_growth = params.max_cap > 0 && training_views >= 980 && training_views > 5 * every &&
-                           !params.use_lidar_priors &&
-                           canonical_training_profile_name(params.training_profile) == kTrainingProfileSfm;
-            if (paced_growth) {
-                lr_boost = std::min(lr_boost, 1.25f);
-                // Preserve the spacing of 1/4, 3/4 and 3/2 epochs on short schedules.
-                const double epoch = std::min<double>(training_views, iterations / 7.5);
-                sh_promotions = {std::max(1, static_cast<int>(std::lround(0.25 * epoch))),
-                                 std::max(2, static_cast<int>(std::lround(0.75 * epoch))),
-                                 std::max(3, static_cast<int>(std::lround(1.50 * epoch)))};
-            } else {
-                grow_boost = 1.5f;
-                early_grow_fraction = 0.15f;
-                early_grow_end = iterations / 2;
-            }
             ramp_scale = static_cast<float>(params.iterations) / static_cast<float>(kClassicIterations);
 
             const auto rescale = [ratio = iterations / kClassicIterations](int& step) {
@@ -82,8 +66,43 @@ namespace lfs::core::param {
             rescale(sky_prune_start);
             std::ranges::for_each(void_seed_starts, rescale);
 
-            coarse_quarter_end = share_of(0.06, iterations);
-            coarse_end = share_of(0.15, iterations);
+            if (params.use_lidar_priors) {
+                // Dense measured surfels can already fill the cap. Keep their learning and split rates,
+                // and bound decay, retirement and exchange by the classic rate per step even on thin surfaces.
+                lr_boost = 1.0f;
+                refine_rate = opacity_decay.solid;
+                opacity_decay.haze = opacity_decay.solid;
+
+                // Sparse exposure Adam uses a short warm-up. The Fast default can be below the usual 500.
+                if (params.use_exposure_correction &&
+                    params.ppisp_warmup_steps == std::clamp(share_of(0.030, iterations), 200, 500))
+                    ppisp_warmup = 100;
+
+                rescale(lidar_shell_start);
+                rescale(lidar_solid_start);
+                rescale(lidar_solid_full);
+                rescale(lidar_sky_vote_start);
+                std::ranges::for_each(lidar_transient_finalize, rescale);
+                rescale(lidar_transient_end);
+            } else {
+                // Keep small captures on their original schedule even with a short refinement interval.
+                paced_growth = params.max_cap > 0 && training_views >= 980 && training_views > 5 * every &&
+                               canonical_training_profile_name(params.training_profile) == kTrainingProfileSfm;
+                if (paced_growth) {
+                    lr_boost = std::min(lr_boost, 1.25f);
+                    // Preserve the spacing of 1/4, 3/4 and 3/2 epochs on short schedules.
+                    const double epoch = std::min<double>(training_views, iterations / 7.5);
+                    sh_promotions = {std::max(1, static_cast<int>(std::lround(0.25 * epoch))),
+                                     std::max(2, static_cast<int>(std::lround(0.75 * epoch))),
+                                     std::max(3, static_cast<int>(std::lround(1.50 * epoch)))};
+                } else {
+                    grow_boost = 1.5f;
+                    early_grow_fraction = 0.15f;
+                    early_grow_end = iterations / 2;
+                }
+                coarse_quarter_end = share_of(0.06, iterations);
+                coarse_end = share_of(0.15, iterations);
+            }
         } else {
             const float scaler = params.steps_scaler;
             // A scaler of zero or below means no step scaling; the correction never starts on the untrained scene.
@@ -98,6 +117,12 @@ namespace lfs::core::param {
                                                                               : std::max(0, total - controller_tail);
         void_seed_end = std::min(void_seed_starts.back() + kVoidSeedWindow,
                                  std::max(void_seed_starts.front() + kVoidSeedWindow + 20, stop_void_seeds));
+    }
+
+    float SchedulePolicy::lidar_solid_ramp(const int iter) const noexcept {
+        return std::clamp(static_cast<float>(iter - lidar_solid_start) /
+                              static_cast<float>(std::max(1, lidar_solid_full - lidar_solid_start)),
+                          0.0f, 1.0f);
     }
 
     bool SchedulePolicy::in_void_seed_window(const int iter) const noexcept {

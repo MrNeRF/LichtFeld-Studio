@@ -3590,9 +3590,14 @@ namespace lfs::training {
         // A full window holds a sixteenth of the views (24 to 600); a refinement settles for the views since the last.
         const int stop_refine = static_cast<int>(opt.stop_refine);
         const int target = std::clamp(static_cast<int>((train_dataset_ ? train_dataset_->size() : 0) / 16), 24, 600);
-        if (lidar_priors_active_)
-            return !opt.gut && refining && iter >= 3500 && views >= target;
         const lfs::core::param::SchedulePolicy schedule(opt);
+        if (lidar_priors_active_) {
+            // Refinement clears the votes. With a sky prior, only strided LiDAR draws can vote.
+            const int stride = skybox_->has_sky_prior() ? kLidarPriorStride : 1;
+            const int available = (static_cast<int>(opt.refine_every) - 1) / stride;
+            const int required = schedule.fast ? std::min(target, std::max(24, available)) : target;
+            return !opt.gut && refining && iter >= schedule.sky_prune_start && views >= required;
+        }
         return ((refining && iter >= schedule.sky_prune_refine_start && iter <= stop_refine) ||
                 (!refining && iter >= schedule.sky_prune_start && iter < stop_refine)) &&
                views >= (refining ? std::min(target, std::max(24, static_cast<int>(opt.refine_every) - 10))
@@ -11349,7 +11354,7 @@ namespace lfs::training {
                     persistent_commit = true;
                     if (need_exclusive && iter > 1) {
                         settle_model();
-                        if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                        if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= schedule.lidar_shell_start &&
                             !step_params.geometry_frozen()) {
                             const int total_iters = get_total_iterations();
                             const int stop_refine_iter = static_cast<int>(step_params.stop_refine);
@@ -11430,7 +11435,8 @@ namespace lfs::training {
                         planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                         planarity_gated_flatness);
                     maybe_morton_reorder(iter);
-                    if (need_exclusive && lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
+                    if (need_exclusive && lidar_priors_active_ && lidar_prior_projector_ && refining &&
+                        iter >= schedule.lidar_shell_start) {
                         (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                     }
                     const float start_min_thickness = nonplanar_min_thickness_ratio(
@@ -12539,7 +12545,8 @@ namespace lfs::training {
                         // Depth-aware unoccluded multi-view sky-floater voting (LiDAR path).
                         if (lidar_priors_active_ &&
                             (run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
-                            !refining_this_step && iter >= 3000 && !in_popspa && !in_sparsification &&
+                            !refining_this_step && iter >= schedule.lidar_sky_vote_start &&
+                            !in_popspa && !in_sparsification &&
                             skybox_ && !skybox_->is_closed_black() &&
                             (lidar_solid_labels_valid || (sfm_seal_labels_valid && (iter % 2 == 0))) &&
                             (!fast_ctx.has_value() || (fast_ctx->tile_x_offset == 0 && fast_ctx->tile_y_offset == 0))) {
@@ -13294,7 +13301,8 @@ namespace lfs::training {
                             if (lidar_priors_projected && lidar_prior_due && step_params.lidar_solid_field &&
                                 lidar_prior_projector_->has_solid_field() &&
                                 skybox_ && !skybox_->is_closed_black() && skybox_->values().is_valid() &&
-                                iter >= 1500 && iter <= 6000 && gt_tile.is_valid()) {
+                                iter >= schedule.lidar_solid_start && iter <= schedule.lidar_transient_end &&
+                                gt_tile.is_valid()) {
                                 const float* trans_exp_ptr = nullptr;
                                 if (ppisp_ && step_params.ppisp_active() && ppisp_->isFinalized()) {
                                     trans_exp_ptr = ppisp_->frame_exposure_ev_ptr(ppisp_frame_uid(*cam));
@@ -13340,19 +13348,14 @@ namespace lfs::training {
                                     }
                                     set_lidar_ray_grid = true;
                                 }
-                                constexpr int kSolidStartIter = 1500;
-                                constexpr int kSolidFullIter = 4500;
                                 constexpr int kSolidStride = kLidarPriorStride;
                                 const auto& active_solid_depth =
                                     lidar_seal_depth_buffer_.is_valid() ? lidar_seal_depth_buffer_ : lidar_solid_depth_buffer_;
                                 if (lidar_solid_labels_valid && step_params.lidar_solid_field &&
                                     step_params.lidar_solid_opacity > 0.0f &&
-                                    iter >= kSolidStartIter && lidar_prior_due &&
+                                    iter >= schedule.lidar_solid_start && lidar_prior_due &&
                                     active_solid_depth.is_valid() && output.alpha.is_valid()) {
-                                    const float solid_ramp = std::clamp(
-                                        static_cast<float>(iter - kSolidStartIter) /
-                                            static_cast<float>(kSolidFullIter - kSolidStartIter),
-                                        0.0f, 1.0f);
+                                    const float solid_ramp = schedule.lidar_solid_ramp(iter);
                                     if (solid_ramp > 0.0f) {
                                         if (tx == 0 && ty == 0 &&
                                             active_solid_depth.shape()[0] == static_cast<size_t>(proj_h) &&
@@ -13465,19 +13468,14 @@ namespace lfs::training {
                             step_params.lidar_solid_opacity > 0.0f &&
                             !(lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) &&
                             fast_ctx && output.alpha.is_valid()) {
-                            constexpr int kBandStartIter = 1500;
-                            constexpr int kBandFullIter = 4500;
                             const bool sfm_seal_this_iter =
                                 !lidar_solid_labels_valid && sfm_seal_labels_valid &&
                                 fused_extra_gradients.lidar_solid_depth_map != nullptr &&
                                 fused_extra_gradients.lidar_solid_weight > 0.0f;
                             const int band_stride = sfm_seal_this_iter ? 2 : kLidarPriorStride;
                             const bool band_due = sfm_seal_this_iter || (iter % kLidarPriorStride == 0);
-                            if (iter >= kBandStartIter && band_due) {
-                                const float band_ramp = std::clamp(
-                                    static_cast<float>(iter - kBandStartIter) /
-                                        static_cast<float>(kBandFullIter - kBandStartIter),
-                                    0.0f, 1.0f);
+                            if (iter >= schedule.lidar_solid_start && band_due) {
+                                const float band_ramp = schedule.lidar_solid_ramp(iter);
                                 if (band_ramp > 0.0f) {
                                     const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
                                     const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
@@ -15466,7 +15464,7 @@ namespace lfs::training {
                             current_phase = StepPhase::RefinementCommit;
                             ++mutation_epoch_;
                             persistent_commit = true;
-                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= schedule.lidar_shell_start &&
                                 !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
@@ -15483,7 +15481,7 @@ namespace lfs::training {
                                 training_stream_,
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                                 planarity_gated_flatness);
-                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= schedule.lidar_shell_start &&
                                 !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
@@ -15563,10 +15561,11 @@ namespace lfs::training {
                                 }
                                 if (lidar_priors_active_ && lidar_prior_projector_ &&
                                     step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
-                                    (iter == 3000 || iter == 5500)) {
+                                    (iter == schedule.lidar_transient_finalize[0] ||
+                                     iter == schedule.lidar_transient_finalize[1])) {
                                     (void)lidar_prior_projector_->finalize_transient_voxels(training_stream_);
                                 }
-                                if (lidar_priors_active_ && lidar_prior_projector_ && iter >= 200 &&
+                                if (lidar_priors_active_ && lidar_prior_projector_ && iter >= schedule.lidar_shell_start &&
                                     ((lidar_surface_clamp_active(iter) && iter % 50 == 0) ||
                                      iter == get_total_iterations())) {
                                     (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
@@ -16670,6 +16669,8 @@ namespace lfs::training {
             if (!camera_groups)
                 start_camera_outlier_detection(drawn_views);
             coarse_phase_active_ = false;
+            // LiDAR tile offsets index full-camera rays and full-size solid/sky masks. A smaller
+            // projection buffer would crop those grids, while the RGB curriculum downsamples them.
             coarse_curriculum_allowed_for_run_ =
                 !temporal_range_ && !lidar_priors_active_ && parent_charts_.empty();
             if (lfs::core::param::SchedulePolicy(params_.optimization).fast && !coarse_curriculum_allowed_for_run_)
@@ -16784,7 +16785,8 @@ namespace lfs::training {
                         }
                     }
                     if (!retired_lidar_transient_evidence && lidar_priors_active_ &&
-                        lidar_prior_projector_ && iter > 6000) {
+                        lidar_prior_projector_ &&
+                        iter > lfs::core::param::SchedulePolicy(params_.optimization).lidar_transient_end) {
                         lidar_prior_projector_->release_transient_evidence();
                         retired_lidar_transient_evidence = true;
                         retired_phase_buffers = true;

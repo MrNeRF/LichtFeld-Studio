@@ -418,7 +418,7 @@ namespace lfs::core {
             bool undistort = false;
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
-            // The schedule the user wants: fast or linear. MRNF with GUT, LiDAR or frozen geometry trains on the linear
+            // The schedule the user wants: fast or linear. MRNF with GUT or frozen geometry trains on the linear
             // steps and keeps the choice for later.
             std::string training_schedule = std::string(kTrainingScheduleFast);
             // Records that apply_automatic_schedule() set the steps, so a resumed run trains on the same way. No option.
@@ -487,12 +487,12 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
-            // Whether the automatic schedule may train these parameters: MRNF without GUT, LiDAR and frozen geometry.
+            // Whether the automatic schedule may train these parameters: MRNF without GUT or frozen geometry.
             [[nodiscard]] bool supports_automatic_schedule() const;
             // Sets every step of the automatic MRNF schedule for this many training views, except the keys in overrides.
-            // Starts from mrnf_defaults(), so repeated calls give the same steps. Does nothing for other strategies.
+            // Starts from the profile defaults, so repeated calls give the same steps. Does nothing for other strategies.
             void apply_automatic_schedule(size_t num_train_views, const ExplicitTrainingOverrides* overrides = nullptr);
-            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset. Keeps training_schedule.
+            // Restores the profile steps, scaled by the step factor of the dataset. Keeps training_schedule.
             void apply_classic_mrnf_schedule_defaults(float image_scaler = 1.0f);
             // Selects the fast or linear schedule and sets its steps for the current step factor of the dataset.
             // Ignores unknown names.
@@ -527,6 +527,7 @@ namespace lfs::core {
             static OptimizationParameters igs_plus_defaults();
             static OptimizationParameters defaults_for_strategy(std::string_view strategy);
             static OptimizationParameters lidar_defaults(std::string_view strategy = kStrategyMRNF);
+            [[nodiscard]] OptimizationParameters defaults_for_profile() const;
             void apply_training_profile(std::string_view profile);
         };
 
