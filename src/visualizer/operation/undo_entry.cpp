@@ -973,8 +973,10 @@ namespace lfs::vis::op {
                                                               : scene.getTrainingModelNodeUuid();
         }
 
+        // order_index is the position of the node among its live siblings, or -1.
         SceneGraphNodeSnapshot captureNodeSnapshot(const SceneManager& scene_manager,
                                                    const lfs::core::SceneNode& node,
+                                                   const int order_index,
                                                    const SceneGraphCaptureMode mode,
                                                    const lfs::core::Scene::PerNodeSelectionSlices& selection_slices,
                                                    const std::unordered_set<lfs::core::Uuid>& payload_uuids,
@@ -1000,15 +1002,10 @@ namespace lfs::vis::op {
                 if (const auto* parent = scene_manager.getScene().getNodeById(node.parent_id)) {
                     snapshot.parent_uuid = parent->uuid;
                     snapshot.parent_name = parent->name;
-                    const auto it = std::ranges::find(parent->children, node.id);
-                    if (it != parent->children.end())
-                        snapshot.order_index = static_cast<int>(std::distance(parent->children.begin(), it));
+                    snapshot.order_index = order_index;
                 }
             } else {
-                const auto roots = scene_manager.getScene().getRootNodes();
-                const auto it = std::ranges::find(roots, node.id);
-                if (it != roots.end())
-                    snapshot.order_index = static_cast<int>(std::distance(roots.begin(), it));
+                snapshot.order_index = order_index;
             }
 
             if (auto path = scene_manager.getPlyPath(node.uuid); path) {
@@ -1062,11 +1059,11 @@ namespace lfs::vis::op {
                     snapshot.camera->mask_asset = scene_manager.retainCameraMaskAsset(*snapshot.camera->mask_asset_uuid);
             }
 
-            for (const auto child_id : node.children) {
-                if (const auto* child = scene_manager.getScene().getNodeById(child_id);
+            for (size_t i = 0; i < node.children.size(); ++i) {
+                if (const auto* child = scene_manager.getScene().getNodeById(node.children[i]);
                     child && (!exclude_sequencer_projection || !isSequencerProjectionNode(child->type))) {
                     snapshot.children.push_back(
-                        captureNodeSnapshot(scene_manager, *child, mode, selection_slices,
+                        captureNodeSnapshot(scene_manager, *child, static_cast<int>(i), mode, selection_slices,
                                             payload_uuids, capture_all_payloads, exclude_sequencer_projection,
                                             capture_splat_payload_on_cpu));
                 }
@@ -1693,7 +1690,8 @@ namespace lfs::vis::op {
                 .emit();
         }
 
-        void emitAddedEvents(const SceneManager& scene_manager, const SceneGraphNodeSnapshot& snapshot) {
+        void emitAddedEvents(const SceneManager& scene_manager, const SceneGraphNodeSnapshot& snapshot,
+                             const size_t total_gaussians) {
             if (const auto* node = scene_manager.getScene().getNodeByUuid(snapshot.uuid)) {
                 std::string parent_name;
                 if (node->parent_id != lfs::core::NULL_NODE) {
@@ -1705,7 +1703,7 @@ namespace lfs::vis::op {
                     .name = node->name,
                     .uuid = node->uuid,
                     .node_gaussians = node->gaussian_count.load(std::memory_order_acquire),
-                    .total_gaussians = scene_manager.getScene().getTotalGaussianCount(),
+                    .total_gaussians = total_gaussians,
                     .is_visible = node->visible,
                     .parent_name = parent_name,
                     .is_group = node->type == lfs::core::NodeType::GROUP ||
@@ -1715,7 +1713,7 @@ namespace lfs::vis::op {
                     .emit();
             }
             for (const auto& child : snapshot.children) {
-                emitAddedEvents(scene_manager, child);
+                emitAddedEvents(scene_manager, child, total_gaussians);
             }
         }
 
@@ -1778,15 +1776,11 @@ namespace lfs::vis::op {
                     node.image_path = lfs::core::path_to_utf8(node.camera->image_path());
                     node.mask_path = lfs::core::path_to_utf8(node.camera->mask_path());
                     node.depth_path = lfs::core::path_to_utf8(node.camera->depth_path());
-                    // Cameras and keyframes are scene-graph state; announce the reinstated
-                    // node without marking a splat payload dirty.
-                    scene.notifyMutation(lfs::core::Scene::MutationType::NODE_ADDED);
                 }
                 break;
             case lfs::core::NodeType::KEYFRAME:
                 if (snapshot.keyframe) {
                     node.keyframe = std::make_unique<lfs::core::KeyframeData>(*snapshot.keyframe);
-                    scene.notifyMutation(lfs::core::Scene::MutationType::NODE_ADDED);
                 }
                 break;
             case lfs::core::NodeType::GROUP:
@@ -1920,6 +1914,16 @@ namespace lfs::vis::op {
                 if (!node) {
                     throw HistoryCorruptionError(
                         "Cannot restore order for missing scene node " + uuid.to_string());
+                }
+
+                // moveNode searches the siblings; a node that is in place already needs no search.
+                if (const auto* parent = scene.getNodeById(parent_id);
+                    parent && node->parent_id == parent_id && order_index >= 0 &&
+                    static_cast<size_t>(order_index) < parent->children.size() &&
+                    parent->children[static_cast<size_t>(order_index)] == node->id) {
+                    // moveNode refreshes this too, and a node left dirty would hide later moves from its children.
+                    (void)scene.getWorldTransform(node->id);
+                    return;
                 }
 
                 const bool was_locked = node->locked;
@@ -4052,11 +4056,24 @@ namespace lfs::vis::op {
         }
         const bool capture_all_payloads = !options.payload_uuids.has_value();
 
+        std::unordered_map<lfs::core::NodeId, std::unordered_map<lfs::core::NodeId, int>> sibling_positions;
+        const auto sibling_position = [&](const lfs::core::SceneNode& node) {
+            const auto [positions, inserted] = sibling_positions.try_emplace(node.parent_id);
+            if (inserted) {
+                const auto* parent = scene.getNodeById(node.parent_id);
+                const auto& siblings = parent ? parent->children : scene_roots;
+                for (size_t i = 0; i < siblings.size(); ++i)
+                    positions->second.emplace(siblings[i], static_cast<int>(i));
+            }
+            const auto it = positions->second.find(node.id);
+            return it == positions->second.end() ? -1 : it->second;
+        };
+
         snapshot.roots.reserve(root_nodes.size());
         for (const auto* root : root_nodes) {
             assert(root);
             snapshot.roots.push_back(
-                captureNodeSnapshot(scene_manager, *root, options.mode, selection_slices,
+                captureNodeSnapshot(scene_manager, *root, sibling_position(*root), options.mode, selection_slices,
                                     payload_uuids, capture_all_payloads, options.scoped_topology,
                                     options.capture_splat_payload_on_cpu));
         }
@@ -4194,18 +4211,34 @@ namespace lfs::vis::op {
                 }
             };
 
+            std::vector<lfs::core::NodeId> whole_subtrees;
+            const auto remove_whole_subtrees = [&] {
+                scene.removeNodesById(whole_subtrees);
+                whole_subtrees.clear();
+            };
             for (const auto id : removal_roots) {
-                const bool keeps_desired_descendants = subtree_contains_desired(subtree_contains_desired, id);
-                if (keeps_desired_descendants)
-                    remove_exclusive_children(remove_exclusive_children, id);
-                if (!keeps_desired_descendants)
+                if (!subtree_contains_desired(subtree_contains_desired, id)) {
                     clearPlyPathsForSubtree(scene_, id);
-                scene.removeNodeById(id, keeps_desired_descendants);
+                    whole_subtrees.push_back(id);
+                    continue;
+                }
+                remove_whole_subtrees();
+                remove_exclusive_children(remove_exclusive_children, id);
+                scene.removeNodeById(id, true);
             }
+            remove_whole_subtrees();
 
+            bool reinstates_payload = false;
             for (auto& prepared : restore_plan.nodes) {
+                const auto& snapshot = *prepared.snapshot;
+                reinstates_payload = reinstates_payload ||
+                                     ((snapshot.camera || snapshot.keyframe) && scene.getNodeByUuid(snapshot.uuid));
                 restorePreparedNode(scene_, prepared, desired.preserve_stream_frame_visibility);
             }
+            // Cameras and keyframes are scene-graph state; announce the reinstated
+            // nodes without marking a splat payload dirty.
+            if (reinstates_payload)
+                scene.notifyMutation(lfs::core::Scene::MutationType::NODE_ADDED);
             restoreSnapshotOrder(scene, desired);
 
             if (translates_selection) {
@@ -4217,8 +4250,9 @@ namespace lfs::vis::op {
         for (const auto& root : current.roots) {
             emitRemovedEvents(root);
         }
+        const size_t total_gaussians = scene.getTotalGaussianCount();
         for (const auto& root : desired.roots) {
-            emitAddedEvents(scene_, root);
+            emitAddedEvents(scene_, root, total_gaussians);
         }
 
         if (desired.context) {

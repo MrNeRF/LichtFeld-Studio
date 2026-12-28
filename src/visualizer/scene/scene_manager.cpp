@@ -2435,6 +2435,64 @@ namespace lfs::vis {
         return {};
     }
 
+    std::optional<std::string> SceneManager::removePlannedNodes(
+        const std::span<const PlannedRemoval> planned, const bool keep_children) {
+        for (size_t i = 0; i < planned.size();) {
+            if (const size_t removed = removeLeadingCameras(planned.subspan(i), keep_children); removed > 0) {
+                i += removed;
+                continue;
+            }
+            const auto& [id, impact] = planned[i++];
+            if (auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result)
+                return std::move(result).error();
+        }
+        return std::nullopt;
+    }
+
+    size_t SceneManager::removeLeadingCameras(const std::span<const PlannedRemoval> planned,
+                                              const bool keep_children) {
+        std::vector<core::NodeId> ids;
+        std::vector<state::PLYRemoved> events;
+        for (const auto& [id, impact] : planned) {
+            const auto* const node = scene_.getNodeById(id);
+            if (!node || node->type != core::NodeType::CAMERA || !node->children.empty() ||
+                node->isExternalPreview() || impact == TrainingRemovalImpact::TrainingModel ||
+                !validateNodeRemoval(id, impact))
+                break;
+            const auto* const parent = scene_.getNodeById(node->parent_id);
+            ids.push_back(id);
+            events.push_back({
+                .name = node->name,
+                .uuid = node->uuid,
+                .children_kept = keep_children,
+                .parent_of_removed = parent ? parent->name : std::string{},
+                .from_history = false,
+            });
+        }
+        // Emptying the scene resets it, which removeNodeImpl does with the last node.
+        if (!ids.empty() && ids.size() == scene_.getNodeCount()) {
+            ids.pop_back();
+            events.pop_back();
+        }
+        if (ids.empty())
+            return 0;
+
+        scene_.removeNodesById(ids);
+        scheduleConsolidatedCompaction();
+        {
+            std::lock_guard lock(state_mutex_);
+            for (const auto& event : events)
+                splat_paths_.erase(event.uuid);
+        }
+        for (const core::NodeId id : ids)
+            selection_.removeFromSelection(id);
+        selection_.invalidateNodeMask();
+        for (const auto& event : events)
+            event.emit();
+        publishLiveCameraCount();
+        return ids.size();
+    }
+
     std::expected<void, std::string> SceneManager::removePLYWithResult(std::string name, const bool keep_children) {
         const core::NodeId id = scene_.getNodeIdByName(name);
         if (id == core::NULL_NODE) {
@@ -2472,7 +2530,7 @@ namespace lfs::vis {
     SceneManager::BatchNodeRemovalResult SceneManager::removeNodesByIdsWithResult(
         const std::vector<core::NodeId>& ids,
         const bool keep_children) {
-        std::vector<std::pair<core::NodeId, TrainingRemovalImpact>> planned_removals;
+        std::vector<PlannedRemoval> planned_removals;
         planned_removals.reserve(ids.size());
         std::unordered_set<core::NodeId> unique_ids;
         unique_ids.reserve(ids.size());
@@ -2509,11 +2567,8 @@ namespace lfs::vis {
         if (std::ranges::all_of(planned_removals, [&](const auto& planned) {
                 return isTransientSubtree(scene_, planned.first);
             })) {
-            for (const auto& [id, impact] : planned_removals) {
-                if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
-                    return result;
-                }
-            }
+            if (auto error = removePlannedNodes(planned_removals, keep_children))
+                return std::unexpected(std::move(*error));
             return {};
         }
 
@@ -2605,11 +2660,8 @@ namespace lfs::vis {
                 }
                 ~ScopedUndoableClear() { flag = previous; }
             } undoable_clear_guard(undoable_scene_clear_in_progress_, true);
-            for (const auto& [id, impact] : planned_removals) {
-                removal = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact);
-                if (!removal)
-                    break;
-            }
+            if (auto error = removePlannedNodes(planned_removals, keep_children))
+                removal = std::unexpected(std::move(*error));
         }
         if (removes_cameras)
             pruneMasksOfRemovedCameras();
