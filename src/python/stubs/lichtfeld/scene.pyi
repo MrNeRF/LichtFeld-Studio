@@ -8,6 +8,7 @@ import numpy
 from numpy.typing import NDArray
 
 import lichtfeld
+import lichtfeld.io
 
 
 class SplatData:

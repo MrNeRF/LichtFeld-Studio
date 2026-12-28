@@ -75,6 +75,11 @@ class Session:
 
     def snapshot(self, since: int = 18446744073709551615) -> object: ...
 
+    def release_finished_resources(self) -> None:
+        """
+        Release heavy point/image/depth buffers retained after session completion
+        """
+
     def covisibility(self) -> list:
         """
         Keyframe covisibility: pair index, timestamp, neighbours (other pair, shared landmarks) sorted descending
@@ -146,6 +151,9 @@ class ScenePublisher:
     def visual_options(self) -> dict: ...
 
     def set_visual_options(self, options: dict) -> None: ...
+
+    def release_gpu_resources(self) -> None:
+        """Release resident GPU/host caches held by the SLAM scene publisher"""
 
     @property
     def name(self) -> str: ...

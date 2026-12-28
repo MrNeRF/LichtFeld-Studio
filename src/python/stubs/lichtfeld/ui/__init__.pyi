@@ -3032,10 +3032,14 @@ def get_thumbnailer_status() -> dict:
     """Get native file-manager thumbnailer status"""
 
 def set_licht_thumbnails_enabled(enabled: bool) -> bool:
-    """Enable or disable native file-manager thumbnails for .licht project files"""
+    """
+    Enable or disable native file-manager thumbnails for .licht project files
+    """
 
 def set_ply_thumbnails_enabled(enabled: bool) -> bool:
-    """Enable or disable native file-manager thumbnails for 3D Gaussian .ply files"""
+    """
+    Enable or disable native file-manager thumbnails for 3D Gaussian .ply files
+    """
 
 def refresh_native_thumbnailer() -> bool:
     """Re-check and refresh native file-manager thumbnailer registration"""

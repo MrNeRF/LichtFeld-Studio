@@ -56,7 +56,9 @@ class CollisionMeshSettings:
 
     @property
     def keep_cells(self) -> bool:
-        """Never move the surface across a cell center, which keeps thin walls and gaps"""
+        """
+        Never move the surface across a cell center, which keeps thin walls and gaps
+        """
 
     @keep_cells.setter
     def keep_cells(self, arg: bool, /) -> None: ...
