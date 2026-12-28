@@ -896,6 +896,17 @@ namespace lfs::training {
         // Get direct GPU pointers (tensors are already contiguous on CUDA)
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
+        using Shutter = fast_lfs::rasterization::RollingShutterParams;
+        Shutter shutter{};
+        if (viewpoint_camera.has_rolling_shutter()) {
+            // Core numbers the four readout directions 0..3 and GLOBAL 4.
+            static_assert(static_cast<int>(core::ShutterType::ROLLING_TOP_TO_BOTTOM) + 1 == Shutter::TopToBottom);
+            static_assert(static_cast<int>(core::ShutterType::ROLLING_LEFT_TO_RIGHT) + 1 == Shutter::LeftToRight);
+            static_assert(static_cast<int>(core::ShutterType::ROLLING_BOTTOM_TO_TOP) + 1 == Shutter::BottomToTop);
+            static_assert(static_cast<int>(core::ShutterType::ROLLING_RIGHT_TO_LEFT) + 1 == Shutter::RightToLeft);
+            shutter = {viewpoint_camera.world_view_transform_start_ptr(), viewpoint_camera.world_view_transform_end_ptr(),
+                       static_cast<int>(viewpoint_camera.shutter_type()) + 1, full_width, full_height, tile_x_offset, tile_y_offset};
+        }
         const auto lens = resolve_fastgs_lens(viewpoint_camera);
         if (!lens)
             return std::unexpected(lens.error());
@@ -1079,7 +1090,7 @@ namespace lfs::training {
                 radial_sort,
                 render_lens, tiles,
                 reserve_color_mean,
-                reserve_edge);
+                reserve_edge, shutter);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

@@ -97,7 +97,7 @@ bool fast_lfs::rasterization::backward(
     const ColorVarianceLoss& color_variance,
     const DepthCoherenceLoss& depth_coherence,
     const bool surface_depth,
-    const NativeLens& lens) {
+    const NativeLens& lens, const RollingFrame rolling_frame) {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
     const int n_tiles = checked_to_int(n_tiles_u64, "n_tiles exceeds int range");
@@ -341,6 +341,7 @@ bool fast_lfs::rasterization::backward(
                 .mip_filter = mip_filter,
                 .surface_depth = surface_depth,
                 .lens = lens,
+                .rolling = rolling_frame,
                 .n_primitives = n_primitives,
                 .n_active_blocks = n_active_blocks,
                 .active_sh_bases = active_sh_bases,
@@ -406,6 +407,7 @@ bool fast_lfs::rasterization::backward(
             .mip_filter = mip_filter,
             .surface_depth = surface_depth,
             .lens = lens,
+            .rolling = rolling_frame,
             .fused_adam = fused_adam,
             .shN_value_bounds = shN_value_bounds,
             .shN_value_n_cells = shN_value_n_cells,
@@ -428,7 +430,7 @@ bool fast_lfs::rasterization::backward(
                                        fused_adam.rendered_count == nullptr &&
                                        !fused_adam.reg_rendered_only &&
                                        !fused_adam.elongation.enabled;
-        if (lens.kind != ProjectionKind::Pinhole) {
+        if (rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) {
             if (mip_filter)
                 detail::launch_dense_preprocess_native_mip(dense_args);
             else

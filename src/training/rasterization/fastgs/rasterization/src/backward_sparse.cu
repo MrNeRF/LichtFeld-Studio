@@ -130,13 +130,13 @@ namespace fast_lfs::rasterization::detail {
                 sh_adam.shN.sh_value_bounds != nullptr && sh_adam.shN.sh_value_n_cells > 0;
             const bool report_sh_loss = args.fused_adam.sh_rest_reg_loss_out != nullptr;
 
-            auto launch_sparse_sh_impl = [&]<int ACTIVE_SH_BASES, bool UPDATE_SHN, bool VALUE_Q16>() {
+            auto launch_sparse_sh_kernel = [&]<int ACTIVE_SH_BASES, bool UPDATE_SHN, bool VALUE_Q16>(auto camera, float3* sh_grad_cam_pos) {
                 if (report_sh_loss) {
                     kernels::backward::preprocess_backward_sparse_sh_cu<ACTIVE_SH_BASES, UPDATE_SHN, VALUE_Q16, true>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
-                            args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
+                            args.means, args.sh_coefficients_rest, camera, args.active_block_flag,
                             args.active_block_ids, args.primitive_work_indices, args.primitive_touched,
-                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper, args.grad_cam_position,
+                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper, sh_grad_cam_pos,
                             static_cast<uint>(args.n_primitives),
                             args.sh_layout_slots, sh_adam, args.rebound,
                             args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
@@ -144,14 +144,23 @@ namespace fast_lfs::rasterization::detail {
                 } else {
                     kernels::backward::preprocess_backward_sparse_sh_cu<ACTIVE_SH_BASES, UPDATE_SHN, VALUE_Q16, false>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
-                            args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
+                            args.means, args.sh_coefficients_rest, camera, args.active_block_flag,
                             args.active_block_ids, args.primitive_work_indices, args.primitive_touched,
-                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper, args.grad_cam_position,
+                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper, sh_grad_cam_pos,
                             static_cast<uint>(args.n_primitives),
                             args.sh_layout_slots, sh_adam, args.rebound,
                             args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_sh");
                 }
+            };
+            auto launch_sparse_sh_impl = [&]<int BASES, bool UPDATE, bool Q16>() {
+                // Rolling shutter pulls SH camera-center gradients through endpoint Jacobians inside sparse geom.
+                if (args.rolling.samples)
+                    launch_sparse_sh_kernel.template operator()<BASES, UPDATE, Q16>(
+                        static_cast<const float4*>(args.rolling.samples), nullptr);
+                else
+                    launch_sparse_sh_kernel.template operator()<BASES, UPDATE, Q16>(
+                        args.cam_position, args.grad_cam_position);
             };
             auto launch_sparse_sh = [&]<int ACTIVE_SH_BASES>() {
                 if (!can_update_shN)
@@ -305,6 +314,12 @@ namespace fast_lfs::rasterization::detail {
                 }
             };
             if (sparse_grid == 0u) {
+            } else if (args.rolling.samples) {
+                auto lens = rolling_lens(args.lens, args.rolling);
+                lens.grad_w2c = args.grad_w2c;
+                lens.grad_cam_position = args.grad_cam_position;
+                launch_sparse_geom_for_filter.template operator()<false>(
+                    native::SparseLens<RollingLens>{lens, args.fused_adam.value_only_geometry_grad});
             } else if (args.lens.kind != ProjectionKind::Pinhole) {
                 const bool need_surface = args.surface_depth && args.grad_depth_plane_helper != nullptr;
                 dispatch_native_lens(args.lens, need_surface, [&]<class Lens>(const Lens& lens) {

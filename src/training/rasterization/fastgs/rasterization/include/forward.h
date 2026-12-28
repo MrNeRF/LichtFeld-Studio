@@ -5,7 +5,7 @@
 #pragma once
 
 #include "helper_math.h"
-#include "native_projection.cuh"
+#include "rolling_shutter.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -97,6 +97,7 @@ namespace fast_lfs::rasterization {
         int visible_capacity_hint = 0,
         bool surface_depth = false,
         bool radial_sort = false,
-        const NativeLens& lens = {}, const NativeLensTiles& tiles = {});
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {},
+        RollingFrame rolling_frame = {});
 
 } // namespace fast_lfs::rasterization

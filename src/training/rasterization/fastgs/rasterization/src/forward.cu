@@ -377,7 +377,8 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     int visible_capacity_hint,
     bool surface_depth,
     bool radial_sort,
-    const NativeLens& lens, const NativeLensTiles& tiles) {
+    const NativeLens& lens, const NativeLensTiles& tiles,
+    const RollingFrame rolling_frame) {
 
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
@@ -553,7 +554,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         else
             launch_preprocess_for_bases.template operator()<16>(native_lens...);
     };
-    if (lens.kind != ProjectionKind::Pinhole)
+    if (rolling_frame.samples)
+        launch_preprocess_for_sh(ForwardNativeLens<RollingLens>{rolling_lens(lens, rolling_frame), tiles});
+    else if (lens.kind != ProjectionKind::Pinhole)
         dispatch_native_lens(lens, compute_surface_depth, [&]<class Lens>(const Lens& calibration) {
             // The radial lens types already encode whether the surface plane is needed.
             if constexpr (std::is_same_v<Lens, NativeLens>) {
@@ -680,7 +683,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             h_scan.n_instances, static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
         // Signed blend batch offsets include padded lanes beyond the last instance.
-        if (lens.kind != ProjectionKind::Pinhole && n_instances > std::numeric_limits<int>::max() - config::block_size_blend_forward)
+        if ((rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) && n_instances > std::numeric_limits<int>::max() - config::block_size_blend_forward)
             throw std::overflow_error("FastGS native blend batch offset overflow");
         if (n_instances > 0) {
             auto sort_instances = [&]<typename Key, bool DepthOrdered>(const uint* depth_work_order, const int sort_end_bit) {
@@ -759,7 +762,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     sort_workspace.primitive_indices_current(),
                     sort_workspace.primitive_indices_alternate());
 
-                if (lens.kind != ProjectionKind::Pinhole && lfs::core::cuda_sync_debug_enabled()) {
+                if ((rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) && lfs::core::cuda_sync_debug_enabled()) {
                     // In diagnostic sync mode, poison sort inputs so any short emit is caught cleanly.
                     LFS_CUDA_CHECK(cudaMemsetAsync(keys.Current(), 0, n * sizeof(Key), stream));
                     LFS_CUDA_CHECK(cudaMemsetAsync(primitive_indices.Current(), 0xff, n * sizeof(uint), stream));
@@ -783,7 +786,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                             static_cast<uint>(n_instances), support...);
                     LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
                 };
-                if (lens.kind != ProjectionKind::Pinhole) {
+                if (rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) {
                     if (emit_work_idx)
                         emit.template operator()<true>(tiles);
                     else
@@ -974,7 +977,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             stream);
     }
 
-    if (lens.kind != ProjectionKind::Pinhole && n_instances > 0 && lfs::core::cuda_sync_debug_enabled()) {
+    if ((rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) && n_instances > 0 && lfs::core::cuda_sync_debug_enabled()) {
         validateNativeLensBlend<<<n_tiles_u32, 128, 0, stream>>>(
             per_tile_buffers.instance_ranges, use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
             sorted_primitive_indices, primitive_work_indices, emit_work_idx,

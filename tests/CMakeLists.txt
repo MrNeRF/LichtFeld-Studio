@@ -1144,6 +1144,7 @@ set(TEST_FILES
     test_fastgs_tile_span_regression.cu
     test_fastgs_forward_mask.cpp
     test_fastgs_native_projection.cpp
+    test_fastgs_rolling_shutter.cpp
     test_fastgs_pinhole_digest.cpp
     test_raster_evaluation.cu
     test_raster_reduction.cu

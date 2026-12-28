@@ -6,7 +6,7 @@
 
 #include "fused_adam_types.h"
 #include "helper_math.h"
-#include "native_projection.cuh"
+#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
 #include <cuda_runtime.h>
 #include <functional>
@@ -89,7 +89,7 @@ namespace fast_lfs::rasterization {
         const ColorVarianceLoss& color_variance = {},
         const DepthCoherenceLoss& depth_coherence = {},
         bool surface_depth = false,
-        const NativeLens& lens = {});
+        const NativeLens& lens = {}, RollingFrame rolling_frame = {});
 
     void flush_lazy_adam(
         const FusedAdamSettings& fused_adam,

@@ -7,7 +7,7 @@
 #include "buffer_utils.h"
 #include "fused_adam_types.h"
 #include "helper_math.h"
-#include "native_projection.cuh"
+#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -105,6 +105,7 @@ namespace fast_lfs::rasterization::detail {
         bool mip_filter;
         bool surface_depth;
         NativeLens lens;
+        RollingFrame rolling;
         int n_primitives;
         int n_active_blocks;
         int active_sh_bases;
@@ -158,6 +159,7 @@ namespace fast_lfs::rasterization::detail {
         bool mip_filter;
         bool surface_depth;
         NativeLens lens;
+        RollingFrame rolling;
         FusedAdamSettings fused_adam;
         const float2* shN_value_bounds;
         uint shN_value_n_cells;

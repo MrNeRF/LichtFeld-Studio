@@ -207,7 +207,8 @@ namespace fast_lfs::rasterization {
             int sh_layout_bases,
             int width,
             int height,
-            int n_tiles) {
+            int n_tiles,
+            const RollingShutterParams& shutter) {
             // Cheap dimension checks always run (not host driver calls).
             if (n_primitives <= 0 || active_sh_bases <= 0 || active_sh_bases > 16 ||
                 sh_layout_bases <= 0 || sh_layout_bases > 16 ||
@@ -245,6 +246,10 @@ namespace fast_lfs::rasterization {
             }
             checked_device_pointer_on_current_device(w2c_ptr, "w2c_ptr", current_device);
             checked_device_pointer_on_current_device(cam_position_ptr, "cam_position_ptr", current_device);
+            if (shutter.shutter_type != RollingShutterParams::Global) {
+                checked_device_pointer_on_current_device(shutter.w2c_start, "w2c_start", current_device);
+                checked_device_pointer_on_current_device(shutter.w2c_end, "w2c_end", current_device);
+            }
             checked_device_pointer_on_current_device(image_ptr, "image_ptr", current_device);
             checked_device_pointer_on_current_device(alpha_ptr, "alpha_ptr", current_device);
             if (depth_ptr != nullptr) {
@@ -259,6 +264,7 @@ namespace fast_lfs::rasterization {
             (void)sh_coefficients_rest_ptr;
             (void)w2c_ptr;
             (void)cam_position_ptr;
+            (void)shutter;
             (void)image_ptr;
             (void)alpha_ptr;
             (void)depth_ptr;
@@ -311,7 +317,8 @@ namespace fast_lfs::rasterization {
         bool radial_sort,
         const NativeLens& lens, const NativeLensTiles& tiles,
         const bool reserve_color_mean,
-        const bool reserve_edge) {
+        const bool reserve_edge,
+        RollingShutterParams shutter) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -343,6 +350,20 @@ namespace fast_lfs::rasterization {
                                 ", width=" + std::to_string(width) +
                                 ", height=" + std::to_string(height) + ")",
                             false);
+            }
+
+            RollingFrame rolling_frame{shutter};
+            if (shutter.shutter_type != RollingShutterParams::Global) {
+                if (shutter.shutter_type < RollingShutterParams::TopToBottom ||
+                    shutter.shutter_type > RollingShutterParams::RightToLeft ||
+                    !shutter.w2c_start || !shutter.w2c_end)
+                    return fail("FastGS rolling shutter requires a valid direction and both device poses", false);
+                if (shutter.width < 0 || shutter.height < 0)
+                    return fail("FastGS rolling shutter sensor dimensions must be nonnegative", false);
+                if (!shutter.width)
+                    rolling_frame.params.width = width;
+                if (!shutter.height)
+                    rolling_frame.params.height = height;
             }
 
             // Calculate grid dimensions
@@ -406,7 +427,7 @@ namespace fast_lfs::rasterization {
                         sh_layout_bases,
                         width,
                         height,
-                        n_tiles);
+                        n_tiles, shutter);
                 }
 
                 auto per_primitive_allocator =
@@ -436,6 +457,12 @@ namespace fast_lfs::rasterization {
                     return per_tile_buffers_blob;
                 };
 
+                if (shutter.shutter_type != RollingShutterParams::Global) {
+                    rolling_frame.samples = reinterpret_cast<float4*>(
+                        per_primitive_buffers_func(sizeof(float4) * static_cast<size_t>(visible_cap)));
+                    if (!rolling_frame.samples)
+                        return fail("OUT_OF_MEMORY: Failed to allocate rolling shutter samples", true);
+                }
                 forward_result = forward(
                     per_primitive_buffers_func,
                     [phase_arena](size_t size) { phase_arena->begin_phase(FastGSPhaseArena::Phase::Forward, size); },
@@ -477,7 +504,7 @@ namespace fast_lfs::rasterization {
                     visible_cap,
                     surface_depth,
                     radial_sort,
-                    lens, tiles);
+                    lens, tiles, rolling_frame);
 
                 if (!forward_result.visible_capacity_overflow) {
                     if (native) {
@@ -560,6 +587,7 @@ namespace fast_lfs::rasterization {
             ctx.dilation_scale = dilation_scale;
             ctx.surface_depth = surface_depth;
             ctx.lens = lens;
+            ctx.rolling = rolling_frame;
             ctx.frame_id = frame_id;
             ctx.stream = stream;
             ctx.depth_planes = forward_result.depth_planes;
@@ -948,7 +976,7 @@ namespace fast_lfs::rasterization {
                 color_variance,
                 depth_coherence,
                 forward_ctx.surface_depth,
-                forward_ctx.lens);
+                forward_ctx.lens, forward_ctx.rolling);
 
             if (post_backward_hook.fn != nullptr) {
                 post_backward_hook.fn(

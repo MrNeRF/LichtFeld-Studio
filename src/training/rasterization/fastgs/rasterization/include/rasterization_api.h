@@ -6,7 +6,7 @@
 
 #include "fused_adam_types.h"
 #include "lfs/training/fastgs_phase_memory.hpp"
-#include "native_projection.cuh"
+#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
 #include <cstddef> // Added for size_t
 #include <cstdint>
@@ -60,6 +60,7 @@ namespace fast_lfs::rasterization {
         bool surface_depth = false;
         // The forward's lens; the backward replays its projection.
         NativeLens lens{};
+        RollingFrame rolling{};
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
@@ -123,7 +124,8 @@ namespace fast_lfs::rasterization {
         // Backward helpers to reserve beyond the usual ones, so that a shortage fails this forward, which callers
         // can retry, and not the backward: the SH color mean of sky-nullspace regularization and the edge scores.
         bool reserve_color_mean = false,
-        bool reserve_edge = false);
+        bool reserve_edge = false,
+        RollingShutterParams shutter = {});
 
     void release_forward_context(const ForwardContext& forward_ctx);
 

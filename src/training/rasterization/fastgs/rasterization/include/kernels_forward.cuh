@@ -11,7 +11,7 @@
 #include "instance_sort.cuh"
 #include "kernel_utils.cuh"
 #include "lfs/training/screen_share.cuh"
-#include "native_projection.cuh"
+#include "rolling_shutter.cuh"
 #include "rasterization_config.h"
 #include "utils.h"
 #include <cooperative_groups.h>
@@ -256,14 +256,29 @@ namespace fast_lfs::rasterization::kernels::forward {
         const bool in_range = primitive_idx < n_primitives;
         bool active = in_range;
 
-        const float4 w2c_r1 = w2c[0];
-        const float4 w2c_r2 = w2c[1];
-        const float4 w2c_r3 = w2c[2];
+        float4 w2c_r1 = w2c[0];
+        float4 w2c_r2 = w2c[1];
+        float4 w2c_r3 = w2c[2];
 
         const float3 mean3d = active ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
+        constexpr bool ROLLING = (std::is_base_of_v<RollingLens, NativeLensArg> || ...);
+        [[maybe_unused]] rolling::Projection rs{};
+        float3 camera_center = cam_position[0];
+        if constexpr (ROLLING) {
+            rs = rolling::solve_rolling_shutter_projection(mean3d, lens..., fx, fy, cx, cy);
+            active = active && rs.p.valid;
+            const auto* mid = reinterpret_cast<const float*>(w2c);
+            const auto mid_center = -(glm::transpose(rolling::rotation(mid)) * rolling::translation(mid));
+            camera_center += rolling::xyz(rs.pose.C - mid_center);
+            w2c_r1 = rs.pose.row(0);
+            w2c_r2 = rs.pose.row(1);
+            w2c_r3 = rs.pose.row(2);
+        }
         float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
         [[maybe_unused]] float3 cam_point;
-        if constexpr (NATIVE) {
+        if constexpr (ROLLING) {
+            depth = rs.p.depth;
+        } else if constexpr (NATIVE) {
             cam_point = make_float3(w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
                                     w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
                                     depth);
@@ -333,7 +348,14 @@ namespace fast_lfs::rasterization::kernels::forward {
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
                 [[maybe_unused]] native::Projection<float> projection{};
-                if constexpr (NATIVE) {
+                if constexpr (ROLLING) {
+                    projection = rs.p;
+                    mean2d = make_float2(projection.mean_x, projection.mean_y);
+                    // All frustum, tile and pixel bounds below use the same sheared
+                    // ellipse as blending, including the implicit scanline factor.
+                    jw_r1 = rs.world_row(rs.k0);
+                    jw_r2 = rs.world_row(rs.k1);
+                } else if constexpr (NATIVE) {
                     if (active)
                         projection = native::project<float>(
                             lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
@@ -483,11 +505,11 @@ namespace fast_lfs::rasterization::kernels::forward {
                                         if constexpr (NATIVE) {
                                             if constexpr ((NativeLensArg::kSurface && ...)) {
                                                 native::SurfacePlane plane;
-                                                if (surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
+                                                if (surface_depth && native::surface_plane(lens..., projection, mean3d - camera_center, rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
                                                     depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
                                             }
                                         } else if (surface_depth) {
-                                            const float3 d_world = mean3d - cam_position[0];
+                                            const float3 d_world = mean3d - camera_center;
                                             const float3 d_local = make_float3(
                                                 rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
                                                 rotation.m12 * d_world.x + rotation.m22 * d_world.y + rotation.m32 * d_world.z,
@@ -527,7 +549,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                                     }
                                 }
                                 if (max_screen_share != nullptr) {
-                                    const float3 campos = cam_position[0];
+                                    const float3 campos = camera_center;
                                     if constexpr (HAS_AUX) {
                                         screen_share_val = lfs::training::gaussian_screen_share(
                                             mean3d.x, mean3d.y, mean3d.z,
@@ -551,7 +573,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                                                             : (variance.y <= variance.z)
                                                                 ? make_float3(rotation.m12, rotation.m22, rotation.m32)
                                                                 : make_float3(rotation.m13, rotation.m23, rotation.m33);
-                                        const float3 view_dir = mean3d - cam_position[0];
+                                        const float3 view_dir = mean3d - camera_center;
                                         const float3 normal_world = dot(axis, view_dir) > 0.0f
                                                                         ? make_float3(-axis.x, -axis.y, -axis.z)
                                                                         : axis;
@@ -664,6 +686,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         if (work_idx >= visible_cap)
             return;
 
+        if constexpr (ROLLING)
+            ((lens.frame.samples[work_idx] = make_float4(camera_center, rs.u)), ...);
         visible_indices[work_idx] = primitive_idx;
         primitive_n_touched_tiles[work_idx] = n_touched_tiles;
         primitive_screen_bounds[work_idx] = make_ushort4(
@@ -687,7 +711,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         if constexpr (HAS_AUX) {
             const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
                 sh_coefficients_0, sh_coefficients_rest,
-                mean3d, cam_position[0],
+                mean3d, camera_center,
                 primitive_idx, sh_layout_slots,
                 sh_value_bounds, sh_value_n_cells, sh_value_bits);
             projected_geometry[work_idx] = packed;
@@ -697,7 +721,7 @@ namespace fast_lfs::rasterization::kernels::forward {
             // Split views of one photograph share its centre, so squared distance to it orders their common
             // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
             // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
-            const float3 sort_delta = mean3d - cam_position[0];
+            const float3 sort_delta = mean3d - camera_center;
             primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
             if (primitive_depth_planes != nullptr) {
                 primitive_depth_planes[work_idx] = depth_plane;
@@ -711,12 +735,12 @@ namespace fast_lfs::rasterization::kernels::forward {
             if (primitive_depth_planes != nullptr) {
                 primitive_depth_planes[work_idx] = depth_plane;
             }
-            const float3 sort_delta = mean3d - cam_position[0];
+            const float3 sort_delta = mean3d - camera_center;
             primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
             projected_geometry[work_idx] = packed;
             const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
                 sh_coefficients_0, sh_coefficients_rest,
-                mean3d, cam_position[0],
+                mean3d, camera_center,
                 primitive_idx, sh_layout_slots,
                 sh_value_bounds, sh_value_n_cells, sh_value_bits);
             projected_attrs[work_idx] = ProjectedAttrs{
