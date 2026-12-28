@@ -296,8 +296,13 @@ namespace lfs::training {
         const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
         if (have_gpu_means && (use_clearance || se_ptr != nullptr)) {
             subsurf.means = _splat_data->means().ptr<float>();
-            if (use_clearance)
+            if (use_clearance) {
                 subsurf.camera_clearance = _camera_clearance.kernel_params();
+                if (_schedule.paced_growth) {
+                    subsurf.log_scales = _splat_data->scaling_raw().ptr<float>();
+                    subsurf.rotations = _splat_data->rotation_raw().ptr<float>();
+                }
+            }
             if (se_ptr != nullptr) {
                 _signed_evidence.sync_to_stream(getCurrentCUDAStream());
                 subsurf.signed_evidence = se_ptr;
@@ -446,7 +451,7 @@ namespace lfs::training {
             MRNF_COVERED_REACH, _covered_log_size_floor, n, factor.ptr<float>(), nullptr,
             have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
             use_clearance ? &clearance_params : nullptr,
-            se_ptr);
+            se_ptr, use_clearance && _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr);
         if (_opportunity_error.is_valid() && _opportunity_error.numel() == n) {
             factor.masked_fill_(_opportunity_error > _exchange_view_count, 1.0f);
         }

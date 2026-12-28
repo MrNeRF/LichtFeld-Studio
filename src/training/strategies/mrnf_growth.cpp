@@ -174,17 +174,20 @@ namespace lfs::training {
                 static_cast<int>(std::floor(static_cast<double>(cap) * static_cast<double>(_coarse_resolution_cap))));
             return std::min(base_cap, coarse_cap);
         };
-        if (!_views || surfel_mode() || _initial_active >= static_cast<size_t>(cap) ||
-            !growth_exchange_active(iter))
+        if (!_views || surfel_mode() || !growth_exchange_active(iter))
             return apply_coarse_cap(cap);
         const size_t every = std::max<size_t>(1, _params->refine_every);
         const size_t stop = std::min({_params->iterations, _params->grow_until_iter, _params->stop_refine});
         const size_t last = stop > 0 ? ((stop - 1) / every) * every : 0;
-        const size_t horizon = std::min(_views->size(), last > 0 ? last - 1 : 0);
-        const size_t draws = static_cast<size_t>(std::max(0, iter - 1));
-        if (draws >= horizon)
+        // Coarse draws retain their own ceilings and never spend full-resolution coverage.
+        const bool full = _schedule.paced_growth && _coarse_resolution_cap >= 1.0f;
+        const size_t start = full ? full_res_start_iter_ : 1;
+        const size_t entry = full ? full_res_entry_active_ : _initial_active;
+        const size_t horizon = std::min((full ? 3 : 1) * _views->size(), last > start ? last - start : 0);
+        const size_t draws = iter > static_cast<int>(start) ? iter - start : 0;
+        if (draws >= horizon || entry >= static_cast<size_t>(cap))
             return apply_coarse_cap(cap);
-        return apply_coarse_cap(static_cast<int>(_initial_active + (cap - _initial_active) * draws / horizon));
+        return apply_coarse_cap(static_cast<int>(entry + (cap - entry) * draws / horizon));
     }
 
     bool MRNF::at_cap(const size_t active) const {
@@ -217,8 +220,11 @@ namespace lfs::training {
             burial.log_scales = _splat_data->scaling_raw().ptr<float>();
             burial.raw_opacities = _splat_data->opacity_raw().ptr<float>();
             burial.giant_log_size_floor = _covered_log_size_floor;
-            if (use_clearance)
+            if (use_clearance) {
                 burial.camera_clearance = _camera_clearance.kernel_params();
+                if (_schedule.paced_growth)
+                    burial.rotations = _splat_data->rotation_raw().ptr<float>();
+            }
             if (se_ptr != nullptr) {
                 _signed_evidence.sync_to_stream(s);
                 burial.signed_evidence = se_ptr;
@@ -338,6 +344,12 @@ namespace lfs::training {
                 _opportunity_error.ptr<float>(), _exchange_importance_sum.ptr<float>(),
                 _exchange_view_count.ptr<float>(), _refine_weight_max.ptr<float>(),
                 window_coverage.ptr<float>(), window_views.ptr<float>(), exchange_view_floor(), n);
+            if (_schedule.paced_growth && first_window_at_resolution_) {
+                // Mean normalization would cancel a uniform discount on an entirely
+                // stale window. Require fresh support once, retaining rare rows for later.
+                _refine_weight_max.masked_fill_(window_views <= 0.f, 0.f);
+                first_window_at_resolution_ = false;
+            }
             ++_exchange_windows;
             return;
         }

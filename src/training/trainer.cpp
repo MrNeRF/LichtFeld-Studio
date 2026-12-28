@@ -89,6 +89,7 @@
 #include "rasterization/gsplat/Ops.h"
 #include "rasterization/gsplat_rasterizer.hpp"
 #include "strategies/istrategy.hpp"
+#include "strategies/mrnf.hpp"
 #include "strategies/strategy_factory.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "training/kernels/camera_loss_heatmap.cuh"
@@ -2955,7 +2956,7 @@ namespace lfs::training {
             return;
         blur_sigma_logged_sizes_.emplace_back(width, height);
         if (blur_sigma_ > 0.0f)
-            LOG_INFO("MRNF blur-tolerant SSIM: {}x{} photos, blur sigma {:.4f} (radius {})", width, height, blur_sigma_,
+            LOG_INFO("MRNF blur-tolerant SSIM: {}x{} photos, base blur sigma {:.4f} (radius {})", width, height, blur_sigma_,
                      static_cast<int>(std::ceil(3.0 * blur_sigma_)));
         else
             LOG_INFO("MRNF blur-tolerant SSIM: {}x{} photos, blur sigma 0 (plain SSIM below a short side of {} pixels)",
@@ -6014,6 +6015,8 @@ namespace lfs::training {
 
             // Re-initialize strategy with new parameters
             splat.set_antialiased(params_.optimization.mip_filter);
+            if (auto* mrnf = dynamic_cast<MRNF*>(strategy_.get()))
+                mrnf->set_temporal_run(params_.temporal_training);
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
             strategy_->get_optimizer().phase_memory = {};
@@ -10850,9 +10853,12 @@ namespace lfs::training {
                                               : lfs::core::param::CoarseStage{.width = full_gt_w, .height = full_gt_h};
                 const bool coarse_active = coarse_stage.factor > 1;
                 // Also when the curriculum is off: switching it off mid-run must lift its growth cap.
-                if (strategy_) {
-                    strategy_->set_coarse_resolution_cap(coarse_stage.cap_fraction);
-                }
+                strategy_->set_coarse_resolution_cap(coarse_stage.cap_fraction);
+                auto* mrnf = schedule.fast ? dynamic_cast<MRNF*>(strategy_.get()) : nullptr;
+                const bool paced = mrnf && mrnf->schedule().paced_growth && !in_popspa &&
+                                   !temporal_sample && !lidar_priors_active_;
+                if (paced)
+                    mrnf->on_resolution_stage_change(iter);
                 const bool coarse_phase = allow_coarse && iter < schedule.coarse_end;
                 if (std::exchange(coarse_phase_active_, coarse_phase) && !coarse_phase) {
                     // Losses at two resolutions do not compare.
@@ -11164,6 +11170,18 @@ namespace lfs::training {
                     blur_sigma_ = !in_popspa && core::param::is_mrnf_strategy(step_params.strategy) && step_params.lambda_dssim > 0 ? kernels::parent_blur_sigma(group.lenses.front().dst_fx) : 0.f;
                 } else
                     select_blur_tolerant_ssim(step_params, gt_image, in_popspa);
+                if (paced && blur_sigma_ > 0.f) {
+                    // Parent charts already share an angular sigma. Native lenses use render pixels.
+                    float focal = 0.f;
+                    if (!view_lens) {
+                        const auto [fx, fy, cx, cy] = cam->get_intrinsics();
+                        const auto lens = CalibrationCorrection::lens(cam->camera_model_type(), fx, fy,
+                                                                      full_gt_w, full_gt_h);
+                        focal = std::min(lens.fx, lens.fy) / coarse_stage.factor;
+                    }
+                    blur_sigma_ = kernels::scheduled_blur_sigma(blur_sigma_, focal, iter, step_params.iterations);
+                }
+                const auto detail = kernels::mrnf_detail_policy(paced, coarse_active, view_lens != nullptr, blur_sigma_);
                 DensificationType densification_type = DensificationType::None;
                 if (!in_popspa && step_params.strategy == "mcmc")
                     densification_type = DensificationType::MCMC;
@@ -11172,7 +11190,8 @@ namespace lfs::training {
                 const bool update_gaussians_this_iter = !freeze_gaussians_this_iter;
                 // The field is applied whenever it is active, but follows the photos only while the splats do: while
                 // they are frozen for the controller distillation or sparsified, it would absorb their error instead.
-                auto* const learning_fit = update_gaussians_this_iter && !in_sparsification ? fit : nullptr;
+                const float fit_scale = paced ? CalibrationCorrection::update_scale(iter, step_params.iterations) : 1.f;
+                auto* const learning_fit = update_gaussians_this_iter && !in_sparsification && fit_scale > 0.f ? fit : nullptr;
                 // The sky follows the photos under the same rule (closed-black locks are invariant).
                 // Fail closed whenever an expected external segment mask failed to load OR when an
                 // unmasked view in a mixed dataset lacks a geometric (LiDAR/SfM) backward mask.
@@ -13109,12 +13128,11 @@ namespace lfs::training {
                         }
 
                         // Release the full-resolution appearance-corrected image immediately when no
-                        // downstream error-map consumer will read it (blur-tolerant MRNF steps,
-                        // non-MRNF SSIM steps, and post-refinement steps).
+                        // downstream error-map consumer needs it, including contrast scoring.
                         const bool need_corrected_image_for_error_map =
                             use_pixel_error_densification &&
                             (!use_photometric_densify_map ||
-                             (core::param::is_mrnf_strategy(step_params.strategy) && !(blur_sigma_ > 0.0f)));
+                             (core::param::is_mrnf_strategy(step_params.strategy) && detail.contrast));
                         if (!need_corrected_image_for_error_map) {
                             corrected_image = {};
                         }
@@ -14309,8 +14327,7 @@ namespace lfs::training {
                             LOG_VRAM_DIFF("train.densification_error_map");
                             // All sibling faces use the same workspace, linear error and
                             // normalization even when the shared blur radius goes to zero.
-                            const bool blur_tolerant = view_lens || blur_sigma_ > 0.0f;
-                            const bool square_error = !view_lens && blur_tolerant;
+                            const bool square_error = detail.square_error;
                             if (use_photometric_densify_map) {
                                 const bool want_cs =
                                     step_params.densify_error_map ==
@@ -14484,7 +14501,7 @@ namespace lfs::training {
                         }
 
                         if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
-                            !(blur_sigma_ > 0.0f) && corrected_image.is_valid() && gt_tile.is_valid()) {
+                            detail.contrast && corrected_image.is_valid() && gt_tile.is_valid()) {
                             const lfs::core::Tensor* c_mask =
                                 (photometric_terms_weight.is_valid() &&
                                  photometric_terms_weight.numel() == tile_error_map.numel())
@@ -14504,7 +14521,7 @@ namespace lfs::training {
                                 tile_error_map.mul_(face.measure);
                         }
                         if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
-                            (view_lens || !(blur_sigma_ > 0.0f))) {
+                            detail.normalize) {
                             LFS_VRAM_SCOPE("train.densification_error_map");
                             LOG_VRAM_DIFF("train.densification_error_map.normalize");
                             const auto map_mean = view_lens ? owned_error_mean(tile_error_map, owned_support) : tile_error_map.mean();
@@ -14684,7 +14701,7 @@ namespace lfs::training {
                         const int haar_start_step = std::max<int>(1, static_cast<int>(step_params.iterations / 15));
                         bool haar_applied = false;
                         if (core::param::is_mrnf_strategy(step_params.strategy) && step_params.gradient_loss_weight > 0.0f &&
-                            !(blur_sigma_ > 0.0f) && iter >= haar_start_step &&
+                            detail.haar && iter >= haar_start_step &&
                             output.image.is_valid() && gt_tile.is_valid() && raster_grad.is_valid()) {
                             const size_t tile_pixels = output.image.shape()[1] * output.image.shape()[2];
                             const core::Tensor haar_mask =
@@ -15014,7 +15031,7 @@ namespace lfs::training {
                 }
 
                 if (learning_fit && tiles_processed > 0)
-                    learning_fit->update();
+                    learning_fit->update(fit_scale);
                 if (calibration_correction_ && step_params.calibration_correction &&
                     CalibrationCorrection::report_due(iter, get_total_iterations(),
                                                       schedule.calibration_correction_start))

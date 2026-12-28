@@ -47,6 +47,7 @@ class MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
 class MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
 class MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
 class MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
+class MRNFStrategyTest_FastCapacityTracksCompletedFullResolutionDraws_Test;
 class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
@@ -173,6 +174,11 @@ namespace lfs::training {
             _blob_seed_reject_fn = std::move(fn);
         }
         void set_coarse_resolution_cap(float cap_fraction) override;
+        void on_resolution_stage_change(int iter);
+        void set_temporal_run(bool temporal) {
+            temporal_run_ = temporal;
+            refresh_capture_schedule();
+        }
         // True once the blob seeder has seen what the sampler will show it.
         [[nodiscard]] bool blob_views_complete() const noexcept;
         [[nodiscard]] const lfs::core::param::SchedulePolicy& schedule() const noexcept { return _schedule; }
@@ -243,6 +249,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
         friend class ::MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
         friend class ::MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
+        friend class ::MRNFStrategyTest_FastCapacityTracksCompletedFullResolutionDraws_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
         friend class ::MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
         friend class ::MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
@@ -382,6 +389,8 @@ namespace lfs::training {
         void ensure_densification_info_shape();
         void enforce_max_cap();
         void refresh_decay_schedule_from_current_state();
+        void refresh_capture_schedule();
+        [[nodiscard]] double next_mean_lr(int iter) const;
         void reset_edge_accumulator();
         void start_blob_seeding();
         void cancel_blob_seeding();
@@ -469,6 +478,11 @@ namespace lfs::training {
 
         // Long passes retain completed windows in the optional checkpoint block.
         size_t _initial_active = 0;
+        bool temporal_run_ = false;
+        int full_res_start_iter_ = 1;
+        size_t full_res_entry_active_ = 0;
+        float previous_resolution_cap_ = 1.0f;
+        bool first_window_at_resolution_ = false;
         lfs::core::Tensor _opportunity_error;           // [N] compressed error sum, weighted like the view count
         lfs::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
         lfs::core::Tensor _exchange_birth;              // [N] window in which the row was last filled

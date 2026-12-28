@@ -91,6 +91,29 @@ namespace {
 
 // Catches a change of the blur sigma rule: plain SSIM below a short side of 1,200 pixels, sigma growing with the
 // short side above it and clamped at 1.5.
+TEST(BlurTolerantSsim, AngularAnnealingKeepsFullResolutionDetailAndLinearGrowth) {
+    const float base = blur_tolerant_ssim_sigma(3840, 3840);
+    EXPECT_FLOAT_EQ(scheduled_blur_sigma(base, 3200.f, 500, 1000), base);
+    const float wide = scheduled_blur_sigma(base, 1058.f, 500, 1000);
+    EXPECT_FLOAT_EQ(wide, 1.058f);
+    EXPECT_FLOAT_EQ(scheduled_blur_sigma(base, 1058.f, 650, 1000), wide * 0.5f);
+    EXPECT_EQ(scheduled_blur_sigma(base, 1058.f, 800, 1000), 0.f);
+    EXPECT_EQ(scheduled_blur_sigma(base, 1058.f, 999, 1000), 0.f);
+    for (float sigma : {0.f, wide, base}) {
+        const auto policy = mrnf_detail_policy(true, false, false, sigma);
+        EXPECT_TRUE(policy.haar);
+        EXPECT_TRUE(policy.contrast);
+        EXPECT_TRUE(policy.normalize);
+        EXPECT_FALSE(policy.square_error);
+        EXPECT_FALSE(mrnf_detail_policy(true, true, false, sigma).haar);
+    }
+    const auto legacy = mrnf_detail_policy(false, false, false, base);
+    EXPECT_FALSE(legacy.haar);
+    EXPECT_FALSE(legacy.contrast);
+    EXPECT_FALSE(legacy.normalize);
+    EXPECT_TRUE(legacy.square_error);
+}
+
 TEST(BlurTolerantSsim, SigmaRule) {
     EXPECT_EQ(blur_tolerant_ssim_sigma(822, 1237), 0.0f);
     EXPECT_EQ(blur_tolerant_ssim_sigma(1199, 4000), 0.0f);

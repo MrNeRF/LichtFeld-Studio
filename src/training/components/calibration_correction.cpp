@@ -24,6 +24,14 @@ namespace lfs::training {
         return {fx, fy, false};
     }
 
+    float CalibrationCorrection::update_scale(const int iteration, const int iterations) {
+        if (iterations <= 0)
+            return 0.f;
+        // Smoothstep from full updates at halfway to fixed targets for the last quarter.
+        const double t = std::clamp(3.0 - 4.0 * iteration / iterations, 0.0, 1.0);
+        return static_cast<float>(t * t * (3.0 - 2.0 * t));
+    }
+
     bool CalibrationCorrection::report_due(int iteration, int total_iterations, int start_iteration) {
         return iteration >= start_iteration &&
                (iteration == total_iterations || iteration % std::max(1, total_iterations / 15) == 0);

@@ -16,6 +16,14 @@ namespace {
         return fit.warp(slot, fx, fy, x, y, photo, render, mask, structure, edge);
     }
 } // namespace
+TEST(CalibrationCorrectionTest, UpdatesAnnealAndStopForFinalQuarter) {
+    EXPECT_EQ(CalibrationCorrection::update_scale(500, 1000), 1.f);
+    EXPECT_EQ(CalibrationCorrection::update_scale(625, 1000), 0.5f);
+    EXPECT_GT(CalibrationCorrection::update_scale(749, 1000), 0.f);
+    EXPECT_EQ(CalibrationCorrection::update_scale(750, 1000), 0.f);
+    EXPECT_EQ(CalibrationCorrection::update_scale(1000, 1000), 0.f);
+}
+
 TEST(CalibrationCorrectionTest, ZeroRowPreservesPixels) {
     CalibrationCorrection fit(1);
     std::vector<float> pixels(3 * 31 * 67);
@@ -143,6 +151,8 @@ TEST(CalibrationCorrectionTest, MaskedTileEquationsMatchHostAndHaveFixedReductio
             fit.accumulate(next, next_gradient, excluded, next.numel());
             fit.update();
             const auto actual = fit.field().to_vector();
+            fit.update(CalibrationCorrection::update_scale(750, 1000));
+            EXPECT_EQ(fit.field().to_vector(), actual);
             if (repeat)
                 EXPECT_EQ(std::memcmp(actual.data(), previous.data(), actual.size() * sizeof(float)), 0);
             previous = actual;

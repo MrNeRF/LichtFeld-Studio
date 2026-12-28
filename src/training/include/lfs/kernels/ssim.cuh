@@ -5,6 +5,7 @@
 #pragma once
 #include "core/tensor.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <functional>
@@ -629,6 +630,30 @@ namespace lfs::training::kernels {
         return std::clamp(BLUR_TOLERANT_SSIM_MAX_SIGMA * static_cast<float>(short_side) /
                               BLUR_TOLERANT_SSIM_REFERENCE_SHORT_SIDE,
                           BLUR_TOLERANT_SSIM_MIN_SIGMA, BLUR_TOLERANT_SSIM_MAX_SIGMA);
+    }
+
+    // Bound the short-side rule by the equivalent of a 90-degree pinhole
+    // (short side = 2 f). A wide lens samples fewer pixels per radian.
+    [[nodiscard]] inline float scheduled_blur_sigma(float sigma, float focal, int iter, int iterations) {
+        if (std::isfinite(focal) && focal > 0.f)
+            sigma = std::min(sigma, 2.f * focal * BLUR_TOLERANT_SSIM_MAX_SIGMA /
+                                        BLUR_TOLERANT_SSIM_REFERENCE_SHORT_SIDE);
+        if (iterations <= 0)
+            return 0.f;
+        const double t = std::clamp((8.0 * iterations - 10.0 * iter) / (3.0 * iterations), 0.0, 1.0);
+        return static_cast<float>(sigma * t * t * (3.0 - 2.0 * t));
+    }
+
+    struct MrnfDetailPolicy {
+        bool contrast;
+        bool normalize;
+        bool square_error;
+        bool haar;
+    };
+
+    [[nodiscard]] inline MrnfDetailPolicy mrnf_detail_policy(bool paced, bool coarse, bool chart, float sigma) {
+        const bool detail = paced || !(sigma > 0.f);
+        return {.contrast = detail, .normalize = chart || detail, .square_error = !chart && !detail, .haar = paced ? !coarse : detail};
     }
 
     // Use the same effective angular resolution on every chart of a photograph.

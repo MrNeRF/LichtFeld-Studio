@@ -138,7 +138,8 @@ namespace lfs::training::mrnf_strategy {
         float opacity_decay_solid = -1.0f,
         const float* means = nullptr,
         const CameraClearanceParams* camera_clearance = nullptr,
-        const float* signed_evidence = nullptr);
+        const float* signed_evidence = nullptr,
+        const float* rotations = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -303,6 +304,7 @@ namespace lfs::training::mrnf_strategy {
     struct SubsurfaceBurialGrowthArgs {
         SupportEnvelopeParams env{};
         CameraClearanceParams camera_clearance{};
+        const float* rotations = nullptr;       // [N, 4] raw wxyz for extent-aware clearance
         const float* means = nullptr;           // [N, 3]
         const float* log_scales = nullptr;      // [N, 3]
         const float* raw_opacities = nullptr;   // [N]
@@ -360,6 +362,7 @@ namespace lfs::training::mrnf_strategy {
     struct SubsurfaceEvidenceArgs {
         SupportEnvelopeParams env{};
         CameraClearanceParams camera_clearance{};
+        const float* rotations = nullptr;       // [N, 4] raw wxyz for extent-aware clearance
         const float* means = nullptr;           // [N, 3] world positions
         const float* log_scales = nullptr;      // [N, 3] log scales
         const float* ray_depth_state = nullptr; // [N, 6] borrowed observer anchor state
@@ -402,7 +405,8 @@ namespace lfs::training::mrnf_strategy {
         void* stream = nullptr,
         const float* means = nullptr,
         const CameraClearanceParams* camera_clearance = nullptr,
-        const float* signed_evidence = nullptr);
+        const float* signed_evidence = nullptr,
+        const float* rotations = nullptr);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
     // the reach of every other row, as in launch_mrnf_covered_factor.

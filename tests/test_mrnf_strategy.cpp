@@ -2966,6 +2966,77 @@ TEST(MRNFStrategyTest, RefineErrorIsTheCompressedViewMean) {
     EXPECT_EQ(got[2], 0.0f);
 }
 
+TEST(MRNFStrategyTest, FastCapacityTracksCompletedFullResolutionDraws) {
+    auto data = create_mrnf_test_splat_data(10, 0);
+    MRNF strategy(data);
+    auto params = recipe_test_params(3010);
+    params.fast_schedule = true;
+    params.sh_degree_interval = 1;
+    std::vector<std::shared_ptr<Camera>> views(1000, make_hull_camera(0, 0, 0, 0));
+    strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(views), DatasetConfig{}));
+    strategy.initialize(params);
+    ASSERT_TRUE(strategy.schedule().paced_growth);
+    EXPECT_NEAR(strategy.get_optimizer().get_param_lr(ParamType::Opacity), 1.25 * params.opacity_lr, 1e-8);
+    EXPECT_EQ(strategy.growth_capacity(1), 10);
+    EXPECT_EQ(strategy.growth_capacity(1001), 1010);
+    EXPECT_EQ(strategy.growth_capacity(3001), 3010);
+
+    strategy.set_coarse_resolution_cap(0.15f);
+    strategy.on_resolution_stage_change(1);
+    strategy._refine_weight_max.fill_(16.f);
+    strategy.visibility_accumulator().fill_(32.f);
+    strategy._exchange_window_views = Tensor::full({10}, 4.f, Device::CUDA);
+    strategy.update_exchange_importance();
+    strategy._exchange_window_views = Tensor::full({10}, 2.f, Device::CUDA);
+    strategy._exchange_birth.fill_(1.f);
+    strategy._edge_sample_count = 7;
+    strategy.set_coarse_resolution_cap(0.35f);
+    strategy.on_resolution_stage_change(600);
+    EXPECT_EQ(strategy._refine_weight_max.count_nonzero(), 0u);
+    EXPECT_EQ(data._densification_info.count_nonzero(), 0u);
+    EXPECT_FALSE(strategy._exchange_window_views.is_valid());
+    EXPECT_EQ(strategy._edge_sample_count, 0);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 4.f);
+    EXPECT_FLOAT_EQ(strategy._exchange_importance_sum.cpu().to_vector()[0], 8.f);
+
+    strategy._free_mask.index_put_(row_range(0, 2), Tensor::ones_bool({2}, Device::CUDA));
+    strategy.set_coarse_resolution_cap(1.f);
+    strategy.on_resolution_stage_change(1500);
+    strategy.on_resolution_stage_change(1501);
+    EXPECT_EQ(strategy.growth_capacity(1500), 8);
+    EXPECT_EQ(strategy.growth_capacity(3000), 1509);
+    EXPECT_EQ(strategy.growth_capacity(4500), 3010);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 1.f);
+    EXPECT_FLOAT_EQ(strategy._exchange_importance_sum.cpu().to_vector()[0], 2.f);
+    EXPECT_FLOAT_EQ(strategy._exchange_view_count.cpu().to_vector()[0], 4.f);
+    EXPECT_FLOAT_EQ(strategy._exchange_birth.cpu().to_vector()[0], 1.f);
+
+    std::stringstream state(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(state);
+    strategy.full_res_start_iter_ = 1;
+    strategy.deserialize_trailing_state(state);
+    EXPECT_EQ(strategy.growth_capacity(3000), 1509);
+    strategy.update_exchange_importance();
+    EXPECT_EQ(strategy._refine_weight_max.count_nonzero(), 0u);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[3], 1.f);
+    strategy.update_exchange_importance();
+    EXPECT_FLOAT_EQ(strategy._refine_weight_max.cpu().to_vector()[3], 0.25f);
+    params.grow_until_iter = 3600;
+    strategy.set_optimization_params(params);
+    EXPECT_EQ(strategy.growth_capacity(2500), 1509);
+    EXPECT_EQ(strategy.growth_capacity(3500), 3010);
+
+    for (int step = 1; step < 10000; ++step) {
+        strategy._mean_lr_unscaled = strategy.next_mean_lr(step);
+        if (step == 5000)
+            EXPECT_GT(strategy._mean_lr_unscaled, 0.15 * params.means_lr);
+    }
+    EXPECT_DOUBLE_EQ(strategy._mean_lr_unscaled, params.means_lr_end);
+    strategy.set_temporal_run(true);
+    strategy.set_optimization_params(params);
+    EXPECT_FALSE(strategy.schedule().paced_growth);
+}
+
 TEST(MRNFStrategyTest, OpportunityGrowthLifecycle) {
     auto data = create_mrnf_test_splat_data();
     MRNF strategy(data);
@@ -3917,13 +3988,21 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     constexpr size_t n = 8;
     auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
     std::vector<float> o_host(n, raw_of(0.85f));
+    o_host[1] = raw_of(0.04f); // earlier, but less expendable
     o_host[2] = raw_of(0.01f); // low-opacity victim
     splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
 
     MRNF strategy(splat_data);
     auto opt = vanilla_mrnf_params();
     opt.max_cap = static_cast<int>(n);
+    opt.fast_schedule = true;
+    opt.refine_every = 100;
+    std::vector<std::shared_ptr<Camera>> cameras(1000, make_hull_camera(0, 0, 0, 0));
+    strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(cameras), DatasetConfig{}));
     strategy.initialize(opt);
+    ASSERT_TRUE(strategy.schedule().paced_growth);
+    strategy._exchange_window_views = Tensor::ones({n}, Device::CUDA);
+    splat_data._densification_info.fill_(1.f);
     strategy.ensure_peak_rows();
     strategy._blend_peak.copy_(Tensor::full({n}, 0.005f, Device::CUDA));
     strategy._renders.copy_(Tensor::full({n}, 50.0f, Device::CUDA));
@@ -3947,6 +4026,10 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     const size_t inserted = strategy.replace_lowest_opacity_with_seeds(means, colors, log_scales, /*opacity=*/0.25f);
     ASSERT_EQ(inserted, 2u);
 
+    const auto window = strategy._exchange_window_views.cpu().to_vector();
+    const auto info = splat_data._densification_info.cpu().to_vector();
+    EXPECT_EQ(window[1], 1.f);
+    EXPECT_EQ(info[1], 1.f);
     const auto peaks = strategy._blend_peak.cpu().to_vector();
     const auto renders = strategy._renders.cpu().to_vector();
     const auto births = strategy._exchange_birth.cpu().to_vector();
@@ -3955,6 +4038,9 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     const auto raw_sup = strategy._raw_support_mask.cpu().to_vector_bool();
     const auto flat_cls = strategy._flat_class_mask.cpu().to_vector_bool();
     for (const size_t row : {size_t{2}, size_t{5}}) {
+        EXPECT_EQ(window[row], 0.f);
+        for (size_t i = row; i < info.size(); i += n)
+            EXPECT_EQ(info[i], 0.f);
         EXPECT_FLOAT_EQ(peaks[row], 1.0f) << "row=" << row;
         EXPECT_FLOAT_EQ(renders[row], 0.0f) << "row=" << row;
         EXPECT_FLOAT_EQ(births[row], 7.0f) << "row=" << row;
@@ -4969,6 +5055,20 @@ TEST(MRNFStrategyTest, SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat) {
     EXPECT_THROW(bad_env.read(bad), std::runtime_error);
 }
 
+TEST(MRNFStrategyTest, ClearanceMeasuresRotatedDirectionalExtent) {
+    using namespace lfs::training::mrnf_strategy;
+    const CameraClearanceSphere sphere{0.f, 0.f, 0.f, 1.f};
+    const CameraClearanceParams field{.spheres = &sphere, .num_spheres = 1};
+    const float scales[] = {std::log(0.4f), std::log(0.02f), std::log(0.02f)};
+    const float identity[] = {1.f, 0.f, 0.f, 0.f};
+    const float quarter_turn[] = {2.f, 0.f, 0.f, 2.f};
+    EXPECT_EQ(eval_camera_clearance_penetration(field, 1.3f, 0.f, 0.f), 0.f);
+    EXPECT_NEAR(eval_camera_clearance_penetration(field, 1.3f, 0.f, 0.f, scales, identity), 0.3f, 1.e-6f);
+    EXPECT_EQ(eval_camera_clearance_penetration(field, 1.3f, 0.f, 0.f, scales, quarter_turn), 0.f);
+    EXPECT_NEAR(eval_camera_clearance_penetration(field, 0.f, 1.3f, 0.f, scales, quarter_turn), 0.3f, 1.e-6f);
+    EXPECT_EQ(eval_camera_clearance_penetration(field, 0.f, 0.f, 0.f, scales, identity), 1.f);
+}
+
 TEST(MRNFStrategyTest, ServCameraClearanceHashExactnessTranslatedCoordsAndPerCameraMonotonicity) {
     using namespace lfs::training::mrnf_strategy;
 
@@ -4996,6 +5096,17 @@ TEST(MRNFStrategyTest, ServCameraClearanceHashExactnessTranslatedCoordsAndPerCam
     EXPECT_GE(cc.num_levels(), 2);
 
     const auto hp = cc.host_params();
+    auto direct = hp;
+    direct.num_levels = 0;
+    const float identity[] = {1.f, 0.f, 0.f, 0.f};
+    for (float sigma : {0.25f, 4.f}) {
+        const float scales[] = {std::log(sigma), -4.f, -4.f};
+        for (const auto& s : spheres) {
+            const float x = s.x + 1.3f / s.inv_r;
+            EXPECT_NEAR(eval_camera_clearance_penetration(hp, x, s.y, s.z, scales, identity),
+                        eval_camera_clearance_penetration(direct, x, s.y, s.z, scales, identity), 1.e-6f);
+        }
+    }
     auto brute_pen = [&](const float x, const float y, const float z) {
         float m = 0.0f;
         for (const auto& s : spheres) {
@@ -5359,6 +5470,38 @@ TEST(MRNFStrategyTest, ServSignedEvidenceBroadenedDecayRetireAndGlobalGrowthMode
 
     const auto se_dev = Tensor::from_vector(
         se_host, {N, static_cast<size_t>(kStateStride)}, Device::CUDA);
+
+    // The positive row is centred outside the sphere but its near support is at 0.7 r.
+    {
+        CameraClearance clearance;
+        ASSERT_TRUE(clearance.build_from_spheres({mrnf_strategy::CameraClearanceSphere{0.f, 0.f, 0.f, 1.f}}));
+        const auto field = clearance.kernel_params();
+        auto means = Tensor::from_vector(std::vector<float>{1.3f, 0.f, 0.f}, {1, 3}, Device::CUDA);
+        auto q = Tensor::from_vector(std::vector<float>{1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::full({1, 3}, std::log(0.4f), Device::CUDA);
+        auto op = Tensor::full({1}, raw_of(0.85f), Device::CUDA);
+        auto reach = Tensor::full({1}, 0.05f, Device::CUDA);
+        mrnf_strategy::launch_mrnf_decay(
+            op.ptr<float>(), scales.ptr<float>(), nullptr, 0, 0.01f, 0.f, 0.f, 1, nullptr,
+            nullptr, reach.ptr<float>(), true, false, 0.f, nullptr, 0, -1.f,
+            means.ptr<float>(), &field, se_dev.ptr<float>(), q.ptr<float>());
+        EXPECT_NEAR(op.cpu().to_vector()[0], raw_of(0.828f), 1.e-5f);
+        auto peak = Tensor::full({1}, 0.2f, Device::CUDA);
+        auto renders = Tensor::full({1}, 40.f, Device::CUDA);
+        auto eligible = Tensor::empty({1}, Device::CUDA, DataType::Bool);
+        auto key = Tensor::empty({1}, Device::CUDA);
+        mrnf_strategy::SubsurfaceEvidenceArgs evidence{};
+        evidence.camera_clearance = field;
+        evidence.means = means.ptr<float>();
+        evidence.rotations = q.ptr<float>();
+        evidence.log_scales = scales.ptr<float>();
+        evidence.signed_evidence = se_dev.ptr<float>();
+        mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+            peak.ptr<float>(), renders.ptr<float>(), op.ptr<float>(), nullptr, nullptr, nullptr, 0,
+            reach.ptr<float>(), 30.f, 0.5f, 0.04f, 1, eligible.ptr<bool>(), key.ptr<float>(), nullptr, &evidence);
+        EXPECT_TRUE(eligible.cpu().to_vector_bool()[0]);
+        EXPECT_LT(key.cpu().to_vector()[0], -0.6f);
+    }
 
     // 1. Outside-clearance opacity decay: carved (1) and strongly conflicted (2) receive accelerated
     //    decay and lose reach/solid-opacity shelter, while clean positive (0), weakly conflicted (3),

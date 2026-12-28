@@ -49,12 +49,15 @@ namespace lfs::training::mrnf_strategy {
             if (burial.camera_clearance.spheres != nullptr && burial.camera_clearance.num_spheres > 0 && have_means) {
                 clearance_pen = eval_camera_clearance_penetration(
                     burial.camera_clearance,
-                    burial.means[i * 3u + 0u], burial.means[i * 3u + 1u], burial.means[i * 3u + 2u]);
+                    burial.means[i * 3u + 0u], burial.means[i * 3u + 1u], burial.means[i * 3u + 2u],
+                    have_scales ? burial.log_scales + 3 * i : nullptr,
+                    burial.rotations ? burial.rotations + 4 * i : nullptr);
             }
             if (burial.signed_evidence != nullptr) {
                 const auto ev = signed_evidence::evaluate(
                     burial.signed_evidence + i * static_cast<size_t>(signed_evidence::kStateStride));
-                if (clearance_pen > 0.0f && !signed_evidence::has_strong_positive_consensus(ev)) {
+                if (clearance_pen > 0.0f && ((burial.rotations && clearance_pen > 0.15f) ||
+                                             !signed_evidence::has_strong_positive_consensus(ev))) {
                     if (clearance_pen > 0.35f) {
                         return 0.0f;
                     }

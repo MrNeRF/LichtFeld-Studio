@@ -1094,7 +1094,9 @@ namespace lfs::training {
         return output;
     }
 
-    void CalibrationCorrection::update() {
+    void CalibrationCorrection::update(const float scale) {
+        if (!(scale > 0.f))
+            return;
         const auto stream = getCurrentCUDAStream();
         const int points = tile_.side * tile_.side;
         LFS_ASSERT(partials_.is_valid() && partials_.device() == Device::CUDA);
@@ -1105,7 +1107,7 @@ namespace lfs::training {
             field_.set_stream(stream);
         auto row = reinterpret_cast<float2*>(field_.ptr<float>()) + slot_ * points;
         update_row<<<1, points, 3 * points * sizeof(float), stream>>>(row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants,
-                                                                      step_);
+                                                                      step_ * scale);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
         if (partials_producer_stream != stream && !core::is_stream_retired(partials_producer_stream) &&
             !core::bridgeStreams(stream, partials_producer_stream)) {

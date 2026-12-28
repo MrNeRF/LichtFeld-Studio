@@ -183,7 +183,8 @@ namespace lfs::training::mrnf_strategy {
         float* __restrict__ factor,
         const float* __restrict__ means,
         const CameraClearanceParams camera_clearance,
-        const float* __restrict__ signed_evidence) {
+        const float* __restrict__ signed_evidence,
+        const float* __restrict__ rotations) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -204,8 +205,9 @@ namespace lfs::training::mrnf_strategy {
             }
             if (!revoke && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 && means != nullptr) {
                 const float pen = eval_camera_clearance_penetration(
-                    camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
-                if (pen > 0.0f && !signed_evidence::has_strong_positive_consensus(ev))
+                    camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u],
+                    log_scales + 3 * idx, rotations ? rotations + 4 * idx : nullptr);
+                if (pen > 0.0f && ((rotations && pen > 0.15f) || !signed_evidence::has_strong_positive_consensus(ev)))
                     revoke = true;
             }
             if (revoke)
@@ -226,7 +228,8 @@ namespace lfs::training::mrnf_strategy {
         void* stream,
         const float* means,
         const CameraClearanceParams* camera_clearance,
-        const float* signed_evidence) {
+        const float* signed_evidence,
+        const float* rotations) {
 
         if (N == 0)
             return;
@@ -237,7 +240,7 @@ namespace lfs::training::mrnf_strategy {
             camera_clearance ? *camera_clearance : CameraClearanceParams{};
         mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(
             peak, renders, raw_opacities, log_scales, grace, keep_reach, log_size_floor, N, factor,
-            means, clearance_arg, signed_evidence);
+            means, clearance_arg, signed_evidence, rotations);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 
@@ -308,7 +311,9 @@ namespace lfs::training::mrnf_strategy {
             subsurf.means != nullptr) {
             clearance_pen = eval_camera_clearance_penetration(
                 subsurf.camera_clearance,
-                subsurf.means[idx * 3u + 0u], subsurf.means[idx * 3u + 1u], subsurf.means[idx * 3u + 2u]);
+                subsurf.means[idx * 3u + 0u], subsurf.means[idx * 3u + 1u], subsurf.means[idx * 3u + 2u],
+                subsurf.log_scales ? subsurf.log_scales + 3 * idx : nullptr,
+                subsurf.rotations ? subsurf.rotations + 4 * idx : nullptr);
         }
         if (subsurf.signed_evidence != nullptr && (kept || clearance_pen > 0.0f)) {
             ev = signed_evidence::evaluate(
@@ -317,7 +322,7 @@ namespace lfs::training::mrnf_strategy {
         }
         const bool clearance_retire =
             clearance_pen > 0.15f && ren >= grace &&
-            !(have_ev && signed_evidence::has_strong_positive_consensus(ev));
+            (subsurf.rotations || !(have_ev && signed_evidence::has_strong_positive_consensus(ev)));
         if (clearance_retire) {
             kept = false;
         } else if (kept && have_ev &&

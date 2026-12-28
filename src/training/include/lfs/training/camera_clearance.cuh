@@ -102,15 +102,55 @@ namespace lfs::training::mrnf_strategy {
             return nr2 < 1.0f ? (1.0f - ::sqrtf(nr2)) : 0.0f;
         }
 
+        // Inverse-rotate the camera ray into the local diagonal covariance frame.
+        // The largest axis bounds the directional standard deviation for every ray.
+        struct Extent {
+            float w, x, y, z;
+            float sx, sy, sz;
+            float margin;
+        };
+
+        LFS_CLEARANCE_FN Extent extent(const float* log_scales, const float* rotation) {
+            if (!log_scales || !rotation)
+                return {};
+            const float w = rotation[0], x = rotation[1], y = rotation[2], z = rotation[3];
+            const float inv = 1.f / ::sqrtf(::fmaxf(w * w + x * x + y * y + z * z, 1.e-24f));
+            const float sx = ::expf(log_scales[0]), sy = ::expf(log_scales[1]), sz = ::expf(log_scales[2]);
+            return {w * inv, x * inv, y * inv, z * inv, sx, sy, sz, 1.5f * ::fmaxf(sx, ::fmaxf(sy, sz))};
+        }
+
+        LFS_CLEARANCE_FN float penetration(const CameraClearanceSphere& sphere,
+                                           float x, float y, float z, const Extent& e) {
+            if (!(e.margin > 0.f))
+                return sphere_penetration(sphere, x, y, z);
+            const float dx = x - sphere.x, dy = y - sphere.y, dz = z - sphere.z;
+            const float d = ::sqrtf(dx * dx + dy * dy + dz * dz);
+            if ((d - e.margin) * sphere.inv_r >= 1.f)
+                return 0.f;
+            if (d == 0.f)
+                return 1.f;
+            // R^T v = v - w t + q_xyz x t, t = 2 q_xyz x v (unit quaternion wxyz).
+            const float tx = 2.f * (e.y * dz - e.z * dy);
+            const float ty = 2.f * (e.z * dx - e.x * dz);
+            const float tz = 2.f * (e.x * dy - e.y * dx);
+            const float a = e.sx * (dx - e.w * tx + e.y * tz - e.z * ty);
+            const float b = e.sy * (dy - e.w * ty + e.z * tx - e.x * tz);
+            const float c = e.sz * (dz - e.w * tz + e.x * ty - e.y * tx);
+            const float sigma = ::sqrtf(a * a + b * b + c * c) / d;
+            return ::fmaxf(0.f, 1.f - ::fmaxf(0.f, d - 1.5f * sigma) * sphere.inv_r);
+        }
+
     } // namespace clearance_detail
 
-    // Exact maximum camera-clearance penetration P_C(x) = max_j max(0, 1 - ||x - c_j|| / r_j) in [0, 1].
-    // Returns 0 when the clearance field is empty/invalid or the point lies outside every camera sphere.
+    // Point queries keep the original metric. With log-scales and a raw wxyz rotation,
+    // measure free-space penetration at the near 1.5-sigma support plane.
     LFS_CLEARANCE_FN float eval_camera_clearance_penetration(
         const CameraClearanceParams& params,
         const float x,
         const float y,
-        const float z) {
+        const float z,
+        const float* log_scales = nullptr,
+        const float* rotation = nullptr) {
         if (params.spheres == nullptr || params.num_spheres <= 0)
             return 0.0f;
 #ifdef __CUDA_ARCH__
@@ -122,19 +162,19 @@ namespace lfs::training::mrnf_strategy {
 #endif
         float max_pen = 0.0f;
 
-        if (params.num_spheres <= CameraClearanceParams::kDirectScanLimit || params.num_levels <= 0) {
+        const auto e = clearance_detail::extent(log_scales, rotation);
+        // Avoid unbounded cubic hash walks for very large clouds. All levels
+        // share the same packed sphere array, so the fallback is exact.
+        bool scan = params.num_spheres <= CameraClearanceParams::kDirectScanLimit || params.num_levels <= 0;
+        if (e.margin > 0.f) {
+            for (int lv = 0; lv < params.num_levels; ++lv)
+                scan |= e.margin * params.inv_cell[lv] > 2.f;
+        }
+        if (scan) {
             for (int i = 0; i < params.num_spheres; ++i) {
-                const CameraClearanceSphere s = params.spheres[i];
-                const float dx = x - s.x;
-                const float dy = y - s.y;
-                const float dz = z - s.z;
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                const float nr2 = d2 * (s.inv_r * s.inv_r);
-                if (nr2 < 1.0f) {
-                    const float pen = 1.0f - ::sqrtf(nr2);
-                    if (pen > max_pen)
-                        max_pen = pen;
-                }
+                max_pen = ::fmaxf(max_pen, clearance_detail::penetration(params.spheres[i], x, y, z, e));
+                if (max_pen >= 1.f)
+                    break;
             }
             return max_pen;
         }
@@ -147,15 +187,18 @@ namespace lfs::training::mrnf_strategy {
             if (keys == nullptr || ranges == nullptr || mask == 0u || !(inv_h > 0.0f))
                 continue;
 
-            const int32_t bx = clearance_detail::quantize_cell(x, params.origin_x, inv_h);
-            const int32_t by = clearance_detail::quantize_cell(y, params.origin_y, inv_h);
-            const int32_t bz = clearance_detail::quantize_cell(z, params.origin_z, inv_h);
-
-            for (int32_t ox = -1; ox <= 1; ++ox) {
-                for (int32_t oy = -1; oy <= 1; ++oy) {
-                    for (int32_t oz = -1; oz <= 1; ++oz) {
-                        const std::uint64_t key =
-                            clearance_detail::pack_cell_key(bx + ox, by + oy, bz + oz);
+            // Each sphere radius is bounded by one cell at its level. Search
+            // the cells intersecting the support box plus that one-cell halo.
+            const int32_t xmin = clearance_detail::quantize_cell(x - e.margin, params.origin_x, inv_h) - 1;
+            const int32_t ymin = clearance_detail::quantize_cell(y - e.margin, params.origin_y, inv_h) - 1;
+            const int32_t zmin = clearance_detail::quantize_cell(z - e.margin, params.origin_z, inv_h) - 1;
+            const int32_t xmax = clearance_detail::quantize_cell(x + e.margin, params.origin_x, inv_h) + 1;
+            const int32_t ymax = clearance_detail::quantize_cell(y + e.margin, params.origin_y, inv_h) + 1;
+            const int32_t zmax = clearance_detail::quantize_cell(z + e.margin, params.origin_z, inv_h) + 1;
+            for (int32_t ix = xmin; ix <= xmax; ++ix) {
+                for (int32_t iy = ymin; iy <= ymax; ++iy) {
+                    for (int32_t iz = zmin; iz <= zmax; ++iz) {
+                        const std::uint64_t key = clearance_detail::pack_cell_key(ix, iy, iz);
                         std::uint32_t slot = static_cast<std::uint32_t>(clearance_detail::hash_cell_key(key)) & mask;
                         for (std::uint32_t p = 0u; p < CameraClearanceParams::kMaxProbes; ++p) {
                             const std::uint64_t cur = keys[slot];
@@ -164,8 +207,8 @@ namespace lfs::training::mrnf_strategy {
                             if (cur == key) {
                                 const CameraClearanceRange r = ranges[slot];
                                 for (std::uint32_t k = 0u; k < r.count; ++k) {
-                                    const float pen = clearance_detail::sphere_penetration(
-                                        params.spheres[r.start + k], x, y, z);
+                                    const float pen = clearance_detail::penetration(
+                                        params.spheres[r.start + k], x, y, z, e);
                                     if (pen > max_pen)
                                         max_pen = pen;
                                 }

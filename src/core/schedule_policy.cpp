@@ -25,7 +25,7 @@ namespace lfs::core::param {
         return {.haze = rate, .solid = std::min(rate, per_step)};
     }
 
-    SchedulePolicy::SchedulePolicy(const OptimizationParameters& params)
+    SchedulePolicy::SchedulePolicy(const OptimizationParameters& params, const size_t training_views)
         : fast(params.fast_schedule && is_mrnf_strategy(params.strategy)),
           ppisp_warmup(params.ppisp_warmup_steps) {
         const int total = params.resolved_total_iterations();
@@ -56,9 +56,22 @@ namespace lfs::core::param {
             refine_rate = std::clamp(kClassicRefinements / refinements, 0.15, 1.50);
             opacity_decay = fast_opacity_decay_scales(static_cast<float>(refine_rate), params.refine_every);
 
-            grow_boost = 1.5f;
-            early_grow_fraction = 0.15f;
-            early_grow_end = iterations / 2;
+            // Keep small captures on their original schedule even with a short refinement interval.
+            paced_growth = params.max_cap > 0 && training_views >= 980 && training_views > 5 * every &&
+                           !params.use_lidar_priors &&
+                           canonical_training_profile_name(params.training_profile) == kTrainingProfileSfm;
+            if (paced_growth) {
+                lr_boost = std::min(lr_boost, 1.25f);
+                // Preserve the spacing of 1/4, 3/4 and 3/2 epochs on short schedules.
+                const double epoch = std::min<double>(training_views, iterations / 7.5);
+                sh_promotions = {std::max(1, static_cast<int>(std::lround(0.25 * epoch))),
+                                 std::max(2, static_cast<int>(std::lround(0.75 * epoch))),
+                                 std::max(3, static_cast<int>(std::lround(1.50 * epoch)))};
+            } else {
+                grow_boost = 1.5f;
+                early_grow_fraction = 0.15f;
+                early_grow_end = iterations / 2;
+            }
             ramp_scale = static_cast<float>(params.iterations) / static_cast<float>(kClassicIterations);
 
             const auto rescale = [ratio = iterations / kClassicIterations](int& step) {

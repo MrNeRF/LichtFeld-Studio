@@ -37,9 +37,12 @@ namespace lfs::core::param {
     // missing steps. A default policy is the classic one.
     struct LFS_CORE_API SchedulePolicy {
         SchedulePolicy() = default;
-        explicit SchedulePolicy(const OptimizationParameters& params);
+        explicit SchedulePolicy(const OptimizationParameters& params, size_t training_views = 0);
 
         bool fast = false;
+        // Requires the actual static training split. The GUI step scaler may be overridden.
+        bool paced_growth = false;
+        std::array<int, 3> sh_promotions{};
 
         // First steps and warm-up lengths.
         int gradient_loss_start = 2'000;

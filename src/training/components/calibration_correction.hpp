@@ -57,7 +57,9 @@ namespace lfs::training {
         // resolution, read through the field: bilinear over the valid taps, renormalised, and invalid (zero) where
         // no tap is valid or the sample falls outside.
         core::Tensor follow(const core::Tensor& prior, bool normal) const;
-        void update();
+        // Keep sampling the fitted field after the solver stops moving it.
+        static float update_scale(int iteration, int iterations);
+        void update(float scale = 1.f);
         // A report before the start step would only show the zero field.
         static bool report_due(int iteration, int total_iterations, int start_iteration);
         void report(int iteration) const;

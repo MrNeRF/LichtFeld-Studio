@@ -738,6 +738,33 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
     EXPECT_GT(fast_exchange, strategy.debug_state(5'000, 100'000).exchange_quota);
 }
 
+TEST(MrnfAutomaticScheduleTest, PacedGrowthRequiresLargeStaticFastSplit) {
+    OptimizationParameters p;
+    p.strategy = "mrnf";
+    p.fast_schedule = true;
+    p.max_cap = 5'000'000;
+    p.refine_every = 196;
+    p.iterations = 57'900;
+    p.image_count_scaler = 8.52f;
+    const SchedulePolicy large(p, 2556);
+    ASSERT_TRUE(large.paced_growth);
+    EXPECT_EQ(large.sh_promotions, (std::array<int, 3>{639, 1917, 3834}));
+    EXPECT_FLOAT_EQ(large.lr_boost, 1.25f);
+    EXPECT_FLOAT_EQ(large.grow_boost, 1.f);
+    EXPECT_EQ(large.early_grow_end, -1);
+    EXPECT_FALSE(SchedulePolicy(p, 980).paced_growth);
+    EXPECT_TRUE(SchedulePolicy(p, 981).paced_growth);
+    p.refine_every = 100;
+    EXPECT_FALSE(SchedulePolicy(p, 979).paced_growth);
+    p.iterations = 1000;
+    EXPECT_EQ(SchedulePolicy(p, 2556).sh_promotions[2], 200);
+    p.use_lidar_priors = true;
+    EXPECT_FALSE(SchedulePolicy(p, 2556).paced_growth);
+    p.use_lidar_priors = false;
+    p.fast_schedule = false;
+    EXPECT_FALSE(SchedulePolicy(p, 2556).paced_growth);
+}
+
 TEST(MrnfAutomaticScheduleTest, CoarseStageLimitsGrowthAndBlobSeeding) {
     auto splat = make_minimal_splat(16, 0);
     MRNF strategy(splat);

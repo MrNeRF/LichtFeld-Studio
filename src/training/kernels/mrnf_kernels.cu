@@ -482,7 +482,8 @@ namespace lfs::training::mrnf_strategy {
         float opacity_decay_solid,
         const float* __restrict__ means,
         const CameraClearanceParams camera_clearance,
-        const float* __restrict__ signed_evidence) {
+        const float* __restrict__ signed_evidence,
+        const float* __restrict__ rotations) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -507,14 +508,17 @@ namespace lfs::training::mrnf_strategy {
         // distinct physical cameras anywhere in the scene, lose reach shelter and receive accelerated opacity
         // decay so near-camera shells and view-dependent floaters dissolve before filling capacity.
         float clearance_pen = 0.0f;
+        float penetration = 0.0f;
         if (!is_planar_wall && camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0 &&
             means != nullptr) {
             const float pen = eval_camera_clearance_penetration(
-                camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
+                camera_clearance, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u],
+                log_scales + 3 * idx, rotations ? rotations + 4 * idx : nullptr);
+            penetration = pen;
             if (pen > 0.0f) {
                 const bool protected_close_surface =
                     have_ev && signed_evidence::has_strong_positive_consensus(ev);
-                if (!protected_close_surface)
+                if (!protected_close_surface || (rotations && pen > 0.15f))
                     clearance_pen = pen;
             }
         }
@@ -558,8 +562,12 @@ namespace lfs::training::mrnf_strategy {
                     // while keeping strong decay on translucent floaters.
                     eff_delta = opacity_delta * (0.35f + 0.65f * one_minus * one_minus);
                 } else {
-                    // Legacy non-LiDAR opaque-preserving decay.
+                    // Fade opaque relief continuously even below the hard clearance
+                    // threshold or before contradiction reaches carving consensus.
+                    const float negative = fmaxf(0.f, -ev.signed_ratio) * fminf(1.f, ev.n_eff / 4.f);
+                    const float risk = rotations ? fminf(1.f, fmaxf(penetration / 0.15f, negative)) : 0.f;
                     eff_delta = opacity_delta * one_minus * one_minus;
+                    eff_delta += risk * (opacity_delta - eff_delta);
                 }
             } else if (opacity_decay_solid >= 0.0f) {
                 // Translucent splats take the full decay, solid ones their own rate.
@@ -618,7 +626,10 @@ namespace lfs::training::mrnf_strategy {
                 s_b = ls[1];
             }
             const float s_mid = fmaxf(s_a, s_b);
-            const float soft_cap = s_mid + log_soft_elongation;
+            // Grazing views can expose the thinnest axis. Only pull toward that
+            // stricter bound on intruders or confirmed multiview contradictions.
+            const bool suspect = rotations && (clearance_pen > 0.15f || evidence_decay_boost > 0.f);
+            const float soft_cap = (suspect ? fminf(s_a, s_b) : s_mid) + log_soft_elongation;
             if (s_max > soft_cap) {
                 // Soft decoupled pull on s_max only; hard cap and outward Adam momentum clamp run in trainer.
                 constexpr float kSoftPullFrac = 0.12f;
@@ -650,7 +661,8 @@ namespace lfs::training::mrnf_strategy {
         const float opacity_decay_solid,
         const float* means,
         const CameraClearanceParams* camera_clearance,
-        const float* signed_evidence) {
+        const float* signed_evidence,
+        const float* rotations) {
 
         if (N == 0)
             return;
@@ -678,14 +690,14 @@ namespace lfs::training::mrnf_strategy {
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence);
+                        means, clearance_arg, signed_evidence, rotations);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence);
+                        means, clearance_arg, signed_evidence, rotations);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -694,14 +706,14 @@ namespace lfs::training::mrnf_strategy {
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence);
+                        means, clearance_arg, signed_evidence, rotations);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence);
+                        means, clearance_arg, signed_evidence, rotations);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -711,14 +723,14 @@ namespace lfs::training::mrnf_strategy {
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                    means, clearance_arg, signed_evidence);
+                    means, clearance_arg, signed_evidence, rotations);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                    means, clearance_arg, signed_evidence);
+                    means, clearance_arg, signed_evidence, rotations);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

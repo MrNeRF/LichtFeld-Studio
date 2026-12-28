@@ -472,6 +472,9 @@ namespace lfs::training {
 
     void MRNF::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
         _temporal_motion = std::move(motion);
+        // The optimizer already holds the temporal checkpoint's rates.
+        if (_params && _temporal_motion)
+            _schedule = lfs::core::param::SchedulePolicy(*_params);
         sync_ray_depth();
     }
 
@@ -479,6 +482,7 @@ namespace lfs::training {
         if (motion.empty() || motion.size() != _splat_data->size())
             throw std::invalid_argument("Temporal motion must have one row per Gaussian");
         _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+        refresh_capture_schedule();
         sync_ray_depth();
         // Blob seeding has no timestamp or parent motion for the new rows.
         cancel_blob_seeding();
@@ -498,6 +502,10 @@ namespace lfs::training {
             _optimizer->set_ray_depth_guard(false, {});
         }
         _initial_active = _splat_data->size();
+        full_res_start_iter_ = 1;
+        full_res_entry_active_ = _initial_active;
+        previous_resolution_cap_ = _coarse_resolution_cap = 1.0f;
+        first_window_at_resolution_ = false;
         reset_exchange_state();
         _densify_n_required_peak_bytes = 0;
         _densify_n_allocated_peak_bytes = 0;
@@ -590,6 +598,7 @@ namespace lfs::training {
         lfs::training::sh_value::apply_shN_value_quant(*_splat_data);
 
         _optimizer = create_optimizer(*_splat_data, *_params);
+        refresh_capture_schedule();
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
         _scheduler = create_scheduler(*_params, *_optimizer);
         _mean_lr_unscaled = _params->means_lr;
@@ -672,6 +681,7 @@ namespace lfs::training {
             _camera_clearance_seed_synced = (steps > 0);
         }
         _views = std::move(views);
+        refresh_capture_schedule();
         std::vector<SupportEnvelopeCameraSample> env_cameras;
         const bool collect_env = should_build_support_envelope();
         const bool collect_clearance = should_build_camera_clearance();
@@ -978,9 +988,9 @@ namespace lfs::training {
         // The next post_backward injects mean noise on these rows with the means rate that
         // step(backward_iter) sets: apply it right after the rows' Adam update instead.
         if (allow_noise && _bounds_valid && _optimizer && static_cast<size_t>(backward_iter) < _params->iterations) {
-            const double next_mean_lr =
-                (_mean_lr_unscaled * _mean_lr_gamma) * static_cast<double>(_bounds.median_size);
-            const float lr_mean = static_cast<float>(next_mean_lr);
+            const double scaled_next_mean_lr =
+                next_mean_lr(backward_iter) * static_cast<double>(_bounds.median_size);
+            const float lr_mean = static_cast<float>(scaled_next_mean_lr);
             const float noise_weight = _params->means_noise_weight;
             auto& noise = out.noise;
             const double scale = static_cast<double>(lr_mean) * static_cast<double>(noise_weight);
@@ -1212,12 +1222,15 @@ namespace lfs::training {
         const bool noise_injected_fused = std::exchange(_noise_injected_fused, false);
 
         // The only degree-bump site is post-commit when refining,
-        // otherwise immediately. Same cadence as before — bump when
-        // iter % sh_degree_interval == 0 — but never duplicated across branches.
+        // otherwise immediately. Respect explicit SH intervals on all captures.
         // On refining steps, bump after refine() so densify/commit sees the prior
         // degree and the next forward first samples rest SH on a stable model.
         const bool refining_this_iter = is_refining(iter);
-        const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
+        const int degree = _splat_data->get_active_sh_degree();
+        const bool scheduled_degree = _schedule.paced_growth && _params->sh_degree_interval == 1 &&
+                                      degree >= 0 && degree < 3;
+        const bool degree_bump_due = scheduled_degree ? iter >= _schedule.sh_promotions[degree]
+                                                      : iter % _params->sh_degree_interval == 0;
 
         if (!_topology_frozen && _params->stop_refine > 0 &&
             iter == static_cast<int>(_params->stop_refine)) {
@@ -3032,7 +3045,7 @@ namespace lfs::training {
             _params->opacity_decay * opacity_scales.solid,
             have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
             use_clearance ? &clearance_params : nullptr,
-            se_ptr);
+            se_ptr, _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr);
     }
 
     void MRNF::enforce_max_cap() {
@@ -3509,6 +3522,18 @@ namespace lfs::training {
             if (!idx.is_valid() || idx.numel() == 0)
                 return;
             const size_t cnt = static_cast<size_t>(idx.numel());
+            if (_schedule.paced_growth) {
+                const auto zeros = Tensor::zeros({cnt}, dev);
+                for (auto* rows : {&_exchange_window_views, &_step_blend_peak, &_edge_score_sum,
+                                   &_edge_view_scores, &_precomputed_edge_scores, &_splat_data->_max_screen_share})
+                    if (rows->is_valid() && rows->numel() == n)
+                        rows->index_put_(idx, zeros);
+                auto& info = _splat_data->_densification_info;
+                if (info.is_valid() && info.ndim() == 2 && info.shape()[1] == n) {
+                    for (size_t row = 0; row < info.shape()[0]; ++row)
+                        info.slice(0, row, row + 1).squeeze(0).index_put_(idx, zeros);
+                }
+            }
             if (_refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
                 _refine_weight_max.index_put_(idx, Tensor::zeros({cnt}, dev));
             }
@@ -3568,19 +3593,27 @@ namespace lfs::training {
             if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid()) {
                 cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
             }
-            auto cand_idx = cand_mask.nonzero().squeeze(-1);
-            if (!cand_idx.is_valid() || cand_idx.numel() == 0) {
-                // Fallback to slightly higher threshold if everything is already >= 0.05.
+            size_t eligible = cand_mask.count_nonzero();
+            if (eligible == 0) {
+                // Fall back to the next opacity band only if the weaker band is empty.
                 cand_mask = op_flat < -1.7346f; // opacity < 0.15
                 if (_free_mask.is_valid() && static_cast<size_t>(_free_mask.numel()) == n)
                     cand_mask = cand_mask.logical_and(_free_mask.logical_not());
                 if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid())
                     cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
-                cand_idx = cand_mask.nonzero().squeeze(-1);
+                eligible = cand_mask.count_nonzero();
             }
-            if (cand_idx.is_valid() && cand_idx.numel() > 0) {
-                const size_t count = std::min<size_t>(remaining, static_cast<size_t>(cand_idx.numel()));
-                auto target_idx = cand_idx.slice(0, 0, count).contiguous();
+            if (eligible > 0) {
+                const size_t count = std::min(remaining, eligible);
+                Tensor target_idx;
+                if (_schedule.paced_growth) {
+                    // Logits are monotone in opacity. Rank all eligible donors independently of Morton order.
+                    target_idx = Tensor::empty({count}, dev, DataType::Int64);
+                    mrnf_strategy::launch_lowest_eligible_rows(
+                        op_flat.ptr<float>(), cand_mask.ptr<bool>(), n, count, target_idx.ptr<int64_t>());
+                } else {
+                    target_idx = cand_mask.nonzero().squeeze(-1).slice(0, 0, count).contiguous();
+                }
                 const int64_t s0 = static_cast<int64_t>(total_inserted);
                 const int64_t s1 = static_cast<int64_t>(total_inserted + count);
                 auto pos = pos_all.slice(0, s0, s1).contiguous();
@@ -3927,6 +3960,20 @@ namespace lfs::training {
                iter >= static_cast<int>(_params->grow_until_iter);
     }
 
+    double MRNF::next_mean_lr(const int iter) const {
+        const double end = _params->means_lr_end;
+        if (!_schedule.paced_growth || !(_mean_lr_unscaled > 0 && end > 0) || iter <= 0)
+            return _mean_lr_unscaled * _mean_lr_gamma;
+        // Exponential decay on F(t) = (t + t^2)/2. Take the fraction of the remaining
+        // log distance, so resuming or restarting means decay preserves the endpoint.
+        const double total = std::max(1.0, static_cast<double>(_params->iterations) - 1);
+        if (iter >= total)
+            return end;
+        const double prev = iter - 1;
+        const double fraction = (total + 2 * prev + 1) / ((total - prev) * (2 * total + prev));
+        return _mean_lr_unscaled * std::pow(end / _mean_lr_unscaled, fraction);
+    }
+
     void MRNF::step(int iter) {
         LOG_TIMER("MRNF::step");
         if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
@@ -3943,7 +3990,7 @@ namespace lfs::training {
             }
             _optimizer->zero_grad(iter);
 
-            _mean_lr_unscaled *= _mean_lr_gamma;
+            _mean_lr_unscaled = next_mean_lr(iter);
             _scale_lr_current *= _scale_lr_gamma;
             _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current);
             sync_mean_learning_rate();
@@ -4032,6 +4079,7 @@ namespace lfs::training {
         // Later versions may append fields; a reader takes the ones it knows.
         constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
         // Optional append-only tags written after the v1/v2 trailing payload so older readers ignore them.
+        constexpr uint32_t CAPACITY_TRAILER_TAG = 0x43415031u;         // "CAP1"
         constexpr uint32_t SUPPORT_ENVELOPE_TRAILER_TAG = 0x53454E56u; // "SENV"
         constexpr uint32_t CAMERA_CLEARANCE_TRAILER_TAG = 0x43434C52u; // "CCLR"
         constexpr uint32_t SIGNED_EVIDENCE_TRAILER_TAG = 0x53455631u;  // "SEV1"
@@ -4104,6 +4152,15 @@ namespace lfs::training {
             os.write(reinterpret_cast<const char*>(&ev_ver), sizeof(ev_ver));
             os << _signed_evidence;
         }
+        if (_schedule.paced_growth) {
+            const uint64_t entry = full_res_entry_active_;
+            os.write(reinterpret_cast<const char*>(&CAPACITY_TRAILER_TAG), sizeof(CAPACITY_TRAILER_TAG));
+            os.write(reinterpret_cast<const char*>(&full_res_start_iter_), sizeof(full_res_start_iter_));
+            os.write(reinterpret_cast<const char*>(&entry), sizeof(entry));
+            os.write(reinterpret_cast<const char*>(&previous_resolution_cap_), sizeof(previous_resolution_cap_));
+            const uint8_t first = first_window_at_resolution_;
+            os.write(reinterpret_cast<const char*>(&first), sizeof(first));
+        }
     }
 
     void MRNF::deserialize_trailing_state(std::istream& is) {
@@ -4144,7 +4201,21 @@ namespace lfs::training {
             }
             if (is.gcount() != static_cast<std::streamsize>(sizeof(trailer_tag)))
                 break;
-            if (trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
+            if (trailer_tag == CAPACITY_TRAILER_TAG) {
+                uint64_t entry = 0;
+                using lfs::core::serialization_detail::read_exact;
+                read_exact(is, &full_res_start_iter_, sizeof(full_res_start_iter_), "MRNF full resolution start");
+                read_exact(is, &entry, sizeof(entry), "MRNF full resolution population");
+                read_exact(is, &previous_resolution_cap_, sizeof(previous_resolution_cap_), "MRNF resolution cap");
+                uint8_t first = 0;
+                read_exact(is, &first, sizeof(first), "MRNF first resolution window");
+                if (first > 1 || full_res_start_iter_ < 1 || entry > INT_MAX ||
+                    !(previous_resolution_cap_ > 0.f && previous_resolution_cap_ <= 1.f))
+                    throw std::runtime_error("Invalid MRNF capacity state");
+                full_res_entry_active_ = entry;
+                first_window_at_resolution_ = first != 0;
+                _coarse_resolution_cap = previous_resolution_cap_;
+            } else if (trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
                 _support_envelope.read(is);
             } else if (trailer_tag == CAMERA_CLEARANCE_TRAILER_TAG) {
                 _camera_clearance.read(is);
@@ -4450,6 +4521,10 @@ namespace lfs::training {
         std::swap(_free_mask, source._free_mask);
         reset_exchange_state();
         std::swap(_initial_active, source._initial_active);
+        std::swap(full_res_start_iter_, source.full_res_start_iter_);
+        std::swap(full_res_entry_active_, source.full_res_entry_active_);
+        std::swap(previous_resolution_cap_, source.previous_resolution_cap_);
+        std::swap(first_window_at_resolution_, source.first_window_at_resolution_);
         if (source._opportunity_error.is_valid() && persistent_growth()) {
             std::swap(_exchange_windows, source._exchange_windows);
             std::swap(_opportunity_error, source._opportunity_error);
@@ -4513,7 +4588,7 @@ namespace lfs::training {
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(resolved_params, _splat_data));
-        _schedule = lfs::core::param::SchedulePolicy(*_params);
+        refresh_capture_schedule();
         if (renderer_changed || was_persistent != persistent_growth())
             reset_exchange_state();
         if ((support_changed || renderer_changed) && params.gut && params.opacity_decay_rendered_only)
@@ -4546,6 +4621,57 @@ namespace lfs::training {
             _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current);
             sync_mean_learning_rate();
         }
+    }
+
+    void MRNF::refresh_capture_schedule() {
+        if (!_params)
+            return;
+        const size_t views = !temporal_run_ && !_temporal_motion && persistent_growth() ? _views->size() : 0;
+        const auto previous = _schedule;
+        _schedule = lfs::core::param::SchedulePolicy(*_params, views);
+        // create_optimizer starts with the parameter-only policy. A dataset may also
+        // arrive after initialization. Preserve any annealing already applied.
+        if (_optimizer && (previous.paced_growth || _schedule.paced_growth) && previous.lr_boost != _schedule.lr_boost) {
+            const double ratio = static_cast<double>(_schedule.lr_boost) / previous.lr_boost;
+            for (const auto group : {ParamType::Opacity, ParamType::Scaling, ParamType::Rotation, ParamType::ShN})
+                _optimizer->set_param_lr(group, _optimizer->get_param_lr(group) * ratio);
+            _scale_lr_current *= ratio;
+        }
+    }
+
+    void MRNF::on_resolution_stage_change(const int iter) {
+        if (!_schedule.paced_growth || _topology_frozen || previous_resolution_cap_ == _coarse_resolution_cap)
+            return;
+        // Smaller cameras can already be at half resolution during the quarter
+        // phase. Rebase once at the global boundary, never on alternating views.
+        if (previous_resolution_cap_ < _coarse_resolution_cap && _coarse_resolution_cap < 1.f &&
+            iter < _schedule.coarse_quarter_end)
+            return;
+        const float previous = std::exchange(previous_resolution_cap_, _coarse_resolution_cap);
+        if (_coarse_resolution_cap <= previous)
+            return; // entering the initial coarse stage
+        if (_coarse_resolution_cap >= 1.0f) {
+            full_res_start_iter_ = iter;
+            full_res_entry_active_ = active_count();
+        }
+
+        first_window_at_resolution_ = true;
+        // Discard the unfinished window before the next pre-render refinement.
+        // Keep lifetime peak, coverage and birth statistics in their original units.
+        for (auto* rows : {&_refine_weight_max, &_rendered_count, &_step_blend_peak,
+                           &_splat_data->_densification_info, &_splat_data->_max_screen_share})
+            if (rows->is_valid())
+                rows->zero_();
+        reset_exchange_window_outputs();
+        reset_edge_accumulator();
+        _precomputed_edge_scores = {};
+        _edge_precompute_valid = false;
+
+        // A coarse sample represents one observation per 2x2 fine pixels.
+        const float retention = previous < 0.35f && _coarse_resolution_cap >= 1.0f ? 1.f / 16.f : 1.f / 4.f;
+        for (auto* rows : {&_opportunity_error, &_exchange_importance_sum})
+            if (rows->is_valid())
+                rows->mul_(retention);
     }
 
     void MRNF::restart_mean_lr() {
