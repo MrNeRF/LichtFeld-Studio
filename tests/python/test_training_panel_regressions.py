@@ -527,7 +527,7 @@ def test_failed_temporal_relock_shows_native_error_and_keeps_manual_state(
     assert not panel._step_scaling_auto_effective()
 
 
-def test_manual_iteration_edit_marks_native_static_override(
+def test_manual_iteration_edit_keeps_step_scaling_locked_and_scales_repeated_edits(
     training_panel_module, monkeypatch
 ):
     params = _ParamsStub()
@@ -537,14 +537,30 @@ def test_manual_iteration_edit_marks_native_static_override(
     panel = training_panel_module.TrainingPanel()
 
     assert panel._step_scaling_auto_effective()
-    assert panel._set_iterations(params, 50_000)
-    assert params.scaled_iteration_calls == [(50_000, True)]
+    assert panel._set_iterations(params, 90)
+    assert params.scaled_iteration_calls == [(90, True)]
     assert params.auto_schedule_static_manual_override
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
+
+    # Subsequent edits while the padlock remains locked must continue step-scaling.
+    assert panel._set_iterations(params, 60_000)
+    assert params.scaled_iteration_calls == [(90, True), (60_000, True)]
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
+
+    # Explicitly unlocking disables coupled step scaling until re-locked.
+    panel._on_step_scaling_lock_toggle()
+    assert params.lock_calls == [(False, False)]
     assert not panel._step_scaling_auto_effective()
     assert panel._step_scaling_lock_icon().endswith("/unlocked.png")
 
+    assert panel._set_iterations(params, 75_000)
+    assert params.iterations == 75_000
+    assert params.scaled_iteration_calls == [(90, True), (60_000, True)]
+
     panel._on_step_scaling_lock_toggle()
-    assert params.lock_calls == [(True, True)]
+    assert params.lock_calls == [(False, False), (True, True)]
     assert not params.auto_schedule_static_manual_override
     assert panel._step_scaling_auto_effective()
     assert panel._step_scaling_lock_icon().endswith("/locked.png")

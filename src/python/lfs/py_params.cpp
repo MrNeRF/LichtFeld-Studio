@@ -855,22 +855,44 @@ namespace lfs::python {
         }
         const bool selects_schedule = !vis::ParameterManager::runInProgress() && !temporal_training_scene();
         modify_params([&](auto& p) {
-            // Before a run, a new count scales the classic schedule. The default count brings back the default steps
-            // themselves, because scaling a shorter schedule back up would round them.
+            // Before a run, a new count scales the classic schedule. Recompute untouched step fields
+            // from the unscaled strategy baseline so scaling down (e.g. clamping refine_every to 1)
+            // and back up does not accumulate rounding or clamping error.
             auto source = p;
             const bool selects_linear =
                 selects_schedule && target != p.iterations && core::param::is_mrnf_strategy(p.strategy);
-            if (selects_schedule && target != p.iterations) {
-                if (p.fast_schedule) {
-                    source = vis::ParameterManager::classicSchedule(p);
-                } else if (core::param::is_mrnf_strategy(p.strategy)) {
-                    auto defaults = p;
-                    defaults.apply_classic_mrnf_schedule_defaults(p.image_count_scaler);
-                    if (target == defaults.iterations)
-                        source = std::move(defaults);
-                }
+            if (selects_schedule && target != p.iterations && p.fast_schedule) {
+                source = vis::ParameterManager::classicSchedule(p);
             }
             auto candidate = source.scaled_to_iterations(target);
+            if (selects_schedule && target != p.iterations && source.steps_scaler > 0.0f) {
+                auto baseline = OptimizationParameters::defaults_for_strategy(source.strategy);
+                if (canonical_training_profile_name(source.training_profile) == kTrainingProfileLidar) {
+                    baseline.apply_training_profile(kTrainingProfileLidar);
+                }
+                baseline.fast_schedule = false;
+                const auto previous = baseline.scaled_to_iterations(source.iterations);
+                if (std::abs(source.steps_scaler - previous.steps_scaler) <=
+                    1e-4f * previous.steps_scaler + 1e-7f) {
+                    const auto ideal = baseline.scaled_to_iterations(target);
+                    bool any_untouched = false;
+                    for (const auto& field : step_counts) {
+                        if (source.*field.member == previous.*field.member) {
+                            candidate.*field.member = ideal.*field.member;
+                            any_untouched = true;
+                        }
+                    }
+                    for (const auto& field : step_lists) {
+                        if (source.*field.member == previous.*field.member) {
+                            candidate.*field.member = ideal.*field.member;
+                            any_untouched = true;
+                        }
+                    }
+                    if (any_untouched) {
+                        candidate.steps_scaler = ideal.steps_scaler;
+                    }
+                }
+            }
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
             if (selects_linear)

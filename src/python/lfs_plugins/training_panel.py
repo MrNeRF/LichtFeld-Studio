@@ -1635,7 +1635,7 @@ class TrainingPanel(Panel):
             return False
         if getattr(params, "temporal_training", False):
             return not bool(getattr(params, "temporal_auto_manual", False))
-        return not bool(getattr(params, "auto_schedule_static_manual_override", False))
+        return True
 
     def _step_scaling_lock_tooltip(self):
         if self._step_scaling_auto_effective():

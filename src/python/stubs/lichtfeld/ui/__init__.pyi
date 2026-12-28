@@ -2175,7 +2175,7 @@ def open_video_file_dialog() -> str:
 
 def open_slam_capture_file_dialog() -> str:
     """
-    Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
+    Open a file dialog to select a video, MCAP, or ROS bag SLAM capture. Returns empty string if cancelled.
     """
 
 def open_slam_capture_files_dialog() -> list[str]:

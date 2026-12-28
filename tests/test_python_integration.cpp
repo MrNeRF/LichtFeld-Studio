@@ -1558,6 +1558,81 @@ result_values = [
     EXPECT_FLOAT_EQ(result.values[2], 45'000.0F);
 }
 
+TEST_F(PythonIntegrationTest, SetScaledIterationsRecoversExactScheduleAfterSmallIntermediateEdit) {
+    lfs::vis::ParameterManager param_manager;
+    ASSERT_TRUE(param_manager.ensureLoaded());
+    lfs::core::param::TrainingParameters params;
+    params.optimization = lfs::core::param::OptimizationParameters::lidar_defaults("mrnf");
+    params.optimization.apply_classic_mrnf_schedule_defaults(5.5f);
+    param_manager.setSessionDefaults(params);
+
+    lfs::vis::TrainerManager trainer_manager;
+    TestVisualizer viewer;
+    viewer.on_viewer_thread = true;
+
+    struct ScopedManagers {
+        lfs::vis::ParameterManager* prev_params = lfs::python::get_parameter_manager();
+        lfs::vis::TrainerManager* prev_trainer = lfs::python::get_trainer_manager();
+        lfs::vis::Visualizer* prev_viewer = lfs::python::get_visualizer();
+        ScopedManagers(lfs::vis::ParameterManager* pm,
+                       lfs::vis::TrainerManager* tm,
+                       lfs::vis::Visualizer* v) {
+            lfs::vis::services().set(pm);
+            lfs::python::set_parameter_manager(pm);
+            lfs::python::set_trainer_manager(tm);
+            lfs::python::set_visualizer(v);
+        }
+        ~ScopedManagers() {
+            lfs::python::set_visualizer(prev_viewer);
+            lfs::python::set_trainer_manager(prev_trainer);
+            lfs::python::set_parameter_manager(prev_params);
+            lfs::vis::services().set(prev_params);
+        }
+    } scoped(&param_manager, &trainer_manager, &viewer);
+
+    const auto result = runPythonTensorSnippet(R"PY(
+import lichtfeld as lf
+p = lf.optimization_params()
+# Scaling down to a tiny intermediate value clamps refine_every to 1, then scaling back up
+# must recover the exact unrounded schedule instead of amplifying clamped values.
+p.set_scaled_iterations(90, manual_override=True)
+assert p.get("refine_every") == 1
+assert p.get("stop_refine") == 86
+p.set_scaled_iterations(60000, manual_override=True)
+assert p.get("refine_every") == 326, f"expected 326, got {p.get('refine_every')}"
+assert p.get("stop_refine") == 57000, f"expected 57000, got {p.get('stop_refine')}"
+assert p.get("grow_until_iter") == 55000, f"expected 55000, got {p.get('grow_until_iter')}"
+assert abs(p.steps_scaler - 2.0) < 1e-5, f"expected 2.0, got {p.steps_scaler}"
+save_steps = list(p.save_steps)
+
+# Custom step overrides still scale proportionally rather than resetting to baseline.
+p.set("stop_refine", 40000)
+p.set_scaled_iterations(30000, manual_override=True)
+custom_stop_after = p.get("stop_refine")
+custom_refine_after = p.get("refine_every")
+
+result_shape = (7,)
+result_values = [
+    float(save_steps[0]),
+    float(save_steps[1]),
+    float(custom_stop_after),
+    float(custom_refine_after),
+    float(p.iterations),
+    float(p.get("grow_until_iter")),
+    float(p.steps_scaler),
+]
+)PY");
+
+    ASSERT_EQ(result.values.size(), 7u);
+    EXPECT_FLOAT_EQ(result.values[0], 14'000.0F);
+    EXPECT_FLOAT_EQ(result.values[1], 60'000.0F);
+    EXPECT_FLOAT_EQ(result.values[2], 20'000.0F);
+    EXPECT_FLOAT_EQ(result.values[3], 163.0F);
+    EXPECT_FLOAT_EQ(result.values[4], 30'000.0F);
+    EXPECT_FLOAT_EQ(result.values[5], 27'500.0F);
+    EXPECT_FLOAT_EQ(result.values[6], 1.0F);
+}
+
 TEST_F(PythonIntegrationTest, OffThreadStartTrainingPropagatesPreflightRejection) {
     using namespace std::chrono_literals;
 
