@@ -817,18 +817,26 @@ namespace {
         return protobuf(1, protobuf(1, header)) + settings;
     }
 
-    // Osmo 360 II (dvtm_OQ102.proto) writes stream.4.1 = 1 and stores per-frame
-    // [color_mode, bit_depth] in frame.camera.14.1 on Stream 3 while Stream 4 omits field 14.
-    std::string djiOq102Sample(const std::optional<uint8_t> frame_mode,
-                               const uint8_t bit_depth = 10,
-                               const uint8_t stream_mode = 1) {
+    // Osmo 360 II (dvtm_OQ102.proto) stores clip color mode in stream.2.4.1 (empty submessage
+    // for Normal 10-bit, 19 for D-Log M), matching dvtm_AVATA360.proto and dvtm_eagle4_wa530.proto.
+    // Real captures also emit stream.4.1 = 1 and a constant frame.camera.14.1 = [19, 10] on
+    // Stream 3 even in Normal 10-bit mode, which must not trigger Log detection.
+    std::string djiOq102Sample(const std::optional<uint8_t> color_mode,
+                               const bool include_frame_field14 = true,
+                               const uint8_t stream_field4 = 1) {
         const auto header = protobuf(1, "dvtm_OQ102.proto");
-        const auto stream_block = protobuf(2, protobuf(4, std::string{'\x08', static_cast<char>(stream_mode)}));
+        std::string nested;
+        if (color_mode) {
+            const std::string mode_payload =
+                *color_mode ? std::string{'\x08', static_cast<char>(*color_mode)} : std::string{};
+            nested = protobuf(4, mode_payload);
+        }
+        const auto stream_block = protobuf(2, protobuf(2, nested) +
+                                                  protobuf(4, std::string{'\x08', static_cast<char>(stream_field4)}));
         std::string frame_block;
-        if (frame_mode) {
-            const std::string packed{static_cast<char>(*frame_mode), static_cast<char>(bit_depth)};
-            const auto cam = protobuf(14, protobuf(1, packed));
-            frame_block = protobuf(3, protobuf(2, cam));
+        if (include_frame_field14) {
+            const std::string packed{'\x13', '\x0A'}; // [19, 10] constant across Normal 10-bit and D-Log M
+            frame_block = protobuf(3, protobuf(2, protobuf(14, protobuf(1, packed))));
         }
         return protobuf(1, protobuf(1, header)) + stream_block + frame_block;
     }
@@ -911,12 +919,11 @@ TEST(LogDetection, ReadsTheDjiColorMode) {
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 19), djiSample("dvtm_oq101.proto", action, 19)}), "dji-dlog-m");
     EXPECT_EQ(detectIn({djiSample("dvtm_AVATA360.proto", avata, 19)}), "dji-dlog-m");
     EXPECT_EQ(detectIn({djiSample("dvtm_eagle4_wa530.proto", avata, 2)}), "dji-dlog");
-    // Osmo 360 II (dvtm_OQ102.proto): frame.camera.14.1 = [19, 10] on Stream 3, omitted on Stream 4.
-    EXPECT_EQ(detectIn({djiOq102Sample(19)}), "dji-dlog-m");
-    EXPECT_EQ(detectIn({djiOq102Sample(2)}), "dji-dlog");
-    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(std::nullopt)}), "dji-dlog-m");
-    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt), djiOq102Sample(19)}), "dji-dlog-m");
-    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt, 10, 19)}), "dji-dlog-m");
+    // Osmo 360 II (dvtm_OQ102.proto): clip color mode is in stream.2.4.1 on both djmd streams.
+    EXPECT_EQ(detectIn({djiOq102Sample(19, true), djiOq102Sample(19, false)}), "dji-dlog-m");
+    EXPECT_EQ(detectIn({djiOq102Sample(2, true), djiOq102Sample(2, false)}), "dji-dlog");
+    EXPECT_EQ(detectIn({djiOq102Sample(19, true), djiOq102Sample(std::nullopt, false)}), "dji-dlog-m");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt, false), djiOq102Sample(19, true)}), "dji-dlog-m");
 }
 
 TEST(LogDetection, IgnoresUncertainDjiMetadata) {
@@ -929,10 +936,16 @@ TEST(LogDetection, IgnoresUncertainDjiMetadata) {
     EXPECT_EQ(detectIn({djiSample("dvtm_ac204.proto", action, 2, true)}), "");
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 2), djiSample("dvtm_oq101.proto", action, 19)}), "");
     EXPECT_EQ(detectIn({djiSample("dvtm_oq101.proto", action, 2), djiSample("dvtm_oq101.proto", action, 0)}), "");
-    EXPECT_EQ(detectIn({djiOq102Sample(1), djiOq102Sample(std::nullopt)}), "");
-    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(2)}), "");
-    EXPECT_EQ(detectIn({djiOq102Sample(19), djiOq102Sample(1)}), "");
-    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt), djiOq102Sample(std::nullopt)}), "");
+    // Normal 10-bit Osmo 360 II emits empty stream.2.4 while still carrying frame.camera.14.1 = [19, 10].
+    EXPECT_EQ(detectIn({djiOq102Sample(0, true), djiOq102Sample(0, false)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(1, true), djiOq102Sample(1, false)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(19, true), djiOq102Sample(2, false)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(19, true), djiOq102Sample(0, false)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt, true, 19), djiOq102Sample(std::nullopt, false, 19)}), "");
+    EXPECT_EQ(detectIn({djiOq102Sample(std::nullopt, false), djiOq102Sample(std::nullopt, false)}), "");
+    const auto malformed_oq102 = protobuf(1, protobuf(1, protobuf(1, "dvtm_OQ102.proto"))) +
+                                 protobuf(2, protobuf(2, std::string{'\x20', '\x13'}));
+    EXPECT_EQ(detectIn({djiOq102Sample(19, true), malformed_oq102}), "");
     EXPECT_EQ(detectIn({std::string(64, '\xFF')}), "");
 }
 

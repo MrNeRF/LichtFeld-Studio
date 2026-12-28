@@ -120,50 +120,28 @@ namespace lfs::io::video {
             const auto schema = dji::field(header, 1).bytes;
             if (dji::field(header, 7).integer || dji::field(header, 8).integer) // encrypted or compressed
                 return {DjiModeStatus::Invalid, {}};
-            if (schema == "dvtm_OQ102.proto") {
-                // Osmo 360 II stores per-frame color mode + bit depth in frame.camera.14.1
-                // (e.g. packed varints [19, 10] for 10-bit D-Log M), while stream.4.1 is 1.
-                // Secondary djmd streams omit frame.camera.14 completely and abstain.
-                const auto cam = dji::field(dji::field(sample, 3).bytes, 2).bytes;
-                const auto color_msg = dji::field(cam, 14);
-                if (color_msg.number && color_msg.wire == 2 && !color_msg.bytes.empty()) {
-                    const auto mode_field = dji::field(color_msg.bytes, 1);
-                    uint64_t mode = 0;
-                    bool have_mode = false;
-                    if (mode_field.number && mode_field.wire == 0) {
-                        mode = mode_field.integer;
-                        have_mode = true;
-                    } else if (mode_field.number && mode_field.wire == 2 && !mode_field.bytes.empty()) {
-                        size_t offset = 0;
-                        mode = dji::varint(mode_field.bytes, offset);
-                        have_mode = true;
-                    }
-                    if (have_mode) {
-                        auto found = djiModeToProfile(mode);
-                        return found.empty() ? DjiModeResult{DjiModeStatus::ExplicitNonLog, {}}
-                                             : DjiModeResult{DjiModeStatus::Log, std::move(found)};
-                    }
-                }
-                const auto stream_mode_msg = dji::field(dji::field(sample, 2).bytes, 4);
-                if (stream_mode_msg.number && stream_mode_msg.wire == 2 && !stream_mode_msg.bytes.empty()) {
-                    const auto mode_field = dji::field(stream_mode_msg.bytes, 1);
-                    if (mode_field.number && mode_field.wire == 0) {
-                        if (auto found = djiModeToProfile(mode_field.integer); !found.empty())
-                            return {DjiModeStatus::Log, std::move(found)};
-                    }
-                }
-                return {DjiModeStatus::Absent, {}};
-            }
-            auto settings = dji::field(sample, 2).bytes;
-            if (schema == "dvtm_AVATA360.proto" || schema == "dvtm_eagle4_wa530.proto")
-                settings = dji::field(settings, 2).bytes;
-            else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto")
+            const auto clip = dji::field(sample, 2);
+            if (clip.number && clip.wire != 2)
                 return {DjiModeStatus::Invalid, {}};
+            auto settings = clip.bytes;
+            if (schema == "dvtm_AVATA360.proto" || schema == "dvtm_eagle4_wa530.proto" ||
+                schema == "dvtm_OQ102.proto") {
+                const auto nested = dji::field(settings, 2);
+                if (nested.number && nested.wire != 2)
+                    return {DjiModeStatus::Invalid, {}};
+                settings = nested.bytes;
+            } else if (schema != "dvtm_ac204.proto" && schema != "dvtm_oq101.proto") {
+                return {DjiModeStatus::Invalid, {}};
+            }
             const auto mode_msg = dji::field(settings, 4);
             if (!mode_msg.number)
                 return {DjiModeStatus::Absent, {}};
-            const uint64_t mode = dji::field(mode_msg.bytes, 1).integer;
-            auto found = djiModeToProfile(mode);
+            if (mode_msg.wire != 2)
+                return {DjiModeStatus::Invalid, {}};
+            const auto mode_field = dji::field(mode_msg.bytes, 1);
+            if (mode_field.number && mode_field.wire != 0)
+                return {DjiModeStatus::Invalid, {}};
+            auto found = djiModeToProfile(mode_field.integer);
             return found.empty() ? DjiModeResult{DjiModeStatus::ExplicitNonLog, {}}
                                  : DjiModeResult{DjiModeStatus::Log, std::move(found)};
         }
