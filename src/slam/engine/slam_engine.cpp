@@ -6192,7 +6192,9 @@ namespace lfs::slam::engine {
             }
         }
 
-        if (best_by_cur.empty())
+        // Even an empty result can depend on a baseline changed by local BA.
+        const bool validate_poses = !config_.allow_load_shedding && (camera_.isRig() || synchronous_pre_mapping);
+        if (best_by_cur.empty() && !validate_poses)
             return true;
         std::vector<NewTriangulated> created;
         created.reserve(best_by_cur.size());
@@ -6207,7 +6209,7 @@ namespace lfs::slam::engine {
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
             return true;
-        if (!config_.allow_load_shedding && (camera_.isRig() || synchronous_pre_mapping)) {
+        if (validate_poses) {
             // Local BA does not advance warp_epoch. A changed baseline makes
             // this snapshot stale, so let the queued mapper job retriangulate.
             const auto changed = [&](const KfSnap& snap) {
@@ -6217,6 +6219,8 @@ namespace lfs::slam::engine {
             if (changed(cur) || std::any_of(neighbors.begin(), neighbors.end(), changed))
                 return false;
         }
+        if (created.empty())
+            return true;
         std::unordered_set<uint32_t> touched_kfs = {kf_id};
         for (const auto& item : created) {
             const auto nb = map_.getKeyframe(item.nb_kf_id);

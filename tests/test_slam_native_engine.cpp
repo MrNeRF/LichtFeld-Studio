@@ -18750,8 +18750,11 @@ TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
                       Calibrated,
                       Fisheye,
                       Rig };
+    enum class Move { None,
+                      Current,
+                      Neighbor };
     const auto check = [&](const size_t background, const double baseline, const bool defer,
-                           const View view = View::Automatic, const uint32_t current_id = 2) {
+                           const View view = View::Automatic, const uint32_t current_id = 2, const Move move = Move::None) {
         SCOPED_TRACE(::testing::Message() << background << " landmarks, baseline " << baseline << ", KF " << current_id << ", view " << int(view));
         auto calibration = makePinhole(640, 480, 500.0);
         if (view == View::Fisheye) {
@@ -18780,7 +18783,7 @@ TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
 
         // Leave enough weak matches for the mapper to retry on a subsequent view.
         const size_t weak_end = background + 6;
-        const size_t count = weak_end + 6;
+        const size_t count = move == Move::None ? weak_end + 6 : weak_end;
         const double weak_depth = baseline * 50.0;
         std::shared_ptr<Keyframe> first;
         for (size_t j = 0; j < (defer ? 3u : 2u); ++j) {
@@ -18815,7 +18818,44 @@ TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
             map.updateCovisibility(kf->id);
             if (j == 0)
                 continue;
-            if (j == 1) {
+            if (move != Move::None) {
+                // Start with no valid points. Mono defers all weak matches on a
+                // short baseline. A reversed rig baseline puts them behind the camera.
+                auto& pose = move == Move::Current ? kf->pose_cw : first->pose_cw;
+                const auto original = pose;
+                const double initial = view == View::Rig ? -baseline : 0.07;
+                pose.t.x() = move == Move::Current ? -initial : initial - baseline;
+                Access::setTriangulationBeforeCommit(engine, [&] {
+                    std::lock_guard lock(map.mutex);
+                    ++map.warp_epoch;
+                });
+                EXPECT_FALSE(Access::preTriangulate(engine, kf->id, map.warp_epoch));
+                Access::setTriangulationBeforeCommit(engine, {});
+                const auto warp = map.warp_epoch;
+                const auto version = map.geometry_version;
+                ASSERT_TRUE(Access::preTriangulate(engine, kf->id, warp));
+                EXPECT_EQ(map.numLandmarks(), background);
+                EXPECT_EQ(map.geometry_version, version);
+                int attempts = 0;
+                Access::setTriangulationBeforeCommit(engine, [&] {
+                    std::lock_guard lock(map.mutex);
+                    if (++attempts == 1) {
+                        pose = original;
+                        ++map.local_ba_epoch;
+                    }
+                });
+                const bool done = view == View::Rig ? Access::triangulate(engine, kf->id, warp)
+                                                    : Access::preTriangulate(engine, kf->id, warp);
+                EXPECT_FALSE(done);
+                EXPECT_EQ(attempts, 1);
+                EXPECT_EQ(map.warp_epoch, warp);
+                EXPECT_EQ(map.geometry_version, version);
+                EXPECT_EQ(map.numLandmarks(), background);
+                Access::mapKeyframe(engine, kf->id, done, warp);
+                Access::setTriangulationBeforeCommit(engine, {});
+                EXPECT_EQ(attempts, 2);
+                EXPECT_EQ(kf->landmark_ids, first->landmark_ids);
+            } else if (j == 1) {
                 ASSERT_TRUE(Access::preTriangulate(engine, kf->id, map.warp_epoch));
             } else {
                 ASSERT_TRUE(Access::triangulate(engine, kf->id, map.warp_epoch));
@@ -18839,6 +18879,9 @@ TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
     check(112, 0.07, false, View::Rig);
     check(112, 0.07, true, View::Automatic, 14);
     check(112, 0.07, false, View::Automatic, 15);
+    check(112, 0.25, false, View::Automatic, 11, Move::Current);
+    check(112, 0.25, false, View::Automatic, 14, Move::Neighbor);
+    check(112, 0.25, false, View::Rig, 14, Move::Current);
 }
 
 TEST(SlamNativeEngine, OfflineMonoRetriesTriangulationAfterConcurrentPoseChange) {
