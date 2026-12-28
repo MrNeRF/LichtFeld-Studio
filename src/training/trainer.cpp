@@ -6357,12 +6357,9 @@ namespace lfs::training {
                 }
             }
 
-            if (const auto active = getParams();
-                active.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular &&
-                active.optimization.bg_equirect_auto_rotation && bg_image_base_.is_valid() && train_dataset_) {
-                equirect_rotation_attempted_ = true;
-                estimate_equirect_background_rotation(active, bg_image_base_);
-            }
+            // train() estimates the panorama rotation for this dataset.
+            equirect_rotation_estimated_.store(false, std::memory_order_release);
+            equirect_rotation_attempted_.store(false, std::memory_order_release);
 
             // Print configuration
             LOG_INFO("Strategy: {}", params.optimization.strategy);
@@ -6886,6 +6883,7 @@ namespace lfs::training {
         bg_image_cache_.clear();
         kernels::clear_camera_ray_cache();
         random_bg_buffer_ = {};
+        equirect_bg_buffer_ = {};
         solid_penalty_grad_alpha_ = {};
         pipelined_mask_ = {};
         pipelined_depth_ = {};
@@ -7036,6 +7034,11 @@ namespace lfs::training {
         }
         auto update = std::move(pending_params_);
         pending_params_.reset();
+        // The estimate stands in for the rotation while auto rotation is on, so checkpoints carry it.
+        if (update->optimization.bg_equirect_auto_rotation &&
+            update->optimization.bg_image_path == params_.optimization.bg_image_path &&
+            equirect_rotation_estimated_.load(std::memory_order_acquire))
+            update->optimization.bg_equirect_rotation = equirect_estimated_rotation_.load(std::memory_order_relaxed);
         preserve_active_popspa_parameters(*update);
         preserve_active_mask_preprocessing(*update);
         validation_error = update->validate();
@@ -7123,7 +7126,6 @@ namespace lfs::training {
         const bool bg_image_path_changed,
         const bool bg_setting_changed,
         const bool mask_setting_changed) {
-        lfs::core::Tensor rotation_panorama;
         {
             // Metrics render under render_mutex_ shared and read background_ directly.
             // Publish the parameter-dependent tensors as one exclusive update.
@@ -7230,13 +7232,7 @@ namespace lfs::training {
 
             if (bg_image_path_changed) {
                 equirect_rotation_estimated_.store(false, std::memory_order_release);
-                equirect_rotation_attempted_ = false;
-            }
-            if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular &&
-                params.optimization.bg_equirect_auto_rotation && !equirect_rotation_attempted_ &&
-                bg_image_base_.is_valid() && train_dataset_) {
-                equirect_rotation_attempted_ = true;
-                rotation_panorama = bg_image_base_;
+                equirect_rotation_attempted_.store(false, std::memory_order_release);
             }
 
             // Update background color tensor if changed
@@ -7250,9 +7246,6 @@ namespace lfs::training {
                 background_ = bg_cpu.to(lfs::core::Device::CUDA);
             }
         }
-        // Decodes images and masks from disk, so it must not hold up viewport rendering on render_mutex_.
-        if (rotation_panorama.is_valid())
-            estimate_equirect_background_rotation(params, rotation_panorama);
         if (bg_setting_changed) {
             user_edited_bg_ = user_edited_bg_ || initialized_;
             solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
@@ -9459,6 +9452,7 @@ namespace lfs::training {
 
     void Trainer::handle_control_requests(int iter, std::stop_token stop_token) {
         apply_pending_params_at_safe_point();
+        estimate_equirect_background_rotation_if_due();
 
         // Check stop token first
         if (stop_token.stop_requested()) {
@@ -10370,6 +10364,17 @@ namespace lfs::training {
         return buffer;
     }
 
+    void Trainer::estimate_equirect_background_rotation_if_due() {
+        if (equirect_rotation_attempted_.load(std::memory_order_acquire))
+            return;
+        const auto params = getParams();
+        if (params.optimization.bg_mode != lfs::core::param::BackgroundMode::Equirectangular ||
+            !params.optimization.bg_equirect_auto_rotation || !bg_image_base_.is_valid() || !train_dataset_)
+            return;
+        equirect_rotation_attempted_.store(true, std::memory_order_release);
+        estimate_equirect_background_rotation(params, bg_image_base_);
+    }
+
     void Trainer::estimate_equirect_background_rotation(const lfs::core::param::TrainingParameters& params,
                                                         const lfs::core::Tensor& panorama) {
         using namespace lfs::core;
@@ -10403,9 +10408,8 @@ namespace lfs::training {
             auto& cam = *masked[i];
             try {
                 // The mask keeps the scene (1) and drops the background seen through it (0).
-                const auto mask = cam.load_mask_file(cam.mask_path(), params.dataset.resize_factor,
-                                                     params.dataset.max_width, opt.invert_masks,
-                                                     opt.mask_threshold, true, true)
+                const auto mask = cam.read_mask_prior(params.dataset.resize_factor, params.dataset.max_width,
+                                                      opt.invert_masks, opt.mask_threshold, true, true)
                                       .to(DataType::Float32)
                                       .cpu()
                                       .contiguous();
@@ -10483,6 +10487,8 @@ namespace lfs::training {
                 return;
             equirect_estimated_rotation_.store(estimate->degrees, std::memory_order_relaxed);
             equirect_rotation_estimated_.store(true, std::memory_order_release);
+            if (params_.optimization.bg_equirect_auto_rotation)
+                params_.optimization.bg_equirect_rotation = estimate->degrees;
         }
         LOG_INFO("Equirectangular background: estimated panorama rotation {:.1f} deg (correlation {:.2f}, runner-up "
                  "{:.2f}, {} views, {} ms)",
@@ -10733,6 +10739,7 @@ namespace lfs::training {
                     // Manager/Python callbacks publish parameter updates via setParams().
                     // Install them before forward or optimizer work observes params_.
                     apply_pending_params_at_safe_point();
+                    estimate_equirect_background_rotation_if_due();
 
                     // Gate this step's in-place parameter writes behind in-flight model
                     // reads (viewer packs, metric renders) — GPU-side waits, ~free once
@@ -16162,6 +16169,7 @@ namespace lfs::training {
             is_running_ = true; // Active setParams() calls queue from this point onward.
         }
         apply_pending_params_at_safe_point();
+        estimate_equirect_background_rotation_if_due();
         lfs::diagnostics::VramProfiler::instance().mark("training_start");
         if (PerfBenchCollector::enabled()) {
             PerfBenchCollector::instance().on_training_start(get_total_iterations());

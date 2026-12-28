@@ -170,6 +170,8 @@ namespace lfs::training {
         preserve(&Opt::bg_color);
         preserve(&Opt::bg_image_path);
         preserve(&Opt::bg_modulation);
+        preserve(&Opt::bg_equirect_rotation);
+        preserve(&Opt::bg_equirect_auto_rotation);
         if (changed)
             LOG_WARN("POPSpa settings are fixed after its first score pass starts; restart training to change them");
     }

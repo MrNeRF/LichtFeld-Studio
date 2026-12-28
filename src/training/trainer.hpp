@@ -745,8 +745,10 @@ namespace lfs::training {
         lfs::core::Tensor get_equirect_background_for_camera(const lfs::core::Camera& camera,
                                                              lfs::core::Tensor& buffer, bool gut,
                                                              int width = 0, int height = 0);
-        // Estimates the yaw of `panorama` from sky-masked training views for bg_equirect_auto_rotation. Reads images
-        // from disk: call without render_mutex_ or params_mutex_ held.
+        // Runs the estimate below once per panorama when bg_equirect_auto_rotation wants it. It decodes images and masks
+        // from disk, so only the training thread calls it, without render_mutex_ or params_mutex_ held.
+        void estimate_equirect_background_rotation_if_due();
+        // Estimates the yaw of `panorama` from sky-masked training views.
         void estimate_equirect_background_rotation(const lfs::core::param::TrainingParameters& params,
                                                    const lfs::core::Tensor& panorama);
         [[nodiscard]] float equirect_rotation_locked() const; // caller holds params_mutex_
@@ -1168,7 +1170,7 @@ namespace lfs::training {
         lfs::core::Tensor equirect_bg_buffer_{};       // Reusable [3, H, W] panorama background for training views
         std::atomic<float> equirect_estimated_rotation_{0.0f};
         std::atomic<bool> equirect_rotation_estimated_{false};
-        bool equirect_rotation_attempted_ = false; // reset when bg_image_path changes
+        std::atomic<bool> equirect_rotation_attempted_{false}; // reset when bg_image_path changes
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         std::atomic<SkyboxState> skybox_state_{SkyboxState::Off};

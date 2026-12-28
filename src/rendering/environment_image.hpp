@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/path_utils.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <expected>
@@ -31,7 +33,7 @@ namespace lfs::rendering {
     // Radiance (.hdr), OpenEXR and the gallery's float .lfsenv hold scene radiance that the viewport tonemaps;
     // every other image type holds display colors.
     [[nodiscard]] inline bool isDisplayReferredEnvironmentPath(const std::filesystem::path& path) {
-        auto extension = path.extension().string();
+        auto extension = lfs::core::path_to_utf8(path.extension());
         std::transform(extension.begin(), extension.end(), extension.begin(),
                        [](const unsigned char value) { return static_cast<char>(std::tolower(value)); });
         return extension != ".hdr" && extension != ".exr" && extension != ".lfsenv" && extension != ".pfm";

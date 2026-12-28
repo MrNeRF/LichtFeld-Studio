@@ -979,10 +979,19 @@ namespace lfs::python {
             if (const auto* const manager = get_parameter_manager())
                 manual_temporal_strategy = manager->getActiveStrategy();
         }
+        // Turning auto rotation off keeps the panorama where the estimate put it.
+        std::optional<float> estimated_rotation;
+        if (prop_id == "bg_equirect_auto_rotation" && !std::any_cast<bool>(new_value)) {
+            if (const auto* tm = get_trainer_manager())
+                if (const auto view = tm->equirectBackgroundView())
+                    estimated_rotation = view->rotation_degrees;
+        }
         modify_params([&](auto& p) {
             auto candidate = p;
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
+            if (estimated_rotation && p.bg_equirect_auto_rotation)
+                candidate.bg_equirect_rotation = *estimated_rotation;
             if (prop_id == "bg_mode") {
                 candidate.bg_modulation = (candidate.bg_mode == BackgroundMode::Modulation);
             }
