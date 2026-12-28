@@ -367,7 +367,7 @@ namespace lfs::vis {
 
         try {
             const auto prepare_input = [&](const lfs::core::Tensor& pixels, int y, int stride,
-                                           lfs::core::Tensor* alpha) -> std::expected<lfs::core::Tensor, std::string> {
+                                           lfs::core::Tensor* alpha) -> lfs::rendering::ExportResult<lfs::core::Tensor> {
                 if (use_skybox_env) {
                     auto params = env_params;
                     params.y_offset = y;
