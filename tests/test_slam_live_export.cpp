@@ -3251,6 +3251,58 @@ TEST(SlamQualityPolish, OneWayDriveSpreadsFramesByDistance) {
     EXPECT_LE(std::ranges::count_if(times, [](const double t) { return t > 26.0 && t < 74.0; }), 5);
 }
 
+TEST(SlamColmapExport, OverlappingSubmapsOfferEachVideoExposureOnce) {
+    using namespace lfs::slam;
+    lfs::test::licht::TemporaryDirectory dir;
+    Snapshot snap;
+    snap.source_video_path = dir.path / "clip.mp4";
+    std::ofstream(snap.source_video_path).put('x');
+    CameraSample frame;
+    frame.source_pts = 100;
+    frame.video_stream_index = 0;
+    frame.id = 1;
+    frame.starts_segment = true;
+    snap.cameras.push_back(frame);
+    frame.id = 2;
+    frame.starts_segment = false;
+    frame.is_slam_keyframe = true;
+    snap.cameras.push_back(frame);
+    frame.id = 3;
+    frame.video_stream_index = 1;
+    snap.cameras.push_back(frame);
+    frame.id = 4;
+    frame.source_video_index = 1;
+    frame.source_video_path = snap.source_video_path;
+    snap.cameras.push_back(frame);
+
+    ASSERT_EQ(collectDatasetCandidateCameras(snap).size(), 4u);
+    snap.submap_merge_summary.valid = true;
+    snap.submap_merge_summary.submaps_merged = 2;
+    const auto cameras = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(cameras.size(), 3u);
+    EXPECT_EQ(cameras[0].id, 2u);
+    EXPECT_TRUE(cameras[0].starts_segment);
+    EXPECT_EQ(cameras[1].id, 3u);
+    EXPECT_EQ(cameras[2].id, 4u);
+    EXPECT_FALSE(snap.cameras[1].starts_segment);
+
+    snap.cameras = {cameras.front()};
+    frame = snap.cameras.front();
+    frame.is_slam_keyframe = false;
+    frame.video_stream_index = -1; // Tracked poses inherit the stream from the clip keyframe.
+    snap.trajectory = {frame, frame};
+    frame.source_pts = 200;
+    frame.timestamp = 1.0;
+    snap.trajectory.push_back(frame);
+    snap.trajectory.push_back(frame);
+    const auto tracked = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(tracked.size(), 2u);
+    EXPECT_TRUE(tracked[0].is_slam_keyframe);
+    EXPECT_EQ(tracked[0].id, 2u);
+    EXPECT_EQ(tracked[1].source_pts, 200);
+    EXPECT_EQ(snap.trajectory.size(), 4u);
+}
+
 TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTarget) {
     using namespace lfs::slam;
     namespace fs = std::filesystem;
