@@ -110,6 +110,24 @@
     </div>
   </div>
 
+  <div class="portal-bar" data-if="portal_sign_in">
+    <span class="status-text status-muted training-status-line">{{portal_label_sign_in_prompt}}</span>
+    <button class="btn btn--secondary" data-event-click="portal_action('sign_in')">{{portal_label_sign_in}}</button>
+  </div>
+  <div class="portal-bar" data-if="portal_visible">
+    <label class="portal-toggle">
+      <input type="checkbox" data-checked="portal_enabled" data-event-click="portal_action('toggle_sync')" />
+      <span class="training-status-line">{{portal_label_sync_to_portal}}</span>
+    </label>
+    <span class="status-text training-status-line" data-attr-title="portal_status"
+          data-class-is-syncing="portal_state == 'connecting' || portal_state == 'syncing'"
+          data-class-status-success="portal_state == 'synced' || portal_state == 'finished'"
+          data-class-status-warning="portal_state == 'offline' || portal_state == 'quota_exceeded'"
+          data-class-status-error="portal_state == 'error' || portal_state == 'timeout' || portal_state == 'unavailable'">{{portal_status}}</span>
+    <button class="btn btn--secondary" data-if="portal_can_open" data-event-click="portal_action('open')">{{portal_label_open}}</button>
+    <button class="btn btn--secondary" data-class-is-active="portal_expanded" data-event-click="portal_action('toggle_options')">{{portal_label_options}}</button>
+  </div>
+
   <!-- ── Training Parameters ── -->
   <div id="training-search-container">
     <img id="training-search-icon" src="../icon/scene/search.png" />
@@ -121,6 +139,49 @@
   </div>
 
   <div class="training-scroll-region">
+  <div class="portal-options" data-if="portal_visible &amp;&amp; portal_expanded">
+    <div class="setting-row">
+      <span class="status-text training-status-line" data-class-status-warning="portal_warning">{{portal_quota}}</span>
+      <button class="btn btn--secondary" data-event-click="portal_action('refresh')">{{portal_label_refresh}}</button>
+    </div>
+    <div class="setting-row" data-if="portal_locked">
+      <span class="prop-label">{{portal_label_destination}}</span>
+      <span class="status-text training-status-line" data-attr-title="portal_attached">{{portal_attached}}</span>
+    </div>
+    <div data-if="!portal_locked">
+      <div class="setting-row" data-if="portal_show_filter">
+        <span class="prop-label">{{portal_label_filter}}</span>
+        <input type="text" data-value="portal_search" />
+      </div>
+      <div class="setting-row">
+        <span class="prop-label">{{portal_label_destination}}</span>
+        <select data-value="portal_destination">
+          <option data-for="opt : portal_training_options" data-attr-value="opt.value">{{opt.label}}</option>
+        </select>
+      </div>
+      <div class="setting-row" data-if="portal_destination == '__new__'">
+        <span class="prop-label">{{portal_label_new_title}}</span>
+        <input type="text" data-value="portal_title" />
+      </div>
+      <div class="setting-row">
+        <span class="prop-label">{{portal_label_run_name}}</span>
+        <input type="text" data-value="portal_run_name" />
+      </div>
+      <div data-if="portal_resume_hint != ''">
+        <div class="setting-row">
+          <span class="prop-label">{{portal_label_resume_mode}}</span>
+          <select data-value="portal_resume_mode">
+            <option value="auto">{{portal_resume_auto}}</option>
+            <option value="continue">{{portal_label_resume_continue}}</option>
+            <option value="fork">{{portal_label_resume_fork}}</option>
+          </select>
+        </div>
+        <span class="status-text status-muted">{{portal_resume_hint}}</span>
+      </div>
+      <button class="btn btn--secondary btn--full" data-if="!portal_busy" data-event-click="portal_action('import_local')">{{portal_label_import_local}}</button>
+    </div>
+    <span class="status-text" data-if="portal_message != ''" data-class-status-error="portal_import_failed">{{portal_message}}</span>
+  </div>
   <div class="training-panel-title" data-if="pv_section_basic_params_visible">
     <img class="training-panel-title-icon" src="../icon/settings.png" />
     <span>{{pv_header_basic_params}}</span>

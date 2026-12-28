@@ -113,3 +113,26 @@
 .densify-vram--level-2 progress fill { background-color: @{blend(surface,warning,0.7)}; }
 .densify-vram--level-3 progress fill { background-color: @{blend(surface,blend(warning,error,0.5),0.7)}; }
 .densify-vram--level-4 progress fill { background-color: @{blend(surface,error,0.7)}; }
+
+.portal-bar {
+    background-color: @{alpha(surface,0.7)};
+    border-color: @{border};
+    border-radius: @{radius.control}dp;
+}
+
+.portal-toggle {
+    color: @{text};
+}
+
+.portal-bar .btn.is-active {
+    border-color: @{primary};
+    color: @{primary};
+}
+
+.portal-options {
+    border-bottom-color: @{border};
+}
+
+.portal-bar .status-text.is-syncing {
+    color: @{primary};
+}

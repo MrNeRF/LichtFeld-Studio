@@ -884,6 +884,8 @@ namespace lfs::training {
                 _pending_failure_snapshot.iter = iter;
                 _pending_failure_snapshot.active_after = static_cast<int64_t>(active_count());
                 _pending_failure_snapshot.free_after = static_cast<int64_t>(free_count());
+                _refinement_stats.added += static_cast<size_t>(
+                    std::max<int64_t>(0, _pending_failure_snapshot.num_filled + _pending_failure_snapshot.num_appended));
 
                 lfs::core::update_igs_plus_failure_snapshot({
                     .valid = true,
@@ -1066,6 +1068,7 @@ namespace lfs::training {
         if (num_pruned == 0) {
             return;
         }
+        _refinement_stats.pruned += static_cast<size_t>(num_pruned);
         if (_optimizer) {
             _optimizer->flush_lazy_adam(lfs::core::getCurrentCUDAStream());
         }

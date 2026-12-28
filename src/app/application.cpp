@@ -58,10 +58,12 @@
 #include "mcp/mcp_http_server.hpp"
 #include "mcp/mcp_tools.hpp"
 #include "preprocessing/preprocess.hpp"
+#include "python/portal_runner.hpp"
 #include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "sequencer/timeline.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
+#include "training/telemetry_sink.hpp"
 #include "visualizer/gui/layout_state.hpp"
 #include "visualizer/gui/panels/python_scripts_panel.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
@@ -128,20 +130,77 @@ namespace lfs::app {
 
     namespace {
 
-        struct HeadlessPluginSignalGuard {
-            HeadlessPluginSignalGuard() {
-                python::set_plugin_preload_completion_hook(
-                    &HeadlessRunCoordinator::install_signal_handlers);
+        struct HeadlessPortalSyncGuard {
+            const core::param::TrainingParameters& params;
+            bool active = false;
+            bool stopped = false;
+
+            explicit HeadlessPortalSyncGuard(const core::param::TrainingParameters& params) : params(params) {
+                python::set_plugin_preload_completion_hook(&HeadlessRunCoordinator::install_signal_handlers);
             }
 
-            ~HeadlessPluginSignalGuard() {
+            HeadlessPortalSyncGuard(const HeadlessPortalSyncGuard&) = delete;
+            HeadlessPortalSyncGuard& operator=(const HeadlessPortalSyncGuard&) = delete;
+
+            bool train(training::Trainer& trainer, HeadlessRunCoordinator& coordinator,
+                       const std::shared_ptr<vis::TrainerManager>& manager = {});
+
+            void start(const training::Trainer& trainer) {
+                if (!params.portal_sync)
+                    return;
+                const auto sink = trainer.telemetry_sink();
+                if (!sink) {
+                    LOG_WARN("Portal sync unavailable: no telemetry sink");
+                    return;
+                }
+                const auto snap = sink->snapshot();
+                active = python::start_headless_portal_sync({
+                    .wal_path = sink->wal_path(),
+                    .training_id = params.portal_training_id,
+                    .training_title = params.portal_training.empty() ? snap.training_title : params.portal_training,
+                    .run_name = params.portal_run_name.empty() ? snap.run_name : params.portal_run_name,
+                    .run_uuid = snap.run_uuid,
+                    .origin_project_uuid = snap.origin_project_uuid,
+                    .dataset_fingerprint = snap.dataset_fingerprint,
+                    .resume_mode = params.portal_resume_mode,
+                    .explicit_training_title = !params.portal_training.empty(),
+                });
+                if (!active)
+                    LOG_WARN("Portal sync unavailable. Telemetry remains in {}", snap.wal_path);
+            }
+
+            void shutdown(std::string_view status) {
+                // Allow one outstanding 30 s request to finish. The bridge reports and journals incomplete drains.
+                if (active)
+                    python::stop_headless_portal_sync(status, 35.0);
+                if (params.portal_sync || !params.python_scripts.empty())
+                    python::finalize();
                 python::set_plugin_preload_completion_hook(nullptr);
             }
 
-            HeadlessPluginSignalGuard(const HeadlessPluginSignalGuard&) = delete;
-            HeadlessPluginSignalGuard& operator=(
-                const HeadlessPluginSignalGuard&) = delete;
+            ~HeadlessPortalSyncGuard() { shutdown("failed"); }
+
+            int finish(int code, bool fast_exit = false) {
+                // flush_and_exit bypasses destructors, so drain here on the successful path.
+                const bool exit_now = fast_exit || params.portal_sync || !params.python_scripts.empty();
+                if (exit_now)
+                    shutdown(stopped ? "stopped" : code == 0 ? "completed" : "failed");
+                core::teardown_gpu_before_exit();
+                if (code == 0)
+                    core::mark_clean_exit();
+                if (exit_now)
+                    core::flush_and_exit(code);
+                return code;
+            }
         };
+
+        void copyTelemetryOptions(core::param::TrainingParameters& dst, const core::param::TrainingParameters& src) {
+            dst.portal_sync = src.portal_sync;
+            dst.portal_training = src.portal_training;
+            dst.portal_training_id = src.portal_training_id;
+            dst.portal_run_name = src.portal_run_name;
+            dst.portal_resume_mode = src.portal_resume_mode;
+        }
 
         // Headless runs train into the project they were started from unless
         // -o redirects the result to a fresh project file in the output folder.
@@ -417,6 +476,7 @@ namespace lfs::app {
             // --perf-bench (and its warmup) still applies to the resumed run.
             checkpoint_params.optimization.perf_bench = params.optimization.perf_bench;
             checkpoint_params.optimization.perf_bench_warmup = params.optimization.perf_bench_warmup;
+            copyTelemetryOptions(checkpoint_params, params);
             checkpoint_params.cli_iterations_set = params.cli_iterations_set;
             checkpoint_params.cli_step_values_set = params.cli_step_values_set;
             checkpoint_params.no_download = params.no_download;
@@ -745,6 +805,7 @@ namespace lfs::app {
             checkpoint_params.server =
                 cli_params.server;
             checkpoint_params.no_download = cli_params.no_download;
+            copyTelemetryOptions(checkpoint_params, cli_params);
             checkpoint_params.python_scripts =
                 cli_params.python_scripts;
             checkpoint_params.resume_checkpoint.reset();
@@ -982,7 +1043,7 @@ namespace lfs::app {
 
         void trainWithTcp(const core::param::TrainingParameters& params,
                           const std::shared_ptr<vis::TrainerManager>& manager,
-                          HeadlessRunCoordinator& coordinator) {
+                          HeadlessRunCoordinator& coordinator, HeadlessPortalSyncGuard& portal) {
             tcp::ResponderServer responder(params.server.tcp_server_connection_port, manager);
             tcp::PublisherServer publisher(params.server.tcp_broadcast_connection_port, manager);
 
@@ -1010,6 +1071,10 @@ namespace lfs::app {
             if (!manager->startTraining()) {
                 throw std::runtime_error("Failed to start TCP headless training");
             }
+
+            // Fresh TCP trainers create their telemetry sink during asynchronous initialization.
+            if (params.portal_sync && manager->waitForInitialization())
+                portal.start(*manager->getTrainer());
 
             bool stop_requested = false;
             std::optional<std::chrono::steady_clock::time_point> stop_deadline;
@@ -1055,6 +1120,31 @@ namespace lfs::app {
             publisher.stop();
             responder.stop();
             responder.join();
+        }
+
+        bool HeadlessPortalSyncGuard::train(training::Trainer& trainer, HeadlessRunCoordinator& coordinator,
+                                            const std::shared_ptr<vis::TrainerManager>& manager) {
+            if (manager) {
+                try {
+                    trainWithTcp(params, manager, coordinator, *this);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
+                    return false;
+                }
+                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
+                    LOG_ERROR("Training error: {}", manager->getLastError());
+                    return false;
+                }
+            } else {
+                start(trainer);
+                if (const auto result = trainer.train(coordinator.stop_token()); !result) {
+                    LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
+                    return false;
+                }
+            }
+            stopped = coordinator.interrupted() || trainer.has_stopped() ||
+                      (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped);
+            return true;
         }
 
         // Sets the steps of a new MRNF run for its view count, on the fast or the linear schedule, unless the user set a
@@ -1108,7 +1198,7 @@ namespace lfs::app {
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
-            HeadlessPluginSignalGuard plugin_signals;
+            HeadlessPortalSyncGuard portal(*params);
 
             {
                 core::Scene scene;
@@ -1231,22 +1321,8 @@ namespace lfs::app {
 
                 core::Tensor::trim_memory_pool();
 
-                try {
-                    trainWithTcp(*params, manager, coordinator);
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
+                if (!portal.train(*manager->getTrainer(), coordinator, manager))
                     return 1;
-                }
-
-                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
-                    LOG_ERROR("Training error: {}", manager->getLastError());
-                    if (!params->python_scripts.empty()) {
-                        python::finalize();
-                        core::teardown_gpu_before_exit();
-                        core::flush_and_exit(1);
-                    }
-                    return 1;
-                }
 
                 if (training_project && !params->dataset.output_path_explicit) {
                     if (auto rebound =
@@ -1264,14 +1340,7 @@ namespace lfs::app {
                 LOG_INFO("Headless with TCP training completed");
             }
 
-            const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
-            if (!params->python_scripts.empty()) {
-                python::finalize();
-                core::teardown_gpu_before_exit();
-                core::flush_and_exit(exit_code);
-            }
-            core::teardown_gpu_before_exit();
-            return exit_code;
+            return portal.finish(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0);
         }
 
         int runHeadlessSlam(const lfs::core::param::TrainingParameters& params) {
@@ -1467,7 +1536,8 @@ namespace lfs::app {
             return 0;
         }
 
-        int runHeadlessTemporal(core::param::TrainingParameters& params, HeadlessRunCoordinator& coordinator) {
+        int runHeadlessTemporal(core::param::TrainingParameters& params, HeadlessRunCoordinator& coordinator,
+                                HeadlessPortalSyncGuard& portal) {
             const auto requested_stem = params.dataset.output_stem();
             const auto stem = requested_stem.empty() ? "temporal" : requested_stem;
             const auto output = params.dataset.output_path / core::utf8_to_path(stem + ".ply");
@@ -1547,21 +1617,10 @@ namespace lfs::app {
             if (params.server.tcp_connection) {
                 manager = std::make_shared<vis::TrainerManager>();
                 manager->setTrainer(std::move(trainer));
-                try {
-                    trainWithTcp(params, manager, coordinator);
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
-                    return 1;
-                }
-                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
-                    LOG_ERROR("Training error: {}", manager->getLastError());
-                    return 1;
-                }
-            } else if (const auto trained = trainer->train(coordinator.stop_token()); !trained) {
-                LOG_ERROR("{}", lfs::format_for_developer(trained.error()));
-                return 1;
             }
             auto* active_trainer = manager ? manager->getTrainer() : trainer.get();
+            if (!portal.train(*active_trainer, coordinator, manager))
+                return 1;
             const auto updates = active_trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
             const bool interrupted = updates < active_trainer->get_total_iterations() &&
                                      (active_trainer->has_stopped() || coordinator.interrupted() ||
@@ -1595,18 +1654,10 @@ namespace lfs::app {
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
-            HeadlessPluginSignalGuard plugin_signals;
-            if (params->temporal_training) {
-                const auto result = runHeadlessTemporal(*params, coordinator);
-                core::teardown_gpu_before_exit();
-                if (result == 0)
-                    core::mark_clean_exit();
-                if (!params->python_scripts.empty()) {
-                    python::finalize();
-                    core::flush_and_exit(result);
-                }
-                return result;
-            }
+            HeadlessPortalSyncGuard portal(*params);
+            if (params->temporal_training)
+                return portal.finish(runHeadlessTemporal(*params, coordinator, portal));
+
             const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
                                                             const core::param::TrainingParameters& export_params,
                                                             core::Scene& scene) {
@@ -1717,17 +1768,8 @@ namespace lfs::app {
                         project->iteration);
 
                     core::Tensor::trim_memory_pool();
-                    if (const auto result =
-                            trainer->train(
-                                coordinator
-                                    .stop_token());
-                        !result) {
-                        LOG_ERROR(
-                            "Training error: {}",
-                            lfs::format_for_developer(
-                                result.error()));
+                    if (!portal.train(*trainer, coordinator))
                         return 1;
-                    }
                     if (auto rebound = params->dataset.output_path_explicit
                                            ? lfs::Result<void>{}
                                            : project->document.rebind_after_durable_merge();
@@ -1770,16 +1812,8 @@ namespace lfs::app {
                         trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
 
                     core::Tensor::trim_memory_pool();
-
-                    if (const auto result = trainer->train(coordinator.stop_token()); !result) {
-                        LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
-                        if (!params->python_scripts.empty()) {
-                            python::finalize();
-                            core::teardown_gpu_before_exit();
-                            core::flush_and_exit(1);
-                        }
+                    if (!portal.train(*trainer, coordinator))
                         return 1;
-                    }
                     if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path), scene))
                         return 1;
                 } else {
@@ -1819,33 +1853,14 @@ namespace lfs::app {
                         params->dataset_project);
 
                     core::Tensor::trim_memory_pool();
-
-                    if (const auto result = trainer->train(coordinator.stop_token()); !result) {
-                        LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
-                        if (!params->python_scripts.empty()) {
-                            python::finalize();
-                            core::teardown_gpu_before_exit();
-                            core::flush_and_exit(1);
-                        }
+                    if (!portal.train(*trainer, coordinator))
                         return 1;
-                    }
                     if (!export_and_shutdown(trainer, *params, scene))
                         return 1;
                 }
 
-                core::teardown_gpu_before_exit();
-                core::mark_clean_exit();
-                core::flush_and_exit(0);
+                return portal.finish(coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0, true);
             }
-
-            const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
-            if (!params->python_scripts.empty()) {
-                python::finalize();
-                core::teardown_gpu_before_exit();
-                core::flush_and_exit(exit_code);
-            }
-            core::teardown_gpu_before_exit();
-            return exit_code;
         }
 
         // eval subcommand: restore the model like a resume (or load a splat file as saved) and score it.

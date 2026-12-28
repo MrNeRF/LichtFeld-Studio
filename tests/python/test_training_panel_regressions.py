@@ -6,6 +6,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 import sys
 
 import pytest
@@ -357,6 +358,107 @@ class _ModelStub:
 
     def bind_string_list(self, name):
         self.bindings[name] = (None, None)
+
+
+def test_portal_cancel_import_never_uploads_active_wal(training_panel_module, tmp_path):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    ctrl = panel._portal_controller = Mock()
+    wal = tmp_path / "telemetry.wal"
+    wal.touch()
+    module.lf.get_telemetry_state = Mock(return_value={"active": True, "wal_path": str(wal)})
+    module.lf.ui.open_file_dialog = Mock(return_value="")
+
+    panel._on_portal_action(None, None, ["import_local"])
+
+    module.lf.ui.open_file_dialog.assert_called_once_with("")
+    module.lf.get_telemetry_state.assert_not_called()
+    assert not ctrl.mock_calls
+
+
+def test_portal_toggle_off_detaches_without_finishing(training_panel_module, monkeypatch):
+    module = training_panel_module
+    monkeypatch.setattr(module.RuntimeState, "trainer_state", _make_signal("running"))
+    panel = module.TrainingPanel()
+    ctrl = panel._portal_controller = Mock()
+    ctrl.snapshot.return_value = module._training_sync.TrainingPickerSnapshot(sync_enabled=True)
+    panel._portal_attached = "Active training"
+
+    panel._on_portal_action(None, None, ["toggle_sync"])
+
+    ctrl.detach.assert_called_once_with()
+    ctrl.finish.assert_not_called()
+    ctrl.stop_active_sync.assert_not_called()
+    assert not panel._portal_attached
+
+
+@pytest.fixture
+def portal_panel(training_panel_module, monkeypatch, tmp_path):
+    module = training_panel_module
+    sync = module._training_sync
+    ctrl = sync.TrainingSyncController(journal=sync.TrainingSyncJournal(tmp_path / "journal.json"))
+    monkeypatch.setattr(sync, "get_training_sync_controller", lambda: ctrl)
+    monkeypatch.setattr(ctrl, "refresh_async", Mock())
+    module.lf.project_uuid = lambda: "project"
+    module.lf.project_path = lambda: "Garden.licht"
+    module.lf.get_telemetry_state = lambda: {}
+    panel = module.TrainingPanel()
+    panel._bind_portal_sync(Mock())
+    panel._handle = Mock()
+    panel._update_portal_sync()
+    return panel
+
+
+def test_portal_options_rebuilt_on_remount_and_language_change(portal_panel, training_panel_module, monkeypatch):
+    panel, module = portal_panel, training_panel_module
+    publish = panel._handle.update_record_list
+    panel._update_portal_sync()
+    assert publish.call_count == 1
+    panel.on_unmount(Mock())
+    panel._bind_portal_sync(Mock())
+    panel._handle = Mock()
+    panel._update_portal_sync()
+    publish = panel._handle.update_record_list
+    assert publish.call_count == 1
+    monkeypatch.setattr(module.RuntimeState, "language_generation", _make_signal(42))
+    module.lf.ui.tr = lambda key: "+ Neues Training" if key == "training.portal.new_training" else key
+    panel._update_portal_sync()
+    assert publish.call_count == 2
+    publish.assert_called_with("portal_training_options", [{"value": "__new__", "label": "+ Neues Training"}])
+
+
+def test_portal_switch_project_clears_destination(portal_panel, training_panel_module):
+    ctrl = portal_panel._portal_controller
+    ctrl.set_destination("existing", "first")
+    training_panel_module.lf.project_uuid = lambda: "other"
+    portal_panel._update_portal_sync()
+    assert ctrl.snapshot().selected_training_id == ""
+
+
+def test_portal_midrun_records_on_worker_and_locks_destination(portal_panel, training_panel_module, monkeypatch):
+    import threading
+
+    panel, module = portal_panel, training_panel_module
+    ctrl = panel._portal_controller
+    ctrl._update(signed_in=True, available=True)
+    ctrl.set_destination("existing", "first")
+    monkeypatch.setattr(module.RuntimeState, "trainer_state", _make_signal("paused"))
+    module.lf.get_telemetry_state = lambda: dict(active=True, recording=False, wal_path="run.wal", run_uuid="run")
+    worker_threads = []
+    module.lf.enable_telemetry_recording = lambda: worker_threads.append(threading.current_thread()) or True
+    client = Mock()
+    client.check_availability.return_value = module._training_sync.TrainingAvailability(False, "unavailable")
+    monkeypatch.setattr(ctrl, "_factory", lambda: client)
+    model = _ModelStub()
+    model.bind_record_list = Mock()
+    panel._bind_portal_sync(model)
+    panel._on_portal_action(None, None, ["toggle_sync"])
+    panel._update_portal_sync()
+    ctrl._tail.join(timeout=2)
+    assert worker_threads == [ctrl._tail]
+    assert model.bindings["portal_locked"][0]()
+    model.bindings["portal_destination"][1]("__new__")
+    assert ctrl.snapshot().selected_training_id == "first"
 
 
 def test_strategy_switch_resyncs_generated_rows_and_requests_panel_update(
@@ -1363,11 +1465,13 @@ def test_training_panel_keeps_controls_and_search_outside_scroll_region():
     search = rml.index('id="training-search-container"')
     telemetry = rml.index('class="section-gap training-telemetry"')
     scroll_start = rml.index('class="training-scroll-region"')
+    portal_bar = rml.index('class="portal-bar"')
+    portal_picker = rml.index('class="portal-options"')
     parameters = rml.index('class="training-panel-title"')
     scroll_end = rml.index("<!-- /training-scroll-region -->")
     color_picker = rml.index('id="color-picker-popup"')
 
-    assert controls < telemetry < search < scroll_start < parameters < scroll_end < color_picker
+    assert controls < telemetry < portal_bar < search < scroll_start < portal_picker < parameters < scroll_end < color_picker
     assert 'class="section-gap training-telemetry" data-if="show_training_telemetry"' in rml
     assert 'id="training-search-icon" src="../icon/scene/search.png"' in rml
     assert 'id="training-search-input" type="text"' in rml

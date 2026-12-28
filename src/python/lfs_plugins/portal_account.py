@@ -16,7 +16,8 @@ from _lfs_path_io import Path
 from typing import Callable, Iterator, Mapping, Optional
 
 from .private_directory import mkdir_private
-from .http import urlopen
+from .http import MAX_RESPONSE_BYTES, KeepAliveOriginClient, read_bounded, urlopen
+from .http import urlopen as _default_urlopen
 from .credential_storage import CredentialStorage
 from .portal_security import redact, remember_secrets
 from .gallery_logging import safe_text
@@ -57,9 +58,11 @@ class PortalHTTPError(PortalAccountError):
         retry_after: Optional[float] = None,
         detail: Optional[Mapping[str, object]] = None,
         response_body: Optional[str] = None,
+        code: str = "",
     ) -> None:
         self.status = status
         self.error = error
+        self.code = code
         self.retry_after = retry_after
         self.detail = dict(detail) if detail is not None else None
         self.response_body = response_body
@@ -218,20 +221,22 @@ def _tier_name(customer_tier: str) -> str:
     }.get(customer_tier, customer_tier)
 
 
-def _error_response(raw: bytes) -> tuple[str, Optional[dict[str, object]]]:
+def _error_response(raw: bytes) -> tuple[str, Optional[dict[str, object]], str]:
     if not raw:
-        return "", None
+        return "", None, ""
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return "", None
+        return "", None, ""
     if not isinstance(payload, dict):
-        return "", None
+        return "", None, ""
     error = payload.get("error")
     detail = payload.get("detail")
+    code = payload.get("code")
     return (
         error if isinstance(error, str) else "",
         dict(detail) if isinstance(detail, dict) else None,
+        code if isinstance(code, str) else "",
     )
 
 
@@ -272,7 +277,220 @@ def _locked_sidecar(path: Path, *, blocking: bool = True) -> Iterator[None]:
         os.close(fd)
 
 
-class PortalAccountService:
+class _PortalTransport:
+    """Shared JSON transport for desktop sessions and standalone API tokens."""
+
+    def _get_keepalive_client(self) -> Optional[KeepAliveOriginClient]:
+        with self._lock:
+            if self._keepalive_client is None:
+                try:
+                    self._keepalive_client = KeepAliveOriginClient(self.base_url)
+                except ValueError:
+                    return None
+            return self._keepalive_client
+
+    def _close_keepalive_client(self) -> None:
+        with self._lock:
+            client = self._keepalive_client
+            self._keepalive_client = None
+        if client is not None:
+            client.close()
+
+    def request_bytes_authenticated(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: Optional[bytes] = None,
+        content_type: str = "application/json",
+        content_encoding: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: float = 30.0,
+        idempotent: bool = False,
+        keep_alive: bool = False,
+        expected_session: Optional[tuple[str, str]] = None,
+    ) -> dict[str, object]:
+        """Make one authenticated request with raw/compressed bytes and optional idempotent retry."""
+        extra_headers = dict(headers or {})
+        payload_bytes = data
+        if payload_bytes is not None:
+            extra_headers.setdefault("Content-Type", content_type)
+        if content_encoding:
+            extra_headers["Content-Encoding"] = content_encoding
+        return self._authenticated_request(
+            method,
+            path,
+            None,
+            timeout=timeout,
+            expected_session=expected_session,
+            request_options={
+                "raw_body": payload_bytes,
+                "headers": extra_headers,
+                "idempotent": bool(idempotent),
+                "keep_alive": bool(keep_alive),
+            },
+        )
+
+    def _request_json(
+        self,
+        method,
+        path,
+        body=None,
+        headers=None,
+        *,
+        timeout=None,
+        response_options=None,
+        request_options=None,
+    ):
+        idempotent = (
+            method == "GET"
+            or bool((request_options or {}).get("idempotent"))
+            or (method == "POST" and path.endswith("/complete") and bool((body or {}).get("idempotencyKey")))
+        )
+        original = self._current_credentials()
+
+        def request():
+            if headers and "Authorization" in headers and self._current_credentials() != original:
+                raise PortalProtocolError("The signed-in account changed. Refresh the gallery before continuing.")
+            return self._request_json_once(
+                method,
+                path,
+                body,
+                headers,
+                timeout=timeout,
+                response_options=response_options,
+                request_options=request_options,
+            )
+
+        return retry_call(request, idempotent=idempotent)
+
+    def _request_json_once(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Mapping[str, object]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        *,
+        timeout: Optional[float] = None,
+        response_options=None,
+        request_options=None,
+    ) -> dict[str, object]:
+        import urllib.error
+        import urllib.request
+
+        if not path.startswith("/") or path.startswith("//") or "\r" in path or "\n" in path:
+            raise PortalProtocolError("Invalid portal request path")
+        request_headers = {"Accept": "application/json", "User-Agent": f"LichtFeld-Studio/{self._client_version}"}
+        data = None
+        raw_body = (request_options or {}).get("raw_body")
+        if raw_body is not None:
+            data = raw_body
+        elif body is not None:
+            request_headers["Content-Type"] = "application/json"
+            data = json.dumps(dict(body), separators=(",", ":")).encode("utf-8")
+        if headers:
+            request_headers.update(headers)
+
+        req_timeout = self._timeout if timeout is None else timeout
+        use_keep_alive = (
+            bool((request_options or {}).get("keep_alive"))
+            and response_options is None
+            and urlopen is _default_urlopen
+        )
+        keepalive = self._get_keepalive_client() if use_keep_alive else None
+        if keepalive is not None and not keepalive.uses_proxy():
+            req_idempotent = bool((request_options or {}).get("idempotent")) or method.upper() == "GET"
+            status, response_headers, raw = keepalive.request(
+                method,
+                path,
+                data=data,
+                headers=request_headers,
+                timeout=req_timeout,
+                idempotent=req_idempotent,
+            )
+        else:
+            request = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=data,
+                headers=request_headers,
+                method=method,
+            )
+            response_headers = None
+            try:
+                with urlopen(
+                    request,
+                    timeout=req_timeout,
+                    no_redirect=True,
+                ) as response:
+                    response_status = getattr(response, "status", None)
+                    if response_status is None:
+                        response_status = response.getcode()
+                    status = int(response_status)
+                    response_headers = getattr(response, "headers", None)
+                    try:
+                        raw = read_bounded(response, (response_options or {}).get("max_bytes", MAX_RESPONSE_BYTES))
+                    except ValueError as exc:
+                        raise PortalProtocolError(str(exc)) from exc
+            except urllib.error.HTTPError as exc:
+                if response_options is not None and response_options.get("allow_redirect") and exc.code in (301, 302, 303, 307, 308):
+                    exc.close()
+                    return exc.code, dict(exc.headers), b""
+                if response_options is not None and exc.code == 304:
+                    exc.close()
+                    return 304, dict(exc.headers), b""
+                raw = exc.read(65536)
+                retry_after = _retry_after_seconds(getattr(exc, "headers", None))
+                error, detail, code = _error_response(raw)
+                body_text = safe_text(raw.decode("utf-8", errors="replace")[:65536])
+                raise PortalHTTPError(int(exc.code), error, retry_after, detail, body_text, code=code) from None
+
+        if response_options is not None and (200 <= status < 300 or status == 304):
+            return status, dict(response_headers or {}), raw
+        if status < 200 or status >= 300:
+            error, detail, code = _error_response(raw)
+            raise PortalHTTPError(
+                status,
+                error,
+                _retry_after_seconds(response_headers),
+                detail,
+                safe_text(raw.decode("utf-8", errors="replace")[:65536]),
+                code=code,
+            )
+        if status == 204:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PortalProtocolError("Portal response was not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise PortalProtocolError("Portal response was not a JSON object")
+        return payload
+
+
+class PortalTokenTransport(_PortalTransport):
+    """Explicit tokens never load, refresh or modify desktop credentials."""
+
+    def __init__(self, token: str, base_url: Optional[str] = None):
+        self.base_url = _canonical_portal_origin(base_url or os.environ.get(PORTAL_URL_ENV, DEFAULT_PORTAL_URL))
+        self._client_version = _default_client_version()
+        self._timeout = HTTP_TIMEOUT_SEC
+        self._lock = threading.Lock()
+        self._keepalive_client = None
+        self._token = token
+        remember_secrets(token)
+
+    def _current_credentials(self):
+        return self._token
+
+    def _authenticated_request(self, method, path, body, *, timeout, expected_session, request_options):
+        headers = {**request_options["headers"], "Authorization": f"Bearer {self._token}"}
+        return self._request_json(method, path, body, headers, timeout=timeout, request_options=request_options)
+
+    def close(self):
+        self._close_keepalive_client()
+
+
+class PortalAccountService(_PortalTransport):
     """Owns portal device linking, refresh, profile state, and sign-out."""
 
     def __init__(
@@ -328,6 +546,7 @@ class PortalAccountService:
         self._initialized = False
         self._resuming = False
         self._connection_actions = []
+        self._keepalive_client: Optional[KeepAliveOriginClient] = None
         self._snapshot = AccountSnapshot(
             portal_host=self.portal_host,
             custom_portal=self.is_custom_portal,
@@ -535,6 +754,7 @@ class PortalAccountService:
 
     def disconnect(self) -> None:
         self._cancel_event.set()
+        self._close_keepalive_client()
         try:
             self._set_connection_enabled(False)
         except OSError:
@@ -821,6 +1041,7 @@ class PortalAccountService:
         timeout: Optional[float] = None,
         expected_session: Optional[tuple[str, str]] = None,
         response_options=None,
+        request_options=None,
     ) -> dict[str, object]:
         credentials = self._current_credentials()
         if credentials is None or not getattr(credentials, "connection_enabled", True) or self.snapshot().disconnecting:
@@ -829,6 +1050,11 @@ class PortalAccountService:
             raise PortalProtocolError("The signed-in account changed. Refresh the gallery before continuing.")
 
         failed_access_token = credentials.access_token
+        extra_kwargs = {}
+        if response_options is not None:
+            extra_kwargs["response_options"] = response_options
+        if request_options is not None:
+            extra_kwargs["request_options"] = request_options
         try:
             return self._request_with_bearer(
                 method,
@@ -836,7 +1062,7 @@ class PortalAccountService:
                 credentials,
                 body,
                 timeout=timeout,
-                **({"response_options": response_options} if response_options is not None else {}),
+                **extra_kwargs,
             )
         except PortalHTTPError as exc:
             if exc.status == 403 and exc.error == "membership_required":
@@ -862,7 +1088,8 @@ class PortalAccountService:
             raise PortalHTTPError(401, "invalid_token")
         if expected_session is not None and (credentials.email, credentials.connected_since) != expected_session:
             raise PortalProtocolError("The signed-in account changed. Refresh the gallery before continuing.")
-        if method != "GET":
+        can_retry_after_refresh = method == "GET" or bool((request_options or {}).get("idempotent"))
+        if not can_retry_after_refresh:
             raise PortalHTTPError(401, "access_refreshed")
         try:
             return self._request_with_bearer(
@@ -871,7 +1098,7 @@ class PortalAccountService:
                 credentials,
                 body,
                 timeout=timeout,
-                **({"response_options": response_options} if response_options is not None else {}),
+                **extra_kwargs,
             )
         except PortalHTTPError as exc:
             if exc.status == 403 and exc.error == "membership_required":
@@ -889,105 +1116,27 @@ class PortalAccountService:
         *,
         timeout: Optional[float] = None,
         response_options=None,
+        request_options=None,
     ) -> dict[str, object]:
         self._assert_active_origin(credentials)
+        merged_headers = {
+            **(response_options or {}).get("headers", {}),
+            **(request_options or {}).get("headers", {}),
+            "Authorization": f"Bearer {credentials.access_token}",
+        }
+        extra_kwargs = {}
+        if response_options is not None:
+            extra_kwargs["response_options"] = response_options
+        if request_options is not None:
+            extra_kwargs["request_options"] = request_options
         return self._request_json(
             method,
             path,
             body,
-            {**(response_options or {}).get("headers", {}), "Authorization": f"Bearer {credentials.access_token}"},
+            merged_headers,
             timeout=timeout,
-            **({"response_options": response_options} if response_options is not None else {}),
+            **extra_kwargs,
         )
-
-    def _request_json(self, method, path, body=None, headers=None, *, timeout=None, response_options=None):
-        idempotent = method == "GET" or (method == "POST" and path.endswith("/complete")
-            and bool((body or {}).get("idempotencyKey")))
-        original = self._current_credentials()
-        def request():
-            if headers and 'Authorization' in headers and self._current_credentials() != original:
-                raise PortalProtocolError('The signed-in account changed. Refresh the gallery before continuing.')
-            return self._request_json_once(method, path, body, headers,
-                timeout=timeout, response_options=response_options)
-        return retry_call(request, idempotent=idempotent)
-
-    def _request_json_once(
-        self,
-        method: str,
-        path: str,
-        body: Optional[Mapping[str, object]] = None,
-        headers: Optional[Mapping[str, str]] = None,
-        *,
-        timeout: Optional[float] = None,
-        response_options=None,
-    ) -> dict[str, object]:
-        import urllib.error
-        import urllib.request
-
-        if not path.startswith("/") or path.startswith("//") or "\r" in path or "\n" in path:
-            raise PortalProtocolError("Invalid portal request path")
-        request_headers = {"Accept": "application/json", "User-Agent": f"LichtFeld-Studio/{self._client_version}"}
-        data = None
-        if body is not None:
-            request_headers["Content-Type"] = "application/json"
-            data = json.dumps(dict(body), separators=(",", ":")).encode("utf-8")
-        if headers:
-            request_headers.update(headers)
-
-        request = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            headers=request_headers,
-            method=method,
-        )
-        response_headers = None
-        try:
-            with urlopen(
-                request,
-                timeout=self._timeout if timeout is None else timeout,
-                no_redirect=True,
-            ) as response:
-                response_status = getattr(response, "status", None)
-                if response_status is None:
-                    response_status = response.getcode()
-                status = int(response_status)
-                response_headers = getattr(response, "headers", None)
-                raw = response.read(response_options["max_bytes"] + 1) if response_options is not None else response.read()
-                if response_options is not None and len(raw) > response_options["max_bytes"]:
-                    raise PortalProtocolError("Portal response exceeds its size limit")
-        except urllib.error.HTTPError as exc:
-            if response_options is not None and response_options.get("allow_redirect") and exc.code in (301, 302, 303, 307, 308):
-                exc.close()
-                return exc.code, dict(exc.headers), b""
-            if response_options is not None and exc.code == 304:
-                exc.close()
-                return 304, dict(exc.headers), b""
-            raw = exc.read(65536)
-            retry_after = _retry_after_seconds(getattr(exc, "headers", None))
-            error, detail = _error_response(raw)
-            body = safe_text(raw.decode("utf-8", errors="replace")[:65536])
-            raise PortalHTTPError(int(exc.code), error, retry_after, detail, body) from None
-
-        if response_options is not None and (200 <= status < 300 or status == 304):
-            return status, dict(response_headers or {}), raw
-        if status == 204:
-            return {}
-        if status < 200 or status >= 300:
-            error, detail = _error_response(raw)
-            raise PortalHTTPError(
-                status,
-                error,
-                _retry_after_seconds(response_headers),
-                detail,
-                safe_text(raw.decode("utf-8", errors="replace")[:65536]),
-            )
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise PortalProtocolError("Portal response was not valid JSON") from exc
-        if not isinstance(payload, dict):
-            raise PortalProtocolError("Portal response was not a JSON object")
-        return payload
 
     def _credentials_from_token_pair(
         self,
@@ -1114,6 +1263,7 @@ class PortalAccountService:
     def _clear_current_credentials(self) -> None:
         with self._lock:
             self._credentials = None
+        self._close_keepalive_client()
 
     def _assert_active_origin(self, credentials: _Credentials) -> None:
         if credentials.portal_origin != self.base_url:

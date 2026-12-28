@@ -9,6 +9,7 @@ add_library(lfs_event_bridge SHARED
     control_boundary.cpp
     command_center.cpp
     command_center_bridge.cpp
+    telemetry_sink_bridge.cpp
     scoped_handler.cpp
     localization_manager.cpp
 )

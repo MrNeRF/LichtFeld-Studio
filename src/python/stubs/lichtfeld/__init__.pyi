@@ -2454,6 +2454,24 @@ class OptimizationParams:
     def densify_error_map(self, arg: DensifyErrorMap, /) -> None: ...
 
     @property
+    def bg_equirect_rotation(self) -> float:
+        """
+        Equirectangular background yaw in degrees (viewport environment rotation convention)
+        """
+
+    @bg_equirect_rotation.setter
+    def bg_equirect_rotation(self, arg: float, /) -> None: ...
+
+    @property
+    def bg_equirect_auto_rotation(self) -> bool:
+        """
+        Estimate the equirectangular background yaw from sky-masked pixels at training start
+        """
+
+    @bg_equirect_auto_rotation.setter
+    def bg_equirect_auto_rotation(self, arg: bool, /) -> None: ...
+
+    @property
     def max_screen_share(self) -> float:
         """
         Shrink Gaussians that cover more than this share of the view; 0 or 1 disables
@@ -2780,20 +2798,6 @@ class OptimizationParams:
     def bg_image_path(self, arg: str, /) -> None: ...
 
     @property
-    def bg_equirect_rotation(self) -> float:
-        """Equirectangular background yaw in degrees (viewport environment rotation convention)"""
-
-    @bg_equirect_rotation.setter
-    def bg_equirect_rotation(self, arg: float, /) -> None: ...
-
-    @property
-    def bg_equirect_auto_rotation(self) -> bool:
-        """Estimate the equirectangular background yaw from sky-masked pixels at training start"""
-
-    @bg_equirect_auto_rotation.setter
-    def bg_equirect_auto_rotation(self, arg: bool, /) -> None: ...
-
-    @property
     def random(self) -> bool:
         """Use random initialization instead of SfM"""
 
@@ -2902,7 +2906,7 @@ class OptimizationParams:
     @property
     def supports_training_schedule(self) -> bool:
         """
-        Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data
+        Fast and Linear are available for static SfM or LiDAR training with MRNF, without GUT or frozen geometry
         """
 
     @property
@@ -3446,4 +3450,30 @@ def scale_scene_by_apriltags(constraints: Sequence[tuple[int, int, float]], fami
     Calibrate the complete scene from a background editor script. Explicit targets allow partial scaling; viewer-thread calls are rejected
     """
 
-__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'on_save_start', 'on_save_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'scene', 'io', 'packages', 'mcp', 'shaders')
+def log_scalar(tag: str, value: float, step: int | None = None) -> bool:
+    """
+    Log a custom scalar metric into the active training telemetry WAL (and Portal if enabled).
+    """
+
+def log_event(kind: str, label: str = '', step: int | None = None, severity: str = 'milestone', metadata: dict | None = None) -> bool:
+    """
+    Log a discrete timeline event annotation into the active training telemetry WAL.
+    """
+
+def log_image(tag: str, path: str, step: int | None = None, camera_name: str = '') -> bool:
+    """
+    Log an image file (PNG/WebP/JPEG) into the active training telemetry WAL for Portal Training Board upload.
+    """
+
+def log_hparams(hparams: dict) -> bool:
+    """Merge custom hyperparameters into the active training run metadata."""
+
+def enable_telemetry_recording() -> bool:
+    """Start recording the active training telemetry WAL."""
+
+def get_telemetry_state() -> dict:
+    """
+    Return status and paths of the active training telemetry sink (WAL, capture fingerprint, project UUID).
+    """
+
+__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'on_save_start', 'on_save_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'log_scalar', 'log_event', 'log_image', 'log_hparams', 'get_telemetry_state', 'scene', 'io', 'packages', 'mcp', 'shaders')

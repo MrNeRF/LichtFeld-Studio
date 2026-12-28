@@ -221,6 +221,17 @@ namespace lfs::core::args {
 
 namespace {
 
+    struct PortalValueReader {
+        bool operator()(const std::string& name, const std::string& value, std::string& out) const {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos || value[first] == '-')
+                throw ::args::ParseError("Expected a value for " + name);
+            out = value;
+            return true;
+        }
+    };
+    using PortalFlag = ::args::ValueFlag<std::string, PortalValueReader>;
+
     enum class ParseResult {
         Success,
         Help
@@ -1141,6 +1152,15 @@ namespace {
                                                           "cudaProfilerStart/Stop window [START, STOP); enables per-iter NVTX ranges",
                                                           {"profile-window"});
 
+            ::args::Group portal(parser, "PORTAL TRAINING BOARD & TELEMETRY:");
+            ::args::Flag portal_sync(portal, "sync", "Stream training telemetry to Portal", {"portal-sync"});
+            PortalFlag portal_training(portal, "id-or-name", "Target training UUID or title (implies sync)", {"portal-training"});
+            PortalFlag portal_training_id(portal, "uuid", "Resolved training UUID (implies sync)", {"portal-training-id"});
+            PortalFlag portal_run_name(portal, "name", "Portal run name", {"portal-run-name"});
+            ::args::MapFlag<std::string, std::string> portal_resume_mode(
+                portal, "mode", "Checkpoint resume behavior", {"portal-resume-mode"},
+                {{"auto", "auto"}, {"continue", "continue"}, {"fork", "fork"}}, "auto");
+
             // =============================================================================
             // LOGGING
             // =============================================================================
@@ -1714,6 +1734,12 @@ namespace {
                     return std::unexpected(std::format("Noise infill mesh does not exist: {}", path_str));
                 }
             }
+
+            params.portal_sync = portal_sync || portal_training || portal_training_id;
+            params.portal_training = *portal_training;
+            params.portal_training_id = *portal_training_id;
+            params.portal_run_name = *portal_run_name;
+            params.portal_resume_mode = *portal_resume_mode;
 
             if (!sog_flags.read(params))
                 return std::unexpected("Invalid SSOG LOD options");
@@ -2667,7 +2693,7 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         args[1] != "convert" && args[1] != "voxelize" && args[1] != "eval" &&
         args[1] != "batch-train" && args[1] != "mesh2splat" &&
         args[1] != "mesh-to-splat" && args[1] != "preprocess" && args[1] != "mask-video" &&
-        args[1] != "compare" && args[1] != "plugin") {
+        args[1] != "compare" && args[1] != "plugin" && args[1] != "portal") {
         const std::filesystem::path p = lfs::core::utf8_to_path(args[1]);
         std::error_code ec;
         if (lfs::core::native_fs::exists(p, ec))
@@ -4009,6 +4035,52 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
                 return std::move(*parsed);
             }
             return std::unexpected(std::move(error));
+        } else if (arg1 == "portal") {
+            constexpr auto usage = "Usage: LichtFeld-Studio portal <sync-run|resolve-training> [options]";
+            const std::string_view command = argc > 2 ? argv[2] : "";
+            if (command == "--help" || command == "-h") {
+                std::println("{}\n  sync-run <path>   Upload a local run file or folder"
+                             "\n  resolve-training  Find or create a training and print its UUID", usage);
+                return HelpMode{};
+            }
+            if (command != "sync-run" && command != "resolve-training")
+                return std::unexpected(usage);
+
+            ::args::ArgumentParser parser("Portal Training Board");
+            parser.Prog(std::format("{} portal {}", argv[0], command));
+            ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
+            ::args::Group upload, resolve;
+            PortalFlag target(upload, "id-or-name", "Target training", {'t', "training"});
+            ::args::Positional<std::string, PortalValueReader> path(upload, "path", "Local run file or folder");
+            PortalFlag name(upload, "name", "Run name", {"run-name"});
+            ::args::MapFlag<std::string, std::string> format(
+                upload, "format", "auto, wal, csv, folder, folder_zip, licht or tfevents", {"format"},
+                {{"auto", "auto"}, {"wal", "wal"}, {"csv", "csv"}, {"folder", "folder_zip"},
+                 {"folder_zip", "folder_zip"}, {"licht", "licht"}, {"tfevents", "tfevents"}}, "auto");
+            PortalFlag training(resolve, "id-or-name", "Training to find or create", {'t', "training", "title"});
+            PortalFlag project(resolve, "uuid", "Origin project UUID", {"origin-project-uuid"});
+            PortalFlag fingerprint(resolve, "fingerprint", "Dataset fingerprint", {"dataset-fingerprint"});
+            const bool sync = command == "sync-run";
+            parser.Add(sync ? upload : resolve);
+            try {
+                parser.ParseArgs(std::vector<std::string>(argv + 3, argv + argc));
+                if (sync && !path)
+                    return std::unexpected("portal sync-run requires a local run path");
+                PortalMode mode;
+                mode.action = sync ? PortalMode::Action::SYNC_RUN : PortalMode::Action::RESOLVE_TRAINING;
+                mode.path = utf8_to_path(*path);
+                mode.training = sync ? *target : *training;
+                mode.run_name = *name;
+                mode.format = *format;
+                mode.origin_project_uuid = *project;
+                mode.dataset_fingerprint = *fingerprint;
+                return mode;
+            } catch (const ::args::Help&) {
+                std::print("{}", parser.Help());
+                return HelpMode{};
+            } catch (const ::args::Error& e) {
+                return std::unexpected(e.what());
+            }
         } else if (arg1 == "plugin") {
             if (argc < 3) {
                 return std::unexpected("Usage: LichtFeld-Studio plugin <create|check|list> [name]");

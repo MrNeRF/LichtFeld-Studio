@@ -10,6 +10,7 @@ import time
 import lichtfeld as lf
 
 from . import rml_widgets as w
+from . import training_sync as _training_sync
 from .default_reset import LabelDefaultReset, values_match
 from . import property_view
 from .property_view import parse_number as _parse_num
@@ -347,6 +348,11 @@ class TrainingPanel(Panel):
             self._get_scrub_value,
             self._set_scrub_value,
         )
+        self._portal_controller = self._portal_unsub = None
+        self._portal_context = self._portal_account = self._portal_snapshot = None
+        self._portal_last_options_sig = None
+        self._portal_search_query = self._portal_attached = ""
+        self._portal_expanded = False
 
     def capture_chrome(self):
         params = lf.optimization_params()
@@ -402,6 +408,7 @@ class TrainingPanel(Panel):
         self._bind_color(model, p)
         self._bind_status(model, p)
         self._bind_display(model, p, d)
+        self._bind_portal_sync(model)
         self._pv_bindings = property_view.bind_sections(
             model,
             p,
@@ -1629,6 +1636,7 @@ class TrainingPanel(Panel):
         model.bind_event("color_click", self._on_color_click)
         model.bind_event("picker_change", self._on_picker_change)
         model.bind_event("action", self._on_action)
+        model.bind_event("portal_action", self._on_portal_action)
         model.bind_event("remove_step", self._on_remove_step_event)
         model.bind_event("num_step", self._on_num_step)
         model.bind_event("pv_step", self._on_num_step)
@@ -1743,20 +1751,14 @@ class TrainingPanel(Panel):
         if self._reactive_binding.active:
             return
 
-        native_signals = (
-            RuntimeState.training_running,
-            RuntimeState.training_state,
-            RuntimeState.trainer_loaded,
-            RuntimeState.iteration,
-            RuntimeState.total_iterations,
-            RuntimeState.loss,
-            RuntimeState.eval_psnr,
-            RuntimeState.num_gaussians,
-            RuntimeState.scene_generation,
-            RuntimeState.stored_session_generation,
-            RuntimeState.language_generation,
+        self._reactive_binding.set_handle(self._handle).watch(
+            RuntimeState.training_running, RuntimeState.iteration, RuntimeState.total_iterations,
+            RuntimeState.loss, RuntimeState.eval_psnr, RuntimeState.num_gaussians,
+        ).watch(
+            RuntimeState.training_state, RuntimeState.trainer_loaded, RuntimeState.scene_generation,
+            RuntimeState.stored_session_generation, RuntimeState.language_generation,
+            refresh=self._invalidate_portal,
         )
-        self._reactive_binding.set_handle(self._handle).watch(*native_signals)
         generation = self._params_subscription_generation
         for group in ("optimization", "dataset"):
             for prop in lf.ui.property_group_info(group).get("properties", ()):
@@ -1766,6 +1768,13 @@ class TrainingPanel(Panel):
                         key, generation, old, new
                     )
                 ))
+        if self._portal_controller:
+            self._reactive_binding.watch(RuntimeState.account_state, refresh=self._invalidate_portal)
+            self._portal_unsub = self._portal_controller.subscribe(
+                lambda _: lf.ui.schedule_on_ui_thread(
+                    lambda: generation == self._params_subscription_generation and self._request_reactive_update()
+                )
+            )
 
     def _on_params_changed(self, path, generation, _old, _new):
         if generation != self._params_subscription_generation:
@@ -1790,6 +1799,9 @@ class TrainingPanel(Panel):
             lf.unsubscribe_property_change(token)
         self._param_subscriptions.clear()
         self._params_refresh_pending = False
+        if self._portal_unsub is not None:
+            self._portal_unsub()
+            self._portal_unsub = None
 
     def _request_reactive_update(self):
         if self._handle:
@@ -1840,6 +1852,7 @@ class TrainingPanel(Panel):
         self._deferred_update_deadline = None
 
     def _mark_project_saved(self):
+        self._portal_snapshot = None
         self._project_saved_time = time.time()
         self._last_project_saved_visible = True
         if self._handle:
@@ -1930,6 +1943,8 @@ class TrainingPanel(Panel):
         dirty |= self._update_loss_graph()
         dirty |= self._update_psnr_graph()
         dirty |= self._scrub_fields.sync_all()
+        if self._portal_controller and self._portal_snapshot is not self._portal_controller.snapshot():
+            dirty |= self._update_portal_sync()
         return dirty
 
     def _update_progress(self):
@@ -2244,6 +2259,7 @@ class TrainingPanel(Panel):
     def on_unmount(self, doc):
         self._unsubscribe_reactive_state()
         self._cancel_deferred_updates()
+        self._portal_last_options_sig = self._portal_context = None
         doc.remove_data_model("training")
         self._handle = None
         self._last_camera_masks_gate = None
@@ -3672,3 +3688,175 @@ class TrainingPanel(Panel):
             self._sync_text_bufs()
         if self._handle:
             self._handle.dirty_all()
+
+    def _portal_destination_records(self, snap):
+        query = self._portal_search_query.strip().casefold()
+        records = [{"value": "__new__", "label": tr("training.portal.new_training")}]
+        for item in snap.trainings:
+            label = item.picker_label()
+            if query in label.casefold():
+                records.append({"value": item.id, "label": label})
+        return records
+
+    def _portal_view(self, snap):
+        st, quota = snap.sync_status, snap.quota
+        key = "quota" if st.state == "quota_exceeded" else st.state
+        status = ""
+        if key in ("connecting", "syncing", "synced", "finished", "offline", "unavailable", "quota"):
+            status = tr("training.portal.status_" + key)
+            count = st.queued_batches if key == "offline" else st.last_synced_step
+            if count:
+                status += f" · {count:,}"
+        elif key != "idle":
+            status = st.error_message or tr("status.error")
+        size = _training_sync.format_bytes_short
+        auto = tr("training.portal.resume_auto")
+        if snap.resume_recommended:
+            auto += f" ({tr('training.portal.resume_' + snap.resume_recommended)})"
+        target = st.portal_training_id or self._portal_attached
+        return dict(
+            sign_in=not snap.signed_in and snap.availability_reason == "sign_in_required",
+            visible=snap.signed_in and (snap.available or snap.sync_enabled),
+            enabled=snap.sync_enabled, expanded=self._portal_expanded, locked=bool(self._portal_attached),
+            status=status, state=st.state, can_open=bool(st.can_open and st.portal_training_url),
+            attached=next((item.title for item in snap.trainings if item.id == target), target),
+            quota=f"{size(quota.total_used_bytes)} / {size(quota.quota_bytes)}" if quota and quota.quota_bytes else "",
+            warning=bool(quota and quota.fraction_used >= 0.85),
+            show_filter=len(snap.trainings) > 4, search=self._portal_search_query,
+            destination=snap.selected_training_id or "__new__", title=snap.new_training_title,
+            run_name=snap.run_name, resume_mode=snap.resume_mode, resume_auto=auto,
+            resume_hint=(f"{snap.resume_existing_run_label} ({tr('status.iteration')} {snap.resume_existing_run_step:,})"
+                         if snap.resume_existing_run_label and snap.resume_existing_run_step
+                         else snap.resume_existing_run_label), busy=snap.import_busy,
+            message=snap.import_error or snap.import_message, import_failed=bool(snap.import_error),
+        )
+
+    def _bind_portal_sync(self, model):
+        ctrl = self._portal_controller = _training_sync.get_training_sync_controller()
+        self._portal_snapshot = self._portal_context = self._portal_last_options_sig = None
+        self._portal_props = self._portal_view(ctrl.snapshot())
+        model.bind_record_list("portal_training_options")
+        for key in ("sign_in_prompt", "sign_in", "sync_to_portal", "options", "open", "refresh", "filter",
+                    "destination", "new_title", "run_name", "resume_mode", "resume_continue", "resume_fork", "import_local"):
+            tr_key = f"training.portal.{key}"
+            model.bind_func("portal_label_" + key, lambda k=tr_key: tr(k))
+        setters = dict(search=self._set_portal_search, title=ctrl.set_new_training_title, run_name=ctrl.set_run_name,
+                       resume_mode=ctrl.set_resume_mode, destination=self._set_portal_destination)
+        for key in self._portal_props:
+            def read(k=key):
+                return self._portal_props[k]
+            if key in setters:
+                model.bind("portal_" + key, read, lambda v, k=key: not self._portal_attached and setters[k](str(v)))
+            else:
+                model.bind_func("portal_" + key, read)
+
+    def _invalidate_portal(self):
+        self._portal_snapshot = None
+
+    def _set_portal_search(self, query):
+        self._portal_search_query = query
+        self._portal_snapshot = None
+        self._request_reactive_update()
+
+    def _set_portal_destination(self, value):
+        ctrl = self._portal_controller
+        if value == "__new__":
+            ctrl.set_destination("new")
+        elif any(item.id == value for item in ctrl.snapshot().trainings):
+            ctrl.set_destination("existing", value)
+
+    def _portal_origin_project_uuid(self, telemetry=None):
+        return (telemetry or {}).get("origin_project_uuid") or lf.project_uuid() or ""
+
+    def _portal_default_title(self, telemetry=None):
+        if telemetry and telemetry.get("training_title"):
+            return telemetry["training_title"]
+        dataset = lf.dataset_params()
+        if dataset and dataset.has_params() and dataset.data_path:
+            return os.path.basename(dataset.data_path.rstrip("/\\"))
+        return os.path.splitext(os.path.basename(lf.project_path() or ""))[0]
+
+    def _refresh_portal_sync_context(self, *, force_fetch=False, allow_refresh=True):
+        ctrl = self._portal_controller
+        data = lf.get_telemetry_state()
+        ctrl.update_capture_context(
+            origin_project_uuid=self._portal_origin_project_uuid(data), dataset_fingerprint=data.get("dataset_fingerprint", ""),
+            default_title=self._portal_default_title(data), default_run_name=data.get("run_name", ""),
+            resumed_at_step=int(_training_session_state().get("iteration") or 0),
+            allow_refresh=allow_refresh and not force_fetch,
+        )
+        if force_fetch:
+            ctrl.refresh_async(force=True)
+        return data
+
+    def _update_portal_sync(self):
+        ctrl = self._portal_controller
+        state = RuntimeState.trainer_state.value
+        live = state in ("running", "paused")
+        account = RuntimeState.account_state.value
+        identity = (account.get("signed_in"), account.get("email"), account.get("connected_since"))
+        context = (identity, state, lf.project_uuid(), RuntimeState.scene_generation.value,
+                   RuntimeState.stored_session_generation.value)
+        if context != self._portal_context:
+            if self._portal_account is not None and identity != self._portal_account:
+                ctrl.handle_account_change(signed_in=identity[0])
+                self._portal_attached = ""
+            self._portal_account = identity
+            data = self._refresh_portal_sync_context(force_fetch=self._portal_context is None, allow_refresh=not live)
+            if self._portal_attached and _trainer_run_is_finished():
+                ctrl.finish("failed" if state == "error" else state)
+                self._portal_attached = ""
+            elif self._portal_attached and state != "stopping" and data.get("run_uuid") != self._portal_data.get("run_uuid"):
+                ctrl.detach()
+                self._portal_attached = ""
+            self._portal_data, self._portal_context = data, context
+
+        snap = ctrl.snapshot()
+        data = self._portal_data
+        if live and snap.sync_enabled and snap.available and not self._portal_attached and data.get("active"):
+            # attach calls lf.enable_telemetry_recording() on the worker before reading the WAL.
+            if ctrl.attach(data["wal_path"], run_uuid=data["run_uuid"],
+                           origin_project_uuid=self._portal_origin_project_uuid(data),
+                           dataset_fingerprint=data.get("dataset_fingerprint", "")):
+                self._portal_attached = snap.selected_training_id or snap.new_training_title or tr("training.portal.new_training")
+                snap = ctrl.snapshot()
+
+        sig = (RuntimeState.language_generation.value, self._portal_search_query, snap.trainings)
+        dirty = sig != self._portal_last_options_sig
+        if dirty:
+            self._portal_last_options_sig = sig
+            self._handle.update_record_list("portal_training_options", self._portal_destination_records(snap))
+            self._handle.dirty("portal_destination")
+        self._portal_snapshot = snap
+        props = self._portal_view(snap)
+        for key, value in props.items():
+            if value != self._portal_props[key]:
+                self._handle.dirty("portal_" + key)
+                dirty = True
+        self._portal_props = props
+        return dirty
+
+    def _on_portal_action(self, handle, event, args):
+        action, ctrl = args[0], self._portal_controller
+        if action == "import_local":
+            if path := lf.ui.open_file_dialog(""):
+                ctrl.import_run(path)
+            return
+        if action == "toggle_sync":
+            if ctrl.snapshot().sync_enabled:
+                ctrl.detach()
+                self._portal_attached = ""
+            else:
+                ctrl.set_sync_enabled(True)
+        elif action == "toggle_options":
+            self._portal_expanded = not self._portal_expanded
+            self._portal_snapshot = None
+        elif action == "refresh":
+            ctrl.refresh_async(force=True)
+        elif action == "sign_in":
+            from .portal_account import get_portal_account_service
+            get_portal_account_service().run_after_connection(lambda: ctrl.refresh_async(force=True))
+        elif action == "open":
+            if url := ctrl.snapshot().sync_status.portal_training_url:
+                lf.ui.open_url(url)
+        self._request_reactive_update()

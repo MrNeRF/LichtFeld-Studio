@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::io {
@@ -36,6 +37,8 @@ namespace lfs::io {
 }
 
 namespace lfs::training {
+
+    class TrainingTelemetrySink;
 
     // Peak Signal-to-Noise Ratio
     class PSNR {
@@ -568,6 +571,11 @@ namespace lfs::training {
             _normal_prior_decode = decode;
         }
 
+        void set_telemetry_sink(std::weak_ptr<TrainingTelemetrySink> sink) {
+            _telemetry = std::move(sink);
+            _telemetry_saved_gt_cameras.clear();
+        }
+
         // Check if evaluation is enabled
         bool is_enabled() const { return _params.optimization.enable_eval; }
 
@@ -633,5 +641,7 @@ namespace lfs::training {
         std::shared_ptr<const lfs::io::MaskDirCache> _eval_mask_folder;
         std::optional<EvaluationPoints> _eval_points;
         std::optional<EvaluationSplat> _eval_splat;
+        std::weak_ptr<TrainingTelemetrySink> _telemetry;
+        std::unordered_set<std::string> _telemetry_saved_gt_cameras;
     };
 } // namespace lfs::training

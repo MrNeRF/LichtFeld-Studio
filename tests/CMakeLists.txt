@@ -2848,3 +2848,14 @@ if(TARGET lfs_visualizer AND TARGET lfs_io AND TARGET lfs_rendering)
     add_test(NAME point_cloud_large_scale_tests COMMAND $<TARGET_FILE:point_cloud_large_scale_tests> --gtest_color=no)
     set_tests_properties(point_cloud_large_scale_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "point_cloud;visualizer;cuda" TIMEOUT 180)
 endif()
+
+if(TARGET lfs_core AND TARGET lfs_io)
+    add_executable(lichtfeld_telemetry_sink_tests
+        test_training_telemetry.cpp
+        ${CMAKE_SOURCE_DIR}/src/training/telemetry_sink.cpp)
+    target_compile_features(lichtfeld_telemetry_sink_tests PRIVATE cxx_std_23)
+    target_link_libraries(lichtfeld_telemetry_sink_tests PRIVATE
+        lfs_core lfs_io lfs_event_bridge OpenSSL::Crypto GTest::gtest_main)
+    add_test(NAME lichtfeld.telemetry_sink COMMAND lichtfeld_telemetry_sink_tests)
+    set_tests_properties(lichtfeld.telemetry_sink PROPERTIES LABELS "fast;cpu;telemetry" TIMEOUT 60)
+endif()
