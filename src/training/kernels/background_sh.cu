@@ -3129,14 +3129,14 @@ namespace lfs::training::kernels {
             float* landscape_hits = scratch;
             LFS_CUDA_CHECK(cudaMemsetAsync(landscape_hits, 0, static_cast<size_t>(scells) * sizeof(float), stream));
             if (count > 0 && points != nullptr) {
-                const auto project_support_field_fn = select_shutter(camera, project_support_field_kernel<false>, project_support_field_kernel<true>);
+                const auto project_support_field_fn = select_shutter<decltype(&project_support_field_kernel<false>)>(camera, project_support_field_kernel<false>, project_support_field_kernel<true>);
                 project_support_field_fn<<<(count + 255) / 256, 256, 0, stream>>>(
                     camera, up, points, count, kSupportPatch * geom->sup_scale,
                     geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
                     geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project_field");
             }
-            const auto compute_finite_field_fn = select_shutter(camera, compute_finite_field_kernel<false>, compute_finite_field_kernel<true>);
+            const auto compute_finite_field_fn = select_shutter<decltype(&compute_finite_field_kernel<false>)>(camera, compute_finite_field_kernel<false>, compute_finite_field_kernel<true>);
             compute_finite_field_fn<<<(scells + 255) / 256, 256, 0, stream>>>(
                 camera, up, kSupportPatch * geom->sup_scale,
                 geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
@@ -3147,7 +3147,7 @@ namespace lfs::training::kernels {
             const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};
             const bool has_sh = (sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree);
             const bool has_prior = (prior_val.p_sky != nullptr && prior_val.az_bins > 0 && prior_val.el_bins > 0);
-            const auto candidate_patches_and_gain_fn = select_shutter(camera, candidate_patches_and_gain_kernel<false>, candidate_patches_and_gain_kernel<true>);
+            const auto candidate_patches_and_gain_fn = select_shutter<decltype(&candidate_patches_and_gain_kernel<false>)>(camera, candidate_patches_and_gain_kernel<false>, candidate_patches_and_gain_kernel<true>);
             candidate_patches_and_gain_fn<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
                 camera, up, geom->cell_flags, geom->sup_scale, geom->scols, geom->srows,
                 photo, valid, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val, residual);
@@ -3161,7 +3161,7 @@ namespace lfs::training::kernels {
             if (has_mv_thumbs) {
                 LFS_ASSERT_MSG(geom->mv_thumbs.count <= kMaxSfmThumbCount,
                                "SfM multiview thumbnail bank exceeds kMaxSfmThumbCount");
-                const auto verify_finite_apertures_fn = select_shutter(camera, verify_finite_apertures_kernel<false>, verify_finite_apertures_kernel<true>);
+                const auto verify_finite_apertures_fn = select_shutter<decltype(&verify_finite_apertures_kernel<false>)>(camera, verify_finite_apertures_kernel<false>, verify_finite_apertures_kernel<true>);
                 verify_finite_apertures_fn<<<(scells + 255) / 256, 256, 0, stream>>>(
                     camera, kSupportPatch * geom->sup_scale, geom->sup_scale, cols, rows,
                     geom->scols, geom->srows,
@@ -3233,7 +3233,7 @@ namespace lfs::training::kernels {
             return;
         stream = resolve_stream(stream);
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
-        const auto accumulate_sky_floater_votes_fn = select_shutter(camera, accumulate_sky_floater_votes_kernel<false>, accumulate_sky_floater_votes_kernel<true>);
+        const auto accumulate_sky_floater_votes_fn = select_shutter<decltype(&accumulate_sky_floater_votes_kernel<false>)>(camera, accumulate_sky_floater_votes_kernel<false>, accumulate_sky_floater_votes_kernel<true>);
         accumulate_sky_floater_votes_fn<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, zone_flags, zone_flags_n, core_mask, core_mask_n, num_splats, camera, seal_depth,
             fg_bwd, rendered_alpha, rendered_depth, cam_center,
