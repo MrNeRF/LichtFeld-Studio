@@ -47,17 +47,18 @@ namespace lfs::vis {
         const ViewportInteractionContext& viewport_context,
         const RenderSettings& settings,
         const glm::vec2& mouse_pos,
-        bool& hover_changed) {
+        bool& hover_changed,
+        const bool bypass_throttle) {
         hover_changed = false;
 
         const auto now = std::chrono::steady_clock::now();
-        if (shouldThrottlePick(now)) {
+        if (!bypass_throttle && shouldThrottlePick(now)) {
             return hovered_camera_id_;
         }
         notePick(now);
 
         if (!engine || !scene_manager || !viewport_context.pick_context_valid) {
-            return hovered_camera_id_;
+            return bypass_throttle ? -1 : hovered_camera_id_;
         }
 
         const auto& scene = scene_manager->getScene();
@@ -68,7 +69,7 @@ namespace lfs::vis {
 
         const auto* panel = viewport_context.resolvePanel(mouse_pos);
         if (!panel) {
-            return hovered_camera_id_;
+            return bypass_throttle ? -1 : hovered_camera_id_;
         }
 
         if (cameras != camera_snapshot_.lock()) {

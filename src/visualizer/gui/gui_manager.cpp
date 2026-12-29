@@ -10915,6 +10915,22 @@ namespace lfs::vis::gui {
         return false;
     }
 
+    bool GuiManager::hasActivePointerInteraction() const {
+        return isCapturingInput() ||
+               gizmo_manager_.isPieMenuOpen() ||
+               isBoundsGizmoActive() ||
+               isRotationGizmoActive() ||
+               isScaleGizmoActive() ||
+               isTranslationGizmoActive() ||
+               panel_layout_.isResizingPanel() ||
+               menu_pointer_capture_active_ ||
+               startup_overlay_pointer_capture_active_ ||
+               right_panel_pointer_live_capture_ ||
+               bottom_dock_pointer_live_capture_ ||
+               left_dock_pointer_live_capture_ ||
+               drag_drop_hovering_;
+    }
+
     bool GuiManager::isModalWindowOpen() const {
         return rml_modal_overlay_->isOpen();
     }

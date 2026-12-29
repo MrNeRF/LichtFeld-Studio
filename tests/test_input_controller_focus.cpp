@@ -678,6 +678,52 @@ namespace lfs::vis {
         }
     }
 
+    TEST(FrameInputBufferTest, PassiveMouseMotionDoesNotCountAsImmediatePacingInput) {
+        FrameInputBuffer passive;
+        SDL_Event passive_motion{};
+        passive_motion.type = SDL_EVENT_MOUSE_MOTION;
+        passive_motion.motion.state = 0;
+        passive_motion.motion.xrel = 5.0f;
+        passive_motion.motion.yrel = -3.0f;
+        passive.processEvent(passive_motion);
+        EXPECT_TRUE(passive.hasUserInput());
+        EXPECT_FALSE(passive.hasImmediateInput());
+
+        FrameInputBuffer drag_motion;
+        SDL_Event held_motion = passive_motion;
+        held_motion.motion.state = SDL_BUTTON_LMASK;
+        drag_motion.processEvent(held_motion);
+        EXPECT_TRUE(drag_motion.hasImmediateInput());
+
+        FrameInputBuffer finalized_drag;
+        finalized_drag.mouse_moved = true;
+        finalized_drag.mouse_down[0] = true;
+        EXPECT_TRUE(finalized_drag.hasImmediateInput());
+
+        FrameInputBuffer carried;
+        carried.beginFrame();
+        carried.mergeCarriedPassiveMotion(6.0f, -4.0f);
+        EXPECT_TRUE(carried.had_event);
+        EXPECT_TRUE(carried.mouse_moved);
+        EXPECT_FLOAT_EQ(carried.mouse_dx, 6.0f);
+        EXPECT_FLOAT_EQ(carried.mouse_dy, -4.0f);
+        EXPECT_FALSE(carried.hasImmediateInput());
+
+        const std::vector<std::function<void(FrameInputBuffer&)>> immediate_inputs{
+            [](FrameInputBuffer& b) { b.window_event = true; },
+            [](FrameInputBuffer& b) { b.mouse_wheel = 1.0f; },
+            [](FrameInputBuffer& b) { b.mouse_wheel_x = -1.0f; },
+            [](FrameInputBuffer& b) { b.mouse_button_events.emplace_back(); },
+            [](FrameInputBuffer& b) { b.input_events.emplace_back(); },
+            [](FrameInputBuffer& b) { b.keys_pressed.push_back(SDL_SCANCODE_W); },
+        };
+        for (size_t i = 0; i < immediate_inputs.size(); ++i) {
+            FrameInputBuffer buffer;
+            immediate_inputs[i](buffer);
+            EXPECT_TRUE(buffer.hasImmediateInput()) << "immediate input kind " << i;
+        }
+    }
+
     TEST_F(InputControllerFocusTest, CameraViewHotkeysDoNotBypassGuiKeyboardCapture) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);

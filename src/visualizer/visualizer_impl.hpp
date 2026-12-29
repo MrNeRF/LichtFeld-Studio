@@ -714,6 +714,8 @@ namespace lfs::vis {
         void processRenderWorkQueue();
         [[nodiscard]] bool hasPendingWork() const;
         [[nodiscard]] bool hasPendingRenderWork() const;
+        [[nodiscard]] bool allowsDeferredPassiveMotion() const;
+        [[nodiscard]] bool hasImmediatePacingInput() const;
         [[nodiscard]] bool inputFrameRequestsRender() const;
 
         struct FrameDemand {

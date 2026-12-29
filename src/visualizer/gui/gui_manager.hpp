@@ -255,6 +255,7 @@ namespace lfs::vis {
             bool isExitConfirmationPending() const;
 
             bool isCapturingInput() const;
+            [[nodiscard]] bool hasActivePointerInteraction() const;
             bool isModalWindowOpen() const;
             [[nodiscard]] bool isHardwareSelectionRingActive() const;
             [[nodiscard]] bool selectionCursorNeedsRender(float mouse_x, float mouse_y) const;

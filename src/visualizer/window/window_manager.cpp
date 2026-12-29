@@ -1045,7 +1045,6 @@ namespace lfs::vis {
             event->type == SDL_EVENT_MOUSE_MOTION)
             return true;
         self.watching_event_ = true;
-        self.flushPendingMouseMotion();
         self.drainQueuedEvents();
         self.dispatched_events_.emplace_back(event->type, event->common.timestamp);
         self.dispatchQueuedEvent(*event);
@@ -1135,14 +1134,25 @@ namespace lfs::vis {
             lfs::python::request_redraw();
     }
 
-    bool WindowManager::drainQueuedEvents() {
+    bool WindowManager::drainQueuedEvents(const bool flush_motion, bool* const dispatched_event) {
         bool drained = false;
+        bool dispatched = false;
         SDL_Event event;
         while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0) {
             drained = true;
+            if (event.type != SDL_EVENT_MOUSE_MOTION) {
+                dispatched = true;
+            } else if (pending_mouse_motion_ && !canCoalesceMouseMotion(*pending_mouse_motion_, event)) {
+                dispatched = true;
+            }
             queueOrDispatchPolledEvent(event);
         }
-        flushPendingMouseMotion();
+        if (flush_motion && pending_mouse_motion_) {
+            dispatched = true;
+            flushPendingMouseMotion();
+        }
+        if (dispatched_event)
+            *dispatched_event = dispatched;
         return drained;
     }
 
@@ -1168,7 +1178,22 @@ namespace lfs::vis {
         flushPendingTitlebarDoubleClick();
     }
 
-    void WindowManager::waitEvents(std::optional<double> timeout_seconds) {
+    void WindowManager::flushDeferredMouseMotion() {
+        if (!pending_mouse_motion_)
+            return;
+        const bool had_motion = frame_input_.mouse_moved;
+        const float prev_dx = frame_input_.mouse_dx;
+        const float prev_dy = frame_input_.mouse_dy;
+        frame_input_.beginFrame();
+        flushPendingMouseMotion();
+        if (window_)
+            frame_input_.finalize(window_);
+        if (had_motion)
+            frame_input_.mergeCarriedPassiveMotion(prev_dx, prev_dy);
+    }
+
+    void WindowManager::waitEvents(std::optional<double> timeout_seconds,
+                                   const bool defer_passive_motion) {
         updateGamepadService(input_controller_ && input_controller_->gamepadNavigationSettings().enabled);
         if (gui::preserveNativeDragInput()) {
             // SDL's native pump removes WM_LBUTTONUP from OLE's message queue.
@@ -1196,16 +1221,39 @@ namespace lfs::vis {
         if (isManualResizeActive())
             timeout_seconds = timeout_seconds ? std::min(*timeout_seconds, 1.0 / 120.0)
                                               : std::optional<double>{1.0 / 120.0};
-        const int timeout_ms = drainQueuedEvents() ? 0
-                               : timeout_seconds   ? static_cast<int>(std::max<long>(0, std::lround(*timeout_seconds * 1000.0)))
-                                                   : -1;
+        bool drained_dispatched = false;
+        const bool drained_events = drainQueuedEvents(!defer_passive_motion, &drained_dispatched);
+        if (defer_passive_motion &&
+            pending_mouse_motion_.has_value() &&
+            (pending_mouse_motion_->motion.state != 0 ||
+             isManualResizeActive() ||
+             titlebar_drag_active_)) {
+            flushPendingMouseMotion();
+            drained_dispatched = true;
+        }
+        const bool drained_immediate = drained_events && (!defer_passive_motion || drained_dispatched);
+        const int timeout_ms = drained_immediate ? 0
+                               : !timeout_seconds ? -1
+                               : *timeout_seconds <= 0.0
+                                   ? 0
+                                   : static_cast<int>(std::ceil(*timeout_seconds * 1000.0));
         pumping_events_ = true;
         if (SDL_WaitEventTimeout(&event, timeout_ms)) {
             do {
                 queueOrDispatchPolledEvent(event);
             } while (SDL_PollEvent(&event));
         }
-        flushPendingMouseMotion();
+        const bool keep_passive_motion_deferred =
+            defer_passive_motion &&
+            pending_mouse_motion_.has_value() &&
+            pending_mouse_motion_->motion.state == 0 &&
+            !frame_input_.hasImmediateInput() &&
+            !frame_input_.user_event &&
+            !isManualResizeActive() &&
+            !titlebar_drag_active_;
+        if (!keep_passive_motion_deferred) {
+            flushPendingMouseMotion();
+        }
         pumping_events_ = false;
         dispatched_events_.clear();
         if (isManualResizeActive())
