@@ -2,10 +2,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/image_io.hpp"
+#include "core/camera_raw.hpp"
 #include "core/color_transfer.h"
 #include "core/native_fs.hpp"
 
 #include "image_codecs.hpp"
+#include "image_raw.hpp"
 
 #if LFS_HAS_CUDA
 #include "core/cuda/image_quantize.hpp"
@@ -678,6 +680,15 @@ namespace {
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (extension == ".jpg" || extension == ".jpeg")
                 exif = read_jpeg_exif(p);
+            else if (lfs::core::is_camera_raw_file(p)) {
+                // A thumbnail does not justify a full demosaic.
+                std::vector<std::uint8_t> preview;
+                std::string preview_error;
+                if (image_codecs::read_raw_preview_jpeg(p, preview, preview_error)) {
+                    exif.emplace();
+                    exif->thumbnail = std::move(preview);
+                }
+            }
         }
         bool decoded_embedded = false;
         if (prefer_embedded_thumbnail && exif && !exif->thumbnail.empty()) {

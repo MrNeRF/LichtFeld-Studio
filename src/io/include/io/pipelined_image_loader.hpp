@@ -92,6 +92,9 @@ namespace lfs::io {
         size_t max_cache_bytes = config::DEFAULT_MAX_CACHE_BYTES;
         // Estimated bytes for all derived RGB and normal tensors in this run.
         size_t derived_working_set_bytes = 0;
+        // Sources too slow to decode on every visit (camera RAW): keep processed images cached,
+        // spilling to disk, even when they exceed the RAM budget.
+        bool slow_source_decode = false;
         int cache_jpeg_quality = config::DEFAULT_JPEG_QUALITY;
         // Maximum total size of on-disk run-spill blobs (0 = unbounded, still bounded by min_spill_free_bytes).
         size_t max_spill_bytes = config::DEFAULT_MAX_SPILL_BYTES;

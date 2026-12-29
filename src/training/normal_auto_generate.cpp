@@ -4,6 +4,7 @@
 
 #include "normal_auto_generate.hpp"
 
+#include "core/camera_raw.hpp"
 #include "core/camera_views.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <expected>
 #include <format>
@@ -125,7 +127,31 @@ namespace lfs::training {
                 if (rel.empty())
                     rel = cam.image_path().filename();
             }
-            return source_dir / rel;
+            const auto original = source_dir / rel;
+            if (lfs::io::safe_is_regular_file(original))
+                return original;
+            // One folder can hold the RAW files and the other their developed copies.
+            constexpr std::array<std::string_view, 10> DEVELOPED{".jpg", ".JPG", ".jpeg", ".JPEG", ".png",
+                                                                 ".PNG", ".tif", ".TIF", ".tiff", ".TIFF"};
+            const auto same_photo = [&](const std::string_view extension) {
+                auto candidate = original;
+                return lfs::io::safe_is_regular_file(candidate.replace_extension(std::filesystem::path(extension)))
+                           ? candidate
+                           : std::filesystem::path{};
+            };
+            for (const auto extension : DEVELOPED) {
+                if (auto found = same_photo(extension); !found.empty())
+                    return found;
+            }
+            for (const auto extension : lfs::core::CAMERA_RAW_EXTENSIONS) {
+                auto upper = std::string(extension);
+                std::ranges::transform(upper, upper.begin(), [](const unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                for (const std::string_view spelling : {std::string_view(upper), extension}) {
+                    if (auto found = same_photo(spelling); !found.empty())
+                        return found;
+                }
+            }
+            return lfs::core::is_camera_raw_file(cam.image_path()) ? cam.image_path() : original;
         }
 
         void associate_depth_maps(

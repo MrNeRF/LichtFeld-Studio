@@ -54,6 +54,10 @@
       "default-features": false
     },
     "libpng",
+    {
+      "name": "libraw",
+      "default-features": false
+    },
     "libwebp",
     "nanobind",
     {

@@ -8,6 +8,7 @@
 #include "components/background_sh.hpp"
 #include "components/temporal_capture.hpp"
 #include "components/temporal_motion_state.hpp"
+#include "core/camera_raw.hpp"
 #include "core/camera_training.hpp"
 #include "core/error.hpp"
 #include "core/events.hpp"
@@ -541,6 +542,8 @@ namespace lfs::training {
             if (ec)
                 return invalid(std::format("Cannot list COLMAP camera '{}' in '{}'", camera, core::path_to_utf8(folder)));
             std::map<std::uint64_t, std::filesystem::path> images;
+            std::map<std::uint64_t, std::filesystem::path> raw_images;
+            std::filesystem::path invalid_raw;
             for (const auto end = std::filesystem::directory_iterator{}; entries != end; entries.increment(ec)) {
                 if (ec)
                     break;
@@ -555,10 +558,24 @@ namespace lfs::training {
                 const auto stem = core::path_to_utf8(filename.stem());
                 std::uint64_t number = 0;
                 const auto [number_end, error] = std::from_chars(stem.data(), stem.data() + stem.size(), number);
-                if (error != std::errc{} || number_end != stem.data() + stem.size() ||
-                    !images.emplace(number, filename).second)
+                const bool numbered = error == std::errc{} && number_end == stem.data() + stem.size();
+                const bool raw = core::is_camera_raw_file(filename);
+                if (numbered && (raw ? raw_images : images).emplace(number, filename).second)
+                    continue;
+                if (raw) {
+                    if (invalid_raw.empty())
+                        invalid_raw = filename;
+                    continue;
+                }
+                return invalid(std::format("Invalid or duplicate numbered image '{}' for COLMAP camera '{}'",
+                                           core::path_to_utf8(filename), camera));
+            }
+            // RAW files beside developed images are originals, not extra frames.
+            if (images.empty()) {
+                if (!invalid_raw.empty())
                     return invalid(std::format("Invalid or duplicate numbered image '{}' for COLMAP camera '{}'",
-                                               core::path_to_utf8(filename), camera));
+                                               core::path_to_utf8(invalid_raw), camera));
+                images = std::move(raw_images);
             }
             if (ec)
                 return invalid(std::format("Cannot list all images for COLMAP camera '{}': {}", camera, ec.message()));

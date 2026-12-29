@@ -53,6 +53,7 @@ add_executable(lichtfeld_image_codec_tests
     ../test_avif_encode.cpp
     ../test_jxl_codecs.cpp
     ../test_heif_codecs.cpp
+    ../test_raw_codecs.cpp
     ../test_exr_codecs.cpp
     ../test_exr_memory.cpp
     ../test_color_profile.cpp

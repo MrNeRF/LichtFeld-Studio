@@ -9,7 +9,9 @@
 #include "image_exr.hpp"
 #include "image_heif.hpp"
 #include "image_jxl.hpp"
+#include "image_raw.hpp"
 
+#include "core/camera_raw.hpp"
 #include "core/color_transfer.h"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
@@ -1927,6 +1929,8 @@ namespace lfs::core::image_codecs {
     bool decode_to_buffer(const std::filesystem::path& path, DecodeTarget& target,
                           Probe& result, std::string& error, bool display) {
         const auto extension = lower_extension(path);
+        if (is_camera_raw_file(path))
+            return decode_raw_to_buffer(path, target, result, error);
         if (extension == ".jxl")
             return decode_jxl_to_buffer(path, target, result, error, display);
         if (extension == ".avif" || extension == ".heic" || extension == ".heif")
@@ -1980,6 +1984,13 @@ namespace lfs::core::image_codecs {
         if (!read_prefix(path, header, error, kReadLimit))
             return false;
 
+        if (is_camera_raw_file(path)) {
+            // Containers differ per vendor; LibRaw validates the payload on decode.
+            if (header.size() >= 16)
+                return true;
+            error = "Incomplete camera RAW header";
+            return false;
+        }
         if (is_heif(header) || is_jxl(header))
             return true; // Advisory bounded recognition; full decoding validates the payload.
         if (is_png(header)) {
@@ -2021,6 +2032,8 @@ namespace lfs::core::image_codecs {
 
     bool probe(const std::filesystem::path& path, Probe& result, std::string& error) {
         const auto extension = lower_extension(path);
+        if (is_camera_raw_file(path))
+            return probe_raw(path, result, error);
         if (extension == ".jxl")
             return probe_jxl(path, result, error);
         if (extension == ".avif" || extension == ".heic" || extension == ".heif")
@@ -2177,6 +2190,8 @@ namespace lfs::core::image_codecs {
 
     bool decode(const std::filesystem::path& path, Image& result, std::string& error, bool display) {
         const auto extension = lower_extension(path);
+        if (is_camera_raw_file(path))
+            return decode_raw(path, result, error);
         if (extension == ".jxl")
             return decode_jxl(path, result, error, display);
         if (extension == ".avif" || extension == ".heic" || extension == ".heif")
