@@ -201,13 +201,13 @@ namespace lfs::training {
             const auto finite = rotations.isfinite().logical_not().to(DataType::Float32).sum(1, true) < 0.5f;
             const auto largest = rotations.abs().max(1, true);
             const auto broken = finite.logical_not().logical_or(largest <= 1e-6f).logical_and(live);
-            const auto far = (largest > 4.0f).logical_or(largest < 0.25f).logical_and(live);
+            const auto off_scale = (largest > 4.0f).logical_or(largest < 0.25f).logical_and(live);
             const auto scaled = rotations / largest.clamp_min(1e-6f);
             const auto unit = scaled / scaled.square().sum(1, true).clamp_min(1e-12f).sqrt();
             const auto identity = Tensor::cat({Tensor::ones({rotations.size(0), 1}, Device::GPU),
                                                Tensor::zeros({rotations.size(0), 3}, Device::GPU)},
                                               1);
-            rotations.copy_from(Tensor::where(broken, identity, Tensor::where(far, unit, rotations)));
+            rotations.copy_from(Tensor::where(broken, identity, Tensor::where(off_scale, unit, rotations)));
         }
 
         // The kernels of the backend, with the operations above in place of those it lacks.
