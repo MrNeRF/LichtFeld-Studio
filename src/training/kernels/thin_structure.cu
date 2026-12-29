@@ -474,21 +474,24 @@ namespace lfs::training::kernels {
             if (contig.dtype() == DataType::UInt8 || contig.dtype() == DataType::Bool) {
                 base_denom_stage1_kernel<uint8_t><<<kBlocks, 256, 0, stream>>>(
                     contig.ptr<uint8_t>(), n, partials);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator.u8");
             } else {
                 LFS_ASSERT(contig.dtype() == DataType::Float32);
                 base_denom_stage1_kernel<float><<<kBlocks, 256, 0, stream>>>(
                     contig.ptr<float>(), n, partials);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator.float");
             }
             base_denom_stage2_kernel<<<1, 256, 0, stream>>>(
                 partials, kBlocks, out_scalar.ptr<float>(), empty_flag_dev);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator.reduce");
         } else {
             const float pixels = static_cast<float>(valid_padding && height > 10 && width > 10
                                                         ? (height - 10) * (width - 10)
                                                         : height * width);
             base_denom_const_kernel<<<1, 32, 0, stream>>>(
                 3.0f * pixels + 1e-8f, out_scalar.ptr<float>(), empty_flag_dev);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator.constant");
         }
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator_device");
         return out_scalar.ptr<float>();
     }
 
