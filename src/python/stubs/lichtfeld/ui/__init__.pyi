@@ -1999,7 +1999,7 @@ def open_image_dialog(start_dir: str = '') -> str:
 
 def open_environment_map_dialog(start_dir: str = '') -> str:
     """
-    Open a file dialog to select an environment map (.hdr, .exr). Returns empty string if cancelled.
+    Open a file dialog to select an environment map (.hdr, .exr, .png, .jpg). Returns empty string if cancelled.
     """
 
 def open_folder_dialog(title: str = 'Select Folder', start_dir: str = '') -> str:
