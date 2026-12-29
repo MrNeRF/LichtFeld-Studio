@@ -2854,7 +2854,7 @@ namespace lfs::training::kernels {
                     ((ir - sr_p) * (ir - sr_p) + (ig - sg_p) * (ig - sg_p) + (ib - sb_p) * (ib - sb_p)) / 3.0f;
                 const float e_ren_vs_sky =
                     ((cr - sr_p) * (cr - sr_p) + (cg - sg_p) * (cg - sg_p) + (cb - sb_p) * (cb - sb_p)) / 3.0f;
-                constexpr float kSkyBeatMargin = 0.0025f; // 0.05^2 RMS
+                constexpr float kSkyBeatMargin = 0.0025f;         // 0.05^2 RMS
                 constexpr float kOpenSkyPhotoMatchMse = 0.0081f;  // 0.09^2 RMS
                 constexpr float kOpenSkyRenderMatchMse = 0.0064f; // 0.08^2 RMS
                 const bool ppisp_active = fabsf(k_ppisp - 1.0f) > 0.02f;

@@ -405,16 +405,40 @@ namespace lfs::io::project {
         std::array<float, 3> omega_camera{};
         std::array<float, 3> velocity_camera{};
         std::array<float, 16> start_rel{
-            1, 0, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, 0,
-            0, 0, 0, 1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
         };
         std::array<float, 16> end_rel{
-            1, 0, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, 0,
-            0, 0, 0, 1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
         };
 
         friend bool operator==(const CameraRollingShutterRecord&, const CameraRollingShutterRecord&) = default;
