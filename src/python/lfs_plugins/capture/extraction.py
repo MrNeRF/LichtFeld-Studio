@@ -522,7 +522,7 @@ class Extraction:
                 if retry:
                     s.touch()
                     return
-                raise ValueError(lf.ui.tr("capture.range_kept") + " 0")
+                raise ValueError(lf.ui.tr("video_extractor.err_empty_selection"))
         except (ValueError, OSError) as exc:
             s.error = f'{lf.ui.tr("video_extractor.settings")} · {exc}'
             s.touch()
@@ -572,7 +572,7 @@ class Extraction:
             "y": "masking_seed_position",
         }
         validation_labels.update((key, lf.ui.tr(f"video_extractor.{label}")) for key, label in fields.items())
-        empty_selection = lf.ui.tr("capture.range_kept") + " 0"
+        empty_selection = lf.ui.tr("video_extractor.err_empty_selection")
         overlap = lf.ui.tr("video_extractor.destination_overlap")
         export_failure = lf.ui.tr("capture.err_export_failed")
 
