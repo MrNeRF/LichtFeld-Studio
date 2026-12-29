@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 namespace lfs::core::param {
 
@@ -16,7 +18,69 @@ namespace lfs::core::param {
         int share_of(const double fraction, const int steps) {
             return static_cast<int>(std::lround(fraction * steps));
         }
+
+        constexpr int64_t ceil_div_i64(const int64_t x, const int64_t y) noexcept {
+            return x <= 0 ? 0 : (x / y + (x % y != 0 ? 1 : 0));
+        }
+
+        constexpr int64_t interpolate_capacity_i64(const int64_t i, const int64_t a, const int64_t b,
+                                                   const int64_t x, const int64_t y) noexcept {
+            if (i >= b || b <= a)
+                return y;
+            if (i <= a)
+                return x;
+            return x + (y - x) * (i - a) / (b - a);
+        }
     } // namespace
+
+    DetailCapacityPlan make_detail_capacity_plan(
+        const int64_t start,
+        const int64_t entry,
+        const int64_t cap,
+        const int64_t views,
+        const int64_t iterations,
+        const int64_t refine_every,
+        const int64_t start_refine,
+        const int64_t grow_until_iter,
+        const int64_t stop_refine) noexcept {
+        DetailCapacityPlan p{};
+        p.start = std::max<int64_t>(1, start);
+        p.entry = std::max<int64_t>(0, entry);
+        p.cap = std::max<int64_t>(0, cap);
+
+        const int64_t R = std::max<int64_t>(1, refine_every);
+        const int64_t stop = std::min({iterations, grow_until_iter, stop_refine});
+        p.last = stop > 0 ? ((stop - 1) / R) * R : 0;
+        const int64_t first = (std::max<int64_t>(0, start_refine) / R + 1) * R;
+        const auto barrier = [R](const int64_t t) noexcept { return ceil_div_i64(t, R) * R; };
+        const auto percent = [iterations, R](const int64_t pct) noexcept {
+            return ceil_div_i64(pct * std::max<int64_t>(0, iterations), 100 * R) * R;
+        };
+
+        const int64_t available = std::max<int64_t>(0, p.last - p.start);
+        const int64_t clamped_views = std::clamp<int64_t>(views, 0, std::max<int64_t>(1, iterations));
+        const int64_t legacy_horizon = std::min<int64_t>(3 * clamped_views, available);
+
+        p.main_end = std::min(p.last, std::max({first, percent(55), barrier(p.start + legacy_horizon)}));
+        p.sharp_start = std::min(p.last, percent(80));
+        p.release_end = std::min(p.last, percent(84));
+
+        p.main_cap = std::max(p.entry, p.cap - (2 * p.cap) / 100);
+        p.sharp_cap = std::max(p.main_cap, p.cap - p.cap / 100);
+        return p;
+    }
+
+    int64_t detail_capacity(const DetailCapacityPlan& p, const int64_t iter) noexcept {
+        if (p.entry >= p.cap || p.last <= p.start)
+            return p.cap;
+        if (!(p.main_end < p.sharp_start && p.sharp_start < p.release_end))
+            return interpolate_capacity_i64(iter, p.start, p.main_end, p.entry, p.cap);
+        if (iter < p.main_end)
+            return interpolate_capacity_i64(iter, p.start, p.main_end, p.entry, p.main_cap);
+        if (iter < p.sharp_start)
+            return interpolate_capacity_i64(iter, p.main_end, p.sharp_start, p.main_cap, p.sharp_cap);
+        return interpolate_capacity_i64(iter, p.sharp_start, p.release_end, p.sharp_cap, p.cap);
+    }
 
     OpacityDecayScales fast_opacity_decay_scales(const float rate, const size_t refine_every) noexcept {
         // The classic run decays once per 163 steps. A shorter interval takes the same share per step.
@@ -88,6 +152,17 @@ namespace lfs::core::param {
                 // Keep small captures on their original schedule even with a short refinement interval.
                 paced_growth = params.max_cap > 0 && training_views >= 980 && training_views > 5 * every &&
                                canonical_training_profile_name(params.training_profile) == kTrainingProfileSfm;
+                detail_growth = paced_growth && !params.use_lidar_priors && !params.gut &&
+                                !params.geometry_frozen() && params.max_cap >= 100'000 &&
+                                params.iterations >= 20'000;
+                if (const char* env = std::getenv("LFS_MRNF_DETAIL_GROWTH"); env && env[0] != '\0') {
+                    const std::string_view v(env);
+                    if (v == "0" || v == "false" || v == "off")
+                        detail_growth = false;
+                    else if ((v == "1" || v == "true" || v == "on") && paced_growth &&
+                             !params.use_lidar_priors && !params.gut && !params.geometry_frozen())
+                        detail_growth = true;
+                }
                 if (paced_growth) {
                     lr_boost = std::min(lr_boost, 1.25f);
                     // Preserve the spacing of 1/4, 3/4 and 3/2 epochs on short schedules.

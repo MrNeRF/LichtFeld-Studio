@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cmath>
 #include <expected>
+#include <functional>
 #include <istream>
 #include <optional>
 #include <ostream>
@@ -71,6 +72,8 @@ namespace lfs::training {
         bool sparse_frame_adam = false; // Only step active per-frame params with per-param step bias correction
         double exposure_lr_scale = 1.0; // Multiplier on current_lr_ for per-frame exposure
         double color_lr_scale = 1.0;    // Multiplier on current_lr_ for per-frame color
+        bool visited_exposure_centering = false; // Periodically center only stepped exposures (exposure_steps > 0)
+        uint32_t visited_center_period = 256;    // Committed PPISP optimizer steps between visited projections
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image
@@ -114,6 +117,9 @@ namespace lfs::training {
             vig_radius_weighted_reg_ = radius_weighted_reg;
             vig_include_center_offset_ = include_center_offset;
         }
+        /// Project existing vignetting parameters onto the currently configured bounds in-place
+        /// without advancing Adam or modifying optimizer moments.
+        void project_vignetting_bounds();
         [[nodiscard]] float vignetting_bound_r2() const { return vig_bound_r2_; }
         [[nodiscard]] float vignetting_min_falloff() const { return vig_min_falloff_; }
 
@@ -136,6 +142,14 @@ namespace lfs::training {
         [[nodiscard]] double exposure_lr_scale() const { return config_.exposure_lr_scale; }
         void set_color_lr_scale(double scale) { config_.color_lr_scale = scale; }
         [[nodiscard]] double color_lr_scale() const { return config_.color_lr_scale; }
+        void set_visited_exposure_centering(bool enabled, uint32_t period = 256) {
+            config_.visited_exposure_centering = enabled;
+            config_.visited_center_period = std::clamp<uint32_t>(period, 1u, 1'000'000u);
+        }
+        [[nodiscard]] bool visited_exposure_centering() const { return config_.visited_exposure_centering; }
+        [[nodiscard]] uint32_t visited_center_period() const { return config_.visited_center_period; }
+        [[nodiscard]] bool exact_sparse_steps_restored() const noexcept { return exact_sparse_steps_restored_; }
+        [[nodiscard]] bool has_projection_error() const;
         void restore_large_capture_policy();
         [[nodiscard]] const lfs::core::Tensor& exposure_steps() const { return exposure_steps_; }
         [[nodiscard]] const lfs::core::Tensor& color_steps() const { return color_steps_; }
@@ -285,6 +299,10 @@ namespace lfs::training {
 
         /// Subtract the mean over frames from exposure and colour latents.
         void project_mean();
+        /// Center only stepped exposures (exposure_steps > 0) in FP64 without touching unvisited frames.
+        void project_visited_exposure();
+        /// Run project_visited_exposure() on deterministic committed PPISP update boundaries (step_ + 1).
+        void project_visited_exposure_if_due();
 
         /// Mean per-frame exposure EV (CPU; for eval diagnostics).
         [[nodiscard]] float mean_exposure_ev() const;
@@ -424,7 +442,9 @@ namespace lfs::training {
         lfs::core::Tensor exposure_steps_;
         lfs::core::Tensor color_steps_;
         lfs::core::Tensor exposure_warm_started_;
+        lfs::core::Tensor projection_error_;
         std::vector<uint8_t> warm_start_attempts_;
+        bool exact_sparse_steps_restored_ = false;
 
         Config config_;
         int64_t step_ = 0;
@@ -474,11 +494,27 @@ namespace lfs::training {
                                                        float active_threshold = 0.0f,
                                                        bool assume_resized = false);
 
+    struct FisheyeCalibrationMargin {
+        // 4-level (up to 8x downsampled) bicubic pyramid + central-difference gradient stencil
+        // allowance for aligned evaluation: sqrt(2)*8 + sqrt(8)*8 + sqrt(2)*3.5 = 38.89 px <= 40.0 px.
+        static constexpr float kAlignedEvalPyramidAllowancePx = 40.0f;
+
+        float solver_reach_frac = 0.0f; // Max solver displacement as a fraction of min(w, h)
+        float loaded_max_mrad = 0.0f;   // Fallback isotropic loaded field norm in milliradians
+        float tap_allowance_px = 1.5f;  // Sampling support (1.5 px NN, kAlignedEvalPyramidAllowancePx for aligned eval)
+        // Optional exact per-camera loaded max displacement in render pixels at (w, h)
+        // (overrides loaded_max_mrad when set and accounts for anisotropic focal lengths).
+        std::function<float(const lfs::core::Camera&, int, int)> per_camera_loaded_px;
+    };
+
     // Computes the conservative vignetting r^2 bound across native fisheye cameras using resolved
-    // training dimensions and active mask aperture policy.
+    // training dimensions, active mask aperture policy, optional certified per-camera aperture guards
+    // ({cx_norm, cy_norm, r_norm_min_side}), and optional calibration-warp displacement margin.
     [[nodiscard]] float compute_fisheye_aperture_bound_r2(
         const std::vector<const lfs::core::Camera*>& cams,
         const FisheyeMaskAperturePolicy& mask_policy,
-        int resize_factor, int max_width);
+        int resize_factor, int max_width,
+        const std::unordered_map<int, std::array<float, 3>>* aperture_guards = nullptr,
+        FisheyeCalibrationMargin calib_margin = {});
 
 } // namespace lfs::training

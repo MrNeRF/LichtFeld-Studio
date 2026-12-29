@@ -161,17 +161,20 @@ namespace lfs::training::kernels {
             return rs;
         }
 
-        __device__ inline fast::rolling::Pose pixel_pose(const BackgroundShCamera& camera, float x, float y) {
+        __device__ inline fast::rolling::Pose pixel_pose(const BackgroundShCamera& camera, float x, float y,
+                                                         const fast::rolling::Motion* cached_motion = nullptr) {
             const auto rs = sensor(camera);
             const float u = fast::rolling::Scan(rs).time(x, y);
-            return fast::rolling::pose_at_u(fast::rolling::Motion(rs), u);
+            const fast::rolling::Motion motion = cached_motion ? *cached_motion : fast::rolling::load_motion(rs);
+            return fast::rolling::pose_at_u(motion, u);
         }
 
         template <bool Rolling>
         __device__ inline void world_ray(const BackgroundShCamera& camera, const float* mid, float x, float y,
-                                         const float* local, float* world) {
+                                         const float* local, float* world,
+                                         const fast::rolling::Motion* cached_motion = nullptr) {
             if constexpr (Rolling) {
-                const auto dir = glm::vec3(local[0], local[1], local[2]) * pixel_pose(camera, x, y).R;
+                const auto dir = glm::vec3(local[0], local[1], local[2]) * pixel_pose(camera, x, y, cached_motion).R;
                 world[0] = dir.x;
                 world[1] = dir.y;
                 world[2] = dir.z;
@@ -212,14 +215,15 @@ namespace lfs::training::kernels {
             const float* w2c,
             const size_t idx,
             float* out_dir,
-            float* basis) {
+            float* basis,
+            const fast::rolling::Motion* cached_motion = nullptr) {
             const size_t w = static_cast<size_t>(camera.width);
             const int x = static_cast<int>(idx % w);
             const int y = static_cast<int>(idx / w);
             float cam[3];
             const bool valid = calibrated_camera_ray(camera, x, y, cam);
             float world[3];
-            world_ray<Rolling>(camera, w2c, x + 0.5f, y + 0.5f, cam, world);
+            world_ray<Rolling>(camera, w2c, x + 0.5f, y + 0.5f, cam, world, cached_motion);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
             out_dir[0] = world[0] * inv;
             out_dir[1] = world[1] * inv;
@@ -249,23 +253,40 @@ namespace lfs::training::kernels {
             constexpr int K = sky::num_coeffs(Degree);
             __shared__ float shared_coeffs[3 * K];
             __shared__ float shared_w2c[12];
+            __shared__ fast::rolling::Motion shared_motion;
             for (int i = threadIdx.x; i < 3 * K; i += blockDim.x)
                 shared_coeffs[i] = coeffs[i];
             for (int i = threadIdx.x; i < 12; i += blockDim.x)
                 shared_w2c[i] = camera.world_to_camera[i];
+            if constexpr (Rolling) {
+                if (threadIdx.x == 0)
+                    shared_motion = fast::rolling::load_motion(sensor(camera));
+            }
             __syncthreads();
 
+            const fast::rolling::Motion* const cached_motion = Rolling ? &shared_motion : nullptr;
             const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
                                   residual.height > 0 && residual.strength > 0.0f);
-            const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
+            const size_t w = static_cast<size_t>(camera.width);
+            const size_t n = w * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                if (mask.has_skip_outside_circle) {
+                    const float dx = static_cast<float>(static_cast<int>(idx % w)) + 0.5f - mask.skip_cx_px;
+                    const float dy = static_cast<float>(static_cast<int>(idx / w)) + 0.5f - mask.skip_cy_px;
+                    if (fmaf(dx, dx, dy * dy) > mask.skip_r2_px) {
+                        out[idx] = 0.0f;
+                        out[n + idx] = 0.0f;
+                        out[2 * n + idx] = 0.0f;
+                        continue;
+                    }
+                }
                 const float kept = kept_share(mask, idx);
                 float color[3] = {0.0f, 0.0f, 0.0f};
                 if (kept < 1.0f) {
                     float dir[3];
                     float basis[K];
-                    pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis);
+                    pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis, cached_motion);
                     ResBilinearTap tap{};
                     if (has_res)
                         tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
@@ -302,11 +323,17 @@ namespace lfs::training::kernels {
             __shared__ float shared_coeffs[V];
             __shared__ float shared_w2c[12];
             __shared__ float partial[kWarps][V];
+            __shared__ fast::rolling::Motion shared_motion;
             for (int i = threadIdx.x; i < V; i += blockDim.x)
                 shared_coeffs[i] = coeffs[i];
             for (int i = threadIdx.x; i < 12; i += blockDim.x)
                 shared_w2c[i] = camera.world_to_camera[i];
+            if constexpr (Rolling) {
+                if (threadIdx.x == 0)
+                    shared_motion = fast::rolling::load_motion(sensor(camera));
+            }
             __syncthreads();
+            const fast::rolling::Motion* const cached_motion = Rolling ? &shared_motion : nullptr;
 
             float acc[V];
 #pragma unroll
@@ -336,7 +363,7 @@ namespace lfs::training::kernels {
                     continue;
                 float dir[3];
                 float basis[K];
-                if (!pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis))
+                if (!pixel_dir_and_basis<Degree, Rolling>(camera, shared_w2c, idx, dir, basis, cached_motion))
                     continue; // outside the lens: rendered from the ideal ray, learns nothing
                 ResBilinearTap tap{};
                 if (has_res)

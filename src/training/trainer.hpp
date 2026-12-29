@@ -129,11 +129,17 @@ namespace lfs::training {
                                     std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                                     std::unordered_map<int, int>* legacy_uids = nullptr);
 
-    // One instance per export. The prediction is shared by every full-width band.
+    // One instance per export. The prediction and appearance-mode decisions are
+    // snapshotted on band 0 and shared by every full-width band.
     struct PPISPExport {
         lfs::core::Tensor thumbnail_chw;
         int thumbnail_stride = 1;
         lfs::core::Tensor prediction;
+        bool snapshot_initialized = false;
+        bool ppisp_active = false;
+        bool use_controller = false;
+        bool combined_exposure = false;
+        bool use_grid = false;
     };
 
     struct PPISPViewportOverrides {
@@ -615,7 +621,8 @@ namespace lfs::training {
             std::istream& source,
             std::uint64_t source_bytes,
             std::string_view source_name = "embedded CKPT",
-            lfs::core::SplatData* preloaded_model = nullptr);
+            lfs::core::SplatData* preloaded_model = nullptr,
+            bool scene_poses_from_checkpoint = false);
         [[nodiscard]] ProjectSnapshotRuntimeMetrics
         get_project_snapshot_metrics() const;
         [[nodiscard]] std::optional<std::uint64_t>
@@ -784,6 +791,12 @@ namespace lfs::training {
         void resolve_skybox_state_after_load(bool saved_enclosed, bool had_skybox_block);
         void evaluate_lidar_enclosure_switch();
         void evaluate_solid_bg_hole_sealing();
+        void detect_fisheye_aperture_guards();
+        void apply_fisheye_aperture_guard_mask(const lfs::core::Camera& camera,
+                                               lfs::core::Tensor& mask,
+                                               cudaStream_t stream);
+        [[nodiscard]] SourceMaskPolicy sky_source_masks_for_run(
+            const lfs::core::param::OptimizationParameters& opt) const;
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         // The view's mask as the loader delivered it, or else as read from disk; invalid without one.
         [[nodiscard]] lfs::core::Tensor training_mask(
@@ -837,6 +850,7 @@ namespace lfs::training {
             bool& bg_image_path_changed,
             bool& bg_setting_changed,
             bool& mask_setting_changed,
+            bool& aperture_guard_setting_changed,
             std::string& validation_error);
         void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
@@ -984,9 +998,12 @@ namespace lfs::training {
         // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
         // (PPISP) or restarted with a warning (bilateral grid).
         void adopt_legacy_view_uids();
+        lfs::Result<std::unique_ptr<CalibrationCorrection>> create_calibration_correction(
+            bool force_per_photograph = false) const;
         lfs::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
-        void configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params = nullptr);
+        void configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params = nullptr,
+                                        bool render_lock_held = false);
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_ppisp_controller();
         std::expected<void, std::string> apply_ppisp_sidecar_if_configured();
@@ -1025,6 +1042,7 @@ namespace lfs::training {
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
         EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
                                    std::function<bool()> on_view_boundary);
+        void flush_empty_ignore_mask_warning();
         bool service_evaluation_controls(int iteration, std::stop_token stop_token);
         [[nodiscard]] lfs::core::param::TrainingParameters params_for_project_snapshot() const;
         [[nodiscard]] std::function<void(std::uint64_t)> release_image_cache_for_snapshot() const;
@@ -1101,7 +1119,8 @@ namespace lfs::training {
             const lfs::core::param::TrainingParameters& params,
             bool background_image_path_changed,
             bool bg_setting_changed,
-            bool mask_setting_changed);
+            bool mask_setting_changed,
+            bool aperture_guard_setting_changed);
 
         void updateGTLoadConfigSnapshot();
         void clearActiveImageLoader();
@@ -1209,6 +1228,33 @@ namespace lfs::training {
         // Pre-loaded mask from pipelined dataloader (used in train_step)
         // Sidecars are not ring-backed; if that changes, carry their ring lease here too.
         lfs::core::Tensor pipelined_mask_;
+        std::uint64_t pipelined_mask_revision_ = 0;
+        struct FisheyeApertureGuard {
+            float cx_norm = 0.5f;
+            float cy_norm = 0.5f;
+            float r_norm = 0.0f; // Relative to min(width, height)
+        };
+        struct FisheyeApertureCacheKey {
+            int camera_id = -1;
+            int height = 0;
+            int width = 0;
+            int dtype = 0;
+            bool operator==(const FisheyeApertureCacheKey&) const = default;
+        };
+        struct FisheyeApertureCacheKeyHash {
+            size_t operator()(const FisheyeApertureCacheKey& k) const noexcept {
+                size_t h = std::hash<int>{}(k.camera_id);
+                h ^= std::hash<int>{}(k.height) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.width) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.dtype) + 0x9e3779b9u + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        std::unordered_map<int, FisheyeApertureGuard> fisheye_aperture_guards_;
+        std::unordered_map<FisheyeApertureCacheKey, lfs::core::Tensor, FisheyeApertureCacheKeyHash>
+            fisheye_aperture_guard_masks_;
+        std::uint64_t fisheye_aperture_mask_revision_ = 0;
+        bool fisheye_aperture_guards_valid_ = false;
         lfs::core::Tensor pipelined_depth_;
         lfs::core::Tensor pipelined_normal_;
         // Whether the pipelined depth and normals travelled at their own size, and the size their
@@ -1236,6 +1282,7 @@ namespace lfs::training {
         mutable std::atomic<int> eval_ppisp_applied_{0};
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
+        mutable std::atomic<int> eval_ppisp_nearest_exif_{0};
 
         // PPISP controller pool for novel-view distillation.
         // Shared CNN and per-camera FC weights for memory efficiency
@@ -1504,6 +1551,10 @@ namespace lfs::training {
         // (fused kernels; grow-only for allocation-free steady state when masks/ROI on).
         lfs::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
         bool empty_ignore_mask_warned_ = false;
+        bool empty_ignore_mask_checked_once_ = false;
+        core::Tensor empty_ignore_mask_flag_dev_;
+        std::function<void()> pause_pose_restore_hook_;
+        std::function<void()> pause_pose_reapply_hook_;
 
         // Pre-allocated error map buffer for densification (avoids per-iteration allocation)
         core::Tensor densification_error_map_;

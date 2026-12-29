@@ -50,10 +50,13 @@ namespace lfs::slam {
         constexpr float kMinBoxArea = 0.01f, kMaxBoxArea = 0.7f;
         constexpr double kMinPersistence = 0.5, kMinZoneOverlap = 0.25;
 
-        // About 30 samples per decode window. The bracket can span one missed sample.
-        // Re-detect every 4 windows (~120s); lost continuation still triggers immediate re-detection.
-        constexpr double kMaskFps = 1.0, kWindowSeconds = 30.0, kRedetectSeconds = 120.0;
+        // Target 2 Hz so exported frames (~2 Hz) match exact per-frame masks instead of wide 1s bracket unions.
+        // Keep bracket gap at 2.0s so a single skipped/failed SAM2 frame does not leave an unmasked hole,
+        // and cap each SAM2 decode window to 32 frames to bound per-window working memory.
+        constexpr double kMaskFps = 2.0, kWindowSeconds = 30.0, kRedetectSeconds = 120.0;
         constexpr double kMaxTrackingGap = 2.0;
+        constexpr double kMaxBracketGap = 2.0;
+        constexpr size_t kMaxWindowFrames = 32;
         constexpr int kDilation = 12; // Lens pixels before packing, undone for continuation seeds.
         constexpr int kPreviewMaxDim = 364;
         constexpr auto kPreviewMinInterval = std::chrono::milliseconds(120);
@@ -264,7 +267,7 @@ namespace lfs::slam {
             Finder(const RigVideoOptions& reader, const SourceFrameClock clock, const OperatorMaskSpan& span,
                    const std::array<bool, 2> lenses, const std::stop_token stop,
                    const std::function<void(const OperatorMaskProgress&)>& progress, const core::nn::WeightFile& detector)
-                : reader_(reader), clock_(clock), span_(span), fps_((std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0), max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(fps_ * kMaxTrackingGap)))), lenses_(lenses), stop_(stop), progress_(progress), detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
+                : reader_(reader), clock_(clock), span_(span), fps_((std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0), max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(fps_ * kMaxBracketGap)))), lenses_(lenses), stop_(stop), progress_(progress), detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
                 eligible_ = resolveOperatorMaskOrdinals(span_, clock_);
                 const std::array phrase{std::vector<int>(kPersonPhrase.begin(), kPersonPhrase.end())};
                 text_ = take(detector_.encode(phrase));
@@ -440,7 +443,8 @@ namespace lfs::slam {
                     const double window_start_t = track_targets[cursor].second;
                     while (cursor < track_targets.size() && !stop_.stop_requested()) {
                         const auto [target_ord, target_t] = track_targets[cursor];
-                        if (!window.empty() && (target_t - window_start_t >= kWindowSeconds ||
+                        if (!window.empty() && (window.size() >= kMaxWindowFrames ||
+                                                target_t - window_start_t >= kWindowSeconds ||
                                                 !sameSegment(window.back().timestamp, target_t)))
                             break;
                         const bool keys_only = !stream_keys.empty() && stream_keys[cursor];
@@ -580,43 +584,7 @@ namespace lfs::slam {
             }
 
             std::vector<std::pair<uint64_t, double>> trackingTargets(const std::span<const double> keyframes) const {
-                constexpr double period = 1.0 / kMaskFps;
-                constexpr double max_snap_gap = 1.6;
-                std::vector<std::pair<uint64_t, double>> targets;
-                size_t key = 0;
-                size_t kept = 0;
-                for (size_t i = 0; i < eligible_.size(); ++i) {
-                    const double t = eligible_[i].second;
-                    // Consume each index entry at the first eligible rig time on or after it.
-                    const size_t previous_key = key;
-                    while (key < keyframes.size() && rigTimestampNs(keyframes[key]) <= rigTimestampNs(t))
-                        ++key;
-                    if (i == 0 || !sameSegment(eligible_[i - 1].second, t)) {
-                        targets.push_back(eligible_[i]);
-                        kept = i;
-                        continue;
-                    }
-                    const bool aligned = key != previous_key && t - eligible_[kept].second >= period - 0.05;
-                    const bool last = i + 1 == eligible_.size() || !sameSegment(t, eligible_[i + 1].second);
-                    if (!aligned && !last)
-                        continue;
-
-                    // Fill long or unindexed intervals at the nominal cadence. Keep the
-                    // last available observation before a sparse stretch would break tracking.
-                    for (size_t j = kept + 1; j < i; ++j) {
-                        const double previous = eligible_[kept].second;
-                        if (aligned && t - previous <= max_snap_gap)
-                            break;
-                        if (eligible_[j].second - previous >= period - 0.001 ||
-                            eligible_[j + 1].second - previous > max_snap_gap) {
-                            targets.push_back(eligible_[j]);
-                            kept = j;
-                        }
-                    }
-                    targets.push_back(eligible_[i]);
-                    kept = i;
-                }
-                return targets;
+                return selectOperatorTrackingTargets(eligible_, span_.segments, keyframes);
             }
 
             bool shouldPublishPreviewLocked(const bool force = false) {
@@ -1164,6 +1132,90 @@ namespace lfs::slam {
                 return false;
         }
         return true;
+    }
+
+    std::vector<std::pair<uint64_t, double>> selectOperatorTrackingTargets(
+        const std::span<const std::pair<uint64_t, double>> eligible,
+        const std::span<const std::pair<double, double>> segments,
+        const std::span<const double> keyframes) {
+        constexpr double period = 1.0 / kMaskFps;
+        const auto in_same_segment = [&](const double previous, const double next) {
+            if (next <= previous || next - previous > kMaxTrackingGap)
+                return false;
+            if (segments.empty())
+                return true;
+            return std::ranges::any_of(segments, [&](const auto& segment) {
+                return previous >= segment.first - 1e-4 && next <= segment.second + 1e-4;
+            });
+        };
+        std::vector<std::pair<uint64_t, double>> targets;
+        const auto has_keyframe_near = [&](const double t_target, const double tol) -> std::optional<double> {
+            auto it = std::lower_bound(keyframes.begin(), keyframes.end(), t_target - tol);
+            std::optional<double> best;
+            double best_dist = tol + 1e-6;
+            while (it != keyframes.end() && *it <= t_target + tol) {
+                const double d = std::abs(*it - t_target);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best = *it;
+                }
+                ++it;
+            }
+            return best;
+        };
+        const auto pick_nearest_eligible = [&](const size_t seg_begin, const size_t seg_end,
+                                               const double target_t) -> size_t {
+            auto it = std::lower_bound(
+                eligible.begin() + static_cast<std::ptrdiff_t>(seg_begin),
+                eligible.begin() + static_cast<std::ptrdiff_t>(seg_end),
+                target_t,
+                [](const auto& item, const double val) { return item.second < val; });
+            if (it == eligible.begin() + static_cast<std::ptrdiff_t>(seg_end))
+                return seg_end - 1;
+            size_t idx = static_cast<size_t>(it - eligible.begin());
+            if (idx > seg_begin &&
+                std::abs(eligible[idx - 1].second - target_t) <= std::abs(eligible[idx].second - target_t)) {
+                --idx;
+            }
+            return idx;
+        };
+        // Iterate each contiguous segment on the absolute half-second grid first, snapping to an
+        // indexed keyframe only within a tight local window (<= 0.12s) so irregular GOPs (0.6s/0.8s)
+        // never pull samples off the phase-stable cadence.
+        const double kf_snap_tol = std::min(0.12, 0.25 * period);
+        size_t seg_begin = 0;
+        while (seg_begin < eligible.size()) {
+            size_t seg_end = seg_begin + 1;
+            while (seg_end < eligible.size() && in_same_segment(eligible[seg_end - 1].second, eligible[seg_end].second))
+                ++seg_end;
+            const double t0 = eligible[seg_begin].second;
+            const double t1 = eligible[seg_end - 1].second;
+            targets.push_back(eligible[seg_begin]);
+            size_t last_idx = seg_begin;
+            for (int64_t slot = 1;; ++slot) {
+                const double grid_t = t0 + static_cast<double>(slot) * period;
+                if (grid_t >= t1 - 0.35 * period)
+                    break;
+                const double desired_t = has_keyframe_near(grid_t, kf_snap_tol).value_or(grid_t);
+                const auto acceptable = [&](const size_t cand) {
+                    return cand > last_idx && cand + 1 < seg_end &&
+                           eligible[cand].second - eligible[last_idx].second >= 0.35 * period &&
+                           t1 - eligible[cand].second >= 0.35 * period;
+                };
+                size_t pick = pick_nearest_eligible(seg_begin, seg_end, desired_t);
+                if (!acceptable(pick) && desired_t != grid_t) {
+                    pick = pick_nearest_eligible(seg_begin, seg_end, grid_t);
+                }
+                if (acceptable(pick)) {
+                    targets.push_back(eligible[pick]);
+                    last_idx = pick;
+                }
+            }
+            if (seg_end - 1 > last_idx)
+                targets.push_back(eligible[seg_end - 1]);
+            seg_begin = seg_end;
+        }
+        return targets;
     }
 
     bool mergeOperatorPreviewUpdate(core::Tensor& left, core::Tensor& right,

@@ -1679,4 +1679,107 @@ namespace {
         EXPECT_FALSE(ambiguous.has_value());
     }
 
+    TEST(CaptureMaskSlamTest, PhotometricFisheyeApertureRejectsDarkBezelAndIsolatedDarkObject) {
+        constexpr int kSide = 256;
+        constexpr double cx = 128.0, cy = 128.0;
+        auto make_image = [&](auto pixel_fn) {
+            std::vector<uint8_t> rgb(static_cast<size_t>(kSide * kSide * 3), 0);
+            for (int y = 0; y < kSide; ++y) {
+                for (int x = 0; x < kSide; ++x) {
+                    const double r = std::hypot(double(x) - cx, double(y) - cy);
+                    const double phi = std::atan2(double(y) - cy, double(x) - cx);
+                    const uint8_t v = pixel_fn(r, phi);
+                    const size_t off = (static_cast<size_t>(y) * kSide + x) * 3u;
+                    rgb[off + 0] = v;
+                    rgb[off + 1] = v;
+                    rgb[off + 2] = v;
+                }
+            }
+            return rgb;
+        };
+
+        // 1. Bright scene out to r=118 with a mechanical dark bezel (luma=22..25) extending to r=134
+        // (diagonal flares > 20 that fooled naive r95 > 20 detection).
+        const auto bezel_img = make_image([](double r, double) -> uint8_t {
+            if (r <= 118.0)
+                return 140;
+            if (r <= 134.0)
+                return 23; // Dark mechanical bezel, still > 20
+            return 0;
+        });
+        const auto r_bezel = detectPhotometricFisheyeApertureRadius(bezel_img.data(), kSide, kSide, cx, cy, 0.012);
+        ASSERT_TRUE(r_bezel.has_value());
+        EXPECT_LT(*r_bezel, 118.5);
+        EXPECT_GT(*r_bezel, 110.0);
+
+        // 2. Clean fisheye circle out to r=120 with an isolated dark car occupying one 45-deg sector at r=95..120:
+        // multi-sector consensus must NOT shrink the circle to r=95!
+        const auto car_img = make_image([](double r, double phi) -> uint8_t {
+            if (r > 120.0)
+                return 0;
+            if (r >= 95.0 && phi >= 0.0 && phi <= 0.75)
+                return 10; // Dark object in one sector
+            return 145;
+        });
+        const auto r_car = detectPhotometricFisheyeApertureRadius(car_img.data(), kSide, kSide, cx, cy, 0.012);
+        ASSERT_TRUE(r_car.has_value());
+        EXPECT_GT(*r_car, 114.0);
+        EXPECT_LT(*r_car, 121.0);
+
+        // 3. Full-frame bright pinhole (bright corners) returns nullopt.
+        const auto pinhole_img = make_image([](double, double) -> uint8_t { return 120; });
+        EXPECT_FALSE(detectPhotometricFisheyeApertureRadius(pinhole_img.data(), kSide, kSide, cx, cy, 0.012).has_value());
+
+        // 4. Night / uniformly dark fisheye scene must abstain rather than misclassifying valid dark pixels as bezel.
+        const auto night_img = make_image([](double r, double) -> uint8_t {
+            return r <= 120.0 ? uint8_t{22} : uint8_t{0};
+        });
+        EXPECT_FALSE(detectPhotometricFisheyeApertureRadius(night_img.data(), kSide, kSide, cx, cy, 0.012).has_value());
+
+        // 5. Half-sky (saturated bright top) + half-ground (vignetted bottom) with hard baffle at r=134:
+        // per-sector normalized transmission must detect the true usable radius around r=120..124, not 134.
+        const auto sky_ground_img = make_image([](double r, double phi) -> uint8_t {
+            const bool is_sky = (phi < 0.0); // upper hemisphere
+            if (r > 134.0)
+                return 0;
+            if (r <= 120.0)
+                return is_sky ? uint8_t{235} : uint8_t{110};
+            // Vignetting drop between r=120 and r=134 (sky stays clipped longer than ground)
+            return is_sky ? uint8_t{180} : uint8_t{25};
+        });
+        const auto r_sg = detectPhotometricFisheyeApertureRadius(sky_ground_img.data(), kSide, kSide, cx, cy, 0.012);
+        ASSERT_TRUE(r_sg.has_value());
+        EXPECT_LE(*r_sg, 125.5);
+        EXPECT_GT(*r_sg, 114.0);
+    }
+
+    TEST(CaptureMaskSlamTest, OperatorTrackingTargetsSampleAtTwoHzAcrossOneSecondKeyframes) {
+        std::vector<std::pair<uint64_t, double>> eligible;
+        for (uint64_t f = 0; f <= 300; ++f) {
+            eligible.emplace_back(f, static_cast<double>(f) / 30.0); // 10 seconds at 30 fps
+        }
+        std::vector<double> keyframes;
+        for (int s = 0; s <= 10; ++s) {
+            keyframes.push_back(static_cast<double>(s)); // 1-second GOP keyframes
+        }
+        const auto targets = selectOperatorTrackingTargets(eligible, {}, keyframes);
+        ASSERT_GE(targets.size(), 19u); // ~2 Hz across 10s (21 targets) instead of collapsing to 11 (1 Hz)
+        double max_gap = 0.0;
+        for (size_t i = 1; i < targets.size(); ++i) {
+            max_gap = std::max(max_gap, targets[i].second - targets[i - 1].second);
+        }
+        EXPECT_LE(max_gap, 0.60);
+
+        // 25 FPS unindexed stream must stay phase-locked to 0.5s grid (no cumulative drift).
+        std::vector<std::pair<uint64_t, double>> eligible25;
+        for (uint64_t f = 0; f <= 250; ++f) {
+            eligible25.emplace_back(f, static_cast<double>(f) / 25.0);
+        }
+        const auto targets25 = selectOperatorTrackingTargets(eligible25, {}, {});
+        ASSERT_EQ(targets25.size(), 21u);
+        for (size_t i = 0; i < targets25.size(); ++i) {
+            EXPECT_NEAR(targets25[i].second, 0.5 * static_cast<double>(i), 0.025);
+        }
+    }
+
 } // namespace

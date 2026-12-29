@@ -9648,6 +9648,64 @@ TEST(RigSelfCalibration, MetricPolishRecoversZBaselineAndStaysBoundedUnderNoise)
             metric_map, est_user_rig, /*optimize_intrinsics=*/false, nullptr, {}, /*factory_calibrated_priors=*/false);
         EXPECT_EQ(est_user_rig.cameras[1].t_sr, locked_t);
     }
+
+    // 4. Fixed-translation extrinsic BA (ext_dim == 3) with nonzero t_10 recovers rotation accurately and preserves t_10.
+    {
+        SCOPED_TRACE("Fixed-translation extrinsic Jacobian and 3-row Schur blocks with nonzero t_10");
+        const Eigen::Vector3d nonzero_t(0.015, -0.010, -0.060);
+        const auto gt_rig = make_osmo_rig(nonzero_t);
+        SelfCalibProblem prob;
+        prob.cameras = gt_rig.cameras;
+        prob.cameras[1].R_sr =
+            orthonormalizeSO3(expSO3(Eigen::Vector3d(0.012, -0.009, 0.007)) * gt_rig.cameras[1].R_sr);
+        prob.cameras[1].t_sr = nonzero_t;
+        for (int i = 0; i < 12; ++i) {
+            const double s = double(i) / 11.0;
+            const Eigen::Vector3d C(0.4 * std::sin(2.5 * s), 0.2 * std::cos(2.0 * s), 4.0 * s);
+            const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.06 * std::sin(2.0 * s), 0.18 * s, 0.05));
+            prob.poses_rw.push_back(SE3{R, -(R * C)});
+        }
+        for (int p = 0; p < 240; ++p) {
+            const double u = double(p);
+            const double ang = 2.0 * std::numbers::pi * std::fmod(u * 0.61803398875, 1.0);
+            const double rad = 1.2 + 2.2 * std::fmod(u * 0.38196601125 + 0.17, 1.0);
+            const double z = -0.5 + 5.0 * std::fmod(u * 0.75487766625 + 0.23, 1.0);
+            const Eigen::Vector3d X(rad * std::cos(ang), rad * std::sin(ang), z);
+            std::vector<SelfCalibObservation> pobs;
+            for (size_t i = 0; i < prob.poses_rw.size(); ++i) {
+                const Eigen::Vector3d p_rig = prob.poses_rw[i] * X;
+                for (unsigned s = 0; s < 2; ++s) {
+                    const Eigen::Vector3d p_s = gt_rig.cameras[s].R_sr * p_rig + gt_rig.cameras[s].t_sr;
+                    const auto uv = rig::project(gt_rig.cameras[s].calibration, p_s.normalized(),
+                                                 gt_rig.cameras[s].image, true);
+                    if (uv)
+                        pobs.push_back({int(i), -1, s, *uv, 1.0});
+                }
+            }
+            if (pobs.size() < 4)
+                continue;
+            const int pid = int(prob.points_w.size());
+            prob.points_w.push_back(X);
+            for (auto& o : pobs) {
+                o.point_index = pid;
+                prob.observations.push_back(o);
+            }
+        }
+        SelfCalibBaOptions ba_opts;
+        ba_opts.optimize_intrinsics = false;
+        ba_opts.optimize_extrinsics = true;
+        ba_opts.fix_extrinsic_translation = true;
+        ba_opts.optimize_poses = true;
+        ba_opts.optimize_points = true;
+        ba_opts.max_iterations = 25;
+        const auto res = optimizeRigSelfCalibrationBA(prob, ba_opts);
+        EXPECT_TRUE(res.converged || res.final_rmse_px < 1e-4);
+        EXPECT_LT(res.final_rmse_px, 1e-4);
+        EXPECT_EQ(prob.cameras[1].t_sr, nonzero_t);
+        const Eigen::Matrix3d dR = prob.cameras[1].R_sr * gt_rig.cameras[1].R_sr.transpose();
+        const double rot_err_rad = std::acos(std::clamp((dR.trace() - 1.0) * 0.5, -1.0, 1.0));
+        EXPECT_LT(rot_err_rad, 1e-4);
+    }
 }
 
 TEST(SubmapMerge, HeterogeneousRemapAndUnificationKeepObservationSensorsInSync) {

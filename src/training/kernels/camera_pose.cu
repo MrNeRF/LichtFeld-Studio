@@ -9,6 +9,13 @@
 
 namespace lfs::training::kernels {
     namespace {
+        // FP32 Adam second-moment overflow guard: g*g overflows FLT_MAX (~3.4e38) around |g| > 1.84e19,
+        // and beta2 accumulation / bias correction can poison v to +Inf on extreme spike gradients.
+        // Rejecting |g| > 1e12 (g*g > 1e24) prevents +Inf stall with wide headroom for real gradients.
+        __device__ __forceinline__ bool grad_safe(const float g) {
+            return isfinite(g) && fabsf(g) <= 1.0e12f;
+        }
+
         __device__ void compose_rig_row(
             const float* start, const float* off, const float* draw_to_owner,
             const float* lens_to_owner, const float* draw_offset, const uint8_t* draw_lens_slot,
@@ -94,7 +101,7 @@ namespace lfs::training::kernels {
 
                 bool finite = true;
                 for (int k = 0; k < 6; ++k)
-                    finite = finite && isfinite(grad[k]);
+                    finite = finite && grad_safe(grad[k]);
                 if (finite) {
                     const float t = steps[row] + 1.0f;
                     const float bias1 = 1.0f - powf(step.beta1, t);
@@ -176,7 +183,7 @@ namespace lfs::training::kernels {
                     const float rho_off6[6] = {rho_cur[0], rho_cur[1], rho_cur[2], 0.0f, 0.0f, 0.0f};
                     float chained[6];
                     camera_pose::chain(rho_off6, pert, chained);
-                    if (isfinite(chained[0]) && isfinite(chained[1]) && isfinite(chained[2])) {
+                    if (grad_safe(chained[0]) && grad_safe(chained[1]) && grad_safe(chained[2])) {
                         grad_rho[0] = chained[0];
                         grad_rho[1] = chained[1];
                         grad_rho[2] = chained[2];
@@ -207,7 +214,7 @@ namespace lfs::training::kernels {
                                  cur_owner[r * 4 + 1] * grad_cam_position[1] +
                                  cur_owner[r * 4 + 2] * grad_cam_position[2];
                 }
-                grad_oe_finite = isfinite(grad_oe[0]) && isfinite(grad_oe[1]) && isfinite(grad_oe[2]);
+                grad_oe_finite = grad_safe(grad_oe[0]) && grad_safe(grad_oe[1]) && grad_safe(grad_oe[2]);
             }
 
             // Exact lever-arm torque term from dc_k/dW = (dW^T o_eff): g_W_owner += o_eff * g_ck^T.
@@ -221,7 +228,7 @@ namespace lfs::training::kernels {
             camera_pose::offset_grad(start, off, owner_gradient, grad_cam_position, grad);
             bool finite = true;
             for (int k = 0; k < 6; ++k)
-                finite = finite && isfinite(grad[k]);
+                finite = finite && grad_safe(grad[k]);
             if (finite) {
                 const float t = steps[row] + 1.0f;
                 const float bias1 = 1.0f - powf(step.beta1, t);

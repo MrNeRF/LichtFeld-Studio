@@ -43,10 +43,12 @@ namespace lfs::training {
         constexpr uint32_t SPARSE_STEPS_VERSION = 1;
         constexpr uint32_t VIGNETTING_STEPS_MAGIC = 0x4C465056; // "LFPV"
         constexpr uint32_t VIGNETTING_STEPS_VERSION = 1;
-        constexpr uint32_t CONFIG_SCHEMA_VERSION = 3;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION_V3 = 3;
+        constexpr uint32_t CONFIG_SCHEMA_VERSION_V4 = 4;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
         constexpr uint32_t CONFIG_SCHEMA_V3_BYTES = 100;
+        constexpr uint32_t CONFIG_SCHEMA_V4_BYTES = 108;
 
         struct LegacyConfigV2 {
             double lr;
@@ -84,10 +86,13 @@ namespace lfs::training {
         void serialize_config(std::ostream& os, const PPISP::Config& config) {
             using config_serialization_detail::write_little_endian;
 
-            // Schema v1 is append-only. Bump the schema version and append fields;
-            // payload size lets older readers skip the suffix and retain defaults.
-            write_little_endian(os, CONFIG_SCHEMA_VERSION, "PPISP config schema");
-            write_little_endian(os, CONFIG_SCHEMA_V3_BYTES, "PPISP config size");
+            // Schema v1 is append-only. Emit schema v3 when v4 fields hold legacy defaults so
+            // existing checkpoints and wire-contract tests remain bit-identical.
+            const bool emit_v4 = config.visited_exposure_centering || config.visited_center_period != 256u;
+            write_little_endian(os, emit_v4 ? CONFIG_SCHEMA_VERSION_V4 : CONFIG_SCHEMA_VERSION_V3,
+                                "PPISP config schema");
+            write_little_endian(os, emit_v4 ? CONFIG_SCHEMA_V4_BYTES : CONFIG_SCHEMA_V3_BYTES,
+                                "PPISP config size");
             write_little_endian(os, config.lr, "PPISP config lr");
             write_little_endian(os, config.beta1, "PPISP config beta1");
             write_little_endian(os, config.beta2, "PPISP config beta2");
@@ -106,6 +111,11 @@ namespace lfs::training {
                                 "PPISP config sparse_frame_adam");
             write_little_endian(os, config.exposure_lr_scale, "PPISP config exposure_lr_scale");
             write_little_endian(os, config.color_lr_scale, "PPISP config color_lr_scale");
+            if (emit_v4) {
+                write_little_endian(os, static_cast<uint32_t>(config.visited_exposure_centering ? 1u : 0u),
+                                    "PPISP config visited_exposure_centering");
+                write_little_endian(os, config.visited_center_period, "PPISP config visited_center_period");
+            }
         }
 
         [[nodiscard]] PPISP::Config deserialize_config(std::istream& is) {
@@ -153,6 +163,19 @@ namespace lfs::training {
                 config.color_lr_scale =
                     read_little_endian<double>(is, "PPISP config color_lr_scale");
                 consumed = CONFIG_SCHEMA_V3_BYTES;
+            }
+            if (payload_bytes >= CONFIG_SCHEMA_V4_BYTES) {
+                const uint32_t visited_centering =
+                    read_little_endian<uint32_t>(is, "PPISP config visited_exposure_centering");
+                const uint32_t period =
+                    read_little_endian<uint32_t>(is, "PPISP config visited_center_period");
+                if (period == 0u || period > 1'000'000u) {
+                    config_serialization_detail::throw_config_data_loss(
+                        "PPISP config visited_center_period", "period must be in [1, 1000000]");
+                }
+                config.visited_exposure_centering = visited_centering != 0u;
+                config.visited_center_period = period;
+                consumed = CONFIG_SCHEMA_V4_BYTES;
             }
             config_serialization_detail::skip_bytes(
                 is, payload_bytes - consumed, "PPISP config");
@@ -533,6 +556,7 @@ namespace lfs::training {
         warm_start_partials_ = lfs::core::Tensor::empty(
             {static_cast<size_t>(kernels::kPPISPWarmStartMaxBlocks), 2}, lfs::core::Device::CUDA,
             lfs::core::DataType::Int32);
+        projection_error_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
 
         // ZCA pinv block-diagonal matrix for color mean regularization
         // 8x8 block-diagonal: [Blue 2x2, Red 2x2, Green 2x2, Neutral 2x2]
@@ -958,12 +982,16 @@ namespace lfs::training {
             return grad.ptr<float>();
         };
 
-        if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
+        const float exposure_mean_weight =
+            (config_.visited_exposure_centering && config_.sparse_frame_adam && uses_visit_schedule())
+                ? 0.0f
+                : config_.exposure_mean;
+        if (exposure_mean_weight > 0.0f || config_.color_mean > 0.0f) {
             exposure_params_.sync_to_stream(stream);
             color_params_.sync_to_stream(stream);
             kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
                                                  grad_ptr(exposure_grad_), grad_ptr(color_grad_), loss,
-                                                 num_frames_, config_.exposure_mean, config_.color_mean, stream,
+                                                 num_frames_, exposure_mean_weight, config_.color_mean, stream,
                                                  config_.sparse_frame_adam);
         }
         if (active_uid && !rig_partner_.empty() && is_known_frame(*active_uid)) {
@@ -1075,6 +1103,20 @@ namespace lfs::training {
         }
     }
 
+    void PPISP::project_vignetting_bounds() {
+        if (!finalized_ || num_cameras_ <= 0 || !vignetting_params_.is_valid()) {
+            return;
+        }
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (vignetting_params_.stream() != stream) {
+            vignetting_params_.sync_to_stream(stream);
+            vignetting_params_.set_stream(stream);
+        }
+        kernels::launch_ppisp_vignetting_project(
+            vignetting_params_.ptr<float>(), num_cameras_, vig_bound_r2_, vig_min_falloff_,
+            stream, vig_include_center_offset_);
+    }
+
     void PPISP::zero_grad() {
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         for (auto* grad : {&exposure_grad_, &vignetting_grad_, &color_grad_, &crf_grad_}) {
@@ -1117,6 +1159,50 @@ namespace lfs::training {
             return;
         kernels::launch_ppisp_project_mean(
             exposure_params_.ptr<float>(), color_params_.ptr<float>(), num_frames_, nullptr);
+    }
+
+    void PPISP::project_visited_exposure() {
+        assert(finalized_);
+        assert(exposure_params_.is_valid());
+        assert(exposure_steps_.is_valid());
+        assert(exposure_params_.ndim() == 1 && static_cast<int>(exposure_params_.shape()[0]) == num_frames_);
+        assert(exposure_steps_.numel() == static_cast<size_t>(num_frames_));
+        if (num_frames_ <= 0)
+            return;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        exposure_params_.sync_to_stream(stream);
+        exposure_steps_.sync_to_stream(stream);
+        if (exposure_params_.stream() != stream)
+            exposure_params_.set_stream(stream);
+        if (projection_error_.is_valid()) {
+            projection_error_.sync_to_stream(stream);
+            if (projection_error_.stream() != stream)
+                projection_error_.set_stream(stream);
+        }
+        kernels::launch_ppisp_project_visited_exposure(
+            exposure_params_.ptr<float>(),
+            exposure_steps_.ptr<int32_t>(),
+            num_frames_,
+            projection_error_.is_valid() ? projection_error_.ptr<int32_t>() : nullptr,
+            stream);
+    }
+
+    void PPISP::project_visited_exposure_if_due() {
+        if (!finalized_ || !config_.visited_exposure_centering || !config_.sparse_frame_adam ||
+            !uses_visit_schedule() || num_frames_ <= 0 || step_ >= kMaxOptimizerSteps)
+            return;
+        const uint32_t period = std::max<uint32_t>(1u, config_.visited_center_period);
+        const int64_t completed = step_ + 1;
+        if ((completed % static_cast<int64_t>(period)) != 0)
+            return;
+        project_visited_exposure();
+    }
+
+    bool PPISP::has_projection_error() const {
+        if (!projection_error_.is_valid() || projection_error_.numel() == 0)
+            return false;
+        const auto err_cpu = projection_error_.cpu().contiguous();
+        return err_cpu.ptr<int32_t>()[0] != 0;
     }
 
     float PPISP::mean_exposure_ev() const {
@@ -1188,6 +1274,9 @@ namespace lfs::training {
         }
         LOG_INFO("PPISP drift: mean_exposure_ev={:.6f} std={:.4f} min={:.4f} max={:.4f} max_abs_color_offset_mean={:.6f}",
                  mean_ev, std_ev, min_ev, max_ev, max_abs_color_offset_mean());
+        if (has_projection_error()) {
+            LOG_WARN("PPISP visited exposure projection skipped nonfinite eligible parameter(s)");
+        }
 
         auto vig_cpu = vignetting_params_.cpu();
         auto crf_cpu = crf_params_.cpu();
@@ -1423,6 +1512,7 @@ namespace lfs::training {
         validate_steps(col_cpu);
         exposure_steps_ = exp_cpu.cuda();
         color_steps_ = col_cpu.cuda();
+        exact_sparse_steps_restored_ = true;
     }
 
     bool PPISP::has_vignetting_step_state() const noexcept {
@@ -1671,6 +1761,7 @@ namespace lfs::training {
         color_steps_ = std::move(color_steps);
         exposure_warm_started_ = std::move(exposure_warm_started);
         warm_start_attempts_.assign(exposure_size, 255);
+        exact_sparse_steps_restored_ = false;
 
         init_runtime_tensors();
         finalized_ = true;
@@ -1706,7 +1797,9 @@ namespace lfs::training {
         std::swap(exposure_steps_, loaded.exposure_steps_);
         std::swap(color_steps_, loaded.color_steps_);
         std::swap(exposure_warm_started_, loaded.exposure_warm_started_);
+        std::swap(projection_error_, loaded.projection_error_);
         warm_start_attempts_.swap(loaded.warm_start_attempts_);
+        std::swap(exact_sparse_steps_restored_, loaded.exact_sparse_steps_restored_);
         std::swap(config_, loaded.config_);
         std::swap(step_, loaded.step_);
         std::swap(vignetting_update_count_, loaded.vignetting_update_count_);
@@ -1958,9 +2051,12 @@ namespace lfs::training {
         return std::min(rect_r2, max_r2);
     }
 
-    float compute_fisheye_aperture_bound_r2(const std::vector<const lfs::core::Camera*>& cams,
-                                            const FisheyeMaskAperturePolicy& mask_policy,
-                                            const int resize_factor, const int max_width) {
+    float compute_fisheye_aperture_bound_r2(
+        const std::vector<const lfs::core::Camera*>& cams,
+        const FisheyeMaskAperturePolicy& mask_policy,
+        const int resize_factor, const int max_width,
+        const std::unordered_map<int, std::array<float, 3>>* const aperture_guards,
+        const FisheyeCalibrationMargin calib_margin) {
         // Only probe disk mask files when every camera shares a small set of masks (e.g. static
         // lens masks); otherwise use conservative rectangular corner bounds without startup I/O.
         constexpr size_t kMaxMeasuredMaskFiles = 64;
@@ -2118,6 +2214,67 @@ namespace lfs::training {
                     }
                 } else if (can_probe_disk_masks) {
                     cam_r2 = probe_disk_mask_r2(cam->all_mask_paths());
+                }
+                if (aperture_guards) {
+                    if (const auto guard_it = aperture_guards->find(cam->camera_id());
+                        guard_it != aperture_guards->end()) {
+                        const auto& g = guard_it->second;
+                        if (std::isfinite(g[0]) && std::isfinite(g[1]) && std::isfinite(g[2]) && g[2] > 0.0f) {
+                            const float sx = static_cast<float>(w) / max_dim;
+                            const float sy = static_cast<float>(h) / max_dim;
+                            const float dcx = (g[0] - 0.5f) * sx;
+                            const float dcy = (g[1] - 0.5f) * sy;
+                            const float r_bound = std::hypot(dcx, dcy) + g[2] * aspect + 0.5f / max_dim;
+                            if (std::isfinite(r_bound) && r_bound > 0.0f)
+                                cam_r2 = std::min(cam_r2, r_bound * r_bound);
+                        }
+                    }
+                }
+                // Calibration correction warps the mask (or aligned eval samples the render) in
+                // render coordinates where PPISP evaluates vignetting; expand the combined mask/guard
+                // radius conservatively by the max warp displacement plus sampling support before
+                // clipping to rect_r2.
+                const bool has_loaded_callback = static_cast<bool>(calib_margin.per_camera_loaded_px);
+                if (calib_margin.solver_reach_frac != 0.0f || has_loaded_callback ||
+                    calib_margin.loaded_max_mrad != 0.0f) {
+                    if (!std::isfinite(calib_margin.solver_reach_frac) || calib_margin.solver_reach_frac < 0.0f ||
+                        !std::isfinite(calib_margin.tap_allowance_px) || calib_margin.tap_allowance_px < 0.0f ||
+                        (!has_loaded_callback &&
+                         (!std::isfinite(calib_margin.loaded_max_mrad) || calib_margin.loaded_max_mrad < 0.0f))) {
+                        cam_r2 = rect_r2;
+                    } else {
+                        float max_warp_px = calib_margin.solver_reach_frac * min_dim;
+                        if (has_loaded_callback) {
+                            const float loaded_px = calib_margin.per_camera_loaded_px(*cam, w, h);
+                            if (!std::isfinite(loaded_px) || loaded_px < 0.0f) {
+                                max_warp_px = std::numeric_limits<float>::infinity();
+                            } else {
+                                max_warp_px = std::max(max_warp_px, loaded_px);
+                            }
+                        } else if (calib_margin.loaded_max_mrad > 0.0f) {
+                            const int cw = cam->camera_width();
+                            const int ch = cam->camera_height();
+                            if (cw > 0 && ch > 0) {
+                                const float fx_w = cam->focal_x() * (static_cast<float>(w) / static_cast<float>(cw));
+                                const float fy_h = cam->focal_y() * (static_cast<float>(h) / static_cast<float>(ch));
+                                if (std::isfinite(fx_w) && std::isfinite(fy_h)) {
+                                    const float f_max = std::max(std::abs(fx_w), std::abs(fy_h));
+                                    max_warp_px = std::max(max_warp_px, calib_margin.loaded_max_mrad * 0.001f * f_max);
+                                } else {
+                                    max_warp_px = std::numeric_limits<float>::infinity();
+                                }
+                            } else {
+                                max_warp_px = std::numeric_limits<float>::infinity();
+                            }
+                        }
+                        if (!std::isfinite(max_warp_px) || max_warp_px < 0.0f) {
+                            cam_r2 = rect_r2;
+                        } else if (max_warp_px > 0.0f || calib_margin.solver_reach_frac > 0.0f) {
+                            const float r_eff =
+                                std::sqrt(std::max(cam_r2, 0.0f)) + (max_warp_px + calib_margin.tap_allowance_px) / max_dim;
+                            cam_r2 = std::min(rect_r2, r_eff * r_eff);
+                        }
+                    }
                 }
             }
             max_bound_r2 = std::max(max_bound_r2, cam_r2);

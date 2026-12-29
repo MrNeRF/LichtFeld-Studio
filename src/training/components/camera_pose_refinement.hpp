@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,6 +45,29 @@ namespace lfs::training {
         Locked = 3,
     };
 
+    // Fixed-schema checkpoint payload for shared multi-lens rig calibration state (LFRG trailing block).
+    struct CameraPoseSharedCheckpointState {
+        static constexpr uint32_t kVersion = 2u;
+        static constexpr uint64_t kSerializedBytes = 148u;
+
+        uint32_t version = kVersion;
+        uint8_t rig_extrinsics_mode = static_cast<uint8_t>(RigExtrinsicsMode::Auto);
+        uint8_t poses_committed = 0u;
+        uint16_t reserved = 0u;
+        uint32_t coupled_rig_count = 0u;
+        uint64_t pair_fingerprint = 0u;
+        std::array<float, 9> ref_R_21{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        std::array<float, 3> ref_o_2{0, 0, 0};
+        std::array<float, 3> shared_rho{0, 0, 0};
+        std::array<float, 3> shared_m{0, 0, 0};
+        std::array<float, 3> shared_v{0, 0, 0};
+        float shared_step = 0.0f;
+        std::array<float, 3> shared_trans{0, 0, 0};
+        std::array<float, 3> shared_trans_m{0, 0, 0};
+        std::array<float, 3> shared_trans_v{0, 0, 0};
+        float shared_trans_step = 0.0f;
+    };
+
     // A pose offset per photograph (or coupled rigid multi-lens rig) from its pose at construction, refined by Adam from
     // the rasterizer's camera gradient (kernels/camera_pose_math.hpp). After each step the camera draws its refined pose;
     // commit() also writes it into the cameras' R and T, which saves, exports and the viewer read.
@@ -68,9 +92,40 @@ namespace lfs::training {
         [[nodiscard]] const std::vector<core::CameraViewGroup>& groups() const { return groups_; }
         [[nodiscard]] const std::vector<std::vector<MemberPhoto>>& row_members() const { return members_; }
         [[nodiscard]] bool is_rig_coupled() const { return rigid_coupled_; }
+        [[nodiscard]] bool all_rows_rigid_shared() const { return all_rows_rigid_shared_; }
+        [[nodiscard]] bool is_rigid_shared_camera(const core::Camera& camera) const;
         [[nodiscard]] RigExtrinsicsMode rig_extrinsics_mode() const { return rig_extrinsics_mode_; }
         [[nodiscard]] size_t coupled_rig_count() const { return coupled_rig_count_; }
         [[nodiscard]] size_t photograph_count() const { return photograph_count_; }
+        [[nodiscard]] uint64_t pair_fingerprint() const { return pair_fingerprint_; }
+        struct PreparedSharedRestore {
+            std::vector<std::pair<size_t, std::pair<std::array<float, 9>, std::array<float, 3>>>> member_geometry;
+            std::vector<float> lens_to_owner_host;
+            std::vector<float> draw_offset_host;
+            core::Tensor lens_to_owner;
+            core::Tensor draw_offset;
+            core::Tensor shared_rho;
+            core::Tensor shared_m;
+            core::Tensor shared_v;
+            core::Tensor shared_step;
+            core::Tensor shared_trans;
+            core::Tensor shared_trans_m;
+            core::Tensor shared_trans_v;
+            core::Tensor shared_trans_step;
+            bool replace_geometry = false;
+            bool bump_revision = false;
+            bool reset_revision = false;
+            CameraPoseSharedCheckpointState summary{};
+            bool log_restore = false;
+            bool already_baked = false;
+        };
+        [[nodiscard]] CameraPoseSharedCheckpointState export_shared_checkpoint_state(bool poses_committed) const;
+        [[nodiscard]] std::optional<PreparedSharedRestore> prepare_shared_checkpoint_restore(
+            const CameraPoseSharedCheckpointState& state, bool scene_poses_from_checkpoint) const;
+        [[nodiscard]] PreparedSharedRestore prepare_default_shared_restore() const;
+        void adopt_shared_checkpoint_state(PreparedSharedRestore&& prepared) noexcept;
+        [[nodiscard]] bool restore_shared_checkpoint_state(
+            const CameraPoseSharedCheckpointState& state, bool scene_poses_from_checkpoint = true);
         // Where the next backward writes the camera gradient.
         [[nodiscard]] float* grad_w2c() { return grad_w2c_.ptr<float>(); }
         [[nodiscard]] float* grad_cam_position() { return grad_cam_position_.ptr<float>(); }
@@ -109,9 +164,14 @@ namespace lfs::training {
         std::vector<core::CameraViewGroup> groups_;
         std::vector<std::vector<MemberPhoto>> members_;
         bool rigid_coupled_ = false;
+        bool all_rows_rigid_shared_ = false;
         RigExtrinsicsMode rig_extrinsics_mode_ = RigExtrinsicsMode::Auto;
         size_t coupled_rig_count_ = 0;
         size_t photograph_count_ = 0;
+        uint64_t pair_fingerprint_ = 0;
+        std::vector<std::pair<size_t, std::pair<std::array<float, 9>, std::array<float, 3>>>> initial_member_geometry_;
+        std::vector<float> initial_lens_to_owner_host_;
+        std::vector<float> initial_draw_offset_host_;
         std::unordered_map<int, DrawIndex> draw_of_uid_;
         std::vector<int> first_draw_;
         std::vector<float> rotations_host_;
@@ -179,6 +239,23 @@ namespace lfs::training {
         [[nodiscard]] RigExtrinsicsMode rig_extrinsics_mode() const { return offsets_.rig_extrinsics_mode(); }
         [[nodiscard]] std::array<float, 3> shared_rho() const { return offsets_.shared_rho(); }
         [[nodiscard]] std::array<float, 3> shared_trans() const { return offsets_.shared_trans(); }
+        [[nodiscard]] CameraPoseSharedCheckpointState export_shared_checkpoint_state(bool poses_committed) const {
+            return offsets_.export_shared_checkpoint_state(poses_committed);
+        }
+        [[nodiscard]] std::optional<CameraPoseOffsets::PreparedSharedRestore> prepare_shared_checkpoint_restore(
+            const CameraPoseSharedCheckpointState& state, bool scene_poses_from_checkpoint) const {
+            return offsets_.prepare_shared_checkpoint_restore(state, scene_poses_from_checkpoint);
+        }
+        [[nodiscard]] CameraPoseOffsets::PreparedSharedRestore prepare_default_shared_restore() const {
+            return offsets_.prepare_default_shared_restore();
+        }
+        void adopt_shared_checkpoint_state(CameraPoseOffsets::PreparedSharedRestore&& prepared) noexcept {
+            offsets_.adopt_shared_checkpoint_state(std::move(prepared));
+        }
+        [[nodiscard]] bool restore_shared_checkpoint_state(
+            const CameraPoseSharedCheckpointState& state, bool scene_poses_from_checkpoint = true) {
+            return offsets_.restore_shared_checkpoint_state(state, scene_poses_from_checkpoint);
+        }
         [[nodiscard]] bool reports_at(int iteration) const;
         [[nodiscard]] std::string summary(int iteration) const;
         // One row per photograph: updates, move and turn, with their world-axis components.
@@ -186,6 +263,7 @@ namespace lfs::training {
 
     private:
         [[nodiscard]] float rate(int iteration) const;
+        [[nodiscard]] float rate_for_camera(const lfs::core::Camera& camera, int iteration) const;
 
         CameraPoseOffsets offsets_;
         int iterations_;

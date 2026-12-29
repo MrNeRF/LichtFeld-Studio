@@ -5,6 +5,7 @@
 #include "core/tensor.hpp"
 
 #include <functional>
+#include <vector>
 
 namespace lfs::training {
     namespace kernels {
@@ -14,9 +15,22 @@ namespace lfs::training {
     class CalibrationCorrection {
     public:
         static constexpr int grid = 9;
+        static constexpr float kPerFrameReach = 0.05f;
+        static constexpr float kSharedReach = 0.0030f;
         explicit CalibrationCorrection(int slots);
+        // Shared per-lens mode: maps photograph UIDs to dense physical lens slots [0, lens_slots),
+        // pooling normal equations across `batch_size` frames per lens before each damped step.
+        CalibrationCorrection(int lens_slots, std::vector<int> slot_map, int batch_size = 32);
         core::Tensor& field() { return field_; }
         const core::Tensor& field() const { return field_; }
+        [[nodiscard]] bool is_shared() const noexcept { return !slot_map_.empty(); }
+        [[nodiscard]] int slot_for(int photo_slot) const noexcept;
+        [[nodiscard]] int shared_batch_size() const noexcept { return shared_batch_size_; }
+        [[nodiscard]] const std::vector<int>& slot_map() const noexcept { return slot_map_; }
+        [[nodiscard]] float loaded_max_displacement_px_for_photo(int photo_slot, float fx_render,
+                                                                 float fy_render) const noexcept;
+        void set_loaded_field_cpu(core::Tensor field_cpu);
+        void reset_shared_accumulators();
 
         // Pixels per radian of the photograph: its focal lengths, or for an equirectangular panorama its angular
         // rate (width / 2 pi per radian of longitude, height / pi per radian of latitude), which also continues
@@ -47,7 +61,7 @@ namespace lfs::training {
         // `scratch`, when given, holds the summed decoupled gradient for this call instead of a kept buffer.
         void accumulate(const core::Tensor& render, const core::Tensor& gradient, const core::Tensor& weight,
                         float values, int margin = 0, const kernels::DecoupledRawGradient* raw = nullptr,
-                        const std::function<char*(size_t)>& scratch = {});
+                        const std::function<char*(size_t)>& scratch = {}, const float* values_dev = nullptr);
         // Clears a gradient of the last warped tile where the sample falls outside the photograph: the target there
         // is the render itself, and no loss term may push it.
         void clear_outside(core::Tensor& gradient) const;
@@ -59,6 +73,8 @@ namespace lfs::training {
         core::Tensor follow(const core::Tensor& prior, bool normal) const;
         // Keep sampling the fitted field after the solver stops moving it.
         static float update_scale(int iteration, int iterations);
+        // Shared physical lens field converges earlier and freezes for the final 40%.
+        static float shared_update_scale(int iteration, int iterations);
         void update(float scale = 1.f);
         // A report before the start step would only show the zero field.
         static bool report_due(int iteration, int total_iterations, int start_iteration);
@@ -80,7 +96,7 @@ namespace lfs::training {
     private:
         // The share of each solved step an update takes: half in training, the full step in the scoring alignment, which
         // runs a fixed number of iterations.
-        static constexpr float training_step = .5f, scoring_step = 1.f;
+        static constexpr float training_step = .5f, shared_training_step = .25f, scoring_step = 1.f;
         CalibrationCorrection(int slots, float step);
         core::Tensor sample_image(int slot, float sx, float sy, int x, int y, const core::Tensor& source,
                                   const core::Tensor& fallback, core::Tensor& mask, core::Tensor& structure,
@@ -90,6 +106,10 @@ namespace lfs::training {
         int slot_ = 0;
         bool first_tile_ = true;
         float step_;
-        core::Tensor field_, image_, validity_, mask_, structure_, edge_, partials_, gradient_;
+        std::vector<int> slot_map_;
+        int shared_batch_size_ = 1;
+        core::Tensor loaded_field_cpu_;
+        std::vector<int> shared_accum_count_;
+        core::Tensor field_, image_, validity_, mask_, structure_, edge_, partials_, shared_partials_, gradient_;
     };
 } // namespace lfs::training

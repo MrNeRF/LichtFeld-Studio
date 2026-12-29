@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -3762,4 +3763,189 @@ TEST(BackgroundShTest, MultiviewApertureThumbsExcludeRollingShutterViews) {
         view.has_rolling_shutter = true;
     const auto rs_thumbs = BackgroundSHTestAccess::populate_thumbnails(bg, views);
     EXPECT_TRUE(rs_thumbs.cameras.empty());
+}
+
+TEST(BackgroundShTest, ForwardSkipOutsideCircleMatchesUnmaskedInsideAndZerosOutside) {
+    constexpr int W = 64;
+    constexpr int H = 48;
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    auto cam = make_camera(test_rot(), W, H, CameraModelType::FISHEYE);
+    BackgroundSH bg(3);
+    bg.initialize_neutral_learnable({0.42f, 0.58f, 0.76f});
+    // Populate non-zero SH coefficients across degrees 0..3 with per-channel variation so
+    // the full SH3 basis is exercised rather than flat DC-only output.
+    std::vector<float> sh3_coeffs(16 * 3, 0.0f);
+    for (int k = 0; k < 16; ++k) {
+        const float sign = (k % 2 == 0) ? 1.0f : -1.0f;
+        sh3_coeffs[static_cast<size_t>(k) * 3 + 0] = (k == 0) ? 0.42f : sign * (0.04f + 0.005f * static_cast<float>(k));
+        sh3_coeffs[static_cast<size_t>(k) * 3 + 1] = (k == 0) ? 0.58f : -sign * (0.03f + 0.004f * static_cast<float>(k));
+        sh3_coeffs[static_cast<size_t>(k) * 3 + 2] = (k == 0) ? 0.76f : sign * (0.05f + 0.003f * static_cast<float>(k));
+    }
+    bg.set_coefficient_values(sh3_coeffs);
+
+    constexpr float kCxNorm = 0.52f;
+    constexpr float kCyNorm = 0.48f;
+    constexpr float kRNorm = 0.42f;
+    const float cx_px = kCxNorm * static_cast<float>(W);
+    const float cy_px = kCyNorm * static_cast<float>(H);
+    const float r_px = kRNorm * static_cast<float>(std::min(W, H));
+    const float r2_px = r_px * r_px;
+
+    const auto assert_bit_exact_skip = [&](const std::vector<float>& ref_px, const std::vector<float>& skip_px) {
+        ASSERT_EQ(ref_px.size(), skip_px.size());
+        size_t inside_count = 0;
+        size_t outside_count = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                const float dx = static_cast<float>(x) + 0.5f - cx_px;
+                const float dy = static_cast<float>(y) + 0.5f - cy_px;
+                if (dx * dx + dy * dy <= r2_px) {
+                    ++inside_count;
+                    for (int c = 0; c < 3; ++c) {
+                        const float got = skip_px[static_cast<size_t>(c) * n + idx];
+                        const float exp = ref_px[static_cast<size_t>(c) * n + idx];
+                        EXPECT_EQ(std::bit_cast<uint32_t>(got), std::bit_cast<uint32_t>(exp))
+                            << "inside mismatch at (" << x << "," << y << ") ch=" << c;
+                    }
+                } else {
+                    ++outside_count;
+                    for (int c = 0; c < 3; ++c) {
+                        const float got = skip_px[static_cast<size_t>(c) * n + idx];
+                        EXPECT_EQ(std::bit_cast<uint32_t>(got), 0u)
+                            << "outside non-zero at (" << x << "," << y << ") ch=" << c;
+                    }
+                }
+            }
+        }
+        EXPECT_GT(inside_count, 0u);
+        EXPECT_GT(outside_count, 0u);
+    };
+
+    // 1. Standalone skip_outside_circle (non-trivial SH3, matching the final 20% unsealed phase).
+    Tensor full_out, skipped_out;
+    bg.render(*cam, full_out);
+    BackgroundSHMask skip_only;
+    skip_only.skip_outside_circle = std::array<float, 3>{kCxNorm, kCyNorm, kRNorm};
+    bg.render(*cam, skipped_out, &skip_only);
+    const auto full_px = full_out.cpu().to_vector();
+    assert_bit_exact_skip(full_px, skipped_out.cpu().to_vector());
+
+    // 2. Combined kept seal mask + skip_outside_circle (matching the first 80% sealed phase).
+    std::vector<uint8_t> seal_host(n, 0u);
+    for (int y = 12; y < 36; ++y)
+        for (int x = 16; x < 48; ++x)
+            seal_host[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = 255u;
+    Tensor seal_cpu = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CPU, DataType::UInt8);
+    std::memcpy(seal_cpu.ptr<uint8_t>(), seal_host.data(), n);
+    const auto seal_gpu = seal_cpu.cuda();
+    const std::array<float, 3> kept_solid{0.9f, 0.9f, 0.9f};
+
+    BackgroundSHMask seal_only{.mask = seal_gpu, .segment_and_ignore = false};
+    BackgroundSHMask seal_and_skip{
+        .mask = seal_gpu,
+        .segment_and_ignore = false,
+        .skip_outside_circle = std::array<float, 3>{kCxNorm, kCyNorm, kRNorm}};
+    Tensor sealed_full_out, sealed_skip_out;
+    bg.render(*cam, sealed_full_out, &seal_only, {}, kept_solid);
+    bg.render(*cam, sealed_skip_out, &seal_and_skip, {}, kept_solid);
+    assert_bit_exact_skip(sealed_full_out.cpu().to_vector(), sealed_skip_out.cpu().to_vector());
+
+    // 3. Active directional residual map + skip_outside_circle.
+    bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/16,
+                           /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    for (int it = 0; it < 4; ++it) {
+        bg.zero_grad();
+        bg.backward(*cam,
+                    Tensor::full({3, static_cast<size_t>(H), static_cast<size_t>(W)}, -2.0f, Device::CUDA),
+                    Tensor::zeros({1, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA));
+        bg.step();
+    }
+    ASSERT_GT(bg.residual_strength(), 0.9f);
+    // Positive control with an ENABLED zero-valued residual map (same transfer function / shoulder)
+    // and IDENTICAL post-step SH coefficients, so the delta comes purely from learned residual values.
+    BackgroundSH res_zero_same_coeffs(3);
+    res_zero_same_coeffs.initialize_neutral_learnable({0.42f, 0.58f, 0.76f});
+    res_zero_same_coeffs.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/16,
+                                             /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    res_zero_same_coeffs.zero_grad();
+    res_zero_same_coeffs.step(); // advances step to 1 so residual_strength() == 1.0 with zero residual table
+    ASSERT_GT(res_zero_same_coeffs.residual_strength(), 0.9f);
+    res_zero_same_coeffs.set_coefficient_values(bg.coefficient_values());
+    Tensor res_zero_out, res_full_out, res_skip_out;
+    res_zero_same_coeffs.render(*cam, res_zero_out);
+    bg.render(*cam, res_full_out);
+    bg.render(*cam, res_skip_out, &skip_only);
+    const auto res_zero_px = res_zero_out.cpu().to_vector();
+    const auto res_full_px = res_full_out.cpu().to_vector();
+    float max_res_delta = 0.0f;
+    for (size_t i = 0; i < res_full_px.size(); ++i)
+        max_res_delta = std::max(max_res_delta, std::abs(res_full_px[i] - res_zero_px[i]));
+    EXPECT_GT(max_res_delta, 1e-4f);
+    assert_bit_exact_skip(res_full_px, res_skip_out.cpu().to_vector());
+
+    // 4. Rolling-shutter fisheye camera + active residual map + skip_outside_circle.
+    cam->set_rolling_shutter(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM,
+                             /*omega_dt=*/{0.05f, -0.18f, 0.08f},
+                             /*vel_dt=*/{0.02f, -0.01f, 0.03f});
+    ASSERT_TRUE(cam->has_rolling_shutter());
+    Tensor rs_full_out, rs_skip_out;
+    bg.render(*cam, rs_full_out);
+    bg.render(*cam, rs_skip_out, &skip_only);
+    const auto rs_full_px = rs_full_out.cpu().to_vector();
+    float max_rs_delta = 0.0f;
+    for (size_t i = 0; i < rs_full_px.size(); ++i)
+        max_rs_delta = std::max(max_rs_delta, std::abs(rs_full_px[i] - res_full_px[i]));
+    EXPECT_GT(max_rs_delta, 1e-4f);
+    assert_bit_exact_skip(rs_full_px, rs_skip_out.cpu().to_vector());
+}
+
+TEST(BackgroundShTest, ComputeFisheyeSkyboxSkipCircleAccountsForMarginAndCalibration) {
+    using lfs::training::compute_fisheye_skybox_skip_circle;
+    const std::array<float, 3> guard{0.5f, 0.5f, 0.48f};
+
+    // Uncalibrated 512x512 adds the exact +9 px SSIM/rounding margin.
+    const auto uncal = compute_fisheye_skybox_skip_circle(
+        guard, /*render_w=*/512, /*render_h=*/512, /*calibration_active=*/false,
+        /*solver_reach_frac=*/0.0f, /*loaded_displacement_px=*/0.0f);
+    ASSERT_TRUE(uncal.has_value());
+    EXPECT_FLOAT_EQ((*uncal)[0], 0.5f);
+    EXPECT_FLOAT_EQ((*uncal)[1], 0.5f);
+    EXPECT_NEAR((*uncal)[2], (0.48f * 512.0f + 9.0f) / 512.0f, 1e-6f);
+
+    // Solver-dominant shared reach (0.0030 * 512 = 1.536 px) + 9 px margin.
+    const auto shared_solver = compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, /*calibration_active=*/true,
+        /*solver_reach_frac=*/0.0030f, /*loaded_displacement_px=*/0.0f);
+    ASSERT_TRUE(shared_solver.has_value());
+    EXPECT_NEAR((*shared_solver)[2], (0.48f * 512.0f + 0.0030f * 512.0f + 9.0f) / 512.0f, 1e-6f);
+    EXPECT_GT((*shared_solver)[2], (*uncal)[2]);
+
+    // Solver-dominant per-frame reach (0.05 * 512 = 25.6 px) + 9 px margin.
+    const auto per_frame_solver = compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, /*calibration_active=*/true,
+        /*solver_reach_frac=*/0.05f, /*loaded_displacement_px=*/0.0f);
+    ASSERT_TRUE(per_frame_solver.has_value());
+    EXPECT_NEAR((*per_frame_solver)[2], (0.48f * 512.0f + 0.05f * 512.0f + 9.0f) / 512.0f, 1e-6f);
+    EXPECT_GT((*per_frame_solver)[2], (*shared_solver)[2]);
+
+    // Loaded-dominant displacement (15 px > shared 1.536 px) + 9 px margin.
+    const auto loaded = compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, /*calibration_active=*/true,
+        /*solver_reach_frac=*/0.0030f, /*loaded_displacement_px=*/15.0f);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_NEAR((*loaded)[2], (0.48f * 512.0f + 15.0f + 9.0f) / 512.0f, 1e-6f);
+    EXPECT_GT((*loaded)[2], (*shared_solver)[2]);
+
+    // Non-finite or negative loaded displacement / reach disables skipping conservatively.
+    EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, true, 0.0030f, std::numeric_limits<float>::infinity()).has_value());
+    EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, true, std::numeric_limits<float>::quiet_NaN(), 0.0f).has_value());
+    EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
+        guard, 512, 512, true, 0.0030f, -1.0f).has_value());
+
+    // Guard + margin reaching all corners leaves nothing to skip and returns nullopt.
+    EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
+        {0.5f, 0.5f, 0.70f}, 512, 512, false, 0.0f, 0.0f).has_value());
 }

@@ -273,6 +273,7 @@ namespace lfs::training {
         size_t camera_batch_size = 1;
         lfs::core::Tensor target;                     // Empty tensor, not used
         std::optional<lfs::core::Tensor> mask = {};   // Optional mask [H,W]: uint8 {0,1} when binarized, else float32
+        std::uint64_t mask_revision = 0;              // Camera::global_mask_revision() snapshot before mask prefetch
         std::optional<lfs::core::Tensor> depth = {};  // Optional depth [H,W], float32
         std::optional<lfs::core::Tensor> normal = {}; // Optional normals [3,H,W], float32 in [-1,1]
         CUevent_st* depth_ready_event = nullptr;
@@ -738,9 +739,11 @@ namespace lfs::training {
                 // Attach mask if present
                 if (ready.mask && ready.mask->is_valid()) {
                     example.mask = std::move(*ready.mask);
+                    example.mask_revision = pending_meta.mask_revision;
                 } else if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                     // Direct-scene plugins attach masks as in-memory tensors
                     // via Camera::set_mask_tensor. Keep only the raw source on the camera.
+                    const std::uint64_t sync_mask_rev = lfs::core::Camera::global_mask_revision();
                     const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
                     auto m = cam->read_mask_prior(
                         dataset_->get_resize_factor(),
@@ -752,6 +755,7 @@ namespace lfs::training {
                         mask_sampling_for(aux_config_.mask_mode));
                     if (m.is_valid()) {
                         example.mask = std::move(m);
+                        example.mask_revision = sync_mask_rev;
                     }
                 }
                 if (ready.depth && ready.depth->is_valid()) {
@@ -960,6 +964,7 @@ namespace lfs::training {
                 const size_t camera_idx = dataset_->local_to_source(local_idx);
                 const size_t seq_id = next_sequence_id_++;
                 const size_t approx_iter = aux_config_.prior_initial_iter + (++total_prefetched_);
+                const std::uint64_t req_mask_revision = lfs::core::Camera::global_mask_revision();
                 std::optional<bool> prior_step_hint;
                 auto request = make_request(camera_idx, seq_id, approx_iter, prior_step_hint);
                 sequence_to_camera_[seq_id] = PendingRequestMeta{
@@ -967,6 +972,7 @@ namespace lfs::training {
                     .camera_batch_size = prefetch_group_.size(),
                     .requested_depth = request.depth_path.has_value(),
                     .prior_step_hint = prior_step_hint,
+                    .mask_revision = req_mask_revision,
                 };
                 loader_->prefetch({request});
             }
@@ -977,6 +983,7 @@ namespace lfs::training {
             size_t camera_batch_size = 1;
             bool requested_depth = false;
             std::optional<bool> prior_step_hint = std::nullopt;
+            std::uint64_t mask_revision = 0;
         };
 
         std::shared_ptr<CameraDataset> dataset_;

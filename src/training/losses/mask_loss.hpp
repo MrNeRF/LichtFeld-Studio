@@ -20,6 +20,7 @@ namespace lfs::training::losses {
         lfs::core::Tensor grad_alpha;           // [H,W] Float32
         lfs::core::Tensor loss_scalar;          // [1] Float32
         lfs::core::Tensor censored_loss_scalar; // [1] Float32
+        lfs::core::Tensor base_denom_scalar;    // [1] Float32
         lfs::core::Tensor reduce_temp;          // [1024] Float32
 
         // Reserve the photometric plane alone. Alpha and clipping have independent lifetimes.

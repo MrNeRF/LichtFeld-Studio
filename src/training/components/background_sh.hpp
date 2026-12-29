@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace lfs::core {
@@ -55,14 +56,19 @@ namespace lfs::training {
         lfs::core::Tensor mask;            // [H, W] or [1, H, W]: Float32 in [0, 1] or UInt8
         lfs::core::Tensor sky_fg_bwd_mask; // optional [H, W] UInt8: 0 = verified open sky, != 0 = FG/HOLD (backward only)
         bool segment_and_ignore = false;
+        // Optional active aperture circle {cx_norm, cy_norm, r_norm_min_side} for forward-only
+        // dead-corner skipping: pixels strictly outside write finite zeros without SH3 / RS evaluation.
+        std::optional<std::array<float, 3>> skip_outside_circle;
     };
 
     // Source-mask pixels whose kept value (after `invert`) is below `ignored_below` are ignored by training and
     // never count as sky or foreground evidence. Zero loads no mask.
+    // Optional per-camera_id circular optical aperture overrides: {cx_norm, cy_norm, r_norm_min_side}.
     struct SourceMaskPolicy {
         float ignored_below = 0.0f;
         bool invert = false;
         bool use_alpha = false;
+        std::unordered_map<int, std::array<float, 3>> aperture_circles;
     };
 
     // Per-splat multi-view sky-floater evidence of the open vote window, spent at refinement.
@@ -469,5 +475,20 @@ namespace lfs::training {
             return completed_residual_.is_valid() ? completed_residual_ : res_state_;
         }
     };
+
+    // Computes the conservative forward-only skybox skip circle {cx_norm, cy_norm, r_norm_min_side}
+    // from a certified fisheye aperture guard, accounting for optional calibration warp reach,
+    // per-slot loaded checkpoint displacement (in render pixels), and neighborhood margin (e.g.
+    // +9 px for nearest-neighbor mask rounding + unmasked 11x11 SSIM densification windows).
+    // Returns std::nullopt when inputs are invalid/non-finite or when the expanded circle reaches
+    // every image corner.
+    [[nodiscard]] std::optional<std::array<float, 3>> compute_fisheye_skybox_skip_circle(
+        const std::array<float, 3>& guard_circle,
+        int render_width,
+        int render_height,
+        bool calibration_active,
+        float solver_reach_frac,
+        float loaded_displacement_px,
+        float safety_margin_px = 9.0f) noexcept;
 
 } // namespace lfs::training

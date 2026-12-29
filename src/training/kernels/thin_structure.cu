@@ -381,6 +381,118 @@ namespace lfs::training::kernels {
     }
 
     namespace {
+        template <typename T>
+        __global__ void base_denom_stage1_kernel(const T* __restrict__ ptr, const size_t n,
+                                                 double* __restrict__ partials) {
+            constexpr int B = 256;
+            __shared__ double sh[B];
+            double local = 0.0;
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+                if constexpr (std::is_same_v<T, float>)
+                    local += static_cast<double>(ptr[i]);
+                else
+                    local += (ptr[i] != 0) ? 1.0 : 0.0;
+            }
+            sh[threadIdx.x] = local;
+            __syncthreads();
+            for (int d = B / 2; d > 0; d >>= 1) {
+                if (threadIdx.x < d)
+                    sh[threadIdx.x] += sh[threadIdx.x + d];
+                __syncthreads();
+            }
+            if (threadIdx.x == 0)
+                partials[blockIdx.x] = sh[0];
+        }
+
+        __global__ void base_denom_stage2_kernel(const double* __restrict__ partials, const int n_blocks,
+                                                 float* __restrict__ out, int32_t* __restrict__ empty_flag_dev) {
+            constexpr int B = 256;
+            __shared__ double sh[B];
+            double local = 0.0;
+            for (int i = static_cast<int>(threadIdx.x); i < n_blocks; i += B)
+                local += partials[i];
+            sh[threadIdx.x] = local;
+            __syncthreads();
+            for (int d = B / 2; d > 0; d >>= 1) {
+                if (threadIdx.x < d)
+                    sh[threadIdx.x] += sh[threadIdx.x + d];
+                __syncthreads();
+            }
+            if (threadIdx.x == 0) {
+                const float val = static_cast<float>(3.0 * sh[0] + 1e-8);
+                out[0] = val;
+                if (empty_flag_dev != nullptr && val <= 1e-8f)
+                    atomicExch(empty_flag_dev, 1);
+            }
+        }
+
+        __global__ void base_denom_const_kernel(const float value, float* __restrict__ out,
+                                                int32_t* __restrict__ empty_flag_dev) {
+            if (threadIdx.x == 0) {
+                out[0] = value;
+                if (empty_flag_dev != nullptr && value <= 1e-8f)
+                    atomicExch(empty_flag_dev, 1);
+            }
+        }
+    } // namespace
+
+    const float* structure_base_denominator_device(
+        const lfs::core::Tensor& base_weight, const int height, const int width, const bool valid_padding,
+        lfs::core::Tensor& reduce_temp, lfs::core::Tensor& out_scalar,
+        int32_t* const empty_flag_dev) {
+        using namespace lfs::core;
+        LFS_ASSERT(height > 0 && width > 0);
+        const cudaStream_t stream = getCurrentCUDAStream();
+        constexpr int kBlocks = 256;
+        constexpr size_t kMinReduceFloats = 1024u;
+        // 256 doubles == 512 floats, comfortably inside MaskPreprocessWorkspace::reduce_temp [1024].
+        // Keep at least 1024 floats so subsequent hinge/opacity reductions never overflow the shared buffer.
+        if (!reduce_temp.is_valid() || reduce_temp.device() != Device::CUDA ||
+            reduce_temp.dtype() != DataType::Float32 || reduce_temp.numel() < kMinReduceFloats) {
+            reduce_temp = Tensor::empty({kMinReduceFloats}, Device::CUDA, DataType::Float32);
+        }
+        if (!out_scalar.is_valid() || out_scalar.device() != Device::CUDA ||
+            out_scalar.dtype() != DataType::Float32 || out_scalar.numel() < 1u) {
+            out_scalar = Tensor::empty({1}, Device::CUDA, DataType::Float32);
+        }
+        reduce_temp.sync_to_stream(stream);
+        if (reduce_temp.stream() != stream)
+            reduce_temp.set_stream(stream);
+        out_scalar.sync_to_stream(stream);
+        if (out_scalar.stream() != stream)
+            out_scalar.set_stream(stream);
+
+        if (base_weight.is_valid()) {
+            LFS_ASSERT(base_weight.ndim() == 2 && base_weight.device() == Device::CUDA);
+            LFS_ASSERT(base_weight.shape()[0] == static_cast<size_t>(height) &&
+                       base_weight.shape()[1] == static_cast<size_t>(width));
+            const auto contig = base_weight.contiguous();
+            contig.sync_to_stream(stream);
+            const size_t n = static_cast<size_t>(height) * static_cast<size_t>(width);
+            auto* partials = reinterpret_cast<double*>(reduce_temp.ptr<float>());
+            if (contig.dtype() == DataType::UInt8 || contig.dtype() == DataType::Bool) {
+                base_denom_stage1_kernel<uint8_t><<<kBlocks, 256, 0, stream>>>(
+                    contig.ptr<uint8_t>(), n, partials);
+            } else {
+                LFS_ASSERT(contig.dtype() == DataType::Float32);
+                base_denom_stage1_kernel<float><<<kBlocks, 256, 0, stream>>>(
+                    contig.ptr<float>(), n, partials);
+            }
+            base_denom_stage2_kernel<<<1, 256, 0, stream>>>(
+                partials, kBlocks, out_scalar.ptr<float>(), empty_flag_dev);
+        } else {
+            const float pixels = static_cast<float>(valid_padding && height > 10 && width > 10
+                                                        ? (height - 10) * (width - 10)
+                                                        : height * width);
+            base_denom_const_kernel<<<1, 32, 0, stream>>>(
+                3.0f * pixels + 1e-8f, out_scalar.ptr<float>(), empty_flag_dev);
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.base_denominator_device");
+        return out_scalar.ptr<float>();
+    }
+
+    namespace {
         size_t band_rows_for_budget(const size_t height, const size_t width, const size_t budget_bytes) {
             LFS_ASSERT(height > 0 && width > 0);
             const size_t budget_rows = budget_bytes / (BAND_PLANES * width * sizeof(float));

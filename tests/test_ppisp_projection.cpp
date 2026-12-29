@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "components/calibration_correction.hpp"
 #include "components/ppisp.hpp"
 #include "core/camera.hpp"
+#include "core/image_io.hpp"
 #include "core/tensor.hpp"
 #include "lfs/kernels/ppisp.cuh"
 #include "mask_policy.hpp"
@@ -11,6 +13,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -1047,6 +1050,470 @@ namespace {
         EXPECT_FLOAT_EQ(
             compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/3, /*max_width=*/0),
             0.50f);
+    }
+
+    TEST_F(PPISPProjectionTest, VisitedExposureProjectionCentersOnlySteppedCoordinatesAndPreservesUntouched) {
+        PPISP::Config cfg;
+        cfg.visited_exposure_centering = true;
+        cfg.visited_center_period = 4u;
+        PPISP ppisp(2000, cfg);
+        for (int i = 0; i < 500; ++i) {
+            ppisp.register_frame(i, i % 2);
+        }
+        ppisp.finalize();
+        ASSERT_TRUE(ppisp.sparse_frame_adam());
+        ASSERT_TRUE(ppisp.visited_exposure_centering());
+
+        // Seed all 500 frames from EXIF; zero-step frames must remain untouched by visited projection.
+        std::vector<std::pair<int, float>> seeds;
+        seeds.reserve(500);
+        for (int i = 0; i < 500; ++i)
+            seeds.emplace_back(i, 0.25f * static_cast<float>((i % 7) - 3));
+        ppisp.seed_exposure(seeds);
+        const auto seeded_exp = cpu_copy(ppisp.exposure_params());
+
+        // Empty visited population is a bitwise no-op.
+        ppisp.project_visited_exposure();
+        EXPECT_EQ(cpu_copy(ppisp.exposure_params()), seeded_exp);
+
+        // Step only frames 0, 1, 2 with distinct gradients, then set exact test exposures.
+        const auto rgb = Tensor::full({3, 8, 8}, 0.5f, Device::CUDA);
+        const auto grad_pos = Tensor::full({3, 8, 8}, 0.1f, Device::CUDA);
+        for (int f = 0; f < 3; ++f) {
+            ppisp.zero_grad();
+            (void)ppisp.backward(rgb, grad_pos, f % 2, f);
+            ppisp.optimizer_step(/*zero_grad_after=*/true);
+            ppisp.scheduler_step();
+        }
+        auto exp_vec = cpu_copy(ppisp.exposure_params());
+        exp_vec[0] = 0.50f;
+        exp_vec[1] = -0.25f;
+        exp_vec[2] = 0.125f;
+        ppisp.exposure_params().copy_from(Tensor::from_vector(exp_vec, {500}, Device::CUDA));
+
+        const auto color_before = cpu_copy(ppisp.color_params());
+        const auto vig_before = cpu_copy(ppisp.vignetting_params());
+        const auto crf_before = cpu_copy(ppisp.crf_params());
+
+        // At step_ == 3, completed == 4 == visited_center_period -> triggers exact centering of {0, 1, 2}.
+        ppisp.project_visited_exposure_if_due();
+        EXPECT_FALSE(ppisp.has_projection_error());
+
+        const auto after = cpu_copy(ppisp.exposure_params());
+        // Mean of {0.5, -0.25, 0.125} is 0.125 -> expected {0.375, -0.375, 0.0}.
+        EXPECT_NEAR(after[0], 0.375f, 1e-6f);
+        EXPECT_NEAR(after[1], -0.375f, 1e-6f);
+        EXPECT_NEAR(after[2], 0.0f, 1e-6f);
+        for (size_t i = 3; i < 500; ++i) {
+            EXPECT_EQ(after[i], seeded_exp[i]) << "untouched frame " << i << " shifted";
+        }
+        EXPECT_EQ(cpu_copy(ppisp.color_params()), color_before);
+        EXPECT_EQ(cpu_copy(ppisp.vignetting_params()), vig_before);
+        EXPECT_EQ(cpu_copy(ppisp.crf_params()), crf_before);
+
+        // Nonfinite eligible exposure sets projection error flag and leaves all exposures untouched.
+        auto bad_vec = after;
+        bad_vec[1] = std::numeric_limits<float>::quiet_NaN();
+        ppisp.exposure_params().copy_from(Tensor::from_vector(bad_vec, {500}, Device::CUDA));
+        ppisp.project_visited_exposure();
+        EXPECT_TRUE(ppisp.has_projection_error());
+        const auto after_bad = cpu_copy(ppisp.exposure_params());
+        EXPECT_EQ(after_bad[0], after[0]);
+        EXPECT_EQ(after_bad[2], after[2]);
+        EXPECT_EQ(after_bad[3], after[3]);
+    }
+
+    TEST_F(PPISPProjectionTest, VisitedExposureCenteringSerializesV4AndIsolatesBoostedLidarPolicy) {
+        PPISP::Config cfg;
+        cfg.visited_exposure_centering = true;
+        cfg.visited_center_period = 128u;
+        PPISP src(1000, cfg);
+        for (int i = 0; i < 500; ++i)
+            src.register_frame(i, 0);
+        src.finalize();
+
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        src.serialize(stream);
+        stream.seekg(0);
+        PPISP dst(1000);
+        dst.deserialize(stream);
+        EXPECT_TRUE(dst.visited_exposure_centering());
+        EXPECT_EQ(dst.visited_center_period(), 128u);
+        EXPECT_FALSE(dst.exact_sparse_steps_restored());
+
+        std::stringstream sparse_stream(std::ios::in | std::ios::out | std::ios::binary);
+        src.serialize_sparse_steps(sparse_stream);
+        sparse_stream.seekg(0);
+        dst.deserialize_sparse_steps(sparse_stream);
+        EXPECT_TRUE(dst.exact_sparse_steps_restored());
+
+        // Boosted sparse Adam (LiDAR policy: exposure_lr_scale > 1.0) bypasses visit-schedule centering.
+        PPISP::Config lidar_cfg;
+        lidar_cfg.sparse_frame_adam = true;
+        lidar_cfg.exposure_lr_scale = 20.0;
+        lidar_cfg.visited_exposure_centering = true;
+        lidar_cfg.visited_center_period = 1u;
+        PPISP lidar(1000, lidar_cfg);
+        for (int i = 0; i < 500; ++i)
+            lidar.register_frame(i, 0);
+        lidar.finalize();
+        const auto rgb = Tensor::full({3, 8, 8}, 0.5f, Device::CUDA);
+        const auto grad = Tensor::full({3, 8, 8}, 0.1f, Device::CUDA);
+        (void)lidar.backward(rgb, grad, 0, 0);
+        lidar.optimizer_step(/*zero_grad_after=*/true);
+        const auto before = cpu_copy(lidar.exposure_params());
+        lidar.project_visited_exposure_if_due();
+        EXPECT_EQ(cpu_copy(lidar.exposure_params()), before);
+    }
+
+    TEST_F(PPISPProjectionTest, ApertureGuardsTightenBoundWhenPerFrameMasksExceedProbeCap) {
+        using lfs::core::Camera;
+        using lfs::core::CameraModelType;
+        using lfs::core::param::MaskMode;
+        using lfs::training::CalibrationCorrection;
+        using lfs::training::FisheyeCalibrationMargin;
+        using lfs::training::compute_fisheye_aperture_bound_r2;
+        using lfs::training::fisheye_mask_aperture_policy;
+
+        const Tensor eye = Tensor::eye(3, Device::CPU);
+        const Tensor zero_t = Tensor::zeros({3}, Device::CPU);
+        const Tensor empty_dist = Tensor::empty({0}, Device::CPU, lfs::core::DataType::Float32);
+
+        // 70 unique valid PNG mask paths exceed the 64-file disk probe cap (mirroring per-frame Osmo masks).
+        const auto temp_dir =
+            std::filesystem::temp_directory_path() / "lfs_ppisp_aperture_guard_test";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir, ec);
+        ASSERT_FALSE(ec);
+        struct TempDirCleanup {
+            std::filesystem::path dir;
+            ~TempDirCleanup() {
+                std::error_code rm_ec;
+                std::filesystem::remove_all(dir, rm_ec);
+            }
+        } cleanup{temp_dir};
+
+        // Write a valid 512x512 grayscale PNG with a centered r=0.48 circular aperture matching the camera
+        // dimensions so subsets <= 64 files decode cleanly and tighten to 0.25, proving the 70-file fallback
+        // is genuinely caused by the probe cap rather than image-decode failure.
+        std::vector<unsigned char> tight_mask(512 * 512, 0u);
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const float dx = static_cast<float>(x) + 0.5f - 256.0f;
+                const float dy = static_cast<float>(y) + 0.5f - 256.0f;
+                if (dx * dx + dy * dy <= (0.48f * 512.0f) * (0.48f * 512.0f))
+                    tight_mask[static_cast<size_t>(y) * 512u + static_cast<size_t>(x)] = 255u;
+            }
+        }
+        const auto first_mask_path = temp_dir / "mask_0.png";
+        ASSERT_TRUE(lfs::core::save_img_data(first_mask_path, {tight_mask.data(), 512, 512, 1}));
+
+        std::vector<std::unique_ptr<Camera>> owned_cams;
+        std::vector<const Camera*> cams;
+        owned_cams.reserve(70);
+        cams.reserve(70);
+        for (int i = 0; i < 70; ++i) {
+            const auto mask_path = temp_dir / ("mask_" + std::to_string(i) + ".png");
+            if (i > 0) {
+                std::filesystem::copy_file(first_mask_path, mask_path,
+                                           std::filesystem::copy_options::overwrite_existing, ec);
+                ASSERT_FALSE(ec);
+            }
+            auto cam = std::make_unique<Camera>(
+                eye, zero_t, 150.0f, 150.0f, 256.0f, 256.0f, empty_dist, empty_dist,
+                CameraModelType::FISHEYE,
+                "frame_" + std::to_string(i) + ".jpg",
+                std::filesystem::path{},
+                mask_path,
+                512, 512, i, /*camera_id=*/1);
+            cam->set_has_image(false);
+            ASSERT_TRUE(cam->has_mask());
+            cams.push_back(cam.get());
+            owned_cams.push_back(std::move(cam));
+        }
+
+        const auto policy = fisheye_mask_aperture_policy(MaskMode::Ignore, /*invert_masks=*/false, 0.5f);
+        // A 10-camera subset decodes the real PNGs and tightens to 0.25 without guards.
+        const std::vector<const Camera*> small_subset(cams.begin(), cams.begin() + 10);
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(small_subset, policy, /*resize_factor=*/1, /*max_width=*/0),
+                    0.25f, 1e-5f);
+
+        // Without aperture guards, exceeding 64 unique mask files falls back to rectangular 0.50.
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0),
+                    0.50f, 1e-5f);
+
+        // Centered guard (r=0.48) without calibration warp tightens to the inscribed-circle 0.25 floor.
+        const std::unordered_map<int, std::array<float, 3>> centered_guard{{1, {0.5f, 0.5f, 0.48f}}};
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0,
+                                                      &centered_guard),
+                    0.25f, 1e-5f);
+
+        // Off-center guard uses triangle inequality + 0.5px margin and stays conservatively >= max pixel r^2.
+        const std::unordered_map<int, std::array<float, 3>> shifted_guard{{1, {0.55f, 0.52f, 0.48f}}};
+        const float expected_r = std::hypot(0.05f, 0.02f) + 0.48f + 0.5f / 512.0f;
+        const float shifted_r2 = compute_fisheye_aperture_bound_r2(
+            cams, policy, /*resize_factor=*/1, /*max_width=*/0, &shifted_guard);
+        EXPECT_NEAR(shifted_r2, expected_r * expected_r, 1e-5f);
+        EXPECT_LT(shifted_r2, 0.35f);
+
+        // Per-frame calibration warp expands the effective support so a destination pixel at (441, 441)
+        // (r^2 = 0.262529) sampling an active mask pixel inside r_norm = 0.48 remains protected above 0.50.
+        const FisheyeCalibrationMargin per_frame_margin{
+            .solver_reach_frac = CalibrationCorrection::kPerFrameReach,
+            .loaded_max_mrad = 0.0f};
+        const float expected_warped_r =
+            (0.48f + 0.5f / 512.0f) + (CalibrationCorrection::kPerFrameReach * 512.0f + 1.5f) / 512.0f;
+        const float warped_r2 = compute_fisheye_aperture_bound_r2(
+            cams, policy, /*resize_factor=*/1, /*max_width=*/0, &centered_guard, per_frame_margin);
+        EXPECT_NEAR(warped_r2, expected_warped_r * expected_warped_r, 1e-5f);
+        constexpr float kWarpedDestPixelR2 =
+            ((441.5f - 256.0f) / 512.0f) * ((441.5f - 256.0f) / 512.0f) * 2.0f;
+        EXPECT_GT(warped_r2, kWarpedDestPixelR2);
+        EXPECT_LT(warped_r2, 0.35f);
+        // Verify projection with warped_r2 keeps falloff >= 0.50 at destination pixel (441, 441).
+        {
+            std::vector<float> vig = {
+                0.0f, 0.0f, -2.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, -2.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, -2.0f, 0.0f, 0.0f};
+            auto vig_gpu = Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA);
+            auto zeros = [&] { return Tensor::zeros({vig.size()}, Device::CUDA); };
+            auto exp_avg = zeros(), exp_avg_sq = zeros(), grad = zeros();
+            lfs::training::kernels::launch_ppisp_vignetting_step(
+                vig_gpu.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(), grad.ptr<float>(), 1, 2e-3f,
+                0.9f, 0.999f, 10.0f, 31.6f, 1e-15f, warped_r2, 0.50f, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto proj = cpu_copy(vig_gpu);
+            const float falloff_at_dest = 1.0f + proj[2] * kWarpedDestPixelR2;
+            EXPECT_GE(falloff_at_dest, 0.50f);
+        }
+
+        // Shared per-lens calibration (kSharedReach = 0.0030) stays tight at 0.25 on centered 512x512,
+        // and expands tightly on an off-center guard.
+        const FisheyeCalibrationMargin shared_margin{
+            .solver_reach_frac = CalibrationCorrection::kSharedReach,
+            .loaded_max_mrad = 0.0f};
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0,
+                                                      &centered_guard, shared_margin),
+                    0.25f, 1e-5f);
+        const float expected_shared_shifted_r =
+            expected_r + (CalibrationCorrection::kSharedReach * 512.0f + 1.5f) / 512.0f;
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0,
+                                                      &shifted_guard, shared_margin),
+                    expected_shared_shifted_r * expected_shared_shifted_r, 1e-5f);
+
+        // Loaded checkpoint field norm in mrad uses fx * 0.001f (100 mrad * 0.001 * 150 = 15 px, not 15000 px).
+        const FisheyeCalibrationMargin loaded_margin{
+            .solver_reach_frac = CalibrationCorrection::kSharedReach,
+            .loaded_max_mrad = 100.0f};
+        const float expected_loaded_r = (0.48f + 0.5f / 512.0f) + (15.0f + 1.5f) / 512.0f;
+        const float loaded_r2 = compute_fisheye_aperture_bound_r2(
+            cams, policy, /*resize_factor=*/1, /*max_width=*/0, &centered_guard, loaded_margin);
+        EXPECT_NEAR(loaded_r2, expected_loaded_r * expected_loaded_r, 1e-5f);
+        EXPECT_LT(loaded_r2, 0.30f);
+
+        // Non-finite or negative calibration margin falls back conservatively to rectangular 0.50.
+        const FisheyeCalibrationMargin nonfinite_margin{
+            .solver_reach_frac = CalibrationCorrection::kSharedReach,
+            .loaded_max_mrad = std::numeric_limits<float>::infinity()};
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0,
+                                                      &centered_guard, nonfinite_margin),
+                    0.50f, 1e-5f);
+
+        // Per-slot anisotropic loaded field displacement preserves exact pre-save bounds on
+        // multi-lens and unequal-focal datasets AND expands accurately when loaded > solver reach:
+        // - Lens A (fx=125, fy=250, slot 0 = (200, 0) mrad -> exact 25.0 px <= 25.6 px, NOT 50 px)
+        // - Lens B (fx=250, fy=250, slot 1 = (0, 0) mrad -> 0 px)
+        // - Lens A loaded-dominant (slot 0 = (400, 0) mrad -> exact 50.0 px > 25.6 px, NOT 100 px)
+        {
+            Camera lens_a(
+                eye, zero_t, 125.0f, 250.0f, 256.0f, 256.0f, empty_dist, empty_dist,
+                CameraModelType::FISHEYE, "lens_a.jpg", std::filesystem::path{}, first_mask_path,
+                512, 512, /*uid=*/0, /*camera_id=*/1);
+            Camera lens_b(
+                eye, zero_t, 250.0f, 250.0f, 256.0f, 256.0f, empty_dist, empty_dist,
+                CameraModelType::FISHEYE, "lens_b.jpg", std::filesystem::path{}, first_mask_path,
+                512, 512, /*uid=*/1, /*camera_id=*/2);
+            lens_a.set_has_image(false);
+            lens_b.set_has_image(false);
+            const std::vector<const Camera*> two_lenses{&lens_a, &lens_b};
+            const std::unordered_map<int, std::array<float, 3>> two_guards{
+                {1, {0.5f, 0.5f, 0.48f}}, {2, {0.5f, 0.5f, 0.48f}}};
+            const auto make_slot_field = [](const float dx0, const float dy0, const float dx1, const float dy1) {
+                Tensor f = Tensor::zeros({2, CalibrationCorrection::grid, CalibrationCorrection::grid, 2}, Device::CPU);
+                float* p = f.ptr<float>();
+                p[0] = dx0;
+                p[1] = dy0;
+                const size_t stride = static_cast<size_t>(CalibrationCorrection::grid * CalibrationCorrection::grid * 2);
+                p[stride + 0] = dx1;
+                p[stride + 1] = dy1;
+                return f;
+            };
+
+            CalibrationCorrection cc(2);
+            cc.set_loaded_field_cpu(make_slot_field(200.0f, 0.0f, 0.0f, 0.0f));
+            EXPECT_NEAR(cc.loaded_max_displacement_px_for_photo(0, 125.0f, 250.0f), 25.0f, 1e-5f);
+            EXPECT_NEAR(cc.loaded_max_displacement_px_for_photo(1, 250.0f, 250.0f), 0.0f, 1e-5f);
+            const FisheyeCalibrationMargin per_slot_margin{
+                .solver_reach_frac = CalibrationCorrection::kPerFrameReach,
+                .loaded_max_mrad = 0.0f,
+                .tap_allowance_px = 1.5f,
+                .per_camera_loaded_px = [&cc](const Camera& c, const int w, const int h) {
+                    const float fx_w = c.focal_x() * (static_cast<float>(w) / static_cast<float>(c.camera_width()));
+                    const float fy_h = c.focal_y() * (static_cast<float>(h) / static_cast<float>(c.camera_height()));
+                    return cc.loaded_max_displacement_px_for_photo(c.photograph_uid(), fx_w, fy_h);
+                }};
+            const float restored_r2 = compute_fisheye_aperture_bound_r2(
+                two_lenses, policy, /*resize_factor=*/1, /*max_width=*/0, &two_guards, per_slot_margin);
+            const float fresh_r2 = compute_fisheye_aperture_bound_r2(
+                two_lenses, policy, /*resize_factor=*/1, /*max_width=*/0, &two_guards, per_frame_margin);
+            EXPECT_FLOAT_EQ(restored_r2, fresh_r2);
+            EXPECT_LT(restored_r2, 0.29f);
+
+            // Loaded-dominant anisotropic field (400 mrad along fx=125 -> 50 px > 25.6 px solver reach,
+            // strictly < 100 px that max(fx, fy) would overestimate) must expand above fresh_r2.
+            cc.set_loaded_field_cpu(make_slot_field(400.0f, 0.0f, 0.0f, 0.0f));
+            EXPECT_NEAR(cc.loaded_max_displacement_px_for_photo(0, 125.0f, 250.0f), 50.0f, 1e-5f);
+            const float loaded_dom_r2 = compute_fisheye_aperture_bound_r2(
+                two_lenses, policy, /*resize_factor=*/1, /*max_width=*/0, &two_guards, per_slot_margin);
+            const float expected_50px_r = (0.48f + 0.5f / 512.0f) + (50.0f + 1.5f) / 512.0f;
+            EXPECT_NEAR(loaded_dom_r2, expected_50px_r * expected_50px_r, 1e-5f);
+            EXPECT_GT(loaded_dom_r2, fresh_r2);
+            EXPECT_LT(loaded_dom_r2, 0.35f);
+        }
+
+        // Aligned validation cameras use per-frame reach + kAlignedEvalPyramidAllowancePx (40.0 px)
+        // when camera masks exclusively cover evaluation, and fall back to full rectangular 0.50 when
+        // evaluation scores outside the camera mask (unmasked/inverted/override eval_mask).
+        {
+            const FisheyeCalibrationMargin val_aligned_margin{
+                .solver_reach_frac = CalibrationCorrection::kPerFrameReach,
+                .loaded_max_mrad = 0.0f,
+                .tap_allowance_px = FisheyeCalibrationMargin::kAlignedEvalPyramidAllowancePx};
+            const float val_r2 = compute_fisheye_aperture_bound_r2(
+                small_subset, policy, /*resize_factor=*/1, /*max_width=*/0, /*aperture_guards=*/nullptr,
+                val_aligned_margin);
+            constexpr float kPyramidStencilR =
+                0.48f + (CalibrationCorrection::kPerFrameReach * 512.0f + 38.89f) / 512.0f;
+            EXPECT_GT(val_r2, kPyramidStencilR * kPyramidStencilR);
+            EXPECT_LT(val_r2, 0.38f);
+
+            // Real 1648x1648 mask (radius 750 px, aperture_guards = nullptr matching production val path):
+            // worst-case eighth-resolution stencil + bicubic + pool tap reaches 750 + 82.4 + 38.89 = 871.29 px,
+            // which FAILS with the old 28 px allowance and PASSES with kAlignedEvalPyramidAllowancePx (40 px).
+            constexpr int kBigDim = 1648;
+            constexpr float kBigMaskR = 750.0f;
+            std::vector<unsigned char> big_mask(static_cast<size_t>(kBigDim) * kBigDim, 0u);
+            for (int y = 0; y < kBigDim; ++y) {
+                for (int x = 0; x < kBigDim; ++x) {
+                    const float dx = static_cast<float>(x) + 0.5f - 824.0f;
+                    const float dy = static_cast<float>(y) + 0.5f - 824.0f;
+                    if (dx * dx + dy * dy <= kBigMaskR * kBigMaskR)
+                        big_mask[static_cast<size_t>(y) * kBigDim + static_cast<size_t>(x)] = 255u;
+                }
+            }
+            const auto big_mask_path = temp_dir / "big_val_mask_1648.png";
+            ASSERT_TRUE(lfs::core::save_img_data(big_mask_path, {big_mask.data(), kBigDim, kBigDim, 1}));
+            Camera big_val_cam(
+                eye, zero_t, 500.0f, 500.0f, 824.0f, 824.0f, empty_dist, empty_dist,
+                CameraModelType::FISHEYE, "big_val.jpg", std::filesystem::path{}, big_mask_path,
+                kBigDim, kBigDim, /*uid=*/77, /*camera_id=*/7);
+            big_val_cam.set_has_image(false);
+            const std::vector<const Camera*> big_val_list{&big_val_cam};
+            constexpr float kOuterTapR =
+                kBigMaskR + CalibrationCorrection::kPerFrameReach * static_cast<float>(kBigDim) + 38.89f;
+            constexpr float kOuterTapR2 = (kOuterTapR / static_cast<float>(kBigDim)) *
+                                          (kOuterTapR / static_cast<float>(kBigDim));
+            const FisheyeCalibrationMargin old_28px_margin{
+                .solver_reach_frac = CalibrationCorrection::kPerFrameReach,
+                .loaded_max_mrad = 0.0f,
+                .tap_allowance_px = 28.0f};
+            const float big_val_r2_old = compute_fisheye_aperture_bound_r2(
+                big_val_list, policy, /*resize_factor=*/1, /*max_width=*/0, /*aperture_guards=*/nullptr,
+                old_28px_margin);
+            const float big_val_r2_new = compute_fisheye_aperture_bound_r2(
+                big_val_list, policy, /*resize_factor=*/1, /*max_width=*/0, /*aperture_guards=*/nullptr,
+                val_aligned_margin);
+            EXPECT_LT(big_val_r2_old, kOuterTapR2);
+            EXPECT_GT(big_val_r2_new, kOuterTapR2);
+
+            const float unmasked_val_r2 = compute_fisheye_aperture_bound_r2(
+                small_subset, lfs::training::FisheyeMaskAperturePolicy{}, /*resize_factor=*/1, /*max_width=*/0,
+                /*aperture_guards=*/nullptr, val_aligned_margin);
+            EXPECT_NEAR(unmasked_val_r2, 0.50f, 1e-5f);
+        }
+
+        // Unmasked camera must ignore aperture guards and retain full rectangular protection.
+        Camera unmasked_cam(
+            eye, zero_t, 150.0f, 150.0f, 256.0f, 256.0f, empty_dist, empty_dist,
+            CameraModelType::FISHEYE, "unmasked.jpg", std::filesystem::path{}, std::filesystem::path{},
+            512, 512, 999, /*camera_id=*/1);
+        const std::vector<const Camera*> unmasked_list{&unmasked_cam};
+        EXPECT_NEAR(compute_fisheye_aperture_bound_r2(unmasked_list, policy, /*resize_factor=*/1, /*max_width=*/0,
+                                                      &centered_guard, per_frame_margin),
+                    0.50f, 1e-5f);
+    }
+
+    // Catches widened aperture bounds leaving restored weights unprojected during controller distillation
+    // (where the PPISP optimizer never steps) or advancing Adam step counts / moments during projection.
+    TEST_F(PPISPProjectionTest, WidenedBoundProjectsRestoredWeightsImmediatelyForControllerForward) {
+        PPISP::Config cfg{};
+        cfg.train_crf = false;
+        PPISP saved(1000, cfg);
+        saved.register_frame(0, 1);
+        saved.finalize();
+
+        // Seed weights legal at r^2 = 0.25 (alpha0 = -2.0 -> falloff(0.25) = 0.50) but violating 0.50
+        // at destination pixel (441, 441) (r^2 = 0.262529 -> falloff = 0.47494).
+        const std::vector<float> old_vig = {
+            0.0f, 0.0f, -2.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, -2.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, -2.0f, 0.0f, 0.0f};
+        const_cast<Tensor&>(saved.vignetting_params())
+            .copy_from(Tensor::from_vector(old_vig, saved.vignetting_params().shape(), Device::CUDA));
+
+        std::stringstream ckpt;
+        saved.serialize(ckpt);
+
+        PPISP resumed(1000, cfg);
+        resumed.register_frame(0, 1);
+        resumed.finalize();
+        resumed.deserialize(ckpt);
+        const int64_t step_before = resumed.get_step();
+
+        const auto white = Tensor::full({3, 512, 512}, 1.0f, Device::CUDA);
+        const auto ctrl_identity = Tensor::zeros({1, 9}, Device::CUDA);
+        const size_t dest_idx = static_cast<size_t>(441) * 512u + 441u;
+
+        // Before projection, controller forward at (441, 441) violates the 0.50 falloff floor.
+        const auto unprojected = resumed.apply_with_controller_params(white, ctrl_identity, /*camera_idx=*/0);
+        const auto unproj_px = cpu_copy(unprojected);
+        EXPECT_LT(unproj_px[dest_idx], 0.48f);
+
+        // Widening the bound and projecting immediately enforces falloff >= 0.50 before any optimizer step.
+        constexpr float kWarpedBoundR2 = 0.285056f;
+        resumed.set_vignetting_bounds(kWarpedBoundR2, 0.50f, /*radius_weighted_reg=*/true,
+                                      /*include_center_offset=*/true);
+        resumed.project_vignetting_bounds();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_EQ(resumed.get_step(), step_before);
+        const auto projected_vig = cpu_copy(resumed.vignetting_params());
+        for (int ch = 0; ch < 3; ++ch) {
+            EXPECT_NEAR(1.0f + projected_vig[ch * 5 + 2] * kWarpedBoundR2, 0.50f, 1e-6f);
+        }
+
+        const auto projected = resumed.apply_with_controller_params(white, ctrl_identity, /*camera_idx=*/0);
+        const auto proj_px = cpu_copy(projected);
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_GE(proj_px[static_cast<size_t>(c) * 512u * 512u + dest_idx], 0.50f);
+        }
+
+        // Re-projecting already-legal weights is a bit-exact no-op.
+        resumed.project_vignetting_bounds();
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(cpu_copy(resumed.vignetting_params()), projected_vig);
     }
 
 } // namespace

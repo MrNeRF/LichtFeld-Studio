@@ -1620,3 +1620,247 @@ TEST(CameraPoseOffsetsTest, EvaluationStrideKeepsNativeRigFramesCoupled) {
         EXPECT_EQ(offsets.coupled_rig_count(), 2u);
     }
 }
+
+TEST(CameraPoseOffsetsTest, SharedCheckpointRoundTripBakedUnbakedAndRejectsMismatch) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    constexpr float I9[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float R_21[9]{-1, 0, 0, 0, 1, 0, 0, 0, -1};
+    const float o_2[3]{0.002f, -0.001f, 0.015f};
+    const auto make_pair_poses = [&](const float dx) {
+        auto p1 = start_pose();
+        p1[3] += dx;
+        float c1[3];
+        for (int j = 0; j < 3; ++j)
+            c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+        Pose p2{};
+        float c2[3];
+        cp::compose_rigid_draw(p1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, p2.data(), c2);
+        return std::pair{p1, p2};
+    };
+    const auto make_cam = [](const Pose& pose, const std::string& name, const int uid) {
+        const auto base = make_camera(pose);
+        return std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                        CameraModelType::FISHEYE, name, name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+
+    const auto [p0_1, p0_2] = make_pair_poses(0.0f);
+    const auto [p1_1, p1_2] = make_pair_poses(0.3f);
+    const auto c0_1 = make_cam(p0_1, "rig_0001_lens1.jpg", 601);
+    const auto c0_2 = make_cam(p0_2, "rig_0001_lens2.jpg", 602);
+    const auto c1_1 = make_cam(p1_1, "rig_0002_lens1.jpg", 603);
+    const auto c1_2 = make_cam(p1_2, "rig_0002_lens2.jpg", 604);
+
+    CameraPoseOffsets offsets({{c0_1, {c0_1}}, {c0_2, {c0_2}}, {c1_1, {c1_1}}, {c1_2, {c1_2}}},
+                              true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    const Pose grad2{-0.6f, 0.5f, -0.3f, -0.4f, 0.3f, -0.7f, 0.4f, 0.6f, -0.2f, 0.3f, 0.5f, -0.2f};
+    for (int i = 0; i < 15; ++i) {
+        offsets.sync_camera_pose(*c0_2, nullptr);
+        upload_pose_gradient(offsets, grad2, {0.3f, -0.2f, 1.5f});
+        offsets.step(*c0_2, 1e-4f, 1e-4f, nullptr, 5e-4f, 1e-3f, 0.0f);
+    }
+    offsets.commit();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto saved_pose_c0_2 = c0_2->world_view_transform().cpu().to_vector();
+    const auto saved_center_c0_2 = c0_2->cam_position().cpu().to_vector();
+    const auto exported = offsets.export_shared_checkpoint_state(/*poses_committed=*/true);
+    EXPECT_GT(exported.shared_step, 0.0f);
+
+    // 1) Simulate .licht reload: build new CameraPoseOffsets from ALREADY-COMMITTED cameras.
+    CameraPoseOffsets reloaded({{c0_1, {c0_1}}, {c0_2, {c0_2}}, {c1_1, {c1_1}}, {c1_2, {c1_2}}},
+                               true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(reloaded.restore_shared_checkpoint_state(exported, /*scene_poses_from_checkpoint=*/true));
+    const auto rho_after = reloaded.shared_rho();
+    const auto trans_after = reloaded.shared_trans();
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_NEAR(rho_after[i], exported.shared_rho[i], 1e-6f);
+        EXPECT_NEAR(trans_after[i], exported.shared_trans[i], 1e-6f);
+    }
+    // Committing immediately must NOT double-apply shared_rho / shared_trans.
+    reloaded.commit();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto pose_after_commit = c0_2->world_view_transform().cpu().to_vector();
+    const auto center_after_commit = c0_2->cam_position().cpu().to_vector();
+    for (int i = 0; i < 12; ++i)
+        EXPECT_NEAR(pose_after_commit[i], saved_pose_c0_2[i], 2e-5f);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_NEAR(center_after_commit[i], saved_center_c0_2[i], 2e-5f);
+
+    // Second save/reload cycle must preserve ref geometry AND Adam moments/counters.
+    const auto exported2 = reloaded.export_shared_checkpoint_state(/*poses_committed=*/true);
+    EXPECT_EQ(exported2.pair_fingerprint, exported.pair_fingerprint);
+    EXPECT_FLOAT_EQ(exported2.shared_step, exported.shared_step);
+    EXPECT_FLOAT_EQ(exported2.shared_trans_step, exported.shared_trans_step);
+    for (int i = 0; i < 9; ++i)
+        EXPECT_NEAR(exported2.ref_R_21[i], exported.ref_R_21[i], 1e-4f);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_NEAR(exported2.ref_o_2[i], exported.ref_o_2[i], 1e-5f);
+        EXPECT_FLOAT_EQ(exported2.shared_m[i], exported.shared_m[i]);
+        EXPECT_FLOAT_EQ(exported2.shared_v[i], exported.shared_v[i]);
+        EXPECT_FLOAT_EQ(exported2.shared_trans_m[i], exported.shared_trans_m[i]);
+        EXPECT_FLOAT_EQ(exported2.shared_trans_v[i], exported.shared_trans_v[i]);
+    }
+
+    // Reusing the same instance with default restore resets shared state cleanly.
+    auto default_reset = reloaded.prepare_default_shared_restore();
+    reloaded.adopt_shared_checkpoint_state(std::move(default_reset));
+    EXPECT_EQ(reloaded.shared_rho(), (std::array<float, 3>{0.0f, 0.0f, 0.0f}));
+    EXPECT_EQ(reloaded.shared_trans(), (std::array<float, 3>{0.0f, 0.0f, 0.0f}));
+
+    // 2) Simulate standalone .resume on UNCOMMITTED original cameras (even with tiny 0.1 deg / 2 mm delta
+    // that falls within geometry tolerances, explicit scene_poses_from_checkpoint=false must NOT un-bake!).
+    const auto u0_1 = make_cam(p0_1, "rig_0001_lens1.jpg", 611);
+    const auto u0_2 = make_cam(p0_2, "rig_0001_lens2.jpg", 612);
+    const auto u1_1 = make_cam(p1_1, "rig_0002_lens1.jpg", 613);
+    const auto u1_2 = make_cam(p1_2, "rig_0002_lens2.jpg", 614);
+    CameraPoseOffsets uncommitted({{u0_1, {u0_1}}, {u0_2, {u0_2}}, {u1_1, {u1_1}}, {u1_2, {u1_2}}},
+                                  true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    auto small_exported = exported;
+    small_exported.shared_rho = {0.0017f, 0.0f, 0.0f};   // ~0.1 deg (< 0.25 deg)
+    small_exported.shared_trans = {0.0f, 0.0f, 0.002f};  // 2 mm (< 5 mm)
+    ASSERT_TRUE(uncommitted.restore_shared_checkpoint_state(small_exported, /*scene_poses_from_checkpoint=*/false));
+    uncommitted.sync_camera_pose(*u0_2, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto orig_u0_2_c = std::array<float, 3>{
+        -(p0_2[0] * p0_2[3] + p0_2[4] * p0_2[7] + p0_2[8] * p0_2[11]),
+        -(p0_2[1] * p0_2[3] + p0_2[5] * p0_2[7] + p0_2[9] * p0_2[11]),
+        -(p0_2[2] * p0_2[3] + p0_2[6] * p0_2[7] + p0_2[10] * p0_2[11])};
+    const auto applied_u0_2_c = u0_2->cam_position().cpu().to_vector();
+    const double moved_mm = std::hypot(applied_u0_2_c[0] - orig_u0_2_c[0],
+                                       applied_u0_2_c[1] - orig_u0_2_c[1],
+                                       applied_u0_2_c[2] - orig_u0_2_c[2]) * 1000.0;
+    EXPECT_NEAR(moved_mm, 2.0, 0.05);
+
+    // Reusing the same instance with default restore MUST invalidate and recompose published camera poses
+    // back to zero shared displacement (not leave the stale 2 mm displacement on u0_2).
+    auto uncommitted_reset = uncommitted.prepare_default_shared_restore();
+    uncommitted.adopt_shared_checkpoint_state(std::move(uncommitted_reset));
+    uncommitted.sync_camera_pose(*u0_2, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto reset_u0_2_c = u0_2->cam_position().cpu().to_vector();
+    const double reset_err_mm = std::hypot(reset_u0_2_c[0] - orig_u0_2_c[0],
+                                           reset_u0_2_c[1] - orig_u0_2_c[1],
+                                           reset_u0_2_c[2] - orig_u0_2_c[2]) * 1000.0;
+    EXPECT_NEAR(reset_err_mm, 0.0, 0.02);
+
+    // Zero-correction standalone restore (with zeroed step counters so only shared_revision_ triggers
+    // recomposition) after a non-zero shared state must also recompose on commit().
+    ASSERT_TRUE(uncommitted.restore_shared_checkpoint_state(small_exported, /*scene_poses_from_checkpoint=*/false));
+    uncommitted.sync_camera_pose(*u0_2, nullptr);
+    auto zero_exported = small_exported;
+    zero_exported.shared_rho = {0.0f, 0.0f, 0.0f};
+    zero_exported.shared_trans = {0.0f, 0.0f, 0.0f};
+    zero_exported.shared_step = 0.0f;
+    zero_exported.shared_trans_step = 0.0f;
+    ASSERT_TRUE(uncommitted.restore_shared_checkpoint_state(zero_exported, /*scene_poses_from_checkpoint=*/false));
+    uncommitted.commit();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto zero_commit_c = u0_2->cam_position().cpu().to_vector();
+    const double zero_commit_mm = std::hypot(zero_commit_c[0] - orig_u0_2_c[0],
+                                             zero_commit_c[1] - orig_u0_2_c[1],
+                                             zero_commit_c[2] - orig_u0_2_c[2]) * 1000.0;
+    EXPECT_NEAR(zero_commit_mm, 0.0, 0.02);
+
+    // 3) Reject changed split (different pair count), same-count different fingerprint, AND mismatched geometry.
+    CameraPoseOffsets changed_split({{u0_1, {u0_1}}, {u0_2, {u0_2}}},
+                                    true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    EXPECT_FALSE(changed_split.restore_shared_checkpoint_state(exported, /*scene_poses_from_checkpoint=*/true));
+    const auto f0_1 = make_cam(p0_1, "rig_9001_lens1.jpg", 621);
+    const auto f0_2 = make_cam(p0_2, "rig_9001_lens2.jpg", 622);
+    const auto f1_1 = make_cam(p1_1, "rig_9002_lens1.jpg", 623);
+    const auto f1_2 = make_cam(p1_2, "rig_9002_lens2.jpg", 624);
+    CameraPoseOffsets same_count_diff_fp({{f0_1, {f0_1}}, {f0_2, {f0_2}}, {f1_1, {f1_1}}, {f1_2, {f1_2}}},
+                                         true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    EXPECT_FALSE(same_count_diff_fp.restore_shared_checkpoint_state(exported, /*scene_poses_from_checkpoint=*/true));
+    auto bad = exported;
+    bad.ref_o_2[2] += 0.15f;
+    EXPECT_FALSE(uncommitted.restore_shared_checkpoint_state(bad, /*scene_poses_from_checkpoint=*/false));
+}
+
+TEST(CameraPoseOffsetsTest, MixedRigFreezesOnlyRigidSharedRowsAfter75Percent) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    constexpr float I9[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float R_21[9]{-1, 0, 0, 0, 1, 0, 0, 0, -1};
+    const float o_2[3]{0.0f, 0.0f, 0.015f};
+    const auto p1 = start_pose();
+    float c1[3];
+    for (int j = 0; j < 3; ++j)
+        c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+    Pose p2{};
+    float c2[3];
+    cp::compose_rigid_draw(p1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, p2.data(), c2);
+    const auto make_cam = [](const Pose& pose, const std::string& name, const int uid) {
+        const auto base = make_camera(pose);
+        return std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                        CameraModelType::FISHEYE, name, name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+    const auto r1 = make_cam(p1, "rig_0001_lens1.jpg", 701);
+    const auto r2 = make_cam(p2, "rig_0001_lens2.jpg", 702);
+    const auto solo = make_cam(p1, "solo_frame.jpg", 703);
+
+    auto fit = CameraPoseRefinement::create(
+        {{r1, {r1}}, {r2, {r2}}, {solo, {solo}}}, 1000, /*couple_rigs=*/true, RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(fit);
+
+    const Pose grad{0.5f, -0.3f, 0.2f, 0.4f, -0.2f, 0.5f, 0.1f, -0.3f, 0.3f, 0.2f, -0.4f, 0.5f};
+    const std::array<float, 3> gc{0.2f, -0.1f, 0.3f};
+    FastGSFusedExtraGradients extra{};
+    // After 75% (iter 800 / 1000), gradients stay bound for unpaired solo camera,
+    // coupled rig stays frozen, and solo camera keeps moving.
+    (*fit)->bind_gradients(extra, 800);
+    ASSERT_NE(extra.grad_w2c, nullptr);
+    ASSERT_EQ(cudaMemcpy(extra.grad_w2c, grad.data(), sizeof(grad), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(extra.grad_cam_position, gc.data(), sizeof(gc), cudaMemcpyHostToDevice), cudaSuccess);
+    const auto r1_before = r1->world_view_transform().cpu().to_vector();
+    const auto solo_before = solo->world_view_transform().cpu().to_vector();
+    (*fit)->step(*r1, 800, nullptr);
+    (*fit)->step(*solo, 800, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(r1->world_view_transform().cpu().to_vector(), r1_before);
+    EXPECT_NE(solo->world_view_transform().cpu().to_vector(), solo_before);
+}
+
+TEST(CameraPoseOffsetsTest, AdamOverflowGuardSurvivesExtremeGradientSpike) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    constexpr float I9[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float R_21[9]{-1, 0, 0, 0, 1, 0, 0, 0, -1};
+    const float o_2[3]{0.0f, 0.0f, 0.015f};
+    const auto p1 = start_pose();
+    float c1[3];
+    for (int j = 0; j < 3; ++j)
+        c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+    Pose p2{};
+    float c2[3];
+    cp::compose_rigid_draw(p1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, p2.data(), c2);
+    const auto make_cam = [](const Pose& pose, const std::string& name, const int uid) {
+        const auto base = make_camera(pose);
+        return std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                        CameraModelType::FISHEYE, name, name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+    const auto r1 = make_cam(p1, "rig_0001_lens1.jpg", 801);
+    const auto r2 = make_cam(p2, "rig_0001_lens2.jpg", 802);
+    CameraPoseOffsets offsets({{r1, {r1}}, {r2, {r2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+
+    // Extreme finite spike (|g| = 1e25 -> g*g would overflow FP32 to +Inf without guard).
+    Pose spike{};
+    spike.fill(1.0e25f);
+    upload_pose_gradient(offsets, spike, {1.0e25f, -1.0e25f, 1.0e25f});
+    offsets.step(*r2, 1e-4f, 1e-4f, nullptr, 5e-4f, 1e-3f, 0.0f);
+
+    // Subsequent normal gradient must still produce finite non-zero updates (no +Inf Adam stall).
+    const Pose normal{-0.5f, 0.4f, -0.2f, -0.3f, 0.2f, -0.6f, 0.3f, 0.5f, -0.1f, 0.2f, 0.4f, -0.2f};
+    upload_pose_gradient(offsets, normal, {0.2f, -0.3f, 1.2f});
+    offsets.step(*r2, 1e-4f, 1e-4f, nullptr, 5e-4f, 1e-3f, 0.0f);
+    const auto state = offsets.download();
+    EXPECT_GT(state.shared_step, 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(std::isfinite(state.shared_rho[i]));
+        EXPECT_TRUE(std::isfinite(state.shared_trans[i]));
+    }
+    EXPECT_GT(std::hypot(state.shared_trans[0], state.shared_trans[1], state.shared_trans[2]), 0.0f);
+}

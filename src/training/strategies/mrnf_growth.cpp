@@ -155,6 +155,17 @@ namespace lfs::training {
         return _views->size() > threshold;
     }
 
+    bool MRNF::detail_growth_active() const noexcept {
+        return _params &&
+               _schedule.detail_growth &&
+               persistent_growth() &&
+               !surfel_mode() &&
+               !_params->use_lidar_priors &&
+               !_temporal_motion &&
+               !temporal_run_ &&
+               !_topology_frozen;
+    }
+
     lfs::core::Tensor MRNF::growth_visibility() const {
         return _opportunity_error.is_valid() ? _exchange_importance_sum : visibility_accumulator();
     }
@@ -183,6 +194,19 @@ namespace lfs::training {
         const bool full = _schedule.paced_growth && _coarse_resolution_cap >= 1.0f;
         const size_t start = full ? full_res_start_iter_ : 1;
         const size_t entry = full ? full_res_entry_active_ : _initial_active;
+        if (full && detail_growth_active()) {
+            const auto plan = lfs::core::param::make_detail_capacity_plan(
+                static_cast<int64_t>(start),
+                static_cast<int64_t>(entry),
+                static_cast<int64_t>(cap),
+                static_cast<int64_t>(_views->size()),
+                static_cast<int64_t>(_params->iterations),
+                static_cast<int64_t>(every),
+                static_cast<int64_t>(_params->start_refine),
+                static_cast<int64_t>(_params->grow_until_iter),
+                static_cast<int64_t>(_params->stop_refine));
+            return apply_coarse_cap(static_cast<int>(lfs::core::param::detail_capacity(plan, iter)));
+        }
         const size_t horizon = std::min((full ? 3 : 1) * _views->size(), last > start ? last - start : 0);
         const size_t draws = iter > static_cast<int>(start) ? iter - start : 0;
         if (draws >= horizon || entry >= static_cast<size_t>(cap))

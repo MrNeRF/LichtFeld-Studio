@@ -16815,6 +16815,8 @@ namespace lfs::slam::engine {
                                 if (wit == kf_omega_imu.end())
                                     continue;
                                 const Eigen::Vector3d w_rig = vi_state.R_rig_imu * wit->second;
+                                std::vector<uint8_t> changed_sensors(camera_.sensorCount(), 0);
+                                bool any_changed = false;
                                 for (auto& obs : kf->observations) {
                                     const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
                                     const double h = double(std::max(1, camera_.height(s)));
@@ -16826,8 +16828,26 @@ namespace lfs::slam::engine {
                                     Eigen::Vector2d uv_gs;
                                     if (camera_.projectSensor(s, b_gs, uv_gs, true)) {
                                         obs.pixel = uv_gs;
+                                        obs.bearing_sensor = b_gs;
                                         obs.rig_dir = (R_sr.transpose() * b_gs).normalized();
+                                        if (s < changed_sensors.size())
+                                            changed_sensors[s] = 1;
+                                        any_changed = true;
                                         ++deskewed_obs;
+                                    }
+                                }
+                                if (any_changed) {
+                                    if (camera_.isRig()) {
+                                        for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+                                            if (changed_sensors[s]) {
+                                                kf->gridForSensor(s).build(
+                                                    kf->observations, s, camera_.width(s), camera_.height(s));
+                                            }
+                                        }
+                                    } else {
+                                        const unsigned s = camera_.effectiveSensor(0, kf->mono_camera_index);
+                                        kf->gridForSensor(0).build(
+                                            kf->observations, kf->mono_camera_index, camera_.width(s), camera_.height(s));
                                     }
                                 }
                             }

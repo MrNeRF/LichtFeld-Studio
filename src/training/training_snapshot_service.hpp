@@ -37,6 +37,7 @@ namespace lfs::training {
     class AdamOptimizer;
     class CalibrationCorrection;
     class BackgroundSH;
+    struct CameraPoseSharedCheckpointState;
 
     struct TrainingSnapshotServiceConfig {
         std::size_t ring_slots = 4;
@@ -183,6 +184,7 @@ namespace lfs::training {
         const AdamOptimizer* popspa_optimizer = nullptr;
         const CalibrationCorrection* calibration_correction = nullptr;
         const BackgroundSH* skybox = nullptr;
+        const CameraPoseSharedCheckpointState* pose_shared_state = nullptr;
         std::optional<core::TemporalSplatTimeRange> capture_range;
         std::span<const cudaStream_t> mutating_streams;
         // Runs inside the measured safe-point clock after all mutation streams

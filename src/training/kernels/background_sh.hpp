@@ -1015,6 +1015,10 @@ namespace lfs::training::kernels {
         bool segment_and_ignore = false;
         bool has_kept_solid = false;
         float kept_solid[3]{};
+        bool has_skip_outside_circle = false;
+        float skip_cx_px = 0.0f;
+        float skip_cy_px = 0.0f;
+        float skip_r2_px = 0.0f;
     };
 
     // Non-owning contiguous RGB view. Byte samples use the same rounding as the float conversion.

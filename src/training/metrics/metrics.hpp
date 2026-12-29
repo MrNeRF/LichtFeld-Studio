@@ -432,6 +432,7 @@ namespace lfs::training {
         std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
         std::array<std::string, 2> image_labels{"Ground Truth", "Render"}; // Captions in saved images, left first
         bool report_scores = true;                                         // False: only the caller sees the scores, not the report or the GUI
+        bool save_images = true;                                           // False: skip saving comparison PNGs for diagnostic passes
         std::optional<SplatOpacityStats> splat_opacity;                    // Of the rendered model, for the report
     };
 
@@ -570,6 +571,7 @@ namespace lfs::training {
 
         // Check if evaluation is enabled
         bool is_enabled() const { return _params.optimization.enable_eval; }
+        [[nodiscard]] const lfs::core::param::TrainingParameters& params() const noexcept { return _params; }
 
         // Configured eval steps plus the final iteration
         bool should_evaluate(int iteration, int final_iteration) const;
@@ -583,7 +585,9 @@ namespace lfs::training {
                              std::shared_ptr<CameraDataset> val_dataset,
                              lfs::core::Tensor& background,
                              lfs::io::PipelinedImageLoader* image_loader = nullptr,
-                             std::function<bool()> on_view_boundary = {});
+                             std::function<bool()> on_view_boundary = {},
+                             bool report_scores = true,
+                             bool save_images = true);
 
         // Where a green infill's mesh sits relative to the training model.
         void set_training_origin(const std::array<float, 3>& origin) { _training_origin = origin; }

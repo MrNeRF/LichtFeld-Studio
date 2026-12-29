@@ -2420,7 +2420,8 @@ namespace lfs::training {
                 -> lfs::Result<void> {
                 restored = trainer->load_checkpoint(
                     source, bytes, source_name,
-                    preloaded_model_ptr);
+                    preloaded_model_ptr,
+                    /*scene_poses_from_checkpoint=*/true);
                 return {};
             });
         if (!visited) {

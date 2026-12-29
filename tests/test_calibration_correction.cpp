@@ -769,3 +769,73 @@ TEST(CalibrationCorrectionTest, ValidityAndAccumulateStencilIgnoreOffEdgeRenderS
     const auto field_b = run_once(render_b);
     EXPECT_EQ(std::memcmp(field_a.data(), field_b.data(), field_a.size() * sizeof(float)), 0);
 }
+
+TEST(CalibrationCorrectionTest, SharedPerLensPoolsMiniBatchAndRemovesMeanShift) {
+    EXPECT_FLOAT_EQ(CalibrationCorrection::shared_update_scale(400, 1000), 1.f);
+    EXPECT_FLOAT_EQ(CalibrationCorrection::shared_update_scale(500, 1000), 0.5f);
+    EXPECT_GT(CalibrationCorrection::shared_update_scale(599, 1000), 0.f);
+    EXPECT_FLOAT_EQ(CalibrationCorrection::shared_update_scale(600, 1000), 0.f);
+    EXPECT_FLOAT_EQ(CalibrationCorrection::shared_update_scale(1000, 1000), 0.f);
+
+    constexpr int w = 256, h = 192;
+    auto photo = texture(w, h);
+    std::vector<float> planted(162, 0.f);
+    for (int y = 0; y < 9; ++y) {
+        for (int x = 0; x < 9; ++x) {
+            const float nx = (x - 4.f) / 4.f;
+            const float ny = (y - 4.f) / 4.f;
+            planted[2 * (y * 9 + x)] = 0.25f * nx * (nx * nx + ny * ny);
+            planted[2 * (y * 9 + x) + 1] = 0.25f * ny * (nx * nx + ny * ny);
+        }
+    }
+    CalibrationCorrection oracle(1);
+    set_field(oracle, planted);
+    const auto render = warp(oracle, 0, photo, photo, 1000.f, 1000.f);
+
+    // 4 photographs mapped to 2 physical lenses, batch_size = 4.
+    CalibrationCorrection fit(2, std::vector<int>{0, 1, 0, 1}, /*batch_size=*/4);
+    EXPECT_TRUE(fit.is_shared());
+    EXPECT_EQ(fit.slot_for(0), 0);
+    EXPECT_EQ(fit.slot_for(1), 1);
+    EXPECT_EQ(fit.slot_for(2), 0);
+    EXPECT_EQ(fit.slot_for(3), 1);
+
+    losses::PhotometricLoss loss;
+    for (int step = 0; step < 3; ++step) {
+        const int photo_uid = (step % 2 == 0) ? 0 : 2;
+        const auto target = warp(fit, photo_uid, photo, render, 1000.f, 1000.f);
+        auto res = loss.forward(render, target, {.lambda_dssim = 0.f});
+        ASSERT_TRUE(res);
+        fit.accumulate(render, res->second.grad_image, {}, static_cast<float>(3 * w * h));
+        fit.update(1.f);
+    }
+    // Before completing the 4-frame mini-batch, both lens slots remain at zero.
+    const auto before_batch = fit.field().to_vector();
+    EXPECT_TRUE(std::all_of(before_batch.begin(), before_batch.end(), [](float v) { return v == 0.f; }));
+
+    // Completing the 4-frame batch updates lens 0 while leaving lens 1 untouched and zero-mean.
+    for (int round = 0; round < 30; ++round) {
+        for (int k = 0; k < 4; ++k) {
+            const int photo_uid = (k % 2 == 0) ? 0 : 2;
+            const auto target = warp(fit, photo_uid, photo, render, 1000.f, 1000.f);
+            auto res = loss.forward(render, target, {.lambda_dssim = 0.f});
+            ASSERT_TRUE(res);
+            fit.accumulate(render, res->second.grad_image, {}, static_cast<float>(3 * w * h));
+            fit.update(1.f);
+        }
+    }
+    const auto after = fit.field().to_vector();
+    ASSERT_EQ(after.size(), 324u);
+    double mean_x = 0.0, mean_y = 0.0, err_sq = 0.0;
+    for (int i = 0; i < 81; ++i) {
+        mean_x += after[2 * i];
+        mean_y += after[2 * i + 1];
+        err_sq += std::pow(after[2 * i] - planted[2 * i], 2) +
+                  std::pow(after[2 * i + 1] - planted[2 * i + 1], 2);
+        EXPECT_EQ(after[162 + 2 * i], 0.f);
+        EXPECT_EQ(after[162 + 2 * i + 1], 0.f);
+    }
+    EXPECT_NEAR(mean_x / 81.0, 0.0, 1e-4);
+    EXPECT_NEAR(mean_y / 81.0, 0.0, 1e-4);
+    EXPECT_LT(std::sqrt(err_sq / 81.0), 0.15);
+}

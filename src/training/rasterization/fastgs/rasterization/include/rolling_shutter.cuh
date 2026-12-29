@@ -7,11 +7,25 @@
 #include "helper_math.h"
 #include "lfs/training/rolling_shutter_params.hpp"
 #include "native_projection.cuh"
+#include <type_traits>
 #ifdef __CUDACC__
 #include <glm/gtc/quaternion.hpp>
 #endif
 
 namespace fast_lfs::rasterization {
+
+    struct alignas(16) RollingConstants {
+        float4 q0;
+        float4 q1;
+        float4 t0;
+        float4 t1;
+        float4 omega;
+        float4 dt;
+    };
+    static_assert(sizeof(RollingConstants) == 96);
+    static_assert(alignof(RollingConstants) == 16);
+    static_assert(std::is_trivially_copyable_v<RollingConstants>);
+    static_assert(std::is_standard_layout_v<RollingConstants>);
 
     struct RollingFrame {
         RollingShutterParams params{};
@@ -45,13 +59,24 @@ namespace fast_lfs::rasterization {
 
         struct Motion {
             glm::quat start, end;
-            vec3 ts, te, omega;
+            vec3 ts, te, omega, dt;
+
+            __device__ Motion() = default;
+
+            __device__ explicit Motion(const RollingConstants& c)
+                : start(c.q0.w, c.q0.x, c.q0.y, c.q0.z),
+                  end(c.q1.w, c.q1.x, c.q1.y, c.q1.z),
+                  ts(c.t0.x, c.t0.y, c.t0.z),
+                  te(c.t1.x, c.t1.y, c.t1.z),
+                  omega(c.omega.x, c.omega.y, c.omega.z),
+                  dt(c.dt.x, c.dt.y, c.dt.z) {}
 
             __device__ explicit Motion(const RollingShutterParams& rs)
                 : start(glm::normalize(glm::quat_cast(rotation(rs.w2c_start)))),
                   end(glm::normalize(glm::quat_cast(rotation(rs.w2c_end)))),
                   ts(translation(rs.w2c_start)),
-                  te(translation(rs.w2c_end)) {
+                  te(translation(rs.w2c_end)),
+                  dt(te - ts) {
                 // Short arc log(R_e R_s^T), in camera axes. R' = [omega]x R.
                 auto q = end * glm::conjugate(start);
                 if (q.w < 0.f)
@@ -61,6 +86,24 @@ namespace fast_lfs::rasterization {
                 omega = (r > 1.e-7f ? 2.f * atan2f(r, q.w) / r : 2.f) * v;
             }
         };
+
+        __device__ inline Motion load_motion(const RollingShutterParams& rs) {
+            return rs.prepared ? Motion(*rs.prepared) : Motion(rs);
+        }
+
+        __global__ inline void prepare_rolling_constants_kernel(RollingShutterParams rs,
+                                                                RollingConstants* __restrict__ dst) {
+            if (threadIdx.x != 0)
+                return;
+            const Motion m(rs);
+            const auto pack3 = [](const vec3 v) { return make_float4(v.x, v.y, v.z, 0.f); };
+            dst->q0 = make_float4(m.start.x, m.start.y, m.start.z, m.start.w);
+            dst->q1 = make_float4(m.end.x, m.end.y, m.end.z, m.end.w);
+            dst->t0 = pack3(m.ts);
+            dst->t1 = pack3(m.te);
+            dst->omega = pack3(m.omega);
+            dst->dt = pack3(m.dt);
+        }
 
         struct Pose {
             mat3 R;
@@ -124,7 +167,7 @@ namespace fast_lfs::rasterization {
         __device__ inline Projection solve_rolling_shutter_projection(
             float3 mean, const RollingLens& lens, float fx, float fy, float cx, float cy, float u = 0.5f) {
             const auto& rs = lens.frame.params;
-            const Motion motion(rs);
+            const Motion motion = load_motion(rs);
             const Scan scan(rs);
             Projection s{};
             s.omega = motion.omega;
@@ -140,7 +183,7 @@ namespace fast_lfs::rasterization {
                 if (!p.valid)
                     return s;
                 const vec3 j0(p.j[0], p.j[1], p.j[2]), j1(p.j[3], p.j[4], p.j[5]);
-                s.velocity = glm::cross(motion.omega, rx) + (motion.te - motion.ts);
+                s.velocity = glm::cross(motion.omega, rx) + motion.dt;
                 s.a = {glm::dot(j0, s.velocity), glm::dot(j1, s.velocity)};
                 const float target = Replay ? u : scan.time(p.mean_x, p.mean_y);
                 s.b = scan.slope(step == 3 ? u : target);
@@ -207,7 +250,9 @@ namespace fast_lfs::rasterization {
                             glm::outerProduct(vec(gn), vec(normal)) +
                             glm::transpose(mat3(vec(plane.dL_dW0), vec(plane.dL_dW1), vec(plane.dL_dW2)));
             const auto& rs = lens.frame.params;
-            const vec3 dt = translation(rs.w2c_end) - translation(rs.w2c_start);
+            const vec3 dt = rs.prepared
+                                ? vec3(rs.prepared->dt.x, rs.prepared->dt.y, rs.prepared->dt.z)
+                                : (translation(rs.w2c_end) - translation(rs.w2c_start));
             const vec3 dc = (glm::cross(s.omega, s.pose.t) - dt) * R;
             float gu = glm::dot(gp, s.velocity) + glm::dot(gc, dc) +
                        glm::dot(gv, glm::cross(s.omega, s.velocity - dt));

@@ -322,6 +322,7 @@ namespace lfs::training {
         static constexpr size_t base_peak_half_life = 800;
         static constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
         [[nodiscard]] bool persistent_growth() const;
+        [[nodiscard]] bool detail_growth_active() const noexcept;
         [[nodiscard]] lfs::core::Tensor growth_visibility() const;
         [[nodiscard]] int growth_capacity(int iter) const;
         void fold_need_into_refine_weights();
@@ -394,7 +395,7 @@ namespace lfs::training {
         void reset_edge_accumulator();
         void start_blob_seeding();
         void cancel_blob_seeding();
-        size_t append_blob_seeds(BlobSeeds seeds);
+        size_t append_blob_seeds(BlobSeeds seeds, int iter = -1);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
         void refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* out_samples = nullptr);
         void refresh_far_field_mask(size_t n);
@@ -472,6 +473,7 @@ namespace lfs::training {
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
         float _projection_limit = 1.0f;
+        std::optional<bool> _restored_detail_growth;
         bool _camera_hull_valid = false;
         lfs::core::Tensor _free_mask;
         bool _topology_frozen = false;

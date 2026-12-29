@@ -1891,7 +1891,9 @@ namespace lfs::training {
                                            std::shared_ptr<CameraDataset> val_dataset,
                                            lfs::core::Tensor& background,
                                            lfs::io::PipelinedImageLoader* image_loader,
-                                           std::function<bool()> on_view_boundary) {
+                                           std::function<bool()> on_view_boundary,
+                                           const bool report_scores,
+                                           const bool save_images) {
         bool render_normal = false;
         for (size_t image_idx = 0; image_idx < val_dataset->size(); ++image_idx) {
             if (val_dataset->get_camera(image_idx)->has_normal()) {
@@ -1903,7 +1905,9 @@ namespace lfs::training {
         const size_t noise_rows = noise_infill_rows(splatData);
         EvaluationViewSource source{
             .num_gaussians = static_cast<int>(splatData.size() - noise_rows),
-            .depth_is_alpha_accumulated = true};
+            .depth_is_alpha_accumulated = true,
+            .report_scores = report_scores,
+            .save_images = save_images};
         try {
             source.splat_opacity = splat_opacity_stats(splatData, noise_rows);
         } catch (const std::exception& e) {
@@ -1958,7 +1962,7 @@ namespace lfs::training {
         }
         auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
         hidden_noise.reset();
-        if (!_params.optimization.eval_green_infill || metrics.cancelled)
+        if (!report_scores || !_params.optimization.eval_green_infill || metrics.cancelled)
             return metrics;
 
         // A second pass with green inside, the paper's starred metrics, on a copy: the model stays as it trains, whoever else
@@ -2033,13 +2037,14 @@ namespace lfs::training {
             source.image_dir.empty() ? _params.dataset.output_path / ("eval_step_" + std::to_string(iteration))
                                      : source.image_dir;
         const auto flip_dir = eval_dir / "flip";
-        if (_params.optimization.enable_save_eval_images) {
+        const bool save_eval_images = _params.optimization.enable_save_eval_images && source.save_images;
+        if (save_eval_images) {
             lfs::core::native_fs::create_directories(_params.optimization.eval_flip ? flip_dir : eval_dir);
         }
 
         const size_t val_dataset_size = val_dataset->size();
-        const auto image_stems = _params.optimization.enable_save_eval_images ? eval_image_stems(*val_dataset, eval_dir)
-                                                                              : std::vector<std::string>{};
+        const auto image_stems = save_eval_images ? eval_image_stems(*val_dataset, eval_dir)
+                                                  : std::vector<std::string>{};
         size_t skipped_images = 0;
         size_t evaluated_images = 0;
         // With calibration correction, the headline pixels are also scored after aligning the render onto the
@@ -2556,7 +2561,7 @@ namespace lfs::training {
                                     r_output.normal, prior, r_output.alpha, parent ? cam->undistort_params().view_rotation : nullptr)) {
                                 normal_values.push_back(*angle);
                             }
-                            if (_params.optimization.enable_save_eval_images &&
+                            if (save_eval_images &&
                                 std::getenv("LFS_EVAL_SAVE_NORMALS")) {
                                 const std::vector<lfs::core::Tensor> normal_maps = {
                                     r_output.normal.clamp(-1.0f, 1.0f).mul(0.5f) + 0.5f,
@@ -2652,7 +2657,7 @@ namespace lfs::training {
                 LOG_DEBUG("Eval: depth_absrel skipped for '{}': {}", cam->image_name(), e.what());
             }
 
-            if (_params.optimization.enable_save_eval_images) {
+            if (save_eval_images) {
                 const auto& stem = image_stems[image_idx];
                 auto stamp = _params.include_provenance ? lfs::core::make_provenance_stamp()
                                                         : lfs::core::make_minimal_provenance_stamp();
@@ -2720,7 +2725,7 @@ namespace lfs::training {
 
         // Wait for queued eval PNGs before returning so callers can read them
         // without racing the BatchImageSaver workers.
-        if (_params.optimization.enable_save_eval_images) {
+        if (save_eval_images) {
             lfs::core::image_io::wait_for_pending_saves();
         }
 
@@ -2872,7 +2877,7 @@ namespace lfs::training {
             _reporter->write_view_evaluations(result, evaluated_split());
         }
 
-        if (_params.optimization.enable_save_eval_images) {
+        if (save_eval_images) {
             std::cout << "Saved " << saved_images << " evaluation images to: " << lfs::core::path_to_utf8(eval_dir) << std::endl;
         }
 

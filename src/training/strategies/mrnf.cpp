@@ -598,6 +598,7 @@ namespace lfs::training {
         lfs::training::sh_value::apply_shN_value_quant(*_splat_data);
 
         _optimizer = create_optimizer(*_splat_data, *_params);
+        _restored_detail_growth.reset();
         refresh_capture_schedule();
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
         _scheduler = create_scheduler(*_params, *_optimizer);
@@ -1588,7 +1589,7 @@ namespace lfs::training {
         } else if (_blob_seeds.valid()) {
             if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
-                blob_seeds_appended = (append_blob_seeds(_blob_seeds.get()) > 0);
+                blob_seeds_appended = (append_blob_seeds(_blob_seeds.get(), iter) > 0);
             }
         } else if (_blob_seeder && _coarse_resolution_cap >= 1.0f &&
                    (_blob_seeder->budget_exhausted() || blob_views_complete())) {
@@ -3662,7 +3663,7 @@ namespace lfs::training {
         return total_inserted;
     }
 
-    size_t MRNF::append_blob_seeds(BlobSeeds seeds) {
+    size_t MRNF::append_blob_seeds(BlobSeeds seeds, const int iter) {
         using namespace lfs::core;
         LOG_TIMER("MRNF::append_blob_seeds");
         const bool filter_clearance = camera_clearance_guard_active();
@@ -3704,6 +3705,11 @@ namespace lfs::training {
                             ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
                                        static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
                             : seeds.size();
+        if (iter >= 0 && detail_growth_active() && _params->max_cap > 0) {
+            const int64_t scheduled_room =
+                std::max<int64_t>(0, int64_t{growth_capacity(iter)} - static_cast<int64_t>(active_count()));
+            budget = std::min(budget, static_cast<size_t>(scheduled_room));
+        }
         const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
                                                   _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
         if (count == 0) {
@@ -4080,6 +4086,7 @@ namespace lfs::training {
         constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
         // Optional append-only tags written after the v1/v2 trailing payload so older readers ignore them.
         constexpr uint32_t CAPACITY_TRAILER_TAG = 0x43415031u;         // "CAP1"
+        constexpr uint32_t DETAIL_POLICY_TRAILER_TAG = 0x4D524450u;    // "MRDP"
         constexpr uint32_t SUPPORT_ENVELOPE_TRAILER_TAG = 0x53454E56u; // "SENV"
         constexpr uint32_t CAMERA_CLEARANCE_TRAILER_TAG = 0x43434C52u; // "CCLR"
         constexpr uint32_t SIGNED_EVIDENCE_TRAILER_TAG = 0x53455631u;  // "SEV1"
@@ -4160,6 +4167,11 @@ namespace lfs::training {
             os.write(reinterpret_cast<const char*>(&previous_resolution_cap_), sizeof(previous_resolution_cap_));
             const uint8_t first = first_window_at_resolution_;
             os.write(reinterpret_cast<const char*>(&first), sizeof(first));
+            if (_schedule.detail_growth) {
+                const uint8_t detail_flag = 1u;
+                os.write(reinterpret_cast<const char*>(&DETAIL_POLICY_TRAILER_TAG), sizeof(DETAIL_POLICY_TRAILER_TAG));
+                os.write(reinterpret_cast<const char*>(&detail_flag), sizeof(detail_flag));
+            }
         }
     }
 
@@ -4192,6 +4204,9 @@ namespace lfs::training {
         _camera_clearance.clear();
         _camera_clearance_attempted = true;
         _camera_clearance_seed_synced = true;
+        bool saw_capacity_trailer = false;
+        bool saw_detail_policy = false;
+        bool restored_detail_growth = false;
         while (true) {
             uint32_t trailer_tag = 0u;
             is.read(reinterpret_cast<char*>(&trailer_tag), sizeof(trailer_tag));
@@ -4215,6 +4230,15 @@ namespace lfs::training {
                 full_res_entry_active_ = entry;
                 first_window_at_resolution_ = first != 0;
                 _coarse_resolution_cap = previous_resolution_cap_;
+                saw_capacity_trailer = true;
+            } else if (trailer_tag == DETAIL_POLICY_TRAILER_TAG) {
+                uint8_t detail_flag = 0;
+                lfs::core::serialization_detail::read_exact(
+                    is, &detail_flag, sizeof(detail_flag), "MRNF detail policy");
+                if (detail_flag > 1)
+                    throw std::runtime_error("Invalid MRNF detail policy flag");
+                saw_detail_policy = true;
+                restored_detail_growth = detail_flag != 0;
             } else if (trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
                 _support_envelope.read(is);
             } else if (trailer_tag == CAMERA_CLEARANCE_TRAILER_TAG) {
@@ -4251,6 +4275,12 @@ namespace lfs::training {
             } else {
                 break;
             }
+        }
+        if (saw_capacity_trailer) {
+            _restored_detail_growth = saw_detail_policy ? restored_detail_growth : false;
+            _schedule.detail_growth = _schedule.detail_growth && *_restored_detail_growth;
+        } else {
+            _restored_detail_growth.reset();
         }
         if (_optimizer) {
             if (_ray_depth_state.is_valid()) {
@@ -4525,6 +4555,8 @@ namespace lfs::training {
         std::swap(full_res_entry_active_, source.full_res_entry_active_);
         std::swap(previous_resolution_cap_, source.previous_resolution_cap_);
         std::swap(first_window_at_resolution_, source.first_window_at_resolution_);
+        std::swap(_schedule.detail_growth, source._schedule.detail_growth);
+        std::swap(_restored_detail_growth, source._restored_detail_growth);
         if (source._opportunity_error.is_valid() && persistent_growth()) {
             std::swap(_exchange_windows, source._exchange_windows);
             std::swap(_opportunity_error, source._opportunity_error);
@@ -4584,10 +4616,15 @@ namespace lfs::training {
     void MRNF::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
         const bool was_persistent = persistent_growth();
         const bool renderer_changed = _params && _params->gut != params.gut;
+        const bool schedule_changed =
+            _params && (_params->fast_schedule != params.fast_schedule ||
+                        _params->training_schedule != params.training_schedule);
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(resolved_params, _splat_data));
+        if (schedule_changed)
+            _restored_detail_growth.reset();
         refresh_capture_schedule();
         if (renderer_changed || was_persistent != persistent_growth())
             reset_exchange_state();
@@ -4629,6 +4666,9 @@ namespace lfs::training {
         const size_t views = !temporal_run_ && !_temporal_motion && persistent_growth() ? _views->size() : 0;
         const auto previous = _schedule;
         _schedule = lfs::core::param::SchedulePolicy(*_params, views);
+        if (_restored_detail_growth.has_value()) {
+            _schedule.detail_growth = _schedule.detail_growth && *_restored_detail_growth;
+        }
         // create_optimizer starts with the parameter-only policy. A dataset may also
         // arrive after initialization. Preserve any annealing already applied.
         if (_optimizer && (previous.paced_growth || _schedule.paced_growth) && previous.lr_boost != _schedule.lr_boost) {

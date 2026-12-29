@@ -36,6 +36,8 @@ namespace lfs::training {
     class AdamOptimizer;
     class CalibrationCorrection;
     class BackgroundSH;
+    class CameraPoseRefinement;
+    struct CameraPoseSharedCheckpointState;
 
     struct CheckpointAppearance {
         std::unique_ptr<PPISP> ppisp;
@@ -69,10 +71,15 @@ namespace lfs::training {
         const AdamOptimizer* popspa_optimizer = nullptr,
         const CalibrationCorrection* calibration_correction = nullptr,
         const BackgroundSH* skybox = nullptr,
-        std::optional<core::TemporalSplatTimeRange> capture_range = {});
+        std::optional<core::TemporalSplatTimeRange> capture_range = {},
+        const CameraPoseSharedCheckpointState* pose_shared_state = nullptr);
 
     /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_calibration_correction(
+        std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+
+    /// True when the checkpoint carries shared per-lens calibration metadata (LFSC). Moves `source`.
+    [[nodiscard]] bool checkpoint_has_shared_calibration_meta(
         std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
 
     /// True when the checkpoint carries a learned skybox trailing block. Moves the read position of `source`.
@@ -99,7 +106,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller = nullptr,
         AdamOptimizer* popspa_optimizer = nullptr,
         CalibrationCorrection* calibration_correction = nullptr,
-        BackgroundSH* skybox = nullptr);
+        BackgroundSH* skybox = nullptr,
+        CameraPoseRefinement* pose_refinement = nullptr,
+        bool scene_poses_from_checkpoint = false);
     using CheckpointLoadResult = decltype(load_checkpoint(
         std::filesystem::path{},
         std::declval<IStrategy&>(),
@@ -132,6 +141,8 @@ namespace lfs::training {
         POPSpaController* popspa_controller = nullptr,
         AdamOptimizer* popspa_optimizer = nullptr,
         CalibrationCorrection* calibration_correction = nullptr,
-        BackgroundSH* skybox = nullptr);
+        BackgroundSH* skybox = nullptr,
+        CameraPoseRefinement* pose_refinement = nullptr,
+        bool scene_poses_from_checkpoint = false);
 
 } // namespace lfs::training

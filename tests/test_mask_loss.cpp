@@ -734,6 +734,10 @@ namespace lfs::training {
             return trainer.report_region_image_loss(
                 image, raw, target, mask, region, {}, params, 0, mask_regularization_loss);
         }
+
+        static void flush_empty_ignore_mask_warning(Trainer& trainer) {
+            trainer.flush_empty_ignore_mask_warning();
+        }
     };
 } // namespace lfs::training
 
@@ -786,6 +790,25 @@ TEST_P(TrainerMaskSupervisionTest, EmptyIgnoreMaskWarnsOnceAndKeepsZeroGradient)
 TEST_P(TrainerMaskSupervisionTest, EmptyIgnoreMaskWithStructureWeightWarns) {
     params.thin_structure_weight = 2.0f;
     ASSERT_TRUE(loss(Tensor::zeros({32, 32}, Device::CUDA), Tensor::ones({32, 32}, Device::CUDA)));
+    EXPECT_EQ(warnings.size(), 1u);
+}
+
+TEST_P(TrainerMaskSupervisionTest, IsolatedLaterEmptyIgnoreMaskWarnsOnTerminalFlush) {
+    // Enable thin_structure_weight with a valid structure tensor so denominator reduction stays on device
+    // (sticky flag path) rather than falling back to the immediate host-side warning check.
+    params.thin_structure_weight = 2.0f;
+    const auto structure = Tensor::ones({32, 32}, Device::CUDA);
+    ASSERT_TRUE(lfs::training::TrainerMaskSupervisionTestAccess::loss(
+        *trainer, image, target, Tensor::ones({32, 32}, Device::CUDA), params, raw, structure, {}, {}, nullptr, {}, 0));
+    EXPECT_TRUE(warnings.empty());
+    ASSERT_TRUE(lfs::training::TrainerMaskSupervisionTestAccess::loss(
+        *trainer, image, target, Tensor::zeros({32, 32}, Device::CUDA), params, raw, structure, {}, {}, nullptr, {}, 10));
+    // Warning must stay deferred on GPU until terminal flush runs (no per-step host sync).
+    EXPECT_TRUE(warnings.empty());
+    lfs::training::TrainerMaskSupervisionTestAccess::flush_empty_ignore_mask_warning(*trainer);
+    ASSERT_EQ(warnings.size(), 1u);
+    // Repeated terminal flush stays idempotent (warns once).
+    lfs::training::TrainerMaskSupervisionTestAccess::flush_empty_ignore_mask_warning(*trainer);
     EXPECT_EQ(warnings.size(), 1u);
 }
 

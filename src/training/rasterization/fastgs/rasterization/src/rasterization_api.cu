@@ -408,6 +408,9 @@ namespace fast_lfs::rasterization {
             for (int attempt = 0; attempt < 3; ++attempt) {
                 frame_id = arena->begin_frame(stream);
                 frame_started = true;
+                // Restore caller-provided pointer on every attempt so a visible-capacity overflow
+                // never leaves rolling_frame pointing into a recycled arena frame.
+                rolling_frame.params.prepared = shutter.prepared;
 
                 if (attempt == 0) {
                     validate_fastgs_forward_cuda_preflight(
@@ -462,6 +465,16 @@ namespace fast_lfs::rasterization {
                         per_primitive_buffers_func(sizeof(float4) * static_cast<size_t>(visible_cap)));
                     if (!rolling_frame.samples)
                         return fail("OUT_OF_MEMORY: Failed to allocate rolling shutter samples", true);
+                    if (!rolling_frame.params.prepared) {
+                        auto* prepared_dst = reinterpret_cast<RollingConstants*>(
+                            per_primitive_buffers_func(sizeof(RollingConstants)));
+                        if (!prepared_dst)
+                            return fail("OUT_OF_MEMORY: Failed to allocate rolling shutter constants", true);
+                        rolling::prepare_rolling_constants_kernel<<<1, 32, 0, stream>>>(
+                            rolling_frame.params, prepared_dst);
+                        LFS_CUDA_LAUNCH_CHECK(stream, "training.rs.prepare_constants");
+                        rolling_frame.params.prepared = prepared_dst;
+                    }
                 }
                 forward_result = forward(
                     per_primitive_buffers_func,

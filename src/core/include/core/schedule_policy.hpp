@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace lfs::core::param {
 
@@ -31,6 +32,35 @@ namespace lfs::core::param {
     // The fast schedule's split: the full rate on haze, the classic run's per-step rate on solid splats.
     [[nodiscard]] LFS_CORE_API OpacityDecayScales fast_opacity_decay_scales(float rate, size_t refine_every) noexcept;
 
+    // Three-segment capacity pacing for large Fast SfM captures: releases 98% of max_cap
+    // through mid-training (55%), preserves 1% through the blur-decay boundary (80%), and
+    // releases the final 1% for full-detail sharpening (84%) before growth ends (86%).
+    struct DetailCapacityPlan {
+        int64_t start = 1;
+        int64_t main_end = 1;
+        int64_t sharp_start = 1;
+        int64_t release_end = 1;
+        int64_t last = 0;
+
+        int64_t entry = 0;
+        int64_t main_cap = 0;
+        int64_t sharp_cap = 0;
+        int64_t cap = 0;
+    };
+
+    [[nodiscard]] LFS_CORE_API DetailCapacityPlan make_detail_capacity_plan(
+        int64_t start,
+        int64_t entry,
+        int64_t cap,
+        int64_t views,
+        int64_t iterations,
+        int64_t refine_every,
+        int64_t start_refine,
+        int64_t grow_until_iter,
+        int64_t stop_refine) noexcept;
+
+    [[nodiscard]] LFS_CORE_API int64_t detail_capacity(const DetailCapacityPlan& plan, int64_t iter) noexcept;
+
     // Every number that training derives from its step schedule. The classic schedule states them in steps of a
     // 30,000-step run and never rescales the ones below. The fast schedule (OptimizationParameters::fast_schedule)
     // trains MRNF in fewer steps, so its starts and windows follow the run length and its rates make up for the
@@ -42,6 +72,8 @@ namespace lfs::core::param {
         bool fast = false;
         // Requires the actual static training split. The GUI step scaler may be overridden.
         bool paced_growth = false;
+        // Large Fast SfM detail pacing (3-segment capacity release).
+        bool detail_growth = false;
         std::array<int, 3> sh_promotions{};
 
         // First steps and warm-up lengths.

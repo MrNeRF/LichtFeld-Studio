@@ -555,7 +555,8 @@ namespace lfs::slam {
         core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
                                               int native_w, int native_h,
                                               const core::Tensor& sample_rgb_tracking,
-                                              const CaptureMaskSpec* capture_masks = nullptr) {
+                                              const CaptureMaskSpec* capture_masks = nullptr,
+                                              const size_t lens_idx = 0) {
             if (native_w <= 0 || native_h <= 0)
                 return {};
             const auto& cal = lens.calibration;
@@ -585,74 +586,69 @@ namespace lfs::slam {
             const bool allow_circle = !capture_masks || capture_masks->enable_lens_circle;
             bool clip_circle = false;
             double circle_r_sq = 0.0;
-            if (allow_circle && sample_rgb_tracking.is_valid() && sample_rgb_tracking.ndim() == 3 &&
+            // Compute calibrated 90-degree equatorial radius independently of photometric caps.
+            const double native_min = double(std::min(native_w, native_h));
+            double r_90_max = 0.0;
+            bool equator_verified = false;
+            {
+                constexpr int kEqAzimuths = 32;
+                int r_90_valid = 0;
+                for (int ai = 0; ai < kEqAzimuths; ++ai) {
+                    const double phi = (2.0 * std::numbers::pi * double(ai)) / double(kEqAzimuths);
+                    // Retain lens-domain validation without output-bounds clipping so wide/eccentric
+                    // fisheyes still establish their full calibrated equatorial radius.
+                    const auto proj90 = rig::project(
+                        cal, Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0), native_affine, false,
+                        lens.inverse_branch);
+                    if (proj90 && std::isfinite(proj90->x()) && std::isfinite(proj90->y())) {
+                        const double dist = std::hypot(proj90->x() - cx_native, proj90->y() - cy_native);
+                        if (dist > 32.0) {
+                            r_90_max = std::max(r_90_max, dist);
+                            ++r_90_valid;
+                        }
+                    }
+                }
+                equator_verified = (r_90_valid == kEqAzimuths);
+            }
+            // Account for export-side 9x9 square erosion (diagonal reach ~5.66 output px) plus
+            // downsampling/resampling slack so calibrated 90-degree equatorial support survives export.
+            const double erosion_margin = std::max(8.0, 0.008 * native_min);
+            const double r_90_floor = equator_verified ? (r_90_max + erosion_margin) : 0.0;
+            if (allow_circle && equator_verified && r_90_floor <= 0.495 * native_min &&
+                sample_rgb_tracking.is_valid() && sample_rgb_tracking.ndim() == 3 &&
                 sample_rgb_tracking.shape()[2] == 3 && sample_rgb_tracking.dtype() == core::DataType::UInt8) {
                 const auto cpu = sample_rgb_tracking.cpu().contiguous();
                 const int tw = int(cpu.shape()[1]);
                 const int th = int(cpu.shape()[0]);
-                const uint8_t* ptr = cpu.ptr<uint8_t>();
-                const auto patch_max = [&](int x0, int y0) {
-                    int mx = 0;
-                    const int x1 = std::min(tw, x0 + 12);
-                    const int y1 = std::min(th, y0 + 12);
-                    for (int y = std::max(0, y0); y < y1; ++y) {
-                        const uint8_t* row = ptr + size_t(y) * size_t(tw) * 3;
-                        for (int x = std::max(0, x0); x < x1; ++x)
-                            mx = std::max({mx, int(row[3 * x]), int(row[3 * x + 1]), int(row[3 * x + 2])});
-                    }
-                    return mx;
-                };
-                const bool corners_dark =
-                    tw >= 48 && th >= 48 &&
-                    patch_max(0, 0) <= 20 &&
-                    patch_max(tw - 12, 0) <= 20 &&
-                    patch_max(0, th - 12) <= 20 &&
-                    patch_max(tw - 12, th - 12) <= 20;
-                if (corners_dark) {
-                    const double cx_trk = cx_native * double(tw) / double(native_w);
-                    const double cy_trk = cy_native * double(th) / double(native_h);
-                    const double r_bound = 0.5 * std::hypot(double(tw), double(th));
-                    std::vector<double> ray_radii;
-                    ray_radii.reserve(72);
-                    for (int ai = 0; ai < 72; ++ai) {
-                        const double phi = (2.0 * std::numbers::pi * double(ai)) / 72.0;
-                        const double dx = std::cos(phi);
-                        const double dy = std::sin(phi);
-                        double outer_bright = 0.0;
-                        for (int step = int(std::ceil(r_bound)); step >= 16; --step) {
-                            const int x = int(std::lround(cx_trk + dx * double(step)));
-                            const int y = int(std::lround(cy_trk + dy * double(step)));
-                            if (x < 0 || y < 0 || x >= tw || y >= th)
-                                continue;
-                            const uint8_t* px = ptr + (size_t(y) * size_t(tw) + size_t(x)) * 3;
-                            if (std::max({px[0], px[1], px[2]}) > 20) {
-                                outer_bright = double(step);
-                                break;
-                            }
-                        }
-                        if (outer_bright > 16.0)
-                            ray_radii.push_back(outer_bright);
-                    }
-                    if (ray_radii.size() >= 24) {
-                        std::sort(ray_radii.begin(), ray_radii.end());
-                        const double r95_trk = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
-                        const double scale = 0.5 * (double(native_w) / double(tw) + double(native_h) / double(th));
-                        const double inset = 0.006 * double(std::min(native_w, native_h));
-                        const double r_nat = r95_trk * scale - inset;
-                        if (r_nat > 32.0 && r_nat < 0.495 * std::hypot(double(native_w), double(native_h))) {
-                            clip_circle = true;
-                            circle_r_sq = r_nat * r_nat;
-                        }
+                const double cx_trk = cx_native * double(tw) / double(native_w);
+                const double cy_trk = cy_native * double(th) / double(native_h);
+                if (const auto r_trk = detectPhotometricFisheyeApertureRadius(
+                        cpu.ptr<uint8_t>(), tw, th, cx_trk, cy_trk, /*inset_fraction=*/0.015)) {
+                    const double scale = 0.5 * (double(native_w) / double(tw) + double(native_h) / double(th));
+                    double r_nat = std::min(*r_trk * scale, 0.495 * native_min);
+                    r_nat = std::max(r_nat, r_90_floor);
+                    if (r_nat > 32.0) {
+                        clip_circle = true;
+                        circle_r_sq = r_nat * r_nat;
                     }
                 }
             }
-            if (!clip_circle && capture_masks && capture_masks->enable_lens_circle &&
-                capture_masks->lens_circle_radius_fraction > 0.0 &&
-                capture_masks->lens_circle_radius_fraction < 0.5) {
-                const double r_nat = capture_masks->lens_circle_radius_fraction * double(std::min(native_w, native_h));
-                if (r_nat > 32.0) {
-                    clip_circle = true;
-                    circle_r_sq = r_nat * r_nat;
+            if (capture_masks && capture_masks->enable_lens_circle) {
+                const double frac = capture_masks->effectiveCircleRadiusFraction(lens_idx, 0.0);
+                // Distinguish explicit user customizations from the default 0.455 UI fallback, and never
+                // let a default fallback defeat calibrated 90-degree equatorial overlap or unverified geometry.
+                const bool is_default_fallback = std::abs(frac - 0.455) <= 1e-6;
+                const bool allow_fallback_clip =
+                    !is_default_fallback || (!clip_circle && equator_verified && r_90_floor <= 0.495 * native_min);
+                if (frac > 0.0 && frac < 0.5 && allow_fallback_clip) {
+                    double r_cfg = frac * native_min;
+                    if (is_default_fallback)
+                        r_cfg = std::max(r_cfg, r_90_floor);
+                    if (r_cfg > 32.0) {
+                        const double r_cfg_sq = r_cfg * r_cfg;
+                        circle_r_sq = clip_circle ? std::min(circle_r_sq, r_cfg_sq) : r_cfg_sq;
+                        clip_circle = true;
+                    }
                 }
             }
 
@@ -1684,7 +1680,7 @@ namespace lfs::slam {
                     if (body.native_valid_masks_built[lens]) {
                         body.native_valid_masks[lens] = buildNativeLensValidMask(
                             body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
-                            body.native_mask_sample_rgb[lens], options.capture_masks.get());
+                            body.native_mask_sample_rgb[lens], options.capture_masks.get(), lens);
                     }
                 }
             }
@@ -2809,7 +2805,7 @@ namespace lfs::slam {
                                 body.native_mask_sample_rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
                                 body.native_valid_masks[lens] = buildNativeLensValidMask(
                                     body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
-                                    body.native_mask_sample_rgb[lens], options.capture_masks.get());
+                                    body.native_mask_sample_rgb[lens], options.capture_masks.get(), lens);
                                 body.native_valid_masks_built[lens] = true;
                             }
                             pair[lens].native_valid_mask = body.native_valid_masks[lens];
@@ -3157,53 +3153,13 @@ namespace lfs::slam {
                 ++decode_body.tracking_aperture_mask_probes[lens];
                 const auto cpu = cam.rgb.device() == core::Device::CPU ? cam.rgb.contiguous() : cam.rgb.cpu().contiguous();
                 const uint8_t* ptr = cpu.ptr<uint8_t>();
-                auto patch_max = [&](int x0, int y0) {
-                    int mx = 0;
-                    const int x1 = std::min(mw, x0 + 12);
-                    const int y1 = std::min(mh, y0 + 12);
-                    for (int y = std::max(0, y0); y < y1; ++y) {
-                        const uint8_t* row = ptr + size_t(y) * size_t(mw) * 3;
-                        for (int x = std::max(0, x0); x < x1; ++x)
-                            mx = std::max({mx, int(row[3 * x]), int(row[3 * x + 1]), int(row[3 * x + 2])});
-                    }
-                    return mx;
-                };
                 const auto& lcam = decode_body.cameras.cameras[lens];
                 const Eigen::Vector2d p0 = lcam.image.forward(lcam.calibration.camera_matrix.block<2, 1>(0, 2));
                 const double cx = p0.x();
                 const double cy = p0.y();
-                if (mw >= 48 && mh >= 48 &&
-                    patch_max(0, 0) <= 20 && patch_max(mw - 12, 0) <= 20 &&
-                    patch_max(0, mh - 12) <= 20 && patch_max(mw - 12, mh - 12) <= 20) {
-                    const double r_bound = 0.5 * std::hypot(double(mw), double(mh));
-                    std::vector<double> ray_radii;
-                    ray_radii.reserve(72);
-                    for (int ai = 0; ai < 72; ++ai) {
-                        const double phi = (2.0 * std::numbers::pi * double(ai)) / 72.0;
-                        const double dx = std::cos(phi);
-                        const double dy = std::sin(phi);
-                        double outer_bright = 0.0;
-                        for (int step = int(std::ceil(r_bound)); step >= 16; --step) {
-                            const int x = int(std::lround(cx + dx * double(step)));
-                            const int y = int(std::lround(cy + dy * double(step)));
-                            if (x < 0 || y < 0 || x >= mw || y >= mh)
-                                continue;
-                            const uint8_t* px = ptr + (size_t(y) * size_t(mw) + size_t(x)) * 3;
-                            if (std::max({px[0], px[1], px[2]}) > 20) {
-                                outer_bright = double(step);
-                                break;
-                            }
-                        }
-                        if (outer_bright > 16.0)
-                            ray_radii.push_back(outer_bright);
-                    }
-                    if (ray_radii.size() >= 24) {
-                        std::sort(ray_radii.begin(), ray_radii.end());
-                        const double r95 = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
-                        const double r_keep = r95 - 0.015 * double(std::min(mw, mh));
-                        if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(double(mw), double(mh)))
-                            decode_body.tracking_aperture_r_votes[lens].push_back(r_keep);
-                    }
+                if (const auto r_keep = detectPhotometricFisheyeApertureRadius(
+                        ptr, mw, mh, cx, cy, /*inset_fraction=*/0.015)) {
+                    decode_body.tracking_aperture_r_votes[lens].push_back(*r_keep);
                 }
                 const auto& votes = decode_body.tracking_aperture_r_votes[lens];
                 const bool finalize = (decode_body.tracking_aperture_mask_probes[lens] >= kMaxApertureProbes) ||
@@ -3211,8 +3167,36 @@ namespace lfs::slam {
                 if (!votes.empty()) {
                     auto sorted_votes = votes;
                     std::sort(sorted_votes.begin(), sorted_votes.end());
-                    // Use the upper-median radius across probed frames so dark corners never shrink the circle.
-                    const double r_keep = sorted_votes[size_t(0.75 * double(sorted_votes.size() - 1))];
+                    // True upper-quartile / upper-median index (for 2 votes picks index 1, not index 0).
+                    double r_keep = sorted_votes[std::min(sorted_votes.size() - 1, (sorted_votes.size() * 3u) / 4u)];
+                    // Enforce calibrated 90-degree equatorial overlap floor in tracking space too.
+                    double r_90_trk = 0.0;
+                    int r_90_valid = 0;
+                    for (int ai = 0; ai < 32; ++ai) {
+                        const double phi = (2.0 * std::numbers::pi * double(ai)) / 32.0;
+                        const auto proj90 = rig::project(
+                            lcam.calibration, Eigen::Vector3d(std::cos(phi), std::sin(phi), 0.0), lcam.image, false,
+                            lcam.inverse_branch);
+                        if (proj90 && std::isfinite(proj90->x()) && std::isfinite(proj90->y())) {
+                            const double dist = std::hypot(proj90->x() - cx, proj90->y() - cy);
+                            if (dist > 16.0) {
+                                r_90_trk = std::max(r_90_trk, dist);
+                                ++r_90_valid;
+                            }
+                        }
+                    }
+                    const double trk_min = double(std::min(mw, mh));
+                    const bool skip_unverified = (r_90_valid != 32);
+                    if (!skip_unverified) {
+                        if (r_90_trk + 2.0 <= 0.495 * trk_min) {
+                            r_keep = std::max(r_keep, r_90_trk + 2.0);
+                        } else {
+                            // Lens equatorial ring exceeds inscribed auto-cap: preserve full equatorial coverage.
+                            r_keep = r_90_trk + 2.0;
+                        }
+                    } else {
+                        r_keep = std::hypot(double(mw), double(mh));
+                    }
                     const double r2 = r_keep * r_keep;
                     auto mask = core::Tensor::empty_unpinned({size_t(mh), size_t(mw)}, core::DataType::UInt8);
                     uint8_t* dst = mask.ptr<uint8_t>();

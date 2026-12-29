@@ -33,7 +33,10 @@ namespace lfs::training {
             float reach = 0; // Largest displacement as a share of the image's short side; zero is unlimited.
         };
         // A photo the scene cannot explain (occluded, defocused) must not drift without limit.
-        constexpr Solver constants{.05f, .01f, .1f, 1.5f, .05f};
+        constexpr Solver constants{.05f, .01f, .1f, 1.5f, CalibrationCorrection::kPerFrameReach};
+        // Shared physical lens field: gentle pooled step and tight reach cap (~11.5 px at 3840)
+        // so distortion generalizes cleanly without absorbing pose or per-frame parallax errors.
+        constexpr Solver shared_constants{.08f, .015f, .15f, .25f, CalibrationCorrection::kSharedReach};
 
         struct Location {
             int cell;
@@ -449,7 +452,7 @@ namespace lfs::training {
             kernels::FloatImageView rendered,
             const float* __restrict__ grad, const float* __restrict__ raw_grad,
             const void* __restrict__ weight, bool float_weight,
-            const uint8_t* __restrict__ valid, float values, int margin,
+            const uint8_t* __restrict__ valid, float values, const float* __restrict__ values_dev, int margin,
             float* __restrict__ partials, int chunks, bool first) {
             extern __shared__ float2 s_row[];
             const int side = t.side;
@@ -457,6 +460,7 @@ namespace lfs::training {
             for (int i = static_cast<int>(threadIdx.x); i < points; i += accum_threads)
                 s_row[i] = row[i];
             __syncthreads();
+            const float scale_values = values_dev ? *values_dev : values;
 
             const int cells = side - 1;
             const int mx = t.w > 2 * margin ? margin : 0, my = t.h > 2 * margin ? margin : 0;
@@ -535,7 +539,7 @@ namespace lfs::training {
                             const float dy = t.sy * iy;
                             const float residual = img_c - rendered.load(static_cast<size_t>(i));
                             ss += residual * residual;
-                            const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
+                            const float g = grad ? -epsilon * scale_values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
                             q0 += dx * g;
                             q1 += dy * g;
                             q2 += dx * dx;
@@ -634,7 +638,7 @@ namespace lfs::training {
                                     const float dy = jac.z * ix + jac.w * iy;
                                     const float residual = img_c - rendered.load(static_cast<size_t>(i));
                                     ss += residual * residual;
-                                    const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
+                                    const float g = grad ? -epsilon * scale_values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
                                     q[0] += dx * g;
                                     q[1] += dy * g;
                                     q[2] += dx * dx;
@@ -710,6 +714,28 @@ namespace lfs::training {
                 }
             }
         }
+        __global__ void fold_partials_into_shared(const float* __restrict__ src_partials,
+                                                  float* __restrict__ dst_shared,
+                                                  const int chunks,
+                                                  const bool reset) {
+            const int cell = static_cast<int>(blockIdx.x);
+            const int idx = static_cast<int>(threadIdx.x);
+            if (idx >= partial_size)
+                return;
+            float* dst = dst_shared + cell * partial_size;
+            if (idx < 20) {
+                float sum = 0.f;
+                for (int j = 0; j < chunks; ++j)
+                    sum += src_partials[(cell * chunks + j) * partial_size + idx];
+                dst[idx] = reset ? sum : (dst[idx] + sum);
+            } else {
+                bool differs = !reset && (dst[20] != 0.f);
+                for (int j = 0; j < chunks; ++j)
+                    differs |= (src_partials[(cell * chunks + j) * partial_size + 20] != 0.f);
+                dst[20] = differs ? 1.f : 0.f;
+            }
+        }
+        template <bool RemoveMeanShift>
         __global__ void update_row(float2* row, const float* partials, int chunks, Tile t, Solver solver, float step) {
             const int side = t.side, cells = side - 1, points = side * side;
             const int i = threadIdx.x, x = i % side, y = i / side;
@@ -762,17 +788,52 @@ namespace lfs::training {
             const float a = q[2] + diagonal, b = q[3], c = q[4] + diagonal, det = a * c - b * b;
             const float gx = q[0] + mean * (solver.smoothness * lap.x + solver.prior * old[i].x);
             const float gy = q[1] + mean * (solver.smoothness * lap.y + solver.prior * old[i].y);
-            if (!(det > 0))
-                return;
-            const float dx = (c * gx - b * gy) / det, dy = (a * gy - b * gx) / det;
-            const float length = hypotf(dx * t.sx, dy * t.sy);
-            if (isfinite(length)) {
-                const float scale = step * (length > solver.max_pixels ? solver.max_pixels / length : 1.f);
-                float2 moved = make_float2(old[i].x - scale * dx, old[i].y - scale * dy);
-                const float reach = hypotf(moved.x * t.sx, moved.y * t.sy), limit = solver.reach * min(t.width, t.height);
-                if (limit > 0 && reach > limit)
-                    moved = make_float2(moved.x * (limit / reach), moved.y * (limit / reach));
-                row[i] = moved;
+            float2 next_val = old[i];
+            const float limit = solver.reach * min(t.width, t.height);
+            if (det > 0) {
+                const float dx = (c * gx - b * gy) / det, dy = (a * gy - b * gx) / det;
+                const float length = hypotf(dx * t.sx, dy * t.sy);
+                if (isfinite(length)) {
+                    const float scale = step * (length > solver.max_pixels ? solver.max_pixels / length : 1.f);
+                    float2 moved = make_float2(old[i].x - scale * dx, old[i].y - scale * dy);
+                    const float reach = hypotf(moved.x * t.sx, moved.y * t.sy);
+                    if (limit > 0 && reach > limit)
+                        moved = make_float2(moved.x * (limit / reach), moved.y * (limit / reach));
+                    next_val = moved;
+                }
+            }
+            if constexpr (RemoveMeanShift) {
+                // Project out constant angular shift so shared lens correction stays orthogonal
+                // to rigid camera rotation and shared inter-lens extrinsics, then apply one uniform
+                // scale factor if needed so both zero-mean and reach-limit invariants hold simultaneously.
+                __syncthreads();
+                old[i] = next_val;
+                __syncthreads();
+                float mx = 0.f, my = 0.f;
+                for (int j = 0; j < points; ++j) {
+                    mx += old[j].x;
+                    my += old[j].y;
+                }
+                mx /= points;
+                my /= points;
+                next_val.x -= mx;
+                next_val.y -= my;
+                __syncthreads();
+                old[i] = next_val;
+                __syncthreads();
+                if (limit > 0.f) {
+                    float max_reach = 0.f;
+                    for (int j = 0; j < points; ++j)
+                        max_reach = fmaxf(max_reach, hypotf(old[j].x * t.sx, old[j].y * t.sy));
+                    if (max_reach > limit) {
+                        const float uniform_scale = limit / max_reach;
+                        next_val = make_float2(next_val.x * uniform_scale, next_val.y * uniform_scale);
+                    }
+                }
+                row[i] = next_val;
+            } else {
+                if (det > 0)
+                    row[i] = next_val;
             }
         }
         void reserve(Tensor& buffer, TensorShape shape, DataType dtype = DataType::Float32) {
@@ -811,9 +872,10 @@ namespace lfs::training {
                    (render.dtype() == DataType::Float32 || render.dtype() == DataType::Float16));
         (void)photo.data_ptr();
         (void)render.data_ptr();
+        const int resolved_slot = slot_for(slot);
         const int side = field_.shape()[1], points = side * side;
         const auto w = render.shape()[2], h = render.shape()[1];
-        LFS_ASSERT(slot >= 0 && size_t(slot) < field_.shape()[0] && x >= 0 && y >= 0 &&
+        LFS_ASSERT(resolved_slot >= 0 && size_t(resolved_slot) < field_.shape()[0] && x >= 0 && y >= 0 &&
                    w > 0 && h > 0 && x + w <= photo.shape()[2] && y + h <= photo.shape()[1] &&
                    photo.is_contiguous() && render.is_contiguous());
         tile_ = {int(photo.shape()[2]), int(photo.shape()[1]), x, y, int(w), int(h), side, sx, sy, wrap};
@@ -821,7 +883,7 @@ namespace lfs::training {
             tile_.view = *view;
             tile_.limit = fisheye_radial_limit(view->distortion);
         }
-        slot_ = slot;
+        slot_ = resolved_slot;
         first_tile_ = first_tile;
         field_.sync_to_stream(stream);
         if (field_.stream() != stream)
@@ -867,7 +929,7 @@ namespace lfs::training {
             maps.edge = edge.ptr<float>();
             maps.out_edge = edge_.ptr<float>();
         }
-        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot * points;
+        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + resolved_slot * points;
         const dim3 sample_block(32, 8);
         const dim3 sample_grid(static_cast<unsigned>((w + 31) / 32), static_cast<unsigned>((h + 7) / 8));
         const size_t row_smem = static_cast<size_t>(points) * sizeof(float2);
@@ -903,7 +965,7 @@ namespace lfs::training {
 
     void CalibrationCorrection::accumulate(const Tensor& render, const Tensor& gradient, const Tensor& weight, float values,
                                            int margin, const kernels::DecoupledRawGradient* raw,
-                                           const std::function<char*(size_t)>& scratch) {
+                                           const std::function<char*(size_t)>& scratch, const float* values_dev) {
         const auto stream = getCurrentCUDAStream();
         const int side = tile_.side, cells = side - 1, points = side * side;
         const int chunks = chunks_for(tile_);
@@ -994,7 +1056,7 @@ namespace lfs::training {
                 full->is_valid() ? full->ptr<float>() : nullptr, raw_grad_ptr,
                 weight.is_valid() ? weight.data_ptr() : nullptr,
                 weight.is_valid() && weight.dtype() == DataType::Float32,
-                valid_ptr, values, margin, partials_.ptr<float>(), chunks, first_tile_);
+                valid_ptr, values, values_dev, margin, partials_.ptr<float>(), chunks, first_tile_);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
         } else {
             accumulate_tile<false><<<dim3(chunks, cells * cells), accum_threads, row_smem, stream>>>(
@@ -1002,7 +1064,7 @@ namespace lfs::training {
                 full->is_valid() ? full->ptr<float>() : nullptr, raw_grad_ptr,
                 weight.is_valid() ? weight.data_ptr() : nullptr,
                 weight.is_valid() && weight.dtype() == DataType::Float32,
-                valid_ptr, values, margin, partials_.ptr<float>(), chunks, first_tile_);
+                valid_ptr, values, values_dev, margin, partials_.ptr<float>(), chunks, first_tile_);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
         }
         auto bridge_back = [&](const cudaStream_t producer_stream) {
@@ -1106,9 +1168,30 @@ namespace lfs::training {
         if (field_.stream() != stream)
             field_.set_stream(stream);
         auto row = reinterpret_cast<float2*>(field_.ptr<float>()) + slot_ * points;
-        update_row<<<1, points, 3 * points * sizeof(float), stream>>>(row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants,
-                                                                      step_ * scale);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
+        if (is_shared()) {
+            const int cells = tile_.side - 1;
+            const int cell_count = cells * cells;
+            const size_t lens_slots = field_.shape()[0];
+            reserve(shared_partials_, {lens_slots, static_cast<size_t>(cell_count), partial_size});
+            const size_t slot_idx = static_cast<size_t>(slot_);
+            if (shared_accum_count_.size() != lens_slots)
+                shared_accum_count_.assign(lens_slots, 0);
+            const bool reset = (shared_accum_count_[slot_idx] == 0);
+            float* dst_slot = shared_partials_.ptr<float>() + slot_idx * static_cast<size_t>(cell_count) * partial_size;
+            fold_partials_into_shared<<<cell_count, 32, 0, stream>>>(
+                partials_.ptr<float>(), dst_slot, chunks_for(tile_), reset);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.fold_shared");
+            if (++shared_accum_count_[slot_idx] >= shared_batch_size_) {
+                update_row<true><<<1, points, 3 * points * sizeof(float), stream>>>(
+                    row, dst_slot, 1, tile_, shared_constants, step_ * scale);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update_shared");
+                shared_accum_count_[slot_idx] = 0;
+            }
+        } else {
+            update_row<false><<<1, points, 3 * points * sizeof(float), stream>>>(
+                row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants, step_ * scale);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
+        }
         if (partials_producer_stream != stream && !core::is_stream_retired(partials_producer_stream) &&
             !core::bridgeStreams(stream, partials_producer_stream)) {
             throw std::runtime_error("CUDA calibration partials stream synchronization failed");

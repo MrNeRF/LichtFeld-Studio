@@ -212,6 +212,13 @@ namespace lfs::slam {
     [[nodiscard]] std::vector<std::pair<uint64_t, double>> selectOperatorProbeOrdinals(
         std::span<const std::pair<uint64_t, double>> eligible, size_t max_probes = 24);
 
+    // Plans operator tracking timestamps on `eligible` at the configured tracking cadence (~2 Hz),
+    // filling between sparse video keyframes so 1-second GOPs do not collapse to 1 Hz.
+    [[nodiscard]] std::vector<std::pair<uint64_t, double>> selectOperatorTrackingTargets(
+        std::span<const std::pair<uint64_t, double>> eligible,
+        std::span<const std::pair<double, double>> segments,
+        std::span<const double> keyframes);
+
     // Advances reader to target_time. When exact_timestamps is true, reads paired frames from
     // the rig origin without an intermediate per-stream cutoff so skewed dual-stream pairs
     // cannot split, stopping at the first frame whose normalized nanosecond timestamp reaches

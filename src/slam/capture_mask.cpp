@@ -1626,4 +1626,258 @@ namespace lfs::slam {
             camera, active_lenses, active_lenses - 1));
     }
 
+    std::optional<double> detectPhotometricFisheyeApertureRadius(
+        const uint8_t* const rgb_hwc,
+        const int width,
+        const int height,
+        const double cx,
+        const double cy,
+        const double inset_fraction) {
+        if (!rgb_hwc || width < 48 || height < 48 ||
+            !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(inset_fraction)) {
+            return std::nullopt;
+        }
+        const auto patch_max = [&](const int x0, const int y0) {
+            int mx = 0;
+            const int x1 = std::min(width, x0 + 12);
+            const int y1 = std::min(height, y0 + 12);
+            for (int y = std::max(0, y0); y < y1; ++y) {
+                const uint8_t* row = rgb_hwc + static_cast<size_t>(y) * static_cast<size_t>(width) * 3u;
+                for (int x = std::max(0, x0); x < x1; ++x) {
+                    mx = std::max({mx, int(row[3 * x]), int(row[3 * x + 1]), int(row[3 * x + 2])});
+                }
+            }
+            return mx;
+        };
+        if (patch_max(0, 0) > 20 || patch_max(width - 12, 0) > 20 ||
+            patch_max(0, height - 12) > 20 || patch_max(width - 12, height - 12) > 20) {
+            return std::nullopt;
+        }
+
+        const double min_dim = static_cast<double>(std::min(width, height));
+        const double r_min_side = 0.5 * min_dim;
+        const double r_bound = 0.5 * std::hypot(static_cast<double>(width), static_cast<double>(height));
+
+        // Upper bound from inward ray scan (95th percentile of max(RGB) > 20).
+        std::vector<double> ray_radii;
+        ray_radii.reserve(72);
+        for (int ai = 0; ai < 72; ++ai) {
+            const double phi = (2.0 * 3.14159265358979323846 * static_cast<double>(ai)) / 72.0;
+            const double dx = std::cos(phi);
+            const double dy = std::sin(phi);
+            double outer_bright = 0.0;
+            for (int step = static_cast<int>(std::ceil(r_bound)); step >= 16; --step) {
+                const int x = static_cast<int>(std::lround(cx + dx * static_cast<double>(step)));
+                const int y = static_cast<int>(std::lround(cy + dy * static_cast<double>(step)));
+                if (x < 0 || y < 0 || x >= width || y >= height)
+                    continue;
+                const uint8_t* px = rgb_hwc + (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u;
+                if (std::max({px[0], px[1], px[2]}) > 20) {
+                    outer_bright = static_cast<double>(step);
+                    break;
+                }
+            }
+            if (outer_bright > 16.0)
+                ray_radii.push_back(outer_bright);
+        }
+        if (ray_radii.size() < 24)
+            return std::nullopt;
+        std::sort(ray_radii.begin(), ray_radii.end());
+        const double r_outer95 = ray_radii[static_cast<size_t>(0.95 * static_cast<double>(ray_radii.size() - 1))];
+
+        // Build radial luminance rings from 0.55 * r_min_side outward to detect optical bezel / dark vignette cliffs.
+        constexpr int kAzimuths = 144;
+        std::array<double, kAzimuths> cos_a{}, sin_a{};
+        for (int a = 0; a < kAzimuths; ++a) {
+            const double phi = (2.0 * 3.14159265358979323846 * static_cast<double>(a)) / static_cast<double>(kAzimuths);
+            cos_a[a] = std::cos(phi);
+            sin_a[a] = std::sin(phi);
+        }
+
+        const double dr = std::max(1.0, min_dim / 256.0);
+        const double r_ref_lo = 0.55 * r_min_side;
+        const double r_ref_hi = 0.78 * r_min_side;
+        const double r_scan_hi = r_bound;
+
+        constexpr int kSectors = 8;
+        constexpr int kAzPerSector = kAzimuths / kSectors;
+        std::vector<uint8_t> ref_luma;
+        std::array<std::vector<uint8_t>, kSectors> sec_ref_luma;
+        size_t ref_dark = 0;
+        ref_luma.reserve(kAzimuths * 32);
+        for (double r = r_ref_lo; r < r_ref_hi; r += dr) {
+            for (int a = 0; a < kAzimuths; ++a) {
+                const int x = static_cast<int>(std::lround(cx + cos_a[a] * r));
+                const int y = static_cast<int>(std::lround(cy + sin_a[a] * r));
+                if (x < 0 || y < 0 || x >= width || y >= height)
+                    continue;
+                const uint8_t* px = rgb_hwc + (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u;
+                const uint8_t luma = static_cast<uint8_t>((54u * px[0] + 183u * px[1] + 19u * px[2]) >> 8);
+                ref_luma.push_back(luma);
+                sec_ref_luma[std::min(kSectors - 1, a / kAzPerSector)].push_back(luma);
+                if (std::max({px[0], px[1], px[2]}) < 30)
+                    ++ref_dark;
+            }
+        }
+
+        if (ref_luma.size() < 64)
+            return std::nullopt;
+        std::sort(ref_luma.begin(), ref_luma.end());
+        const double ref_p10 = static_cast<double>(ref_luma[ref_luma.size() / 10u]);
+        const double ref_p50 = static_cast<double>(ref_luma[ref_luma.size() / 2u]);
+        const double ref_dark_frac = static_cast<double>(ref_dark) / static_cast<double>(ref_luma.size());
+        // Night / uniformly dark scene protection: abstain rather than clipping dark valid scenes.
+        if (ref_p50 < 40.0 || ref_p10 < 15.0 || ref_dark_frac > 0.25)
+            return std::nullopt;
+
+        double r_raw = r_outer95;
+        {
+            std::array<double, kSectors> sec_ref_med{};
+            for (int s = 0; s < kSectors; ++s) {
+                if (sec_ref_luma[s].size() >= 8) {
+                    std::sort(sec_ref_luma[s].begin(), sec_ref_luma[s].end());
+                    sec_ref_med[s] = static_cast<double>(sec_ref_luma[s][sec_ref_luma[s].size() / 2u]);
+                } else {
+                    sec_ref_med[s] = ref_p50;
+                }
+            }
+
+            struct RingStat {
+                double r = 0.0;
+                double p10 = 0.0;
+                double p50 = 0.0;
+                double dark_frac = 0.0;
+                double med_ratio = 1.0;
+                int pop_sectors = 0;
+                int sectors_ge65 = 0;
+                int sectors_lt25 = 0;
+                bool dark_cliff = false;
+            };
+            std::vector<RingStat> rings;
+            std::vector<uint8_t> ring_luma;
+            std::array<std::vector<uint8_t>, kSectors> sec_luma;
+            std::array<size_t, kSectors> sec_dark{};
+            ring_luma.reserve(kAzimuths);
+            for (auto& sl : sec_luma)
+                sl.reserve(kAzPerSector);
+            int baffle_ri = -1;
+            for (double r = r_ref_hi; r <= r_scan_hi; r += dr) {
+                ring_luma.clear();
+                for (int s = 0; s < kSectors; ++s) {
+                    sec_luma[s].clear();
+                    sec_dark[s] = 0;
+                }
+                size_t dark_cnt = 0;
+                for (int a = 0; a < kAzimuths; ++a) {
+                    const int x = static_cast<int>(std::lround(cx + cos_a[a] * r));
+                    const int y = static_cast<int>(std::lround(cy + sin_a[a] * r));
+                    if (x < 0 || y < 0 || x >= width || y >= height)
+                        continue;
+                    const uint8_t* px = rgb_hwc + (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u;
+                    const uint8_t luma = static_cast<uint8_t>((54u * px[0] + 183u * px[1] + 19u * px[2]) >> 8);
+                    const bool is_dark = std::max({px[0], px[1], px[2]}) < 30;
+                    ring_luma.push_back(luma);
+                    const int sec = std::min(kSectors - 1, a / kAzPerSector);
+                    sec_luma[sec].push_back(luma);
+                    if (is_dark) {
+                        ++dark_cnt;
+                        ++sec_dark[sec];
+                    }
+                }
+                if (ring_luma.size() < 24)
+                    continue;
+                std::sort(ring_luma.begin(), ring_luma.end());
+                const double p10 = static_cast<double>(ring_luma[ring_luma.size() / 10u]);
+                const double p50 = static_cast<double>(ring_luma[ring_luma.size() / 2u]);
+                const double df = static_cast<double>(dark_cnt) / static_cast<double>(ring_luma.size());
+
+                // Multi-sector normalized radial transmission + azimuth consensus: handles bright
+                // overcast sky vs ground while rejecting single-sector dark foreground objects.
+                int populated_sectors = 0;
+                int dark_sectors = 0;
+                int sectors_ge65 = 0;
+                int sectors_lt25 = 0;
+                std::vector<double> sec_ratios;
+                sec_ratios.reserve(kSectors);
+                for (int s = 0; s < kSectors; ++s) {
+                    if (sec_luma[s].size() < 6)
+                        continue;
+                    ++populated_sectors;
+                    std::sort(sec_luma[s].begin(), sec_luma[s].end());
+                    const double sp10 = static_cast<double>(sec_luma[s][sec_luma[s].size() / 10u]);
+                    const double sp50 = static_cast<double>(sec_luma[s][sec_luma[s].size() / 2u]);
+                    const double sdf = static_cast<double>(sec_dark[s]) / static_cast<double>(sec_luma[s].size());
+                    const double ratio = (sec_ref_med[s] >= 15.0) ? (sp50 / sec_ref_med[s]) : 1.0;
+                    sec_ratios.push_back(ratio);
+                    if (ratio >= 0.65)
+                        ++sectors_ge65;
+                    if (ratio < 0.25 || sp50 <= 20.0)
+                        ++sectors_lt25;
+                    const bool sec_cliff =
+                        (sp50 <= 24.0) ||
+                        (sec_ref_med[s] >= 35.0 && ratio <= 0.40 && sdf >= std::max(0.25, ref_dark_frac + 0.15)) ||
+                        (ref_p10 >= 28.0 && sp10 <= 0.35 * ref_p10 && sdf >= std::max(0.25, ref_dark_frac + 0.15)) ||
+                        (ref_p50 >= 55.0 && sp50 <= 0.35 * ref_p50 && sdf >= 0.30);
+                    if (sec_cliff)
+                        ++dark_sectors;
+                }
+                double med_ratio = 1.0;
+                if (!sec_ratios.empty()) {
+                    std::sort(sec_ratios.begin(), sec_ratios.end());
+                    med_ratio = sec_ratios[sec_ratios.size() / 2u];
+                }
+                const bool sector_consensus =
+                    populated_sectors >= 4 && (dark_sectors * 8 >= populated_sectors * 5);
+                const bool global_cliff =
+                    (p50 <= 22.0) ||
+                    (ref_p10 >= 32.0 && p10 <= 0.35 * ref_p10 && df >= std::max(0.25, ref_dark_frac + 0.18)) ||
+                    (ref_p50 >= 55.0 && p50 <= 0.35 * ref_p50 && df >= 0.30);
+                if (baffle_ri < 0 && populated_sectors >= 4 && sectors_lt25 * 4 >= populated_sectors * 3)
+                    baffle_ri = static_cast<int>(rings.size());
+                rings.push_back(RingStat{r, p10, p50, df, med_ratio, populated_sectors, sectors_ge65,
+                                         sectors_lt25, global_cliff && sector_consensus});
+            }
+
+            const size_t persist_span = static_cast<size_t>(std::max(2.0, std::round(0.04 * min_dim / dr)));
+            for (size_t i = 0; i + 1 < rings.size(); ++i) {
+                if (!rings[i].dark_cliff || !rings[i + 1].dark_cliff)
+                    continue;
+                // Confirm darkening persists outward (rejects isolated dark foreground objects near the rim).
+                const size_t end = std::min(rings.size(), i + persist_span);
+                double sum_df = 0.0;
+                double sum_p50 = 0.0;
+                for (size_t j = i; j < end; ++j) {
+                    sum_df += rings[j].dark_frac;
+                    sum_p50 += rings[j].p50;
+                }
+                const double cnt = static_cast<double>(end - i);
+                if ((sum_df / cnt) >= 0.35 || (sum_p50 / cnt) <= 0.45 * std::max(1.0, ref_p50)) {
+                    r_raw = std::min(r_raw, rings[i].r);
+                    break;
+                }
+            }
+
+            // Also walk inward from the hard optical baffle using per-sector normalized transmission so
+            // overexposed sky sectors cannot hide severe radial vignetting on the ground/building rim.
+            if (baffle_ri >= 0) {
+                for (int ri = baffle_ri; ri >= 0; --ri) {
+                    const auto& rg = rings[static_cast<size_t>(ri)];
+                    if (rg.pop_sectors >= 4 && rg.med_ratio >= 0.75 && rg.sectors_ge65 * 8 >= rg.pop_sectors * 5) {
+                        r_raw = std::min(r_raw, rg.r);
+                        break;
+                    }
+                }
+            }
+        }
+
+        const double inset = std::max(0.0, inset_fraction) * min_dim;
+        double r_keep = r_raw - inset;
+        // Circular fisheyes with dark corners sit inside or near the inscribed sensor circle; never spill past it into bezel crescents.
+        r_keep = std::min(r_keep, 0.490 * min_dim);
+        if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(static_cast<double>(width), static_cast<double>(height))) {
+            return r_keep;
+        }
+        return std::nullopt;
+    }
+
 } // namespace lfs::slam

@@ -189,23 +189,7 @@ namespace lfs::training::kernels {
             const int i01 = i00 + 1;
             const int i10 = i00 + src_w;
             const int i11 = i10 + 1;
-            const float pa = load_luma(img, sn, i00);
-            const float pb = load_luma(img, sn, i01);
-            const float pc = load_luma(img, sn, i10);
-            const float pd = load_luma(img, sn, i11);
-            const float ta = load_luma(tgt, sn, i00);
-            const float tb = load_luma(tgt, sn, i01);
-            const float tc = load_luma(tgt, sn, i10);
-            const float td = load_luma(tgt, sn, i11);
             const int di = y * dst_w + x;
-            hp[di] = 0.25f * (pa + pb + pc + pd);
-            hp[dn + di] = 0.25f * (pa - pb + pc - pd);
-            hp[2 * dn + di] = 0.25f * (pa + pb - pc - pd);
-            hp[3 * dn + di] = 0.25f * (pa - pb - pc + pd);
-            ht[di] = 0.25f * (ta + tb + tc + td);
-            ht[dn + di] = 0.25f * (ta - tb + tc - td);
-            ht[2 * dn + di] = 0.25f * (ta + tb - tc - td);
-            ht[3 * dn + di] = 0.25f * (ta - tb - tc + td);
             if (hm != nullptr) {
                 const auto w_at = [&](const int idx) {
                     const float mw = mask != nullptr ? mask_weight(mask, idx) : 1.0f;
@@ -216,8 +200,36 @@ namespace lfs::training::kernels {
                 const float m1 = w_at(i01);
                 const float m2 = w_at(i10);
                 const float m3 = w_at(i11);
-                hm[di] = fminf(fminf(m0, m1), fminf(m2, m3));
+                const float hm_val = fminf(fminf(m0, m1), fminf(m2, m3));
+                hm[di] = hm_val;
+                if (!(hm_val > 0.0f)) {
+                    hp[di] = 0.0f;
+                    hp[dn + di] = 0.0f;
+                    hp[2 * dn + di] = 0.0f;
+                    hp[3 * dn + di] = 0.0f;
+                    ht[di] = 0.0f;
+                    ht[dn + di] = 0.0f;
+                    ht[2 * dn + di] = 0.0f;
+                    ht[3 * dn + di] = 0.0f;
+                    return;
+                }
             }
+            const float pa = load_luma(img, sn, i00);
+            const float pb = load_luma(img, sn, i01);
+            const float pc = load_luma(img, sn, i10);
+            const float pd = load_luma(img, sn, i11);
+            const float ta = load_luma(tgt, sn, i00);
+            const float tb = load_luma(tgt, sn, i01);
+            const float tc = load_luma(tgt, sn, i10);
+            const float td = load_luma(tgt, sn, i11);
+            hp[di] = 0.25f * (pa + pb + pc + pd);
+            hp[dn + di] = 0.25f * (pa - pb + pc - pd);
+            hp[2 * dn + di] = 0.25f * (pa + pb - pc - pd);
+            hp[3 * dn + di] = 0.25f * (pa - pb - pc + pd);
+            ht[di] = 0.25f * (ta + tb + tc + td);
+            ht[dn + di] = 0.25f * (ta - tb + tc - td);
+            ht[2 * dn + di] = 0.25f * (ta + tb - tc - td);
+            ht[3 * dn + di] = 0.25f * (ta - tb - tc + td);
         }
 
         __global__ void haar_2x2_from_ll_kernel(
@@ -233,9 +245,25 @@ namespace lfs::training::kernels {
             const int i01 = i00 + 1;
             const int i10 = i00 + src_w;
             const int i11 = i10 + 1;
+            const int di = y * dst_w + x;
+            if (hm != nullptr) {
+                const float m0 = src_m[i00], m1 = src_m[i01], m2 = src_m[i10], m3 = src_m[i11];
+                const float hm_val = fminf(fminf(m0, m1), fminf(m2, m3));
+                hm[di] = hm_val;
+                if (!(hm_val > 0.0f)) {
+                    hp[di] = 0.0f;
+                    hp[dn + di] = 0.0f;
+                    hp[2 * dn + di] = 0.0f;
+                    hp[3 * dn + di] = 0.0f;
+                    ht[di] = 0.0f;
+                    ht[dn + di] = 0.0f;
+                    ht[2 * dn + di] = 0.0f;
+                    ht[3 * dn + di] = 0.0f;
+                    return;
+                }
+            }
             const float pa = src_p[i00], pb = src_p[i01], pc = src_p[i10], pd = src_p[i11];
             const float ta = src_t[i00], tb = src_t[i01], tc = src_t[i10], td = src_t[i11];
-            const int di = y * dst_w + x;
             hp[di] = 0.25f * (pa + pb + pc + pd);
             hp[dn + di] = 0.25f * (pa - pb + pc - pd);
             hp[2 * dn + di] = 0.25f * (pa + pb - pc - pd);
@@ -244,10 +272,6 @@ namespace lfs::training::kernels {
             ht[dn + di] = 0.25f * (ta - tb + tc - td);
             ht[2 * dn + di] = 0.25f * (ta + tb - tc - td);
             ht[3 * dn + di] = 0.25f * (ta - tb - tc + td);
-            if (hm != nullptr) {
-                const float m0 = src_m[i00], m1 = src_m[i01], m2 = src_m[i10], m3 = src_m[i11];
-                hm[di] = fminf(fminf(m0, m1), fminf(m2, m3));
-            }
         }
 
         __global__ __launch_bounds__(256, 4) void haar_energy3_forward(
@@ -310,6 +334,9 @@ namespace lfs::training::kernels {
                         }
                     }
                 }
+
+                if (!__syncthreads_or(valid))
+                    continue;
 
                 float ploss = 0.0f;
                 for (int b = 1; b <= 3; ++b) {
@@ -397,6 +424,7 @@ namespace lfs::training::kernels {
             }
             __syncthreads();
 
+            bool any_valid = false;
             for (int k = thread; k < CY * CX; k += TILE_X * TILE_Y) {
                 const int ly = k / CX;
                 const int lx = k - ly * CX;
@@ -415,73 +443,77 @@ namespace lfs::training::kernels {
                         }
                     }
                 }
-                valid_m_s[ly][lx] = valid ? mask_s[ly + 1][lx + 1] : 0.0f;
+                const float vm = valid ? mask_s[ly + 1][lx + 1] : 0.0f;
+                valid_m_s[ly][lx] = vm;
+                any_valid |= (vm > 0.0f);
             }
-            __syncthreads();
+            const bool tile_has_valid = __syncthreads_or(any_valid);
 
             float gw[3] = {0.0f, 0.0f, 0.0f};
-            for (int b = 1; b <= 3; ++b) {
-                const int boff = b * n;
-                for (int k = thread; k < HY * HX; k += TILE_X * TILE_Y) {
-                    const int ly = k / HX;
-                    const int lx = k - ly * HX;
-                    const int x = x0 + lx - 2;
-                    const int y = y0 + ly - 2;
-                    if (x >= 0 && x < width && y >= 0 && y < height) {
-                        const int idx = y * width + x;
-                        wp_s[ly][lx] = hp[boff + idx];
-                        wt_s[ly][lx] = ht[boff + idx];
-                    } else {
-                        wp_s[ly][lx] = 0.0f;
-                        wt_s[ly][lx] = 0.0f;
+            if (tile_has_valid) {
+                for (int b = 1; b <= 3; ++b) {
+                    const int boff = b * n;
+                    for (int k = thread; k < HY * HX; k += TILE_X * TILE_Y) {
+                        const int ly = k / HX;
+                        const int lx = k - ly * HX;
+                        const int x = x0 + lx - 2;
+                        const int y = y0 + ly - 2;
+                        if (x >= 0 && x < width && y >= 0 && y < height) {
+                            const int idx = y * width + x;
+                            wp_s[ly][lx] = hp[boff + idx];
+                            wt_s[ly][lx] = ht[boff + idx];
+                        } else {
+                            wp_s[ly][lx] = 0.0f;
+                            wt_s[ly][lx] = 0.0f;
+                        }
                     }
-                }
-                __syncthreads();
+                    __syncthreads();
 
-                for (int k = thread; k < CY * CX; k += TILE_X * TILE_Y) {
-                    const int ly = k / CX;
-                    const int lx = k - ly * CX;
-                    const float m = valid_m_s[ly][lx];
-                    if (m > 0.0f) {
-                        float sp2 = 0.0f, st2 = 0.0f;
+                    for (int k = thread; k < CY * CX; k += TILE_X * TILE_Y) {
+                        const int ly = k / CX;
+                        const int lx = k - ly * CX;
+                        const float m = valid_m_s[ly][lx];
+                        if (m > 0.0f) {
+                            float sp2 = 0.0f, st2 = 0.0f;
+#pragma unroll
+                            for (int dy = -1; dy <= 1; ++dy) {
+#pragma unroll
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const float pv = wp_s[ly + 1 + dy][lx + 1 + dx];
+                                    const float tv = wt_s[ly + 1 + dy][lx + 1 + dx];
+                                    sp2 += pv * pv;
+                                    st2 += tv * tv;
+                                }
+                            }
+                            constexpr float kInv9 = 1.0f / 9.0f;
+                            const float ep = sqrtf(sp2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
+                            const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
+                            const float diff = ep - et;
+                            const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
+                            const float d_ep = dir_w * (diff / charbonnier_norm(diff, epsilon * epsilon));
+                            coeff_s[ly][lx] = (m * d_ep * kInv9) / ep;
+                        } else {
+                            coeff_s[ly][lx] = 0.0f;
+                        }
+                    }
+                    __syncthreads();
+
+                    const int x = x0 + static_cast<int>(threadIdx.x);
+                    const int y = y0 + static_cast<int>(threadIdx.y);
+                    if (x < width && y < height) {
+                        const float wp_q = wp_s[threadIdx.y + 2][threadIdx.x + 2];
+                        float sum_c = 0.0f;
 #pragma unroll
                         for (int dy = -1; dy <= 1; ++dy) {
 #pragma unroll
                             for (int dx = -1; dx <= 1; ++dx) {
-                                const float pv = wp_s[ly + 1 + dy][lx + 1 + dx];
-                                const float tv = wt_s[ly + 1 + dy][lx + 1 + dx];
-                                sp2 += pv * pv;
-                                st2 += tv * tv;
+                                sum_c += coeff_s[static_cast<int>(threadIdx.y) + 1 + dy][static_cast<int>(threadIdx.x) + 1 + dx];
                             }
                         }
-                        constexpr float kInv9 = 1.0f / 9.0f;
-                        const float ep = sqrtf(sp2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
-                        const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
-                        const float diff = ep - et;
-                        const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
-                        const float d_ep = dir_w * (diff / charbonnier_norm(diff, epsilon * epsilon));
-                        coeff_s[ly][lx] = (m * d_ep * kInv9) / ep;
-                    } else {
-                        coeff_s[ly][lx] = 0.0f;
+                        gw[b - 1] = scale * (wp_q * sum_c);
                     }
+                    __syncthreads();
                 }
-                __syncthreads();
-
-                const int x = x0 + static_cast<int>(threadIdx.x);
-                const int y = y0 + static_cast<int>(threadIdx.y);
-                if (x < width && y < height) {
-                    const float wp_q = wp_s[threadIdx.y + 2][threadIdx.x + 2];
-                    float sum_c = 0.0f;
-#pragma unroll
-                    for (int dy = -1; dy <= 1; ++dy) {
-#pragma unroll
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            sum_c += coeff_s[static_cast<int>(threadIdx.y) + 1 + dy][static_cast<int>(threadIdx.x) + 1 + dx];
-                        }
-                    }
-                    gw[b - 1] = scale * (wp_q * sum_c);
-                }
-                __syncthreads();
             }
 
             const int x = x0 + static_cast<int>(threadIdx.x);
@@ -489,6 +521,8 @@ namespace lfs::training::kernels {
             if (x >= width || y >= height)
                 return;
             const float g_ll = src_gll != nullptr ? src_gll[y * width + x] : 0.0f;
+            if (!tile_has_valid && g_ll == 0.0f && dst_rgb_grad != nullptr)
+                return;
             const float g_lh = gw[0], g_hl = gw[1], g_hh = gw[2];
             const float ga = 0.25f * (g_ll + g_lh + g_hl + g_hh);
             const float gb = 0.25f * (g_ll - g_lh + g_hl - g_hh);
@@ -545,20 +579,42 @@ namespace lfs::training::kernels {
                 const int x0 = tx * TILE_X;
                 const int y0 = ty * TILE_Y;
 
-                for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
-                    const int ly = k / SW;
-                    const int lx = k - ly * SW;
-                    const int gx = x0 + lx - 1;
-                    const int gy = y0 + ly - 1;
-                    if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
-                        const int j = gy * width + gx;
-                        s_res[ly][lx] = residual_luminance(image, target, n, j);
-                        if (mask != nullptr)
-                            s_w[ly][lx] = mask_weight(mask, j);
-                    } else {
-                        s_res[ly][lx] = 0.0f;
-                        if (mask != nullptr)
-                            s_w[ly][lx] = 0.0f;
+                if (mask != nullptr) {
+                    bool any_w = false;
+                    for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                        const int ly = k / SW;
+                        const int lx = k - ly * SW;
+                        const int gx = x0 + lx - 1;
+                        const int gy = y0 + ly - 1;
+                        const float w = (gx >= 0 && gx < width && gy >= 0 && gy < height)
+                                            ? mask_weight(mask, gy * width + gx)
+                                            : 0.0f;
+                        s_w[ly][lx] = w;
+                        any_w |= (w > 0.0f);
+                    }
+                    if (!__syncthreads_or(any_w)) {
+                        if (measure != nullptr && x0 + ltx < width && y0 + lty < height)
+                            weight_sum += 1.0f;
+                        continue;
+                    }
+                    for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                        const int ly = k / SW;
+                        const int lx = k - ly * SW;
+                        const int gx = x0 + lx - 1;
+                        const int gy = y0 + ly - 1;
+                        s_res[ly][lx] = (gx >= 0 && gx < width && gy >= 0 && gy < height && s_w[ly][lx] > 0.0f)
+                                            ? residual_luminance(image, target, n, gy * width + gx)
+                                            : 0.0f;
+                    }
+                } else {
+                    for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                        const int ly = k / SW;
+                        const int lx = k - ly * SW;
+                        const int gx = x0 + lx - 1;
+                        const int gy = y0 + ly - 1;
+                        s_res[ly][lx] = (gx >= 0 && gx < width && gy >= 0 && gy < height)
+                                            ? residual_luminance(image, target, n, gy * width + gx)
+                                            : 0.0f;
                     }
                 }
                 __syncthreads();
@@ -637,14 +693,47 @@ namespace lfs::training::kernels {
             const int thread = static_cast<int>(threadIdx.y) * TILE_X + static_cast<int>(threadIdx.x);
             const float eps_sq = epsilon * epsilon;
 
-            for (int k = thread; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
-                const int ly = k / (TILE_X + 4);
-                const int lx = k - ly * (TILE_X + 4);
-                const int x = x0 + lx - 2, y = y0 + ly - 2;
-                const bool inside = x >= 0 && x < width && y >= 0 && y < height;
-                residual[ly][lx] = inside ? residual_luminance(image, target, n, y * width + x) : 0.0f;
-                if (mask != nullptr)
-                    weight[ly][lx] = inside ? mask_weight(mask, y * width + x) : 0.0f;
+            if (mask != nullptr) {
+                bool any_w = false;
+                for (int k = thread; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
+                    const int ly = k / (TILE_X + 4);
+                    const int lx = k - ly * (TILE_X + 4);
+                    const int x = x0 + lx - 2, y = y0 + ly - 2;
+                    const bool inside = x >= 0 && x < width && y >= 0 && y < height;
+                    const float w = inside ? mask_weight(mask, y * width + x) : 0.0f;
+                    weight[ly][lx] = w;
+                    any_w |= (w > 0.0f);
+                }
+                if (!__syncthreads_or(any_w)) {
+                    if (extra_grad != nullptr) {
+                        const int x = x0 + static_cast<int>(threadIdx.x);
+                        const int y = y0 + static_cast<int>(threadIdx.y);
+                        if (x < width && y < height) {
+                            const int i = y * width + x;
+                            gradient[i] += extra_grad[i];
+                            gradient[n + i] += extra_grad[n + i];
+                            gradient[2 * n + i] += extra_grad[2 * n + i];
+                        }
+                    }
+                    return;
+                }
+                for (int k = thread; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
+                    const int ly = k / (TILE_X + 4);
+                    const int lx = k - ly * (TILE_X + 4);
+                    const int x = x0 + lx - 2, y = y0 + ly - 2;
+                    const bool inside = x >= 0 && x < width && y >= 0 && y < height;
+                    residual[ly][lx] = (inside && weight[ly][lx] > 0.0f)
+                                           ? residual_luminance(image, target, n, y * width + x)
+                                           : 0.0f;
+                }
+            } else {
+                for (int k = thread; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
+                    const int ly = k / (TILE_X + 4);
+                    const int lx = k - ly * (TILE_X + 4);
+                    const int x = x0 + lx - 2, y = y0 + ly - 2;
+                    const bool inside = x >= 0 && x < width && y >= 0 && y < height;
+                    residual[ly][lx] = inside ? residual_luminance(image, target, n, y * width + x) : 0.0f;
+                }
             }
             __syncthreads();
             for (int k = thread; k < (TILE_Y + 2) * (TILE_X + 2); k += TILE_X * TILE_Y) {

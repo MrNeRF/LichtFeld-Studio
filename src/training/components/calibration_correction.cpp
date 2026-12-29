@@ -5,6 +5,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace lfs::training {
@@ -13,9 +14,72 @@ namespace lfs::training {
     CalibrationCorrection::CalibrationCorrection(int slots)
         : CalibrationCorrection(slots, training_step) {}
 
+    CalibrationCorrection::CalibrationCorrection(int lens_slots, std::vector<int> slot_map, int batch_size)
+        : step_(shared_training_step),
+          slot_map_(std::move(slot_map)),
+          shared_batch_size_(std::max(1, batch_size)),
+          shared_accum_count_(static_cast<size_t>(std::max(0, lens_slots)), 0),
+          field_(Tensor::zeros({static_cast<size_t>(lens_slots), size_t(grid), size_t(grid), 2}, Device::CUDA)) {}
+
     CalibrationCorrection::CalibrationCorrection(int slots, float step)
         : step_(step),
           field_(Tensor::zeros({static_cast<size_t>(slots), size_t(grid), size_t(grid), 2}, Device::CUDA)) {}
+
+    int CalibrationCorrection::slot_for(const int photo_slot) const noexcept {
+        if (slot_map_.empty())
+            return photo_slot;
+        if (photo_slot < 0 || static_cast<size_t>(photo_slot) >= slot_map_.size())
+            return -1;
+        return slot_map_[static_cast<size_t>(photo_slot)];
+    }
+
+    void CalibrationCorrection::set_loaded_field_cpu(Tensor field_cpu) {
+        if (!field_cpu.is_valid() || field_cpu.numel() == 0) {
+            loaded_field_cpu_ = {};
+            return;
+        }
+        if (field_cpu.device() != Device::CPU)
+            field_cpu = field_cpu.cpu();
+        if (field_cpu.dtype() != DataType::Float32)
+            field_cpu = field_cpu.to(DataType::Float32);
+        loaded_field_cpu_ = field_cpu.contiguous();
+    }
+
+    float CalibrationCorrection::loaded_max_displacement_px_for_photo(const int photo_slot,
+                                                                      const float fx_render,
+                                                                      const float fy_render) const noexcept {
+        if (!std::isfinite(fx_render) || !std::isfinite(fy_render))
+            return std::numeric_limits<float>::infinity();
+        if (!loaded_field_cpu_.is_valid() || loaded_field_cpu_.numel() == 0)
+            return 0.0f;
+        if (loaded_field_cpu_.device() != Device::CPU ||
+            loaded_field_cpu_.dtype() != DataType::Float32 ||
+            !loaded_field_cpu_.is_contiguous() ||
+            loaded_field_cpu_.ndim() < 1) {
+            return std::numeric_limits<float>::infinity();
+        }
+        const int slot = slot_for(photo_slot);
+        const size_t num_slots = loaded_field_cpu_.shape()[0];
+        if (slot < 0 || static_cast<size_t>(slot) >= num_slots || num_slots == 0)
+            return std::numeric_limits<float>::infinity();
+        const size_t floats_per_slot = loaded_field_cpu_.numel() / num_slots;
+        const float sx = std::abs(fx_render) * 0.001f;
+        const float sy = std::abs(fy_render) * 0.001f;
+        const float* slot_ptr = loaded_field_cpu_.ptr<float>() + static_cast<size_t>(slot) * floats_per_slot;
+        float max_px = 0.0f;
+        for (size_t i = 0; i + 1 < floats_per_slot; i += 2) {
+            const float dx = slot_ptr[i];
+            const float dy = slot_ptr[i + 1];
+            if (!std::isfinite(dx) || !std::isfinite(dy))
+                return std::numeric_limits<float>::infinity();
+            max_px = std::max(max_px, std::hypot(dx * sx, dy * sy));
+        }
+        return max_px;
+    }
+
+    void CalibrationCorrection::reset_shared_accumulators() {
+        std::fill(shared_accum_count_.begin(), shared_accum_count_.end(), 0);
+    }
 
     CalibrationCorrection::Lens CalibrationCorrection::lens(CameraModelType model, float fx, float fy, int width, int height) {
         // An equirectangular camera carries only a placeholder focal length.
@@ -29,6 +93,14 @@ namespace lfs::training {
             return 0.f;
         // Smoothstep from full updates at halfway to fixed targets for the last quarter.
         const double t = std::clamp(3.0 - 4.0 * iteration / iterations, 0.0, 1.0);
+        return static_cast<float>(t * t * (3.0 - 2.0 * t));
+    }
+
+    float CalibrationCorrection::shared_update_scale(const int iteration, const int iterations) {
+        if (iterations <= 0)
+            return 0.f;
+        // Full updates through 40%, smoothstep taper to zero at 60%, frozen for the last 40%.
+        const double t = std::clamp(3.0 - 5.0 * iteration / iterations, 0.0, 1.0);
         return static_cast<float>(t * t * (3.0 - 2.0 * t));
     }
 
@@ -108,7 +180,13 @@ namespace lfs::training {
         if (lengths.empty())
             lengths.push_back(0);
         std::sort(lengths.begin(), lengths.end());
-        LOG_INFO("Calibration correction at {}: {} rows moved, |u| median {:.4f}, p95 {:.4f}, max {:.4f} mrad",
-                 iteration, moved, lengths[(lengths.size() - 1) / 2], lengths[(lengths.size() - 1) * 95 / 100], lengths.back());
+        if (is_shared()) {
+            LOG_INFO("Calibration correction (shared per-lens) at {}: {} of {} lens rows moved (batch={}), |u| median {:.4f}, p95 {:.4f}, max {:.4f} mrad",
+                     iteration, moved, field_.shape()[0], shared_batch_size_,
+                     lengths[(lengths.size() - 1) / 2], lengths[(lengths.size() - 1) * 95 / 100], lengths.back());
+        } else {
+            LOG_INFO("Calibration correction at {}: {} rows moved, |u| median {:.4f}, p95 {:.4f}, max {:.4f} mrad",
+                     iteration, moved, lengths[(lengths.size() - 1) / 2], lengths[(lengths.size() - 1) * 95 / 100], lengths.back());
+        }
     }
 } // namespace lfs::training

@@ -3640,6 +3640,26 @@ namespace lfs::vis {
         }
         auto* preview_trainer = live_trainer;
         std::optional<std::shared_lock<std::shared_mutex>> preview_read_lock;
+        // Declared after preview_read_lock so endModelRead() always records its CUDA completion
+        // event BEFORE preview_read_lock unlocks model_access_mutex_.
+        struct StoppedPreviewReadGuard {
+            lfs::training::Trainer* trainer = nullptr;
+            cudaStream_t stream = nullptr;
+            StoppedPreviewReadGuard() = default;
+            StoppedPreviewReadGuard(const StoppedPreviewReadGuard&) = delete;
+            StoppedPreviewReadGuard& operator=(const StoppedPreviewReadGuard&) = delete;
+            ~StoppedPreviewReadGuard() {
+                if (trainer) {
+                    try {
+                        trainer->endModelRead(stream);
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("StoppedPreviewReadGuard: endModelRead failed: {}", e.what());
+                    } catch (...) {
+                        LOG_ERROR("StoppedPreviewReadGuard: endModelRead failed with unknown error");
+                    }
+                }
+            }
+        } stopped_preview_read_guard;
         bool preview_lock_contended = false;
         if (!is_training && trainer_manager) {
             preview_trainer = trainer_manager->getTrainer();
@@ -3648,7 +3668,21 @@ namespace lfs::vis {
                     preview_trainer->getModelAccessMutex(), std::try_to_lock);
                 if (candidate.owns_lock()) {
                     preview_read_lock.emplace(std::move(candidate));
+                    const cudaStream_t preview_stream =
+                        (vksplat_viewport_renderer_ && vksplat_viewport_renderer_->renderStream())
+                            ? vksplat_viewport_renderer_->renderStream()
+                            : lfs::core::getCurrentCUDAStream();
+                    (void)preview_trainer->beginModelRead(preview_stream);
+                    stopped_preview_read_guard.trainer = preview_trainer;
+                    stopped_preview_read_guard.stream = preview_stream;
                 } else {
+                    if (frame_settings.apply_appearance_correction && preview_trainer->hasPPISP()) {
+                        if (frame_dirty != 0)
+                            queueLockRetry(vksplatSharedScratchRetryDirty(frame_dirty));
+                        render_lock.reset();
+                        return has_cached_viewport_output ? cached_frame_result(true)
+                                                          : VulkanFrameResult{.deferred = true};
+                    }
                     preview_lock_contended = true;
                     preview_trainer = nullptr;
                 }

@@ -28,6 +28,7 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
+#include "core/distortion_model.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
@@ -1703,9 +1704,17 @@ namespace lfs::training {
         solid_penalty_grad_alpha_ = {};
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
+        // Free GPU guard mask tensors under render_mutex_ (serializing against stopped-state
+        // setParams() guard refreshes) while keeping the small CPU guard metadata valid across
+        // training boundaries so post-stop setParams() updates never fall back to rectangular bounds.
+        {
+            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            fisheye_aperture_guard_masks_.clear();
+        }
         skybox_black_bg_ = {};
         clearBackgroundImageCache();
         pipelined_mask_ = {};
+        pipelined_mask_revision_ = 0;
         pipelined_depth_ = {};
         pipelined_normal_ = {};
         pipelined_prior_target_width_ = 0;
@@ -1837,6 +1846,8 @@ namespace lfs::training {
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
         calibration_correction_.reset();
+        empty_ignore_mask_flag_dev_ = {};
+        empty_ignore_mask_checked_once_ = false;
         skybox_.reset();
         skybox_state_.store(SkyboxState::Off, std::memory_order_release);
         skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
@@ -1851,12 +1862,16 @@ namespace lfs::training {
         clear_skybox_snapshot();
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
+        fisheye_aperture_guards_.clear();
+        fisheye_aperture_guard_masks_.clear();
+        fisheye_aperture_guards_valid_ = false;
         skybox_black_bg_ = {};
         ppisp_exif_exposure_mean_.reset();
         latest_evaluation_.reset();
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
+        eval_ppisp_nearest_exif_.store(0);
         popspa_controller_.reset();
         popspa_optimizer_.reset();
         popspa_dataset_validated_ = false;
@@ -2272,11 +2287,172 @@ namespace lfs::training {
         return camera_slots;
     }
 
-    lfs::Status Trainer::initialize_calibration_correction() {
+    lfs::Result<std::unique_ptr<CalibrationCorrection>> Trainer::create_calibration_correction(
+        const bool force_per_photograph) const {
         auto slots = camera_slot_count();
         if (!slots)
-            return lfs::Status::failure(std::move(slots).error());
-        calibration_correction_ = std::make_unique<CalibrationCorrection>(*slots);
+            return std::move(slots).error();
+        const bool lidar_locked =
+            params_.optimization.use_lidar_priors ||
+            core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                core::param::kTrainingProfileLidar;
+        if (!force_per_photograph && !lidar_locked && train_dataset_ && parent_charts_.empty()) {
+            const auto& train_cams = train_dataset_->get_cameras();
+            const auto lens_suffix = [](const std::string_view name) -> int {
+                auto stem = name;
+                const auto slash = stem.find_last_of("/\\");
+                if (slash != std::string_view::npos)
+                    stem = stem.substr(slash + 1);
+                const auto dot = stem.find_last_of('.');
+                if (dot != std::string_view::npos)
+                    stem = stem.substr(0, dot);
+                if (stem.ends_with("_lens1"))
+                    return 1;
+                if (stem.ends_with("_lens2"))
+                    return 2;
+                return 0;
+            };
+            struct LensSpec {
+                core::CameraModelType model = core::CameraModelType::PINHOLE;
+                int width = 0;
+                int height = 0;
+                double fx_norm = 0.0;
+                double fy_norm = 0.0;
+                double cx_norm = 0.0;
+                double cy_norm = 0.0;
+                int num_distortion = 0;
+                float distortion[12]{};
+                float domain_limit = 0.0f;
+                int slot = -1;
+                std::unordered_set<int> train_uids;
+            };
+            const auto matches_spec = [](const LensSpec& spec, const core::Camera& cam,
+                                         const lfs::core::NativeLens& native_lens) -> bool {
+                const int cw = cam.camera_width() > 0 ? cam.camera_width() : cam.image_width();
+                const int ch = cam.camera_height() > 0 ? cam.camera_height() : cam.image_height();
+                if (cw <= 0 || ch <= 0)
+                    return false;
+                const double fx_norm = static_cast<double>(cam.focal_x()) / static_cast<double>(cw);
+                const double fy_norm = static_cast<double>(cam.focal_y()) / static_cast<double>(ch);
+                const double cx_norm = static_cast<double>(cam.center_x()) / static_cast<double>(cw);
+                const double cy_norm = static_cast<double>(cam.center_y()) / static_cast<double>(ch);
+                const double tol_fx = std::max(1e-3, std::abs(spec.fx_norm) * 1e-2);
+                const double tol_fy = std::max(1e-3, std::abs(spec.fy_norm) * 1e-2);
+                if (spec.model != cam.camera_model_type() ||
+                    spec.width != cw || spec.height != ch ||
+                    spec.num_distortion != native_lens.num_distortion ||
+                    std::abs(spec.fx_norm - fx_norm) > tol_fx ||
+                    std::abs(spec.fy_norm - fy_norm) > tol_fy ||
+                    std::abs(spec.cx_norm - cx_norm) > 1e-3 ||
+                    std::abs(spec.cy_norm - cy_norm) > 1e-3 ||
+                    std::abs(spec.domain_limit - native_lens.domain_limit) > 1e-3f) {
+                    return false;
+                }
+                for (int k = 0; k < spec.num_distortion && k < 12; ++k) {
+                    if (std::abs(spec.distortion[k] - native_lens.distortion[k]) > 1e-4f)
+                        return false;
+                }
+                return true;
+            };
+            bool eligible = !train_cams.empty();
+            std::map<std::pair<int, int>, LensSpec> lenses;
+            for (const auto& cam : train_cams) {
+                if (!cam || !renders_through_calibrated_lens(*cam)) {
+                    eligible = false;
+                    break;
+                }
+                const auto native_lens = lfs::core::resolve_native_lens(*cam);
+                if (!native_lens) {
+                    eligible = false;
+                    break;
+                }
+                const int uid = cam->photograph_uid();
+                if (uid < 0 || uid >= *slots) {
+                    eligible = false;
+                    break;
+                }
+                const int cw = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+                const int ch = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
+                if (cw <= 0 || ch <= 0) {
+                    eligible = false;
+                    break;
+                }
+                const auto key = std::pair{cam->camera_id(), lens_suffix(cam->image_name())};
+                auto [it, inserted] = lenses.try_emplace(key);
+                auto& spec = it->second;
+                if (inserted) {
+                    spec.model = cam->camera_model_type();
+                    spec.width = cw;
+                    spec.height = ch;
+                    spec.fx_norm = static_cast<double>(cam->focal_x()) / static_cast<double>(cw);
+                    spec.fy_norm = static_cast<double>(cam->focal_y()) / static_cast<double>(ch);
+                    spec.cx_norm = static_cast<double>(cam->center_x()) / static_cast<double>(cw);
+                    spec.cy_norm = static_cast<double>(cam->center_y()) / static_cast<double>(ch);
+                    spec.num_distortion = native_lens->num_distortion;
+                    for (int k = 0; k < 12; ++k)
+                        spec.distortion[k] = native_lens->distortion[k];
+                    spec.domain_limit = native_lens->domain_limit;
+                } else if (!matches_spec(spec, *cam, *native_lens)) {
+                    eligible = false;
+                    break;
+                }
+                spec.train_uids.insert(uid);
+            }
+            size_t min_photos = std::numeric_limits<size_t>::max();
+            size_t total_train_photos = 0;
+            if (eligible && !lenses.empty()) {
+                int next_slot = 0;
+                for (auto& [key, spec] : lenses) {
+                    spec.slot = next_slot++;
+                    min_photos = std::min(min_photos, spec.train_uids.size());
+                    total_train_photos += spec.train_uids.size();
+                }
+                if (min_photos < 8)
+                    eligible = false;
+            } else {
+                eligible = false;
+            }
+            if (eligible) {
+                std::vector<int> slot_map(static_cast<size_t>(*slots), -1);
+                auto all_cams = scene_->getAllCameras();
+                all_cams.insert(all_cams.end(), train_cams.begin(), train_cams.end());
+                if (val_dataset_) {
+                    const auto& val_cams = val_dataset_->get_cameras();
+                    all_cams.insert(all_cams.end(), val_cams.begin(), val_cams.end());
+                }
+                for (const auto& cam : all_cams) {
+                    if (!cam || !renders_through_calibrated_lens(*cam))
+                        continue;
+                    const int uid = cam->photograph_uid();
+                    if (uid < 0 || uid >= *slots)
+                        continue;
+                    const auto native_lens = lfs::core::resolve_native_lens(*cam);
+                    if (!native_lens)
+                        continue;
+                    const auto key = std::pair{cam->camera_id(), lens_suffix(cam->image_name())};
+                    if (const auto it = lenses.find(key); it != lenses.end() && matches_spec(it->second, *cam, *native_lens))
+                        slot_map[static_cast<size_t>(uid)] = it->second.slot;
+                }
+                const bool all_train_mapped = std::ranges::all_of(train_cams, [&](const auto& cam) {
+                    return slot_map[static_cast<size_t>(cam->photograph_uid())] >= 0;
+                });
+                if (all_train_mapped) {
+                    const int batch_size = static_cast<int>(std::clamp<size_t>(min_photos / 4, 8, 32));
+                    LOG_INFO("Calibration correction (shared per-lens): {} physical lenses across {} training photographs (batch={})",
+                             lenses.size(), total_train_photos, batch_size);
+                    return std::make_unique<CalibrationCorrection>(
+                        static_cast<int>(lenses.size()), std::move(slot_map), batch_size);
+                }
+            }
+        }
+        return std::make_unique<CalibrationCorrection>(*slots);
+    }
+
+    lfs::Status Trainer::initialize_calibration_correction() {
+        auto created = create_calibration_correction(/*force_per_photograph=*/false);
+        if (!created)
+            return lfs::Status::failure(std::move(created).error());
+        calibration_correction_ = std::move(*created);
         return {};
     }
 
@@ -2382,15 +2558,37 @@ namespace lfs::training {
         }
     }
 
-    void Trainer::configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params) {
+    void Trainer::configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params,
+                                             const bool render_lock_held) {
         if (!ppisp_) {
             return;
         }
         const auto& opt = override_params ? override_params->optimization : params_.optimization;
-        ppisp_->set_train_vignetting(true);
-        ppisp_->set_vignetting_bounds(
-            PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff,
-            /*radius_weighted_reg=*/false, /*include_center_offset=*/false);
+        const bool is_lidar_run =
+            opt.use_lidar_priors ||
+            lidar_priors_active_ ||
+            lfs::core::param::canonical_training_profile_name(opt.training_profile) ==
+                lfs::core::param::kTrainingProfileLidar;
+        const bool ppisp_trainable = opt.ppisp_active() && !opt.ppisp_freeze_from_sidecar;
+        const auto apply_final_bounds = [&](const bool train_vig, const float bound_r2, const float min_falloff,
+                                            const bool radius_weighted_reg, const bool include_center_offset) {
+            ppisp_->set_train_vignetting(train_vig);
+            ppisp_->set_vignetting_bounds(bound_r2, min_falloff, radius_weighted_reg, include_center_offset);
+            // Preserve disabled PPISP / frozen sidecar inference weights and strict LiDAR Fast invariance.
+            if (ppisp_trainable && !is_lidar_run && !core::cuda_device_lost()) {
+                // Hold exclusive render_mutex_ -> model_access_mutex_ (matching established lock order)
+                // across wait -> project -> record so neither metric readers nor Vulkan viewer PPISP
+                // reads (which release render_mutex_ before endModelRead()) can race in-place writes.
+                std::unique_lock<std::shared_mutex> render_lock(render_mutex_, std::defer_lock);
+                if (!render_lock_held)
+                    render_lock.lock();
+                const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                waitForModelReaders();
+                const lfs::core::CUDAStreamGuard stream_guard(training_stream_);
+                ppisp_->project_vignetting_bounds();
+                recordParamsReady();
+            }
+        };
         const bool exposure_correction = opt.use_exposure_correction;
         const bool lidar_exposure = exposure_correction && opt.use_lidar_priors;
         const bool has_multiview_undistort = has_multiview_undistort_views();
@@ -2403,10 +2601,13 @@ namespace lfs::training {
         if (has_multiview_undistort || independent_intrinsics) {
             // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces,
             // and per-image calibrations lack repeated camera measurements for radial vignetting.
-            ppisp_->set_train_vignetting(false);
+            apply_final_bounds(/*train_vig=*/false, PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff,
+                               /*radius_weighted_reg=*/false, /*include_center_offset=*/false);
             return;
         }
         if (opt.undistort || !train_dataset_) {
+            apply_final_bounds(/*train_vig=*/true, PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff,
+                               /*radius_weighted_reg=*/false, /*include_center_offset=*/false);
             return;
         }
         bool any_camera = false;
@@ -2447,6 +2648,8 @@ namespace lfs::training {
         if (all_native_fisheye)
             check_native_fisheye(val_cams);
         if (!any_camera || !all_native_fisheye) {
+            apply_final_bounds(/*train_vig=*/true, PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff,
+                               /*radius_weighted_reg=*/false, /*include_center_offset=*/false);
             return;
         }
 
@@ -2454,23 +2657,106 @@ namespace lfs::training {
             override_params ? override_params->dataset.resize_factor : train_dataset_->get_resize_factor();
         const int train_max_width =
             override_params ? override_params->dataset.max_width : train_dataset_->get_max_width();
+        const bool use_train_guards =
+            fisheye_aperture_guards_valid_ &&
+            !fisheye_aperture_guards_.empty() &&
+            !is_lidar_run &&
+            opt.mask_mode == lfs::core::param::MaskMode::Ignore &&
+            !opt.invert_masks &&
+            !opt.undistort &&
+            fisheye_aperture_mask_revision_ == lfs::core::Camera::global_mask_revision() &&
+            train_resize_factor == train_dataset_->get_resize_factor() &&
+            train_max_width == train_dataset_->get_max_width();
+        std::unordered_map<int, std::array<float, 3>> guard_circles;
+        if (use_train_guards) {
+            guard_circles.reserve(fisheye_aperture_guards_.size());
+            for (const auto& [cam_id, g] : fisheye_aperture_guards_) {
+                guard_circles.emplace(cam_id, std::array<float, 3>{g.cx_norm, g.cy_norm, g.r_norm});
+            }
+        }
+        FisheyeCalibrationMargin calib_margin{};
+        if (!is_lidar_run && opt.calibration_correction) {
+            if (calibration_correction_) {
+                calib_margin.solver_reach_frac =
+                    calibration_correction_->is_shared()
+                        ? CalibrationCorrection::kSharedReach
+                        : CalibrationCorrection::kPerFrameReach;
+                calib_margin.per_camera_loaded_px =
+                    [cc = calibration_correction_.get()](const lfs::core::Camera& c, const int w, const int h) {
+                        const int cw = c.camera_width();
+                        const int ch = c.camera_height();
+                        if (cw <= 0 || ch <= 0)
+                            return std::numeric_limits<float>::infinity();
+                        const float fx_w = c.focal_x() * (static_cast<float>(w) / static_cast<float>(cw));
+                        const float fy_h = c.focal_y() * (static_cast<float>(h) / static_cast<float>(ch));
+                        return cc->loaded_max_displacement_px_for_photo(c.photograph_uid(), fx_w, fy_h);
+                    };
+            } else {
+                calib_margin.solver_reach_frac = CalibrationCorrection::kPerFrameReach;
+            }
+        }
         float max_bound_r2 = compute_fisheye_aperture_bound_r2(
-            train_cams, mask_aperture_policy, train_resize_factor, train_max_width);
+            train_cams, mask_aperture_policy, train_resize_factor, train_max_width,
+            use_train_guards ? &guard_circles : nullptr, calib_margin);
         if (!val_cams.empty()) {
             const int val_resize_factor =
                 override_params ? override_params->dataset.resize_factor : val_dataset_->get_resize_factor();
             const int val_max_width =
                 override_params ? override_params->dataset.max_width : val_dataset_->get_max_width();
-            max_bound_r2 = std::max(
-                max_bound_r2,
-                compute_fisheye_aperture_bound_r2(val_cams, mask_aperture_policy, val_resize_factor, val_max_width));
+            if (is_lidar_run) {
+                max_bound_r2 = std::max(
+                    max_bound_r2,
+                    compute_fisheye_aperture_bound_r2(val_cams, mask_aperture_policy, val_resize_factor, val_max_width));
+            } else {
+                // MetricsEvaluator holds an immutable copy of its initialization parameters; derive
+                // validation coverage and aligned-scoring protection from those effective settings so
+                // live setParams() edits cannot shrink bounds below what evaluation actually scores.
+                const auto& eval_params = evaluator_ ? evaluator_->params() : (override_params ? *override_params : params_);
+                const auto& eval_opt = eval_params.optimization;
+                const int eff_val_resize_factor =
+                    evaluator_ ? eval_params.dataset.resize_factor : val_resize_factor;
+                const int eff_val_max_width =
+                    evaluator_ ? eval_params.dataset.max_width : val_max_width;
+                const auto eval_mask_policy =
+                    fisheye_mask_aperture_policy(eval_opt.mask_mode, eval_opt.invert_masks, eval_opt.mask_threshold);
+                bool val_camera_mask_covers_scoring =
+                    eval_mask_policy.shrinks_aperture &&
+                    lfs::core::param::normalize_eval_mask(eval_opt.eval_mask).empty();
+                if (val_camera_mask_covers_scoring) {
+                    const auto eval_sets = lfs::core::param::parse_eval_pixel_sets(eval_opt.eval_mask_report);
+                    if (!eval_sets) {
+                        val_camera_mask_covers_scoring = false;
+                    } else {
+                        for (const auto set : *eval_sets) {
+                            if (set != lfs::core::param::EvalPixelSet::Mask) {
+                                val_camera_mask_covers_scoring = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto val_policy =
+                    val_camera_mask_covers_scoring ? eval_mask_policy : FisheyeMaskAperturePolicy{};
+                FisheyeCalibrationMargin val_calib_margin{};
+                if (eval_opt.calibration_correction) {
+                    // Aligned evaluation fits a 4-level (up to 8x downsampled) bicubic pyramid with
+                    // central-difference gradient stencils on PPISP-rendered val views.
+                    val_calib_margin.solver_reach_frac = CalibrationCorrection::kPerFrameReach;
+                    val_calib_margin.tap_allowance_px = FisheyeCalibrationMargin::kAlignedEvalPyramidAllowancePx;
+                }
+                max_bound_r2 = std::max(
+                    max_bound_r2,
+                    compute_fisheye_aperture_bound_r2(val_cams, val_policy, eff_val_resize_factor, eff_val_max_width,
+                                                      /*aperture_guards=*/nullptr, val_calib_margin));
+            }
         }
         // Bound vignetting at the true active aperture radius (measured from active masks at the
         // resolved training dimensions or conservative rectangular corners) with radius-weighted
         // regularization and per-channel center-offset enforcement so active corners never darken
-        // below min_falloff.
-        ppisp_->set_vignetting_bounds(
-            max_bound_r2, 0.50f, /*radius_weighted_reg=*/true, /*include_center_offset=*/true);
+        // below min_falloff. Project existing weights immediately so resumed checkpoints and live
+        // widenings satisfy the bound before the first forward pass (including controller distillation).
+        apply_final_bounds(/*train_vig=*/true, max_bound_r2, 0.50f,
+                           /*radius_weighted_reg=*/true, /*include_center_offset=*/true);
     }
 
     static void configure_rig_pairs(PPISP& ppisp, const std::vector<std::shared_ptr<core::Camera>>& cameras) {
@@ -2546,6 +2832,14 @@ namespace lfs::training {
                 config.vig_center = 0.02f;
                 config.vig_non_pos = 0.01f;
                 config.vig_channel = 0.1f;
+                const bool is_lidar_profile =
+                    lidar_exposure ||
+                    lfs::core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                        lfs::core::param::kTrainingProfileLidar;
+                if (!is_lidar_profile && unique_frames.size() >= PPISP::kLargeCaptureFrames) {
+                    config.visited_exposure_centering = true;
+                    config.visited_center_period = 256u;
+                }
             } else {
                 const float reg_weight = params_.optimization.ppisp_reg_weight;
                 config.exposure_mean *= reg_weight;
@@ -3281,14 +3575,17 @@ namespace lfs::training {
         Tensor grad_residual_weight = base_photometric_weight;
         Tensor photometric_weight = base_photometric_weight;
         float base_denominator = 0.0f;
+        const float* base_denom_dev = nullptr;
         if (use_censored_clipping) {
             grad_residual_weight = losses::apply_censored_clipping_weight(
                 mask_preprocess_workspace_, base_photometric_weight, gt_image);
             photometric_weight = grad_residual_weight;
-            if (!split)
-                base_denominator = kernels::structure_base_denominator(
+            if (!split) {
+                base_denom_dev = kernels::structure_base_denominator_device(
                     base_photometric_weight, static_cast<int>(gt_image.shape()[1]),
-                    static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f);
+                    static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f,
+                    mask_preprocess_workspace_.reduce_temp, mask_preprocess_workspace_.base_denom_scalar);
+            }
         }
         if (split) {
             base_denominator = 3.f * face.measure.numel();
@@ -3301,10 +3598,23 @@ namespace lfs::training {
                 opt_params.thin_structure_weight,
                 !base_photometric_weight.is_valid() && opt_params.lambda_dssim > 0.0f, photo_measure);
             photometric_weight = thin_structure_weight_buffer_;
-            if (base_denominator <= 0.0f) {
-                base_denominator = kernels::structure_base_denominator(
+            if (base_denominator <= 0.0f && !base_denom_dev) {
+                int32_t* empty_flag_ptr = nullptr;
+                if (has_user_mask && mode == param::MaskMode::Ignore && !use_censored_clipping &&
+                    !empty_ignore_mask_warned_) {
+                    if (!empty_ignore_mask_flag_dev_.is_valid() ||
+                        empty_ignore_mask_flag_dev_.device() != Device::CUDA ||
+                        empty_ignore_mask_flag_dev_.dtype() != DataType::Int32 ||
+                        empty_ignore_mask_flag_dev_.numel() < 1u) {
+                        empty_ignore_mask_flag_dev_ = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                    }
+                    empty_flag_ptr = empty_ignore_mask_flag_dev_.ptr<int32_t>();
+                }
+                base_denom_dev = kernels::structure_base_denominator_device(
                     base_photometric_weight, static_cast<int>(gt_image.shape()[1]),
-                    static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f);
+                    static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f,
+                    mask_preprocess_workspace_.reduce_temp, mask_preprocess_workspace_.base_denom_scalar,
+                    empty_flag_ptr);
             }
         }
 
@@ -3318,11 +3628,12 @@ namespace lfs::training {
 
         if (photometric_weight.is_valid()) {
             float mask_normalization = 0.0f;
+            const float* mask_norm_dev = base_denom_dev;
             if (split || blur_sigma_ > 0.0f) {
                 auto result = kernels::blur_tolerant_loss(
                     corrected, use_decoupled_appearance_loss ? raw_rendered : Tensor{}, gt_image, photometric_weight,
                     opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena(), base_denominator,
-                    split ? grad_residual_weight : Tensor{}, 0, densify_map);
+                    split ? grad_residual_weight : Tensor{}, 0, densify_map, base_denom_dev);
                 mask_normalization = result.mask_sum_value;
                 grad_corrected = result.grad_corrected;
                 raw_gradient = result.raw;
@@ -3335,7 +3646,7 @@ namespace lfs::training {
                 auto& masked_decoupled_ws = photometric_loss_.arena().masked_decoupled();
                 auto [loss_tensor, ctx] = lfs::training::kernels::masked_decoupled_fused_l1_ssim_forward(
                     corrected, raw_rendered, gt_image, photometric_weight, opt_params.lambda_dssim,
-                    masked_decoupled_ws, base_denominator);
+                    masked_decoupled_ws, base_denominator, base_denom_dev);
                 mask_normalization = ctx.mask_sum_value;
                 auto grads = lfs::training::kernels::masked_decoupled_fused_l1_ssim_backward(
                     ctx, masked_decoupled_ws);
@@ -3350,7 +3661,8 @@ namespace lfs::training {
             } else {
                 auto& masked_ws = photometric_loss_.arena().masked_fused();
                 auto [loss_tensor, ctx] = lfs::training::kernels::masked_fused_l1_ssim_forward(
-                    corrected, gt_image, photometric_weight, opt_params.lambda_dssim, masked_ws, base_denominator);
+                    corrected, gt_image, photometric_weight, opt_params.lambda_dssim, masked_ws,
+                    base_denominator, base_denom_dev);
                 mask_normalization = ctx.mask_sum_value;
                 grad_corrected = lfs::training::kernels::masked_fused_l1_ssim_backward(ctx, masked_ws);
                 loss = loss_tensor;
@@ -3388,16 +3700,26 @@ namespace lfs::training {
                     }
                 }
                 fit->accumulate(corrected, grad_corrected, photometric_weight, mask_normalization, 0,
-                                raw_gradient ? &*raw_gradient : nullptr, loss_step_scratch_);
+                                raw_gradient ? &*raw_gradient : nullptr, loss_step_scratch_, mask_norm_dev);
             }
 
             // The loss already reads this normalization; epsilon alone means no contributing pixels.
             if (has_user_mask && mode == param::MaskMode::Ignore && !use_censored_clipping &&
-                !empty_ignore_mask_warned_ && mask_normalization <= kernels::SSIM_EPSILON) {
-                empty_ignore_mask_warned_ = true;
-                LOG_WARN("Effective ignore mask excludes every pixel in a training view: no photometric supervision. "
-                         "If all views are masked out, zero loss does not indicate a trained model. "
-                         "Check mask threshold and inversion.");
+                !empty_ignore_mask_warned_) {
+                if (!mask_norm_dev) {
+                    if (mask_normalization <= kernels::SSIM_EPSILON) {
+                        empty_ignore_mask_warned_ = true;
+                        LOG_WARN("Effective ignore mask excludes every pixel in a training view: no photometric supervision. "
+                                 "If all views are masked out, zero loss does not indicate a trained model. "
+                                 "Check mask threshold and inversion.");
+                    }
+                } else if (!empty_ignore_mask_checked_once_) {
+                    // Check the sticky device flag synchronously once on the first step so immediate
+                    // single-step diagnostics warn right away; subsequent steps latch losslessly on GPU
+                    // and flush at existing synchronization boundaries.
+                    empty_ignore_mask_checked_once_ = true;
+                    flush_empty_ignore_mask_warning();
+                }
             }
 
             if (has_user_mask &&
@@ -4565,7 +4887,13 @@ namespace lfs::training {
             fitted_step = ppisp.get_step();
         }
 
-        std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
+        struct SelectResult {
+            std::optional<HoldoutAppearanceSelection> selection;
+            float delta = 0.0f;
+            bool exif_applied = false;
+        };
+
+        SelectResult select(
             const Trainer& trainer, const core::Camera& camera, bool use_exif_exposure) {
             std::lock_guard lock(mutex);
             if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
@@ -4586,16 +4914,19 @@ namespace lfs::training {
                 selection = resolve_selection(index->lookup(camera.uid()));
             }
             float delta = 0.0f;
+            bool exif_applied = false;
             if (use_exif_exposure && trainer.ppisp_exif_exposure_mean_ && !training_exif.empty()) {
                 if (fitted_step != trainer.ppisp_->get_step())
                     fit(*trainer.ppisp_, *trainer.ppisp_exif_exposure_mean_);
                 const auto found = fits.find(camera.camera_id());
                 if (selection && selection->exif_difference && found != fits.end()) {
-                    if (const auto slope = found->second.slope())
+                    if (const auto slope = found->second.slope()) {
                         delta = static_cast<float>(*slope * *selection->exif_difference);
+                        exif_applied = std::isfinite(delta);
+                    }
                 }
             }
-            return {selection, delta};
+            return {selection, delta, exif_applied};
         }
     };
 
@@ -6063,10 +6394,6 @@ namespace lfs::training {
 
             // Initialize bilateral grid if enabled
             calibration_correction_.reset();
-            if (params_.optimization.calibration_correction) {
-                if (auto result = initialize_calibration_correction(); !result)
-                    return std::unexpected(std::string(result.error().user_message()));
-            }
             skybox_.reset();
             clear_skybox_snapshot();
             if (auto result = initialize_bilateral_grid(); !result) {
@@ -6110,6 +6437,23 @@ namespace lfs::training {
                 }
             }
 
+            // Determine shared vs per-photograph calibration eligibility after effective projections
+            // (including optional undistortion) are resolved.
+            if (params_.optimization.calibration_correction) {
+                if (auto result = initialize_calibration_correction(); !result)
+                    return std::unexpected(std::string(result.error().user_message()));
+            }
+
+            detect_fisheye_aperture_guards();
+            const bool init_is_lidar_run =
+                params_.optimization.use_lidar_priors ||
+                lidar_priors_active_ ||
+                lfs::core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                    lfs::core::param::kTrainingProfileLidar;
+            if (!fisheye_aperture_guards_.empty() || (calibration_correction_ && !init_is_lidar_run)) {
+                configure_ppisp_vignetting();
+            }
+
             compute_sky_capture_volume();
             skybox_disable_nullspace_reg_ = false;
             lidar_enclosed_random_bg_.store(false, std::memory_order_release);
@@ -6125,7 +6469,7 @@ namespace lfs::training {
                     const auto summary = sky.fit_parallax_prior(
                         train_dataset_->get_cameras(),
                         /*retain_mv_thumbs=*/!params_.optimization.use_lidar_priors,
-                        sky_source_masks(params_.optimization));
+                        sky_source_masks_for_run(params_.optimization));
                     const bool sky_masks = any_skybox_segment_masks();
                     bool switched_from_closed = false;
                     if (sky.is_closed_black() && !sky_masks) {
@@ -6163,7 +6507,7 @@ namespace lfs::training {
                             if (sky.has_sfm_support()) {
                                 skybox_disable_nullspace_reg_ = true;
                                 if (switched_from_closed)
-                                    sky.build_multiview_thumbs(cameras, sky_source_masks(params_.optimization));
+                                    sky.build_multiview_thumbs(cameras, sky_source_masks_for_run(params_.optimization));
                             }
                         }
                         const bool use_prior_gate = !sky.has_sfm_support() &&
@@ -6204,9 +6548,16 @@ namespace lfs::training {
                     held_out_pose_groups_ = std::move(*held_out);
                 }
                 const bool couple_rigs = params.optimization.use_lidar_priors || has_native_lens(train_dataset_->get_cameras());
+                const bool lidar_locked =
+                    params.optimization.use_lidar_priors ||
+                    core::param::canonical_training_profile_name(params.optimization.training_profile) ==
+                        core::param::kTrainingProfileLidar;
+                const auto rig_extrinsics_mode =
+                    (couple_rigs && !lidar_locked) ? RigExtrinsicsMode::RigidSharedOnly : RigExtrinsicsMode::Auto;
                 auto refinement = CameraPoseRefinement::create(std::move(*train),
                                                                static_cast<int>(params.optimization.iterations),
-                                                               couple_rigs);
+                                                               couple_rigs,
+                                                               rig_extrinsics_mode);
                 if (!refinement)
                     return std::unexpected(std::string(refinement.error().user_message()));
                 pose_refinement_ = std::move(refinement).value();
@@ -6917,6 +7268,10 @@ namespace lfs::training {
         equirect_bg_buffer_ = {};
         solid_penalty_grad_alpha_ = {};
         pipelined_mask_ = {};
+        pipelined_mask_revision_ = 0;
+        fisheye_aperture_guards_.clear();
+        fisheye_aperture_guard_masks_.clear();
+        fisheye_aperture_guards_valid_ = false;
         pipelined_depth_ = {};
         pipelined_normal_ = {};
         pipelined_prior_target_width_ = 0;
@@ -6951,6 +7306,8 @@ namespace lfs::training {
         ppisp_controller_pool_.reset();
         pose_refinement_.reset();
         calibration_correction_.reset();
+        empty_ignore_mask_flag_dev_ = {};
+        empty_ignore_mask_checked_once_ = false;
         skybox_.reset();
         skybox_state_.store(SkyboxState::Off, std::memory_order_release);
         skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
@@ -6970,6 +7327,7 @@ namespace lfs::training {
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
+        eval_ppisp_nearest_exif_.store(0);
         popspa_controller_.reset();
         popspa_optimizer_.reset();
         popspa_dataset_validated_ = false;
@@ -7059,6 +7417,7 @@ namespace lfs::training {
         bool& bg_image_path_changed,
         bool& bg_setting_changed,
         bool& mask_setting_changed,
+        bool& aperture_guard_setting_changed,
         std::string& validation_error) {
         if (!pending_params_) {
             return std::nullopt;
@@ -7086,6 +7445,26 @@ namespace lfs::training {
             update->optimization.invert_masks != params_.optimization.invert_masks ||
             update->optimization.mask_threshold != params_.optimization.mask_threshold ||
             update->optimization.use_alpha_as_mask != params_.optimization.use_alpha_as_mask;
+        const auto& prev_opt = params_.optimization;
+        const auto& next_opt = update->optimization;
+        aperture_guard_setting_changed =
+            mask_setting_changed ||
+            update->dataset.resize_factor != params_.dataset.resize_factor ||
+            update->dataset.max_width != params_.dataset.max_width ||
+            next_opt.use_lidar_priors != prev_opt.use_lidar_priors ||
+            next_opt.training_profile != prev_opt.training_profile ||
+            next_opt.fast_schedule != prev_opt.fast_schedule ||
+            next_opt.training_schedule != prev_opt.training_schedule ||
+            next_opt.strategy != prev_opt.strategy ||
+            next_opt.iterations != prev_opt.iterations ||
+            next_opt.gut != prev_opt.gut ||
+            next_opt.undistort != prev_opt.undistort ||
+            next_opt.use_depth_loss != prev_opt.use_depth_loss ||
+            next_opt.depth_loss_weight != prev_opt.depth_loss_weight ||
+            next_opt.lidar_depth_weight != prev_opt.lidar_depth_weight ||
+            next_opt.use_normal_loss != prev_opt.use_normal_loss ||
+            next_opt.normal_loss_weight != prev_opt.normal_loss_weight ||
+            next_opt.normal_consistency_weight != prev_opt.normal_consistency_weight;
         params_ = *update;
         return update;
     }
@@ -7103,16 +7482,28 @@ namespace lfs::training {
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
         bool mask_setting_changed = false;
+        bool aperture_guard_setting_changed = false;
         std::string validation_error;
+        // Fast path during active training: queue without contending on render_mutex_.
+        {
+            std::lock_guard<std::mutex> lock(params_mutex_);
+            if (is_running_.load(std::memory_order_acquire)) {
+                pending_params_ = std::move(accepted);
+                return true;
+            }
+        }
+        // Stopped-state path: hold exclusive render_mutex_ across the stopped check, parameter
+        // installation, and side-effect publication, strictly serializing against train()'s
+        // `render_mutex_ -> params_mutex_ -> is_running_ = true` transition.
+        const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             pending_params_ = std::move(accepted);
-            // A running trainer installs the update at its next safe point.
             if (is_running_.load(std::memory_order_acquire))
                 return true;
-            // Stopped-state check and installation remain atomic under params_mutex_.
             update = consume_pending_params_locked(
-                bg_image_path_changed, bg_setting_changed, mask_setting_changed, validation_error);
+                bg_image_path_changed, bg_setting_changed, mask_setting_changed,
+                aperture_guard_setting_changed, validation_error);
         }
         if (!validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update after preserving active settings: {}",
@@ -7120,7 +7511,18 @@ namespace lfs::training {
             return false;
         }
         if (update && !core::cuda_device_lost()) {
-            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+            const bool stopped_is_lidar =
+                update->optimization.use_lidar_priors ||
+                lidar_priors_active_ ||
+                lfs::core::param::canonical_training_profile_name(update->optimization.training_profile) ==
+                    lfs::core::param::kTrainingProfileLidar;
+            // While stopped there are no prefetched training masks; revalidate disk-backed
+            // aperture guards before stopped-state PPISP reconfiguration (which projects once
+            // when PPISP is explicitly active and trainable).
+            if (!stopped_is_lidar && ppisp_)
+                aperture_guard_setting_changed = true;
+            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed,
+                                     mask_setting_changed, aperture_guard_setting_changed);
         }
         return true;
     }
@@ -7136,11 +7538,16 @@ namespace lfs::training {
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
         bool mask_setting_changed = false;
+        bool aperture_guard_setting_changed = false;
         std::string validation_error;
+        bool was_ppisp_trainable = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
+            was_ppisp_trainable =
+                params_.optimization.ppisp_active() && !params_.optimization.ppisp_freeze_from_sidecar;
             update = consume_pending_params_locked(
-                bg_image_path_changed, bg_setting_changed, mask_setting_changed, validation_error);
+                bg_image_path_changed, bg_setting_changed, mask_setting_changed,
+                aperture_guard_setting_changed, validation_error);
         }
         if (!validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update after preserving active settings: {}",
@@ -7148,33 +7555,71 @@ namespace lfs::training {
             return;
         }
         if (update && !core::cuda_device_lost()) {
-            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed,
+                                     mask_setting_changed, aperture_guard_setting_changed);
+            const bool live_is_lidar =
+                update->optimization.use_lidar_priors ||
+                lidar_priors_active_ ||
+                lfs::core::param::canonical_training_profile_name(update->optimization.training_profile) ==
+                    lfs::core::param::kTrainingProfileLidar;
+            const bool now_ppisp_trainable =
+                update->optimization.ppisp_active() && !update->optimization.ppisp_freeze_from_sidecar;
+            // Transitioning to an explicitly active, trainable PPISP state (e.g. unfreezing sidecar
+            // weights during controller distillation) projects against the existing configured bounds
+            // without re-probing disk masks behind prefetched training batches.
+            if (!was_ppisp_trainable && now_ppisp_trainable && !live_is_lidar && ppisp_) {
+                const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                waitForModelReaders();
+                const lfs::core::CUDAStreamGuard stream_guard(training_stream_);
+                ppisp_->project_vignetting_bounds();
+                recordParamsReady();
+            }
         }
     }
 
+    // Caller holds exclusive render_mutex_.
     void Trainer::apply_param_side_effects(
         const lfs::core::param::TrainingParameters& params,
         const bool bg_image_path_changed,
         const bool bg_setting_changed,
-        const bool mask_setting_changed) {
+        const bool mask_setting_changed,
+        const bool aperture_guard_setting_changed) {
+        const bool side_effect_is_lidar =
+            params.optimization.use_lidar_priors ||
+            lidar_priors_active_ ||
+            lfs::core::param::canonical_training_profile_name(params.optimization.training_profile) ==
+                lfs::core::param::kTrainingProfileLidar;
         {
             // Metrics render under render_mutex_ shared and read background_ directly.
-            // Publish the parameter-dependent tensors as one exclusive update.
-            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            // Caller already holds exclusive render_mutex_, serializing guard refresh,
+            // parameter-dependent tensors, PPISP projection, and run-start / boundary transitions.
+            // Capture staleness BEFORE detect_fisheye_aperture_guards() updates the cached revision
+            // so a simultaneous unrelated parameter edit never skips PPISP reconfiguration.
+            const bool guard_state_stale =
+                !side_effect_is_lidar &&
+                (!fisheye_aperture_guards_valid_ ||
+                 lfs::core::Camera::global_mask_revision() != fisheye_aperture_mask_revision_);
+            if (initialized_ && (aperture_guard_setting_changed || guard_state_stale)) {
+                detect_fisheye_aperture_guards();
+            }
             if (skybox_) {
                 const size_t refinement_horizon = static_cast<size_t>(
                     std::max(0, std::min<int>(static_cast<int>(params.optimization.iterations),
                                               static_cast<int>(params.optimization.stop_refine))));
                 skybox_->update_sfm_refinement_horizon(refinement_horizon);
             }
+            const bool had_calibration = static_cast<bool>(calibration_correction_);
             if (!params.optimization.calibration_correction)
                 calibration_correction_.reset();
             else if (initialized_ && !calibration_correction_) {
                 if (auto result = initialize_calibration_correction(); !result)
                     LOG_ERROR("{}", result.error().user_message());
             }
+            const bool calibration_changed = (static_cast<bool>(calibration_correction_) != had_calibration);
             // A skysphere learned earlier in the run is kept when the mode switches away and back.
             if (initialized_) {
+                const bool was_skybox_active = skybox_active();
                 if (params.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
                     lidar_enclosed_random_bg_.store(false, std::memory_order_release);
                     skybox_state_.store(SkyboxState::Off, std::memory_order_release);
@@ -7200,7 +7645,7 @@ namespace lfs::training {
                     if (freshly_created && params.optimization.use_lidar_priors && train_dataset_) {
                         const auto summary = sky.fit_parallax_prior(
                             train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false,
-                            sky_source_masks(params.optimization));
+                            sky_source_masks_for_run(params.optimization));
                         skybox_disable_nullspace_reg_ = summary.narrow_sky;
                     }
                     if (sky.is_closed_black() && !any_skybox_segment_masks()) {
@@ -7217,7 +7662,18 @@ namespace lfs::training {
                     skybox_state_.store(SkyboxState::Active, std::memory_order_release);
                     publish_skybox_snapshot();
                 }
-                configure_ppisp_vignetting(&params);
+                const bool skybox_mode_changed = (skybox_active() != was_skybox_active);
+                // Preserve the active run's mask-derived PPISP bounds across unrelated live
+                // parameter edits so disk masks are not re-probed behind already-prefetched batches.
+                const bool ppisp_bounds_affected =
+                    aperture_guard_setting_changed ||
+                    mask_setting_changed ||
+                    calibration_changed ||
+                    skybox_mode_changed ||
+                    guard_state_stale;
+                if (ppisp_bounds_affected) {
+                    configure_ppisp_vignetting(&params, /*render_lock_held=*/true);
+                }
             }
             const bool bg_mode_is_image =
                 params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
@@ -7510,6 +7966,7 @@ namespace lfs::training {
                 metrics_stream_,
                 callback_stream_,
             };
+        const CameraPoseSharedCheckpointState pose_shared_placeholder{};
         const TrainingSnapshotCaptureRequest request{
             .iteration = project_snapshot_iteration(),
             .strategy = *strategy_,
@@ -7523,6 +7980,9 @@ namespace lfs::training {
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
             .skybox = skybox_.get(),
+            .pose_shared_state = (pose_refinement_ && pose_refinement_->is_rig_coupled())
+                                     ? &pose_shared_placeholder
+                                     : nullptr,
             .capture_range = temporal_range_,
             .mutating_streams = mutating_streams,
         };
@@ -7953,6 +8413,7 @@ namespace lfs::training {
                 metrics_stream_,
                 callback_stream_,
             };
+        const CameraPoseSharedCheckpointState pose_shared_placeholder{};
         const TrainingSnapshotCaptureRequest request{
             .iteration = capture_iteration,
             .snapshot_uuid = snapshot_uuid,
@@ -7970,6 +8431,9 @@ namespace lfs::training {
             .popspa_optimizer = popspa_controller_.is_initialized() ? popspa_optimizer_.get() : nullptr,
             .calibration_correction = calibration_correction_.get(),
             .skybox = skybox_.get(),
+            .pose_shared_state = (pose_refinement_ && pose_refinement_->is_rig_coupled())
+                                     ? &pose_shared_placeholder
+                                     : nullptr,
             .capture_range = temporal_range_,
             .mutating_streams = mutating_streams,
         };
@@ -8185,6 +8649,7 @@ namespace lfs::training {
             std::make_shared<StagedTrainingExtraGeometry>();
         const auto cpu_write_kind =
             prepared_project_write_kind_;
+        std::optional<CameraPoseSharedCheckpointState> pose_shared_state;
         TrainingSnapshotCaptureRequest request{
             .iteration = iteration,
             .snapshot_uuid = snapshot_uuid,
@@ -8267,6 +8732,10 @@ namespace lfs::training {
             std::unique_lock pose_model_lock(model_access_mutex_);
             waitForModelReaders();
             pose_refinement_->commit();
+            if (pose_refinement_->is_rig_coupled()) {
+                pose_shared_state = pose_refinement_->export_shared_checkpoint_state(/*poses_committed=*/true);
+                request.pose_shared_state = &*pose_shared_state;
+            }
         }
         std::shared_lock<std::shared_mutex> render_lock(render_mutex_);
         std::shared_lock<std::shared_mutex> model_lock(model_access_mutex_);
@@ -9535,6 +10004,24 @@ namespace lfs::training {
         }
     }
 
+    void Trainer::flush_empty_ignore_mask_warning() {
+        if (empty_ignore_mask_warned_ || core::cuda_device_lost() ||
+            !empty_ignore_mask_flag_dev_.is_valid() ||
+            empty_ignore_mask_flag_dev_.numel() < 1u) {
+            return;
+        }
+        try {
+            if (empty_ignore_mask_flag_dev_.item<int32_t>() != 0) {
+                empty_ignore_mask_warned_ = true;
+                LOG_WARN("Effective ignore mask excludes every pixel in a training view: no photometric supervision. "
+                         "If all views are masked out, zero loss does not indicate a trained model. "
+                         "Check mask threshold and inversion.");
+            }
+        } catch (const std::exception& error) {
+            LOG_DEBUG("Skipping empty-ignore-mask diagnostic readback: {}", error.what());
+        }
+    }
+
     bool Trainer::service_evaluation_controls(int iteration, std::stop_token stop_token) {
         if (!pause_requested_.load(std::memory_order_acquire) &&
             !stop_requested_.load(std::memory_order_acquire) &&
@@ -9543,14 +10030,25 @@ namespace lfs::training {
         }
 
         handle_control_requests(iteration, stop_token);
-        while (is_paused_.load(std::memory_order_acquire) &&
-               !stop_requested_.load(std::memory_order_acquire) &&
-               !stop_token.stop_requested()) {
-            consume_requested_project_snapshot(project_snapshot_iteration());
-            // Paused, the step's end, where its save hooks run, is not reached.
-            run_save_hooks();
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            handle_control_requests(iteration, stop_token);
+        if (is_paused_.load(std::memory_order_acquire) &&
+            !stop_requested_.load(std::memory_order_acquire) &&
+            !stop_token.stop_requested()) {
+            if (pause_pose_restore_hook_)
+                pause_pose_restore_hook_();
+            while (is_paused_.load(std::memory_order_acquire) &&
+                   !stop_requested_.load(std::memory_order_acquire) &&
+                   !stop_token.stop_requested()) {
+                consume_requested_project_snapshot(project_snapshot_iteration());
+                // Paused, the step's end, where its save hooks run, is not reached.
+                run_save_hooks();
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                handle_control_requests(iteration, stop_token);
+            }
+            if (!stop_requested_.load(std::memory_order_acquire) &&
+                !stop_token.stop_requested() &&
+                pause_pose_reapply_hook_) {
+                pause_pose_reapply_hook_();
+            }
         }
         return !stop_requested_.load(std::memory_order_acquire) &&
                !stop_token.stop_requested();
@@ -9991,7 +10489,7 @@ namespace lfs::training {
             if (train_dataset_) {
                 auto& sky = ensure_skybox();
                 (void)sky.fit_parallax_prior(train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false,
-                                             sky_source_masks(params_.optimization));
+                                             sky_source_masks_for_run(params_.optimization));
                 cached_lidar_up_axis_ = sky.up_axis();
             }
             const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
@@ -10009,7 +10507,7 @@ namespace lfs::training {
         auto& sky = ensure_skybox();
         if (params_.optimization.use_lidar_priors && !had_skybox_block && train_dataset_) {
             const auto summary = sky.fit_parallax_prior(
-                train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks(params_.optimization));
+                train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks_for_run(params_.optimization));
             skybox_disable_nullspace_reg_ = summary.narrow_sky;
         }
         if (sky.is_closed_black() && !any_skybox_segment_masks()) {
@@ -10094,7 +10592,7 @@ namespace lfs::training {
                 auto new_sky = std::make_unique<BackgroundSH>();
                 new_sky->set_gut_lens_domain(params_.optimization.gut);
                 const auto summary = new_sky->fit_parallax_prior(
-                    train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks(params_.optimization));
+                    train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks_for_run(params_.optimization));
                 bool disable_nullspace_reg = summary.narrow_sky;
                 SkyboxNotice notice = SkyboxNotice::None;
                 if (new_sky->is_closed_black() && !any_skybox_segment_masks()) {
@@ -10130,6 +10628,9 @@ namespace lfs::training {
         skybox_disable_nullspace_reg_ = false;
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
+        fisheye_aperture_guards_.clear();
+        fisheye_aperture_guard_masks_.clear();
+        fisheye_aperture_guards_valid_ = false;
         clear_skybox_snapshot();
         skybox_.reset();
     }
@@ -10295,9 +10796,845 @@ namespace lfs::training {
                  mean_match, med_match, max_edge, p90_view_edge, border_fracs.size());
     }
 
+    SourceMaskPolicy Trainer::sky_source_masks_for_run(
+        const lfs::core::param::OptimizationParameters& opt) const {
+        auto policy = sky_source_masks(opt);
+        const bool is_lidar_run =
+            opt.use_lidar_priors ||
+            lidar_priors_active_ ||
+            lfs::core::param::canonical_training_profile_name(opt.training_profile) ==
+                lfs::core::param::kTrainingProfileLidar;
+        if (!is_lidar_run && opt.mask_mode == lfs::core::param::MaskMode::Ignore && !opt.invert_masks) {
+            for (const auto& [cam_id, guard] : fisheye_aperture_guards_) {
+                policy.aperture_circles.emplace(
+                    cam_id, std::array<float, 3>{guard.cx_norm, guard.cy_norm, guard.r_norm});
+            }
+        }
+        return policy;
+    }
+
+    void Trainer::detect_fisheye_aperture_guards() {
+        fisheye_aperture_guards_.clear();
+        fisheye_aperture_guard_masks_.clear();
+        fisheye_aperture_mask_revision_ = lfs::core::Camera::global_mask_revision();
+        fisheye_aperture_guards_valid_ = true;
+        if (const char* disable = std::getenv("LFS_DISABLE_FISHEYE_RIM_GUARD");
+            disable && disable[0] != '\0' && std::string_view(disable) != "0") {
+            return;
+        }
+        // Keep LiDAR metric captures (by flag, runtime state, or canonical profile) and non-Ignore mask modes untouched.
+        const bool is_lidar_run =
+            params_.optimization.use_lidar_priors ||
+            lidar_priors_active_ ||
+            lfs::core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                lfs::core::param::kTrainingProfileLidar;
+        if (!train_dataset_ || is_lidar_run ||
+            params_.optimization.mask_mode != lfs::core::param::MaskMode::Ignore ||
+            params_.optimization.invert_masks) {
+            return;
+        }
+        // Abstain conservatively if runtime setParams() mutated resize settings away from
+        // the active CameraDataset configuration copied at initialization.
+        const int active_resize_factor = train_dataset_->get_resize_factor();
+        const int active_max_width = train_dataset_->get_max_width();
+        if (active_resize_factor != params_.dataset.resize_factor ||
+            active_max_width != params_.dataset.max_width) {
+            return;
+        }
+
+        // Verify homogeneity per physical camera_id so mixed pinhole/fisheye/undistorted groups are never touched.
+        std::map<int, std::vector<const lfs::core::Camera*>> by_camera;
+        std::unordered_set<int> ineligible_camera_ids;
+        for (const auto& cam : train_dataset_->get_cameras()) {
+            if (!cam)
+                continue;
+            const auto model = cam->camera_model_type();
+            const bool is_native_fisheye =
+                !cam->is_undistort_prepared() &&
+                (model == lfs::core::CameraModelType::FISHEYE ||
+                 model == lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
+            if (!is_native_fisheye || !cam->has_mask()) {
+                ineligible_camera_ids.insert(cam->camera_id());
+                continue;
+            }
+            if (!cam->has_image() || cam->image_path().empty() ||
+                !lfs::core::native_fs::exists(cam->image_path())) {
+                continue;
+            }
+            const int cw = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+            const int ch = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
+            if (cw < 512 || ch < 512) {
+                ineligible_camera_ids.insert(cam->camera_id());
+                continue;
+            }
+            by_camera[cam->camera_id()].push_back(cam.get());
+        }
+        for (const int bad_id : ineligible_camera_ids)
+            by_camera.erase(bad_id);
+
+        constexpr int kPreviewWidth = 480;
+        constexpr size_t kMaxProbes = 16;
+        constexpr int kAzimuths = 144;
+        constexpr int kSectors = 8;
+        constexpr int kAzPerSector = kAzimuths / kSectors;
+        std::array<double, kAzimuths> cos_a{}, sin_a{};
+        for (int a = 0; a < kAzimuths; ++a) {
+            const double phi = (2.0 * 3.14159265358979323846 * static_cast<double>(a)) / static_cast<double>(kAzimuths);
+            cos_a[a] = std::cos(phi);
+            sin_a[a] = std::sin(phi);
+        }
+
+        for (auto& [cam_id, cams] : by_camera) {
+            if (cams.size() < 4)
+                continue;
+            std::ranges::sort(cams, [](const auto* a, const auto* b) {
+                return a->image_name() < b->image_name();
+            });
+            const auto* ref_cam = cams.front();
+            const int ref_w = ref_cam->camera_width() > 0 ? ref_cam->camera_width() : ref_cam->image_width();
+            const int ref_h = ref_cam->camera_height() > 0 ? ref_cam->camera_height() : ref_cam->image_height();
+            const double cx_norm = static_cast<double>(ref_cam->center_x()) / static_cast<double>(ref_w);
+            const double cy_norm = static_cast<double>(ref_cam->center_y()) / static_cast<double>(ref_h);
+            if (!std::isfinite(cx_norm) || !std::isfinite(cy_norm) ||
+                cx_norm < 0.25 || cx_norm > 0.75 || cy_norm < 0.25 || cy_norm > 0.75) {
+                continue;
+            }
+            // Reject heterogeneous fisheye calibration groups sharing a camera_id so one view's
+            // aperture guard can never silently clip an incompatible lens calibration.
+            const auto ref_native_lens = lfs::core::resolve_native_lens(*ref_cam);
+            if (!ref_native_lens || ref_native_lens->kind != lfs::core::ProjectionKind::Fisheye) {
+                continue;
+            }
+            const double ref_aspect = static_cast<double>(ref_w) / static_cast<double>(ref_h);
+            const double ref_fx_norm = static_cast<double>(ref_cam->focal_x()) / static_cast<double>(ref_w);
+            const double ref_fy_norm = static_cast<double>(ref_cam->focal_y()) / static_cast<double>(ref_h);
+            bool cal_homogeneous = true;
+            for (const auto* other : cams) {
+                const int ow = other->camera_width() > 0 ? other->camera_width() : other->image_width();
+                const int oh = other->camera_height() > 0 ? other->camera_height() : other->image_height();
+                if (ow <= 0 || oh <= 0 || other->camera_model_type() != ref_cam->camera_model_type()) {
+                    cal_homogeneous = false;
+                    break;
+                }
+                const double o_aspect = static_cast<double>(ow) / static_cast<double>(oh);
+                const double o_cx = static_cast<double>(other->center_x()) / static_cast<double>(ow);
+                const double o_cy = static_cast<double>(other->center_y()) / static_cast<double>(oh);
+                const double o_fx = static_cast<double>(other->focal_x()) / static_cast<double>(ow);
+                const double o_fy = static_cast<double>(other->focal_y()) / static_cast<double>(oh);
+                const auto o_lens = lfs::core::resolve_native_lens(*other);
+                if (!o_lens || o_lens->kind != lfs::core::ProjectionKind::Fisheye ||
+                    o_lens->num_distortion != ref_native_lens->num_distortion ||
+                    std::abs(o_aspect - ref_aspect) > 1e-2 ||
+                    std::abs(o_cx - cx_norm) > 1e-2 || std::abs(o_cy - cy_norm) > 1e-2 ||
+                    std::abs(o_fx - ref_fx_norm) > 1e-2 * std::max(0.1, std::abs(ref_fx_norm)) ||
+                    std::abs(o_fy - ref_fy_norm) > 1e-2 * std::max(0.1, std::abs(ref_fy_norm)) ||
+                    std::abs(o_lens->domain_limit - ref_native_lens->domain_limit) > 1e-2f) {
+                    cal_homogeneous = false;
+                    break;
+                }
+                for (int k = 0; k < o_lens->num_distortion && k < 12; ++k) {
+                    if (std::abs(o_lens->distortion[k] - ref_native_lens->distortion[k]) > 1e-4f) {
+                        cal_homogeneous = false;
+                        break;
+                    }
+                }
+                if (!cal_homogeneous)
+                    break;
+            }
+            if (!cal_homogeneous) {
+                continue;
+            }
+
+            // Measure existing training mask outer radius conservatively across up to 4 evenly spaced frames
+            // (max of per-frame 98th percentiles) so a single unusually masked frame 0 cannot skew it.
+            double r_existing_norm = 0.0;
+            const size_t n_mask_probes = std::min<size_t>(4u, cams.size());
+            for (size_t mp = 0; mp < n_mask_probes; ++mp) {
+                const size_t midx = (n_mask_probes == 1) ? 0 : (mp * (cams.size() - 1)) / (n_mask_probes - 1);
+                try {
+                    auto sample_mask = const_cast<lfs::core::Camera*>(cams[midx])->read_mask_prior(
+                        params_.dataset.resize_factor, params_.dataset.max_width,
+                        /*invert_mask=*/false, params_.optimization.mask_threshold, /*binarize=*/true);
+                    if (sample_mask.is_valid() && sample_mask.numel() > 0) {
+                        auto mask_cpu = sample_mask.cpu().contiguous();
+                        const int mh = static_cast<int>(mask_cpu.ndim() == 3 ? mask_cpu.shape()[1] : mask_cpu.shape()[0]);
+                        const int mw = static_cast<int>(mask_cpu.ndim() == 3 ? mask_cpu.shape()[2] : mask_cpu.shape()[1]);
+                        const double mcx = cx_norm * static_cast<double>(mw);
+                        const double mcy = cy_norm * static_cast<double>(mh);
+                        const double mmin = static_cast<double>(std::min(mw, mh));
+                        const double r_bound = 0.5 * std::hypot(static_cast<double>(mw), static_cast<double>(mh));
+                        const bool is_u8 = mask_cpu.dtype() == lfs::core::DataType::UInt8;
+                        const uint8_t* u8_ptr = is_u8 ? mask_cpu.ptr<uint8_t>() : nullptr;
+                        const float* f32_ptr = is_u8 ? nullptr : mask_cpu.ptr<float>();
+                        std::vector<double> mask_radii;
+                        mask_radii.reserve(kAzimuths);
+                        for (int a = 0; a < kAzimuths; ++a) {
+                            for (int step = static_cast<int>(std::ceil(r_bound)); step >= 16; --step) {
+                                const int x = static_cast<int>(std::lround(mcx + cos_a[a] * static_cast<double>(step)));
+                                const int y = static_cast<int>(std::lround(mcy + sin_a[a] * static_cast<double>(step)));
+                                if (x < 0 || y < 0 || x >= mw || y >= mh)
+                                    continue;
+                                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
+                                const bool keep = is_u8 ? (u8_ptr[idx] != 0) : (f32_ptr[idx] > 0.5f);
+                                if (keep) {
+                                    mask_radii.push_back(static_cast<double>(step) / mmin);
+                                    break;
+                                }
+                            }
+                        }
+                        if (mask_radii.size() >= 24) {
+                            std::sort(mask_radii.begin(), mask_radii.end());
+                            const double frame_r98 =
+                                mask_radii[static_cast<size_t>(0.98 * static_cast<double>(mask_radii.size() - 1))];
+                            r_existing_norm = std::max(r_existing_norm, frame_r98);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
+            if (!(r_existing_norm > 0.45))
+                continue;
+
+            // Compute calibrated 90-degree equatorial overlap floor independently of the photometric cap
+            // across 256 azimuths using exact analytical thin_prism_fisheye_jacobian and exact degree-4
+            // trigonometric-polynomial DFT curvature bounds for EVERY member in the camera group relative
+            // to (cx_norm, cy_norm), including per-member probed image/mask dimensions, coarse stages,
+            // and erosion halos for every supervision mode that consumes the eroded ignore mask.
+            double r_90_norm = 0.0;
+            bool equator_verified = !cams.empty();
+            constexpr double kEquatorMarginNorm = 0.004;
+            constexpr double kHalfPi = 1.57079632679489661923;
+            constexpr double kTwoPi = 6.28318530717958647692;
+            constexpr int kEqAzimuths = 256;
+            constexpr double kStepPhi = kTwoPi / static_cast<double>(kEqAzimuths);
+            // Linear-chord interpolation error on [phi_k, phi_{k+1}] is at most (h^2 / 8) * ||f''||_inf.
+            constexpr double kChordErrorFactor = (kStepPhi * kStepPhi) / 8.0;
+            const auto sched_policy = lfs::core::param::SchedulePolicy(params_.optimization);
+            const bool fast_coarse_possible = sched_policy.fast && !params_.optimization.use_lidar_priors;
+            // Matches normal_terms_on in compute_photometric_loss_with_mask() and parameters.cpp:
+            // every supervision mode capable of running erode_normal_ignore_halo (depth, normal prior,
+            // or normal consistency, with normal weights gated on use_normal_loss).
+            const bool any_eroded_supervision =
+                (params_.optimization.use_depth_loss &&
+                 (params_.optimization.depth_loss_weight > 0.0f ||
+                  (params_.optimization.use_lidar_priors && params_.optimization.lidar_depth_weight > 0.0f))) ||
+                (params_.optimization.use_normal_loss &&
+                 (params_.optimization.normal_loss_weight > 0.0f ||
+                  params_.optimization.normal_consistency_weight > 0.0f));
+            const bool valid_resize_factor =
+                params_.dataset.resize_factor == -1 || params_.dataset.resize_factor == 1 ||
+                params_.dataset.resize_factor == 2 || params_.dataset.resize_factor == 4 ||
+                params_.dataset.resize_factor == 8;
+            if (!valid_resize_factor || params_.dataset.max_width < 0)
+                continue;
+            std::unordered_map<std::string, std::optional<std::pair<int, int>>> header_dim_cache;
+            const auto probe_cached_dims =
+                [&](const std::filesystem::path& path) -> std::optional<std::pair<int, int>> {
+                if (path.empty())
+                    return std::nullopt;
+                const std::string key = path.string();
+                if (const auto it = header_dim_cache.find(key); it != header_dim_cache.end())
+                    return it->second;
+                std::optional<std::pair<int, int>> dims;
+                try {
+                    const auto [pw, ph, pc] = lfs::core::probe_image_info(path);
+                    if (pw > 0 && ph > 0)
+                        dims = std::pair<int, int>{pw, ph};
+                } catch (const std::exception&) {
+                }
+                header_dim_cache.emplace(key, dims);
+                return dims;
+            };
+            const auto exact_trig_deg4_chord_gap = [&](const std::array<double, kEqAzimuths>& f) -> double {
+                // At fixed theta = pi/2, r^2(phi) and det(J(phi)) are exact trigonometric polynomials of
+                // degree <= 4, so their 4-harmonic DFT on 256 samples recovers (a_m, b_m) exactly and yields
+                // an airtight continuous bound ||f''||_inf <= sum_{m=1..4} m^2 * hypot(a_m, b_m).
+                double c0 = 0.0;
+                for (int a = 0; a < kEqAzimuths; ++a)
+                    c0 += f[static_cast<size_t>(a)];
+                c0 /= static_cast<double>(kEqAzimuths);
+                double m2_bound = 0.0;
+                for (int m = 1; m <= 4; ++m) {
+                    double am = 0.0, bm = 0.0;
+                    for (int a = 0; a < kEqAzimuths; ++a) {
+                        const double ang = static_cast<double>(m) * kStepPhi * static_cast<double>(a);
+                        const double val = f[static_cast<size_t>(a)];
+                        am += val * std::cos(ang);
+                        bm += val * std::sin(ang);
+                    }
+                    am *= 2.0 / static_cast<double>(kEqAzimuths);
+                    bm *= 2.0 / static_cast<double>(kEqAzimuths);
+                    m2_bound += static_cast<double>(m * m) * std::hypot(am, bm);
+                }
+                return kChordErrorFactor * m2_bound + 1e-12 * (1.0 + std::abs(c0));
+            };
+            struct EffectiveMemberDims {
+                int tw = 0;
+                int th = 0;
+                bool operator==(const EffectiveMemberDims&) const = default;
+            };
+            const auto resolve_member_dims = [&](const lfs::core::Camera& member) -> std::optional<EffectiveMemberDims> {
+                const int mw = member.camera_width() > 0 ? member.camera_width() : member.image_width();
+                const int mh = member.camera_height() > 0 ? member.camera_height() : member.image_height();
+                if (mw <= 0 || mh <= 0)
+                    return std::nullopt;
+                const auto source = member.source_state();
+                if (!source.has_image || source.undistort_prepared)
+                    return std::nullopt;
+                int src_w = 0;
+                int src_h = 0;
+                if (source.source_image_width > 0 && source.source_image_height > 0) {
+                    src_w = source.source_image_width;
+                    src_h = source.source_image_height;
+                } else {
+                    const auto img_dims = probe_cached_dims(source.image_path);
+                    if (!img_dims)
+                        return std::nullopt;
+                    src_w = img_dims->first;
+                    src_h = img_dims->second;
+                }
+                if (src_w <= 0 || src_h <= 0)
+                    return std::nullopt;
+                const double cal_aspect = static_cast<double>(mw) / static_cast<double>(mh);
+                const double img_aspect = static_cast<double>(src_w) / static_cast<double>(src_h);
+                if (std::abs(img_aspect - cal_aspect) > 1e-2)
+                    return std::nullopt;
+                const auto [tw, th] = lfs::core::resized_image_dimensions(
+                    src_w, src_h, params_.dataset.resize_factor, params_.dataset.max_width);
+                if (tw <= 0 || th <= 0)
+                    return std::nullopt;
+                // Abstain if the camera already holds conflicting loaded training dimensions.
+                if (member.image_size_loaded() &&
+                    (member.image_width() != tw || member.image_height() != th)) {
+                    return std::nullopt;
+                }
+                // Resolve effective mask canvas dimensions following Camera::mask_prior() precedence:
+                // an in-memory mask overrides the primary sidecar path and preserves non-source-grid shapes.
+                // Abstain conservatively whenever the effective mask grid differs from (tw, th).
+                if (member.has_in_memory_mask()) {
+                    const auto raw = member.raw_mask_tensor();
+                    if (!raw.is_valid())
+                        return std::nullopt;
+                    int raw_w = 0;
+                    int raw_h = 0;
+                    if (raw.ndim() == 2) {
+                        raw_h = static_cast<int>(raw.shape()[0]);
+                        raw_w = static_cast<int>(raw.shape()[1]);
+                    } else if (raw.ndim() == 3 && raw.shape()[0] == 1) {
+                        raw_h = static_cast<int>(raw.shape()[1]);
+                        raw_w = static_cast<int>(raw.shape()[2]);
+                    } else if (raw.ndim() == 3 && raw.shape()[2] == 1) {
+                        raw_h = static_cast<int>(raw.shape()[0]);
+                        raw_w = static_cast<int>(raw.shape()[1]);
+                    } else {
+                        return std::nullopt;
+                    }
+                    if (raw_w <= 0 || raw_h <= 0)
+                        return std::nullopt;
+                    const int eff_mw = (raw_w == src_w && raw_h == src_h) ? tw : raw_w;
+                    const int eff_mh = (raw_w == src_w && raw_h == src_h) ? th : raw_h;
+                    if (eff_mw != tw || eff_mh != th)
+                        return std::nullopt;
+                } else {
+                    std::filesystem::path base_mask_path;
+                    const auto primary_path = member.mask_path();
+                    if (!primary_path.empty() && lfs::core::native_fs::exists(primary_path)) {
+                        base_mask_path = primary_path;
+                    } else {
+                        for (const auto& extra : member.extra_mask_paths()) {
+                            if (!extra.empty() && lfs::core::native_fs::exists(extra)) {
+                                base_mask_path = extra;
+                                break;
+                            }
+                        }
+                    }
+                    if (base_mask_path.empty())
+                        return std::nullopt;
+                    const auto mdims = probe_cached_dims(base_mask_path);
+                    if (!mdims)
+                        return std::nullopt;
+                    const auto [eff_mw, eff_mh] = lfs::core::resized_image_dimensions(
+                        mdims->first, mdims->second, params_.dataset.resize_factor, params_.dataset.max_width);
+                    if (eff_mw != tw || eff_mh != th)
+                        return std::nullopt;
+                }
+                return EffectiveMemberDims{.tw = tw, .th = th};
+            };
+            const auto check_member_equator = [&](const lfs::core::Camera& member,
+                                                  const EffectiveMemberDims& dims) -> bool {
+                const auto member_lens = lfs::core::resolve_native_lens(member);
+                if (!member_lens || member_lens->kind != lfs::core::ProjectionKind::Fisheye)
+                    return false;
+                const int mw = member.camera_width() > 0 ? member.camera_width() : member.image_width();
+                const int mh = member.camera_height() > 0 ? member.camera_height() : member.image_height();
+                if (mw <= 0 || mh <= 0)
+                    return false;
+                const double fx = static_cast<double>(member.focal_x());
+                const double fy = static_cast<double>(member.focal_y());
+                const double mcx = static_cast<double>(member.center_x());
+                const double mcy = static_cast<double>(member.center_y());
+                // Strict native-domain inequality matching native_projection.cuh: theta = pi/2 must stay strictly inside.
+                const bool domain_covers_equator =
+                    !(member_lens->domain_limit > 0.0f) ||
+                    static_cast<double>(member_lens->domain_limit) > kHalfPi + 1e-4;
+                if (!domain_covers_equator || !(fx > 0.0) || !(fy > 0.0))
+                    return false;
+                double dist_d[12]{};
+                for (int k = 0; k < member_lens->num_distortion && k < 12; ++k)
+                    dist_d[k] = static_cast<double>(member_lens->distortion[k]);
+                std::array<double, kEqAzimuths> sample_px_cal{};
+                std::array<double, kEqAzimuths> sample_py_cal{};
+                std::array<double, kEqAzimuths> sample_det{};
+                double min_det = std::numeric_limits<double>::infinity();
+                for (int a = 0; a < kEqAzimuths; ++a) {
+                    const double phi = (kTwoPi * static_cast<double>(a)) / static_cast<double>(kEqAzimuths);
+                    const double tx = kHalfPi * std::cos(phi);
+                    const double ty = kHalfPi * std::sin(phi);
+                    double dx = 0.0, dy = 0.0;
+                    lfs::core::detail::thin_prism_fisheye_from_theta_point(
+                        tx, ty, dist_d, member_lens->num_distortion, dx, dy);
+                    double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0;
+                    lfs::core::detail::thin_prism_fisheye_jacobian(dist_d, tx, ty, j00, j01, j10, j11);
+                    const double det_j = j00 * j11 - j01 * j10;
+                    const double px = mcx + fx * dx;
+                    const double py = mcy + fy * dy;
+                    const double px_r_self = std::hypot(fx * dx, fy * dy);
+                    if (!std::isfinite(det_j) || det_j <= 0.0 ||
+                        !std::isfinite(px_r_self) || px_r_self <= 32.0 ||
+                        !std::isfinite(px) || !std::isfinite(py)) {
+                        return false;
+                    }
+                    sample_px_cal[static_cast<size_t>(a)] = px;
+                    sample_py_cal[static_cast<size_t>(a)] = py;
+                    sample_det[static_cast<size_t>(a)] = det_j;
+                    min_det = std::min(min_det, det_j);
+                }
+                const double det_gap = exact_trig_deg4_chord_gap(sample_det);
+                // Certify strictly positive Jacobian determinant continuously across all azimuths.
+                if (min_det - det_gap <= 0.0)
+                    return false;
+
+                // Evaluate projected equatorial radius directly in effective canvas coordinates under
+                // Camera::get_intrinsics()'s independent (W / mw, H / mh) scaling and include the exact
+                // pooling + erosion diagonal footprint across full, coarse, and mask canvases.
+                const auto certify_canvas = [&](const int cw, const int ch,
+                                                const bool include_coarse_stages) -> bool {
+                    if (cw <= 0 || ch <= 0)
+                        return false;
+                    const double sx = static_cast<double>(cw) / static_cast<double>(mw);
+                    const double sy = static_cast<double>(ch) / static_cast<double>(mh);
+                    const double c_min = static_cast<double>(std::min(cw, ch));
+                    const double guard_cx = cx_norm * static_cast<double>(cw);
+                    const double guard_cy = cy_norm * static_cast<double>(ch);
+                    std::array<double, kEqAzimuths> sample_r2{};
+                    double max_r2 = 0.0;
+                    for (int a = 0; a < kEqAzimuths; ++a) {
+                        const double rx = (sample_px_cal[static_cast<size_t>(a)] * sx - guard_cx) / c_min;
+                        const double ry = (sample_py_cal[static_cast<size_t>(a)] * sy - guard_cy) / c_min;
+                        const double r2 = rx * rx + ry * ry;
+                        if (!std::isfinite(r2))
+                            return false;
+                        sample_r2[static_cast<size_t>(a)] = r2;
+                        max_r2 = std::max(max_r2, r2);
+                    }
+                    const double r2_gap = exact_trig_deg4_chord_gap(sample_r2);
+                    double erosion_norm_allowance = 0.0;
+                    const auto accumulate_stage_footprint = [&](const int sw, const int sh) {
+                        if (sw <= 0 || sh <= 0)
+                            return;
+                        const int s_min = std::min(sw, sh);
+                        const int halo = (any_eroded_supervision && s_min >= 128)
+                                             ? std::clamp(s_min / 100, 4, 10)
+                                             : 0;
+                        const double step_x = static_cast<double>(cw) / static_cast<double>(sw);
+                        const double step_y = static_cast<double>(ch) / static_cast<double>(sh);
+                        const double stage_norm =
+                            (static_cast<double>(halo) + 1.5) * std::hypot(step_x, step_y) / c_min;
+                        erosion_norm_allowance = std::max(erosion_norm_allowance, stage_norm);
+                    };
+                    accumulate_stage_footprint(cw, ch);
+                    if (include_coarse_stages && fast_coarse_possible) {
+                        if (sched_policy.coarse_quarter_end > 0) {
+                            const auto q_stage = sched_policy.coarse_stage(0, cw, ch);
+                            accumulate_stage_footprint(q_stage.width, q_stage.height);
+                        }
+                        if (sched_policy.coarse_end > sched_policy.coarse_quarter_end) {
+                            const auto h_stage = sched_policy.coarse_stage(sched_policy.coarse_quarter_end, cw, ch);
+                            accumulate_stage_footprint(h_stage.width, h_stage.height);
+                        }
+                    }
+                    const double continuous_max_r = std::sqrt(max_r2 + r2_gap) + erosion_norm_allowance;
+                    r_90_norm = std::max(r_90_norm, continuous_max_r);
+                    return true;
+                };
+
+                if (!certify_canvas(dims.tw, dims.th, /*include_coarse_stages=*/true))
+                    return false;
+                return true;
+            };
+            const lfs::core::Camera* last_eq_cam = nullptr;
+            EffectiveMemberDims last_eq_dims{};
+            for (const auto* member : cams) {
+                if (!member) {
+                    equator_verified = false;
+                    break;
+                }
+                const auto member_dims = resolve_member_dims(*member);
+                if (!member_dims) {
+                    equator_verified = false;
+                    break;
+                }
+                if (last_eq_cam &&
+                    member->camera_width() == last_eq_cam->camera_width() &&
+                    member->camera_height() == last_eq_cam->camera_height() &&
+                    *member_dims == last_eq_dims &&
+                    member->focal_x() == last_eq_cam->focal_x() &&
+                    member->focal_y() == last_eq_cam->focal_y() &&
+                    member->center_x() == last_eq_cam->center_x() &&
+                    member->center_y() == last_eq_cam->center_y()) {
+                    const auto a_lens = lfs::core::resolve_native_lens(*member);
+                    const auto b_lens = lfs::core::resolve_native_lens(*last_eq_cam);
+                    bool same_dist = a_lens && b_lens &&
+                                     a_lens->num_distortion == b_lens->num_distortion &&
+                                     a_lens->domain_limit == b_lens->domain_limit;
+                    if (same_dist) {
+                        for (int k = 0; k < a_lens->num_distortion && k < 12; ++k) {
+                            if (a_lens->distortion[k] != b_lens->distortion[k]) {
+                                same_dist = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (same_dist)
+                        continue;
+                }
+                if (!check_member_equator(*member, *member_dims)) {
+                    equator_verified = false;
+                    break;
+                }
+                last_eq_cam = member;
+                last_eq_dims = *member_dims;
+            }
+            if (!equator_verified || r_90_norm + kEquatorMarginNorm > 0.490)
+                continue;
+
+            // Probe up to 16 evenly spaced frames across the walk via fast DCT previews and compute
+            // per-sector normalized radial transmission T(r, sector) = median_frames(luma(r, s) / luma_ref(s)).
+            // Normalizing each 45-deg sector by its own inner reference handles bright/overexposed sky vs
+            // darker ground seamlessly and rejects single-frame dark foreground objects.
+            const size_t n_probes = std::min(kMaxProbes, cams.size());
+            size_t decoded_frames = 0;
+            size_t dark_corner_frames = 0;
+            size_t bright_enough_frames = 0;
+            std::vector<double> ref_p10_list, ref_p50_list;
+
+            constexpr double kRScanStart = 0.400;
+            constexpr double kRScanStep = 0.005;
+            const double r_scan_end_norm =
+                std::min(0.71, 0.5 * std::hypot(double(ref_w), double(ref_h)) / double(std::min(ref_w, ref_h)));
+            const size_t n_rings =
+                static_cast<size_t>(std::max(1.0, std::floor((r_scan_end_norm - kRScanStart) / kRScanStep))) + 1u;
+            std::vector<std::array<std::vector<double>, kSectors>> ring_sector_ratios(n_rings);
+            std::vector<std::vector<double>> ring_dark_fracs(n_rings);
+
+            for (size_t pi = 0; pi < n_probes; ++pi) {
+                const size_t idx = (n_probes == 1) ? 0 : (pi * (cams.size() - 1)) / (n_probes - 1);
+                const auto* cam = cams[idx];
+                try {
+                    auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(cam->image_path(), kPreviewWidth);
+                    const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> raw_guard(
+                        raw_u8, &lfs::core::free_image);
+                    if (!raw_u8 || w < 64 || h < 64 || ch < 3) {
+                        continue;
+                    }
+                    ++decoded_frames;
+                    const auto patch_max = [&](const int x0, const int y0) {
+                        int mx = 0;
+                        const int x1 = std::min(w, x0 + 8);
+                        const int y1 = std::min(h, y0 + 8);
+                        for (int y = std::max(0, y0); y < y1; ++y) {
+                            const uint8_t* row = raw_u8 + static_cast<size_t>(y) * static_cast<size_t>(w) * static_cast<size_t>(ch);
+                            for (int x = std::max(0, x0); x < x1; ++x) {
+                                mx = std::max({mx, int(row[x * ch]), int(row[x * ch + 1]), int(row[x * ch + 2])});
+                            }
+                        }
+                        return mx;
+                    };
+                    const bool corners_dark =
+                        patch_max(0, 0) <= 20 && patch_max(w - 8, 0) <= 20 &&
+                        patch_max(0, h - 8) <= 20 && patch_max(w - 8, h - 8) <= 20;
+                    if (!corners_dark) {
+                        continue;
+                    }
+                    ++dark_corner_frames;
+
+                    const double cx = cx_norm * static_cast<double>(w);
+                    const double cy = cy_norm * static_cast<double>(h);
+                    const double min_dim = static_cast<double>(std::min(w, h));
+                    const double dr = std::max(1.0, min_dim / 120.0);
+                    const double r_ref_lo = 0.28 * min_dim;
+                    const double r_ref_hi = 0.39 * min_dim;
+
+                    std::vector<uint8_t> ref_luma;
+                    std::array<std::vector<uint8_t>, kSectors> sec_ref_luma;
+                    size_t ref_dark = 0;
+                    ref_luma.reserve(kAzimuths * 16);
+                    for (double r = r_ref_lo; r < r_ref_hi; r += dr) {
+                        for (int a = 0; a < kAzimuths; ++a) {
+                            const int x = static_cast<int>(std::lround(cx + cos_a[a] * r));
+                            const int y = static_cast<int>(std::lround(cy + sin_a[a] * r));
+                            if (x < 0 || y < 0 || x >= w || y >= h)
+                                continue;
+                            const uint8_t* px = raw_u8 + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(ch);
+                            const uint8_t luma = static_cast<uint8_t>((54u * px[0] + 183u * px[1] + 19u * px[2]) >> 8);
+                            ref_luma.push_back(luma);
+                            sec_ref_luma[std::min(kSectors - 1, a / kAzPerSector)].push_back(luma);
+                            if (std::max({px[0], px[1], px[2]}) < 30)
+                                ++ref_dark;
+                        }
+                    }
+                    if (ref_luma.size() < 64) {
+                        continue;
+                    }
+                    std::sort(ref_luma.begin(), ref_luma.end());
+                    const double ref_p10 = static_cast<double>(ref_luma[ref_luma.size() / 10u]);
+                    const double ref_p50 = static_cast<double>(ref_luma[ref_luma.size() / 2u]);
+                    const double ref_df = static_cast<double>(ref_dark) / static_cast<double>(ref_luma.size());
+                    // Night / dark-cave guard: skip frames whose inner valid scene is already very dark.
+                    if (ref_p50 < 40.0 || ref_p10 < 15.0 || ref_df > 0.25) {
+                        continue;
+                    }
+                    ++bright_enough_frames;
+                    ref_p10_list.push_back(ref_p10);
+                    ref_p50_list.push_back(ref_p50);
+
+                    std::array<double, kSectors> sec_ref_med{};
+                    for (int s = 0; s < kSectors; ++s) {
+                        if (sec_ref_luma[s].size() >= 12) {
+                            std::sort(sec_ref_luma[s].begin(), sec_ref_luma[s].end());
+                            sec_ref_med[s] = static_cast<double>(sec_ref_luma[s][sec_ref_luma[s].size() / 2u]);
+                        } else {
+                            sec_ref_med[s] = ref_p50;
+                        }
+                    }
+
+                    std::array<std::vector<uint8_t>, kSectors> sec_luma;
+                    for (size_t ri = 0; ri < n_rings; ++ri) {
+                        const double rn = kRScanStart + static_cast<double>(ri) * kRScanStep;
+                        const double r = rn * min_dim;
+                        for (int s = 0; s < kSectors; ++s)
+                            sec_luma[s].clear();
+                        size_t ring_total = 0;
+                        size_t ring_dark = 0;
+                        for (int a = 0; a < kAzimuths; ++a) {
+                            const int x = static_cast<int>(std::lround(cx + cos_a[a] * r));
+                            const int y = static_cast<int>(std::lround(cy + sin_a[a] * r));
+                            if (x < 0 || y < 0 || x >= w || y >= h)
+                                continue;
+                            const uint8_t* px = raw_u8 + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * static_cast<size_t>(ch);
+                            const uint8_t luma = static_cast<uint8_t>((54u * px[0] + 183u * px[1] + 19u * px[2]) >> 8);
+                            sec_luma[std::min(kSectors - 1, a / kAzPerSector)].push_back(luma);
+                            ++ring_total;
+                            if (std::max({px[0], px[1], px[2]}) < 30)
+                                ++ring_dark;
+                        }
+                        if (ring_total >= 24)
+                            ring_dark_fracs[ri].push_back(static_cast<double>(ring_dark) / static_cast<double>(ring_total));
+                        for (int s = 0; s < kSectors; ++s) {
+                            if (sec_luma[s].size() < 6 || sec_ref_med[s] < 15.0)
+                                continue;
+                            std::sort(sec_luma[s].begin(), sec_luma[s].end());
+                            const double sp50 = static_cast<double>(sec_luma[s][sec_luma[s].size() / 2u]);
+                            ring_sector_ratios[ri][s].push_back(sp50 / sec_ref_med[s]);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+            }
+
+            // Require dark corners on >=75% of decoded frames AND >=50% (and >=4) bright usable frames
+            // so a predominantly night/tunnel capture never activates from a handful of bright frames.
+            if (decoded_frames < 4 || dark_corner_frames * 4 < decoded_frames * 3 ||
+                bright_enough_frames < 4 || bright_enough_frames * 2 < decoded_frames) {
+                continue;
+            }
+
+            struct AggregateRing {
+                double r_norm = 0.0;
+                int pop_sectors = 0;
+                int sectors_ge65 = 0;
+                int sectors_lt25 = 0;
+                double med_ratio = 1.0;
+                double med_df = 0.0;
+            };
+            std::vector<AggregateRing> agg(n_rings);
+            int baffle_ri = -1;
+            for (size_t ri = 0; ri < n_rings; ++ri) {
+                auto& a = agg[ri];
+                a.r_norm = kRScanStart + static_cast<double>(ri) * kRScanStep;
+                std::vector<double> sec_meds;
+                sec_meds.reserve(kSectors);
+                for (int s = 0; s < kSectors; ++s) {
+                    auto& v = ring_sector_ratios[ri][s];
+                    if (v.size() * 2 < bright_enough_frames)
+                        continue;
+                    std::sort(v.begin(), v.end());
+                    const double m = v[v.size() / 2u];
+                    sec_meds.push_back(m);
+                    ++a.pop_sectors;
+                    if (m >= 0.65)
+                        ++a.sectors_ge65;
+                    if (m < 0.25)
+                        ++a.sectors_lt25;
+                }
+                if (!sec_meds.empty()) {
+                    std::sort(sec_meds.begin(), sec_meds.end());
+                    a.med_ratio = sec_meds[sec_meds.size() / 2u];
+                }
+                if (!ring_dark_fracs[ri].empty()) {
+                    std::sort(ring_dark_fracs[ri].begin(), ring_dark_fracs[ri].end());
+                    a.med_df = ring_dark_fracs[ri][ring_dark_fracs[ri].size() / 2u];
+                }
+                if (baffle_ri < 0 && a.pop_sectors >= 4 && a.sectors_lt25 * 4 >= a.pop_sectors * 3 &&
+                    a.med_df >= 0.40) {
+                    baffle_ri = static_cast<int>(ri);
+                }
+            }
+            if (baffle_ri < 0)
+                continue;
+
+            // Walk inward from the hard optical baffle to the outermost ring with clean transmission
+            // across the majority of sectors (med_T >= 0.75 and >= 5/8 populated sectors >= 0.65).
+            double r_usable_norm = agg[static_cast<size_t>(baffle_ri)].r_norm;
+            bool found_usable = false;
+            for (int ri = baffle_ri; ri >= 0; --ri) {
+                const auto& a = agg[static_cast<size_t>(ri)];
+                if (a.pop_sectors >= 4 && a.med_ratio >= 0.75 && a.sectors_ge65 * 8 >= a.pop_sectors * 5) {
+                    r_usable_norm = a.r_norm;
+                    found_usable = true;
+                    break;
+                }
+            }
+            if (!found_usable)
+                continue;
+            // Only activate when the dark optical transition actually intrudes into the existing
+            // valid training mask (do not clip an already-tight mask whose bright image extends past it).
+            if (r_usable_norm >= r_existing_norm)
+                continue;
+
+            double r_safe_norm = std::min(r_usable_norm - 0.020, 0.490);
+            // Keep >= 90-degree equatorial overlap across dual-fisheye pairs.
+            r_safe_norm = std::max(r_safe_norm, r_90_norm + kEquatorMarginNorm);
+            if (r_safe_norm < r_existing_norm - 0.010 && r_safe_norm > 0.35 && r_safe_norm <= 0.490) {
+                fisheye_aperture_guards_.emplace(
+                    cam_id,
+                    FisheyeApertureGuard{
+                        .cx_norm = static_cast<float>(cx_norm),
+                        .cy_norm = static_cast<float>(cy_norm),
+                        .r_norm = static_cast<float>(r_safe_norm)});
+                std::sort(ref_p10_list.begin(), ref_p10_list.end());
+                std::sort(ref_p50_list.begin(), ref_p50_list.end());
+                const double med_p10 = ref_p10_list[ref_p10_list.size() / 2u];
+                const double med_p50 = ref_p50_list[ref_p50_list.size() / 2u];
+                LOG_INFO("Fisheye dark-rim guard active for camera {}: clipping oversized training aperture from "
+                         "r={:.1f}% to r={:.1f}% of min-side (usable={:.1f}%, baffle={:.1f}%, r90={:.1f}%, "
+                         "ref p10/p50={:.0f}/{:.0f}, frames={}/{})",
+                         cam_id, 100.0 * r_existing_norm, 100.0 * r_safe_norm, 100.0 * r_usable_norm,
+                         100.0 * agg[static_cast<size_t>(baffle_ri)].r_norm, 100.0 * r_90_norm,
+                         med_p10, med_p50, bright_enough_frames, decoded_frames);
+            }
+        }
+    }
+
+    void Trainer::apply_fisheye_aperture_guard_mask(const lfs::core::Camera& camera,
+                                                    lfs::core::Tensor& mask,
+                                                    const cudaStream_t stream) {
+        const auto model = camera.camera_model_type();
+        const bool is_lidar_run =
+            params_.optimization.use_lidar_priors ||
+            lidar_priors_active_ ||
+            lfs::core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                lfs::core::param::kTrainingProfileLidar;
+        if (fisheye_aperture_guards_.empty() || is_lidar_run ||
+            params_.optimization.mask_mode != lfs::core::param::MaskMode::Ignore ||
+            params_.optimization.invert_masks || camera.is_undistort_prepared() ||
+            (model != lfs::core::CameraModelType::FISHEYE &&
+             model != lfs::core::CameraModelType::THIN_PRISM_FISHEYE) ||
+            !mask.is_valid() || mask.numel() == 0)
+            return;
+        const auto guard_it = fisheye_aperture_guards_.find(camera.camera_id());
+        if (guard_it == fisheye_aperture_guards_.end())
+            return;
+        const size_t ndim = mask.ndim();
+        if (ndim != 2 && !(ndim == 3 && mask.shape()[0] == 1))
+            return;
+        const int h = static_cast<int>(ndim == 3 ? mask.shape()[1] : mask.shape()[0]);
+        const int w = static_cast<int>(ndim == 3 ? mask.shape()[2] : mask.shape()[1]);
+        if (h <= 0 || w <= 0)
+            return;
+        if (camera.image_size_loaded() &&
+            (w != camera.image_width() || h != camera.image_height()))
+            return;
+        const auto dtype = mask.dtype();
+        if (dtype != lfs::core::DataType::UInt8 && dtype != lfs::core::DataType::Float32)
+            return;
+
+        const FisheyeApertureCacheKey key{
+            .camera_id = camera.camera_id(),
+            .height = h,
+            .width = w,
+            .dtype = static_cast<int>(dtype)};
+        auto it = fisheye_aperture_guard_masks_.find(key);
+        if (it == fisheye_aperture_guard_masks_.end()) {
+            const auto& g = guard_it->second;
+            const double cx = static_cast<double>(g.cx_norm) * static_cast<double>(w);
+            const double cy = static_cast<double>(g.cy_norm) * static_cast<double>(h);
+            const double r = static_cast<double>(g.r_norm) * static_cast<double>(std::min(w, h));
+            const double r2 = r * r;
+            lfs::core::Tensor circle_cpu = lfs::core::Tensor::empty_unpinned(
+                {static_cast<size_t>(h), static_cast<size_t>(w)}, dtype);
+            if (dtype == lfs::core::DataType::UInt8) {
+                uint8_t* dst = circle_cpu.ptr<uint8_t>();
+                for (int y = 0; y < h; ++y) {
+                    const double dy = static_cast<double>(y) + 0.5 - cy;
+                    uint8_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(w);
+                    for (int x = 0; x < w; ++x) {
+                        const double dx = static_cast<double>(x) + 0.5 - cx;
+                        row[x] = (dx * dx + dy * dy <= r2) ? uint8_t{1} : uint8_t{0};
+                    }
+                }
+            } else {
+                float* dst = circle_cpu.ptr<float>();
+                for (int y = 0; y < h; ++y) {
+                    const double dy = static_cast<double>(y) + 0.5 - cy;
+                    float* row = dst + static_cast<size_t>(y) * static_cast<size_t>(w);
+                    for (int x = 0; x < w; ++x) {
+                        const double dx = static_cast<double>(x) + 0.5 - cx;
+                        row[x] = (dx * dx + dy * dy <= r2) ? 1.0f : 0.0f;
+                    }
+                }
+            }
+            auto circle_gpu = circle_cpu.to(lfs::core::Device::CUDA, stream);
+            circle_gpu.set_stream(stream);
+            it = fisheye_aperture_guard_masks_.emplace(key, std::move(circle_gpu)).first;
+        }
+        auto& circle = it->second;
+        circle.sync_to_stream(stream);
+        mask.sync_to_stream(stream);
+        const lfs::core::CUDAStreamGuard guard(stream);
+        auto multiplier = ndim == 3 ? circle.unsqueeze(0) : circle;
+        mask = (mask * multiplier).contiguous();
+        mask.set_stream(stream);
+    }
+
     lfs::core::Tensor Trainer::training_mask(
         lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt) {
-        auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
+        const bool from_pipeline =
+            !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0 &&
+            pipelined_mask_revision_ == lfs::core::Camera::global_mask_revision();
+        auto mask = from_pipeline
                         ? pipelined_mask_
                         : camera.read_mask_prior(params_.dataset.resize_factor, params_.dataset.max_width,
                                                  training_inverts_masks(opt.mask_mode, opt.invert_masks),
@@ -10305,8 +11642,23 @@ namespace lfs::training {
                                                  binarizes_mask(opt.mask_mode, opt.mask_threshold),
                                                  true,
                                                  mask_sampling_for(opt.mask_mode));
-        if (mask.is_valid())
+        if (mask.is_valid()) {
             mask.sync_to_stream(training_stream_);
+            if (!from_pipeline && opt.mask_mode == lfs::core::param::MaskMode::Ignore) {
+                const bool mask_is_lidar =
+                    opt.use_lidar_priors ||
+                    lidar_priors_active_ ||
+                    lfs::core::param::canonical_training_profile_name(opt.training_profile) ==
+                        lfs::core::param::kTrainingProfileLidar;
+                if (initialized_ && !mask_is_lidar &&
+                    (!fisheye_aperture_guards_valid_ ||
+                     lfs::core::Camera::global_mask_revision() != fisheye_aperture_mask_revision_)) {
+                    detect_fisheye_aperture_guards();
+                    configure_ppisp_vignetting();
+                }
+                apply_fisheye_aperture_guard_mask(camera, mask, training_stream_);
+            }
+        }
         return mask;
     }
 
@@ -10326,7 +11678,7 @@ namespace lfs::training {
 
     static std::optional<std::array<float, 3>> sky_seal_color(const int iteration, const BackgroundSHMask* mask) {
         std::optional<std::array<float, 3>> solid;
-        if (mask) {
+        if (mask && mask->mask.is_valid() && mask->mask.numel() > 0) {
             // Stratified pair-shuffled achromatic extreme contrast {(0,0,0), (1,1,1)}: delivers the exact
             // same E[|b - c|] = 0.50 and E[(b - c)^2] >= 0.25 sealing gradient for EVERY RGB color (white fog,
             // mid-gray cobblestones, dark shadows) with zero chromatic (R-G/G-B) variance so distant hazy
@@ -10898,6 +12250,28 @@ namespace lfs::training {
                     reset_camera_outlier_baseline(iter);
                     LOG_INFO("Coarse-to-fine curriculum switched to full resolution (1.0x) at iter {}", iter);
                 }
+                const bool step_is_lidar =
+                    step_params.use_lidar_priors ||
+                    lidar_priors_active_ ||
+                    lfs::core::param::canonical_training_profile_name(step_params.training_profile) ==
+                        lfs::core::param::kTrainingProfileLidar;
+                if (initialized_ && !step_is_lidar &&
+                    (!fisheye_aperture_guards_valid_ ||
+                     lfs::core::Camera::global_mask_revision() != fisheye_aperture_mask_revision_)) {
+                    detect_fisheye_aperture_guards();
+                    configure_ppisp_vignetting();
+                }
+                if (!composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0 &&
+                    pipelined_mask_revision_ != lfs::core::Camera::global_mask_revision()) {
+                    // Drop any prefetched mask predating an in-memory mask edit so all supervision
+                    // and skybox paths read the live mask matching the refreshed PPISP aperture bound.
+                    pipelined_mask_ = {};
+                    pipelined_mask_revision_ = 0;
+                }
+                if (!composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0 &&
+                    cam && step_params.mask_mode == lfs::core::param::MaskMode::Ignore) {
+                    apply_fisheye_aperture_guard_mask(*cam, pipelined_mask_, training_stream_);
+                }
                 if (coarse_active) {
                     const int height = coarse_stage.height;
                     const int width = coarse_stage.width;
@@ -10928,6 +12302,23 @@ namespace lfs::training {
                     composite_target_alpha_ && pipelined_mask_.is_valid() &&
                     step_params.mask_mode == lfs::core::param::MaskMode::None &&
                     step_params.use_alpha_as_mask;
+                // Determine controller phase before skybox rendering: controller distillation pools
+                // the full unmasked composited render, so ignored sky corners must not be zeroed then.
+                const bool known_ppisp_camera = ppisp_ && ppisp_->is_known_camera(cam->camera_id());
+                const int ppisp_cam_idx = known_ppisp_camera ? ppisp_->camera_index(cam->camera_id()) : -1;
+                const int ppisp_activation_step = schedule.ppisp_controller_start;
+                const bool ppisp_frozen = in_popspa || is_ppisp_frozen();
+                const bool in_controller_phase = ppisp_controller_pool_ && known_ppisp_camera &&
+                                                 step_params.ppisp_use_controller &&
+                                                 !ppisp_frozen &&
+                                                 step_params.ppisp_freeze_gaussians_on_distill &&
+                                                 iter >= ppisp_activation_step &&
+                                                 ppisp_cam_idx >= 0 &&
+                                                 ppisp_cam_idx < ppisp_controller_pool_->num_cameras();
+                const bool freeze_gaussians_this_iter = ppisp_controller_pool_ &&
+                                                        step_params.ppisp_use_controller &&
+                                                        step_params.ppisp_freeze_gaussians_on_distill &&
+                                                        iter >= ppisp_activation_step;
                 lfs::core::Tensor bg_image;
                 std::optional<BackgroundSHMask> skybox_mask;
                 std::optional<BackgroundSHMask> skybox_bwd_mask;
@@ -10987,8 +12378,10 @@ namespace lfs::training {
                                     training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
                                     step_params.mask_threshold,
                                     /*binarize=*/true);
-                                if (mask.is_valid())
+                                if (mask.is_valid()) {
                                     mask.sync_to_stream(training_stream_);
+                                    apply_fisheye_aperture_guard_mask(*cam, mask, training_stream_);
+                                }
                                 return coarse_active && mask.is_valid() && mask.numel() > 0
                                            ? kernels::coarse_downsample_mask(
                                                  mask, coarse_stage.height, coarse_stage.width, training_stream_)
@@ -11086,6 +12479,75 @@ namespace lfs::training {
                                     sfm_seal_labels_valid = true;
                                 }
                             }
+                            if (!in_controller_phase &&
+                                fisheye_aperture_guards_valid_ &&
+                                !fisheye_aperture_guards_.empty() &&
+                                parent_charts_.empty() &&
+                                step_params.mask_mode == lfs::core::param::MaskMode::Ignore &&
+                                !step_params.invert_masks && !rgba_solid_composite && !composite_target_alpha_ &&
+                                cam && cam->has_mask() && !cam->is_undistort_prepared() &&
+                                (cam->camera_model_type() == lfs::core::CameraModelType::FISHEYE ||
+                                 cam->camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE) &&
+                                fisheye_aperture_mask_revision_ == lfs::core::Camera::global_mask_revision() &&
+                                train_dataset_ &&
+                                train_dataset_->get_resize_factor() == params_.dataset.resize_factor &&
+                                train_dataset_->get_max_width() == params_.dataset.max_width &&
+                                (!cam->image_size_loaded() ||
+                                 (full_gt_w == cam->image_width() && full_gt_h == cam->image_height())) &&
+                                coarse_stage.width > 0 && coarse_stage.height > 0 &&
+                                (!pipelined_mask_.is_valid() || pipelined_mask_.numel() == 0 ||
+                                 (pipelined_mask_.ndim() >= 2 &&
+                                  static_cast<int>(pipelined_mask_.shape()[pipelined_mask_.ndim() - 1]) == coarse_stage.width &&
+                                  static_cast<int>(pipelined_mask_.shape()[pipelined_mask_.ndim() - 2]) == coarse_stage.height))) {
+                                const bool is_lidar_run =
+                                    step_params.use_lidar_priors ||
+                                    lidar_priors_active_ ||
+                                    lfs::core::param::canonical_training_profile_name(step_params.training_profile) ==
+                                        lfs::core::param::kTrainingProfileLidar;
+                                if (!is_lidar_run) {
+                                    if (const auto guard_it = fisheye_aperture_guards_.find(cam->camera_id());
+                                        guard_it != fisheye_aperture_guards_.end()) {
+                                        const auto& g = guard_it->second;
+                                        const bool calib_active =
+                                            step_params.calibration_correction && calibration_correction_;
+                                        const float solver_reach_frac =
+                                            calib_active
+                                                ? (calibration_correction_->is_shared()
+                                                       ? CalibrationCorrection::kSharedReach
+                                                       : CalibrationCorrection::kPerFrameReach)
+                                                : 0.0f;
+                                        float loaded_disp_px = 0.0f;
+                                        if (calib_active) {
+                                            const int cw = cam->camera_width();
+                                            const int ch = cam->camera_height();
+                                            if (cw > 0 && ch > 0) {
+                                                const float fx_render =
+                                                    cam->focal_x() *
+                                                    (static_cast<float>(coarse_stage.width) / static_cast<float>(cw));
+                                                const float fy_render =
+                                                    cam->focal_y() *
+                                                    (static_cast<float>(coarse_stage.height) / static_cast<float>(ch));
+                                                loaded_disp_px =
+                                                    calibration_correction_->loaded_max_displacement_px_for_photo(
+                                                        cam->photograph_uid(), fx_render, fy_render);
+                                            } else {
+                                                loaded_disp_px = std::numeric_limits<float>::infinity();
+                                            }
+                                        }
+                                        // +9 px covers worst-case nearest-neighbor mask rounding (0.71 px)
+                                        // plus an unmasked 11x11 SSIM densification window (sqrt(50) = 7.07 px).
+                                        if (const auto skip_circle = compute_fisheye_skybox_skip_circle(
+                                                {g.cx_norm, g.cy_norm, g.r_norm},
+                                                coarse_stage.width, coarse_stage.height,
+                                                calib_active, solver_reach_frac, loaded_disp_px,
+                                                /*safety_margin_px=*/9.0f)) {
+                                            if (!skybox_mask)
+                                                skybox_mask.emplace();
+                                            skybox_mask->skip_outside_circle = *skip_circle;
+                                        }
+                                    }
+                                }
+                            }
                             const auto* mask = skybox_mask ? &*skybox_mask : nullptr;
                             skybox.render(*cam, skybox_bg_buffer_, mask, {}, sky_seal_color(iter, mask),
                                           coarse_stage.width, coarse_stage.height);
@@ -11165,28 +12627,21 @@ namespace lfs::training {
                 r_output.camera = cam;
                 r_output.target_image = gt_image;
                 r_output.stable_target_image = stable_gt;
+                // When recovering global 6-DoF rigid rig extrinsics, let the physical rig settle
+                // before shared per-lens distortion starts absorbing near-ground radial parallax.
+                const int calib_start =
+                    (schedule.fast && calibration_correction_ && calibration_correction_->is_shared() &&
+                     pose_refinement_ && pose_refinement_->is_rig_coupled() &&
+                     pose_refinement_->rig_extrinsics_mode() == RigExtrinsicsMode::RigidSharedOnly)
+                        ? std::max(schedule.calibration_correction_start,
+                                   static_cast<int>(step_params.iterations / 5))
+                        : schedule.calibration_correction_start;
                 auto* fit = !coarse_active && calibration_correction_ && step_params.calibration_correction &&
-                                    iter >= schedule.calibration_correction_start
+                                    iter >= calib_start
                                 ? calibration_correction_.get()
                                 : nullptr;
                 int tiles_processed = 0;
 
-                // Determine controller phase before render (does not depend on render results)
-                const bool known_ppisp_camera = ppisp_ && ppisp_->is_known_camera(cam->camera_id());
-                const int ppisp_cam_idx = known_ppisp_camera ? ppisp_->camera_index(cam->camera_id()) : -1;
-                const int ppisp_activation_step = schedule.ppisp_controller_start;
-                const bool ppisp_frozen = in_popspa || is_ppisp_frozen();
-                const bool in_controller_phase = ppisp_controller_pool_ && known_ppisp_camera &&
-                                                 step_params.ppisp_use_controller &&
-                                                 !ppisp_frozen &&
-                                                 step_params.ppisp_freeze_gaussians_on_distill &&
-                                                 iter >= ppisp_activation_step &&
-                                                 ppisp_cam_idx >= 0 &&
-                                                 ppisp_cam_idx < ppisp_controller_pool_->num_cameras();
-                const bool freeze_gaussians_this_iter = ppisp_controller_pool_ &&
-                                                        step_params.ppisp_use_controller &&
-                                                        step_params.ppisp_freeze_gaussians_on_distill &&
-                                                        iter >= ppisp_activation_step;
                 const bool use_pixel_error_densification =
                     !in_popspa && iter < static_cast<int>(step_params.stop_refine) &&
                     ((step_params.strategy == "mcmc") ||
@@ -11232,7 +12687,10 @@ namespace lfs::training {
                 const bool update_gaussians_this_iter = !freeze_gaussians_this_iter;
                 // The field is applied whenever it is active, but follows the photos only while the splats do: while
                 // they are frozen for the controller distillation or sparsified, it would absorb their error instead.
-                const float fit_scale = paced ? CalibrationCorrection::update_scale(iter, step_params.iterations) : 1.f;
+                const float fit_scale =
+                    (fit && fit->is_shared())
+                        ? CalibrationCorrection::shared_update_scale(iter, step_params.iterations)
+                        : (paced ? CalibrationCorrection::update_scale(iter, step_params.iterations) : 1.f);
                 auto* const learning_fit = update_gaussians_this_iter && !in_sparsification && fit_scale > 0.f ? fit : nullptr;
                 // The sky follows the photos under the same rule (closed-black locks are invariant).
                 // Fail closed whenever an expected external segment mask failed to load OR when an
@@ -12391,6 +13849,10 @@ namespace lfs::training {
                         LOG_VRAM_DIFF("train.controller_phase");
                         auto tile_context_guard = makeScopeGuard(cleanup_tile_context);
 
+                        // Resolve training mask (and any mask-revision PPISP bound refresh) BEFORE
+                        // acquiring predict_mutex() to preserve lock order (render_mutex_ -> predict_mutex()).
+                        auto mask = use_mask ? step_mask() : lfs::core::Tensor{};
+
                         // The predict() below fills shared pool buffers (and pred aliases one)
                         // that backward() consumes; hold the transaction lock so a concurrent
                         // viewport/export prediction cannot corrupt the pair.
@@ -12429,7 +13891,6 @@ namespace lfs::training {
                         {
                             LFS_VRAM_SCOPE("train.photometric_loss");
                             LOG_VRAM_DIFF("train.photometric_loss");
-                            auto mask = use_mask ? step_mask() : lfs::core::Tensor{};
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
                             apply_warp_validity();
                             photometric_loss_.arena().set_want_cs_map(false);
@@ -12825,10 +14286,13 @@ namespace lfs::training {
                         };
                         if (exposure_correction) {
                             if (ppisp_on && lidar_priors_active_ && !ppisp_frozen) {
+                                const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                                waitForModelReaders();
                                 ppisp_->warm_start_exposure_from_render(
                                     ppisp_uid, output.image, gt_tile, output.alpha, mask_tile, float_roi(),
                                     opt.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
                                     appearance_gate);
+                                recordParamsReady();
                             }
                             if (ppisp_on && grid_active_this_iter) {
                                 nvtxRangePush("ppisp_bilateral_grid_forward");
@@ -15167,9 +16631,14 @@ namespace lfs::training {
                     PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::OptBegin, iter);
                     LFS_VRAM_SCOPE("train.optimizer.ppisp_controller_step");
                     LOG_VRAM_DIFF("train.optimizer.ppisp_controller_step");
-                    ppisp_controller_pool_->optimizer_step(ppisp_cam_idx);
-                    ppisp_controller_pool_->zero_grad();
-                    ppisp_controller_pool_->scheduler_step(ppisp_cam_idx);
+                    {
+                        const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                        waitForModelReaders();
+                        ppisp_controller_pool_->optimizer_step(ppisp_cam_idx);
+                        ppisp_controller_pool_->zero_grad();
+                        ppisp_controller_pool_->scheduler_step(ppisp_cam_idx);
+                        recordParamsReady();
+                    }
                     ++mutation_epoch_;
                     persistent_commit = true;
                     nvtxRangePop();
@@ -15253,6 +16722,8 @@ namespace lfs::training {
                             current_phase = StepPhase::OptimizerCommit;
                             LFS_VRAM_SCOPE("train.bilateral_grid.step");
                             LOG_VRAM_DIFF("train.bilateral_grid.step");
+                            const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                            waitForModelReaders();
                             const std::lock_guard grid_lock(appearance_grid_mutex);
                             const float tv_weight = step_params.tv_loss_weight;
 
@@ -15262,6 +16733,7 @@ namespace lfs::training {
                                 loss_tensor_gpu = loss_tensor_gpu + bilateral_grid_->tv_loss_gpu(cam->photograph_uid(), normalization, periodic) * tv_weight;
                             }
                             bilateral_grid_->step_image(cam->photograph_uid(), tv_weight, normalization, periodic);
+                            recordParamsReady();
                             ++mutation_epoch_;
                             persistent_commit = true;
                         }
@@ -15273,18 +16745,28 @@ namespace lfs::training {
                         LFS_VRAM_SCOPE("train.ppisp.reg_and_step");
                         LOG_VRAM_DIFF("train.ppisp.reg_and_step");
 
-                        if (auto ppisp_reg = ppisp_->reg_forward_and_backward(
-                                is_loss_readback_iteration(iter), ppisp_frame_uid(*cam));
-                            ppisp_reg.is_valid()) {
-                            loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
+                        {
+                            const std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                            waitForModelReaders();
+                            if (auto ppisp_reg = ppisp_->reg_forward_and_backward(
+                                    is_loss_readback_iteration(iter), ppisp_frame_uid(*cam));
+                                ppisp_reg.is_valid()) {
+                                loss_tensor_gpu = loss_tensor_gpu + ppisp_reg;
+                            }
+                            ppisp_->optimizer_step(/*zero_grad_after=*/true);
+                            if (step_params.use_exposure_correction) {
+                                nvtxRangePush("ppisp_project_mean");
+                                if (ppisp_->visited_exposure_centering() &&
+                                    !step_params.use_lidar_priors && !lidar_priors_active_) {
+                                    ppisp_->project_visited_exposure_if_due();
+                                } else {
+                                    ppisp_->project_mean();
+                                }
+                                nvtxRangePop();
+                            }
+                            ppisp_->scheduler_step();
+                            recordParamsReady();
                         }
-                        ppisp_->optimizer_step(/*zero_grad_after=*/true);
-                        if (step_params.use_exposure_correction) {
-                            nvtxRangePush("ppisp_project_mean");
-                            ppisp_->project_mean();
-                            nvtxRangePop();
-                        }
-                        ppisp_->scheduler_step();
                         ++mutation_epoch_;
                         persistent_commit = true;
 
@@ -15996,38 +17478,6 @@ namespace lfs::training {
         // Evaluation runs between steps. Do not retain both full-frame sky targets across phases.
         skybox_bg_buffer_ = {};
         auto release_eval_sky = makeScopeGuard([this] { eval_skybox_bg_buffer_ = {}; });
-        // The training cameras moved with the model; score the held-out views from where they fit it best. The fit works
-        // on copies of the cameras, so only apply() and restore() need the viewer out.
-        std::optional<RefittedCameraPoses> refit;
-        if (pose_refinement_ && val_dataset_ && !params_.optimization.eval_all) {
-            refit.emplace(held_out_pose_groups_, strategy_->get_model(), background_,
-                          RefittedCameraPoses::Settings{
-                              .resize_factor = params_.dataset.resize_factor,
-                              .max_width = params_.dataset.max_width,
-                              .lambda_dssim = params_.optimization.lambda_dssim,
-                              .mip_filter = params_.optimization.mip_filter,
-                              .mask_mode = params_.optimization.mask_mode,
-                              .invert_masks = params_.optimization.invert_masks,
-                              .mask_threshold = params_.optimization.mask_threshold,
-                              .use_alpha_as_mask = params_.optimization.use_alpha_as_mask,
-                              .skybox = (skybox_active() && skybox_)
-                                            ? skybox_.get()
-                                            : nullptr,
-                              .couple_rigs = pose_refinement_->is_rig_coupled() || has_native_lens(val_dataset_->get_cameras()),
-                              .shared_rho = pose_refinement_->shared_rho(),
-                              .shared_trans = pose_refinement_->shared_trans(),
-                              .input_lut = val_dataset_->get_input_lut(),
-                          });
-            std::unique_lock render_lock(render_mutex_);
-            refit->apply();
-            LOG_INFO("Refitted {} held-out cameras to the model before scoring them", held_out_pose_groups_.size());
-        }
-        auto restore_poses = makeScopeGuard([this, &refit] {
-            if (refit) {
-                std::unique_lock render_lock(render_mutex_);
-                refit->restore();
-            }
-        });
         if (strategy_ && iteration > 0) {
             // All of this rewrites the model in place, so readers stay out as they do for an optimizer step.
             const std::unique_lock model_write_lock(model_access_mutex_);
@@ -16059,16 +17509,160 @@ namespace lfs::training {
             }
             recordParamsReady();
         }
+        // Score held-out views at their original fixed poses before pose refitting so true
+        // generalization is always visible alongside the refitted scores. Use an isolated
+        // appearance cache so pose-dependent neighbor selections never leak into refitted eval.
+        if (pose_refinement_ && val_dataset_ && !params_.optimization.eval_all) {
+            const bool had_appearance = evaluator_->has_appearance();
+            if (had_appearance) {
+                evaluator_->set_appearance([this, cache = std::make_shared<HoldoutAppearanceCache>()](
+                                               const core::Tensor& rgb, const core::Camera& cam) {
+                    return applyPPISPForEval(rgb, cam, cache.get());
+                });
+            }
+            auto restore_eval_state = makeScopeGuard([this, had_appearance] {
+                eval_skybox_bg_buffer_ = {};
+                eval_ppisp_applied_.store(0);
+                eval_ppisp_exif_.store(0);
+                eval_ppisp_nearest_.store(0);
+                eval_ppisp_nearest_exif_.store(0);
+                if (had_appearance)
+                    reset_evaluation_appearance();
+            });
+            const auto fixed_metrics = evaluator_->evaluate(
+                iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
+                on_view_boundary, /*report_scores=*/false, /*save_images=*/false);
+            if (fixed_metrics.cancelled)
+                return fixed_metrics;
+            if (fixed_metrics.valid) {
+                LOG_INFO("[Fixed-Pose Eval] step={} {}", iteration, fixed_metrics.to_string());
+            }
+            // If training learned a global 6-DoF shared inter-lens offset (RigidSharedOnly), also score
+            // fixed held-out body poses with ONLY that training-learned rig calibration applied (no refit).
+            const auto learned_rho = pose_refinement_->shared_rho();
+            const auto learned_trans = pose_refinement_->shared_trans();
+            const bool has_learned_shared_rig =
+                pose_refinement_->is_rig_coupled() &&
+                pose_refinement_->rig_extrinsics_mode() == RigExtrinsicsMode::RigidSharedOnly &&
+                (learned_rho != std::array<float, 3>{0.0f, 0.0f, 0.0f} ||
+                 learned_trans != std::array<float, 3>{0.0f, 0.0f, 0.0f});
+            if (has_learned_shared_rig && !held_out_pose_groups_.empty()) {
+                CameraPoseOffsets shared_rig_offsets(
+                    held_out_pose_groups_, /*couple_rigs=*/true, learned_rho, learned_trans,
+                    RigExtrinsicsMode::RigidSharedOnly);
+                if (shared_rig_offsets.is_rig_coupled()) {
+                    CameraPoseOffsets::HostState shared_only_state;
+                    shared_only_state.offsets.assign(shared_rig_offsets.groups().size() * 6, 0.0f);
+                    shared_only_state.steps.assign(shared_rig_offsets.groups().size(), 0.0f);
+                    shared_only_state.sec_trans.assign(shared_rig_offsets.groups().size() * 3, 0.0f);
+                    shared_only_state.shared_rho = learned_rho;
+                    shared_only_state.shared_trans = learned_trans;
+                    shared_only_state.shared_step = 1.0f;
+                    auto restore_shared_rig = makeScopeGuard([this, &shared_rig_offsets] {
+                        std::unique_lock render_lock(render_mutex_);
+                        shared_rig_offsets.restore_start_poses();
+                    });
+                    {
+                        std::unique_lock render_lock(render_mutex_);
+                        shared_rig_offsets.commit(shared_only_state);
+                    }
+                    if (had_appearance) {
+                        evaluator_->set_appearance([this, cache = std::make_shared<HoldoutAppearanceCache>()](
+                                                       const core::Tensor& rgb, const core::Camera& cam) {
+                            return applyPPISPForEval(rgb, cam, cache.get());
+                        });
+                    }
+                    pause_pose_restore_hook_ = [this, &shared_rig_offsets] {
+                        std::unique_lock render_lock(render_mutex_);
+                        shared_rig_offsets.restore_start_poses();
+                    };
+                    pause_pose_reapply_hook_ = [this, &shared_rig_offsets, &shared_only_state] {
+                        std::unique_lock render_lock(render_mutex_);
+                        shared_rig_offsets.commit(shared_only_state);
+                    };
+                    auto clear_shared_pause_hooks = makeScopeGuard([this] {
+                        pause_pose_restore_hook_ = {};
+                        pause_pose_reapply_hook_ = {};
+                    });
+                    const auto shared_metrics = evaluator_->evaluate(
+                        iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
+                        on_view_boundary, /*report_scores=*/false, /*save_images=*/false);
+                    if (shared_metrics.cancelled)
+                        return shared_metrics;
+                    if (shared_metrics.valid) {
+                        LOG_INFO("[Fixed-Pose Shared-Rig Eval] step={} {}", iteration, shared_metrics.to_string());
+                    }
+                }
+            }
+        }
+        // Keep all coupled training cameras synchronized with the latest shared rig calibration for eval_all.
+        if (pose_refinement_ && params_.optimization.eval_all) {
+            std::unique_lock render_lock(render_mutex_);
+            pose_refinement_->commit();
+        }
+        // The training cameras moved with the model; score the held-out views from where they fit it best. The fit works
+        // on copies of the cameras, so only apply() and restore() need the viewer out.
+        std::optional<RefittedCameraPoses> refit;
+        auto restore_poses = makeScopeGuard([this, &refit] {
+            if (refit) {
+                std::unique_lock render_lock(render_mutex_);
+                refit->restore();
+            }
+        });
+        if (pose_refinement_ && val_dataset_ && !params_.optimization.eval_all) {
+            refit.emplace(held_out_pose_groups_, strategy_->get_model(), background_,
+                          RefittedCameraPoses::Settings{
+                              .resize_factor = params_.dataset.resize_factor,
+                              .max_width = params_.dataset.max_width,
+                              .lambda_dssim = params_.optimization.lambda_dssim,
+                              .mip_filter = params_.optimization.mip_filter,
+                              .mask_mode = params_.optimization.mask_mode,
+                              .invert_masks = params_.optimization.invert_masks,
+                              .mask_threshold = params_.optimization.mask_threshold,
+                              .use_alpha_as_mask = params_.optimization.use_alpha_as_mask,
+                              .skybox = (skybox_active() && skybox_)
+                                            ? skybox_.get()
+                                            : nullptr,
+                              .couple_rigs = pose_refinement_->is_rig_coupled() || has_native_lens(val_dataset_->get_cameras()),
+                              .rig_extrinsics_mode = pose_refinement_->rig_extrinsics_mode(),
+                              .shared_rho = pose_refinement_->shared_rho(),
+                              .shared_trans = pose_refinement_->shared_trans(),
+                              .input_lut = val_dataset_->get_input_lut(),
+                          });
+            std::unique_lock render_lock(render_mutex_);
+            refit->apply();
+            LOG_INFO("Refitted {} held-out cameras to the model before scoring them", held_out_pose_groups_.size());
+        }
+        if (refit) {
+            pause_pose_restore_hook_ = [this, &refit] {
+                if (refit) {
+                    std::unique_lock render_lock(render_mutex_);
+                    refit->restore();
+                }
+            };
+            pause_pose_reapply_hook_ = [this, &refit] {
+                if (refit) {
+                    std::unique_lock render_lock(render_mutex_);
+                    refit->apply();
+                }
+            };
+        }
+        auto clear_refit_pause_hooks = makeScopeGuard([this] {
+            pause_pose_restore_hook_ = {};
+            pause_pose_reapply_hook_ = {};
+        });
         return evaluator_->evaluate(iteration, strategy_->get_model(), val_dataset_, background_, image_loader,
                                     std::move(on_view_boundary));
     }
 
     void Trainer::evaluate_at(const int iteration, std::stop_token stop_token) {
+        flush_empty_ignore_mask_warning();
         evaluator_->print_evaluation_header(iteration);
         lfs::diagnostics::VramProfiler::instance().mark("evaluation");
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
+        eval_ppisp_nearest_exif_.store(0);
         const auto evaluation_image_loader = getActiveImageLoader();
         evaluation_active_.store(true, std::memory_order_release);
         auto evaluation_guard = makeScopeGuard([this] {
@@ -16172,6 +17766,23 @@ namespace lfs::training {
             })));
         }
 
+        // Enter running state BEFORE reading params_ or mutating startup skybox state,
+        // serialized against any in-flight stopped-state setParams() under render_mutex_ -> params_mutex_.
+        {
+            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            std::lock_guard<std::mutex> lock(params_mutex_);
+            is_running_ = true; // Active setParams() calls queue from this point onward.
+        }
+        bool startup_completed = false;
+        auto startup_running_rollback = makeScopeGuard([&]() {
+            if (!startup_completed) {
+                const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+                std::lock_guard<std::mutex> lock(params_mutex_);
+                is_running_ = false;
+            }
+        });
+        apply_pending_params_at_safe_point();
+
         if (const auto warning = params_.mrnf_iteration_warning())
             LOG_WARN("{}", *warning);
 
@@ -16212,7 +17823,7 @@ namespace lfs::training {
                                            eligible_for_sfm_seed_rejection(), sky_capture_radius_);
                 if (skybox_->has_sfm_support()) {
                     skybox_disable_nullspace_reg_ = true;
-                    skybox_->build_multiview_thumbs(cameras, sky_source_masks(params_.optimization));
+                    skybox_->build_multiview_thumbs(cameras, sky_source_masks_for_run(params_.optimization));
                 } else {
                     skybox_->clear_multiview_thumbs();
                 }
@@ -16245,6 +17856,9 @@ namespace lfs::training {
             }
         }
         empty_ignore_mask_warned_ = false;
+        empty_ignore_mask_checked_once_ = false;
+        if (empty_ignore_mask_flag_dev_.is_valid())
+            empty_ignore_mask_flag_dev_.zero_();
         pending_snapshot_finish_reason_ =
             lfs::io::project::TrainingFinishReason::None;
         ready_to_start_ = false; // Reset the flag
@@ -16252,10 +17866,6 @@ namespace lfs::training {
 
         ready_to_start_ = true; // Skip GUI wait for now
 
-        {
-            std::lock_guard<std::mutex> lock(params_mutex_);
-            is_running_ = true; // Active setParams() calls queue from this point onward.
-        }
         apply_pending_params_at_safe_point();
         estimate_equirect_background_rotation_if_due();
         lfs::diagnostics::VramProfiler::instance().mark("training_start");
@@ -16514,6 +18124,23 @@ namespace lfs::training {
                     aux_pipeline_config.load_masks = true;
                     LOG_INFO("Mask file loading enabled (invert={}, threshold={})",
                              aux_pipeline_config.invert_masks, aux_pipeline_config.mask_threshold);
+                }
+            }
+            // Revalidate disk-backed fisheye aperture guards and PPISP validation/training bounds at the
+            // start of each non-LiDAR run in case mask files on disk were replaced between runs without
+            // changing Camera::global_mask_revision().
+            {
+                const bool run_is_lidar =
+                    params_.optimization.use_lidar_priors ||
+                    lidar_priors_active_ ||
+                    lfs::core::param::canonical_training_profile_name(params_.optimization.training_profile) ==
+                        lfs::core::param::kTrainingProfileLidar;
+                if (!run_is_lidar) {
+                    // Serialize run-start guard detection and PPISP bound update under render_mutex_
+                    // against any in-flight stopped-state setParams() side-effect update.
+                    const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+                    detect_fisheye_aperture_guards();
+                    configure_ppisp_vignetting(/*override_params=*/nullptr, /*render_lock_held=*/true);
                 }
             }
             // Without a mask mode the alpha channel is the image's transparency: the target shows the training
@@ -16927,6 +18554,7 @@ namespace lfs::training {
                 }
                 // Store pipelined mask for use in train_step
                 pipelined_mask_ = example.mask.has_value() ? std::move(*example.mask) : lfs::core::Tensor();
+                pipelined_mask_revision_ = example.mask.has_value() ? example.mask_revision : 0;
                 pipelined_depth_ = example.depth.has_value() ? std::move(*example.depth) : lfs::core::Tensor();
                 pipelined_normal_ = example.normal.has_value() ? std::move(*example.normal) : lfs::core::Tensor();
                 pipelined_prior_target_width_ = example.prior_target_width;
@@ -17375,6 +19003,7 @@ namespace lfs::training {
         // A standalone --save-project-at-iter file at the final iteration follows
         // the crop above. Failed ones fail the run only here, so the terminal
         // save and every other requested iteration still ran.
+        flush_empty_ignore_mask_warning();
         if (saves_standalone_projects()) {
             if (terminal_save_policy.at_step_boundaries && terminal_iteration == get_total_iterations() &&
                 std::ranges::contains(params_.save_project_at_iteration, static_cast<size_t>(terminal_iteration))) {
@@ -17398,6 +19027,7 @@ namespace lfs::training {
         // forever on a safe point.
         pause_requested_ = false;
         is_paused_ = false;
+        startup_completed = true;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             is_running_ = false;
@@ -17782,9 +19412,10 @@ namespace lfs::training {
             return;
         const int n = eval_ppisp_applied_.load();
         const int nearest = eval_ppisp_nearest_.load();
+        const int nearest_exif = eval_ppisp_nearest_exif_.load();
         const int exif = eval_ppisp_exif_.load();
-        LOG_INFO("Eval: PPISP applied to {} frames ({} from the nearest training frames, {} with EXIF exposure)",
-                 n, nearest, exif);
+        LOG_INFO("Eval: PPISP applied to {} frames ({} from the nearest training frames [{} with EXIF delta], {} total with EXIF exposure)",
+                 n, nearest, nearest_exif, exif);
     }
 
     lfs::core::Tensor Trainer::applyPPISPForEval(const lfs::core::Tensor& rgb,
@@ -17829,11 +19460,15 @@ namespace lfs::training {
             std::optional<HoldoutAppearanceCache> temporary;
             if (!cache)
                 cache = &temporary.emplace();
-            const auto [selection, delta] = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
-            if (selection) {
+            const auto res = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
+            if (res.selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
-                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,
-                                                         selection->right_uid, selection->fraction, delta);
+                if (res.exif_applied) {
+                    eval_ppisp_nearest_exif_.fetch_add(1, std::memory_order_relaxed);
+                    eval_ppisp_exif_.fetch_add(1, std::memory_order_relaxed);
+                }
+                return ppisp_->apply_interpolated_frames(rgb_chw, res.selection->camera_id, res.selection->left_uid,
+                                                         res.selection->right_uid, res.selection->fraction, res.delta);
             }
         }
 
@@ -17876,8 +19511,43 @@ namespace lfs::training {
                                                      const PPISPViewportOverrides& overrides,
                                                      const bool use_controller, const PPISPRegion region,
                                                      PPISPExport* const image_export) const {
-        const auto params = getParams();
-        if (!ppisp_ || !params.optimization.ppisp_active() || rgb.shape().rank() != 3) {
+        if (!ppisp_ || rgb.shape().rank() != 3) {
+            return rgb;
+        }
+        bool ppisp_active = false;
+        bool use_ctrl_setting = false;
+        bool combined = false;
+        bool grid_enabled_for_export = false;
+        if (image_export) {
+            if (!image_export->snapshot_initialized) {
+                const auto params = getParams();
+                image_export->ppisp_active = params.optimization.ppisp_active();
+                image_export->use_controller =
+                    image_export->ppisp_active && use_controller && ppisp_controller_pool_ &&
+                    params.optimization.ppisp_use_controller;
+                image_export->combined_exposure = params.optimization.use_exposure_correction;
+                image_export->use_grid =
+                    image_export->ppisp_active && bilateral_grid_ && params.optimization.bilateral_grid_active() &&
+                    (!image_export->combined_exposure ||
+                     current_iteration_.load() >= params.optimization.exposure_correction_grid_start_iter);
+                image_export->snapshot_initialized = true;
+            }
+            ppisp_active = image_export->ppisp_active;
+            use_ctrl_setting = image_export->use_controller;
+            combined = image_export->combined_exposure;
+            grid_enabled_for_export = image_export->use_grid;
+        } else {
+            const auto params = getParams();
+            ppisp_active = params.optimization.ppisp_active();
+            use_ctrl_setting =
+                ppisp_active && use_controller && ppisp_controller_pool_ &&
+                params.optimization.ppisp_use_controller;
+            combined = params.optimization.use_exposure_correction;
+            grid_enabled_for_export =
+                ppisp_active && bilateral_grid_ && params.optimization.bilateral_grid_active() &&
+                (!combined || current_iteration_.load() >= params.optimization.exposure_correction_grid_start_iter);
+        }
+        if (!ppisp_active) {
             return rgb;
         }
 
@@ -17900,13 +19570,11 @@ namespace lfs::training {
 
         const int camera_id = ppisp_->camera_for_frame(frame_uid);
         const int camera_idx = ppisp_->camera_index(camera_id);
-        const bool controller = use_controller && ppisp_controller_pool_ && params.optimization.ppisp_use_controller &&
-                                camera_idx >= 0 && camera_idx < ppisp_controller_pool_->num_cameras();
-        const bool combined = params.optimization.use_exposure_correction;
-        const bool grid = bilateral_grid_ && params.optimization.bilateral_grid_active() &&
+        const bool controller =
+            use_ctrl_setting && camera_idx >= 0 && camera_idx < ppisp_controller_pool_->num_cameras();
+        const bool grid = grid_enabled_for_export &&
                           photo_uid >= 0 && photo_uid < bilateral_grid_->num_images() &&
-                          !parent_charts_.contains(photo_uid) &&
-                          (!combined || current_iteration_.load() >= params.optimization.exposure_correction_grid_start_iter);
+                          !parent_charts_.contains(photo_uid);
         const auto apply_grid = [&](const core::Tensor& input, bool clamp, bool thumbnail = false) {
             const kernels::GridRegion grid_region{
                 .full_width = static_cast<int>(rgb_chw.size(2)),
@@ -18011,7 +19679,8 @@ namespace lfs::training {
         std::istream& source,
         const std::uint64_t source_bytes,
         const std::string_view source_name,
-        lfs::core::SplatData* preloaded_model) {
+        lfs::core::SplatData* preloaded_model,
+        const bool scene_poses_from_checkpoint) {
         if (!strategy_) {
             return std::unexpected("Cannot load checkpoint: no strategy initialized");
         }
@@ -18072,10 +19741,22 @@ namespace lfs::training {
             }
         }
 
-        if (!calibration_correction_ && (params_.optimization.calibration_correction ||
-                                         checkpoint_has_calibration_correction(source, source_bytes, *saved_header))) {
-            if (auto init = initialize_calibration_correction(); !init)
-                return std::unexpected(std::string(init.error().user_message()));
+        const bool has_calib_block = checkpoint_has_calibration_correction(source, source_bytes, *saved_header);
+        const bool has_shared_calib_meta =
+            has_calib_block && checkpoint_has_shared_calibration_meta(source, source_bytes, *saved_header);
+        std::unique_ptr<CalibrationCorrection> pending_calibration;
+        if (has_calib_block) {
+            // Build legacy per-photograph or shared calibration target transactionally so a failed
+            // checkpoint load leaves any live calibration_correction_ untouched.
+            auto created = create_calibration_correction(/*force_per_photograph=*/!has_shared_calib_meta);
+            if (!created)
+                return std::unexpected(std::string(created.error().user_message()));
+            pending_calibration = std::move(*created);
+        } else if (params_.optimization.calibration_correction) {
+            auto created = create_calibration_correction(/*force_per_photograph=*/false);
+            if (!created)
+                return std::unexpected(std::string(created.error().user_message()));
+            pending_calibration = std::move(*created);
         }
         const bool restore_popspa = popspa_enabled() ||
                                     core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_POPSPA);
@@ -18101,9 +19782,20 @@ namespace lfs::training {
             ppisp_controller_pool_.get(),
             splat_tensor_allocator_, source_name, preloaded_model,
             restore_popspa ? &popspa_controller_ : nullptr,
-            restore_popspa ? popspa_optimizer_.get() : nullptr, calibration_correction_.get(), skybox_.get());
+            restore_popspa ? popspa_optimizer_.get() : nullptr, pending_calibration.get(), skybox_.get(),
+            pose_refinement_.get(), /*scene_poses_from_checkpoint=*/scene_poses_from_checkpoint);
         if (!result) {
             return result;
+        }
+        if (params_.optimization.calibration_correction) {
+            if (pending_calibration) {
+                calibration_correction_ = std::move(pending_calibration);
+            } else if (!calibration_correction_) {
+                if (auto init = initialize_calibration_correction(); !init)
+                    return std::unexpected(std::string(init.error().user_message()));
+            }
+        } else {
+            calibration_correction_.reset();
         }
         if (train_dataset_) {
             if (auto mask_result = validate_masks(); !mask_result) {
@@ -18120,8 +19812,7 @@ namespace lfs::training {
         if (checkpoint_range)
             strategy_->get_model().temporal_time_range = checkpoint_range;
         adopt_legacy_view_uids();
-        if (!params_.optimization.calibration_correction)
-            calibration_correction_.reset();
+        detect_fisheye_aperture_guards();
         const bool skybox_restored =
             has_skybox_block && skybox_ &&
             (skybox_->step_count() > 0 || skybox_->has_sky_prior() ||
@@ -18133,6 +19824,7 @@ namespace lfs::training {
             if (params_.optimization.use_exposure_correction) {
                 ppisp_->set_train_crf(false);
                 if (lidar_exposure) {
+                    ppisp_->set_visited_exposure_centering(false);
                     ppisp_->set_sparse_frame_adam(true);
                     const double nf = static_cast<double>(std::max(1, ppisp_->num_frames()));
                     ppisp_->set_exposure_lr_scale(std::clamp(nf / 25.0, 2.0, 40.0));

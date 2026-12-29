@@ -6,6 +6,8 @@
 
 namespace fast_lfs::rasterization {
 
+    struct RollingConstants;
+
     struct RollingShutterParams {
         // FastGS reserves zero for the default-constructed global shutter.
         enum { Global,
@@ -18,6 +20,8 @@ namespace fast_lfs::rasterization {
         int shutter_type = Global;
         // Zero dimensions select the render dimensions. Crops use full-sensor timing.
         int width = 0, height = 0, offset_x = 0, offset_y = 0;
+        // Optional per-frame GPU-prepared motion constants (96 bytes), owned by the live frame/stream.
+        const RollingConstants* prepared = nullptr;
     };
 
 } // namespace fast_lfs::rasterization

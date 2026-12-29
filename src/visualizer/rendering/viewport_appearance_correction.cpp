@@ -4,6 +4,7 @@
 
 #include "viewport_appearance_correction.hpp"
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/export_post_process.hpp"
 #include "scene/scene_manager.hpp"
@@ -18,6 +19,8 @@
 #include <exception>
 #include <format>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <vector>
 
 namespace lfs::vis {
@@ -303,10 +306,10 @@ namespace lfs::vis {
         const bool use_controller = settings.ppisp_mode == RenderSettings::PPISPMode::AUTO;
         lfs::training::PPISP* ppisp = nullptr;
         lfs::training::PPISPControllerPool* controller_pool = nullptr;
-        const lfs::training::Trainer* owner = nullptr;
+        lfs::training::Trainer* owner = nullptr;
         if (scene_manager) {
-            if (const auto* tm = scene_manager->getTrainerManager()) {
-                if (const auto* trainer = tm->getTrainer(); trainer && trainer->hasPPISP()) {
+            if (auto* tm = scene_manager->getTrainerManager()) {
+                if (auto* trainer = tm->getTrainer(); trainer && trainer->hasPPISP()) {
                     ppisp = trainer->getPPISP();
                     controller_pool = use_controller && trainer->hasPPISPController()
                                           ? trainer->getPPISPControllerPool()
@@ -383,6 +386,36 @@ namespace lfs::vis {
                     return std::unexpected(std::format("export band unpack failed: {}", unpacked.error()));
                 return rgb;
             };
+
+            // Protect the entire trainer-backed export PPISP pass (thumbnail prediction + all bands)
+            // with shared model_access_mutex_ and the CUDA reader handshake so concurrent PPISP
+            // bound projection or optimizer updates cannot change appearance mid-image.
+            std::optional<std::shared_lock<std::shared_mutex>> export_model_read_lock;
+            struct ExportModelReadGuard {
+                lfs::training::Trainer* trainer = nullptr;
+                cudaStream_t stream = nullptr;
+                ExportModelReadGuard() = default;
+                ExportModelReadGuard(const ExportModelReadGuard&) = delete;
+                ExportModelReadGuard& operator=(const ExportModelReadGuard&) = delete;
+                ~ExportModelReadGuard() {
+                    if (trainer) {
+                        try {
+                            trainer->endModelRead(stream);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("ExportModelReadGuard: endModelRead failed: {}", e.what());
+                        } catch (...) {
+                            LOG_ERROR("ExportModelReadGuard: endModelRead failed with unknown error");
+                        }
+                    }
+                }
+            } export_model_read_guard;
+            if (apply_ppisp && owner) {
+                export_model_read_lock.emplace(owner->getModelAccessMutex());
+                const cudaStream_t export_stream = lfs::core::getCurrentCUDAStream();
+                (void)owner->beginModelRead(export_stream);
+                export_model_read_guard.trainer = owner;
+                export_model_read_guard.stream = export_stream;
+            }
 
             // One prediction per image. The trainer resolves photograph and lens IDs
             // and applies any pre-ISP grid to the thumbnail before predicting.

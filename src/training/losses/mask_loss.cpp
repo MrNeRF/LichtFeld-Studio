@@ -22,7 +22,8 @@ namespace lfs::training::losses {
         }
 
         void ensure_reduction(MaskPreprocessWorkspace& ws, core::Tensor& scalar) {
-            if (!ws.reduce_temp.is_valid())
+            if (!ws.reduce_temp.is_valid() || ws.reduce_temp.device() != core::Device::CUDA ||
+                ws.reduce_temp.dtype() != core::DataType::Float32 || ws.reduce_temp.numel() < 1024u)
                 ws.reduce_temp = core::Tensor::empty({1024}, core::Device::CUDA);
             if (ws.reduce_temp.stream() != core::getCurrentCUDAStream())
                 ws.reduce_temp.set_stream(core::getCurrentCUDAStream());

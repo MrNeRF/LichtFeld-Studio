@@ -338,4 +338,15 @@ namespace lfs::slam {
     // Loads an external mask image from disk as a CPU uint8 [H, W] valid-pixel tensor (255=valid, 0=masked).
     [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path);
 
+    // Detects the clean photometric circular aperture radius (in pixels of `rgb_hwc`, CPU uint8 [H, W, 3])
+    // around `(cx, cy)` when all 4 corners are dark. Rejects mechanical dark optical bezels / severe
+    // vignette rims where outer radial luminance collapses relative to the inner annulus.
+    [[nodiscard]] std::optional<double> detectPhotometricFisheyeApertureRadius(
+        const uint8_t* rgb_hwc,
+        int width,
+        int height,
+        double cx,
+        double cy,
+        double inset_fraction = 0.012);
+
 } // namespace lfs::slam

@@ -34,6 +34,14 @@ namespace lfs::training::kernels {
 
     LFS_CUDA_API float structure_base_denominator(const lfs::core::Tensor& base_weight, int height, int width, bool valid_padding);
 
+    // Device-resident equivalent of structure_base_denominator(): writes 3.0f * sum + 1e-8f into
+    // out_scalar [1] Float32 on the current CUDA stream with zero host-device synchronization.
+    // When empty_flag_dev is non-null, atomically latches 1 if the effective base weight is empty.
+    LFS_CUDA_API const float* structure_base_denominator_device(
+        const lfs::core::Tensor& base_weight, int height, int width, bool valid_padding,
+        lfs::core::Tensor& reduce_temp, lfs::core::Tensor& out_scalar,
+        int32_t* empty_flag_dev = nullptr);
+
     LFS_CUDA_API void ridge_structure_map(const lfs::core::Tensor& image,
                                           lfs::core::Tensor& output,
                                           RidgeWorkspace& workspace);

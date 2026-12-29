@@ -117,9 +117,19 @@ namespace lfs::training::kernels {
                                       cudaStream_t stream = nullptr, bool include_center_offset = false,
                                       float* grad_to_zero = nullptr);
 
+    // Project vignetting parameters [num_cameras, 3, 5] in-place onto the configured bounds
+    // without advancing Adam or touching optimizer moments.
+    void launch_ppisp_vignetting_project(float* params, int num_cameras, float bound_r2, float min_falloff,
+                                         cudaStream_t stream = nullptr, bool include_center_offset = false);
+
     // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,
                                    cudaStream_t stream = nullptr);
+
+    // Subtract FP64 mean over stepped coordinates (steps[i] > 0) from exposure_params [N],
+    // leaving zero-step frames untouched. Sets *error = 1 and leaves params unmodified on nonfinite input.
+    void launch_ppisp_project_visited_exposure(float* exposure_params, const int32_t* exposure_steps,
+                                               int num_frames, int32_t* error, cudaStream_t stream = nullptr);
 
     // Initialize parameters to identity
     void launch_ppisp_init_identity(float* exposure, float* vignetting, float* color, float* crf, int num_cameras,

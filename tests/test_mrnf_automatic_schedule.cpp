@@ -30,6 +30,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <random>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1364,5 +1365,174 @@ TEST(MrnfAutomaticScheduleTest, CoarseCurriculumStageAndDownsampleExactness) {
         EXPECT_EQ(bp[1], 1u);
         EXPECT_EQ(bp[2], 1u);
         EXPECT_EQ(bp[3], 1u);
+    }
+}
+
+TEST(MrnfAutomaticScheduleTest, DetailCapacityPlanPacesThreeSegmentsAndIsolatesLidar) {
+    using namespace lfs::core::param;
+
+    // 34k / 1,022-view Osmo Fast capture: 98% at 55%, 99% at 80%, 100% at 84%.
+    const auto plan34 = make_detail_capacity_plan(
+        /*start=*/5100, /*entry=*/1'750'000, /*cap=*/5'000'000,
+        /*views=*/1022, /*iterations=*/34'000, /*refine_every=*/163,
+        /*start_refine=*/163, /*grow_until_iter=*/29'240, /*stop_refine=*/30'600);
+    EXPECT_EQ(plan34.main_cap, 4'900'000);
+    EXPECT_EQ(plan34.sharp_cap, 4'950'000);
+    EXPECT_EQ(detail_capacity(plan34, 5100), 1'750'000);
+    EXPECT_LT(detail_capacity(plan34, 8313), 2'600'000); // Still well below 5M where legacy saturated.
+    EXPECT_EQ(detail_capacity(plan34, plan34.main_end), 4'900'000);
+    EXPECT_EQ(detail_capacity(plan34, plan34.sharp_start), 4'950'000);
+    EXPECT_EQ(detail_capacity(plan34, plan34.release_end), 5'000'000);
+    EXPECT_EQ(detail_capacity(plan34, 34'000), 5'000'000);
+
+    // Monotonicity across every step.
+    int64_t prev = 0;
+    for (int64_t i = 5100; i <= 34'000; i += 50) {
+        const int64_t cur = detail_capacity(plan34, i);
+        EXPECT_GE(cur, prev);
+        EXPECT_LE(cur, 5'000'000);
+        prev = cur;
+    }
+
+    // Entry already above 98% never shrinks capacity.
+    const auto high_entry = make_detail_capacity_plan(
+        5100, 4'960'000, 5'000'000, 1022, 34'000, 163, 163, 29'240, 30'600);
+    EXPECT_GE(detail_capacity(high_entry, 5100), 4'960'000);
+    EXPECT_EQ(detail_capacity(high_entry, high_entry.release_end), 5'000'000);
+
+    // Compressed growth window collapses safely without division by zero.
+    const auto compressed = make_detail_capacity_plan(
+        5100, 1'000'000, 5'000'000, 1022, 34'000, 163, 163, 8'000, 8'000);
+    EXPECT_EQ(detail_capacity(compressed, 5100), 1'000'000);
+    EXPECT_EQ(detail_capacity(compressed, compressed.last), 5'000'000);
+
+    // Policy activation gate: large Fast SfM enables detail_growth; small/LiDAR/GUT keep it off.
+    OptimizationParameters p;
+    p.strategy = "mrnf";
+    p.fast_schedule = true;
+    p.max_cap = 5'000'000;
+    p.iterations = 34'000;
+    p.refine_every = 163;
+    p.training_profile = kTrainingProfileSfm;
+    EXPECT_TRUE(SchedulePolicy(p, 1022).detail_growth);
+
+    OptimizationParameters p_small_cap = p;
+    p_small_cap.max_cap = 3010;
+    p_small_cap.iterations = 10'000;
+    EXPECT_FALSE(SchedulePolicy(p_small_cap, 1000).detail_growth);
+
+    OptimizationParameters p_lidar = p;
+    p_lidar.use_lidar_priors = true;
+    EXPECT_FALSE(SchedulePolicy(p_lidar, 1022).detail_growth);
+
+    OptimizationParameters p_lidar_profile = p;
+    p_lidar_profile.training_profile = kTrainingProfileLidar;
+    EXPECT_FALSE(SchedulePolicy(p_lidar_profile, 1022).detail_growth);
+
+    OptimizationParameters p_gut = p;
+    p_gut.gut = true;
+    EXPECT_FALSE(SchedulePolicy(p_gut, 1022).detail_growth);
+}
+
+TEST(MrnfAutomaticScheduleTest, DetailGrowthTrailingStatePersistsAndLegacyDefaultsFalse) {
+    auto splat_src = make_minimal_splat(16, 0);
+    MRNF src(splat_src);
+    auto params = small_model_params();
+    params.max_cap = 200'000;
+    params.apply_automatic_schedule(1022);
+    src.initialize(params);
+    const auto cam = make_dummy_camera(0);
+    std::vector<std::shared_ptr<Camera>> views(1022, cam);
+    const auto ds = std::make_shared<CameraDataset>(std::move(views), lfs::training::DatasetConfig{});
+    src.set_training_dataset(ds);
+    ASSERT_TRUE(src.schedule().paced_growth);
+    ASSERT_TRUE(src.schedule().detail_growth);
+
+    std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+    src.serialize_trailing_state(ss);
+    const std::string with_detail_bytes = ss.str();
+
+    // Round-trip + adopt + runtime parameter sync preserves detail_growth == true.
+    {
+        auto splat_loaded = make_minimal_splat(16, 0);
+        MRNF loaded(splat_loaded);
+        loaded.initialize(params);
+        loaded.set_training_dataset(ds);
+        std::istringstream in(with_detail_bytes, std::ios::binary);
+        loaded.deserialize_trailing_state(in);
+        EXPECT_TRUE(loaded.schedule().detail_growth);
+
+        auto splat_live = make_minimal_splat(16, 0);
+        MRNF live(splat_live);
+        live.initialize(params);
+        live.set_training_dataset(ds);
+        live.adopt_checkpoint_state(loaded);
+        live.set_optimization_params(params); // Mirrors Trainer::load_checkpoint -> sync_strategy_optimization_params.
+        EXPECT_TRUE(live.schedule().detail_growth);
+
+        // Restored MRDP=1 must still stay disabled under hard eligibility overrides (LiDAR, GUT, non-fast),
+        // verified from independently deserialized candidates so each case receives the original MRDP=1 override.
+        const auto check_hard_override = [&](const OptimizationParameters& overridden) {
+            auto splat_cand = make_minimal_splat(16, 0);
+            MRNF cand(splat_cand);
+            cand.initialize(params);
+            cand.set_training_dataset(ds);
+            std::istringstream cand_in(with_detail_bytes, std::ios::binary);
+            cand.deserialize_trailing_state(cand_in);
+            ASSERT_TRUE(cand.schedule().detail_growth);
+
+            auto splat_target = make_minimal_splat(16, 0);
+            MRNF target(splat_target);
+            target.initialize(params);
+            target.set_training_dataset(ds);
+            target.adopt_checkpoint_state(cand);
+            target.set_optimization_params(overridden);
+            EXPECT_FALSE(target.schedule().detail_growth);
+        };
+
+        auto lidar_params = params;
+        lidar_params.use_lidar_priors = true;
+        check_hard_override(lidar_params);
+
+        auto gut_params = params;
+        gut_params.gut = true;
+        check_hard_override(gut_params);
+
+        auto classic_params = params;
+        classic_params.fast_schedule = false;
+        classic_params.training_schedule = "classic";
+        check_hard_override(classic_params);
+    }
+
+    // Truncating the trailing 5-byte MRDP tag simulates a pre-detail paced checkpoint:
+    // deserialize + adopt + set_optimization_params must keep detail_growth == false.
+    ASSERT_GT(with_detail_bytes.size(), 5u);
+    const std::string legacy_bytes = with_detail_bytes.substr(0, with_detail_bytes.size() - 5u);
+    {
+        auto splat_loaded = make_minimal_splat(16, 0);
+        MRNF loaded(splat_loaded);
+        loaded.initialize(params);
+        loaded.set_training_dataset(ds);
+        ASSERT_TRUE(loaded.schedule().detail_growth);
+        std::istringstream in(legacy_bytes, std::ios::binary);
+        loaded.deserialize_trailing_state(in);
+        EXPECT_FALSE(loaded.schedule().detail_growth);
+
+        auto splat_live = make_minimal_splat(16, 0);
+        MRNF live(splat_live);
+        live.initialize(params);
+        live.set_training_dataset(ds);
+        live.adopt_checkpoint_state(loaded);
+        live.set_optimization_params(params);
+        EXPECT_FALSE(live.schedule().detail_growth);
+
+        // An intentional schedule change clears the restored legacy override.
+        auto linear_params = params;
+        linear_params.fast_schedule = false;
+        linear_params.training_schedule = "linear";
+        live.set_optimization_params(linear_params);
+        EXPECT_FALSE(live.schedule().detail_growth);
+        live.set_optimization_params(params);
+        EXPECT_TRUE(live.schedule().detail_growth);
     }
 }

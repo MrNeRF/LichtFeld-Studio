@@ -2151,8 +2151,10 @@ namespace lfs::slam {
                         auto& b = blocks[n_blocks++];
                         b.offset = ext_offset;
                         b.dim = ext_dim;
-                        // Left perturbation on T_10: dp_1 = -[p_1]_x * omega + dt
-                        b.J.block<2, 3>(0, 0) = -J_ps * engine::skew(p_s);
+                        // Left perturbation on T_10: when ext_dim == 6, dp_1 = -[p_1]_x * omega + dt;
+                        // when ext_dim == 3, t_10 is held fixed so dp_1 = -[p_1 - t_10]_x * omega.
+                        const Eigen::Vector3d rotation_point = (ext_dim == 3) ? (p_s - cam.t_sr) : p_s;
+                        b.J.block<2, 3>(0, 0) = -J_ps * engine::skew(rotation_point);
                         if (ext_dim == 6)
                             b.J.block<2, 3>(0, 3) = J_ps;
                     }
@@ -2369,7 +2371,8 @@ namespace lfs::slam {
                         for (size_t a = 0; a < blocks.size(); ++a) {
                             const auto Ba = blocks[a].block.topRows(blocks[a].rows);
                             rhs.segment(blocks[a].col_offset, blocks[a].rows).noalias() -= Ba * Hinv_gp;
-                            const Eigen::Matrix<double, 8, 3> Ba_Hinv = Ba * H_pp_inv[j];
+                            Eigen::Matrix<double, 8, 3> Ba_Hinv = Eigen::Matrix<double, 8, 3>::Zero();
+                            Ba_Hinv.topRows(blocks[a].rows).noalias() = Ba * H_pp_inv[j];
                             S.block(blocks[a].col_offset, blocks[a].col_offset, blocks[a].rows, blocks[a].rows).noalias() -=
                                 Ba_Hinv.topRows(blocks[a].rows) * Ba.transpose();
                             for (size_t b = a + 1; b < blocks.size(); ++b) {

@@ -5,6 +5,7 @@
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/camera_pose_refinement.hpp"
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -200,6 +201,10 @@ namespace lfs::training {
         constexpr uint32_t PPISP_SPARSE_STEPS_TAG = 0x4C465053; // "LFPS"
         // Actual PPISP vignetting optimizer update count (may lag global step when disabled/re-enabled).
         constexpr uint32_t PPISP_VIGNETTING_STEPS_TAG = 0x4C465056; // "LFPV"
+        // Shared per-lens calibration slot-map metadata (follows LFCC so legacy builds skip by length).
+        constexpr uint32_t CALIBRATION_SHARED_META_TAG = 0x4C465343; // "LFSC"
+        // Shared multi-lens rig calibration + Adam state (follows trailing blocks so legacy builds skip by length).
+        constexpr uint32_t POSE_SHARED_RIG_TAG = 0x4C465247; // "LFRG"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -310,6 +315,59 @@ namespace lfs::training {
             ppisp.deserialize_vignetting_steps(block);
         }
 
+        void write_pose_shared_rig_payload(std::ostream& os, const CameraPoseSharedCheckpointState& s) {
+            os.write(reinterpret_cast<const char*>(&s.version), sizeof(s.version));
+            os.write(reinterpret_cast<const char*>(&s.rig_extrinsics_mode), sizeof(s.rig_extrinsics_mode));
+            os.write(reinterpret_cast<const char*>(&s.poses_committed), sizeof(s.poses_committed));
+            os.write(reinterpret_cast<const char*>(&s.reserved), sizeof(s.reserved));
+            os.write(reinterpret_cast<const char*>(&s.coupled_rig_count), sizeof(s.coupled_rig_count));
+            os.write(reinterpret_cast<const char*>(&s.pair_fingerprint), sizeof(s.pair_fingerprint));
+            os.write(reinterpret_cast<const char*>(s.ref_R_21.data()), sizeof(s.ref_R_21));
+            os.write(reinterpret_cast<const char*>(s.ref_o_2.data()), sizeof(s.ref_o_2));
+            os.write(reinterpret_cast<const char*>(s.shared_rho.data()), sizeof(s.shared_rho));
+            os.write(reinterpret_cast<const char*>(s.shared_m.data()), sizeof(s.shared_m));
+            os.write(reinterpret_cast<const char*>(s.shared_v.data()), sizeof(s.shared_v));
+            os.write(reinterpret_cast<const char*>(&s.shared_step), sizeof(s.shared_step));
+            os.write(reinterpret_cast<const char*>(s.shared_trans.data()), sizeof(s.shared_trans));
+            os.write(reinterpret_cast<const char*>(s.shared_trans_m.data()), sizeof(s.shared_trans_m));
+            os.write(reinterpret_cast<const char*>(s.shared_trans_v.data()), sizeof(s.shared_trans_v));
+            os.write(reinterpret_cast<const char*>(&s.shared_trans_step), sizeof(s.shared_trans_step));
+        }
+
+        CameraPoseSharedCheckpointState read_pose_shared_rig_block(std::istream& file, const uint64_t file_size) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "shared rig state length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            if (bytes != CameraPoseSharedCheckpointState::kSerializedBytes)
+                throw std::runtime_error("block length does not match shared rig state");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "shared rig state");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            CameraPoseSharedCheckpointState s{};
+            using lfs::core::serialization_detail::read_exact;
+            read_exact(block, &s.version, sizeof(s.version), "shared rig version");
+            read_exact(block, &s.rig_extrinsics_mode, sizeof(s.rig_extrinsics_mode), "shared rig mode");
+            read_exact(block, &s.poses_committed, sizeof(s.poses_committed), "shared rig committed");
+            read_exact(block, &s.reserved, sizeof(s.reserved), "shared rig reserved");
+            read_exact(block, &s.coupled_rig_count, sizeof(s.coupled_rig_count), "shared rig count");
+            read_exact(block, &s.pair_fingerprint, sizeof(s.pair_fingerprint), "shared rig pair fingerprint");
+            read_exact(block, s.ref_R_21.data(), sizeof(s.ref_R_21), "shared rig ref_R_21");
+            read_exact(block, s.ref_o_2.data(), sizeof(s.ref_o_2), "shared rig ref_o_2");
+            read_exact(block, s.shared_rho.data(), sizeof(s.shared_rho), "shared rig rho");
+            read_exact(block, s.shared_m.data(), sizeof(s.shared_m), "shared rig m");
+            read_exact(block, s.shared_v.data(), sizeof(s.shared_v), "shared rig v");
+            read_exact(block, &s.shared_step, sizeof(s.shared_step), "shared rig step");
+            read_exact(block, s.shared_trans.data(), sizeof(s.shared_trans), "shared rig trans");
+            read_exact(block, s.shared_trans_m.data(), sizeof(s.shared_trans_m), "shared rig trans_m");
+            read_exact(block, s.shared_trans_v.data(), sizeof(s.shared_trans_v), "shared rig trans_v");
+            read_exact(block, &s.shared_trans_step, sizeof(s.shared_trans_step), "shared rig trans_step");
+            if (s.version != CameraPoseSharedCheckpointState::kVersion)
+                throw std::runtime_error("unsupported shared rig state version");
+            return s;
+        }
+
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
             // Version 1 SH3-only blocks are ~1 KiB; version 2/3 blocks with directional sky residual maps
             // (up to 4096x2048 float32 Adam state + baked snapshot + parallax prior) can be up to ~400 MiB.
@@ -381,6 +439,11 @@ namespace lfs::training {
                                                const CheckpointHeader& header) {
         return has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) ||
                seek_calibration_correction_block(source, header, source_bytes);
+    }
+
+    bool checkpoint_has_shared_calibration_meta(std::istream& source, const uint64_t source_bytes,
+                                                const CheckpointHeader& header) {
+        return seek_trailing_block(source, header, source_bytes, CALIBRATION_SHARED_META_TAG);
     }
 
     bool checkpoint_has_skybox(std::istream& source, const uint64_t source_bytes,
@@ -590,7 +653,8 @@ namespace lfs::training {
         const AdamOptimizer* popspa_optimizer,
         const CalibrationCorrection* calibration_correction,
         const BackgroundSH* skybox,
-        std::optional<core::TemporalSplatTimeRange> capture_range) {
+        std::optional<core::TemporalSplatTimeRange> capture_range,
+        const CameraPoseSharedCheckpointState* pose_shared_state) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -821,6 +885,27 @@ namespace lfs::training {
                 write_trailing_block(destination, PPISP_VIGNETTING_STEPS_TAG,
                                      [&](std::ostream& os) { ppisp->serialize_vignetting_steps(os); });
             }
+            if (params.optimization.calibration_correction && calibration_correction &&
+                calibration_correction->is_shared()) {
+                write_trailing_block(destination, CALIBRATION_SHARED_META_TAG, [&](std::ostream& os) {
+                    const uint32_t version = 1u;
+                    const uint32_t lens_slots = static_cast<uint32_t>(calibration_correction->field().shape()[0]);
+                    const auto& slot_map = calibration_correction->slot_map();
+                    const uint32_t map_size = static_cast<uint32_t>(slot_map.size());
+                    os.write(reinterpret_cast<const char*>(&version), sizeof(version));
+                    os.write(reinterpret_cast<const char*>(&lens_slots), sizeof(lens_slots));
+                    os.write(reinterpret_cast<const char*>(&map_size), sizeof(map_size));
+                    if (!slot_map.empty()) {
+                        os.write(reinterpret_cast<const char*>(slot_map.data()),
+                                 static_cast<std::streamsize>(slot_map.size() * sizeof(int)));
+                    }
+                });
+            }
+            if (pose_shared_state) {
+                write_trailing_block(destination, POSE_SHARED_RIG_TAG, [&](std::ostream& os) {
+                    write_pose_shared_rig_payload(os, *pose_shared_state);
+                });
+            }
             const auto end_pos = destination.tellp();
             if (!destination ||
                 json_end == std::streampos(-1) ||
@@ -884,7 +969,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
         CalibrationCorrection* calibration_correction,
-        BackgroundSH* skybox) {
+        BackgroundSH* skybox,
+        CameraPoseRefinement* pose_refinement,
+        const bool scene_poses_from_checkpoint) {
         std::ifstream file;
         if (!lfs::core::open_file_for_read(
                 path, std::ios::binary, file)) {
@@ -906,7 +993,8 @@ namespace lfs::training {
             ppisp, ppisp_controller_pool,
             std::move(tensor_allocator),
             lfs::core::path_to_utf8(path), nullptr,
-            popspa_controller, popspa_optimizer, calibration_correction, skybox);
+            popspa_controller, popspa_optimizer, calibration_correction, skybox, pose_refinement,
+            scene_poses_from_checkpoint);
     }
 
     CheckpointLoadResult load_checkpoint(
@@ -923,7 +1011,9 @@ namespace lfs::training {
         POPSpaController* popspa_controller,
         AdamOptimizer* popspa_optimizer,
         CalibrationCorrection* calibration_correction,
-        BackgroundSH* skybox) {
+        BackgroundSH* skybox,
+        CameraPoseRefinement* pose_refinement,
+        const bool scene_poses_from_checkpoint) {
         try {
             const auto load_started = std::chrono::steady_clock::now();
             if (bool(popspa_controller) != bool(popspa_optimizer))
@@ -1298,8 +1388,38 @@ namespace lfs::training {
                 LOG_WARN("Calibration correction checkpoint grid or camera count differs; starting from zero");
                 loaded_correction = {};
             }
-            if (loaded_correction.is_valid())
-                loaded_correction = loaded_correction.cuda();
+            if (calibration_correction && loaded_correction.is_valid() && calibration_correction->is_shared()) {
+                bool shared_meta_ok = false;
+                if (seek_trailing_block(file, header, file_size, CALIBRATION_SHARED_META_TAG)) {
+                    uint64_t bytes = 0;
+                    uint32_t version = 0, lens_slots = 0, map_size = 0;
+                    const auto& expected_map = calibration_correction->slot_map();
+                    if (file.read(reinterpret_cast<char*>(&bytes), sizeof(bytes)) &&
+                        bytes == sizeof(uint32_t) * 3 + expected_map.size() * sizeof(int) &&
+                        file.read(reinterpret_cast<char*>(&version), sizeof(version)) &&
+                        file.read(reinterpret_cast<char*>(&lens_slots), sizeof(lens_slots)) &&
+                        file.read(reinterpret_cast<char*>(&map_size), sizeof(map_size)) &&
+                        version == 1u &&
+                        lens_slots == static_cast<uint32_t>(calibration_correction->field().shape()[0]) &&
+                        map_size == static_cast<uint32_t>(expected_map.size())) {
+                        std::vector<int> saved_map(map_size);
+                        if (map_size == 0 ||
+                            file.read(reinterpret_cast<char*>(saved_map.data()),
+                                      static_cast<std::streamsize>(map_size * sizeof(int)))) {
+                            shared_meta_ok = (saved_map == expected_map);
+                        }
+                    }
+                }
+                if (!shared_meta_ok) {
+                    LOG_WARN("Shared calibration correction metadata missing or mismatched; starting from zero");
+                    loaded_correction = {};
+                }
+            }
+            lfs::core::Tensor loaded_correction_cpu;
+            if (loaded_correction.is_valid()) {
+                loaded_correction_cpu = loaded_correction.contiguous();
+                loaded_correction = loaded_correction_cpu.cuda();
+            }
 
             // The sky only continues a fit as well: a damaged block restarts it from grey.
             std::optional<BackgroundSH::State> loaded_skybox;
@@ -1333,9 +1453,19 @@ namespace lfs::training {
                 try {
                     read_ppisp_sparse_steps_block(file, file_size, *loaded_ppisp);
                 } catch (const std::exception& error) {
+                    if (loaded_ppisp->visited_exposure_centering()) {
+                        return std::unexpected(
+                            std::string("PPISP sparse steps checkpoint block is damaged (") + error.what() +
+                            "); cannot resume exact visited-exposure centering");
+                    }
                     LOG_WARN("PPISP sparse steps checkpoint block is damaged ({}); using fallback step counts",
                              error.what());
                 }
+            }
+            if (loaded_ppisp && loaded_ppisp->visited_exposure_centering() &&
+                !loaded_ppisp->exact_sparse_steps_restored()) {
+                return std::unexpected(
+                    "Checkpoint enables PPISP visited-exposure centering without exact sparse step counts");
             }
 
             // Optional PPISP vignetting update counter (stored out-of-band so older builds read PPISP v4).
@@ -1345,6 +1475,37 @@ namespace lfs::training {
                 } catch (const std::exception& error) {
                     LOG_WARN("PPISP vignetting steps checkpoint block is damaged ({}); using fallback step count",
                              error.what());
+                }
+            }
+
+            // Optional shared multi-lens rig calibration state (LFRG). Prepare all host/CUDA buffers
+            // before the non-allocating commit boundary; absent/damaged/mismatched blocks reset cleanly.
+            std::optional<CameraPoseOffsets::PreparedSharedRestore> prepared_pose_shared;
+            bool log_restored_pose_shared = false;
+            CameraPoseSharedCheckpointState restored_pose_summary{};
+            bool restored_pose_baked = false;
+            if (pose_refinement && pose_refinement->is_rig_coupled()) {
+                if (seek_trailing_block(file, header, file_size, POSE_SHARED_RIG_TAG)) {
+                    std::optional<CameraPoseSharedCheckpointState> parsed;
+                    try {
+                        parsed = read_pose_shared_rig_block(file, file_size);
+                    } catch (const std::exception& error) {
+                        LOG_WARN("Shared rig pose checkpoint block is damaged ({}); resetting shared rig calibration",
+                                 error.what());
+                    }
+                    if (parsed) {
+                        // Let CUDA allocation failures propagate instead of misclassifying them as damaged metadata.
+                        prepared_pose_shared =
+                            pose_refinement->prepare_shared_checkpoint_restore(*parsed, scene_poses_from_checkpoint);
+                        if (prepared_pose_shared) {
+                            log_restored_pose_shared = true;
+                            restored_pose_summary = *parsed;
+                            restored_pose_baked = prepared_pose_shared->already_baked;
+                        }
+                    }
+                }
+                if (!prepared_pose_shared) {
+                    prepared_pose_shared = pose_refinement->prepare_default_shared_restore();
                 }
             }
 
@@ -1388,10 +1549,14 @@ namespace lfs::training {
                          ppisp_controller_pool->get_learning_rate());
             }
             if (calibration_correction) {
-                if (loaded_correction.is_valid())
+                if (loaded_correction.is_valid()) {
                     calibration_correction->field() = std::move(loaded_correction);
-                else
+                    calibration_correction->set_loaded_field_cpu(std::move(loaded_correction_cpu));
+                } else {
                     calibration_correction->field().zero_();
+                    calibration_correction->set_loaded_field_cpu({});
+                }
+                calibration_correction->reset_shared_accumulators();
             }
             if (skybox) {
                 if (loaded_skybox) {
@@ -1406,6 +1571,22 @@ namespace lfs::training {
                 popspa_optimizer->adopt_checkpoint_state(*loaded_popspa_optimizer);
             } else if (popspa_controller) {
                 popspa_controller->reset();
+            }
+            if (pose_refinement && prepared_pose_shared) {
+                pose_refinement->adopt_shared_checkpoint_state(std::move(*prepared_pose_shared));
+                if (log_restored_pose_shared) {
+                    constexpr double kRadToDeg = 57.295779513082321;
+                    LOG_INFO("Restored shared rig extrinsics (baked={}, rot=[{:+.4f}, {:+.4f}, {:+.4f}] deg, "
+                             "trans=[{:+.2f}, {:+.2f}, {:+.2f}] mm, step={:.0f})",
+                             restored_pose_baked ? "yes" : "no",
+                             restored_pose_summary.shared_rho[0] * kRadToDeg,
+                             restored_pose_summary.shared_rho[1] * kRadToDeg,
+                             restored_pose_summary.shared_rho[2] * kRadToDeg,
+                             restored_pose_summary.shared_trans[0] * 1000.0f,
+                             restored_pose_summary.shared_trans[1] * 1000.0f,
+                             restored_pose_summary.shared_trans[2] * 1000.0f,
+                             restored_pose_summary.shared_step);
+                }
             }
 
             LOG_INFO("Checkpoint loaded: {} ({} Gaussians, iter {})",
