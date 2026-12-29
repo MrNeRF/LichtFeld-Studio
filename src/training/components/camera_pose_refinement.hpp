@@ -29,6 +29,11 @@ namespace lfs::training {
 
     struct FastGSFusedExtraGradients;
 
+    // Group multi-lens exposures sharing a directory-qualified stem with suffix `_lens<N>` (N >= 1),
+    // ordered ascending by lens index. Duplicate lens indices within a frame reject that frame.
+    [[nodiscard]] std::vector<std::vector<size_t>> rig_exposure_groups(
+        size_t count, const std::function<std::string_view(size_t)>& image_name);
+
     // Pair the first _lens1 and _lens2 for each directory-qualified frame stem.
     [[nodiscard]] std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
         size_t count, const std::function<std::string_view(size_t)>& image_name);
@@ -68,6 +73,15 @@ namespace lfs::training {
         float shared_trans_step = 0.0f;
     };
 
+    // Canonical physical rig topology constraint propagated from training to held-out
+    // evaluation and private row refitting so missing lenses or per-row subsets never
+    // reassign physical lens slots or independently flip the opposing-rig constraint.
+    struct RigLayoutConstraint {
+        int owner_lens_num = -1;
+        int learnable_lens_num = -1;
+        std::optional<bool> force_opposing_z_bound;
+    };
+
     // A pose offset per photograph (or coupled rigid multi-lens rig) from its pose at construction, refined by Adam from
     // the rasterizer's camera gradient (kernels/camera_pose_math.hpp). After each step the camera draws its refined pose;
     // commit() also writes it into the cameras' R and T, which saves, exports and the viewer read.
@@ -87,7 +101,8 @@ namespace lfs::training {
                                    bool couple_rigs = false,
                                    std::array<float, 3> initial_shared_rho = {0.0f, 0.0f, 0.0f},
                                    std::array<float, 3> initial_shared_trans = {0.0f, 0.0f, 0.0f},
-                                   RigExtrinsicsMode rig_extrinsics_mode = RigExtrinsicsMode::Auto);
+                                   RigExtrinsicsMode rig_extrinsics_mode = RigExtrinsicsMode::Auto,
+                                   RigLayoutConstraint rig_layout = {});
 
         [[nodiscard]] const std::vector<core::CameraViewGroup>& groups() const { return groups_; }
         [[nodiscard]] const std::vector<std::vector<MemberPhoto>>& row_members() const { return members_; }
@@ -95,6 +110,16 @@ namespace lfs::training {
         [[nodiscard]] bool all_rows_rigid_shared() const { return all_rows_rigid_shared_; }
         [[nodiscard]] bool is_rigid_shared_camera(const core::Camera& camera) const;
         [[nodiscard]] RigExtrinsicsMode rig_extrinsics_mode() const { return rig_extrinsics_mode_; }
+        [[nodiscard]] int owner_lens_number() const { return owner_lens_num_; }
+        [[nodiscard]] int learnable_lens_number() const { return learnable_lens_num_; }
+        [[nodiscard]] bool has_opposing_z_bound() const { return has_opposing_z_bound_; }
+        [[nodiscard]] RigLayoutConstraint rig_layout_constraint() const {
+            return RigLayoutConstraint{
+                .owner_lens_num = owner_lens_num_,
+                .learnable_lens_num = learnable_lens_num_,
+                .force_opposing_z_bound = has_opposing_z_bound_,
+            };
+        }
         [[nodiscard]] size_t coupled_rig_count() const { return coupled_rig_count_; }
         [[nodiscard]] size_t photograph_count() const { return photograph_count_; }
         [[nodiscard]] uint64_t pair_fingerprint() const { return pair_fingerprint_; }
@@ -112,6 +137,16 @@ namespace lfs::training {
             core::Tensor shared_trans_m;
             core::Tensor shared_trans_v;
             core::Tensor shared_trans_step;
+            core::Tensor sec_trans;
+            core::Tensor sec_trans_m;
+            core::Tensor sec_trans_v;
+            core::Tensor sec_trans_step;
+            core::Tensor z_bound_tree;
+            int z_bound_tree_pow2 = 0;
+            bool has_opposing_z_bound = false;
+            float shared_z_upper = 1e30f;
+            float max_shared_trans = 0.015f;
+            float max_sec_trans = 0.0f;
             bool replace_geometry = false;
             bool bump_revision = false;
             bool reset_revision = false;
@@ -165,7 +200,11 @@ namespace lfs::training {
         std::vector<std::vector<MemberPhoto>> members_;
         bool rigid_coupled_ = false;
         bool all_rows_rigid_shared_ = false;
+        bool any_elastic_ = false;
         RigExtrinsicsMode rig_extrinsics_mode_ = RigExtrinsicsMode::Auto;
+        int owner_lens_num_ = -1;
+        int learnable_lens_num_ = -1;
+        float max_shared_trans_ = 0.015f;
         size_t coupled_rig_count_ = 0;
         size_t photograph_count_ = 0;
         uint64_t pair_fingerprint_ = 0;
@@ -183,6 +222,11 @@ namespace lfs::training {
         std::vector<uint8_t> draw_lens_slot_host_;
         core::Tensor draw_lens_slot_;
         std::vector<int> draw_member_idx_;
+        bool has_opposing_z_bound_ = false;
+        float shared_z_upper_ = 1e30f;
+        float max_sec_trans_ = 0.0f;
+        int z_bound_tree_pow2_ = 0;
+        core::Tensor z_bound_tree_;
         std::uint64_t shared_revision_ = 0;
         std::vector<std::uint64_t> last_synced_revision_;
         void publish_row(int row, cudaStream_t stream);
@@ -237,6 +281,7 @@ namespace lfs::training {
 
         [[nodiscard]] bool is_rig_coupled() const { return offsets_.is_rig_coupled(); }
         [[nodiscard]] RigExtrinsicsMode rig_extrinsics_mode() const { return offsets_.rig_extrinsics_mode(); }
+        [[nodiscard]] RigLayoutConstraint rig_layout_constraint() const { return offsets_.rig_layout_constraint(); }
         [[nodiscard]] std::array<float, 3> shared_rho() const { return offsets_.shared_rho(); }
         [[nodiscard]] std::array<float, 3> shared_trans() const { return offsets_.shared_trans(); }
         [[nodiscard]] CameraPoseSharedCheckpointState export_shared_checkpoint_state(bool poses_committed) const {
@@ -294,6 +339,7 @@ namespace lfs::training {
             const BackgroundSH* skybox = nullptr;
             bool couple_rigs = false;
             RigExtrinsicsMode rig_extrinsics_mode = RigExtrinsicsMode::Auto;
+            RigLayoutConstraint rig_layout{};
             std::array<float, 3> shared_rho{0.0f, 0.0f, 0.0f};
             std::array<float, 3> shared_trans{0.0f, 0.0f, 0.0f};
             std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // the photos' color conversion

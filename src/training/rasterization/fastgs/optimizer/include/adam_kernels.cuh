@@ -69,7 +69,9 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float* __restrict__ screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
-        const float screen_share_penalty) {
+        const float screen_share_penalty,
+        const bool apply_support_envelope = false,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope = {}) {
         using C = lfs::training::joint_adam::DeviceCodec<BITS>;
         constexpr float kInf = 1e30f;
         constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
@@ -139,6 +141,14 @@ namespace fast_lfs::optimizer::kernels::adam {
 
         if (in_range) {
             const int64_t row_base = static_cast<int64_t>(prim) * n_attr;
+            const bool guard_descent =
+                (FIXED_ATTR == 3) && apply_step && apply_support_envelope && support_envelope.grid != nullptr;
+            float old_xyz[3] = {0.0f, 0.0f, 0.0f};
+            if (guard_descent) {
+                old_xyz[0] = param[row_base + 0];
+                old_xyz[1] = param[row_base + 1];
+                old_xyz[2] = param[row_base + 2];
+            }
 #pragma unroll
             for (int i = 0; i < kBuf; ++i) {
                 if constexpr (FIXED_ATTR == 0) {
@@ -208,6 +218,15 @@ namespace fast_lfs::optimizer::kernels::adam {
                 local_u_max = fmaxf(local_u_max, prim_us.x);
                 local_s_min = fminf(local_s_min, prim_us.y);
                 local_s_max = fmaxf(local_s_max, prim_us.y);
+            }
+            if (guard_descent) {
+                float new_xyz[3] = {param[row_base + 0], param[row_base + 1], param[row_base + 2]};
+                if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                        support_envelope, old_xyz, new_xyz)) {
+                    param[row_base + 0] = new_xyz[0];
+                    param[row_base + 1] = new_xyz[1];
+                    param[row_base + 2] = new_xyz[2];
+                }
             }
         }
 
@@ -287,7 +306,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
-        const float screen_share_penalty) {
+        const float screen_share_penalty,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope = {}) {
         adam_step_joint_contiguous_body<BITS, FIXED_ATTR, false, ZERO_GRAD>(
             param, packed, bounds, param_grad,
             frozen_mask, frozen_mask_size, frozen_lr_scale,
@@ -296,7 +316,8 @@ namespace fast_lfs::optimizer::kernels::adam {
             bias_correction1_rcp, bias_correction2_sqrt_rcp,
             false, nullptr, 0, 0.0f, nullptr, 0,
             screen_share_max != nullptr, screen_share_max, screen_share_n,
-            screen_share_limit, screen_share_penalty);
+            screen_share_limit, screen_share_penalty,
+            FIXED_ATTR == 3 && support_envelope.grid != nullptr, support_envelope);
     }
 
     // One grid row per parameter group. FIXED_ATTRS: every group has 1, 3 or 4 attributes, so that nvcc keeps the row in
@@ -321,7 +342,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float* screen_share_max,
         const int screen_share_n,
         const float screen_share_limit,
-        const float screen_share_penalty) {
+        const float screen_share_penalty,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
         const JointContiguousBatchEntry& ent = batch.entries[blockIdx.y];
         const auto step = [&]<int FIXED_ATTR>() {
             adam_step_joint_contiguous_body<BITS, FIXED_ATTR, MEAN_STEP_ENABLED, ZERO_GRAD>(
@@ -333,7 +355,8 @@ namespace fast_lfs::optimizer::kernels::adam {
                 ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
                 mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
                 ent.apply_screen_share != 0, screen_share_max, screen_share_n,
-                screen_share_limit, screen_share_penalty);
+                screen_share_limit, screen_share_penalty,
+                ent.apply_support_envelope != 0, support_envelope);
         };
         if constexpr (!FIXED_ATTRS)
             step.template operator()<0>();
@@ -748,8 +771,11 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int64_t b3 = static_cast<int64_t>(prim) * 3;
         const auto* clearance =
             args.camera_clearance.num_spheres > 0 ? &args.camera_clearance : nullptr;
+        const auto* env =
+            args.support_envelope.grid != nullptr ? &args.support_envelope : nullptr;
         rd::commit(args.state + static_cast<int64_t>(prim) * rd::kStateStride, args.means + b3,
-                   args.log_scales + b3, args.camera, dt, true, args.far_limit, clearance);
+                   args.log_scales + b3, args.camera, dt, true, args.far_limit, clearance, env,
+                   args.symmetric_observability);
     }
 
     __global__ void joint_encode_zero_mark_cu(

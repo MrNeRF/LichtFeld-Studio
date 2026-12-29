@@ -431,6 +431,115 @@ namespace {
         EXPECT_LT(propose(above, -1.0f), 0.0f) << "inward, resolved";
     }
 
+    // Outward ray-depth moves must not push splats below an active ground support envelope
+    // (either locally below h_cut or steeply below the global floor outside the grid),
+    // while preserving upward moves, shallow horizon rays, and inward recovery moves.
+    TEST(RayDepthStepMath, OutwardMoveRespectsGroundSupportEnvelope) {
+        constexpr float kFarLimit = 1000.0f;
+        // COLMAP-like convention: up is -Y, so ground at Y=+2.5m has h=-2.5, h_cut=-3.0 (Y=+3.0m).
+        std::array<float, 16> grid;
+        grid.fill(-3.0f);
+        mrnf_strategy::SupportEnvelopeParams env{};
+        env.grid = grid.data();
+        env.nx = 4;
+        env.ny = 4;
+        env.n_x = 0.0f;
+        env.n_y = -1.0f;
+        env.n_z = 0.0f;
+        env.e1_x = 1.0f;
+        env.e1_y = 0.0f;
+        env.e1_z = 0.0f;
+        env.e2_x = 0.0f;
+        env.e2_y = 0.0f;
+        env.e2_z = 1.0f;
+        env.u0 = -2.0f;
+        env.v0 = -2.0f;
+        env.inv_cell = 1.0f;
+        env.floor_h = -3.0f;
+        env.floor_margin = 5.0f; // floor_cut = -8.0 (Y=+8.0m)
+
+        const float anchor[3] = {0.0f, 0.0f, 0.0f}; // h_a = 0 > h_cut
+        const float camera[3] = {0.0f, 0.0f, 0.0f};
+
+        // 1. Downward street splat at Y=+2.5m pushed outward to Y=+3.75m (below h_cut at Y=+3.0m): blocked.
+        const float street[3] = {0.0f, 2.5f, 0.0f};
+        EXPECT_FALSE(ray_depth::outward_move_allowed(street, anchor, camera, std::log(1.5f), kFarLimit, &env));
+
+        // 2. Small outward step staying above h_cut (Y=+2.5m -> +2.75m): allowed.
+        EXPECT_TRUE(ray_depth::outward_move_allowed(street, anchor, camera, std::log(1.1f), kFarLimit, &env));
+
+        // 3. Inward move (dt < 0) pulling a buried splat back toward the street: always allowed.
+        const float buried[3] = {0.0f, 6.0f, 0.0f};
+        EXPECT_TRUE(ray_depth::outward_move_allowed(buried, anchor, camera, -0.3f, kFarLimit, &env));
+
+        // 4. Upward building/sky splat (Y=-5.0m, moving higher to Y=-7.5m): allowed.
+        const float building[3] = {0.0f, -5.0f, 1.0f};
+        EXPECT_TRUE(ray_depth::outward_move_allowed(building, anchor, camera, std::log(1.5f), kFarLimit, &env));
+
+        // 5. Steep downward ray exiting the grid and plunging below global floor_cut (Y=+12m, tan=1.2 > 0.2): blocked.
+        const float steep_out[3] = {8.0f, 9.6f, 0.0f};
+        EXPECT_FALSE(ray_depth::outward_move_allowed(steep_out, anchor, camera, std::log(1.25f), kFarLimit, &env));
+
+        // 6. Shallow horizon/valley slope outside grid (Y=+10m at X=100m, tan=0.10 <= 0.20): spared.
+        const float shallow_valley[3] = {80.0f, 8.0f, 0.0f};
+        EXPECT_TRUE(ray_depth::outward_move_allowed(shallow_valley, anchor, camera, std::log(1.25f), kFarLimit, &env));
+
+        // 7. Supported local cell deeper than global floor_cut: local finite h_cut must NOT be
+        //    falsely overridden by global floor_h - floor_margin (e.g. a real sunken depression).
+        grid[0] = -12.0f; // cell (u in [-2,-1], v in [-2,-1]) allows down to Y=+12.0m
+        const float sunken_start[3] = {-1.5f, 8.5f, -1.5f}; // Y=+8.5m -> +9.35m (below floor_cut Y=+8m, above local h_cut Y=+12m)
+        EXPECT_TRUE(ray_depth::outward_move_allowed(sunken_start, anchor, camera, std::log(1.1f), kFarLimit, &env));
+        EXPECT_FALSE(mrnf_strategy::is_buried_below_support_envelope(env, -1.5f, 9.35f, -1.5f));
+        EXPECT_TRUE(mrnf_strategy::is_buried_below_support_envelope(env, -1.5f, 12.5f, -1.5f));
+
+        // 8. Cell-exit crossing right before leaving supported grid (origin above h_cut=-3m, destination
+        //    just outside grid at X=2.2m, Y=+4.0m, still above global floor_cut Y=+8.0m): blocked!
+        const float exit_start[3] = {1.8f, 2.5f, 0.0f};
+        const float exit_end[3] = {2.2f, 4.0f, 0.0f};
+        EXPECT_TRUE(mrnf_strategy::support_envelope_blocks_descent(env, exit_start, exit_end, anchor));
+        EXPECT_TRUE(mrnf_strategy::support_envelope_blocks_descent(env, exit_start, exit_end, nullptr));
+
+        // 9. Distant valley outside supported footprint (X=200m, Y=+20m -> drop=12m over d_out=198m, tan=0.06):
+        //    spared by ordinary-Adam burial and descent checks so distant terrain never regresses.
+        EXPECT_FALSE(mrnf_strategy::is_buried_below_support_envelope(env, 200.0f, 20.0f, 0.0f));
+        float valley_old[3] = {200.0f, 19.5f, 0.0f};
+        float valley_new[3] = {200.0f, 20.0f, 0.0f};
+        EXPECT_FALSE(mrnf_strategy::clamp_descent_against_support_envelope(env, valley_old, valley_new));
+        EXPECT_FLOAT_EQ(valley_new[1], 20.0f);
+
+        // 10. Steep underground drop directly under/near footprint (X=10m, Y=+20m -> drop=12m over d_out=8m, tan=1.5):
+        //     caught by burial & descent clamp, preserving tangential sliding while zeroing downward plunge.
+        EXPECT_TRUE(mrnf_strategy::is_buried_below_support_envelope(env, 10.0f, 20.0f, 0.0f));
+        float plunge_old[3] = {10.0f, 19.0f, 0.0f};
+        float plunge_new[3] = {10.5f, 20.0f, 0.2f};
+        EXPECT_TRUE(mrnf_strategy::clamp_descent_against_support_envelope(env, plunge_old, plunge_new));
+        EXPECT_FLOAT_EQ(plunge_new[0], 10.5f);
+        EXPECT_FLOAT_EQ(plunge_new[1], 19.0f);
+        EXPECT_FLOAT_EQ(plunge_new[2], 0.2f);
+
+        // 11. Shallow terrain immediately outside a large grid (1m outside [0, 100]x[0, 100], drop=1m)
+        //     must NOT be falsely classified as steeply buried (observer could be 101m away on far edge).
+        mrnf_strategy::SupportEnvelopeParams big_env = env;
+        big_env.u0 = 0.0f;
+        big_env.v0 = 0.0f;
+        big_env.nx = 4;
+        big_env.ny = 4;
+        big_env.inv_cell = 0.04f; // 25m cells -> [0, 100] x [0, 100]
+        EXPECT_FALSE(mrnf_strategy::is_buried_below_support_envelope(big_env, 101.0f, 9.0f, 50.0f));
+
+        // 12. Symmetric far-limit horizon: splats already beyond 0.5 * far_limit skip BOTH outward and
+        //     inward ray-depth moves under symmetric_far_limit=true so distant ridges never contract inward.
+        {
+            const float cam_c[3] = {0.0f, 0.0f, 0.0f};
+            float rd_row[ray_depth::kStateStride] = {0.0f, 0.0f, 0.0f, 0.01f, 0.0f, 1.0f};
+            float far_mean[3] = {0.0f, 0.0f, 100.0f};
+            float far_ls[3] = {0.0f, 0.0f, 0.0f};
+            ray_depth::commit(rd_row, far_mean, far_ls, cam_c, -0.3f, true, 80.0f, nullptr, nullptr, true);
+            EXPECT_FLOAT_EQ(far_mean[2], 100.0f);
+            EXPECT_FLOAT_EQ(far_ls[0], 0.0f);
+        }
+    }
+
     INSTANTIATE_TEST_SUITE_P(Rasterizers, RayDepthRasterizerTest, ::testing::Values(false, true),
                              [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Gut" : "FastGS"; });
 

@@ -164,6 +164,7 @@ namespace lfs::training {
             fused_adam.ray_depth_symmetric = optimizer_fused.ray_depth_symmetric;
             fused_adam.camera_clearance = optimizer_fused.camera_clearance;
         }
+        fused_adam.support_envelope = optimizer_fused.support_envelope;
         if (optimizer_fused.signed_evidence != nullptr && optimizer_fused.signed_evidence_n > 0 &&
             optimizer_fused.means.n_primitives > 0) {
             fused_adam.signed_evidence = optimizer_fused.signed_evidence;
@@ -445,6 +446,18 @@ namespace lfs::training {
 
         // The render domain depends only on the calibration, so each one is solved once.
         NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
+            if (lens.kind == ProjectionKind::Fisheye) {
+                const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+                const float w = static_cast<float>(camera.image_width());
+                const float h = static_cast<float>(camera.image_height());
+                // Full-sensor normalized bounds (independent of render tile/crop) for rear-hemisphere
+                // fisheye visibility checks so tiled and full-frame renders stay bit-invariant.
+                lens.render_min_dx = -cx / fx;
+                lens.render_max_dx = (w - cx) / fx;
+                lens.render_min_dy = -cy / fy;
+                lens.render_max_dy = (h - cy) / fy;
+                return lens;
+            }
             if (lens.kind != ProjectionKind::DistortedPerspective)
                 return lens;
             using Cache = CalibrationCache<15, float>;
@@ -1471,9 +1484,12 @@ namespace lfs::training {
         if (!fused_adam.enabled) {
             throw std::runtime_error("FastGS fused Adam state is not available");
         }
-        fused_adam.ray_depth_far_limit = ctx.far_plane;
+        const float scene_far = optimizer.ray_depth_scene_far_limit();
+        const float effective_rd_far =
+            (scene_far > 0.0f) ? std::min(ctx.far_plane, scene_far) : ctx.far_plane;
+        fused_adam.ray_depth_far_limit = effective_rd_far;
         if (deferred && !ctx.temporal)
-            optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
+            optimizer.set_ray_depth_view(ctx.cam_position_ptr, effective_rd_far);
 
         fast_lfs::rasterization::DepthCoherenceLoss depth_coherence;
         if (!std::isfinite(fused_extra_gradients.depth_coherence_reg_weight) ||

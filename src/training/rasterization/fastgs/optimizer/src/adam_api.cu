@@ -38,7 +38,8 @@ namespace fast_lfs::optimizer {
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
-        const bool zero_grad) {
+        const bool zero_grad,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
 #ifndef NDEBUG
         LFS_VALIDATE_CUDA_DEVICE_POINTER(param, "param");
         LFS_VALIDATE_CUDA_DEVICE_POINTER(packed, "joint_packed");
@@ -62,7 +63,8 @@ namespace fast_lfs::optimizer {
                 crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
                 n_prims, n_attr, lr, beta1, beta2, eps,
                 bias_correction1_rcp, bias_correction2_sqrt_rcp,
-                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty);
+                screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
+                support_envelope);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_raw");
         };
         auto dispatch_attr = [&]<int BITS, bool ZERO_GRAD>() {
@@ -113,7 +115,8 @@ namespace fast_lfs::optimizer {
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty,
-        const bool zero_grad) {
+        const bool zero_grad,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
         if (n_entries <= 0) {
             return;
         }
@@ -163,7 +166,8 @@ namespace fast_lfs::optimizer {
                     beta1, beta2, eps,
                     mean_step_scale_raw, mean_step_scale_n, mean_step_median_extent,
                     mean_step_far_mask, mean_step_far_mask_n,
-                    screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty);
+                    screen_share_max, screen_share_n, screen_share_limit, screen_share_penalty,
+                    support_envelope);
             LFS_CUDA_LAUNCH_CHECK(stream, "adam_step_joint_contiguous_batched");
         };
         auto dispatch_grad = [&]<bool FIXED_ATTRS, bool MEAN_STEP_ENABLED>() {

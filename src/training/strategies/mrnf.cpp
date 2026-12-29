@@ -28,6 +28,7 @@
 #include "lfs/training/signed_evidence.cuh"
 #include "noise_infill.hpp"
 #include "rasterization/fast_rasterizer.hpp"
+#include "rasterization/fastgs/rasterization/include/native_projection.cuh"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>
@@ -56,6 +57,114 @@ namespace lfs::training {
         constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
+
+        // Evaluates conservative (min_pixel_mag, max_pixel_mag) at unit ray distance D = 1 across
+        // the entire valid sensor domain of `cam` using the exact FastGS native projection Jacobian.
+        // Returns {0, 0} (fail-closed) for unsupported lens models (e.g. Ortho/Equirect) or near-fold
+        // degenerate calibrations where magnification cannot be positively bounded.
+        std::pair<float, float> compute_camera_pixel_magnification_bounds(
+            const lfs::core::Camera& cam,
+            const float eff_fx,
+            const float eff_fy,
+            const float eff_cx,
+            const float eff_cy,
+            const float eff_w,
+            const float eff_h) {
+            using namespace fast_lfs::rasterization;
+            if (!std::isfinite(eff_fx) || !std::isfinite(eff_fy) || !(eff_fx > 0.0f) || !(eff_fy > 0.0f) ||
+                !(eff_w > 0.0f) || !(eff_h > 0.0f)) {
+                return {0.0f, 0.0f};
+            }
+            const auto lens_res = resolve_fastgs_lens(cam);
+            if (!lens_res)
+                return {0.0f, 0.0f};
+            const NativeLens& lens = *lens_res;
+            if (lens.kind == ProjectionKind::Pinhole) {
+                const double f_min = std::min<double>(eff_fx, eff_fy);
+                const double max_a = std::max<double>(eff_cx, eff_w - eff_cx) / static_cast<double>(eff_fx);
+                const double max_b = std::max<double>(eff_cy, eff_h - eff_cy) / static_cast<double>(eff_fy);
+                const double sec_corner = std::sqrt(1.0 + max_a * max_a + max_b * max_b);
+                const double f_max = std::max<double>(eff_fx, eff_fy) * sec_corner * sec_corner;
+                return {static_cast<float>(f_min), static_cast<float>(f_max)};
+            }
+
+            constexpr double kPadPx = 32.0;
+            double sv_min = std::numeric_limits<double>::infinity();
+            double sv_max = 0.0;
+            int valid_hits = 0;
+
+            auto eval_unit_ray = [&](const double ux, const double uy, const double uz) {
+                const auto p = native::project<double>(
+                    lens, static_cast<double>(eff_fx), static_cast<double>(eff_fy),
+                    static_cast<double>(eff_cx), static_cast<double>(eff_cy), ux, uy, uz);
+                if (!p.valid || !std::isfinite(p.mean_x) || !std::isfinite(p.mean_y))
+                    return;
+                if (p.mean_x < -kPadPx || p.mean_x > static_cast<double>(eff_w) + kPadPx ||
+                    p.mean_y < -kPadPx || p.mean_y > static_cast<double>(eff_h) + kPadPx)
+                    return;
+                const double a = p.j[0] * p.j[0] + p.j[1] * p.j[1] + p.j[2] * p.j[2];
+                const double b = p.j[0] * p.j[3] + p.j[1] * p.j[4] + p.j[2] * p.j[5];
+                const double c = p.j[3] * p.j[3] + p.j[4] * p.j[4] + p.j[5] * p.j[5];
+                if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c))
+                    return;
+                const double disc = std::sqrt(std::max(0.0, (a - c) * (a - c) + 4.0 * b * b));
+                const double l_min = std::max(0.0, 0.5 * ((a + c) - disc));
+                const double l_max = std::max(0.0, 0.5 * ((a + c) + disc));
+                sv_min = std::min(sv_min, std::sqrt(l_min));
+                sv_max = std::max(sv_max, std::sqrt(l_max));
+                ++valid_hits;
+            };
+
+            if (lens.kind == ProjectionKind::Fisheye) {
+                const double th_lim = std::min<double>(static_cast<double>(lens.domain_limit), 3.14159265358979323846);
+                if (!(th_lim > 1e-4))
+                    return {0.0f, 0.0f};
+                eval_unit_ray(0.0, 0.0, 1.0);
+                constexpr int kThetaSteps = 128;
+                constexpr int kPhiSteps = 32;
+                constexpr double kTwoPi = 6.28318530717958647692;
+                for (int it = 1; it <= kThetaSteps; ++it) {
+                    const double th = th_lim * (static_cast<double>(it) / static_cast<double>(kThetaSteps)) * 0.999;
+                    const double st = std::sin(th);
+                    const double ct = std::cos(th);
+                    for (int ip = 0; ip < kPhiSteps; ++ip) {
+                        const double ph = kTwoPi * (static_cast<double>(ip) / static_cast<double>(kPhiSteps));
+                        eval_unit_ray(st * std::cos(ph), st * std::sin(ph), ct);
+                    }
+                }
+            } else if (lens.kind == ProjectionKind::DistortedPerspective) {
+                const double lim = std::min<double>(static_cast<double>(lens.domain_limit), 10.0);
+                const double max_a = std::min(lim, 1.5 * std::max<double>(eff_cx, eff_w - eff_cx) / static_cast<double>(eff_fx));
+                const double max_b = std::min(lim, 1.5 * std::max<double>(eff_cy, eff_h - eff_cy) / static_cast<double>(eff_fy));
+                constexpr int kGrid = 48;
+                for (int iy = 0; iy <= kGrid; ++iy) {
+                    const double b = -max_b + 2.0 * max_b * (static_cast<double>(iy) / static_cast<double>(kGrid));
+                    for (int ix = 0; ix <= kGrid; ++ix) {
+                        const double a = -max_a + 2.0 * max_a * (static_cast<double>(ix) / static_cast<double>(kGrid));
+                        if (a * a + b * b >= lim * lim)
+                            continue;
+                        const double inv_n = 1.0 / std::sqrt(1.0 + a * a + b * b);
+                        eval_unit_ray(a * inv_n, b * inv_n, inv_n);
+                    }
+                }
+            } else {
+                return {0.0f, 0.0f};
+            }
+
+            if (valid_hits == 0 || !std::isfinite(sv_min) || !(sv_min > 1e-3) || !std::isfinite(sv_max))
+                return {0.0f, 0.0f};
+            // 0.90x safety factor covers between-sample polynomial variation on arbitrary distorted lenses.
+            return {static_cast<float>(0.90 * sv_min), static_cast<float>(1.10 * sv_max)};
+        }
+
+        // Exact coarse linear resolution factor matching SchedulePolicy::coarse_stage.
+        inline float coarse_linear_focal_scale(const float coarse_resolution_cap) noexcept {
+            if (coarse_resolution_cap >= 1.0f)
+                return 1.0f;
+            if (coarse_resolution_cap >= 0.30f)
+                return 0.5f;
+            return 0.25f;
+        }
 
         // Idle tensor-pool bytes a refine may leave cached. With ample free VRAM the next steps
         // reuse the blocks; a tight device gets them back at once.
@@ -499,7 +608,7 @@ namespace lfs::training {
         if (_optimizer) {
             _optimizer->set_signed_evidence({});
             _optimizer->set_ray_depth({}, 0.0f);
-            _optimizer->set_ray_depth_guard(false, {});
+            _optimizer->set_ray_depth_guard(false, {}, {}, {});
         }
         _initial_active = _splat_data->size();
         full_res_start_iter_ = 1;
@@ -1202,8 +1311,8 @@ namespace lfs::training {
                     build_support_envelope(env_cameras);
                 if (collect_clearance)
                     build_camera_clearance(env_cameras);
-                sync_ray_depth();
             }
+            sync_ray_depth();
         }
         const auto& seed_image = render_output.stable_target_image.is_valid() ? render_output.stable_target_image
                                                                               : render_output.target_image;
@@ -1709,6 +1818,9 @@ namespace lfs::training {
         _cam_centroid[1] = 0.0f;
         _cam_centroid[2] = 0.0f;
         _orbit_radius = 0.0f;
+        _min_cam_focal = 0.0f;
+        _rs_omega_shear = 0.0f;
+        _rs_dt_shear = 0.0f;
 
         const size_t n_cam = _views ? _views->size() : 0;
         if (out_samples) {
@@ -1776,6 +1888,31 @@ namespace lfs::training {
             rig_pair_r = std::max(0.5f, 0.05f * scene_scale);
         }
         size_t counted = 0;
+        float min_focal = 0.0f;
+        bool focal_bound_valid = true;
+        float max_rs_omega_shear = 0.0f;
+        float max_rs_dt_shear = 0.0f;
+        struct MagCacheKey {
+            int camera_id = 0;
+            int model = 0;
+            int w = 0;
+            int h = 0;
+            uint32_t fx_bits = 0;
+            uint32_t fy_bits = 0;
+            bool operator==(const MagCacheKey&) const = default;
+        };
+        struct MagCacheKeyHash {
+            size_t operator()(const MagCacheKey& k) const noexcept {
+                size_t h = static_cast<size_t>(k.camera_id) * 0x9E3779B97F4A7C15ULL;
+                h ^= static_cast<size_t>(k.model) + 0x9E3779B9 + (h << 6) + (h >> 2);
+                h ^= static_cast<size_t>(k.w) + 0x9E3779B9 + (h << 6) + (h >> 2);
+                h ^= static_cast<size_t>(k.h) + 0x9E3779B9 + (h << 6) + (h >> 2);
+                h ^= static_cast<size_t>(k.fx_bits) + 0x9E3779B9 + (h << 6) + (h >> 2);
+                h ^= static_cast<size_t>(k.fy_bits) + 0x9E3779B9 + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        std::unordered_map<MagCacheKey, std::pair<float, float>, MagCacheKeyHash> mag_cache;
         for (size_t i = 0; i < n_cam; ++i) {
             lfs::core::Camera* cam = _views->get_camera(i);
             if (!cam) {
@@ -1784,6 +1921,85 @@ namespace lfs::training {
             const float f = std::sqrt(cam->focal_x() * cam->focal_y());
             if (std::isfinite(f) && f > 0.0f)
                 focals.push_back(f);
+            if (focal_bound_valid) {
+                const auto [ifx, ify, icx, icy] = cam->get_intrinsics();
+                float eff_fx = ifx;
+                float eff_fy = ify;
+                float eff_cx = icx;
+                float eff_cy = icy;
+                float eff_w = static_cast<float>(cam->image_width());
+                float eff_h = static_cast<float>(cam->image_height());
+                if (_views) {
+                    const int cw = cam->camera_width();
+                    const int ch = cam->camera_height();
+                    if (cw > 0 && ch > 0 && cam->image_width() == cw && cam->image_height() == ch) {
+                        float downscale = 1.0f;
+                        const int rf = _views->get_resize_factor();
+                        const int mw = _views->get_max_width();
+                        if (rf > 1)
+                            downscale /= static_cast<float>(rf);
+                        if (mw > 0) {
+                            const float scaled_max =
+                                static_cast<float>(std::max(cw, ch)) * downscale;
+                            if (scaled_max > static_cast<float>(mw))
+                                downscale *= static_cast<float>(mw) / scaled_max;
+                        }
+                        eff_fx *= downscale;
+                        eff_fy *= downscale;
+                        eff_cx *= downscale;
+                        eff_cy *= downscale;
+                        eff_w *= downscale;
+                        eff_h *= downscale;
+                    }
+                }
+                const MagCacheKey key{
+                    cam->camera_id(), static_cast<int>(cam->camera_model_type()),
+                    static_cast<int>(std::lround(eff_w)), static_cast<int>(std::lround(eff_h)),
+                    std::bit_cast<uint32_t>(eff_fx), std::bit_cast<uint32_t>(eff_fy)};
+                auto it = mag_cache.find(key);
+                if (it == mag_cache.end()) {
+                    it = mag_cache.emplace(key, compute_camera_pixel_magnification_bounds(
+                                                    *cam, eff_fx, eff_fy, eff_cx, eff_cy, eff_w, eff_h))
+                             .first;
+                }
+                const auto [mag_min, mag_max] = it->second;
+                if (!(mag_min > 0.0f) || !std::isfinite(mag_min) || !std::isfinite(mag_max)) {
+                    focal_bound_valid = false;
+                } else {
+                    min_focal = (min_focal > 0.0f) ? std::min(min_focal, mag_min) : mag_min;
+                    if (cam->has_rolling_shutter() && eff_w > 0.0f && eff_h > 0.0f) {
+                        const auto ws = cam->world_view_transform_start().cpu().contiguous();
+                        const auto we = cam->world_view_transform_end().cpu().contiguous();
+                        if (ws.is_valid() && we.is_valid() && ws.numel() >= 16 && we.numel() >= 16) {
+                            const float* a = ws.ptr<float>();
+                            const float* b = we.ptr<float>();
+                            double tr = 0.0;
+                            double cs[3] = {0.0, 0.0, 0.0};
+                            double ce[3] = {0.0, 0.0, 0.0};
+                            for (int r = 0; r < 3; ++r) {
+                                for (int c = 0; c < 3; ++c) {
+                                    tr += static_cast<double>(b[r * 4 + c]) * static_cast<double>(a[r * 4 + c]);
+                                    cs[c] -= static_cast<double>(a[r * 4 + c]) * static_cast<double>(a[r * 4 + 3]);
+                                    ce[c] -= static_cast<double>(b[r * 4 + c]) * static_cast<double>(b[r * 4 + 3]);
+                                }
+                            }
+                            const double omega_norm = std::acos(std::clamp(0.5 * (tr - 1.0), -1.0, 1.0));
+                            const double dt_norm = std::sqrt(
+                                (ce[0] - cs[0]) * (ce[0] - cs[0]) +
+                                (ce[1] - cs[1]) * (ce[1] - cs[1]) +
+                                (ce[2] - cs[2]) * (ce[2] - cs[2]));
+                            const double mag_over_dim =
+                                static_cast<double>(mag_max) / static_cast<double>(std::min(eff_w, eff_h));
+                            if (std::isfinite(omega_norm) && std::isfinite(dt_norm) && std::isfinite(mag_over_dim)) {
+                                max_rs_omega_shear =
+                                    std::max(max_rs_omega_shear, static_cast<float>(mag_over_dim * omega_norm));
+                                max_rs_dt_shear =
+                                    std::max(max_rs_dt_shear, static_cast<float>(mag_over_dim * dt_norm));
+                            }
+                        }
+                    }
+                }
+            }
             auto pos = cam->cam_position().cpu().contiguous();
             if (!pos.is_valid() || pos.numel() < 3) {
                 continue;
@@ -2023,6 +2239,9 @@ namespace lfs::training {
         _cam_centroid[1] = cy;
         _cam_centroid[2] = cz;
         _orbit_radius = radius;
+        _min_cam_focal = focal_bound_valid ? min_focal : 0.0f;
+        _rs_omega_shear = max_rs_omega_shear;
+        _rs_dt_shear = max_rs_dt_shear;
         _camera_hull_valid = true;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
         if (n > 0) {
@@ -2477,6 +2696,12 @@ namespace lfs::training {
             const bool use_split_clearance = camera_clearance_guard_active();
             const auto split_clearance =
                 use_split_clearance ? _camera_clearance.kernel_params() : mrnf_strategy::CameraClearanceParams{};
+            const bool use_split_envelope = _support_envelope.valid();
+            const auto split_envelope =
+                use_split_envelope ? _support_envelope.kernel_params() : mrnf_strategy::SupportEnvelopeParams{};
+            if (use_split_envelope) {
+                _support_envelope.grid().sync_to_stream(lfs::core::getCurrentCUDAStream());
+            }
             kernels::launch_long_axis_split_gaussians_inplace(
                 _splat_data->means().ptr<float>(),
                 _splat_data->rotation_raw().ptr<float>(),
@@ -2498,7 +2723,8 @@ namespace lfs::training {
                 surfel_mode(),
                 has_flat_mask ? _flat_class_mask.ptr<bool>() : nullptr,
                 has_flat_mask ? _flat_class_mask.numel() : 0,
-                use_split_clearance ? &split_clearance : nullptr);
+                use_split_clearance ? &split_clearance : nullptr,
+                use_split_envelope ? &split_envelope : nullptr);
 
             if (use_shN) {
                 lfs::training::sh_value::gather_shN_to_canonical(
@@ -2946,6 +3172,13 @@ namespace lfs::training {
             vis.sync_to_stream(lfs::core::getCurrentCUDAStream());
         }
 
+        const bool use_envelope = _support_envelope.valid();
+        const auto env_params =
+            use_envelope ? _support_envelope.kernel_params() : mrnf_strategy::SupportEnvelopeParams{};
+        if (use_envelope) {
+            _support_envelope.grid().sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
+
         mrnf_strategy::launch_mrnf_noise_injection(
             _splat_data->means().ptr<float>(),
             _splat_data->opacity_raw().ptr<float>(),
@@ -2955,7 +3188,8 @@ namespace lfs::training {
             lr_mean,
             _params->means_noise_weight,
             _bounds.median_size,
-            n, seed);
+            n, seed, nullptr,
+            use_envelope ? &env_params : nullptr);
     }
 
     void MRNF::set_planar_surfel_mask(lfs::core::Tensor mask) {
@@ -3039,9 +3273,42 @@ namespace lfs::training {
         const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
         const auto clearance_params =
             use_clearance ? _camera_clearance.kernel_params() : mrnf_strategy::CameraClearanceParams{};
+        const bool use_envelope = have_gpu_means && _support_envelope.valid();
+        const auto envelope_params =
+            use_envelope ? _support_envelope.kernel_params() : mrnf_strategy::SupportEnvelopeParams{};
         const float* se_ptr = have_gpu_means ? signed_evidence_ptr(n) : nullptr;
         if (se_ptr != nullptr) {
             _signed_evidence.sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
+        if (use_envelope) {
+            _support_envelope.grid().sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
+        const auto window_vis = visibility_accumulator();
+        const float active_min_focal =
+            _min_cam_focal * coarse_linear_focal_scale(_coarse_resolution_cap);
+        const bool have_cloud_filter =
+            !surfel_mode() && peak_rows_on() && have_gpu_means &&
+            _camera_hull_valid && active_min_focal > 0.0f &&
+            _blend_peak.is_valid() && _blend_peak.device() == lfs::core::Device::CUDA && _blend_peak.numel() == n &&
+            _renders.is_valid() && _renders.device() == lfs::core::Device::CUDA && _renders.numel() == n &&
+            window_vis.is_valid() && window_vis.device() == lfs::core::Device::CUDA && window_vis.numel() > 0;
+        mrnf_strategy::OccludedCloudFilterParams cloud_filter{};
+        if (have_cloud_filter) {
+            const cudaStream_t cur_s = lfs::core::getCurrentCUDAStream();
+            _blend_peak.sync_to_stream(cur_s);
+            _renders.sync_to_stream(cur_s);
+            window_vis.sync_to_stream(cur_s);
+            cloud_filter.blend_peak = _blend_peak.ptr<float>();
+            cloud_filter.renders = _renders.ptr<float>();
+            cloud_filter.window_vis = window_vis.ptr<float>();
+            cloud_filter.window_vis_size = window_vis.numel();
+            cloud_filter.cam_centroid_x = _cam_centroid[0];
+            cloud_filter.cam_centroid_y = _cam_centroid[1];
+            cloud_filter.cam_centroid_z = _cam_centroid[2];
+            cloud_filter.cam_max_radius = 1.10f * _orbit_radius + 2.0f;
+            cloud_filter.min_focal_px = active_min_focal;
+            cloud_filter.rs_omega_shear = _rs_omega_shear;
+            cloud_filter.rs_dt_shear = _rs_dt_shear;
         }
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
@@ -3062,7 +3329,10 @@ namespace lfs::training {
             _params->opacity_decay * opacity_scales.solid,
             have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
             use_clearance ? &clearance_params : nullptr,
-            se_ptr, _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr);
+            se_ptr, _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr,
+            use_envelope ? &envelope_params : nullptr,
+            !surfel_mode() ? _covered_log_size_floor : std::numeric_limits<float>::infinity(),
+            have_cloud_filter ? &cloud_filter : nullptr);
     }
 
     void MRNF::enforce_max_cap() {
@@ -3862,13 +4132,39 @@ namespace lfs::training {
         if (!_optimizer || !_splat_data)
             return;
         const bool stage1_enabled = serv_stage1_enabled();
+        mrnf_strategy::SupportEnvelopeParams env_params{};
+        lfs::core::Tensor env_grid;
+        if (_support_envelope.valid()) {
+            _support_envelope.grid().sync_to_stream(lfs::core::getCurrentCUDAStream());
+            env_params = _support_envelope.kernel_params();
+            env_grid = _support_envelope.grid();
+        }
+        // Scene-grounded ray-depth far horizon (prevents 10^10 far plane from letting ray_depth
+        // fling splats to kilometer-scale outliers while giving generous headroom >= 200 m half-range
+        // and symmetrically freezing ray_depth beyond 0.5 * limit so real distant ridges never contract).
+        const auto compute_scene_far_limit = [&](const mrnf_strategy::SupportEnvelopeParams& ep) -> float {
+            if (!_support_envelope.valid() && !_camera_hull_valid)
+                return 0.0f;
+            const float env_diag =
+                (_support_envelope.valid() && ep.inv_cell > 0.0f)
+                    ? std::hypot(static_cast<float>(ep.nx) / ep.inv_cell,
+                                 static_cast<float>(ep.ny) / ep.inv_cell)
+                    : 0.0f;
+            const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
+            const float scale_ref = 4.0f * std::max(0.0f, _splat_data->get_scene_scale());
+            const float scene_ref = std::max({env_diag, cam_span, scale_ref});
+            if (!std::isfinite(scene_ref) || !(scene_ref > 0.0f))
+                return 0.0f;
+            return std::max(400.0f, 6.0f * scene_ref);
+        };
+        const float scene_far_limit = compute_scene_far_limit(env_params);
         // Ray-depth moves canonical means along a single camera's ray, which is
         // ill-posed for synchronized multi-view temporal batches.
         const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
-            _optimizer->set_ray_depth_guard(false, {});
+            _optimizer->set_ray_depth_guard(false, {}, env_params, std::move(env_grid), scene_far_limit);
             sync_signed_evidence();
             return;
         }
@@ -3877,7 +4173,8 @@ namespace lfs::training {
             camera_clearance_guard_active()
                 ? _camera_clearance.kernel_params()
                 : mrnf_strategy::CameraClearanceParams{};
-        _optimizer->set_ray_depth_guard(stage1_enabled, clearance_params);
+        _optimizer->set_ray_depth_guard(stage1_enabled, clearance_params, env_params, std::move(env_grid),
+                                        scene_far_limit);
         sync_signed_evidence();
     }
 
@@ -4299,13 +4596,32 @@ namespace lfs::training {
             _restored_detail_growth.reset();
         }
         if (_optimizer) {
-            if (_ray_depth_state.is_valid()) {
-                const auto clearance_params =
-                    camera_clearance_guard_active()
-                        ? _camera_clearance.kernel_params()
-                        : mrnf_strategy::CameraClearanceParams{};
-                _optimizer->set_ray_depth_guard(serv_stage1_enabled(), clearance_params);
+            const bool have_rd = _ray_depth_state.is_valid();
+            const auto clearance_params =
+                (have_rd && camera_clearance_guard_active())
+                    ? _camera_clearance.kernel_params()
+                    : mrnf_strategy::CameraClearanceParams{};
+            const auto env_params =
+                _support_envelope.valid()
+                    ? _support_envelope.kernel_params()
+                    : mrnf_strategy::SupportEnvelopeParams{};
+            const auto env_grid =
+                _support_envelope.valid() ? _support_envelope.grid() : lfs::core::Tensor();
+            float scene_far_limit = 0.0f;
+            if (_support_envelope.valid() || _camera_hull_valid) {
+                const float env_diag =
+                    (_support_envelope.valid() && env_params.inv_cell > 0.0f)
+                        ? std::hypot(static_cast<float>(env_params.nx) / env_params.inv_cell,
+                                     static_cast<float>(env_params.ny) / env_params.inv_cell)
+                        : 0.0f;
+                const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
+                const float scale_ref = _splat_data ? 4.0f * std::max(0.0f, _splat_data->get_scene_scale()) : 0.0f;
+                const float scene_ref = std::max({env_diag, cam_span, scale_ref});
+                if (std::isfinite(scene_ref) && scene_ref > 0.0f)
+                    scene_far_limit = std::max(400.0f, 6.0f * scene_ref);
             }
+            _optimizer->set_ray_depth_guard(have_rd && serv_stage1_enabled(), clearance_params, env_params, env_grid,
+                                            scene_far_limit);
             if (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid()) {
                 _optimizer->set_signed_evidence(_signed_evidence);
             } else {
@@ -4485,8 +4801,8 @@ namespace lfs::training {
         } else
             _rendered_count = lfs::core::Tensor();
         ensure_densification_info_shape();
-        // The error sum restarts empty, so its view count must too.
-        _splat_data->_densification_info.slice(0, 3, 4).zero_();
+        // Both current-window visibility (row 2) and error view count (row 3) restart empty on resume.
+        _splat_data->_densification_info.slice(0, 2, 4).zero_();
         _precomputed_edge_scores = lfs::core::Tensor();
         _edge_precompute_valid = false;
         _planar_surfel_mask = lfs::core::Tensor();
@@ -4584,6 +4900,9 @@ namespace lfs::training {
         std::swap(_planar_surfel_mask, source._planar_surfel_mask);
         std::swap(_cam_centroid, source._cam_centroid);
         std::swap(_orbit_radius, source._orbit_radius);
+        std::swap(_min_cam_focal, source._min_cam_focal);
+        std::swap(_rs_omega_shear, source._rs_omega_shear);
+        std::swap(_rs_dt_shear, source._rs_dt_shear);
         std::swap(_camera_hull_valid, source._camera_hull_valid);
         std::swap(_bounds, source._bounds);
         std::swap(_bounds_valid, source._bounds_valid);
@@ -4610,6 +4929,26 @@ namespace lfs::training {
                 (ray_depth_on && camera_clearance_guard_active())
                     ? _camera_clearance.kernel_params()
                     : mrnf_strategy::CameraClearanceParams{};
+            const auto env_params =
+                _support_envelope.valid()
+                    ? _support_envelope.kernel_params()
+                    : mrnf_strategy::SupportEnvelopeParams{};
+            const auto env_grid =
+                _support_envelope.valid() ? _support_envelope.grid() : lfs::core::Tensor();
+            float scene_far_limit = 0.0f;
+            if (_support_envelope.valid() || _camera_hull_valid) {
+                const float env_diag =
+                    (_support_envelope.valid() && env_params.inv_cell > 0.0f)
+                        ? std::hypot(static_cast<float>(env_params.nx) / env_params.inv_cell,
+                                     static_cast<float>(env_params.ny) / env_params.inv_cell)
+                        : 0.0f;
+                const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
+                const float scale_ref =
+                    (_splat_data != nullptr) ? 4.0f * std::max(0.0f, _splat_data->get_scene_scale()) : 0.0f;
+                const float scene_ref = std::max({env_diag, cam_span, scale_ref});
+                if (std::isfinite(scene_ref) && scene_ref > 0.0f)
+                    scene_far_limit = std::max(400.0f, 6.0f * scene_ref);
+            }
             _optimizer->rebind_transient_serv_state_noexcept(
                 ray_depth_on ? _ray_depth_state : lfs::core::Tensor(),
                 ray_depth_on ? _params->ray_depth_lr : 0.0f,
@@ -4617,7 +4956,10 @@ namespace lfs::training {
                 clearance_params,
                 (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid())
                     ? _signed_evidence
-                    : lfs::core::Tensor());
+                    : lfs::core::Tensor(),
+                env_params,
+                env_grid,
+                scene_far_limit);
         }
         publish_vram_attribution();
     }

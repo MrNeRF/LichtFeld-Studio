@@ -6,6 +6,7 @@
 
 #include "core/splat_data.hpp"
 #include "lfs/training/camera_clearance.cuh"
+#include "lfs/training/support_envelope.cuh"
 #include "lfs/training/fastgs_phase_memory.hpp"
 #include <array>
 #include <atomic>
@@ -148,6 +149,7 @@ namespace lfs::training {
         float ray_depth_mean_lr = 0.0f;
         bool ray_depth_symmetric = false;
         mrnf_strategy::CameraClearanceParams camera_clearance{};
+        mrnf_strategy::SupportEnvelopeParams support_envelope{};
         // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride]; null when off.
         float* signed_evidence = nullptr;
         int signed_evidence_n = 0;
@@ -196,9 +198,15 @@ namespace lfs::training {
         // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
         // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
         void set_ray_depth(lfs::core::Tensor state, float lr);
-        // Optional symmetric observability gate and camera free-space clearance guard for ray-depth moves.
+        // Optional symmetric observability gate, camera free-space clearance, ground support
+        // envelope guard (with retained grid storage for device lifetime and stream sync), and
+        // optional scene-grounded ray-depth far horizon limit (0 = use rasterizer far plane).
         void set_ray_depth_guard(bool symmetric_observability,
-                                 const mrnf_strategy::CameraClearanceParams& clearance) noexcept;
+                                 const mrnf_strategy::CameraClearanceParams& clearance,
+                                 const mrnf_strategy::SupportEnvelopeParams& support_envelope,
+                                 lfs::core::Tensor support_envelope_grid,
+                                 float scene_far_limit = 0.0f) noexcept;
+        [[nodiscard]] float ray_depth_scene_far_limit() const noexcept { return ray_depth_scene_far_limit_; }
         // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride] float32; empty disables.
         void set_signed_evidence(lfs::core::Tensor state);
         [[nodiscard]] const lfs::core::Tensor& signed_evidence() const noexcept { return signed_evidence_state_; }
@@ -212,7 +220,10 @@ namespace lfs::training {
         void rebind_transient_serv_state_noexcept(
             lfs::core::Tensor ray_depth, float ray_depth_lr,
             bool symmetric_observability, const mrnf_strategy::CameraClearanceParams& clearance,
-            lfs::core::Tensor signed_evidence) noexcept;
+            lfs::core::Tensor signed_evidence,
+            const mrnf_strategy::SupportEnvelopeParams& support_envelope,
+            lfs::core::Tensor support_envelope_grid,
+            float scene_far_limit = 0.0f) noexcept;
         // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
         void set_ray_depth_view(const float* camera_position, float far_limit) noexcept;
         // The next step's loss compares rendered depth with an external depth target, which a move along the
@@ -370,9 +381,12 @@ namespace lfs::training {
         float ray_depth_lr_ = 0.0f;
         const float* ray_depth_camera_ = nullptr;
         float ray_depth_far_limit_ = 0.0f;
+        float ray_depth_scene_far_limit_ = 0.0f;
         bool ray_depth_skip_ = false;
         bool ray_depth_symmetric_ = false;
         mrnf_strategy::CameraClearanceParams ray_depth_clearance_{};
+        mrnf_strategy::SupportEnvelopeParams ray_depth_support_envelope_{};
+        lfs::core::Tensor ray_depth_support_grid_;
         lfs::core::Tensor signed_evidence_state_;
         std::vector<std::pair<int, int>> signed_evidence_observer_buckets_;
         const float* screen_share_max_ = nullptr;

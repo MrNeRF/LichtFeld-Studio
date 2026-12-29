@@ -56,8 +56,157 @@ namespace lfs::training {
         constexpr float kDefaultHalvings = 7.0f;
         constexpr int kRefitSteps = 200;
         constexpr double kMaxRigBaselineMeters = 0.5;
+        // Total reloadable baked baseline ceiling: nominal 0.50 m + max 0.05 m shared_trans +
+        // max 0.006 m sec_trans + 1 mm float32 rounding slack. Per-group shared_trans is capped
+        // by remaining headroom below 0.55 m so no accepted rig can ever bake past reload bounds.
+        constexpr double kMaxTotalRigBaselineMeters =
+            kMaxRigBaselineMeters + static_cast<double>(kMaxRigidSharedTransMeters) +
+            static_cast<double>(kMaxSecTransMeters) + 1e-3;
         constexpr double kMaxRigOffsetDeviationMeters = 0.005;
         constexpr double kMaxRigRotDeviationDeg = 0.25;
+        // Host qualification for back-to-back opposing dual-lens half-space (o_z + s_z + e_z <= 0):
+        // optical axes must oppose by >= 165 deg (cos(165 deg) ~= -0.9659258) and nominal lens2 center
+        // must sit at or behind lens1 (<= +5 mm tolerance so slightly inverted calibrations are repaired,
+        // while inward-facing rigs with positive baselines are never falsely constrained).
+        constexpr float kOpposingAxisCosThreshold = -0.9659258f;
+        constexpr float kOpposingMaxNominalZ = 0.005f;
+
+        std::pair<float, float> compute_rig_trans_limits(
+            const float base_shared_limit,
+            const bool is_elastic,
+            const bool is_baked_restore,
+            const double ref_baseline,
+            const bool has_nonzero_shared,
+            const std::vector<std::pair<size_t, std::pair<std::array<float, 9>, std::array<float, 3>>>>& geoms) {
+            double max_b = 0.0;
+            for (const auto& [r, geom] : geoms) {
+                (void)r;
+                const auto& o = geom.second;
+                max_b = std::max(max_b, std::sqrt(static_cast<double>(o[0]) * o[0] +
+                                                  static_cast<double>(o[1]) * o[1] +
+                                                  static_cast<double>(o[2]) * o[2]));
+            }
+            // Safe reload ceiling leaves 1 mm float32 rounding slack below kMaxTotalRigBaselineMeters.
+            constexpr double kMaxReloadSafeBaselineMeters = kMaxTotalRigBaselineMeters - 1e-3;
+            if (!is_baked_restore) {
+                // Any nominal rig within kMaxRigBaselineMeters (0.50 m) gets full shared_trans + sec_trans
+                // headroom. Rigs initially in the baked-checkpoint-only band (0.50, 0.557] stay completely
+                // frozen (both shared_trans and sec_trans = 0) unless unbaking restores valid headroom.
+                if (max_b > kMaxRigBaselineMeters + 1e-4)
+                    return {0.0f, 0.0f};
+                return {base_shared_limit, is_elastic ? kMaxSecTransMeters : 0.0f};
+            }
+            // Baked checkpoint restore: use the saved nominal reference baseline (ref_baseline) to
+            // distinguish a previously frozen rig (ref_baseline > 0.50 m and zero shared_trans) from a
+            // valid <= 0.50 m rig whose recovered poses carry FP32 world-offset rounding (e.g. X=4096 m)
+            // or baked per-frame sec_trans residuals. Cap shared_trans + sec_trans by remaining headroom
+            // below kMaxReloadSafeBaselineMeters so arbitrarily many save/reload cycles remain reloadable.
+            if (!std::isfinite(ref_baseline) ||
+                (ref_baseline > kMaxRigBaselineMeters + 1e-4 && !has_nonzero_shared)) {
+                return {0.0f, 0.0f};
+            }
+            const double avail = std::max(0.0, kMaxReloadSafeBaselineMeters - max_b);
+            const float st_lim =
+                static_cast<float>(std::min(static_cast<double>(base_shared_limit), avail));
+            const float sec_lim =
+                is_elastic
+                    ? static_cast<float>(std::min(static_cast<double>(kMaxSecTransMeters),
+                                                  std::max(0.0, avail - static_cast<double>(st_lim))))
+                    : 0.0f;
+            return {st_lim, sec_lim};
+        }
+
+        int find_learnable_member_idx(const std::vector<CameraPoseOffsets::MemberPhoto>& row_members) {
+            for (size_t m = 1; m < row_members.size(); ++m) {
+                if (row_members[m].lens_slot == 1u || row_members[m].lens_slot == 3u)
+                    return static_cast<int>(m);
+            }
+            return -1;
+        }
+
+        struct ParsedLensStem {
+            std::string_view stem;
+            int lens_number = 0;
+        };
+
+        std::optional<ParsedLensStem> parse_lens_suffix(std::string_view image_name) {
+            const auto start = image_name.find_last_of("/\\") + 1;
+            const auto dot = image_name.find_last_of('.');
+            if (dot > start)
+                image_name = image_name.substr(0, dot);
+            const auto pos = image_name.rfind("_lens");
+            if (pos == std::string_view::npos || pos <= start)
+                return std::nullopt;
+            const auto digits = image_name.substr(pos + 5);
+            if (digits.empty() || digits.size() > 6)
+                return std::nullopt;
+            int n = 0;
+            for (const char ch : digits) {
+                if (ch < '0' || ch > '9')
+                    return std::nullopt;
+                n = n * 10 + (ch - '0');
+            }
+            if (n <= 0)
+                return std::nullopt;
+            return ParsedLensStem{.stem = image_name.substr(0, pos), .lens_number = n};
+        }
+
+        // Evaluates whether a set of learnable secondary lens transforms qualifies for the
+        // physical back-to-back opposing half-space constraint (o_i.z + s.z + e_i.z <= 0).
+        bool qualifies_opposing_outward_rig(
+            const std::vector<std::pair<size_t, std::pair<std::array<float, 9>, std::array<float, 3>>>>& geoms) {
+            if (geoms.empty())
+                return false;
+            std::vector<double> z_vals;
+            z_vals.reserve(geoms.size());
+            int opposing_count = 0;
+            for (const auto& [r, geom] : geoms) {
+                (void)r;
+                if (geom.first[8] <= kOpposingAxisCosThreshold)
+                    ++opposing_count;
+                z_vals.push_back(static_cast<double>(geom.second[2]));
+            }
+            if (opposing_count * 2 < static_cast<int>(geoms.size()))
+                return false;
+            std::nth_element(z_vals.begin(), z_vals.begin() + z_vals.size() / 2, z_vals.end());
+            return z_vals[z_vals.size() / 2] <= static_cast<double>(kOpposingMaxNominalZ);
+        }
+
+        int next_pow2_int(const size_t n) {
+            int p = 1;
+            while (static_cast<size_t>(p) < std::max<size_t>(1, n))
+                p <<= 1;
+            return p;
+        }
+
+        // Builds a flat min-segment-tree over per-row upper bounds U_r = -o_{r,z} - e_{r,z} for
+        // constrained learnable rows (and +1e30f for unconstrained/locked/owner-only rows).
+        // Returns (pow2, root_min, cuda_tensor).
+        std::tuple<int, float, Tensor> build_z_bound_tree(
+            const size_t rows,
+            const bool has_opposing_z_bound,
+            const std::vector<std::pair<size_t, std::pair<std::array<float, 9>, std::array<float, 3>>>>& learnable_geoms,
+            const std::vector<float>* sec_trans_host = nullptr) {
+            constexpr float kUnbounded = 1e30f;
+            if (!has_opposing_z_bound || rows == 0 || learnable_geoms.empty())
+                return {0, kUnbounded, Tensor{}};
+            const int pow2 = next_pow2_int(rows);
+            std::vector<float> tree(static_cast<size_t>(2 * pow2), kUnbounded);
+            for (const auto& [r, geom] : learnable_geoms) {
+                if (r >= rows)
+                    continue;
+                const float ez = (sec_trans_host != nullptr && sec_trans_host->size() >= (r + 1) * 3)
+                                     ? (*sec_trans_host)[r * 3 + 2]
+                                     : 0.0f;
+                tree[static_cast<size_t>(pow2) + r] = -geom.second[2] - ez;
+            }
+            for (int idx = pow2 - 1; idx >= 1; --idx) {
+                tree[static_cast<size_t>(idx)] = std::min(tree[static_cast<size_t>(idx * 2)],
+                                                          tree[static_cast<size_t>(idx * 2 + 1)]);
+            }
+            const float root_min = tree[1];
+            return {pow2, root_min, Tensor::from_vector(tree, {static_cast<size_t>(2 * pow2)}, Device::CUDA)};
+        }
 
         float pose_rate(const int iteration, const int start, const int hold, const int last,
                         const float halvings = kDefaultHalvings) {
@@ -122,7 +271,9 @@ namespace lfs::training {
             for (int r = 0; r < 3; ++r)
                 o[r] = W1[r * 3 + 0] * dc[0] + W1[r * 3 + 1] * dc[1] + W1[r * 3 + 2] * dc[2];
             const double baseline = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
-            if (!std::isfinite(baseline) || baseline > kMaxRigBaselineMeters)
+            // Allow baked shared_trans + sec_trans corrections + float32 rounding on top of the nominal
+            // 0.50 m stereo baseline so valid baked checkpoints still couple before unbaking.
+            if (!std::isfinite(baseline) || baseline > kMaxTotalRigBaselineMeters)
                 return false;
 
             double R[9];
@@ -262,7 +413,64 @@ namespace lfs::training {
             std::sort(v.begin(), v.end());
             return {v[v.size() / 2], v[std::min(v.size() - 1, v.size() * 9 / 10)], v.back()};
         }
+        struct RigExposureLens {
+            int lens_number = 0;
+            size_t index = 0;
+        };
+
+        std::vector<std::vector<RigExposureLens>> rig_exposure_groups_with_ids(
+            const size_t count, const std::function<std::string_view(size_t)>& image_name) {
+            struct FrameEntry {
+                std::vector<RigExposureLens> lenses;
+                bool duplicate = false;
+            };
+            std::unordered_map<std::string_view, FrameEntry> frames;
+            std::vector<std::string_view> order;
+            for (size_t i = 0; i < count; ++i) {
+                const auto parsed = parse_lens_suffix(image_name(i));
+                if (!parsed)
+                    continue;
+                auto [it, inserted] = frames.try_emplace(parsed->stem);
+                if (inserted)
+                    order.push_back(parsed->stem);
+                auto& entry = it->second;
+                for (const auto& lens : entry.lenses) {
+                    if (lens.lens_number == parsed->lens_number) {
+                        entry.duplicate = true;
+                        break;
+                    }
+                }
+                entry.lenses.push_back(RigExposureLens{.lens_number = parsed->lens_number, .index = i});
+            }
+            std::vector<std::vector<RigExposureLens>> groups;
+            for (const auto stem : order) {
+                auto& entry = frames.at(stem);
+                if (entry.duplicate || entry.lenses.size() < 2)
+                    continue;
+                std::sort(entry.lenses.begin(), entry.lenses.end(),
+                          [](const RigExposureLens& a, const RigExposureLens& b) {
+                              return a.lens_number < b.lens_number;
+                          });
+                groups.push_back(std::move(entry.lenses));
+            }
+            return groups;
+        }
     } // namespace
+
+    std::vector<std::vector<size_t>> rig_exposure_groups(
+        const size_t count, const std::function<std::string_view(size_t)>& image_name) {
+        const auto id_groups = rig_exposure_groups_with_ids(count, image_name);
+        std::vector<std::vector<size_t>> groups;
+        groups.reserve(id_groups.size());
+        for (const auto& grp : id_groups) {
+            std::vector<size_t> indices;
+            indices.reserve(grp.size());
+            for (const auto& lens : grp)
+                indices.push_back(lens.index);
+            groups.push_back(std::move(indices));
+        }
+        return groups;
+    }
 
     std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
         size_t count, const std::function<std::string_view(size_t)>& image_name) {
@@ -295,7 +503,8 @@ namespace lfs::training {
                                          const bool couple_rigs,
                                          const std::array<float, 3> initial_shared_rho,
                                          const std::array<float, 3> initial_shared_trans,
-                                         const RigExtrinsicsMode rig_extrinsics_mode)
+                                         const RigExtrinsicsMode rig_extrinsics_mode,
+                                         const RigLayoutConstraint rig_layout)
         : rig_extrinsics_mode_(rig_extrinsics_mode) {
         constexpr std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
         photograph_count_ = groups.size();
@@ -312,79 +521,151 @@ namespace lfs::training {
             input_centers[i] = pose_center(input_poses[i].data());
         }
 
-        // Optional rigid dual-lens pairing (strictly within the provided groups — never cross-split).
-        struct CandidatePair {
-            size_t idx1 = 0;
-            size_t idx2 = 0;
-            std::array<float, 9> R_21{};
-            std::array<float, 3> o_2{};
+        // Optional rigid multi-lens rig pairing (strictly within the provided groups — never cross-split).
+        // Supports 2-lens dual-fisheye/stereo rigs AND N-lens multi-camera rigs (_lens1.._lensN),
+        // preserving physical numeric lens identities even when individual exposures miss a lens.
+        struct CandidateLink {
+            size_t owner_idx = 0;
+            size_t sec_idx = 0;
+            int lens_number = 0;
+            std::array<float, 9> R_k1{};
+            std::array<float, 3> o_k{};
         };
-        std::vector<int> paired_partner(groups.size(), -1);
         std::vector<bool> absorbed_as_secondary(groups.size(), false);
-        std::unordered_map<size_t, CandidatePair> accepted_pairs;
+        std::unordered_map<size_t, std::vector<CandidateLink>> accepted_links;
+        int owner_lens_num = rig_layout.owner_lens_num;
+        int learnable_lens_num = rig_layout.learnable_lens_num;
 
         if (couple_rigs && groups.size() >= 2) {
-            const auto pairs = dual_lens_pairs(groups.size(), [&](size_t i) -> std::string_view {
+            const auto exp_groups = rig_exposure_groups_with_ids(groups.size(), [&](size_t i) -> std::string_view {
                 return groups[i].photograph->image_name();
             });
-            std::vector<CandidatePair> candidates;
-            for (auto [first, second] : pairs) {
-                CandidatePair cand{.idx1 = first, .idx2 = second};
-                if (compute_relative_lens_transform(input_poses[cand.idx1].data(), input_poses[cand.idx2].data(),
-                                                    cand.R_21, cand.o_2)) {
-                    candidates.push_back(cand);
+            // Select one canonical physical owner lens number across all valid multi-lens exposures
+            // (or honor the constrained physical owner passed from training/group context) so shared
+            // extrinsics always live in the same physical owner camera frame.
+            if (owner_lens_num <= 0) {
+                int min_owner = std::numeric_limits<int>::max();
+                for (const auto& grp : exp_groups)
+                    min_owner = std::min(min_owner, grp.front().lens_number);
+                if (min_owner != std::numeric_limits<int>::max())
+                    owner_lens_num = min_owner;
+            }
+
+            // Group candidate relative transforms by actual physical lens_number so missing lenses
+            // in an exposure never shift Lens 3 into Lens 2's validation or learnable slot.
+            std::unordered_map<int, std::vector<CandidateLink>> candidates_by_lens_num;
+            if (owner_lens_num > 0) {
+                for (const auto& grp : exp_groups) {
+                    const auto owner_it = std::ranges::find_if(
+                        grp, [&](const auto& e) { return e.lens_number == owner_lens_num; });
+                    if (owner_it == grp.end())
+                        continue;
+                    const size_t owner = owner_it->index;
+                    for (const auto& entry : grp) {
+                        if (entry.index == owner)
+                            continue;
+                        CandidateLink cand{
+                            .owner_idx = owner,
+                            .sec_idx = entry.index,
+                            .lens_number = entry.lens_number,
+                        };
+                        if (compute_relative_lens_transform(input_poses[owner].data(), input_poses[cand.sec_idx].data(),
+                                                            cand.R_k1, cand.o_k)) {
+                            candidates_by_lens_num[cand.lens_number].push_back(cand);
+                        }
+                    }
                 }
             }
 
-            if (candidates.size() == 1) {
-                const auto& c = candidates.front();
-                paired_partner[c.idx1] = static_cast<int>(c.idx2);
-                absorbed_as_secondary[c.idx2] = true;
-                accepted_pairs.emplace(c.idx1, c);
-            } else if (candidates.size() >= 2) {
-                std::array<double, 3> med_o{};
-                for (int axis = 0; axis < 3; ++axis) {
-                    std::vector<double> vals;
-                    vals.reserve(candidates.size());
-                    for (const auto& c : candidates)
-                        vals.push_back(c.o_2[axis]);
-                    std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
-                    med_o[axis] = vals[vals.size() / 2];
-                }
-                size_t ref_idx = 0;
-                double best_dist2 = 1e30;
-                for (size_t k = 0; k < candidates.size(); ++k) {
-                    const double dx = candidates[k].o_2[0] - med_o[0];
-                    const double dy = candidates[k].o_2[1] - med_o[1];
-                    const double dz = candidates[k].o_2[2] - med_o[2];
-                    const double d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 < best_dist2) {
-                        best_dist2 = d2;
-                        ref_idx = k;
+            for (auto& [lens_num, candidates] : candidates_by_lens_num) {
+                if (candidates.size() == 1) {
+                    const auto& c = candidates.front();
+                    if (!absorbed_as_secondary[c.sec_idx] && !absorbed_as_secondary[c.owner_idx]) {
+                        absorbed_as_secondary[c.sec_idx] = true;
+                        accepted_links[c.owner_idx].push_back(c);
+                    }
+                } else if (candidates.size() >= 2) {
+                    std::array<double, 3> med_o{};
+                    for (int axis = 0; axis < 3; ++axis) {
+                        std::vector<double> vals;
+                        vals.reserve(candidates.size());
+                        for (const auto& c : candidates)
+                            vals.push_back(c.o_k[axis]);
+                        std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
+                        med_o[axis] = vals[vals.size() / 2];
+                    }
+                    size_t ref_idx = 0;
+                    double best_dist2 = 1e30;
+                    for (size_t k = 0; k < candidates.size(); ++k) {
+                        const double dx = candidates[k].o_k[0] - med_o[0];
+                        const double dy = candidates[k].o_k[1] - med_o[1];
+                        const double dz = candidates[k].o_k[2] - med_o[2];
+                        const double d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 < best_dist2) {
+                            best_dist2 = d2;
+                            ref_idx = k;
+                        }
+                    }
+                    const auto ref_R = candidates[ref_idx].R_k1;
+                    // Baked Elastic (and Auto pinhole) checkpoints legitimately differ by up to
+                    // 2 * kMaxSecTransMeters (12 mm) between opposite-sign per-frame sec_trans rows.
+                    const bool group_allows_elastic_sec =
+                        (rig_extrinsics_mode_ == RigExtrinsicsMode::Elastic) ||
+                        (rig_extrinsics_mode_ == RigExtrinsicsMode::Auto &&
+                         std::ranges::any_of(candidates, [&](const CandidateLink& c) {
+                             const bool owner_nat = std::ranges::any_of(groups[c.owner_idx].drawn, [](const auto& cam) {
+                                 return renders_through_calibrated_lens(*cam);
+                             });
+                             const bool sec_nat = std::ranges::any_of(groups[c.sec_idx].drawn, [](const auto& cam) {
+                                 return renders_through_calibrated_lens(*cam);
+                             });
+                             return !(owner_nat || sec_nat);
+                         }));
+                    const double group_pos_tol =
+                        group_allows_elastic_sec
+                            ? (kMaxRigOffsetDeviationMeters + 2.0 * static_cast<double>(kMaxSecTransMeters))
+                            : kMaxRigOffsetDeviationMeters;
+                    for (const auto& c : candidates) {
+                        const double dx = c.o_k[0] - med_o[0];
+                        const double dy = c.o_k[1] - med_o[1];
+                        const double dz = c.o_k[2] - med_o[2];
+                        const double o_dev = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const double r_dev = rotation_diff_deg(c.R_k1, ref_R);
+                        if (o_dev <= group_pos_tol && r_dev <= kMaxRigRotDeviationDeg &&
+                            !absorbed_as_secondary[c.sec_idx] && !absorbed_as_secondary[c.owner_idx]) {
+                            absorbed_as_secondary[c.sec_idx] = true;
+                            accepted_links[c.owner_idx].push_back(c);
+                        }
                     }
                 }
-                const auto ref_R = candidates[ref_idx].R_21;
-                for (const auto& c : candidates) {
-                    const double dx = c.o_2[0] - med_o[0];
-                    const double dy = c.o_2[1] - med_o[1];
-                    const double dz = c.o_2[2] - med_o[2];
-                    const double o_dev = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    const double r_dev = rotation_diff_deg(c.R_21, ref_R);
-                    if (o_dev <= kMaxRigOffsetDeviationMeters && r_dev <= kMaxRigRotDeviationDeg) {
-                        paired_partner[c.idx1] = static_cast<int>(c.idx2);
-                        absorbed_as_secondary[c.idx2] = true;
-                        accepted_pairs.emplace(c.idx1, c);
+            }
+            const bool pin_learnable = (rig_layout.learnable_lens_num > 0);
+            for (auto& [owner, links] : accepted_links) {
+                std::sort(links.begin(), links.end(),
+                          [](const CandidateLink& a, const CandidateLink& b) {
+                              return a.lens_number < b.lens_number;
+                          });
+                if (!pin_learnable) {
+                    for (const auto& link : links) {
+                        if (learnable_lens_num < 0 || link.lens_number < learnable_lens_num)
+                            learnable_lens_num = link.lens_number;
                     }
                 }
             }
         }
 
-        coupled_rig_count_ = accepted_pairs.size();
+        owner_lens_num_ = owner_lens_num;
+        learnable_lens_num_ = learnable_lens_num;
+        coupled_rig_count_ = accepted_links.size();
         rigid_coupled_ = (coupled_rig_count_ > 0);
 
         // Build final rows (preserving deterministic order of primary photographs).
-        groups_.reserve(groups.size() - coupled_rig_count_);
-        members_.reserve(groups.size() - coupled_rig_count_);
+        size_t total_absorbed = 0;
+        for (const bool a : absorbed_as_secondary)
+            if (a)
+                ++total_absorbed;
+        groups_.reserve(groups.size() - total_absorbed);
+        members_.reserve(groups.size() - total_absorbed);
         for (size_t i = 0; i < groups.size(); ++i) {
             if (absorbed_as_secondary[i])
                 continue;
@@ -403,41 +684,45 @@ namespace lfs::training {
                 .lens_slot = 0u,
             });
 
-            if (paired_partner[i] >= 0) {
-                const size_t j = static_cast<size_t>(paired_partner[i]);
-                const auto& pair = accepted_pairs.at(i);
+            if (const auto it = accepted_links.find(i); it != accepted_links.end()) {
                 const auto native = [](const auto& group) {
                     return std::ranges::any_of(group.drawn, [](const auto& camera) {
                         return renders_through_calibrated_lens(*camera);
                     });
                 };
-                const bool is_native = native(groups[i]) || native(groups[j]);
-                uint8_t sec_slot = 1u;
-                switch (rig_extrinsics_mode_) {
-                case RigExtrinsicsMode::Locked:
-                    sec_slot = 2u;
-                    break;
-                case RigExtrinsicsMode::RigidSharedOnly:
-                    sec_slot = 3u;
-                    break;
-                case RigExtrinsicsMode::Elastic:
-                    sec_slot = 1u;
-                    break;
-                case RigExtrinsicsMode::Auto:
-                default:
-                    sec_slot = is_native ? 2u : 1u;
-                    break;
+                const bool owner_native = native(groups[i]);
+                for (const auto& link : it->second) {
+                    const size_t j = link.sec_idx;
+                    const bool is_native = owner_native || native(groups[j]);
+                    uint8_t sec_slot = 2u;
+                    if (link.lens_number == learnable_lens_num) {
+                        switch (rig_extrinsics_mode_) {
+                        case RigExtrinsicsMode::Locked:
+                            sec_slot = 2u;
+                            break;
+                        case RigExtrinsicsMode::RigidSharedOnly:
+                            sec_slot = 3u;
+                            break;
+                        case RigExtrinsicsMode::Elastic:
+                            sec_slot = 1u;
+                            break;
+                        case RigExtrinsicsMode::Auto:
+                        default:
+                            sec_slot = is_native ? 2u : 1u;
+                            break;
+                        }
+                    }
+                    row_group.drawn.insert(row_group.drawn.end(), groups[j].drawn.begin(), groups[j].drawn.end());
+                    row_members.push_back(MemberPhoto{
+                        .photograph = groups[j].photograph,
+                        .drawn = groups[j].drawn,
+                        .start_pose = input_poses[j],
+                        .start_center = input_centers[j],
+                        .lens_to_owner = link.R_k1,
+                        .offset_in_owner = link.o_k,
+                        .lens_slot = sec_slot,
+                    });
                 }
-                row_group.drawn.insert(row_group.drawn.end(), groups[j].drawn.begin(), groups[j].drawn.end());
-                row_members.push_back(MemberPhoto{
-                    .photograph = groups[j].photograph,
-                    .drawn = groups[j].drawn,
-                    .start_pose = input_poses[j],
-                    .start_center = input_centers[j],
-                    .lens_to_owner = pair.R_21,
-                    .offset_in_owner = pair.o_2,
-                    .lens_slot = sec_slot,
-                });
             }
 
             groups_.push_back(std::move(row_group));
@@ -446,8 +731,6 @@ namespace lfs::training {
 
         const size_t rows = groups_.size();
         last_synced_revision_.resize(rows);
-        if (initial_shared_rho != std::array<float, 3>{} || initial_shared_trans != std::array<float, 3>{})
-            ++shared_revision_;
         size_t max_draws = 1;
         start_host_.reserve(rows * 16);
         for (size_t row = 0; row < rows; ++row) {
@@ -478,51 +761,31 @@ namespace lfs::training {
         const size_t total_draws = rotations_host_.size() / 9;
         start_ = Tensor::from_vector(start_host_, {rows, 16}, Device::CUDA);
         rotations_ = Tensor::from_vector(rotations_host_, {total_draws, 9}, Device::CUDA);
-        if (rigid_coupled_) {
-            lens_to_owner_ = Tensor::from_vector(lens_to_owner_host_, {total_draws, 9}, Device::CUDA);
-            draw_offset_ = Tensor::from_vector(draw_offset_host_, {total_draws, 3}, Device::CUDA);
-            auto slot_cpu = Tensor::empty({total_draws}, Device::CPU, lfs::core::DataType::UInt8);
-            if (!draw_lens_slot_host_.empty()) {
-                auto* dst = slot_cpu.ptr<uint8_t>();
-                for (size_t k = 0; k < draw_lens_slot_host_.size(); ++k) {
-                    // CUDA kernel applies shared_rho/shared_trans on slot == 1 and freezes on slot == 2;
-                    // rigid-shared-only (host slot 3) runs on GPU slot 1 with lr_sec_trans == 0.
-                    dst[k] = (draw_lens_slot_host_[k] == 3u) ? 1u : draw_lens_slot_host_[k];
-                }
-            }
-            draw_lens_slot_ = slot_cpu.to(Device::CUDA);
-            shared_rho_ = Tensor::from_vector(
-                {initial_shared_rho[0], initial_shared_rho[1], initial_shared_rho[2]}, {3}, Device::CUDA);
-            shared_m_ = Tensor::zeros({3}, Device::CUDA);
-            shared_v_ = Tensor::zeros({3}, Device::CUDA);
-            shared_step_ = Tensor::zeros({1}, Device::CUDA);
-            shared_trans_ = Tensor::from_vector(
-                {initial_shared_trans[0], initial_shared_trans[1], initial_shared_trans[2]}, {3}, Device::CUDA);
-            shared_trans_m_ = Tensor::zeros({3}, Device::CUDA);
-            shared_trans_v_ = Tensor::zeros({3}, Device::CUDA);
-            shared_trans_step_ = Tensor::zeros({1}, Device::CUDA);
-            sec_trans_ = Tensor::zeros({rows, 3}, Device::CUDA);
-            sec_trans_m_ = Tensor::zeros({rows, 3}, Device::CUDA);
-            sec_trans_v_ = Tensor::zeros({rows, 3}, Device::CUDA);
-            sec_trans_step_ = Tensor::zeros({rows}, Device::CUDA);
-        }
-        offsets_ = Tensor::zeros({rows, 6}, Device::CUDA);
         all_rows_rigid_shared_ =
             rigid_coupled_ && !members_.empty() &&
             std::ranges::all_of(members_, [](const auto& row_members) {
-                return row_members.size() >= 2 && row_members[1].lens_slot == 3u;
+                const int m = find_learnable_member_idx(row_members);
+                return m >= 1 && row_members[static_cast<size_t>(m)].lens_slot == 3u;
             });
+        std::array<float, 3> init_st = initial_shared_trans;
         if (rigid_coupled_) {
             std::vector<std::string> pair_keys;
             pair_keys.reserve(members_.size());
             initial_member_geometry_.reserve(members_.size());
+            bool any_rigid_shared = false;
+            bool any_elastic = false;
             for (size_t r = 0; r < members_.size(); ++r) {
-                if (members_[r].size() >= 2 &&
-                    (members_[r][1].lens_slot == 1u || members_[r][1].lens_slot == 3u)) {
+                const int m = find_learnable_member_idx(members_[r]);
+                if (m >= 1) {
+                    const auto& lm = members_[r][static_cast<size_t>(m)];
+                    if (lm.lens_slot == 3u)
+                        any_rigid_shared = true;
+                    if (lm.lens_slot == 1u)
+                        any_elastic = true;
                     initial_member_geometry_.emplace_back(
-                        r, std::pair{members_[r][1].lens_to_owner, members_[r][1].offset_in_owner});
+                        r, std::pair{lm.lens_to_owner, lm.offset_in_owner});
                     pair_keys.push_back(members_[r][0].photograph->image_name() + "\x1f" +
-                                        members_[r][1].photograph->image_name());
+                                        lm.photograph->image_name());
                 }
             }
             std::sort(pair_keys.begin(), pair_keys.end());
@@ -538,7 +801,56 @@ namespace lfs::training {
             pair_fingerprint_ = h;
             initial_lens_to_owner_host_ = lens_to_owner_host_;
             initial_draw_offset_host_ = draw_offset_host_;
+
+            // Host-qualify back-to-back opposing half-space (never overriding zero headroom)
+            // and universally project initial shared_trans against baseline-headroom norm limit.
+            any_elastic_ = any_elastic;
+            const float base_st_lim = any_rigid_shared ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters;
+            const auto [st_lim, sec_lim] = compute_rig_trans_limits(
+                base_st_lim, any_elastic_, /*is_baked_restore=*/false,
+                /*ref_baseline=*/0.0, /*has_nonzero_shared=*/false, initial_member_geometry_);
+            max_shared_trans_ = st_lim;
+            max_sec_trans_ = sec_lim;
+            has_opposing_z_bound_ =
+                (max_shared_trans_ > 0.0f) &&
+                (rig_layout.force_opposing_z_bound.has_value()
+                     ? *rig_layout.force_opposing_z_bound
+                     : qualifies_opposing_outward_rig(initial_member_geometry_));
+            auto [pow2, root_min, tree_gpu] = build_z_bound_tree(rows, has_opposing_z_bound_, initial_member_geometry_);
+            z_bound_tree_pow2_ = pow2;
+            shared_z_upper_ = root_min;
+            z_bound_tree_ = std::move(tree_gpu);
+            camera_pose::project_ball_z(init_st.data(), max_shared_trans_,
+                                        has_opposing_z_bound_ ? shared_z_upper_ : 1e30f);
         }
+        if (initial_shared_rho != std::array<float, 3>{} || init_st != std::array<float, 3>{})
+            ++shared_revision_;
+
+        if (rigid_coupled_) {
+            lens_to_owner_ = Tensor::from_vector(lens_to_owner_host_, {total_draws, 9}, Device::CUDA);
+            draw_offset_ = Tensor::from_vector(draw_offset_host_, {total_draws, 3}, Device::CUDA);
+            auto slot_cpu = Tensor::empty({total_draws}, Device::CPU, lfs::core::DataType::UInt8);
+            if (!draw_lens_slot_host_.empty()) {
+                // Preserve exact slot policy on-device (0=owner, 1=elastic, 2=locked, 3=rigid-shared-only)
+                // so slot 3 never reads sec_trans.
+                std::copy_n(draw_lens_slot_host_.data(), draw_lens_slot_host_.size(), slot_cpu.ptr<uint8_t>());
+            }
+            draw_lens_slot_ = slot_cpu.to(Device::CUDA);
+            shared_rho_ = Tensor::from_vector(
+                {initial_shared_rho[0], initial_shared_rho[1], initial_shared_rho[2]}, {3}, Device::CUDA);
+            shared_m_ = Tensor::zeros({3}, Device::CUDA);
+            shared_v_ = Tensor::zeros({3}, Device::CUDA);
+            shared_step_ = Tensor::zeros({1}, Device::CUDA);
+            shared_trans_ = Tensor::from_vector({init_st[0], init_st[1], init_st[2]}, {3}, Device::CUDA);
+            shared_trans_m_ = Tensor::zeros({3}, Device::CUDA);
+            shared_trans_v_ = Tensor::zeros({3}, Device::CUDA);
+            shared_trans_step_ = Tensor::zeros({1}, Device::CUDA);
+            sec_trans_ = Tensor::zeros({rows, 3}, Device::CUDA);
+            sec_trans_m_ = Tensor::zeros({rows, 3}, Device::CUDA);
+            sec_trans_v_ = Tensor::zeros({rows, 3}, Device::CUDA);
+            sec_trans_step_ = Tensor::zeros({rows}, Device::CUDA);
+        }
+        offsets_ = Tensor::zeros({rows, 6}, Device::CUDA);
         adam_m_ = Tensor::zeros({rows, 6}, Device::CUDA);
         adam_v_ = Tensor::zeros({rows, 6}, Device::CUDA);
         steps_ = Tensor::zeros({rows}, Device::CUDA);
@@ -565,8 +877,7 @@ namespace lfs::training {
         if (!rigid_coupled_ || shared_revision_ == 0)
             return;
         const int row = draw_of_uid_.at(camera.uid()).row;
-        if (last_synced_revision_[row] == shared_revision_ || members_[row].size() < 2 ||
-            members_[row][1].lens_slot == 2u)
+        if (last_synced_revision_[row] == shared_revision_ || find_learnable_member_idx(members_[row]) < 1)
             return;
         kernels::launch_camera_pose_recompose(
             start_.ptr<float>(), offsets_.ptr<float>(), rotations_.ptr<float>(), lens_to_owner_.ptr<float>(),
@@ -596,16 +907,18 @@ namespace lfs::training {
         const bool allow_sec_trans = (slot == 1u);
         adam.lr_shared_rot = allow_shared ? lr_shared_rot : 0.0f;
         adam.max_shared_rot = kMaxSharedRotRad;
-        adam.lr_shared_trans = allow_shared ? lr_shared_trans : 0.0f;
-        adam.max_shared_trans = (slot == 3u) ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters;
-        adam.lr_sec_trans = allow_sec_trans ? lr_sec_trans : 0.0f;
-        adam.max_sec_trans = kMaxSecTransMeters;
+        adam.lr_shared_trans = (allow_shared && max_shared_trans_ > 0.0f) ? lr_shared_trans : 0.0f;
+        adam.max_shared_trans = max_shared_trans_;
+        adam.lr_sec_trans = (allow_sec_trans && max_sec_trans_ > 0.0f) ? lr_sec_trans : 0.0f;
+        adam.max_sec_trans = max_sec_trans_;
         adam.sec_trans_spring = kSecTransSpring;
         if (slot == 3u) {
             const float rate = std::max(adam.lr_shared_rot / kRigidSharedRotLr,
                                         adam.lr_shared_trans / kRigidSharedTransLr);
             adam.shared_spring = kRigidSharedSpring * std::clamp(rate, 0.f, 1.f);
         }
+        adam.has_opposing_z_bound = has_opposing_z_bound_;
+        adam.shared_z_upper = shared_z_upper_;
         stream = stream ? stream : core::getCurrentCUDAStream();
         if (stream != stream_)
             core::waitForCUDAStream(stream, stream_);
@@ -627,7 +940,9 @@ namespace lfs::training {
             rigid_coupled_ ? sec_trans_.ptr<float>() : nullptr,
             rigid_coupled_ ? sec_trans_m_.ptr<float>() : nullptr,
             rigid_coupled_ ? sec_trans_v_.ptr<float>() : nullptr,
-            rigid_coupled_ ? sec_trans_step_.ptr<float>() : nullptr);
+            rigid_coupled_ ? sec_trans_step_.ptr<float>() : nullptr,
+            (rigid_coupled_ && z_bound_tree_.is_valid()) ? z_bound_tree_.ptr<float>() : nullptr,
+            z_bound_tree_pow2_);
         // Conservatively invalidate on an eligible launch. A rejected nonfinite gradient
         // costs only a redundant refresh, without a device-to-host synchronization.
         if (adam.lr_shared_rot > 0.f || adam.lr_shared_trans > 0.f)
@@ -689,7 +1004,8 @@ namespace lfs::training {
         if (it == draw_of_uid_.end())
             return false;
         const auto& row_members = members_[static_cast<size_t>(it->second.row)];
-        return row_members.size() >= 2 && row_members[1].lens_slot == 3u;
+        const int m = find_learnable_member_idx(row_members);
+        return m >= 1 && row_members[static_cast<size_t>(m)].lens_slot == 3u;
     }
 
     CameraPoseSharedCheckpointState CameraPoseOffsets::export_shared_checkpoint_state(const bool poses_committed) const {
@@ -701,35 +1017,37 @@ namespace lfs::training {
         if (!rigid_coupled_)
             return state;
 
-        std::vector<size_t> active_rows;
+        std::vector<std::pair<size_t, size_t>> active_rows;
         active_rows.reserve(members_.size());
         for (size_t r = 0; r < members_.size(); ++r) {
-            if (members_[r].size() >= 2 && (members_[r][1].lens_slot == 1u || members_[r][1].lens_slot == 3u))
-                active_rows.push_back(r);
+            const int m = find_learnable_member_idx(members_[r]);
+            if (m >= 1)
+                active_rows.emplace_back(r, static_cast<size_t>(m));
         }
         if (!active_rows.empty()) {
             std::array<double, 3> med_o{};
             for (int axis = 0; axis < 3; ++axis) {
                 std::vector<double> vals;
                 vals.reserve(active_rows.size());
-                for (size_t r : active_rows)
-                    vals.push_back(static_cast<double>(members_[r][1].offset_in_owner[axis]));
+                for (const auto& [r, m] : active_rows)
+                    vals.push_back(static_cast<double>(members_[r][m].offset_in_owner[axis]));
                 std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
                 med_o[axis] = vals[vals.size() / 2];
             }
-            size_t ref_row = active_rows.front();
+            auto [ref_row, ref_m] = active_rows.front();
             double best_d2 = 1e30;
-            for (size_t r : active_rows) {
-                const double dx = members_[r][1].offset_in_owner[0] - med_o[0];
-                const double dy = members_[r][1].offset_in_owner[1] - med_o[1];
-                const double dz = members_[r][1].offset_in_owner[2] - med_o[2];
+            for (const auto& [r, m] : active_rows) {
+                const double dx = members_[r][m].offset_in_owner[0] - med_o[0];
+                const double dy = members_[r][m].offset_in_owner[1] - med_o[1];
+                const double dz = members_[r][m].offset_in_owner[2] - med_o[2];
                 const double d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 < best_d2) {
                     best_d2 = d2;
                     ref_row = r;
+                    ref_m = m;
                 }
             }
-            state.ref_R_21 = members_[ref_row][1].lens_to_owner;
+            state.ref_R_21 = members_[ref_row][ref_m].lens_to_owner;
             state.ref_o_2 = {static_cast<float>(med_o[0]), static_cast<float>(med_o[1]), static_cast<float>(med_o[2])};
         }
 
@@ -850,7 +1168,11 @@ namespace lfs::training {
         const bool already_baked = scene_poses_from_checkpoint && (state.poses_committed != 0u);
         const double expected_rot_err = already_baked ? rot_err_committed : rot_err_orig;
         const double expected_pos_err = already_baked ? pos_err_committed : pos_err_orig;
-        if (expected_rot_err > kMaxRigRotDeviationDeg || expected_pos_err > kMaxRigOffsetDeviationMeters) {
+        const double max_pos_err =
+            (already_baked && any_elastic_)
+                ? (kMaxRigOffsetDeviationMeters + 2.0 * static_cast<double>(kMaxSecTransMeters))
+                : kMaxRigOffsetDeviationMeters;
+        if (expected_rot_err > kMaxRigRotDeviationDeg || expected_pos_err > max_pos_err) {
             LOG_WARN("Shared rig checkpoint geometry mismatch (baked={}, err={:.3f} deg / {:.2f} mm); ignoring LFRG block",
                      already_baked ? "yes" : "no", expected_rot_err, expected_pos_err * 1000.0);
             return std::nullopt;
@@ -908,7 +1230,8 @@ namespace lfs::training {
                 const size_t draw_count = groups_[r].drawn.size();
                 for (size_t i = 0; i < draw_count; ++i) {
                     const int d = base_draw + static_cast<int>(i);
-                    if (draw_member_idx_[static_cast<size_t>(d)] != 1)
+                    const uint8_t d_slot = draw_lens_slot_host_[static_cast<size_t>(d)];
+                    if (d_slot != 1u && d_slot != 3u)
                         continue;
                     std::copy_n(R_cur.begin(), 9, prepared.lens_to_owner_host.begin() + 9 * d);
                     std::copy_n(o_cur.begin(), 3, prepared.draw_offset_host.begin() + 3 * d);
@@ -919,6 +1242,41 @@ namespace lfs::training {
                    state.shared_trans != std::array<float, 3>{0.0f, 0.0f, 0.0f}) {
             prepared.bump_revision = true;
         }
+
+        // Evaluate physical opposing-outward constraint on the RECOVERED nominal geometry (after unbaking)
+        // and project restored shared_trans into the joint feasible set before preparing device tensors.
+        std::array<float, 3> restored_trans = state.shared_trans;
+        std::array<float, 3> restored_trans_m = state.shared_trans_m;
+        const bool is_rigid_shared = (rig_extrinsics_mode_ == RigExtrinsicsMode::RigidSharedOnly);
+        const bool has_nonzero_shared =
+            (state.shared_trans[0] != 0.0f || state.shared_trans[1] != 0.0f || state.shared_trans[2] != 0.0f);
+        const double ref_baseline = norm3(state.ref_o_2.data());
+        const float base_st_lim = is_rigid_shared ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters;
+        const auto [st_lim, sec_lim] = compute_rig_trans_limits(
+            base_st_lim, any_elastic_, /*is_baked_restore=*/already_baked,
+            ref_baseline, has_nonzero_shared, prepared.member_geometry);
+        prepared.max_shared_trans = st_lim;
+        prepared.max_sec_trans = sec_lim;
+        const bool ref_opposing =
+            already_baked && (state.ref_R_21[8] <= kOpposingAxisCosThreshold) &&
+            (state.ref_o_2[2] <= kOpposingMaxNominalZ);
+        const bool qualified =
+            (st_lim > 0.0f) && (qualifies_opposing_outward_rig(prepared.member_geometry) || ref_opposing);
+        auto [pow2, root_min, tree_gpu] = build_z_bound_tree(groups_.size(), qualified, prepared.member_geometry);
+        prepared.has_opposing_z_bound = qualified;
+        prepared.shared_z_upper = root_min;
+        prepared.z_bound_tree_pow2 = pow2;
+        prepared.z_bound_tree = std::move(tree_gpu);
+        const bool repaired = camera_pose::project_ball_z(restored_trans.data(), st_lim, qualified ? root_min : 1e30f);
+        if (repaired) {
+            if (qualified && restored_trans[2] >= root_min - 1e-7f && restored_trans_m[2] < 0.0f)
+                restored_trans_m[2] = 0.0f;
+            // A repaired baked checkpoint no longer matches the baked camera poses; always recompose.
+            prepared.reset_revision = false;
+            prepared.bump_revision = true;
+        }
+        prepared.summary.shared_trans = restored_trans;
+        prepared.summary.shared_trans_m = restored_trans_m;
 
         const size_t total_draws = rotations_host_.size() / 9;
         prepared.lens_to_owner = Tensor::from_vector(prepared.lens_to_owner_host, {total_draws, 9}, Device::CUDA);
@@ -931,12 +1289,16 @@ namespace lfs::training {
             {state.shared_v[0], state.shared_v[1], state.shared_v[2]}, {3}, Device::CUDA);
         prepared.shared_step = Tensor::from_vector({state.shared_step}, {1}, Device::CUDA);
         prepared.shared_trans = Tensor::from_vector(
-            {state.shared_trans[0], state.shared_trans[1], state.shared_trans[2]}, {3}, Device::CUDA);
+            {restored_trans[0], restored_trans[1], restored_trans[2]}, {3}, Device::CUDA);
         prepared.shared_trans_m = Tensor::from_vector(
-            {state.shared_trans_m[0], state.shared_trans_m[1], state.shared_trans_m[2]}, {3}, Device::CUDA);
+            {restored_trans_m[0], restored_trans_m[1], restored_trans_m[2]}, {3}, Device::CUDA);
         prepared.shared_trans_v = Tensor::from_vector(
             {state.shared_trans_v[0], state.shared_trans_v[1], state.shared_trans_v[2]}, {3}, Device::CUDA);
         prepared.shared_trans_step = Tensor::from_vector({state.shared_trans_step}, {1}, Device::CUDA);
+        prepared.sec_trans = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_m = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_v = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_step = Tensor::zeros({groups_.size()}, Device::CUDA);
         return prepared;
     }
 
@@ -950,6 +1312,22 @@ namespace lfs::training {
         prepared.replace_geometry = true;
         prepared.reset_revision = false;
         prepared.bump_revision = true;
+        std::array<float, 3> default_st{0.0f, 0.0f, 0.0f};
+        const float base_st_lim = (rig_extrinsics_mode_ == RigExtrinsicsMode::RigidSharedOnly)
+                                      ? kMaxRigidSharedTransMeters
+                                      : kMaxSharedTransMeters;
+        const auto [st_lim, sec_lim] = compute_rig_trans_limits(
+            base_st_lim, any_elastic_, /*is_baked_restore=*/false,
+            /*ref_baseline=*/0.0, /*has_nonzero_shared=*/false, prepared.member_geometry);
+        prepared.max_shared_trans = st_lim;
+        prepared.max_sec_trans = sec_lim;
+        const bool qualified = (st_lim > 0.0f) && qualifies_opposing_outward_rig(prepared.member_geometry);
+        auto [pow2, root_min, tree_gpu] = build_z_bound_tree(groups_.size(), qualified, prepared.member_geometry);
+        prepared.has_opposing_z_bound = qualified;
+        prepared.shared_z_upper = root_min;
+        prepared.z_bound_tree_pow2 = pow2;
+        prepared.z_bound_tree = std::move(tree_gpu);
+        camera_pose::project_ball_z(default_st.data(), st_lim, qualified ? root_min : 1e30f);
         const size_t total_draws = rotations_host_.size() / 9;
         prepared.lens_to_owner = Tensor::from_vector(prepared.lens_to_owner_host, {total_draws, 9}, Device::CUDA);
         prepared.draw_offset = Tensor::from_vector(prepared.draw_offset_host, {total_draws, 3}, Device::CUDA);
@@ -957,10 +1335,14 @@ namespace lfs::training {
         prepared.shared_m = Tensor::zeros({3}, Device::CUDA);
         prepared.shared_v = Tensor::zeros({3}, Device::CUDA);
         prepared.shared_step = Tensor::zeros({1}, Device::CUDA);
-        prepared.shared_trans = Tensor::zeros({3}, Device::CUDA);
+        prepared.shared_trans = Tensor::from_vector({default_st[0], default_st[1], default_st[2]}, {3}, Device::CUDA);
         prepared.shared_trans_m = Tensor::zeros({3}, Device::CUDA);
         prepared.shared_trans_v = Tensor::zeros({3}, Device::CUDA);
         prepared.shared_trans_step = Tensor::zeros({1}, Device::CUDA);
+        prepared.sec_trans = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_m = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_v = Tensor::zeros({groups_.size(), 3}, Device::CUDA);
+        prepared.sec_trans_step = Tensor::zeros({groups_.size()}, Device::CUDA);
         return prepared;
     }
 
@@ -968,9 +1350,12 @@ namespace lfs::training {
         if (!rigid_coupled_ || !prepared.replace_geometry)
             return;
         for (const auto& [r, geom] : prepared.member_geometry) {
-            if (r < members_.size() && members_[r].size() >= 2) {
-                members_[r][1].lens_to_owner = geom.first;
-                members_[r][1].offset_in_owner = geom.second;
+            if (r < members_.size()) {
+                const int m = find_learnable_member_idx(members_[r]);
+                if (m >= 1) {
+                    members_[r][static_cast<size_t>(m)].lens_to_owner = geom.first;
+                    members_[r][static_cast<size_t>(m)].offset_in_owner = geom.second;
+                }
             }
         }
         lens_to_owner_host_.swap(prepared.lens_to_owner_host);
@@ -985,6 +1370,20 @@ namespace lfs::training {
         std::swap(shared_trans_m_, prepared.shared_trans_m);
         std::swap(shared_trans_v_, prepared.shared_trans_v);
         std::swap(shared_trans_step_, prepared.shared_trans_step);
+        if (prepared.sec_trans.is_valid())
+            std::swap(sec_trans_, prepared.sec_trans);
+        if (prepared.sec_trans_m.is_valid())
+            std::swap(sec_trans_m_, prepared.sec_trans_m);
+        if (prepared.sec_trans_v.is_valid())
+            std::swap(sec_trans_v_, prepared.sec_trans_v);
+        if (prepared.sec_trans_step.is_valid())
+            std::swap(sec_trans_step_, prepared.sec_trans_step);
+        std::swap(z_bound_tree_, prepared.z_bound_tree);
+        z_bound_tree_pow2_ = prepared.z_bound_tree_pow2;
+        has_opposing_z_bound_ = prepared.has_opposing_z_bound;
+        shared_z_upper_ = prepared.shared_z_upper;
+        max_shared_trans_ = prepared.max_shared_trans;
+        max_sec_trans_ = prepared.max_sec_trans;
         if (prepared.reset_revision) {
             // If cameras were never modified by a prior shared revision, loaded baked poses already match;
             // on a reused trainer with a prior revision, bump so every row recomposes cleanly.
@@ -1107,11 +1506,53 @@ namespace lfs::training {
     void CameraPoseOffsets::commit(const HostState& state) {
         // An arbitrary host snapshot need not match the live device optimizer.
         std::ranges::fill(last_synced_revision_, 0);
+        std::array<float, 3> st_proj = state.shared_trans;
+        std::vector<float> sec_proj = state.sec_trans;
+        if (rigid_coupled_) {
+            const float st_lim = max_shared_trans_;
+            if (has_opposing_z_bound_) {
+                // Compute exact group-wide upper bound with existing elastic residuals (if any).
+                float u_group = 1e30f;
+                float u_free = 1e30f;
+                for (size_t row = 0; row < members_.size(); ++row) {
+                    const int m = find_learnable_member_idx(members_[row]);
+                    if (m < 1)
+                        continue;
+                    const auto& lm = members_[row][static_cast<size_t>(m)];
+                    const uint8_t slot = lm.lens_slot;
+                    const float oz = lm.offset_in_owner[2];
+                    const float ez = (slot == 1u && sec_proj.size() >= (row + 1) * 3) ? sec_proj[row * 3 + 2] : 0.0f;
+                    u_group = std::min(u_group, -oz - ez);
+                    u_free = std::min(u_free, -oz + (slot == 1u ? max_sec_trans_ : 0.0f));
+                }
+                const float target_u = (u_group >= -st_lim) ? u_group : u_free;
+                camera_pose::project_ball_z(st_proj.data(), st_lim, target_u);
+                for (size_t row = 0; row < members_.size(); ++row) {
+                    const int m = find_learnable_member_idx(members_[row]);
+                    if (m < 1 || members_[row][static_cast<size_t>(m)].lens_slot != 1u)
+                        continue;
+                    if (sec_proj.size() < (row + 1) * 3)
+                        continue;
+                    const float row_u = -members_[row][static_cast<size_t>(m)].offset_in_owner[2] - st_proj[2];
+                    camera_pose::project_ball_z(sec_proj.data() + row * 3, max_sec_trans_, row_u);
+                }
+            } else {
+                camera_pose::project_ball_z(st_proj.data(), st_lim, 1e30f);
+                for (size_t row = 0; row < members_.size(); ++row) {
+                    const int m = find_learnable_member_idx(members_[row]);
+                    if (m < 1 || members_[row][static_cast<size_t>(m)].lens_slot != 1u)
+                        continue;
+                    if (sec_proj.size() < (row + 1) * 3)
+                        continue;
+                    camera_pose::project_ball_z(sec_proj.data() + row * 3, max_sec_trans_, 1e30f);
+                }
+            }
+        }
         const bool has_shared =
             rigid_coupled_ && (shared_revision_ > 0 ||
                                state.shared_rho[0] != 0.0f || state.shared_rho[1] != 0.0f ||
-                               state.shared_rho[2] != 0.0f || state.shared_trans[0] != 0.0f ||
-                               state.shared_trans[1] != 0.0f || state.shared_trans[2] != 0.0f ||
+                               state.shared_rho[2] != 0.0f || st_proj[0] != 0.0f ||
+                               st_proj[1] != 0.0f || st_proj[2] != 0.0f ||
                                state.shared_step > 0.0f);
         for (size_t row = 0; row < groups_.size(); ++row) {
             const float* off = state.offsets.data() + 6 * row;
@@ -1119,12 +1560,12 @@ namespace lfs::training {
                 continue;
             float w2c[16], centre[3];
             camera_pose::compose(start_pose(static_cast<int>(row)), off, w2c, centre);
-            const float* sec_ptr = (rigid_coupled_ && state.sec_trans.size() >= (row + 1) * 3)
-                                       ? (state.sec_trans.data() + row * 3)
+            const float* sec_ptr = (rigid_coupled_ && sec_proj.size() >= (row + 1) * 3)
+                                       ? (sec_proj.data() + row * 3)
                                        : nullptr;
             set_row_pose(row, w2c, centre,
                          rigid_coupled_ ? state.shared_rho.data() : nullptr,
-                         rigid_coupled_ ? state.shared_trans.data() : nullptr,
+                         rigid_coupled_ ? st_proj.data() : nullptr,
                          sec_ptr);
         }
     }
@@ -1392,12 +1833,20 @@ namespace lfs::training {
                                              lfs::core::Tensor& background,
                                              const Settings& settings)
         : offsets_(std::move(groups), settings.couple_rigs, settings.shared_rho, settings.shared_trans,
-                   settings.rig_extrinsics_mode) {
-        fitted_.shared_rho = settings.shared_rho;
-        fitted_.shared_trans = settings.shared_trans;
+                   settings.rig_extrinsics_mode, settings.rig_layout) {
+        // Propagate the group-projected shared_trans AND canonical physical lens/opposing-rig
+        // layout into every private row refit so evaluation optimizes against the exact extrinsics
+        // and slot assignments that apply()/commit() will score.
+        Settings refit_settings = settings;
+        if (offsets_.is_rig_coupled()) {
+            refit_settings.shared_trans = offsets_.shared_trans();
+            refit_settings.rig_layout = offsets_.rig_layout_constraint();
+        }
+        fitted_.shared_rho = refit_settings.shared_rho;
+        fitted_.shared_trans = refit_settings.shared_trans;
         fitted_.shared_step = 0.0f;
         for (const auto& members : offsets_.row_members()) {
-            const auto row = refit(members, model, background, settings);
+            const auto row = refit(members, model, background, refit_settings);
             fitted_.offsets.insert(fitted_.offsets.end(), row.offsets.begin(), row.offsets.end());
             fitted_.steps.insert(fitted_.steps.end(), row.steps.begin(), row.steps.end());
             if (row.sec_trans.size() >= 3) {
@@ -1448,7 +1897,8 @@ namespace lfs::training {
             copy_groups.push_back(std::move(copies));
         }
         CameraPoseOffsets offsets(std::move(copy_groups), settings.couple_rigs && members.size() > 1,
-                                  settings.shared_rho, settings.shared_trans, settings.rig_extrinsics_mode);
+                                  settings.shared_rho, settings.shared_trans, settings.rig_extrinsics_mode,
+                                  settings.rig_layout);
         const auto& drawn = offsets.groups().front().drawn;
         const int refit_steps = std::max(kRefitSteps, static_cast<int>(30 * drawn.size()));
         losses::PhotometricLoss loss;

@@ -23,6 +23,8 @@ namespace lfs::training::kernels {
         float max_sec_trans = 0.006f;       // 6 mm clamp on |dt2_local|
         float sec_trans_spring = 0.005f;    // elastic L2 decay toward 0 on dt2_local
         float shared_spring = 0.0f;         // decoupled L2 decay of both shared calibration residuals
+        bool has_opposing_z_bound = false;  // host-qualified back-to-back opposing rig constraint
+        float shared_z_upper = 1e30f;       // group-wide upper bound on shared_trans.z (used when tree is null)
         float beta1 = 0.9f;
         float beta2 = 0.999f;
         float eps = 1e-8f;
@@ -68,6 +70,8 @@ namespace lfs::training::kernels {
         float* sec_trans = nullptr,
         float* sec_trans_m = nullptr,
         float* sec_trans_v = nullptr,
-        float* sec_trans_step = nullptr);
+        float* sec_trans_step = nullptr,
+        float* z_bound_tree = nullptr,
+        int z_bound_tree_pow2 = 0);
 
 } // namespace lfs::training::kernels

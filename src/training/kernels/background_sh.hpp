@@ -44,6 +44,8 @@ namespace lfs::training::kernels {
         fast_lfs::rasterization::RollingShutterParams shutter{};
         // FastGS may tighten the perspective domain at the sensor boundary.
         float render_min_dx = 0.f, render_max_dx = 0.f, render_min_dy = 0.f, render_max_dy = 0.f;
+        // Matches FastGS rasterization mip-filter setting (0.1 I + sqrt(det_raw/det_mip) vs 0.3 I).
+        bool mip_filter = true;
     };
 
     // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.
@@ -1302,7 +1304,9 @@ namespace lfs::training::kernels {
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
         uint32_t* fg_cnt,
-        cudaStream_t stream = nullptr, FloatImageView corrected_sky = {});
+        cudaStream_t stream = nullptr, FloatImageView corrected_sky = {},
+        const float* log_scales = nullptr,
+        const float* rotations = nullptr);
 
     // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified
     // surface support (vis_cnt >= min_vis && sky_cnt >= min_sky_hits && sky_cnt >= min_sky_to_fg_ratio * fg_cnt).

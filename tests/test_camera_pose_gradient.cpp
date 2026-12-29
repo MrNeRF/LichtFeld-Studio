@@ -1867,3 +1867,403 @@ TEST(CameraPoseOffsetsTest, AdamOverflowGuardSurvivesExtremeGradientSpike) {
     }
     EXPECT_GT(std::hypot(state.shared_trans[0], state.shared_trans[1], state.shared_trans[2]), 0.0f);
 }
+
+TEST(CameraPoseOffsetsTest, OpposingDualLensSharedTransEnforcesPhysicalHalfSpace) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    constexpr float I9[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    // Back-to-back opposing dual-fisheye rig: R_21(2,2) = -1, near-concentric o_2.z = -0.14 mm.
+    const float R_21[9]{-1, 0, 0, 0, 1, 0, 0, 0, -1};
+    const float o_2[3]{0.0f, 0.0f, -0.00014f};
+    const auto p1 = start_pose();
+    float c1[3];
+    for (int j = 0; j < 3; ++j)
+        c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+    Pose p2{};
+    float c2[3];
+    cp::compose_rigid_draw(p1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, p2.data(), c2);
+    const auto make_cam = [](const Pose& pose, const std::string& name, const int uid) {
+        const auto base = make_camera(pose);
+        return std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                        CameraModelType::FISHEYE, name, name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+    const auto r1 = make_cam(p1, "rig_0001_lens1.jpg", 901);
+    const auto r2 = make_cam(p2, "rig_0001_lens2.jpg", 902);
+    CameraPoseOffsets offsets({{r1, {r1}}, {r2, {r2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+
+    // Push strongly toward +Z in owner frame (trying to invert the opposing rig inside-out).
+    // Remember: dL/d(o_eff)[2] = -owner_gradient[2,3] = -(R_lens * grad_w2c)[2,3] = +grad_w2c[2,3].
+    // Negative grad_w2c[2,3] yields negative grad_oe[2], so Adam attempts to increase shared_trans[2].
+    Pose push_pos_z{};
+    push_pos_z[11] = -5.0f;
+    for (int i = 0; i < 20; ++i) {
+        upload_pose_gradient(offsets, push_pos_z, {});
+        offsets.step(*r2, 0.0f, 0.0f, nullptr, 0.0f, 5e-3f, 0.0f);
+    }
+    const auto clamped = offsets.download();
+    EXPECT_LE(o_2[2] + clamped.shared_trans[2], 1e-6f);
+
+    // Now reverse gradient toward physical -Z: because outward Adam momentum was cleared at the wall,
+    // shared_trans[2] must immediately move negative toward physical back-to-back separation.
+    Pose push_neg_z{};
+    push_neg_z[11] = +5.0f;
+    for (int i = 0; i < 5; ++i) {
+        upload_pose_gradient(offsets, push_neg_z, {});
+        offsets.step(*r2, 0.0f, 0.0f, nullptr, 0.0f, 5e-3f, 0.0f);
+    }
+    const auto recovered = offsets.download();
+    EXPECT_LT(o_2[2] + recovered.shared_trans[2], -0.005f);
+}
+
+TEST(CameraPoseMathTest, ProjectBallZEnforcesBothNormAndHalfSpaceSimultaneously) {
+    // Exact counterexample: R = 50 mm, U = -2 mm, candidate = (50, 0, 0) mm -> (49.959984, 0, -2) mm.
+    float v[3] = {0.050f, 0.0f, 0.0f};
+    EXPECT_TRUE(cp::project_ball_z(v, 0.050f, -0.002f));
+    EXPECT_NEAR(v[0], std::sqrt(0.050 * 0.050 - 0.002 * 0.002), 1e-6f);
+    EXPECT_FLOAT_EQ(v[1], 0.0f);
+    EXPECT_LE(v[2], -0.002f);
+    EXPECT_NEAR(v[2], -0.002f, 1e-7f);
+    EXPECT_LE(std::hypot(v[0], v[1], v[2]), 0.050f + 1e-6f);
+
+    // Already feasible point stays unchanged.
+    float ok[3] = {0.010f, -0.005f, -0.010f};
+    EXPECT_FALSE(cp::project_ball_z(ok, 0.050f, -0.002f));
+    EXPECT_FLOAT_EQ(ok[0], 0.010f);
+    EXPECT_FLOAT_EQ(ok[2], -0.010f);
+}
+
+TEST(CameraPoseOffsetsTest, GroupWideOpposingBoundInvertedRepairAndMultiLensSupport) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    constexpr float I9[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const float R_opp[9]{-1, 0, 0, 0, 1, 0, 0, 0, -1};
+    const auto make_pair = [&](const float dx, const float R[9], const float o[3],
+                               const std::string& stem, const int uid_base,
+                               const CameraModelType model = CameraModelType::FISHEYE) {
+        auto p1 = start_pose();
+        p1[3] += dx;
+        float c1[3];
+        for (int j = 0; j < 3; ++j)
+            c1[j] = -(p1[j] * p1[3] + p1[4 + j] * p1[7] + p1[8 + j] * p1[11]);
+        Pose p2{};
+        float c2[3];
+        cp::compose_rigid_draw(p1.data(), c1, I9, R, o, static_cast<const float*>(nullptr), false, p2.data(), c2);
+        const auto mk = [&](const Pose& p, const std::string& name, const int uid) {
+            const auto base = make_camera(p);
+            return std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                            model, name, name, std::filesystem::path{}, kWidth, kHeight, uid, 1);
+        };
+        return std::pair{mk(p1, stem + "_lens1.jpg", uid_base), mk(p2, stem + "_lens2.jpg", uid_base + 1)};
+    };
+
+    // 1) Multi-pair differing offsets (-1 mm & -4 mm): stepping ONLY on the -4 mm pair must still
+    //    respect the -1 mm pair's tighter group-wide bound (shared_trans.z <= +1 mm, never +4 mm!).
+    const float o_a[3]{0.0f, 0.0f, -0.001f};
+    const float o_b[3]{0.0f, 0.0f, -0.004f};
+    const auto [a1, a2] = make_pair(0.0f, R_opp, o_a, "grp_0001", 910);
+    const auto [b1, b2] = make_pair(0.2f, R_opp, o_b, "grp_0002", 912);
+    CameraPoseOffsets multi({{a1, {a1}}, {a2, {a2}}, {b1, {b1}}, {b2, {b2}}},
+                            true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    Pose push_pos_z{};
+    push_pos_z[11] = -5.0f;
+    for (int i = 0; i < 20; ++i) {
+        upload_pose_gradient(multi, push_pos_z, {});
+        multi.step(*b2, 0.0f, 0.0f, nullptr, 0.0f, 5e-3f, 0.0f);
+    }
+    const auto multi_st = multi.shared_trans();
+    EXPECT_LE(o_a[2] + multi_st[2], 1e-6f);
+    EXPECT_LE(o_b[2] + multi_st[2], -0.003f + 1e-5f);
+
+    // 2) Already-inverted +2 mm back-to-back rig: constructor repairs immediately to -2 mm,
+    //    and baked checkpoint restore with bad +3 mm shared_trans unbakes first, then projects to -2 mm.
+    const float o_inv[3]{0.0f, 0.0f, +0.002f};
+    const auto [i1, i2] = make_pair(0.0f, R_opp, o_inv, "inv_0001", 920);
+    CameraPoseOffsets repaired({{i1, {i1}}, {i2, {i2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    const auto rep_st = repaired.shared_trans();
+    EXPECT_LE(o_inv[2] + rep_st[2], 1e-6f);
+    EXPECT_NEAR(rep_st[2], -0.002f, 1e-6f);
+
+    // 3) Canted 120-deg non-opposing rig (R[8] = -0.5 > -cos(15 deg)) must NOT be falsely clamped!
+    const float r120[3]{0.0f, 2.0943951f, 0.0f}; // 120 deg about Y -> R[8] = -0.5
+    float R_canted[9];
+    cp::exp_so3(r120, R_canted);
+    const float o_canted[3]{0.0f, 0.0f, -0.001f};
+    const auto [c1, c2] = make_pair(0.0f, R_canted, o_canted, "cant_0001", 930);
+    CameraPoseOffsets canted({{c1, {c1}}, {c2, {c2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    // Push +Z in owner frame: dL/d(o_eff)[2] = -owner_grad[2,3] = -(R_canted * g_w2c)[2,3],
+    // so positive (R_canted * g_w2c)[2,3] gives negative grad_oe[2] -> Adam increases shared_trans[2].
+    Pose push_canted{};
+    push_canted[3] = R_canted[6] * 5.0f;
+    push_canted[7] = R_canted[7] * 5.0f;
+    push_canted[11] = R_canted[8] * 5.0f;
+    for (int i = 0; i < 10; ++i) {
+        upload_pose_gradient(canted, push_canted, {});
+        canted.step(*c2, 0.0f, 0.0f, nullptr, 0.0f, 5e-3f, 0.0f);
+    }
+    EXPECT_GT(o_canted[2] + canted.shared_trans()[2], 0.005f);
+
+    // 4) 3-lens rig (_lens1, _lens2, _lens3) couples all three lenses into ONE pose group.
+    const float o_3[3]{0.05f, 0.0f, 0.0f};
+    const auto [m1, m2] = make_pair(0.0f, I9, o_a, "lidar_0001", 940, CameraModelType::PINHOLE);
+    auto p1_m = start_pose();
+    float c1_m[3];
+    for (int j = 0; j < 3; ++j)
+        c1_m[j] = -(p1_m[j] * p1_m[3] + p1_m[4 + j] * p1_m[7] + p1_m[8 + j] * p1_m[11]);
+    Pose p3_m{};
+    float c3_m[3];
+    cp::compose_rigid_draw(p1_m.data(), c1_m, I9, I9, o_3, static_cast<const float*>(nullptr), false, p3_m.data(), c3_m);
+    const auto base3 = make_camera(p3_m);
+    const auto m3 = std::make_shared<Camera>(base3.R(), base3.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                             CameraModelType::PINHOLE, "lidar_0001_lens3.jpg", "lidar_0001_lens3.jpg",
+                                             std::filesystem::path{}, kWidth, kHeight, 942, 1);
+    CameraPoseOffsets three_lens({{m1, {m1}}, {m2, {m2}}, {m3, {m3}}}, true, {}, {}, RigExtrinsicsMode::Locked);
+    ASSERT_TRUE(three_lens.is_rig_coupled());
+    ASSERT_EQ(three_lens.groups().size(), 1u);
+    ASSERT_EQ(three_lens.row_members()[0].size(), 3u);
+    EXPECT_EQ(three_lens.row_members()[0][0].lens_slot, 0u);
+    EXPECT_EQ(three_lens.row_members()[0][1].lens_slot, 2u);
+    EXPECT_EQ(three_lens.row_members()[0][2].lens_slot, 2u);
+
+    // 5) Missing _lens2 in a second 3-lens exposure must NOT alias _lens3 into _lens2's validation
+    //    or learnable slot: _lens3 stays locked (slot 2) in BOTH exposures while _lens2 is slot 3.
+    const auto [n1, n2] = make_pair(0.0f, I9, o_a, "ml_0001", 950, CameraModelType::PINHOLE);
+    const auto [n1b, _unused_n2b] = make_pair(0.3f, I9, o_a, "ml_0002", 953, CameraModelType::PINHOLE);
+    auto make_l3 = [&](const std::shared_ptr<Camera>& owner, const std::string& name, const int uid) {
+        const auto pw = owner->world_view_transform().cpu().to_vector();
+        float co[3];
+        for (int j = 0; j < 3; ++j)
+            co[j] = -(pw[j] * pw[3] + pw[4 + j] * pw[7] + pw[8 + j] * pw[11]);
+        Pose p3{};
+        float c3[3];
+        cp::compose_rigid_draw(pw.data(), co, I9, I9, o_3, static_cast<const float*>(nullptr), false, p3.data(), c3);
+        const auto b3 = make_camera(p3);
+        return std::make_shared<Camera>(b3.R(), b3.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                        CameraModelType::PINHOLE, name, name, std::filesystem::path{},
+                                        kWidth, kHeight, uid, 1);
+    };
+    const auto n3 = make_l3(n1, "ml_0001_lens3.jpg", 952);
+    const auto n3b = make_l3(n1b, "ml_0002_lens3.jpg", 955);
+    CameraPoseOffsets missing_mid({{n1, {n1}}, {n2, {n2}}, {n3, {n3}}, {n1b, {n1b}}, {n3b, {n3b}}},
+                                  true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(missing_mid.is_rig_coupled());
+    ASSERT_EQ(missing_mid.groups().size(), 2u);
+    ASSERT_EQ(missing_mid.row_members()[0].size(), 3u);
+    ASSERT_EQ(missing_mid.row_members()[1].size(), 2u);
+    EXPECT_EQ(missing_mid.row_members()[0][1].lens_slot, 3u); // lens2 learnable
+    EXPECT_EQ(missing_mid.row_members()[0][2].lens_slot, 2u); // lens3 locked
+    EXPECT_EQ(missing_mid.row_members()[1][1].lens_slot, 2u); // lens3 stays locked even when lens2 is absent!
+
+    // 5b) Physical lens identity MUST propagate into held-out evaluation and single-row private refit:
+    //     training had {1, 2, 3} (learnable = 2), held-out has only {1, 3} -> lens 3 stays LOCKED (slot 2)
+    //     and never receives lens 2's learned shared_trans/shared_rho.
+    CameraPoseOffsets heldout_13({{n1b, {n1b}}, {n3b, {n3b}}}, true, {0.0f, 0.004f, 0.0f}, {0.0f, 0.0f, -0.02f},
+                                 RigExtrinsicsMode::RigidSharedOnly, missing_mid.rig_layout_constraint());
+    ASSERT_TRUE(heldout_13.is_rig_coupled());
+    ASSERT_EQ(heldout_13.row_members().size(), 1u);
+    ASSERT_EQ(heldout_13.row_members()[0].size(), 2u);
+    EXPECT_EQ(heldout_13.row_members()[0][1].lens_slot, 2u);
+
+    // 5c) Group opposing-rig qualification MUST propagate to single-row refit without independent flipping:
+    //     two opposing rows at +4 mm and +6 mm have upper median +6 mm > +5 mm -> opposing bound disabled;
+    //     propagating group layout to the +4 mm row alone preserves has_opposing_z_bound() == false and
+    //     leaves shared_trans.z == 0 untouched.
+    const float o_p4[3]{0.0f, 0.0f, 0.004f};
+    const float o_p6[3]{0.0f, 0.0f, 0.006f};
+    const auto [op4_a, op4_b] = make_pair(0.0f, R_opp, o_p4, "opp46_0001", 956, CameraModelType::FISHEYE);
+    const auto [op6_a, op6_b] = make_pair(1.0f, R_opp, o_p6, "opp46_0002", 958, CameraModelType::FISHEYE);
+    CameraPoseOffsets opp_group({{op4_a, {op4_a}}, {op4_b, {op4_b}}, {op6_a, {op6_a}}, {op6_b, {op6_b}}},
+                                true, {}, {0.0f, 0.0f, 0.0f}, RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(opp_group.is_rig_coupled());
+    EXPECT_FALSE(opp_group.has_opposing_z_bound());
+    CameraPoseOffsets opp_single({{op4_a, {op4_a}}, {op4_b, {op4_b}}}, true, {}, opp_group.shared_trans(),
+                                 RigExtrinsicsMode::RigidSharedOnly, opp_group.rig_layout_constraint());
+    EXPECT_FALSE(opp_single.has_opposing_z_bound());
+    EXPECT_NEAR(opp_single.shared_trans()[2], 0.0f, 1e-6f);
+
+    // 6) Non-opposing parallel stereo rig enforces shared_trans norm limit AND max baked baseline reload:
+    //    nominal 0.50 m + full 0.05 m (float32 0.550000012 m) reloads and unbakes cleanly, while a fresh
+    //    0.54 m rig is capped to <= 0.01 m headroom so it can never bake beyond reload tolerance.
+    const float o_stereo50[3]{0.50f, 0.0f, 0.0f};
+    const auto [s1, s2] = make_pair(0.0f, I9, o_stereo50, "stereo50_0001", 960, CameraModelType::PINHOLE);
+    CameraPoseOffsets stereo50({{s1, {s1}}, {s2, {s2}}}, true, {}, {0.20f, 0.0f, 0.0f},
+                               RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(stereo50.is_rig_coupled());
+    const auto st50 = stereo50.shared_trans();
+    EXPECT_NEAR(std::hypot(st50[0], st50[1], st50[2]), 0.05f, 1e-4f);
+    stereo50.commit();
+    const auto ckpt50 = stereo50.export_shared_checkpoint_state(/*poses_committed=*/true);
+    CameraPoseOffsets stereo50_reload({{s1, {s1}}, {s2, {s2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(stereo50_reload.is_rig_coupled());
+    EXPECT_TRUE(stereo50_reload.restore_shared_checkpoint_state(ckpt50, /*scene_poses_from_checkpoint=*/true));
+    EXPECT_NEAR(stereo50_reload.shared_trans()[0], 0.05f, 1e-4f);
+
+    const float o_stereo54[3]{0.54f, 0.0f, 0.0f};
+    const auto [s3, s4] = make_pair(0.0f, I9, o_stereo54, "stereo54_0001", 962, CameraModelType::PINHOLE);
+    CameraPoseOffsets stereo54({{s3, {s3}}, {s4, {s4}}}, true, {}, {0.05f, 0.0f, 0.0f},
+                               RigExtrinsicsMode::RigidSharedOnly);
+    ASSERT_TRUE(stereo54.is_rig_coupled());
+    const auto st54 = stereo54.shared_trans();
+    EXPECT_NEAR(std::hypot(st54[0], st54[1], st54[2]), 0.0f, 1e-6f);
+
+    // 7) Zero-headroom rigs in the baked-only band (0.551m / 0.556m) MUST clamp strictly to {0,0,0}
+    //    (never becoming unbounded), and an opposing (0.549, 0, 0.004) rig must not enable an
+    //    unachievable opposing bound.
+    for (const float bx : {0.551f, 0.556f}) {
+        const float o_hi[3]{bx, 0.0f, 0.0f};
+        const auto [h1, h2] = make_pair(0.0f, I9, o_hi, "hi_rig_0001", 964, CameraModelType::PINHOLE);
+        CameraPoseOffsets hi_rig({{h1, {h1}}, {h2, {h2}}}, true, {}, {0.05f, 0.0f, 0.0f},
+                                 RigExtrinsicsMode::RigidSharedOnly);
+        ASSERT_TRUE(hi_rig.is_rig_coupled());
+        const auto st_hi = hi_rig.shared_trans();
+        EXPECT_NEAR(std::hypot(st_hi[0], st_hi[1], st_hi[2]), 0.0f, 1e-6f);
+    }
+    const float o_opp_hi[3]{0.549f, 0.0f, 0.004f};
+    const auto [oh1, oh2] = make_pair(0.0f, R_opp, o_opp_hi, "opphi_0001", 968, CameraModelType::FISHEYE);
+    CameraPoseOffsets opp_hi({{oh1, {oh1}}, {oh2, {oh2}}}, true, {}, {0.0f, 0.0f, 0.0f},
+                             RigExtrinsicsMode::RigidSharedOnly);
+    EXPECT_FALSE(opp_hi.has_opposing_z_bound());
+    EXPECT_NEAR(opp_hi.shared_trans()[2], 0.0f, 1e-6f);
+
+    // 7b) Inherited force_opposing_z_bound = true must NEVER override zero baseline headroom.
+    RigLayoutConstraint force_opp{};
+    force_opp.force_opposing_z_bound = true;
+    CameraPoseOffsets opp_hi_forced({{oh1, {oh1}}, {oh2, {oh2}}}, true, {}, {0.0f, 0.0f, 0.0f},
+                                    RigExtrinsicsMode::RigidSharedOnly, force_opp);
+    EXPECT_FALSE(opp_hi_forced.has_opposing_z_bound());
+
+    // 8) Baked Elastic checkpoint restore (nominal 0.500 m + legal +15 mm shared + legal +6 mm sec = 0.521 m):
+    //    unbaking leaves 0.506 m nominal+sec, which MUST preserve the full +15 mm shared correction
+    //    (recomposed baseline 0.521 m, never erased to 0.506 m), while a frozen 0.556 m Elastic rig
+    //    disables BOTH shared_trans and sec_trans so it can never exceed the 0.557 m reload ceiling.
+    {
+        const float o_e50[3]{0.500f, 0.0f, 0.0f};
+        const auto [e1, e2] = make_pair(0.0f, I9, o_e50, "el50_0001", 970, CameraModelType::PINHOLE);
+        CameraPoseOffsets el50({{e1, {e1}}, {e2, {e2}}}, true, {}, {0.015f, 0.0f, 0.0f},
+                               RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(el50.is_rig_coupled());
+        auto st = el50.download();
+        ASSERT_EQ(st.sec_trans.size(), 3u);
+        st.sec_trans = {0.006f, 0.0f, 0.0f};
+        el50.commit(st);
+        const auto ckpt_el = el50.export_shared_checkpoint_state(/*poses_committed=*/true);
+
+        CameraPoseOffsets el50_reload({{e1, {e1}}, {e2, {e2}}}, true, {}, {}, RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(el50_reload.is_rig_coupled());
+        ASSERT_TRUE(el50_reload.restore_shared_checkpoint_state(ckpt_el, /*scene_poses_from_checkpoint=*/true));
+        EXPECT_NEAR(el50_reload.shared_trans()[0], 0.015f, 1e-4f);
+        el50_reload.commit();
+        const auto c1 = e1->cam_position().cpu().to_vector();
+        const auto c2 = e2->cam_position().cpu().to_vector();
+        const float baked_b = std::hypot(c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]);
+        EXPECT_NEAR(baked_b, 0.521f, 5e-4f);
+    }
+    {
+        const float o_e556[3]{0.556f, 0.0f, 0.0f};
+        const auto [f1, f2] = make_pair(0.0f, I9, o_e556, "el556_0001", 972, CameraModelType::PINHOLE);
+        CameraPoseOffsets el556({{f1, {f1}}, {f2, {f2}}}, true, {}, {}, RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(el556.is_rig_coupled());
+        // Inject a nonzero camera-position gradient on the secondary lens and take an Elastic step:
+        // frozen 0.556 m rig MUST keep sec_trans == 0 and baseline == 0.556 m.
+        const std::vector<float> g_pos = {-100.0f, 0.0f, 0.0f};
+        ASSERT_EQ(cudaMemcpy(el556.grad_cam_position(), g_pos.data(), 3 * sizeof(float), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        el556.step(*f2, /*lr_rotation=*/0.0f, /*lr_translation=*/0.0f, /*stream=*/nullptr,
+                   /*lr_shared_rot=*/0.0f, /*lr_shared_trans=*/1e-3f, /*lr_sec_trans=*/1e-3f);
+        const auto st_f = el556.download();
+        ASSERT_EQ(st_f.sec_trans.size(), 3u);
+        EXPECT_NEAR(std::hypot(st_f.sec_trans[0], st_f.sec_trans[1], st_f.sec_trans[2]), 0.0f, 1e-6f);
+        EXPECT_NEAR(std::hypot(st_f.shared_trans[0], st_f.shared_trans[1], st_f.shared_trans[2]), 0.0f, 1e-6f);
+        // P2 #1: Host commit(HostState) must also enforce max_sec_trans_ == 0 on frozen 0.556 m rig.
+        auto supplied = st_f;
+        supplied.steps[0] = 1.0f;
+        supplied.sec_trans = {0.002f, 0.0f, 0.0f};
+        el556.commit(supplied);
+        const auto c1 = f1->cam_position().cpu().to_vector();
+        const auto c2 = f2->cam_position().cpu().to_vector();
+        EXPECT_NEAR(std::hypot(c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]), 0.556f, 2e-4f);
+    }
+
+    // 9) World-offset FP32 RigidSharedOnly restore (owner X=4096 m, nominal 0.500 m, +15 mm shared):
+    //    FP32 rounding produces 0.500137 m unbaked nominal, yet saved ref_o_2=0.500 m MUST preserve
+    //    the full +15 mm shared correction without freezing or erasing it.
+    {
+        const float o_r50[3]{0.500f, 0.0f, 0.0f};
+        const auto [r1, r2] = make_pair(4096.0f, I9, o_r50, "far4096_0001", 974, CameraModelType::PINHOLE);
+        CameraPoseOffsets far_rig({{r1, {r1}}, {r2, {r2}}}, true, {}, {0.015f, 0.0f, 0.0f},
+                                  RigExtrinsicsMode::RigidSharedOnly);
+        ASSERT_TRUE(far_rig.is_rig_coupled());
+        far_rig.commit();
+        const auto ckpt_far = far_rig.export_shared_checkpoint_state(/*poses_committed=*/true);
+        CameraPoseOffsets far_reload({{r1, {r1}}, {r2, {r2}}}, true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
+        ASSERT_TRUE(far_reload.is_rig_coupled());
+        ASSERT_TRUE(far_reload.restore_shared_checkpoint_state(ckpt_far, /*scene_poses_from_checkpoint=*/true));
+        EXPECT_NEAR(far_reload.shared_trans()[0], 0.015f, 2e-4f);
+    }
+
+    // 10) Multi-row Elastic checkpoint with opposite-sign legal secondary offsets (-6 mm vs +6 mm = 12 mm spread)
+    //     MUST preserve rig coupling across BOTH exposures and restore cleanly.
+    {
+        const float o_m50[3]{0.500f, 0.0f, 0.0f};
+        const auto [a1, a2] = make_pair(0.0f, I9, o_m50, "mel_0001", 976, CameraModelType::PINHOLE);
+        const auto [b1, b2] = make_pair(2.0f, I9, o_m50, "mel_0002", 978, CameraModelType::PINHOLE);
+        CameraPoseOffsets mel({{a1, {a1}}, {a2, {a2}}, {b1, {b1}}, {b2, {b2}}}, true, {}, {0.015f, 0.0f, 0.0f},
+                              RigExtrinsicsMode::Elastic);
+        ASSERT_EQ(mel.coupled_rig_count(), 2u);
+        auto st = mel.download();
+        ASSERT_EQ(st.sec_trans.size(), 6u);
+        st.sec_trans = {-0.006f, 0.0f, 0.0f, +0.006f, 0.0f, 0.0f};
+        mel.commit(st);
+        const auto ckpt_mel = mel.export_shared_checkpoint_state(/*poses_committed=*/true);
+        CameraPoseOffsets mel_reload({{a1, {a1}}, {a2, {a2}}, {b1, {b1}}, {b2, {b2}}}, true, {}, {},
+                                     RigExtrinsicsMode::Elastic);
+        EXPECT_EQ(mel_reload.coupled_rig_count(), 2u);
+        EXPECT_TRUE(mel_reload.restore_shared_checkpoint_state(ckpt_mel, /*scene_poses_from_checkpoint=*/true));
+        EXPECT_NEAR(mel_reload.shared_trans()[0], 0.015f, 2e-4f);
+    }
+
+    // 11) Elastic reload physical constraint preservation:
+    //     11a) 180-deg opposing Elastic rig (nominal (0.10,0,0), shared_z=-6mm, sec_z=+6mm -> baked z=0)
+    //          MUST retain has_opposing_z_bound()==true after restore and clamp subsequent +1 mm sec_z to 0.
+    //     11b) Fresh 0.505 m frozen Elastic rig MUST stay frozen (0, 0) after export + baked restore.
+    {
+        const float o_op[3]{0.10f, 0.0f, 0.0f};
+        const auto [p1, p2] = make_pair(0.0f, R_opp, o_op, "elopp_0001", 980, CameraModelType::FISHEYE);
+        CameraPoseOffsets elopp({{p1, {p1}}, {p2, {p2}}}, true, {}, {0.0f, 0.0f, -0.006f},
+                                RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(elopp.has_opposing_z_bound());
+        auto st = elopp.download();
+        st.sec_trans = {0.0f, 0.0f, +0.006f};
+        elopp.commit(st);
+        const auto ckpt_op = elopp.export_shared_checkpoint_state(/*poses_committed=*/true);
+        CameraPoseOffsets elopp_reload({{p1, {p1}}, {p2, {p2}}}, true, {}, {}, RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(elopp_reload.restore_shared_checkpoint_state(ckpt_op, /*scene_poses_from_checkpoint=*/true));
+        EXPECT_TRUE(elopp_reload.has_opposing_z_bound());
+        auto st_try = elopp_reload.download();
+        st_try.steps[0] = 1.0f;
+        st_try.sec_trans = {0.0f, 0.0f, +0.001f};
+        elopp_reload.commit(st_try);
+        const auto c1 = p1->cam_position().cpu().to_vector();
+        const auto c2 = p2->cam_position().cpu().to_vector();
+        // Owner looks along +Z (start_pose), check owner-frame Z of c2 - c1 <= 0.
+        const auto w1 = p1->world_view_transform().cpu().to_vector();
+        const float rel_z = w1[8] * (c2[0] - c1[0]) + w1[9] * (c2[1] - c1[1]) + w1[10] * (c2[2] - c1[2]);
+        EXPECT_LE(rel_z, 1e-4f);
+    }
+    {
+        const float o_505[3]{0.505f, 0.0f, 0.0f};
+        const auto [q1, q2] = make_pair(0.0f, I9, o_505, "el505_0001", 982, CameraModelType::PINHOLE);
+        CameraPoseOffsets el505({{q1, {q1}}, {q2, {q2}}}, true, {}, {}, RigExtrinsicsMode::Elastic);
+        el505.commit();
+        const auto ckpt_505 = el505.export_shared_checkpoint_state(/*poses_committed=*/true);
+        CameraPoseOffsets el505_reload({{q1, {q1}}, {q2, {q2}}}, true, {}, {}, RigExtrinsicsMode::Elastic);
+        ASSERT_TRUE(el505_reload.restore_shared_checkpoint_state(ckpt_505, /*scene_poses_from_checkpoint=*/true));
+        const std::vector<float> g_pos = {-100.0f, 0.0f, 0.0f};
+        ASSERT_EQ(cudaMemcpy(el505_reload.grad_cam_position(), g_pos.data(), 3 * sizeof(float), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        el505_reload.step(*q2, 0.0f, 0.0f, nullptr, 0.0f, 1e-3f, 1e-3f);
+        const auto st_505 = el505_reload.download();
+        EXPECT_NEAR(std::hypot(st_505.shared_trans[0], st_505.shared_trans[1], st_505.shared_trans[2]), 0.0f, 1e-6f);
+        EXPECT_NEAR(std::hypot(st_505.sec_trans[0], st_505.sec_trans[1], st_505.sec_trans[2]), 0.0f, 1e-6f);
+    }
+}

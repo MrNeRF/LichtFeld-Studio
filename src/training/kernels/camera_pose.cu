@@ -25,19 +25,19 @@ namespace lfs::training::kernels {
             camera_pose::compose(start, off, owner_pose, owner_center);
             for (int i = 0; i < draw_count; ++i) {
                 const int d = first_draw + i;
-                const bool elastic_draw = (draw_lens_slot[d] == 1u);
+                const uint8_t slot = draw_lens_slot[d];
+                const bool uses_shared = (slot == 1u || slot == 3u);
+                const bool uses_sec = (slot == 1u);
                 float d_off[3] = {draw_offset[3 * d + 0], draw_offset[3 * d + 1], draw_offset[3 * d + 2]};
-                if (elastic_draw) {
-                    if (shared_trans != nullptr) {
-                        d_off[0] += shared_trans[0];
-                        d_off[1] += shared_trans[1];
-                        d_off[2] += shared_trans[2];
-                    }
-                    if (sec_row != nullptr) {
-                        d_off[0] += sec_row[0];
-                        d_off[1] += sec_row[1];
-                        d_off[2] += sec_row[2];
-                    }
+                if (uses_shared && shared_trans != nullptr) {
+                    d_off[0] += shared_trans[0];
+                    d_off[1] += shared_trans[1];
+                    d_off[2] += shared_trans[2];
+                }
+                if (uses_sec && sec_row != nullptr) {
+                    d_off[0] += sec_row[0];
+                    d_off[1] += sec_row[1];
+                    d_off[2] += sec_row[2];
                 }
                 camera_pose::compose_rigid_draw(
                     owner_pose, owner_center,
@@ -45,7 +45,7 @@ namespace lfs::training::kernels {
                     lens_to_owner + 9 * d,
                     d_off,
                     shared_rho,
-                    elastic_draw,
+                    uses_shared,
                     w2c + 16 * i,
                     cam_position + 3 * i);
             }
@@ -82,6 +82,8 @@ namespace lfs::training::kernels {
             float* sec_trans_m,
             float* sec_trans_v,
             float* sec_trans_step,
+            float* z_bound_tree,
+            const int z_bound_tree_pow2,
             const float* grad_w2c,
             const float* grad_cam_position,
             float* w2c,
@@ -126,28 +128,30 @@ namespace lfs::training::kernels {
                 return;
             }
 
-            // Only slot 1 learns calibration and per-frame translation. Fixed secondaries (slot 2)
-            // use the measured transform, including its lever arm in the pose pullback.
+            // Distinct GPU lens slot policies:
+            //   0: owner lens
+            //   1: elastic secondary (shared calibration + bounded per-frame sec_trans)
+            //   2: locked secondary (fixed measured transform, exact lever-arm pullback)
+            //   3: rigid-shared-only secondary (global shared calibration, never reads sec_trans)
             const uint8_t slot = draw_lens_slot[step.draw];
-            const bool elastic = (slot == 1u);
-            const bool use_rho = (elastic && shared_rho != nullptr);
+            const bool uses_shared = (slot == 1u || slot == 3u);
+            const bool uses_sec = (slot == 1u);
+            const bool use_rho = (uses_shared && shared_rho != nullptr);
             const float* F_draw = draw_to_owner + 9 * step.draw;
             const float* R_lens = lens_to_owner + 9 * step.draw;
             const float* o_draw = draw_offset + 3 * step.draw;
             float* sec_row = (sec_trans != nullptr) ? (sec_trans + row * 3) : nullptr;
 
             float o_eff[3] = {o_draw[0], o_draw[1], o_draw[2]};
-            if (elastic) {
-                if (shared_trans != nullptr) {
-                    o_eff[0] += shared_trans[0];
-                    o_eff[1] += shared_trans[1];
-                    o_eff[2] += shared_trans[2];
-                }
-                if (sec_row != nullptr) {
-                    o_eff[0] += sec_row[0];
-                    o_eff[1] += sec_row[1];
-                    o_eff[2] += sec_row[2];
-                }
+            if (uses_shared && shared_trans != nullptr) {
+                o_eff[0] += shared_trans[0];
+                o_eff[1] += shared_trans[1];
+                o_eff[2] += shared_trans[2];
+            }
+            if (uses_sec && sec_row != nullptr) {
+                o_eff[0] += sec_row[0];
+                o_eff[1] += sec_row[1];
+                o_eff[2] += sec_row[2];
             }
 
             float cur_owner[16], cur_center[3];
@@ -207,7 +211,7 @@ namespace lfs::training::kernels {
             // => dL/d(o_eff)[r] = -owner_gradient[r,3] + (W_owner * g_c)[r].
             float grad_oe[3] = {0.0f, 0.0f, 0.0f};
             bool grad_oe_finite = false;
-            if (elastic) {
+            if (uses_shared) {
                 for (int r = 0; r < 3; ++r) {
                     grad_oe[r] = -owner_gradient[r * 4 + 3] +
                                  cur_owner[r * 4 + 0] * grad_cam_position[0] +
@@ -263,7 +267,7 @@ namespace lfs::training::kernels {
                 shared_step[0] = ts;
             }
 
-            if (elastic && grad_oe_finite && step.lr_shared_trans > 0.0f && shared_trans != nullptr &&
+            if (uses_shared && grad_oe_finite && step.lr_shared_trans > 0.0f && shared_trans != nullptr &&
                 shared_trans_m != nullptr && shared_trans_v != nullptr && shared_trans_step != nullptr) {
                 const float tst = shared_trans_step[0] + 1.0f;
                 const float b1 = 1.0f - powf(step.beta1, tst);
@@ -273,19 +277,21 @@ namespace lfs::training::kernels {
                     adam_update_scalar(shared_trans[k], shared_trans_m[k], shared_trans_v[k], grad_oe[k],
                                        step.lr_shared_trans, step.beta1, step.beta2, b1, b2, step.eps);
                 }
-                const float t2 = shared_trans[0] * shared_trans[0] + shared_trans[1] * shared_trans[1] +
-                                 shared_trans[2] * shared_trans[2];
-                const float t_lim = step.max_shared_trans;
-                if (t_lim > 0.0f && t2 > t_lim * t_lim) {
-                    const float sc = t_lim * rsqrtf(t2);
-                    shared_trans[0] *= sc;
-                    shared_trans[1] *= sc;
-                    shared_trans[2] *= sc;
+                // Jointly project onto {||s|| <= max_shared_trans, s.z <= U_g} where U_g is the
+                // exact group-wide upper bound min_i(-o_{i,z} - e_{i,z}) across all constrained rows.
+                const float z_upper =
+                    step.has_opposing_z_bound
+                        ? ((z_bound_tree != nullptr && z_bound_tree_pow2 > 0) ? z_bound_tree[1] : step.shared_z_upper)
+                        : 1e30f;
+                camera_pose::project_ball_z(shared_trans, step.max_shared_trans, z_upper);
+                if (z_upper < 1e29f && shared_trans[2] >= z_upper - 1e-7f && shared_trans_m[2] < 0.0f) {
+                    // Adam subtracts lr * m / denom, so m < 0 pushes +Z against the active wall.
+                    shared_trans_m[2] = 0.0f;
                 }
                 shared_trans_step[0] = tst;
             }
 
-            if (elastic && grad_oe_finite && step.lr_sec_trans > 0.0f && sec_row != nullptr &&
+            if (uses_sec && grad_oe_finite && step.lr_sec_trans > 0.0f && sec_row != nullptr &&
                 sec_trans_m != nullptr && sec_trans_v != nullptr && sec_trans_step != nullptr) {
                 const float ts2 = sec_trans_step[row] + 1.0f;
                 const float b1 = 1.0f - powf(step.beta1, ts2);
@@ -297,13 +303,21 @@ namespace lfs::training::kernels {
                     adam_update_scalar(sec_row[k], sec_trans_m[i], sec_trans_v[i], grad_oe[k],
                                        step.lr_sec_trans, step.beta1, step.beta2, b1, b2, step.eps);
                 }
-                const float s2 = sec_row[0] * sec_row[0] + sec_row[1] * sec_row[1] + sec_row[2] * sec_row[2];
-                const float s_lim = step.max_sec_trans;
-                if (s_lim > 0.0f && s2 > s_lim * s_lim) {
-                    const float sc = s_lim * rsqrtf(s2);
-                    sec_row[0] *= sc;
-                    sec_row[1] *= sc;
-                    sec_row[2] *= sc;
+                const float row_z_upper =
+                    step.has_opposing_z_bound
+                        ? (-o_draw[2] - (shared_trans != nullptr ? shared_trans[2] : 0.0f))
+                        : 1e30f;
+                camera_pose::project_ball_z(sec_row, step.max_sec_trans, row_z_upper);
+                if (row_z_upper < 1e29f && sec_row[2] >= row_z_upper - 1e-7f && sec_trans_m[row * 3 + 2] < 0.0f) {
+                    sec_trans_m[row * 3 + 2] = 0.0f;
+                }
+                if (step.has_opposing_z_bound && z_bound_tree != nullptr && z_bound_tree_pow2 > 0 &&
+                    row < z_bound_tree_pow2) {
+                    int idx = z_bound_tree_pow2 + row;
+                    z_bound_tree[idx] = -o_draw[2] - sec_row[2];
+                    for (idx >>= 1; idx >= 1; idx >>= 1) {
+                        z_bound_tree[idx] = fminf(z_bound_tree[idx * 2], z_bound_tree[idx * 2 + 1]);
+                    }
                 }
                 sec_trans_step[row] = ts2;
             }
@@ -352,7 +366,9 @@ namespace lfs::training::kernels {
         float* sec_trans,
         float* sec_trans_m,
         float* sec_trans_v,
-        float* sec_trans_step) {
+        float* sec_trans_step,
+        float* z_bound_tree,
+        const int z_bound_tree_pow2) {
         stream = resolve_stream(stream);
         camera_pose_adam_step_kernel<<<1, 1, 0, stream>>>(
             w2c0, offsets, adam_m, adam_v, steps, draw_to_owner,
@@ -360,6 +376,7 @@ namespace lfs::training::kernels {
             shared_rho, shared_m, shared_v, shared_step,
             shared_trans, shared_trans_m, shared_trans_v, shared_trans_step,
             sec_trans, sec_trans_m, sec_trans_v, sec_trans_step,
+            z_bound_tree, z_bound_tree_pow2,
             grad_w2c, grad_cam_position, w2c, cam_position, step);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.camera_pose.adam_step");
     }

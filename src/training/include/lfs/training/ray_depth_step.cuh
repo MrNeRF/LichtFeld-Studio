@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lfs/training/camera_clearance.cuh"
+#include "lfs/training/support_envelope.cuh"
 #include <cmath>
 
 #ifdef __CUDACC__
@@ -167,19 +168,30 @@ namespace lfs::training::ray_depth {
     }
 
     // An outward move stops where the splat would leave the first half of the rasterizer's
-    // depth range (far_limit, world units) seen from this camera; inward moves always apply.
-    LFS_RAY_DEPTH_FN bool outward_move_allowed(const float* mean, const float* anchor, const float* camera,
-                                               const float dt, const float far_limit) {
+    // depth range (far_limit, world units) seen from this camera, or where it would plunge
+    // below an active ground support envelope into subterranean space; inward moves always apply.
+    LFS_RAY_DEPTH_FN bool outward_move_allowed(
+        const float* mean, const float* anchor, const float* camera,
+        const float dt, const float far_limit,
+        const mrnf_strategy::SupportEnvelopeParams* env = nullptr) {
         if (!(dt > 0.0f))
             return true;
         const float e = ::expm1f(dt);
+        const float nx = mean[0] + e * (mean[0] - anchor[0]);
+        const float ny = mean[1] + e * (mean[1] - anchor[1]);
+        const float nz = mean[2] + e * (mean[2] - anchor[2]);
         const float half = 0.5f * far_limit;
-        float d2 = 0.0f;
-        for (int k = 0; k < 3; ++k) {
-            const float moved = mean[k] + e * (mean[k] - anchor[k]) - camera[k];
-            d2 += moved * moved;
+        const float dx = nx - camera[0];
+        const float dy = ny - camera[1];
+        const float dz = nz - camera[2];
+        if (!(dx * dx + dy * dy + dz * dz <= half * half))
+            return false;
+        if (env != nullptr && env->grid != nullptr && env->nx > 0 && env->ny > 0 && env->inv_cell > 0.0f) {
+            const float new_xyz[3] = {nx, ny, nz};
+            if (mrnf_strategy::support_envelope_blocks_descent(*env, mean, new_xyz, anchor))
+                return false;
         }
-        return d2 <= half * half;
+        return true;
     }
 
     // An inward move is blocked when it would move the splat deeper into any individual camera's
@@ -199,13 +211,25 @@ namespace lfs::training::ray_depth {
 
     // Steps 8 and 9, after the ordinary step: the move about the current anchor, then this
     // view enters the running anchor. observed: the proposal touched the row's statistics.
+    // Under symmetric_far_limit, splats already beyond 0.5 * far_limit skip both outward and
+    // inward ray-depth steps so distant background ridges never suffer one-sided inward contraction.
     LFS_RAY_DEPTH_FN void commit(float* row, float* mean, float* log_scale, const float* camera,
                                  const float dt, const bool observed, const float far_limit,
-                                 const mrnf_strategy::CameraClearanceParams* clearance = nullptr) {
+                                 const mrnf_strategy::CameraClearanceParams* clearance = nullptr,
+                                 const mrnf_strategy::SupportEnvelopeParams* env = nullptr,
+                                 const bool symmetric_far_limit = false) {
         if (!observed)
             return;
-        if (dt != 0.0f &&
-            outward_move_allowed(mean, row, camera, dt, far_limit) &&
+        bool beyond_far_horizon = false;
+        if (symmetric_far_limit && far_limit > 0.0f) {
+            const float half = 0.5f * far_limit;
+            const float ox = mean[0] - camera[0];
+            const float oy = mean[1] - camera[1];
+            const float oz = mean[2] - camera[2];
+            beyond_far_horizon = (ox * ox + oy * oy + oz * oz > half * half);
+        }
+        if (dt != 0.0f && !beyond_far_horizon &&
+            outward_move_allowed(mean, row, camera, dt, far_limit, env) &&
             inward_move_allowed(mean, row, dt, clearance))
             move(mean, log_scale, row, dt);
         for (int k = 0; k < 3; ++k)

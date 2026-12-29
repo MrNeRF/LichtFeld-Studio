@@ -8,6 +8,7 @@
 #include "support_envelope.cuh"
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace lfs::training::mrnf_strategy {
@@ -88,7 +89,8 @@ namespace lfs::training::mrnf_strategy {
         float median_scale,
         size_t N,
         uint64_t seed,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const SupportEnvelopeParams* support_envelope = nullptr);
 
     /**
      * Time-dependent opacity and scale decay.
@@ -118,6 +120,99 @@ namespace lfs::training::mrnf_strategy {
      *        opacity 0 to this at opacity 1 with (1 - op)^2. Negative or equal to opacity_decay: one rate for all.
      *        Rows under opaque_preserving or planar_surfel_mask relief keep their own taper.
      */
+    // Parameters for identifying actively occluded giant volumetric backing clouds while
+    // strictly protecting distant/sub-pixel visible geometry, positive multi-view surfaces,
+    // absent-window splats, and thin planar walls/terrain.
+    struct OccludedCloudFilterParams {
+        const float* blend_peak = nullptr; // [N] true flushed peak blend weight
+        const float* renders = nullptr;    // [N] historical render sightings since birth
+        const float* window_vis = nullptr; // [N_vis] current-window visibility accumulator
+        size_t window_vis_size = 0;        // bounds guard (decay runs before _densification_info resize)
+        float cam_centroid_x = 0.0f;       // training camera hull centroid
+        float cam_centroid_y = 0.0f;
+        float cam_centroid_z = 0.0f;
+        float cam_max_radius = 0.0f;       // conservative upper bound on max_c ||c - centroid||
+        float min_focal_px = 0.0f;         // min_c min_sensor sigma_min(J_pixel) at active res (<= 0 disables)
+        float rs_omega_shear = 0.0f;       // max rolling-shutter rotational scanline compression factor
+        float rs_dt_shear = 0.0f;          // max rolling-shutter translational scanline compression (m)
+        float min_sigma_px = 0.75f;        // lower bound on minor-axis screen sigma (px); reach_lb(0.75) = 0.582 >> 0.40
+    };
+
+#ifdef __CUDACC__
+    __device__ __forceinline__ bool is_oversized_occluded_cloud(
+        const size_t idx,
+        const OccludedCloudFilterParams& cloud,
+        const float* __restrict__ means,
+        const float* __restrict__ log_scales,
+        const float* __restrict__ raw_opacities,
+        const float covered_log_size_floor,
+        const bool coherent_positive_support) {
+        if (coherent_positive_support ||
+            means == nullptr || log_scales == nullptr || raw_opacities == nullptr ||
+            cloud.blend_peak == nullptr || cloud.renders == nullptr ||
+            cloud.window_vis == nullptr || idx >= cloud.window_vis_size ||
+            !(cloud.window_vis[idx] > 0.0f) ||
+            !(cloud.min_focal_px > 0.0f) || !isfinite(cloud.min_focal_px) ||
+            !isfinite(cloud.cam_max_radius) || cloud.cam_max_radius < 0.0f ||
+            !isfinite(cloud.rs_omega_shear) || cloud.rs_omega_shear < 0.0f ||
+            !isfinite(cloud.rs_dt_shear) || cloud.rs_dt_shear < 0.0f ||
+            !isfinite(covered_log_size_floor)) {
+            return false;
+        }
+        if (!(cloud.renders[idx] >= 30.0f)) {
+            return false;
+        }
+        const float op_row = 1.0f / (1.0f + expf(-raw_opacities[idx]));
+        // Require op_row >= 0.05 so low opacity never mimics occlusion via denominator clamping.
+        if (!(op_row >= 0.05f)) {
+            return false;
+        }
+        const float true_reach = fminf(fmaxf(cloud.blend_peak[idx] / op_row, 0.0f), 1.0f);
+        if (!(true_reach < 0.40f)) {
+            return false;
+        }
+        const float ls0 = log_scales[idx * 3u + 0u];
+        const float ls1 = log_scales[idx * 3u + 1u];
+        const float ls2 = log_scales[idx * 3u + 2u];
+        if (!isfinite(ls0) || !isfinite(ls1) || !isfinite(ls2)) {
+            return false;
+        }
+        const float ls_max = fmaxf(ls0, fmaxf(ls1, ls2));
+        const float ls_min = fminf(ls0, fminf(ls1, ls2));
+        // covered_log_size_floor = log(6 * med_smax):
+        // + log(2.5) = 15 * med_smax, - log(2.0) = 3 * med_smax.
+        const float log_aspect = ls_min - ls_max;
+        const bool volumetric =
+            (log_aspect > -1.7147984f) ||
+            (log_aspect > -2.5257286f && ls_min >= covered_log_size_floor - 0.6931472f);
+        if (!volumetric || !(ls_max >= covered_log_size_floor + 0.9162907f)) {
+            return false;
+        }
+        // Triangle-inequality + exact lens-Jacobian + rolling-shutter lower bound on minor-axis
+        // screen sigma across EVERY camera and EVERY valid sensor ray in the dataset:
+        //   sigma_min_px >= (min_focal_px * s_min) / (D_max * (1 + rs_omega_shear) + rs_dt_shear).
+        // At sigma_min_px >= 0.75 px, even worst-case mip dilation (0.1 I) and pixel-center offset
+        // guarantee reach_lb >= (0.5625 / 0.6625) * exp(-0.25 / 0.6625) = 0.5822 >> 0.40.
+        const float mx = means[idx * 3u + 0u];
+        const float my = means[idx * 3u + 1u];
+        const float mz = means[idx * 3u + 2u];
+        if (!isfinite(mx) || !isfinite(my) || !isfinite(mz)) {
+            return false;
+        }
+        const float dx = mx - cloud.cam_centroid_x;
+        const float dy = my - cloud.cam_centroid_y;
+        const float dz = mz - cloud.cam_centroid_z;
+        const float d_max = sqrtf(dx * dx + dy * dy + dz * dz) + cloud.cam_max_radius;
+        const float d_eff = d_max * (1.0f + cloud.rs_omega_shear) + cloud.rs_dt_shear;
+        if (!(d_eff > 1e-6f) || !isfinite(d_eff)) {
+            return false;
+        }
+        const float s_min = expf(fminf(ls_min, 20.0f));
+        const float sigma_min_px_lb = cloud.min_focal_px * s_min / d_eff;
+        return sigma_min_px_lb >= cloud.min_sigma_px;
+    }
+#endif
+
     void launch_mrnf_decay(
         float* raw_opacities,
         float* log_scales,
@@ -139,7 +234,10 @@ namespace lfs::training::mrnf_strategy {
         const float* means = nullptr,
         const CameraClearanceParams* camera_clearance = nullptr,
         const float* signed_evidence = nullptr,
-        const float* rotations = nullptr);
+        const float* rotations = nullptr,
+        const SupportEnvelopeParams* support_envelope = nullptr,
+        float covered_log_size_floor = std::numeric_limits<float>::infinity(),
+        const OccludedCloudFilterParams* cloud_filter = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -310,6 +408,7 @@ namespace lfs::training::mrnf_strategy {
         const float* raw_opacities = nullptr;   // [N]
         const float* ray_depth_state = nullptr; // [N, 6]
         const float* signed_evidence = nullptr; // [N, kStateStride] SERV-inspired signed multiview evidence
+        OccludedCloudFilterParams cloud_filter{};
         float giant_log_size_floor = 0.0f;      // log(6 * median_scale)
         float ray_min_depth = 0.0f;             // 0.5 * floor_margin for DDA crossing
         float ray_min_plunge_tan = 0.20f;       // plunge guard sparing shallow horizons

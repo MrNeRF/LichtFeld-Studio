@@ -6547,13 +6547,16 @@ namespace lfs::training {
                         return std::unexpected(std::string(held_out.error().user_message()));
                     held_out_pose_groups_ = std::move(*held_out);
                 }
-                const bool couple_rigs = params.optimization.use_lidar_priors || has_native_lens(train_dataset_->get_cameras());
+                // Always enable geometry-validated rig coupling for all multi-lens cameras
+                // (Osmo, Insta360, Antigravity, LiDAR scanners, stereo — native or undistorted).
+                // Non-rig single-camera datasets yield zero coupled rigs and run independently.
+                constexpr bool couple_rigs = true;
                 const bool lidar_locked =
                     params.optimization.use_lidar_priors ||
                     core::param::canonical_training_profile_name(params.optimization.training_profile) ==
                         core::param::kTrainingProfileLidar;
                 const auto rig_extrinsics_mode =
-                    (couple_rigs && !lidar_locked) ? RigExtrinsicsMode::RigidSharedOnly : RigExtrinsicsMode::Auto;
+                    lidar_locked ? RigExtrinsicsMode::Locked : RigExtrinsicsMode::RigidSharedOnly;
                 auto refinement = CameraPoseRefinement::create(std::move(*train),
                                                                static_cast<int>(params.optimization.iterations),
                                                                couple_rigs,
@@ -14431,7 +14434,8 @@ namespace lfs::training {
                                         vote_model.means(), vote_model.opacity_raw(), *cam, output.image,
                                         corrected_image, stable_gt, sfm_seal_depth_buffer_, vote_valid_mask,
                                         output.alpha, output.depth, votes.vis, votes.sky, votes.fg,
-                                        sfm_fg_bwd_mask_, corrected_sky, fast_ctx ? &*fast_ctx : nullptr)) {
+                                        sfm_fg_bwd_mask_, corrected_sky, fast_ctx ? &*fast_ctx : nullptr,
+                                        vote_model.scaling_raw(), vote_model.rotation_raw())) {
                                     ++votes.views;
                                 }
                             }
@@ -17573,7 +17577,7 @@ namespace lfs::training {
             if (has_learned_shared_rig && !held_out_pose_groups_.empty()) {
                 CameraPoseOffsets shared_rig_offsets(
                     held_out_pose_groups_, /*couple_rigs=*/true, learned_rho, learned_trans,
-                    RigExtrinsicsMode::RigidSharedOnly);
+                    RigExtrinsicsMode::RigidSharedOnly, pose_refinement_->rig_layout_constraint());
                 if (shared_rig_offsets.is_rig_coupled()) {
                     CameraPoseOffsets::HostState shared_only_state;
                     shared_only_state.offsets.assign(shared_rig_offsets.groups().size() * 6, 0.0f);
@@ -17649,6 +17653,9 @@ namespace lfs::training {
                                             : nullptr,
                               .couple_rigs = pose_refinement_->is_rig_coupled() || has_native_lens(val_dataset_->get_cameras()),
                               .rig_extrinsics_mode = pose_refinement_->rig_extrinsics_mode(),
+                              .rig_layout = pose_refinement_->is_rig_coupled()
+                                                ? pose_refinement_->rig_layout_constraint()
+                                                : RigLayoutConstraint{},
                               .shared_rho = pose_refinement_->shared_rho(),
                               .shared_trans = pose_refinement_->shared_trans(),
                               .input_lut = val_dataset_->get_input_lut(),

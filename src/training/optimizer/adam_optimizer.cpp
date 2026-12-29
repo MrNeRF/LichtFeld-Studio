@@ -375,13 +375,30 @@ namespace lfs::training {
 
     void AdamOptimizer::set_ray_depth_view(const float* camera_position, const float far_limit) noexcept {
         ray_depth_camera_ = camera_position;
-        ray_depth_far_limit_ = far_limit;
+        ray_depth_far_limit_ = (ray_depth_scene_far_limit_ > 0.0f)
+                                   ? std::min(far_limit, ray_depth_scene_far_limit_)
+                                   : far_limit;
     }
 
     void AdamOptimizer::set_ray_depth_guard(const bool symmetric_observability,
-                                            const mrnf_strategy::CameraClearanceParams& clearance) noexcept {
+                                            const mrnf_strategy::CameraClearanceParams& clearance,
+                                            const mrnf_strategy::SupportEnvelopeParams& support_envelope,
+                                            lfs::core::Tensor support_envelope_grid,
+                                            const float scene_far_limit) noexcept {
         ray_depth_symmetric_ = symmetric_observability;
         ray_depth_clearance_ = clearance;
+        ray_depth_scene_far_limit_ = (std::isfinite(scene_far_limit) && scene_far_limit > 0.0f)
+                                         ? scene_far_limit
+                                         : 0.0f;
+        if (support_envelope.grid != nullptr && support_envelope_grid.is_valid() &&
+            support_envelope_grid.device() == lfs::core::Device::CUDA) {
+            ray_depth_support_grid_ = std::move(support_envelope_grid);
+            ray_depth_support_envelope_ = support_envelope;
+            ray_depth_support_envelope_.grid = ray_depth_support_grid_.ptr<float>();
+        } else {
+            ray_depth_support_grid_ = {};
+            ray_depth_support_envelope_ = {};
+        }
     }
 
     void AdamOptimizer::set_signed_evidence(lfs::core::Tensor state) {
@@ -430,11 +447,25 @@ namespace lfs::training {
     void AdamOptimizer::rebind_transient_serv_state_noexcept(
         lfs::core::Tensor ray_depth, const float ray_depth_lr,
         const bool symmetric_observability, const mrnf_strategy::CameraClearanceParams& clearance,
-        lfs::core::Tensor signed_evidence) noexcept {
+        lfs::core::Tensor signed_evidence,
+        const mrnf_strategy::SupportEnvelopeParams& support_envelope,
+        lfs::core::Tensor support_envelope_grid,
+        const float scene_far_limit) noexcept {
         ray_depth_state_ = std::move(ray_depth);
         ray_depth_lr_ = (ray_depth_state_.is_valid() && ray_depth_lr > 0.0f) ? ray_depth_lr : 0.0f;
         ray_depth_symmetric_ = symmetric_observability;
         ray_depth_clearance_ = clearance;
+        if (support_envelope.grid != nullptr && support_envelope_grid.is_valid() &&
+            support_envelope_grid.device() == lfs::core::Device::CUDA) {
+            ray_depth_support_grid_ = std::move(support_envelope_grid);
+            ray_depth_support_envelope_ = support_envelope;
+            ray_depth_support_envelope_.grid = ray_depth_support_grid_.ptr<float>();
+        } else {
+            ray_depth_support_grid_ = {};
+            ray_depth_support_envelope_ = {};
+        }
+        ray_depth_scene_far_limit_ =
+            (std::isfinite(scene_far_limit) && scene_far_limit > 0.0f) ? scene_far_limit : 0.0f;
         signed_evidence_state_ = std::move(signed_evidence);
     }
 
@@ -583,13 +614,18 @@ namespace lfs::training {
             e.lr = param_lr;
             e.bias_correction1_rcp = static_cast<float>(bias_correction1_rcp);
             e.bias_correction2_sqrt_rcp = static_cast<float>(bias_correction2_sqrt_rcp);
-            if (type == ParamType::Means && per_splat_mean_step_) {
-                auto& scaling = splat_data_.scaling_raw();
-                if (scaling.is_valid() && scaling.numel() > 0) {
-                    lfs::core::waitForCUDAStream(batch_stream, scaling.stream());
-                    batch_mean_step_scale_raw = scaling.ptr<float>();
-                    batch_mean_step_scale_n = static_cast<int>(scaling.numel());
-                    e.apply_mean_step = 1;
+            if (type == ParamType::Means) {
+                if (ray_depth_support_envelope_.grid != nullptr && ray_depth_support_grid_.is_valid()) {
+                    e.apply_support_envelope = 1;
+                }
+                if (per_splat_mean_step_) {
+                    auto& scaling = splat_data_.scaling_raw();
+                    if (scaling.is_valid() && scaling.numel() > 0) {
+                        lfs::core::waitForCUDAStream(batch_stream, scaling.stream());
+                        batch_mean_step_scale_raw = scaling.ptr<float>();
+                        batch_mean_step_scale_n = static_cast<int>(scaling.numel());
+                        e.apply_mean_step = 1;
+                    }
                 }
             }
             if (type == ParamType::Scaling) {
@@ -639,6 +675,9 @@ namespace lfs::training {
             if (crop_damping_mask_.is_valid()) {
                 crop_damping_mask_.sync_to_stream(batch_stream);
             }
+            if (ray_depth_support_grid_.is_valid()) {
+                ray_depth_support_grid_.sync_to_stream(batch_stream);
+            }
             fast_lfs::optimizer::RayDepthStepArgs ray_depth;
             bool ray_depth_proposed = false;
             struct RayDepthProposalGuard {
@@ -685,22 +724,62 @@ namespace lfs::training {
                 }
                 ray_depth.symmetric_observability = ray_depth_symmetric_;
                 ray_depth.camera_clearance = ray_depth_clearance_;
+                ray_depth.support_envelope = ray_depth_support_envelope_;
                 fast_lfs::optimizer::ray_depth_propose(ray_depth, batch_stream);
                 ray_depth_proposed = true;
             }
             if (n_entries > 0) {
-                fast_lfs::optimizer::adam_step_joint_contiguous_batched(
-                    entries, n_entries,
-                    frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
-                    crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
-                    static_cast<float>(config_.beta1),
-                    static_cast<float>(config_.beta2),
-                    static_cast<float>(config_.eps),
-                    batch_stream,
-                    batch_mean_step_scale_raw, batch_mean_step_scale_n,
-                    mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
-                    screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
-                    /*zero_grad=*/true);
+                const auto env_for_batch =
+                    ray_depth_support_grid_.is_valid() ? ray_depth_support_envelope_
+                                                       : mrnf_strategy::SupportEnvelopeParams{};
+                // When Means reads scaling_raw() for per-splat mean stepping in the same step
+                // that Scaling writes scaling_raw(), order Means ahead of Scaling on batch_stream
+                // to eliminate intra-grid read/write races on scaling_raw().
+                const bool split_means_before_scaling =
+                    (n_entries > 1 && entry_types[0] == ParamType::Means &&
+                     entries[0].apply_mean_step != 0 && batch_mean_step_scale_raw != nullptr);
+                if (split_means_before_scaling) {
+                    fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                        entries, 1,
+                        frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
+                        crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
+                        static_cast<float>(config_.beta1),
+                        static_cast<float>(config_.beta2),
+                        static_cast<float>(config_.eps),
+                        batch_stream,
+                        batch_mean_step_scale_raw, batch_mean_step_scale_n,
+                        mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
+                        screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
+                        /*zero_grad=*/true,
+                        env_for_batch);
+                    fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                        entries + 1, n_entries - 1,
+                        frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
+                        crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
+                        static_cast<float>(config_.beta1),
+                        static_cast<float>(config_.beta2),
+                        static_cast<float>(config_.eps),
+                        batch_stream,
+                        nullptr, 0,
+                        mean_step_median_extent_, nullptr, 0,
+                        screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
+                        /*zero_grad=*/true,
+                        mrnf_strategy::SupportEnvelopeParams{});
+                } else {
+                    fast_lfs::optimizer::adam_step_joint_contiguous_batched(
+                        entries, n_entries,
+                        frozen_mask_ptr(), frozen_mask_size(), frozen_lr_scale_,
+                        crop_damping_mask_ptr(), crop_damping_mask_size(), cropbox_lr_scale_,
+                        static_cast<float>(config_.beta1),
+                        static_cast<float>(config_.beta2),
+                        static_cast<float>(config_.eps),
+                        batch_stream,
+                        batch_mean_step_scale_raw, batch_mean_step_scale_n,
+                        mean_step_median_extent_, mean_step_far_mask_, mean_step_far_mask_n_,
+                        screen_share_max_, screen_share_n_, screen_share_limit_, screen_share_penalty_,
+                        /*zero_grad=*/true,
+                        env_for_batch);
+                }
                 for (int i = 0; i < n_entries; ++i) {
                     zeroed_grad_mask_ |= static_cast<std::uint8_t>(1u << param_index(entry_types[i]));
                 }
@@ -1838,6 +1917,11 @@ namespace lfs::training {
         fused.mean_step_median_extent = mean_step_median_extent_;
         fused.mean_step_far_mask = mean_step_far_mask_;
         fused.mean_step_far_mask_n = mean_step_far_mask_n_;
+        if (fused.means.enabled && ray_depth_support_grid_.is_valid() &&
+            ray_depth_support_envelope_.grid != nullptr) {
+            ray_depth_support_grid_.sync_to_stream(execution_stream);
+            fused.support_envelope = ray_depth_support_envelope_;
+        }
         if (fused.means.enabled && !ray_depth_skip_ && ray_depth_bound()) {
             ray_depth_state_.sync_to_stream(execution_stream);
             fused.ray_depth_state = ray_depth_state_.ptr<float>();
@@ -3007,6 +3091,14 @@ namespace lfs::training {
         ray_depth_lr_ = loaded.ray_depth_lr_;
         ray_depth_symmetric_ = loaded.ray_depth_symmetric_;
         ray_depth_clearance_ = loaded.ray_depth_clearance_;
+        ray_depth_support_grid_ = std::move(loaded.ray_depth_support_grid_);
+        ray_depth_support_envelope_ = loaded.ray_depth_support_envelope_;
+        if (ray_depth_support_grid_.is_valid() && ray_depth_support_grid_.device() == lfs::core::Device::CUDA) {
+            ray_depth_support_envelope_.grid = ray_depth_support_grid_.ptr<float>();
+        } else {
+            ray_depth_support_envelope_ = {};
+        }
+        ray_depth_scene_far_limit_ = loaded.ray_depth_scene_far_limit_;
         signed_evidence_state_ = std::move(loaded.signed_evidence_state_);
         if (!loaded.signed_evidence_observer_buckets_.empty()) {
             signed_evidence_observer_buckets_ = std::move(loaded.signed_evidence_observer_buckets_);

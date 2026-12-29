@@ -73,6 +73,7 @@ class CropDampingStrategyTest_MrnfRejectedRowsAreNotRefineCandidatesAtZeroScale_
 class CropDampingStrategyTest_RoiGrowthShareSplitsPicksAndSpillsLeftovers_Test;
 class CropDampingStrategyTest_RoiGrowthSplitCountsOnlySelectableWeights_Test;
 class MRNFStrategyTest_CompactSplatsCorrectAndPeakBelowThreeX_Test;
+class MRNFStrategyTest_DecayProtectsThinDistantSurfacesAndStandaloneNoiseClampsDescent_Test;
 class MRNFStrategyTest_CompactSplatsFusedPathLeavesGradsEmpty_Test;
 class MRNFStrategyTest_ApplyDecaySkipsFrozenRows_Test;
 class MRNFStrategyTest_DensificationInfoShapeIsFourRows_Test;
@@ -234,6 +235,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_CompactSplatsCorrectAndPeakBelowThreeX_Test;
         friend class ::MRNFStrategyTest_CompactSplatsFusedPathLeavesGradsEmpty_Test;
         friend class ::MRNFStrategyTest_ApplyDecaySkipsFrozenRows_Test;
+        friend class ::MRNFStrategyTest_DecayProtectsThinDistantSurfacesAndStandaloneNoiseClampsDescent_Test;
         friend class ::MRNFStrategyTest_DensificationInfoShapeIsFourRows_Test;
         friend class ::MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
         friend class ::MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
@@ -475,6 +477,9 @@ namespace lfs::training {
         lfs::core::Tensor _signed_evidence;
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
+        float _min_cam_focal = 0.0f;
+        float _rs_omega_shear = 0.0f;
+        float _rs_dt_shear = 0.0f;
         float _projection_limit = 1.0f;
         std::optional<bool> _restored_detail_growth;
         bool _camera_hull_valid = false;

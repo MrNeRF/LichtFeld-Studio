@@ -76,6 +76,7 @@ class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMorton
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -1657,6 +1658,8 @@ TEST(MRNFStrategyTest, DeserializeResizesTransientBuffersToLoadedModel) {
     opt_params.sh_degree_interval = 10'000;
     opt_params.max_cap = 32;
     strategy.initialize(opt_params);
+    strategy.ensure_densification_info_shape();
+    splat_data._densification_info.slice(0, 2, 4).fill_(5.0f);
 
     std::stringstream ss;
     splat_data.serialize(ss);
@@ -1671,8 +1674,10 @@ TEST(MRNFStrategyTest, DeserializeResizesTransientBuffersToLoadedModel) {
 
     EXPECT_EQ(restored._refine_weight_max.numel(), 12u);
     EXPECT_EQ(restored.visibility_accumulator().numel(), 12u);
+    EXPECT_EQ(restored.visibility_accumulator().count_nonzero(), 0u);
     ASSERT_TRUE(restored.get_model()._densification_info.is_valid());
     EXPECT_EQ(restored.get_model()._densification_info.shape()[1], 12u);
+    EXPECT_EQ(restored.get_model()._densification_info.slice(0, 2, 4).count_nonzero(), 0u);
     EXPECT_FALSE(restored._edge_precompute_valid);
 }
 
@@ -1794,6 +1799,201 @@ TEST(MRNFStrategyTest, ApplyDecaySkipsFrozenRows) {
     for (size_t i = 1; i < splat_data.size(); ++i) {
         EXPECT_NEAR(o[i], expected_raw(o0[i], opt_params.opacity_decay, 0.5f), 1e-5f) << i;
         EXPECT_NEAR(s[i * 3], expected_log_s(s0[i * 3], opt_params.scale_decay, 0.5f), 1e-5f) << i;
+    }
+}
+
+TEST(MRNFStrategyTest, DecayProtectsThinDistantSurfacesAndStandaloneNoiseClampsDescent) {
+    using namespace lfs::core;
+    // Row 0: thin multi-level terrain surface below local h_cut (-3.01 < -3.00), rendered_count=0,
+    //        strong positive multiview support (pos_obs=8, signed_ratio=+1.0), 30x med, smin/smax=0.01, op=0.99
+    //        -> MUST retain 0.99 opacity (zero burial erosion, zero oversized-cloud decay).
+    // Row 1: out-of-view oversized volumetric blob (window_vis=0, rendered_count=0, op=0.99)
+    //        -> MUST remain untouched at 0.99 AND keep NEED growth in absent windows.
+    // Row 2: actively contributing occluded oversized volumetric marshmallow (20x med, smin/smax=0.5,
+    //        close to camera so sigma_min_px_lb = 500 * 0.5 / 5 = 50 px >> 1.5 px, window_vis=5.0,
+    //        renders=40, true blend_peak=0.10 -> reach=0.10, even with covered_factor=1.0 from opp_err > views)
+    //        -> takes plain 1x base opacity decay (0.97, NOT 4x!) + 14% scale tightening + zero NEED.
+    // Row 3: unobstructed distant mip-attenuated sphere (D=500m, f=500, s=0.2m = 20x med=0.01 -> scaled
+    //        here to D=2500m, s=1.0m=20x med=0.05 -> identical sigma_min_px_lb=0.20 px, blend_peak=0.282857,
+    //        renders=40, window_vis=1.0, 2 positive observers)
+    //        -> MUST remain completely untouched (zero decay, zero scale shrink, full cubic NEED).
+    // Row 4: close volumetric blob (sigma_min_px_lb=50 px, blend_peak=0.20) with strong 8-observer positive
+    //        consensus -> MUST remain protected (zero cloud decay, zero scale shrink, full NEED).
+    const float med = 0.05f;
+    const float covered_floor = std::log(6.0f * med);
+    const float op99 = std::log(0.99f / 0.01f);
+    auto raw_op = Tensor::from_vector({op99, op99, op99, op99, op99}, {5}, Device::CUDA);
+    auto log_sc = Tensor::from_vector(
+        {std::log(30.f * med), std::log(30.f * med), std::log(0.30f * med),
+         std::log(20.f * med), std::log(15.f * med), std::log(10.f * med),
+         std::log(20.f * med), std::log(15.f * med), std::log(10.f * med),
+         std::log(20.f * med), std::log(20.f * med), std::log(20.f * med),
+         std::log(20.f * med), std::log(15.f * med), std::log(10.f * med)},
+        {5, 3}, Device::CUDA);
+    auto rc = Tensor::from_vector({0.0f, 0.0f, 5.0f, 5.0f, 5.0f}, {5}, Device::CUDA);
+    auto cf = Tensor::from_vector({0.05f, 0.05f, 1.0f, 0.0f, 0.0f}, {5}, Device::CUDA);
+    auto bpeak = Tensor::from_vector({0.05f, 0.05f, 0.10f, 0.282857f, 0.20f}, {5}, Device::CUDA);
+    auto rends = Tensor::from_vector({40.0f, 40.0f, 40.0f, 40.0f, 40.0f}, {5}, Device::CUDA);
+    auto wvis = Tensor::from_vector({0.0f, 0.0f, 5.0f, 1.0f, 5.0f}, {5}, Device::CUDA);
+    auto env_grid = Tensor::full({16}, -3.0f, Device::CUDA); // h_cut = -3 -> Y_max = +3.0m (up = -Y)
+    mrnf_strategy::SupportEnvelopeParams env{};
+    env.grid = env_grid.ptr<float>();
+    env.nx = 4;
+    env.ny = 4;
+    env.n_y = -1.0f;
+    env.e1_x = 1.0f;
+    env.e2_z = 1.0f;
+    env.u0 = -2.0f;
+    env.v0 = -2.0f;
+    env.inv_cell = 1.0f;
+    env.floor_h = -3.0f;
+    env.floor_margin = 5.0f;
+    auto decay_means = Tensor::from_vector(
+        {0.0f, 3.01f, 0.0f,
+         0.0f, -5.0f, 0.0f,
+         0.0f, -5.0f, 0.0f,
+         0.0f, -2500.0f, 0.0f,
+         0.0f, -5.0f, 0.0f},
+        {5, 3}, Device::CUDA);
+    // Row 0 & Row 4: strong 8-observer positive consensus. Row 3: 2 equal positive EMA observers (n_eff=1.9965).
+    std::vector<float> se_h(5 * signed_evidence::kStateStride, 0.0f);
+    for (const size_t r : {size_t{0}, size_t{4}}) {
+        se_h[r * signed_evidence::kStateStride + 0] = 4.0f;
+        se_h[r * signed_evidence::kStateStride + 1] = 4.0f;
+        se_h[r * signed_evidence::kStateStride + 2] = 2.0f;
+        se_h[r * signed_evidence::kStateStride + 4] = std::bit_cast<float>(0x3f800000u | 0xffu);
+    }
+    signed_evidence::observe_opacity_gradient(&se_h[3 * signed_evidence::kStateStride], -1.0f, 0);
+    signed_evidence::observe_opacity_gradient(&se_h[3 * signed_evidence::kStateStride], -1.0f, 1);
+    auto se_t = Tensor::from_vector(se_h, {5, static_cast<size_t>(signed_evidence::kStateStride)}, Device::CUDA);
+
+    mrnf_strategy::OccludedCloudFilterParams cloud{};
+    cloud.blend_peak = bpeak.ptr<float>();
+    cloud.renders = rends.ptr<float>();
+    cloud.window_vis = wvis.ptr<float>();
+    cloud.window_vis_size = 5;
+    cloud.cam_centroid_x = 0.0f;
+    cloud.cam_centroid_y = 0.0f;
+    cloud.cam_centroid_z = 0.0f;
+    cloud.cam_max_radius = 0.0f;
+    cloud.min_focal_px = 500.0f;
+
+    mrnf_strategy::launch_mrnf_decay(
+        raw_op.ptr<float>(), log_sc.ptr<float>(), nullptr, 0,
+        /*opacity_decay=*/0.02f, /*scale_decay=*/0.02f, /*train_t=*/0.0f, /*N=*/5, nullptr,
+        rc.ptr<float>(), cf.ptr<float>(),
+        /*opaque_preserving=*/true, /*scale_decay_rendered_only=*/false, 0.0f,
+        nullptr, 0, -1.0f, decay_means.ptr<float>(), nullptr, se_t.ptr<float>(), nullptr, &env, covered_floor,
+        &cloud);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto op_after = raw_op.cpu().to_vector();
+    const auto sc_after = log_sc.cpu().to_vector();
+    const auto sig = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    // Row 0 (unseen positively supported surface below local h_cut): completely untouched!
+    EXPECT_NEAR(op_after[0], op99, 1e-6f);
+    // Row 1 (out-of-view volumetric blob): untouched at 0.99!
+    EXPECT_NEAR(op_after[1], op99, 1e-6f);
+    // Row 2 (actively occluded close volumetric marshmallow): plain 1x base opacity decay (0.97) + 14% scale shrink!
+    EXPECT_NEAR(sig(op_after[2]), 0.97f, 1e-3f);
+    EXPECT_NEAR(std::exp(sc_after[6]), 20.f * med * 0.86f, 1e-3f);
+    // Row 3 (unobstructed distant mip-attenuated sphere): completely untouched!
+    EXPECT_NEAR(op_after[3], op99, 1e-6f);
+    EXPECT_NEAR(std::exp(sc_after[9]), 20.f * med, 1e-5f);
+    // Row 4 (strongly positive-supported volumetric splat): completely untouched!
+    EXPECT_NEAR(op_after[4], op99, 1e-6f);
+    EXPECT_NEAR(std::exp(sc_after[12]), 20.f * med, 1e-5f);
+
+    // Growth NEED folding must zero ONLY actively occluded non-positive close marshmallows while
+    // preserving absent-window splats (Row 1), distant mip-attenuated geometry (Row 3), and positive surfaces (Row 0, 4).
+    auto need_err = Tensor::from_vector({2.0f, 2.0f, 2.0f, 2.0f, 2.0f}, {5}, Device::CUDA);
+    mrnf_strategy::SubsurfaceBurialGrowthArgs burial{};
+    burial.env = env;
+    burial.means = decay_means.ptr<float>();
+    burial.log_scales = log_sc.ptr<float>();
+    burial.raw_opacities = raw_op.ptr<float>();
+    burial.signed_evidence = se_t.ptr<float>();
+    burial.cloud_filter = cloud;
+    burial.giant_log_size_floor = covered_floor;
+    mrnf_strategy::launch_fold_need(need_err.ptr<float>(), 1.0f, 10.0f, 3.0f, 5, nullptr, &burial);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto need_after = need_err.cpu().to_vector();
+    EXPECT_NEAR(need_after[0], 8.0f, 1e-4f) << "positively supported multi-level thin surface must keep growth";
+    EXPECT_NEAR(need_after[1], 8.0f, 1e-4f) << "absent-window splat (window_vis=0) must NOT lose historical NEED";
+    EXPECT_EQ(need_after[2], 0.0f) << "actively occluded oversized volumetric marshmallow must not breed";
+    EXPECT_NEAR(need_after[3], 8.0f, 1e-4f) << "unobstructed distant mip-attenuated sphere must keep full NEED";
+    EXPECT_NEAR(need_after[4], 8.0f, 1e-4f) << "positively supported splat must keep full NEED";
+
+    // Distorted fisheye magnification regression (k1 = -0.14 at theta = 1.50 -> dr/dtheta = 0.055):
+    // refresh_camera_hull() MUST account for exact lens Jacobian min singular value (<= 55 px at f=1000)
+    // so an unobstructed distant 0.8 m sphere at 500 m (actual radial sigma = 0.088 px, reach = 0.263)
+    // is NEVER misclassified as an occluded cloud.
+    {
+        auto dist_splats = create_mrnf_test_splat_data(4);
+        MRNF dist_strat(dist_splats);
+        auto dist_params = vanilla_mrnf_params();
+        dist_params.iterations = 1000;
+        dist_params.max_cap = 32;
+        std::vector<std::shared_ptr<Camera>> dcams;
+        const auto k1_t = Tensor::from_vector(std::vector<float>{-0.14f, 0.f, 0.f, 0.f}, {4}, Device::CPU);
+        for (int k = 0; k < 2; ++k) {
+            auto R = Tensor::from_vector(
+                std::vector<float>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+            auto T = Tensor::from_vector(std::vector<float>{-static_cast<float>(k), 0.f, 0.f}, {3}, Device::CUDA);
+            dcams.push_back(std::make_shared<Camera>(
+                R, T, 1000.f, 1000.f, 1500.f, 1500.f, k1_t, Tensor(),
+                CameraModelType::FISHEYE, "fish_" + std::to_string(k) + ".png", "",
+                std::filesystem::path{}, 3000, 3000, k, 1));
+        }
+        auto dataset = std::make_shared<CameraDataset>(dcams, lfs::training::DatasetConfig{});
+        dist_strat._views = dataset;
+        dist_strat.initialize(dist_params);
+        dist_strat.refresh_camera_hull();
+        // At f=1000, k1=-0.14, theta=1.50 (on-sensor since r(1.50) = 1.0275 -> 1027.5 px < 1500 px),
+        // min Jacobian singular value is <= 55 px -> scaled min focal MUST be <= 55 px.
+        EXPECT_GT(dist_strat._min_cam_focal, 0.0f);
+        EXPECT_LE(dist_strat._min_cam_focal, 56.0f);
+        // Verify the 500 m sphere (s=0.8 m, med=0.04 m, op=0.99, reach=0.263) stays 100% untouched!
+        auto d_op = Tensor::from_vector({op99}, {1}, Device::CUDA);
+        auto d_sc = Tensor::from_vector({std::log(0.8f), std::log(0.8f), std::log(0.8f)}, {1, 3}, Device::CUDA);
+        auto d_m = Tensor::from_vector({0.f, 0.f, 500.f}, {1, 3}, Device::CUDA);
+        auto d_bp = Tensor::from_vector({0.260658f}, {1}, Device::CUDA);
+        auto d_ren = Tensor::from_vector({40.0f}, {1}, Device::CUDA);
+        auto d_vis = Tensor::from_vector({1.0f}, {1}, Device::CUDA);
+        auto d_cf = Tensor::from_vector({0.0f}, {1}, Device::CUDA);
+        mrnf_strategy::OccludedCloudFilterParams d_cloud{};
+        d_cloud.blend_peak = d_bp.ptr<float>();
+        d_cloud.renders = d_ren.ptr<float>();
+        d_cloud.window_vis = d_vis.ptr<float>();
+        d_cloud.window_vis_size = 1;
+        d_cloud.cam_centroid_x = 0.5f;
+        d_cloud.cam_max_radius = 3.1f;
+        d_cloud.min_focal_px = dist_strat._min_cam_focal;
+        mrnf_strategy::launch_mrnf_decay(
+            d_op.ptr<float>(), d_sc.ptr<float>(), nullptr, 0,
+            0.02f, 0.02f, 0.0f, 1, nullptr, nullptr, d_cf.ptr<float>(),
+            true, false, 0.0f, nullptr, 0, -1.0f, d_m.ptr<float>(), nullptr, nullptr, nullptr,
+            nullptr, std::log(6.0f * 0.04f), &d_cloud);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_NEAR(d_op.cpu().to_vector()[0], op99, 1e-6f);
+        EXPECT_NEAR(std::exp(d_sc.cpu().to_vector()[0]), 0.8f, 1e-5f);
+    }
+
+    // Standalone noise injection must clamp downward steps against the ground support envelope.
+    constexpr size_t kN = 64;
+    std::vector<float> means_h(kN * 3, 0.0f);
+    for (size_t i = 0; i < kN; ++i)
+        means_h[i * 3 + 1] = 2.99f; // right above Y = +3.0m floor cutoff
+    auto means = Tensor::from_vector(means_h, {kN, 3}, Device::CUDA);
+    auto low_op = Tensor::full({kN}, -10.0f, Device::CUDA);
+    auto vis = Tensor::ones({kN}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_noise_injection(
+        means.ptr<float>(), low_op.ptr<float>(), vis.ptr<float>(), nullptr, 0,
+        /*lr_mean=*/1.0f, /*noise_weight=*/10.0f, /*median_scale=*/2.0f, kN, 42u, nullptr, &env);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto means_after = means.cpu().to_vector();
+    for (size_t i = 0; i < kN; ++i) {
+        EXPECT_LE(means_after[i * 3 + 1], 3.0001f) << "standalone noise plunged below support envelope at row " << i;
     }
 }
 

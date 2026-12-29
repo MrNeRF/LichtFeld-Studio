@@ -9,6 +9,7 @@
 #include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
 #include "lfs/core/warp_reduce.cuh"
+#include "lfs/training/splat_dilation.hpp"
 #include "mask_preprocess.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rolling_shutter.cuh"
 
@@ -2256,6 +2257,15 @@ namespace lfs::training::kernels {
                                              (d2 <= (0.08f * 0.08f) * s_sq);
                             dome_ref = make_float4(sr, sg, sb, s_sq);
                         }
+                    } else if (s_sq > 1e-4f && max_rgb >= 0.96f && (fl & kCellOverhead) == 0u &&
+                               sky.w > 0.f && fminf(r, fminf(g, b)) >= 0.85f &&
+                               fminf(sr, fminf(sg, sb)) >= 0.72f &&
+                               (fmaxf(sr, fmaxf(sg, sb)) - fminf(sr, fminf(sg, sb))) <= 0.15f) {
+                        // Clipped bright overcast sky near rooftops (only when the predicted sky dome
+                        // itself is bright and neutral, never rescuing white walls against blue sky):
+                        // hold neutral rather than sealing as solid FG (255).
+                        dome_sky_match = true;
+                        dome_ref = make_float4(sr, sg, sb, s_sq);
                     }
                 }
             }
@@ -2705,109 +2715,93 @@ namespace lfs::training::kernels {
         }
 
         template <int Degree, bool Rolling>
-        __global__ void __launch_bounds__(kThreads) accumulate_sfm_sky_evidence_kernel(
-            const float* __restrict__ means,
-            const float* __restrict__ raw_opacities,
-            const size_t num_splats,
-            const BackgroundShCamera camera,
-            const float* __restrict__ coeffs,
-            const SkyResidualGrid residual,
+        __device__ __forceinline__ int evaluate_sfm_sky_sample(
+            const float px_w,
+            const float py_w,
+            const float pz_w,
+            const float* __restrict__ s_w2c,
+            const float* __restrict__ s_cam_pos,
+            const float* __restrict__ shared_coeffs,
+            const BackgroundShCamera& camera,
+            const SkyResidualGrid& residual,
+            const bool has_res,
             const float* __restrict__ raw_render_chw,
-            FloatImageView corr_render_chw,
-            PhotoCHW photo_chw,
+            const FloatImageView& corr_render_chw,
+            const PhotoCHW& photo_chw,
             const float* __restrict__ seal_depth,
             const uint8_t* __restrict__ fg_bwd_mask,
             const float* __restrict__ valid_mask,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ rendered_depth,
-            const float* __restrict__ cam_center,
             const float3 up_axis,
-            uint32_t* __restrict__ vis_cnt,
-            uint32_t* __restrict__ sky_cnt,
-            uint32_t* __restrict__ fg_cnt, FloatImageView corrected_sky) {
+            const FloatImageView& corrected_sky,
+            const bool strict_fg_only,
+            float2* out_pixel = nullptr,
+            float* out_depth = nullptr) {
             constexpr int K = sky::num_coeffs(Degree);
-            __shared__ float s_w2c[12];
-            __shared__ float s_cam_pos[3];
-            __shared__ float shared_coeffs[3 * K];
-            if (threadIdx.x < 12)
-                s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
-            if (threadIdx.x < 3)
-                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
-            for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
-                shared_coeffs[t] = coeffs[t];
-            __syncthreads();
-
-            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
-                                  residual.height > 0 && residual.strength > 0.0f);
-            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (i >= num_splats)
-                return;
-            if (raw_opacities[i] <= -4.6f)
-                return;
-
-            const float mx = means[i * 3u + 0u];
-            const float my = means[i * 3u + 1u];
-            const float mz = means[i * 3u + 2u];
-            if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
-                return;
-
             float2 pixel;
             float depth;
             float3 center = make_float3(s_cam_pos[0], s_cam_pos[1], s_cam_pos[2]);
             if constexpr (Rolling) {
-                if (!rolling_project(camera, make_float3(mx, my, mz), pixel, depth, center))
-                    return;
+                if (!rolling_project(camera, make_float3(px_w, py_w, pz_w), pixel, depth, center))
+                    return 0;
             }
-            const float vx = mx - center.x;
-            const float vy = my - center.y;
-            const float vz = mz - center.z;
+            const float vx = px_w - center.x;
+            const float vy = py_w - center.y;
+            const float vz = pz_w - center.z;
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
-                return;
+                return 0;
 
             if constexpr (!Rolling) {
-                const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
-                const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
-                const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
+                const float cx_cam = s_w2c[0] * px_w + s_w2c[1] * py_w + s_w2c[2] * pz_w + s_w2c[3];
+                const float cy_cam = s_w2c[4] * px_w + s_w2c[5] * py_w + s_w2c[6] * pz_w + s_w2c[7];
+                const float cz_cam = s_w2c[8] * px_w + s_w2c[9] * py_w + s_w2c[10] * pz_w + s_w2c[11];
                 if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth))
-                    return;
+                    return 0;
             }
             if (!(depth > 0.5f))
-                return;
+                return 0;
             // Bounds in float first: a rational lens projects finite pixels far past the int range.
             if (!(pixel.x >= 2.0f && pixel.x < static_cast<float>(camera.width - 2) && pixel.y >= 2.0f &&
                   pixel.y < static_cast<float>(camera.height - 2)))
-                return;
+                return 0;
             const int px = static_cast<int>(floorf(pixel.x));
             const int py = static_cast<int>(floorf(pixel.y));
 
             const size_t img_n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
             if (valid_mask != nullptr && valid_mask[pidx] <= 0.0f)
-                return; // masked-out / ignored pixel: abstain
+                return 0; // masked-out / ignored pixel: abstain
             float pixel_ray[3];
             if (!calibrated_camera_ray(camera, px, py, pixel_ray))
-                return; // the lens has no ray at this pixel (HOLD): abstain from both outcomes
+                return 0; // the lens has no ray at this pixel (HOLD): abstain from both outcomes
+            if (out_pixel != nullptr)
+                *out_pixel = pixel;
+            if (out_depth != nullptr)
+                *out_depth = depth;
 
-            // Strictly abstain when rendered alpha or depth is missing, so occlusion
-            // culling and foreground surface verification are never bypassed.
-            if (rendered_alpha == nullptr || rendered_depth == nullptr)
-                return;
+            const float sd = (seal_depth != nullptr) ? seal_depth[pidx] : -1.0f;
+            const bool is_geom_open_sky = (seal_depth != nullptr && sd < -1.5f);
+            const bool is_sky_gap = (seal_depth != nullptr && sd > -0.5f && sd < -0.1f);
+            const bool is_ambiguous_sky = (seal_depth != nullptr && sd > -0.08f && sd < -0.02f);
+            const bool is_hold_sky = (seal_depth != nullptr && sd > -0.02f && sd < 0.02f);
 
             // Universal occlusion culling on every pixel (including OPEN_SKY): never allow a
-            // misclassified front wall to vote against real surfaces behind it. If an opaque
-            // pixel carries invalid/non-finite depth, abstain rather than bypassing occlusion.
+            // misclassified front wall to vote against real surfaces behind it.
+            // Resolve HOLD/ambiguous eligibility BEFORE returning -1 so occluded HOLD pixels
+            // abstain (0) and never enable wing voting.
             float rd = 0.0f;
             bool has_surface = false;
             const float ra = rendered_alpha[pidx];
             if (!isfinite(ra))
-                return;
+                return 0;
             if (ra > 0.50f) {
                 const float d = rendered_depth[pidx] / ra;
                 if (!isfinite(d) || d <= 0.1f)
-                    return;
+                    return 0;
                 if (depth > 1.25f * d + 0.5f)
-                    return;
+                    return (is_hold_sky || is_ambiguous_sky) ? 0 : -1;
                 rd = d;
                 has_surface = true;
             }
@@ -2826,15 +2820,13 @@ namespace lfs::training::kernels {
             const float wz = vz * inv_d;
             const float el_sin = wx * up_axis.x + wy * up_axis.y + wz * up_axis.z;
             const bool direct_clear_sky = (fg_bwd_mask == nullptr || fg_bwd_mask[pidx] == 0u);
-            const float sd = (seal_depth != nullptr) ? seal_depth[pidx] : -1.0f;
-            const bool is_open_sky = direct_clear_sky && (seal_depth != nullptr && sd < -1.5f);
-            const bool is_sky_gap = (seal_depth != nullptr && sd > -0.5f && sd < -0.1f);
-            const bool is_ambiguous_sky = (seal_depth != nullptr && sd > -0.08f && sd < -0.02f);
+            const bool is_open_sky = direct_clear_sky && is_geom_open_sky;
 
-            // Outcome A: an above-horizon eroded open ray, verified narrow sky gap, or sky-compatible
-            // neutral ray. Never allow sky-colored clouds on ambiguous/gap rays to self-validate as FG.
+            // Outcome A: geometrically open sky (even if radiometrically clipped/blocked from sky
+            // learning), verified narrow sky gap, or above-horizon ambiguous/HOLD boundary.
+            // Never allow sky-colored clouds on clipped open sky or HOLD boundaries to self-validate as FG.
             bool block_open_sky_fg = false;
-            if (el_sin > 0.04f && (is_open_sky || is_sky_gap || is_ambiguous_sky)) {
+            if (el_sin > 0.04f && (is_geom_open_sky || is_sky_gap || is_ambiguous_sky || is_hold_sky)) {
                 float basis[K];
                 sky::eval_basis<Degree, float>(wx, wy, wz, basis);
                 float sr = sky_channel<Degree>(shared_coeffs, basis, 0);
@@ -2856,8 +2848,6 @@ namespace lfs::training::kernels {
                 const float rg = raw_render_chw[img_n + pidx];
                 const float rb = raw_render_chw[2u * img_n + pidx];
                 const float e_raw = ((ir - rr) * (ir - rr) + (ig - rg) * (ig - rg) + (ib - rb) * (ib - rb)) / 3.0f;
-                // Training supplies the actual PPISP/grid result on verified open rays. Retain
-                // scalar matching only for callers without access to the photographic model.
                 const float raw_sq = rr * rr + rg * rg + rb * rb;
                 const float k_ppisp =
                     (raw_sq > 1e-4f) ? fminf(1.85f, fmaxf(0.55f, (cr * rr + cg * rg + cb * rb) / raw_sq)) : 1.0f;
@@ -2877,31 +2867,325 @@ namespace lfs::training::kernels {
                                            : (e_sky - e_raw <= kSkyBeatMargin ||
                                               (ppisp_active && e_sky_ppisp - e_corr <= kSkyBeatMargin));
                 if (is_open_sky && sky_match) {
-                    vis_cnt[i] += 1u;
-                    sky_cnt[i] += 1u;
-                    return;
+                    return 1;
                 }
-                // On verified open sky or tightly matching above-horizon neutral/gap rays, prevent
-                // sky-colored floaters from self-validating fg_cnt while letting non-sky surfaces
-                // earn fg_cnt. Never cast destructive sky_cnt votes from non-open-sky rays.
-                if (is_open_sky) {
+                const float max_i = fmaxf(ir, fmaxf(ig, ib));
+                const float min_i = fminf(ir, fminf(ig, ib));
+                if (is_geom_open_sky) {
+                    // Block FG self-validation on both direct and radiometrically-clipped open sky.
                     block_open_sky_fg =
-                        (e_sky_ppisp <= kOpenSkyPhotoMatchMse) || (e_ren_vs_sky <= kOpenSkyRenderMatchMse);
+                        (e_sky_ppisp <= kOpenSkyPhotoMatchMse) || (e_ren_vs_sky <= kOpenSkyRenderMatchMse) ||
+                        (!direct_clear_sky && max_i >= 0.96f && min_i >= 0.85f);
                 } else {
                     constexpr float kStrictNeutralSkyMse = 0.0036f; // 0.06^2 RMS
+                    const float min_sr = fminf(sr_p, fminf(sg_p, sb_p));
+                    const float max_sr = fmaxf(sr_p, fmaxf(sg_p, sb_p));
+                    const bool clipped_bright_sky =
+                        max_i >= 0.97f && min_i >= 0.88f && min_sr >= 0.72f && (max_sr - min_sr) <= 0.15f;
                     block_open_sky_fg =
-                        (e_sky_ppisp <= kStrictNeutralSkyMse) && (e_ren_vs_sky <= kStrictNeutralSkyMse);
+                        ((e_sky_ppisp <= kStrictNeutralSkyMse) && (e_ren_vs_sky <= kStrictNeutralSkyMse)) ||
+                        clipped_bright_sky;
                 }
             }
 
-            // Outcome B: verified physical surface support (splat lies on the rendered opaque surface
-            // AND the post-PPISP render photometrically matches the photo within 0.15 RMS).
-            if (!block_open_sky_fg && has_surface && fabsf(depth - rd) <= 0.25f * rd + 0.5f) {
+            // Outcome B: verified physical surface support (for wing samples on large splats,
+            // require an explicitly foreground-labeled pixel so wings only protect genuine geometry).
+            const bool fg_pixel_ok = !strict_fg_only || (seal_depth == nullptr || (sd < -0.5f && sd > -1.5f));
+            if (!block_open_sky_fg && fg_pixel_ok && has_surface && fabsf(depth - rd) <= 0.25f * rd + 0.5f) {
                 constexpr float kSurfaceMatchMse = 0.0225f; // 0.15^2 RMS
                 if (e_corr <= kSurfaceMatchMse) {
-                    vis_cnt[i] += 1u;
-                    fg_cnt[i] += 1u;
+                    return 2;
                 }
+            }
+            return 0;
+        }
+
+        template <int Degree, bool Rolling>
+        __global__ void __launch_bounds__(kThreads) accumulate_sfm_sky_evidence_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ raw_opacities,
+            const size_t num_splats,
+            const BackgroundShCamera camera,
+            const float* __restrict__ coeffs,
+            const SkyResidualGrid residual,
+            const float* __restrict__ raw_render_chw,
+            FloatImageView corr_render_chw,
+            PhotoCHW photo_chw,
+            const float* __restrict__ seal_depth,
+            const uint8_t* __restrict__ fg_bwd_mask,
+            const float* __restrict__ valid_mask,
+            const float* __restrict__ rendered_alpha,
+            const float* __restrict__ rendered_depth,
+            const float* __restrict__ cam_center,
+            const float3 up_axis,
+            uint32_t* __restrict__ vis_cnt,
+            uint32_t* __restrict__ sky_cnt,
+            uint32_t* __restrict__ fg_cnt,
+            FloatImageView corrected_sky,
+            const float* __restrict__ log_scales,
+            const float* __restrict__ rotations) {
+            constexpr int K = sky::num_coeffs(Degree);
+            __shared__ float s_w2c[12];
+            __shared__ float s_cam_pos[3];
+            __shared__ float shared_coeffs[3 * K];
+            if (threadIdx.x < 12)
+                s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            if (threadIdx.x < 3)
+                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
+            for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
+                shared_coeffs[t] = coeffs[t];
+            __syncthreads();
+
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_splats)
+                return;
+            if (raw_opacities[i] <= -4.6f)
+                return;
+            if (rendered_alpha == nullptr || rendered_depth == nullptr)
+                return;
+
+            const float mx = means[i * 3u + 0u];
+            const float my = means[i * 3u + 1u];
+            const float mz = means[i * 3u + 2u];
+            if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
+                return;
+
+            float2 center_px = make_float2(0.0f, 0.0f);
+            float center_depth = 0.0f;
+            int vote = evaluate_sfm_sky_sample<Degree, Rolling>(
+                mx, my, mz, s_w2c, s_cam_pos, shared_coeffs, camera, residual, has_res,
+                raw_render_chw, corr_render_chw, photo_chw, seal_depth, fg_bwd_mask, valid_mask,
+                rendered_alpha, rendered_depth, up_axis, corrected_sky, /*strict_fg_only=*/false,
+                &center_px, &center_depth);
+
+            // Giant clouds behind facades often have strictly occluded centers (vote == -1) while
+            // their rendered EWA wings poke into open sky. Never trigger wing voting on masked,
+            // out-of-frame, invalid-ray, or HOLD abstentions (vote == 0), and verify each sky wing
+            // pixel lies inside the Gaussian's actual projected EWA support (m2 <= 3.0, alpha >= 0.08)
+            // without extreme perspective foreshortening.
+            if (vote == -1 && log_scales != nullptr && rotations != nullptr && center_depth > 0.5f) {
+                const float ls0 = log_scales[i * 3u + 0u];
+                const float ls1 = log_scales[i * 3u + 1u];
+                const float ls2 = log_scales[i * 3u + 2u];
+                if (isfinite(ls0) && isfinite(ls1) && isfinite(ls2)) {
+                    const float s0 = expf(fminf(ls0, 6.0f));
+                    const float s1 = expf(fminf(ls1, 6.0f));
+                    const float s2 = expf(fminf(ls2, 6.0f));
+                    const float smax = fmaxf(s0, fmaxf(s1, s2));
+                    const float op_i = 1.0f / (1.0f + expf(-raw_opacities[i]));
+                    if (smax >= 0.35f && op_i >= 0.08f) {
+                        const float qr = rotations[i * 4u + 0u];
+                        const float qx = rotations[i * 4u + 1u];
+                        const float qy = rotations[i * 4u + 2u];
+                        const float qz = rotations[i * 4u + 3u];
+                        const float qn = qr * qr + qx * qx + qy * qy + qz * qz;
+                        if (isfinite(qn) && qn > 1e-8f) {
+                            const float inv_qn = 2.0f / qn;
+                            const float3 ax[3] = {
+                                make_float3(1.0f - (qy * qy + qz * qz) * inv_qn,
+                                            (qx * qy + qr * qz) * inv_qn,
+                                            (qx * qz - qr * qy) * inv_qn),
+                                make_float3((qx * qy - qr * qz) * inv_qn,
+                                            1.0f - (qx * qx + qz * qz) * inv_qn,
+                                            (qy * qz + qr * qx) * inv_qn),
+                                make_float3((qx * qz + qr * qy) * inv_qn,
+                                            (qy * qz - qr * qx) * inv_qn,
+                                            1.0f - (qx * qx + qy * qy) * inv_qn),
+                            };
+                            const float sc[3] = {s0, s1, s2};
+                            // Match FastGS analytic EWA covariance (exact analytic lens Jacobian +
+                            // exact mip_filter dilation 0.1 I / 0.3 I + Cauchy-Binet raw determinant)
+                            // so world-coordinate offsets and high-anisotropy slivers never fabricate
+                            // sky votes on primitives rejected by the rasterizer.
+                            float3 jw_r1 = make_float3(0.0f, 0.0f, 0.0f);
+                            float3 jw_r2 = make_float3(0.0f, 0.0f, 0.0f);
+                            bool jac_ok = false;
+                            if constexpr (Rolling) {
+                                fast::RollingLens rlens{};
+                                rlens.frame.params = sensor(camera);
+                                rlens.kind = camera.model == sky::kModelPinhole
+                                                 ? fast::ProjectionKind::DistortedPerspective
+                                                 : fast::ProjectionKind::Fisheye;
+                                rlens.domain_limit = camera.calibrated ? camera.radial_limit : 1.e8f;
+                                rlens.num_distortion = camera.num_distortion;
+                                rlens.render_min_dx = camera.render_min_dx;
+                                rlens.render_max_dx = camera.render_max_dx;
+                                rlens.render_min_dy = camera.render_min_dy;
+                                rlens.render_max_dy = camera.render_max_dy;
+#pragma unroll
+                                for (int d = 0; d < 12; ++d)
+                                    rlens.distortion[d] = camera.distortion[d];
+                                const auto rs = fast::rolling::solve_rolling_shutter_projection(
+                                    make_float3(mx, my, mz), rlens, camera.fx, camera.fy, camera.cx, camera.cy);
+                                if (rs.p.valid) {
+                                    jw_r1 = rs.world_row(rs.k0);
+                                    jw_r2 = rs.world_row(rs.k1);
+                                    jac_ok = isfinite(jw_r1.x) && isfinite(jw_r1.y) && isfinite(jw_r1.z) &&
+                                             isfinite(jw_r2.x) && isfinite(jw_r2.y) && isfinite(jw_r2.z);
+                                }
+                            } else {
+                                // Double-precision w2c transform prevents catastrophic float32 cancellation
+                                // when world coordinates are thousands of meters from the origin.
+                                const float cam_x = static_cast<float>(
+                                    static_cast<double>(s_w2c[0]) * static_cast<double>(mx) +
+                                    static_cast<double>(s_w2c[1]) * static_cast<double>(my) +
+                                    static_cast<double>(s_w2c[2]) * static_cast<double>(mz) +
+                                    static_cast<double>(s_w2c[3]));
+                                const float cam_y = static_cast<float>(
+                                    static_cast<double>(s_w2c[4]) * static_cast<double>(mx) +
+                                    static_cast<double>(s_w2c[5]) * static_cast<double>(my) +
+                                    static_cast<double>(s_w2c[6]) * static_cast<double>(mz) +
+                                    static_cast<double>(s_w2c[7]));
+                                const float cam_z = static_cast<float>(
+                                    static_cast<double>(s_w2c[8]) * static_cast<double>(mx) +
+                                    static_cast<double>(s_w2c[9]) * static_cast<double>(my) +
+                                    static_cast<double>(s_w2c[10]) * static_cast<double>(mz) +
+                                    static_cast<double>(s_w2c[11]));
+                                fast::NativeLens nlens{};
+                                nlens.kind = camera.model == sky::kModelPinhole
+                                                 ? fast::ProjectionKind::DistortedPerspective
+                                                 : fast::ProjectionKind::Fisheye;
+                                nlens.domain_limit = camera.calibrated ? camera.radial_limit : 1.e8f;
+                                nlens.num_distortion = camera.num_distortion;
+                                nlens.render_min_dx = camera.render_min_dx;
+                                nlens.render_max_dx = camera.render_max_dx;
+                                nlens.render_min_dy = camera.render_min_dy;
+                                nlens.render_max_dy = camera.render_max_dy;
+#pragma unroll
+                                for (int d = 0; d < 12; ++d)
+                                    nlens.distortion[d] = camera.distortion[d];
+                                const auto proj = fast::native::project<float>(
+                                    nlens, camera.fx, camera.fy, camera.cx, camera.cy, cam_x, cam_y, cam_z);
+                                if (proj.valid) {
+                                    const float4 w2c_r1 = make_float4(s_w2c[0], s_w2c[1], s_w2c[2], s_w2c[3]);
+                                    const float4 w2c_r2 = make_float4(s_w2c[4], s_w2c[5], s_w2c[6], s_w2c[7]);
+                                    const float4 w2c_r3 = make_float4(s_w2c[8], s_w2c[9], s_w2c[10], s_w2c[11]);
+                                    jw_r1 = fast::native::jw_row(proj.j[0], proj.j[1], proj.j[2], w2c_r1, w2c_r2, w2c_r3);
+                                    jw_r2 = fast::native::jw_row(proj.j[3], proj.j[4], proj.j[5], w2c_r1, w2c_r2, w2c_r3);
+                                    jac_ok = isfinite(jw_r1.x) && isfinite(jw_r1.y) && isfinite(jw_r1.z) &&
+                                             isfinite(jw_r2.x) && isfinite(jw_r2.y) && isfinite(jw_r2.z);
+                                }
+                            }
+                            // Match FastGS FP32 3D-to-2D covariance construction (cov3d -> jwc -> cov2d ->
+                            // det_raw -> dilation -> output_opacity) identically so severely anisotropic
+                            // slivers rejected by FastGS never emit destructive sky votes via wings.
+                            const float qxx = qx * qx * inv_qn, qyy = qy * qy * inv_qn, qzz = qz * qz * inv_qn;
+                            const float qxy = qx * qy * inv_qn, qxz = qx * qz * inv_qn, qyz = qy * qz * inv_qn;
+                            const float qrx = qr * qx * inv_qn, qry = qr * qy * inv_qn, qrz = qr * qz * inv_qn;
+                            const float r11 = 1.0f - (qyy + qzz), r12 = qxy - qrz, r13 = qry + qxz;
+                            const float r21 = qrz + qxy, r22 = 1.0f - (qxx + qzz), r23 = qyz - qrx;
+                            const float r31 = qxz - qry, r32 = qrx + qyz, r33 = 1.0f - (qxx + qyy);
+                            const float vx = expf(2.0f * fminf(ls0, 6.0f));
+                            const float vy = expf(2.0f * fminf(ls1, 6.0f));
+                            const float vz = expf(2.0f * fminf(ls2, 6.0f));
+                            const float rs11 = r11 * vx, rs12 = r12 * vy, rs13 = r13 * vz;
+                            const float rs21 = r21 * vx, rs22 = r22 * vy, rs23 = r23 * vz;
+                            const float rs31 = r31 * vx, rs32 = r32 * vy, rs33 = r33 * vz;
+                            const float c11 = rs11 * r11 + rs12 * r12 + rs13 * r13;
+                            const float c12 = rs11 * r21 + rs12 * r22 + rs13 * r23;
+                            const float c13 = rs11 * r31 + rs12 * r32 + rs13 * r33;
+                            const float c22 = rs21 * r21 + rs22 * r22 + rs23 * r23;
+                            const float c23 = rs21 * r31 + rs22 * r32 + rs23 * r33;
+                            const float c33 = rs31 * r31 + rs32 * r32 + rs33 * r33;
+                            float raw_xx = 0.0f, raw_xy = 0.0f, raw_yy = 0.0f;
+                            if (jac_ok) {
+                                const float3 jwc_r1 = make_float3(
+                                    jw_r1.x * c11 + jw_r1.y * c12 + jw_r1.z * c13,
+                                    jw_r1.x * c12 + jw_r1.y * c22 + jw_r1.z * c23,
+                                    jw_r1.x * c13 + jw_r1.y * c23 + jw_r1.z * c33);
+                                const float3 jwc_r2 = make_float3(
+                                    jw_r2.x * c11 + jw_r2.y * c12 + jw_r2.z * c13,
+                                    jw_r2.x * c12 + jw_r2.y * c22 + jw_r2.z * c23,
+                                    jw_r2.x * c13 + jw_r2.y * c23 + jw_r2.z * c33);
+                                raw_xx = jwc_r1.x * jw_r1.x + jwc_r1.y * jw_r1.y + jwc_r1.z * jw_r1.z;
+                                raw_xy = jwc_r1.x * jw_r2.x + jwc_r1.y * jw_r2.y + jwc_r1.z * jw_r2.z;
+                                raw_yy = jwc_r2.x * jw_r2.x + jwc_r2.y * jw_r2.y + jwc_r2.z * jw_r2.z;
+                            }
+                            const float raw_det =
+                                camera.mip_filter ? fmaxf(raw_xx * raw_yy - raw_xy * raw_xy, 0.0f) : 0.0f;
+                            const float kernel_size =
+                                camera.mip_filter ? lfs::training::kMipFilterDilation : lfs::training::kSplatDilation;
+                            const float cov_xx = raw_xx + kernel_size;
+                            const float cov_xy = raw_xy;
+                            const float cov_yy = raw_yy + kernel_size;
+                            const float cov_det = cov_xx * cov_yy - cov_xy * cov_xy;
+                            const float op_mip =
+                                (jac_ok && isfinite(cov_det) && cov_det >= 1e-6f)
+                                    ? (camera.mip_filter
+                                           ? (op_i * sqrtf(fminf(fmaxf(raw_det / cov_det, 0.0f), 1.0f)))
+                                           : op_i)
+                                    : 0.0f;
+                            if (jac_ok && isfinite(cov_det) && cov_det >= 1e-6f && op_mip >= 0.08f) {
+                                const float inv_det = 1.0f / cov_det;
+                                const float ic_xx = cov_yy * inv_det;
+                                const float ic_xy = -cov_xy * inv_det;
+                                const float ic_yy = cov_xx * inv_det;
+
+                                int a0 = 0, a1 = 1;
+                                if (sc[1] > sc[a0]) {
+                                    a1 = a0;
+                                    a0 = 1;
+                                }
+                                if (sc[2] > sc[a0]) {
+                                    a1 = a0;
+                                    a0 = 2;
+                                } else if (sc[2] > sc[a1]) {
+                                    a1 = 2;
+                                }
+                                int wing_sky = 0;
+                                int wing_fg = 0;
+                                const int axes[2] = {a0, a1};
+                                for (int k = 0; k < 2 && wing_fg == 0; ++k) {
+                                    const int a = axes[k];
+                                    if (k == 1 && sc[a] < 0.25f)
+                                        continue;
+                                    const float step = 1.25f * sc[a];
+                                    for (int sgn = -1; sgn <= 1 && wing_fg == 0; sgn += 2) {
+                                        const float f = static_cast<float>(sgn) * step;
+                                        float2 wing_px{};
+                                        float wing_depth = 0.0f;
+                                        const int wv = evaluate_sfm_sky_sample<Degree, Rolling>(
+                                            mx + f * ax[a].x, my + f * ax[a].y, mz + f * ax[a].z,
+                                            s_w2c, s_cam_pos, shared_coeffs, camera, residual, has_res,
+                                            raw_render_chw, corr_render_chw, photo_chw, seal_depth, fg_bwd_mask,
+                                            valid_mask, rendered_alpha, rendered_depth, up_axis, corrected_sky,
+                                            /*strict_fg_only=*/true, &wing_px, &wing_depth);
+                                        if (wv == 2) {
+                                            ++wing_fg;
+                                        } else if (wv == 1 && wing_depth >= 0.75f * center_depth) {
+                                            const float dpx = (floorf(wing_px.x) + 0.5f) - center_px.x;
+                                            const float dpy = (floorf(wing_px.y) + 0.5f) - center_px.y;
+                                            const float m2 = ic_xx * dpx * dpx + 2.0f * ic_xy * dpx * dpy +
+                                                             ic_yy * dpy * dpy;
+                                            if (isfinite(m2) && m2 <= 3.0f &&
+                                                op_mip * expf(-0.5f * m2) >= 0.08f) {
+                                                ++wing_sky;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (wing_fg > 0)
+                                    vote = 2;
+                                else if (wing_sky > 0)
+                                    vote = 1;
+                                else
+                                    vote = 0;
+                            } else {
+                                vote = 0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (vote == 1) {
+                vis_cnt[i] += 1u;
+                sky_cnt[i] += 1u;
+            } else if (vote == 2) {
+                vis_cnt[i] += 1u;
+                fg_cnt[i] += 1u;
             }
         }
 
@@ -2945,7 +3229,7 @@ namespace lfs::training::kernels {
         using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
                                            SkyResidualGrid, const float*, FloatImageView, PhotoCHW, const float*,
                                            const uint8_t*, const float*, const float*, const float*, const float*, float3,
-                                           uint32_t*, uint32_t*, uint32_t*, FloatImageView);
+                                           uint32_t*, uint32_t*, uint32_t*, FloatImageView, const float*, const float*);
         template <bool Rolling>
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
             accumulate_sfm_sky_evidence_kernel<0, Rolling>, accumulate_sfm_sky_evidence_kernel<1, Rolling>,
@@ -3526,7 +3810,9 @@ namespace lfs::training::kernels {
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
         uint32_t* fg_cnt,
-        cudaStream_t stream, FloatImageView corrected_sky) {
+        cudaStream_t stream, FloatImageView corrected_sky,
+        const float* log_scales,
+        const float* rotations) {
         if (num_splats == 0 || (camera.model != sky::kModelPinhole && !camera.calibrated) ||
             means == nullptr || raw_opacities == nullptr ||
             coeffs == nullptr || raw_render_chw == nullptr || !corr_render_chw || !photo_chw ||
@@ -3541,7 +3827,8 @@ namespace lfs::training::kernels {
         kernel<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, num_splats, camera, coeffs, res, raw_render_chw, corr_render_chw, photo_chw,
             seal_depth, fg_bwd_mask, valid_mask, rendered_alpha, rendered_depth, cam_center,
-            make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt, corrected_sky);
+            make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt, corrected_sky,
+            log_scales, rotations);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_evidence");
     }
 

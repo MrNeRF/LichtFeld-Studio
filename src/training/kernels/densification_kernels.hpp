@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lfs/training/camera_clearance.cuh"
+#include "lfs/training/support_envelope.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -78,7 +79,8 @@ namespace lfs::training::kernels {
         bool preserve_opacity = false,
         const bool* surfel_split_mask = nullptr,
         size_t surfel_split_mask_size = 0,
-        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance = nullptr);
+        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance = nullptr,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope = nullptr);
 
     /**
      * fused free-slot write.

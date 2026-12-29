@@ -85,20 +85,25 @@ namespace lfs::training {
                                std::span<const std::shared_ptr<core::Camera>> cameras,
                                const std::optional<int> explicit_stride) {
         const bool hold_out = params.optimization.holds_out_eval_images();
-        // A pair takes the position of its first photograph in the existing sort order.
-        std::vector<size_t> partner(cameras.size(), cameras.size());
+        // All lenses of a multi-lens exposure follow the first photograph of that exposure in sort order.
+        std::vector<size_t> owner(cameras.size(), cameras.size());
         if (hold_out) {
-            for (auto [a, b] : dual_lens_pairs(cameras.size(), [&](size_t i) -> std::string_view {
+            for (const auto& grp : rig_exposure_groups(cameras.size(), [&](size_t i) -> std::string_view {
                      return cameras[i]->image_name();
-                 }))
-                partner[std::max(a, b)] = std::min(a, b);
+                 })) {
+                const size_t first = *std::min_element(grp.begin(), grp.end());
+                for (const size_t idx : grp) {
+                    if (idx > first)
+                        owner[idx] = first;
+                }
+            }
         }
         const size_t stride = explicit_stride ? static_cast<size_t>(std::max(1, *explicit_stride))
                                               : static_cast<size_t>(effectiveEvaluationStride(params, cameras.size()));
         size_t frame = 0;
         for (size_t i = 0; i < cameras.size(); ++i) {
-            if (partner[i] < i)
-                cameras[i]->set_split(cameras[partner[i]]->split());
+            if (owner[i] < i)
+                cameras[i]->set_split(cameras[owner[i]]->split());
             else
                 cameras[i]->set_split(hold_out && frame++ % stride == 0 ? core::CameraSplit::Eval : core::CameraSplit::Train);
         }

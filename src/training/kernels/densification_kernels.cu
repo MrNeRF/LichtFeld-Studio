@@ -111,7 +111,8 @@ namespace lfs::training::kernels {
         bool preserve_opacity,
         const bool* __restrict__ surfel_split_mask,
         size_t surfel_split_mask_size,
-        const lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance) {
+        const lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
         int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (split_idx >= num_split)
             return;
@@ -222,6 +223,20 @@ namespace lfs::training::kernels {
                 p1[2] = pos[2];
             }
         }
+        if (support_envelope.grid != nullptr) {
+            if (lfs::training::mrnf_strategy::support_envelope_blocks_descent(
+                    support_envelope, pos, p0, nullptr)) {
+                p0[0] = pos[0];
+                p0[1] = pos[1];
+                p0[2] = pos[2];
+            }
+            if (lfs::training::mrnf_strategy::support_envelope_blocks_descent(
+                    support_envelope, pos, p1, nullptr)) {
+                p1[0] = pos[0];
+                p1[1] = pos[1];
+                p1[2] = pos[2];
+            }
+        }
 
         // Write first split result back to original position (in-place)
         positions[src_idx * 3 + 0] = p0[0];
@@ -281,7 +296,8 @@ namespace lfs::training::kernels {
         bool preserve_opacity,
         const bool* surfel_split_mask,
         size_t surfel_split_mask_size,
-        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance) {
+        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope) {
         stream = resolve_stream(stream);
         if (num_split == 0)
             return;
@@ -290,13 +306,15 @@ namespace lfs::training::kernels {
         const int num_blocks = (num_split + block_size - 1) / block_size;
         const lfs::training::mrnf_strategy::CameraClearanceParams clearance_arg =
             camera_clearance ? *camera_clearance : lfs::training::mrnf_strategy::CameraClearanceParams{};
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams envelope_arg =
+            support_envelope ? *support_envelope : lfs::training::mrnf_strategy::SupportEnvelopeParams{};
 
         long_axis_split_gaussians_inplace_kernel<<<num_blocks, block_size, 0, stream>>>(
             positions, rotations, scales, sh0, shN, opacities,
             second_positions, second_rotations, second_scales,
             second_sh0, second_shN, second_opacities,
             split_indices, num_split, shN_dim, conserve_axis_scale, preserve_opacity,
-            surfel_split_mask, surfel_split_mask_size, clearance_arg);
+            surfel_split_mask, surfel_split_mask_size, clearance_arg, envelope_arg);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
     }
 

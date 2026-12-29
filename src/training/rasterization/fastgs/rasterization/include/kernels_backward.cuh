@@ -363,6 +363,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             // (e.g. white bicycles, sculptures) from sky-nullspace erosion, and when no per-pixel
             // fg_render_mask is provided also gate by open transmittance.
             float sfm_gate = 1.0f;
+            float w_cap = 0.0f;
             if (zone_flags == nullptr) {
                 if (sky_cap_radius > 0.0f) {
                     const float cx = mean3d.x - sky_cap_center.x;
@@ -370,7 +371,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     const float cz = mean3d.z - sky_cap_center.z;
                     const float cap_dist = sqrtf(cx * cx + cy * cy + cz * cz);
                     const float t = fminf(fmaxf((cap_dist - sky_cap_radius) / sky_cap_radius, 0.0f), 1.0f);
-                    const float w_cap = t * t * (3.0f - 2.0f * t);
+                    w_cap = t * t * (3.0f - 2.0f * t);
                     if (w_cap <= 0.0f)
                         return 0.0f;
                     sfm_gate *= w_cap;
@@ -386,7 +387,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                         const float t_px = fmaxf(1.0f - alpha_px, 0.0f);
                         const float ratio = t_px / fmaxf(1.0f - op, 1e-3f);
                         const float u = fminf(fmaxf((ratio - 0.25f) * 2.0f, 0.0f), 1.0f);
-                        const float w_open = u * u * (3.0f - 2.0f * u);
+                        // Outside the foreground capture hull (w_cap > 0), keep a gentle non-zero floor
+                        // so stacked opaque sky-matching puffballs cannot self-shield by driving t_px -> 0.
+                        const float w_open = fmaxf(u * u * (3.0f - 2.0f * u), 0.25f * w_cap);
                         if (w_open <= 0.0f)
                             return 0.0f;
                         sfm_gate *= w_open;
@@ -1018,6 +1021,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         // sh0/shN Adam runs immediately after SH-dir backward so the SH
         // streaming temporaries do not live across covariance/EWA.
         float mean_grads[3] = {0.0f, 0.0f, 0.0f};
+        float proj_mean_grads[3] = {0.0f, 0.0f, 0.0f};
         float rotation_grads[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float sh0_grads[3] = {0.0f, 0.0f, 0.0f};
         float scale_grads[3] = {0.0f, 0.0f, 0.0f};
@@ -1431,6 +1435,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom,
                                 w2c_r1, w2c_r2, w2c_r3, lens...);
             }
+            // Preserve projective-only mean gradient (before non-projective physical depth coherence)
+            // so ray_depth::propose honors (x - c).g_x + sum(g_log_scale) = 0 without radial drift.
+            const float3 dL_dmean3d_proj_cam = dL_dmean3d_cam;
             add_depth_coherence(dL_dmean3d_cam, grad_depth, work_idx, projection, lens...);
 
             // Combine the splatting gradient with the saved SH color gradient.
@@ -1438,12 +1445,20 @@ namespace fast_lfs::rasterization::kernels::backward {
                 w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
                 w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
                 w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
+            const float3 dL_dmean3d_proj_world = make_float3(
+                w2c_r1.x * dL_dmean3d_proj_cam.x + w2c_r2.x * dL_dmean3d_proj_cam.y + w2c_r3.x * dL_dmean3d_proj_cam.z,
+                w2c_r1.y * dL_dmean3d_proj_cam.x + w2c_r2.y * dL_dmean3d_proj_cam.y + w2c_r3.y * dL_dmean3d_proj_cam.z,
+                w2c_r1.z * dL_dmean3d_proj_cam.x + w2c_r2.z * dL_dmean3d_proj_cam.y + w2c_r3.z * dL_dmean3d_proj_cam.z);
 
             const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color + depth_plane_bwd.dL_dmean3d;
             const float3 clamped_mean = clamp_grad3(dL_dmean3d);
             mean_grads[0] = clamped_mean.x;
             mean_grads[1] = clamped_mean.y;
             mean_grads[2] = clamped_mean.z;
+            const float3 clamped_proj_mean = clamp_grad3(dL_dmean3d_proj_world + dL_dmean3d_from_color + depth_plane_bwd.dL_dmean3d);
+            proj_mean_grads[0] = clamped_proj_mean.x;
+            proj_mean_grads[1] = clamped_proj_mean.y;
+            proj_mean_grads[2] = clamped_proj_mean.z;
 
             // raw scale gradient (zero gradient for clamped scales)
             const float dL_dvariance_x = rotation.m11 * rotation.m11 * dL_dcov3d.m11 + rotation.m21 * rotation.m21 * dL_dcov3d.m22 + rotation.m31 * rotation.m31 * dL_dcov3d.m33 +
@@ -1515,6 +1530,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                     lens..., rs, w2c, mean3d, fx, fy, dL_dmean2d, dL_ddepth, dL_djw_r1, dL_djw_r2,
                     dL_dmean3d_from_color, native_plane, dL_dnormal_cam, normal_world,
                     fused_adam.value_only_geometry_grad, gg, make_float3(a, b, c), determinant_safe, jwc_r1, jwc_r2);
+                const float3 proj_grad = clamp_grad3(result.mean);
+                proj_mean_grads[0] = proj_grad.x;
+                proj_mean_grads[1] = proj_grad.y;
+                proj_mean_grads[2] = proj_grad.z;
                 add_rolling_depth_coherence(result.mean, grad_depth, work_idx, rs, lens...);
                 const float3 grad = clamp_grad3(result.mean);
                 mean_grads[0] = grad.x;
@@ -1603,14 +1622,38 @@ namespace fast_lfs::rasterization::kernels::backward {
                 ray_depth = lfs::training::ray_depth::propose(
                     fused_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
                     fused_adam.means.param + b3, fused_adam.scaling.param + b3,
-                    fused_adam.rotation.param + primitive_idx * 4u, camera_xyz, mean_grads,
+                    fused_adam.rotation.param + primitive_idx * 4u, camera_xyz, proj_mean_grads,
                     fused_adam.ray_depth_lr * lr_scale,
                     lfs::training::ray_depth::kSidewaysSteps * fused_adam.ray_depth_mean_lr * lr_scale *
                         mean_step_ratio,
                     fused_adam.ray_depth_symmetric);
             }
+            float old_mean_xyz[3] = {0.0f, 0.0f, 0.0f};
+            const bool guard_mean_descent =
+                fused_adam.support_envelope.grid != nullptr &&
+                fused_adam.means.param != nullptr &&
+                fused_adam.means.gradient_out == nullptr &&
+                in_range;
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                old_mean_xyz[0] = fused_adam.means.param[b3 + 0u];
+                old_mean_xyz[1] = fused_adam.means.param[b3 + 1u];
+                old_mean_xyz[2] = fused_adam.means.param[b3 + 2u];
+            }
             adam_step_row<3, false>(mean_grads, means_p, primitive_idx, mean_elements,
                                     fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                float new_xyz[3] = {fused_adam.means.param[b3 + 0u],
+                                    fused_adam.means.param[b3 + 1u],
+                                    fused_adam.means.param[b3 + 2u]};
+                if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                        fused_adam.support_envelope, old_mean_xyz, new_xyz)) {
+                    fused_adam.means.param[b3 + 0u] = new_xyz[0];
+                    fused_adam.means.param[b3 + 1u] = new_xyz[1];
+                    fused_adam.means.param[b3 + 2u] = new_xyz[2];
+                }
+            }
         }
         const bool hold_invis_row = !contributed && fused_adam.mrnf_fold.hold_invisible_means;
         const bool has_scale_hinge =
@@ -1652,11 +1695,13 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const float camera_xyz[3] = {camera.x, camera.y, camera.z};
                 const auto* rd_clearance =
                     fused_adam.camera_clearance.num_spheres > 0 ? &fused_adam.camera_clearance : nullptr;
+                const auto* rd_env =
+                    fused_adam.support_envelope.grid != nullptr ? &fused_adam.support_envelope : nullptr;
                 lfs::training::ray_depth::commit(
                     fused_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
                     fused_adam.means.param + primitive_idx * 3u, fused_adam.scaling.param + primitive_idx * 3u,
                     camera_xyz, ray_depth.dt, ray_depth.bperp2 >= 0.0f, fused_adam.ray_depth_far_limit,
-                    rd_clearance);
+                    rd_clearance, rd_env, fused_adam.ray_depth_symmetric != 0);
             }
         }
         if (in_range && fused_adam.enabled && fused_adam.step_seed > 0u) {
@@ -2083,6 +2128,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         float ray_depth_far_limit = 0.0f;
         bool ray_depth_symmetric = false;
         lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope{};
         float* signed_evidence = nullptr;
         int signed_evidence_n = 0;
         float signed_evidence_inv_cell = 0.0f;
@@ -2125,6 +2171,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         int mean_step_far_mask_n = 0;
         const uint8_t* splat_zone_flags = nullptr;
         int splat_zone_flags_n = 0;
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope{};
         bool lazy_means = false;
         MrnfNoiseArgs mrnf_noise{};
         SparseElongationArgs elongation{};
@@ -2540,12 +2587,14 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float dt,
         const bool valid_bperp,
         const lfs::training::mrnf_strategy::CameraClearanceParams* clearance,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* env,
+        const bool symmetric_far_limit,
         const uint primitive_idx) {
         const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
         lfs::training::ray_depth::commit(
             ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
             means_param + primitive_idx * 3u, scaling_param + primitive_idx * 3u,
-            camera_xyz, dt, valid_bperp, ray_depth_far_limit, clearance);
+            camera_xyz, dt, valid_bperp, ray_depth_far_limit, clearance, env, symmetric_far_limit);
     }
 
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
@@ -2788,6 +2837,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     means[primitive_idx], lens.calibration..., fx, fy, 0.f, 0.f, sample.w);
             mat3x3_triu dL_dcov3d;
             float mean_grads[3];
+            float proj_mean_grads[3];
             float op_grad = 0.0f;
             [[maybe_unused]] DepthPlaneBackwardOut depth_plane_bwd{};
             {
@@ -2964,6 +3014,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                                     x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom,
                                     w2c_r1, w2c_r2, w2c_r3, lens.calibration...);
                 }
+                // Preserve projective-only mean gradient before physical depth-coherence terms so
+                // ray_depth::propose honors the projective-invariance identity without radial drift.
+                const float3 dL_dmean3d_proj_cam = dL_dmean3d_cam;
                 if constexpr (!ROLLING)
                     add_depth_coherence(dL_dmean3d_cam, grad_depth, work_idx, projection, lens.calibration...);
 
@@ -2971,11 +3024,18 @@ namespace fast_lfs::rasterization::kernels::backward {
                     w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
                     w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
                     w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
+                const float3 dL_dmean3d_proj_splat = make_float3(
+                    w2c_r1.x * dL_dmean3d_proj_cam.x + w2c_r2.x * dL_dmean3d_proj_cam.y + w2c_r3.x * dL_dmean3d_proj_cam.z,
+                    w2c_r1.y * dL_dmean3d_proj_cam.x + w2c_r2.y * dL_dmean3d_proj_cam.y + w2c_r3.y * dL_dmean3d_proj_cam.z,
+                    w2c_r1.z * dL_dmean3d_proj_cam.x + w2c_r2.z * dL_dmean3d_proj_cam.y + w2c_r3.z * dL_dmean3d_proj_cam.z);
                 const float3 dL_dmean3d_from_color =
                     HAS_COLOR_MEAN_GRAD ? grad_mean3d_from_color_in[work_idx] : make_float3(0.0f, 0.0f, 0.0f);
                 float3 mean_sum = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
-                if constexpr (NATIVE || HAS_DEPTH_PLANE)
+                float3 proj_mean_sum = dL_dmean3d_proj_splat + dL_dmean3d_from_color;
+                if constexpr (NATIVE || HAS_DEPTH_PLANE) {
                     mean_sum += depth_plane_bwd.dL_dmean3d;
+                    proj_mean_sum += depth_plane_bwd.dL_dmean3d;
+                }
                 if constexpr (ROLLING) {
                     float3 gn{}, normal{};
                     if (grad_normal) {
@@ -2988,6 +3048,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         dL_dmean3d_from_color, native_plane, gn, normal,
                         value_only_geometry_grad, gg, make_float3(a, b, c),
                         determinant_safe, jwc_r1, jwc_r2);
+                    proj_mean_sum = rs_grad.mean;
                     mean_sum = rs_grad.mean;
                     add_rolling_depth_coherence(mean_sum, grad_depth, work_idx, rs, calibration);
                     if constexpr (CAMERA_GRAD) {
@@ -3000,6 +3061,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                 mean_grads[0] = clamped_mean.x;
                 mean_grads[1] = clamped_mean.y;
                 mean_grads[2] = clamped_mean.z;
+                const float3 clamped_proj = clamp_grad3(proj_mean_sum);
+                proj_mean_grads[0] = clamped_proj.x;
+                proj_mean_grads[1] = clamped_proj.y;
+                proj_mean_grads[2] = clamped_proj.z;
             }
 
             // Step opacity immediately after EWA temporaries die so op_grad never crosses
@@ -3038,11 +3103,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     geom_adam.means.frozen_mask, geom_adam.means.frozen_mask_size, geom_adam.means.frozen_lr_scale,
                     geom_adam.means.crop_damping_mask, geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale,
                     geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
-                    center, make_float3(mean_grads[0], mean_grads[1], mean_grads[2]),
+                    center, make_float3(proj_mean_grads[0], proj_mean_grads[1], proj_mean_grads[2]),
                     mean_step_ratio, geom_adam.ray_depth_symmetric, primitive_idx);
-                mean_grads[0] = rd_out.mean_grads.x;
-                mean_grads[1] = rd_out.mean_grads.y;
-                mean_grads[2] = rd_out.mean_grads.z;
                 ray_depth = rd_out.prop;
             }
 
@@ -3184,10 +3246,31 @@ namespace fast_lfs::rasterization::kernels::backward {
             const LazyAdamFactors geom_lazy_means =
                 geom_adam.lazy_means ? geom_lazy : LazyAdamFactors{1.0f, 1.0f, 0.0f, 0.0f};
             const uint32_t geom_missed_means = geom_adam.lazy_means ? geom_missed : 0u;
+            const bool guard_mean_descent =
+                geom_adam.support_envelope.grid != nullptr && geom_adam.means.param != nullptr;
+            float old_mean_xyz[3] = {0.0f, 0.0f, 0.0f};
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                old_mean_xyz[0] = geom_adam.means.param[b3 + 0u];
+                old_mean_xyz[1] = geom_adam.means.param[b3 + 1u];
+                old_mean_xyz[2] = geom_adam.means.param[b3 + 2u];
+            }
             adam_step_row_sparse<3, false, false, false>(
                 mean_grads, geom_adam.means, primitive_idx, bidx,
                 geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 0,
                 mean_step_ratio, geom_lazy_means, geom_missed_means);
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                float new_xyz[3] = {geom_adam.means.param[b3 + 0u],
+                                    geom_adam.means.param[b3 + 1u],
+                                    geom_adam.means.param[b3 + 2u]};
+                if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                        geom_adam.support_envelope, old_mean_xyz, new_xyz)) {
+                    geom_adam.means.param[b3 + 0u] = new_xyz[0];
+                    geom_adam.means.param[b3 + 1u] = new_xyz[1];
+                    geom_adam.means.param[b3 + 2u] = new_xyz[2];
+                }
+            }
 
             if (geom_adam.geom_last_step != nullptr && geom_adam.current_step > 0u &&
                 primitive_idx < static_cast<uint>(geom_adam.geom_last_step_n)) {
@@ -3197,12 +3280,33 @@ namespace fast_lfs::rasterization::kernels::backward {
             if (__builtin_expect(ray_depth_row, 0)) {
                 const auto* rd_clearance =
                     geom_adam.camera_clearance.num_spheres > 0 ? &geom_adam.camera_clearance : nullptr;
+                const auto* rd_env =
+                    geom_adam.support_envelope.grid != nullptr ? &geom_adam.support_envelope : nullptr;
                 ray_depth_commit_noinline(
                     geom_adam.ray_depth_state, geom_adam.means.param, geom_adam.scaling.param,
                     geom_adam.ray_depth_far_limit, center,
-                    ray_depth.dt, ray_depth.bperp2 >= 0.0f, rd_clearance, primitive_idx);
+                    ray_depth.dt, ray_depth.bperp2 >= 0.0f, rd_clearance, rd_env,
+                    geom_adam.ray_depth_symmetric != 0, primitive_idx);
+            }
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                old_mean_xyz[0] = geom_adam.means.param[b3 + 0u];
+                old_mean_xyz[1] = geom_adam.means.param[b3 + 1u];
+                old_mean_xyz[2] = geom_adam.means.param[b3 + 2u];
             }
             apply_mrnf_noise_fused(geom_adam.mrnf_noise, geom_adam.means.param, geom_adam.opacity.param, primitive_idx);
+            if (guard_mean_descent) {
+                const uint b3 = primitive_idx * 3u;
+                float new_xyz[3] = {geom_adam.means.param[b3 + 0u],
+                                    geom_adam.means.param[b3 + 1u],
+                                    geom_adam.means.param[b3 + 2u]};
+                if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                        geom_adam.support_envelope, old_mean_xyz, new_xyz)) {
+                    geom_adam.means.param[b3 + 0u] = new_xyz[0];
+                    geom_adam.means.param[b3 + 1u] = new_xyz[1];
+                    geom_adam.means.param[b3 + 2u] = new_xyz[2];
+                }
+            }
         }
 
         if constexpr (CAMERA_GRAD)
@@ -3403,9 +3507,30 @@ namespace fast_lfs::rasterization::kernels::backward {
                         mean_step_ratio,
                         decode_splat_zone_step_mult(invis_adam.splat_zone_flags, invis_adam.splat_zone_flags_n, primitive_idx));
                 }
+                const bool guard_invis_descent =
+                    invis_adam.support_envelope.grid != nullptr && invis_adam.means.param != nullptr;
+                float old_invis_xyz[3] = {0.0f, 0.0f, 0.0f};
+                if (guard_invis_descent) {
+                    const uint b3 = primitive_idx * 3u;
+                    old_invis_xyz[0] = invis_adam.means.param[b3 + 0u];
+                    old_invis_xyz[1] = invis_adam.means.param[b3 + 1u];
+                    old_invis_xyz[2] = invis_adam.means.param[b3 + 2u];
+                }
                 adam_decay_row_16_invisible<3, false>(
                     invis_adam.means, primitive_idx, invis_adam.beta1, invis_adam.beta2, invis_adam.eps,
                     rebound, 0, invis_adam.step_seed, mean_step_ratio);
+                if (guard_invis_descent) {
+                    const uint b3 = primitive_idx * 3u;
+                    float new_xyz[3] = {invis_adam.means.param[b3 + 0u],
+                                        invis_adam.means.param[b3 + 1u],
+                                        invis_adam.means.param[b3 + 2u]};
+                    if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                            invis_adam.support_envelope, old_invis_xyz, new_xyz)) {
+                        invis_adam.means.param[b3 + 0u] = new_xyz[0];
+                        invis_adam.means.param[b3 + 1u] = new_xyz[1];
+                        invis_adam.means.param[b3 + 2u] = new_xyz[2];
+                    }
+                }
             }
 
             // 3. rotation.
@@ -3453,7 +3578,28 @@ namespace fast_lfs::rasterization::kernels::backward {
                 rebound, 4, invis_adam.step_seed);
 
             // 6. MRNF mean noise on the updated row (contributing rows take it in sparse geometry).
+            const bool guard_invis_noise =
+                invis_adam.support_envelope.grid != nullptr && invis_adam.means.param != nullptr;
+            float old_noise_xyz[3] = {0.0f, 0.0f, 0.0f};
+            if (guard_invis_noise) {
+                const uint b3 = primitive_idx * 3u;
+                old_noise_xyz[0] = invis_adam.means.param[b3 + 0u];
+                old_noise_xyz[1] = invis_adam.means.param[b3 + 1u];
+                old_noise_xyz[2] = invis_adam.means.param[b3 + 2u];
+            }
             apply_mrnf_noise_fused(invis_adam.mrnf_noise, invis_adam.means.param, invis_adam.opacity.param, primitive_idx);
+            if (guard_invis_noise) {
+                const uint b3 = primitive_idx * 3u;
+                float new_xyz[3] = {invis_adam.means.param[b3 + 0u],
+                                    invis_adam.means.param[b3 + 1u],
+                                    invis_adam.means.param[b3 + 2u]};
+                if (lfs::training::mrnf_strategy::clamp_descent_against_support_envelope(
+                        invis_adam.support_envelope, old_noise_xyz, new_xyz)) {
+                    invis_adam.means.param[b3 + 0u] = new_xyz[0];
+                    invis_adam.means.param[b3 + 1u] = new_xyz[1];
+                    invis_adam.means.param[b3 + 2u] = new_xyz[2];
+                }
+            }
         }
 
         if constexpr (REPORT_REG_LOSS) {

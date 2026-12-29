@@ -471,100 +471,267 @@ namespace fast_lfs::rasterization::kernels::forward {
                             // For rear-hemisphere fisheye primitives (theta > 95 deg), the linearized EWA
                             // Jacobian inflates by theta/sin(theta) and can bleed across the entire image
                             // onto physically unreachable rays (biasing road depth & depth-coherence).
-                            // Intersect screen_bounds with the exact 3D physical support-cone projection.
-                            if (active && ((lens.kind == ProjectionKind::Fisheye) && ...) &&
+                            // Compute the exact oriented ellipsoid support cone in camera coordinates
+                            // (Sigma_cam = (R_c R_g) diag(sigma^2) (R_c R_g)^T) when the shutter pose is
+                            // stationary (moving rolling-shutter scanline shear and readout motion sweep
+                            // can legitimately cover tiles beyond the single-pose u_0 cone).
+                            bool cone_clamp_ok = true;
+                            if constexpr (ROLLING) {
+                                const float w2 = rs.omega.x * rs.omega.x + rs.omega.y * rs.omega.y + rs.omega.z * rs.omega.z;
+                                const float v2 = rs.velocity.x * rs.velocity.x + rs.velocity.y * rs.velocity.y +
+                                                 rs.velocity.z * rs.velocity.z;
+                                const float vo2 = rs.v_origin.x * rs.v_origin.x + rs.v_origin.y * rs.v_origin.y +
+                                                  rs.v_origin.z * rs.v_origin.z;
+                                cone_clamp_ok = (w2 == 0.0f && v2 == 0.0f && vo2 == 0.0f);
+                            }
+                            if (active && cone_clamp_ok && ((lens.kind == ProjectionKind::Fisheye) && ...) &&
                                 projection.uz < -0.08715574f) {
-                                const float max_s = fmaxf(fmaxf(clamped_scale.x, clamped_scale.y), clamped_scale.z);
-                                const float r_margin = ROLLING ? 1.10f : 1.02f;
-                                const float r_phys = expf(max_s) * power_threshold_factor * r_margin;
-                                if (r_phys < projection.depth) {
-                                    const float half_ang = asinf(fminf(r_phys / projection.depth, 1.0f));
-                                    const float half_ang_circ =
-                                        (half_ang < 1.48f) ? atanf(tanf(half_ang) / 0.98078528f) : half_ang;
-                                    const float theta_c = acosf(fmaxf(fminf(projection.uz, 1.0f), -1.0f));
-                                    const float theta_min = theta_c - half_ang;
-                                    const float domain_lim = ((lens.domain_limit), ...);
+                                const float3 u_dir = make_float3(projection.ux, projection.uy, projection.uz);
+                                const float u_xy = hypotf(u_dir.x, u_dir.y);
+                                const float domain_lim = ((lens.domain_limit), ...);
+                                const float theta_c = acosf(fmaxf(fminf(u_dir.z, 1.0f), -1.0f));
+                                const float r_min_dx = ((lens.render_min_dx), ...);
+                                const float r_max_dx = ((lens.render_max_dx), ...);
+                                const float r_min_dy = ((lens.render_min_dy), ...);
+                                const float r_max_dy = ((lens.render_max_dy), ...);
+                                // Camera-frame Gaussian principal axes B = R_c * R_g (columns b0, b1, b2).
+                                const float3 b0 = make_float3(
+                                    w2c_r1.x * rotation.m11 + w2c_r1.y * rotation.m21 + w2c_r1.z * rotation.m31,
+                                    w2c_r2.x * rotation.m11 + w2c_r2.y * rotation.m21 + w2c_r2.z * rotation.m31,
+                                    w2c_r3.x * rotation.m11 + w2c_r3.y * rotation.m21 + w2c_r3.z * rotation.m31);
+                                const float3 b1 = make_float3(
+                                    w2c_r1.x * rotation.m12 + w2c_r1.y * rotation.m22 + w2c_r1.z * rotation.m32,
+                                    w2c_r2.x * rotation.m12 + w2c_r2.y * rotation.m22 + w2c_r2.z * rotation.m32,
+                                    w2c_r3.x * rotation.m12 + w2c_r3.y * rotation.m22 + w2c_r3.z * rotation.m32);
+                                const float3 b2 = make_float3(
+                                    w2c_r1.x * rotation.m13 + w2c_r1.y * rotation.m23 + w2c_r1.z * rotation.m33,
+                                    w2c_r2.x * rotation.m13 + w2c_r2.y * rotation.m23 + w2c_r2.z * rotation.m33,
+                                    w2c_r3.x * rotation.m13 + w2c_r3.y * rotation.m23 + w2c_r3.z * rotation.m33);
+                                const float k2 = 2.0f * power_threshold;
+                                // Rolling-shutter readout motion slightly widens the conservative bound;
+                                // static captures use the exact oriented ellipsoid support without inflation.
+                                const float var_scale = ROLLING ? (1.10f * 1.10f) : 1.0f;
+                                const float vx = variance.x * var_scale;
+                                const float vy = variance.y * var_scale;
+                                const float vz = variance.z * var_scale;
+                                const float sx = sqrtf(fmaxf(vx, 1e-12f));
+                                const float sy = sqrtf(fmaxf(vy, 1e-12f));
+                                const float sz = sqrtf(fmaxf(vz, 1e-12f));
+                                const float bu0 = dot(b0, u_dir);
+                                const float bu1 = dot(b1, u_dir);
+                                const float bu2 = dot(b2, u_dir);
+                                const float D = projection.depth;
+                                // Inflated whitened center q = Sigma_inf^{-1/2} mu for cone expansion.
+                                // When d_mahal2 <= k2, the 3D support ellipsoid contains the camera origin
+                                // so its visual cone covers the full sphere S^2; leaving screen_bounds
+                                // unchanged preserves exact rim continuity for both static and rolling shutter.
+                                const float q0 = D * bu0 / sx;
+                                const float q1 = D * bu1 / sy;
+                                const float q2 = D * bu2 / sz;
+                                const float d_mahal2 = q0 * q0 + q1 * q1 + q2 * q2;
+                                if (d_mahal2 > k2) {
+                                    // Exact 3D ellipsoid visual cone via circumscribed 32-gon in whitened space
+                                    // mapped back through Sigma^{1/2}, plus interval arithmetic on every geodesic
+                                    // edge. Guaranteed conservative for arbitrary anisotropy, oblique poses, and
+                                    // near-antipode cones (zero missed interior extrema, zero false culling).
+                                    const float q_norm = sqrtf(d_mahal2);
+                                    const float inv_q = 1.0f / q_norm;
+                                    const float3 q_hat = make_float3(q0 * inv_q, q1 * inv_q, q2 * inv_q);
+                                    const float sin_alpha = fminf(sqrtf(k2) * inv_q, 0.999999f);
+                                    const float cos_alpha = sqrtf(fmaxf(1.0f - sin_alpha * sin_alpha, 0.0f));
+                                    const float3 ref = (fabsf(q_hat.x) < 0.9f) ? make_float3(1.0f, 0.0f, 0.0f)
+                                                                             : make_float3(0.0f, 1.0f, 0.0f);
+                                    float3 t1 = make_float3(
+                                        q_hat.y * ref.z - q_hat.z * ref.y,
+                                        q_hat.z * ref.x - q_hat.x * ref.z,
+                                        q_hat.x * ref.y - q_hat.y * ref.x);
+                                    const float t1_inv = rsqrtf(fmaxf(dot(t1, t1), 1e-12f));
+                                    t1.x *= t1_inv;
+                                    t1.y *= t1_inv;
+                                    t1.z *= t1_inv;
+                                    const float3 t2 = make_float3(
+                                        q_hat.y * t1.z - q_hat.z * t1.y,
+                                        q_hat.z * t1.x - q_hat.x * t1.z,
+                                        q_hat.x * t1.y - q_hat.y * t1.x);
+
+                                    constexpr int kPolyN = 32;
+                                    constexpr float kTwoPiOverN = 6.28318530718f / static_cast<float>(kPolyN);
+                                    constexpr float kSecH = 1.00485f; // >= 1 / cos(pi / 32)
+                                    const float s_circ = sin_alpha * kSecH;
+                                    const auto map_sigma_half = [&](const float3 w) {
+                                        const float wx = w.x * sx;
+                                        const float wy = w.y * sy;
+                                        const float wz = w.z * sz;
+                                        return make_float3(
+                                            wx * b0.x + wy * b1.x + wz * b2.x,
+                                            wx * b0.y + wy * b1.y + wz * b2.y,
+                                            wx * b0.z + wy * b1.z + wz * b2.z);
+                                    };
+                                    const float c0_scale = cos_alpha * inv_q * D;
+                                    const float3 c0 = make_float3(c0_scale * u_dir.x, c0_scale * u_dir.y, c0_scale * u_dir.z);
+                                    const float3 c1 = map_sigma_half(make_float3(s_circ * t1.x, s_circ * t1.y, s_circ * t1.z));
+                                    const float3 c2 = map_sigma_half(make_float3(s_circ * t2.x, s_circ * t2.y, s_circ * t2.z));
+
+                                    // Exact test for whether the circumscribed cone contains +Z or -Z.
+                                    const float cos_alpha_circ =
+                                        cos_alpha * rsqrtf(fmaxf(cos_alpha * cos_alpha + s_circ * s_circ, 1e-12f));
+                                    const float3 vz_w = make_float3(b0.z / sx, b1.z / sy, b2.z / sz);
+                                    const float vz_dot = dot(vz_w, q_hat);
+                                    const float vz_norm = sqrtf(fmaxf(dot(vz_w, vz_w), 1e-12f));
+                                    const bool circ_contains_pos_z = (vz_dot >= cos_alpha_circ * vz_norm);
+                                    const bool circ_contains_neg_z = (-vz_dot >= cos_alpha_circ * vz_norm);
+
+                                    float kd[10];
+                                    native::load_distortion(lens..., kd);
+                                    const auto eval_radial_fisheye = [&](const float th) {
+                                        const float t = th * th;
+                                        return th * (1.0f + t * (kd[0] + t * (kd[1] + t * (kd[2] + t * kd[3]))));
+                                    };
                                     const float pad = power_threshold_factor * sqrtf(kernel_size) +
                                                       (ROLLING ? 16.0f : 4.0f);
-                                    constexpr float kCos16[16] = {
-                                        1.0f, 0.92387953f, 0.70710678f, 0.38268343f,
-                                        0.0f, -0.38268343f, -0.70710678f, -0.92387953f,
-                                        -1.0f, -0.92387953f, -0.70710678f, -0.38268343f,
-                                        0.0f, 0.38268343f, 0.70710678f, 0.92387953f};
-                                    constexpr float kSin16[16] = {
-                                        0.0f, 0.38268343f, 0.70710678f, 0.92387953f,
-                                        1.0f, 0.92387953f, 0.70710678f, 0.38268343f,
-                                        0.0f, -0.38268343f, -0.70710678f, -0.92387953f,
-                                        -1.0f, -0.92387953f, -0.70710678f, -0.38268343f};
-                                    if (theta_min >= domain_lim) {
-                                        active = false;
-                                    } else if (theta_c + half_ang_circ >= 3.05f) {
-                                        // Cone wraps across or near the -Z antipode: its image is the exterior
-                                        // of the theta = theta_min ring. Cull if the entire sensor circumcircle
-                                        // lies strictly inside that ring.
-                                        const float sin_m = sinf(theta_min);
-                                        const float cos_m = cosf(theta_min);
-                                        const float img_w = static_cast<float>(grid_width * config::tile_width);
-                                        const float img_h = static_cast<float>(grid_height * config::tile_height);
-                                        const float max_dx = fmaxf(cx, img_w - cx);
-                                        const float max_dy = fmaxf(cy, img_h - cy);
-                                        const float sensor_r = hypotf(max_dx, max_dy) + pad;
-                                        bool all_outside = true;
-#pragma unroll
-                                        for (int k = 0; k < 16; ++k) {
-                                            const auto pk = native::project<float>(
-                                                lens..., fx, fy, cx, cy,
-                                                sin_m * kCos16[k], sin_m * kSin16[k], cos_m);
-                                            if (!pk.valid)
-                                                continue;
-                                            if (hypotf(pk.mean_x - cx, pk.mean_y - cy) <= sensor_r) {
-                                                all_outside = false;
-                                                break;
+                                    const bool has_sensor_box = (r_max_dx > r_min_dx);
+                                    const float s_min_x = r_min_dx - pad / fx;
+                                    const float s_max_x = r_max_dx + pad / fx;
+                                    const float s_min_y = r_min_dy - pad / fy;
+                                    const float s_max_y = r_max_dy + pad / fy;
+                                    const float th_cap = fminf(domain_lim * 0.9999f, 3.140f);
+
+                                    float cmin_x = (theta_c < domain_lim) ? mean2d.x : 1e30f;
+                                    float cmax_x = (theta_c < domain_lim) ? mean2d.x : -1e30f;
+                                    float cmin_y = (theta_c < domain_lim) ? mean2d.y : 1e30f;
+                                    float cmax_y = (theta_c < domain_lim) ? mean2d.y : -1e30f;
+                                    float global_th_min = circ_contains_pos_z ? 0.0f : 4.0f;
+                                    bool any_edge_hits_sensor = false;
+                                    bool bounds_valid = true;
+
+                                    const auto poly_vertex = [&](const int j) {
+                                        float sn = 0.0f, cs = 1.0f;
+                                        sincosf(static_cast<float>(j) * kTwoPiOverN, &sn, &cs);
+                                        float3 v = make_float3(
+                                            c0.x + cs * c1.x + sn * c2.x,
+                                            c0.y + cs * c1.y + sn * c2.y,
+                                            c0.z + cs * c1.z + sn * c2.z);
+                                        const float inv_v = rsqrtf(fmaxf(dot(v, v), 1e-12f));
+                                        return make_float3(v.x * inv_v, v.y * inv_v, v.z * inv_v);
+                                    };
+                                    const float3 v_first = poly_vertex(0);
+                                    float3 v_prev = v_first;
+                                    for (int j = 1; j <= kPolyN; ++j) {
+                                        const float3 v_curr = (j == kPolyN) ? v_first : poly_vertex(j);
+                                        const float3 a = v_prev;
+                                        const float3 b = v_curr;
+                                        v_prev = v_curr;
+
+                                        // Exact global polar-angle [th_lo, th_hi] on geodesic arc a -> b.
+                                        float cz_min = fminf(a.z, b.z);
+                                        float cz_max = fmaxf(a.z, b.z);
+                                        const float ab = dot(a, b);
+                                        const float denom = (a.z + b.z) * (ab - 1.0f);
+                                        if (fabsf(denom) > 1e-12f) {
+                                            const float t_star = (a.z * ab - b.z) / denom;
+                                            if (t_star > 0.0f && t_star < 1.0f) {
+                                                const float om = 1.0f - t_star;
+                                                const float z_star =
+                                                    (om * a.z + t_star * b.z) *
+                                                    rsqrtf(fmaxf(om * om + t_star * t_star + 2.0f * ab * om * t_star,
+                                                                 1e-12f));
+                                                cz_min = fminf(cz_min, z_star);
+                                                cz_max = fmaxf(cz_max, z_star);
                                             }
                                         }
-                                        if (all_outside) {
+                                        const float th_lo = acosf(fmaxf(fminf(cz_max, 1.0f), -1.0f));
+                                        const float th_hi = acosf(fmaxf(fminf(cz_min, 1.0f), -1.0f));
+                                        global_th_min = fminf(global_th_min, th_lo);
+
+                                        // Exact [cos(phi)] and [sin(phi)] intervals on XY projection of arc a -> b.
+                                        const float ra = hypotf(a.x, a.y);
+                                        const float rb = hypotf(b.x, b.y);
+                                        const float cross_xy = a.x * b.y - a.y * b.x;
+                                        const float dot_xy = a.x * b.x + a.y * b.y;
+                                        float cx_lo = -1.0f, cx_hi = 1.0f, sy_lo = -1.0f, sy_hi = 1.0f;
+                                        if (ra > 1e-6f && rb > 1e-6f &&
+                                            !(fabsf(cross_xy) <= 1e-6f * ra * rb && dot_xy <= 0.0f)) {
+                                            const float cxa = a.x / ra, cxb = b.x / rb;
+                                            const float sya = a.y / ra, syb = b.y / rb;
+                                            cx_lo = fminf(cxa, cxb);
+                                            cx_hi = fmaxf(cxa, cxb);
+                                            sy_lo = fminf(sya, syb);
+                                            sy_hi = fmaxf(sya, syb);
+                                            if ((a.y < 0.0f) != (b.y < 0.0f)) {
+                                                const float ty = a.y / (a.y - b.y);
+                                                const float xc = a.x + ty * (b.x - a.x);
+                                                if (xc >= 0.0f)
+                                                    cx_hi = 1.0f;
+                                                else
+                                                    cx_lo = -1.0f;
+                                            }
+                                            if ((a.x < 0.0f) != (b.x < 0.0f)) {
+                                                const float tx = a.x / (a.x - b.x);
+                                                const float yc = a.y + tx * (b.y - a.y);
+                                                if (yc >= 0.0f)
+                                                    sy_hi = 1.0f;
+                                                else
+                                                    sy_lo = -1.0f;
+                                            }
+                                        }
+
+                                        // Interval-arithmetic fisheye projection bounds over [th_lo_e, th_hi_e].
+                                        const float th_lo_e = fminf(th_lo, th_cap);
+                                        const float th_hi_e = fminf(th_hi, th_cap);
+                                        const float r_lo = fmaxf(eval_radial_fisheye(th_lo_e), 0.0f);
+                                        const float r_hi = fmaxf(eval_radial_fisheye(th_hi_e), r_lo);
+                                        if (!isfinite(r_lo) || !isfinite(r_hi)) {
+                                            bounds_valid = false;
+                                            break;
+                                        }
+                                        const float t_hi = th_hi_e * th_hi_e;
+                                        const float err_x =
+                                            (fabsf(kd[4]) + 3.0f * fabsf(kd[5]) + fabsf(kd[6])) * t_hi +
+                                            fabsf(kd[7]) * t_hi * t_hi;
+                                        const float err_y =
+                                            (3.0f * fabsf(kd[4]) + fabsf(kd[5]) + fabsf(kd[8])) * t_hi +
+                                            fabsf(kd[9]) * t_hi * t_hi;
+                                        const float dx_lo = (cx_lo < 0.0f ? r_hi : r_lo) * cx_lo - err_x;
+                                        const float dx_hi = (cx_hi > 0.0f ? r_hi : r_lo) * cx_hi + err_x;
+                                        const float dy_lo = (sy_lo < 0.0f ? r_hi : r_lo) * sy_lo - err_y;
+                                        const float dy_hi = (sy_hi > 0.0f ? r_hi : r_lo) * sy_hi + err_y;
+
+                                        if (!circ_contains_neg_z) {
+                                            cmin_x = fminf(cmin_x, cx + fx * dx_lo);
+                                            cmax_x = fmaxf(cmax_x, cx + fx * dx_hi);
+                                            cmin_y = fminf(cmin_y, cy + fy * dy_lo);
+                                            cmax_y = fmaxf(cmax_y, cy + fy * dy_hi);
+                                        } else if (th_lo < domain_lim) {
+                                            if (!(dx_hi < s_min_x || dx_lo > s_max_x ||
+                                                  dy_hi < s_min_y || dy_lo > s_max_y)) {
+                                                any_edge_hits_sensor = true;
+                                            }
+                                        }
+                                    }
+
+                                    if (bounds_valid) {
+                                        if (global_th_min >= domain_lim) {
+                                            // Entire oriented ellipsoid lies outside the valid fisheye lens domain.
                                             active = false;
-                                        }
-                                    } else {
-                                        const float u_xy = hypotf(projection.ux, projection.uy);
-                                        if (u_xy > 1e-6f) {
-                                            const float inv_xy = 1.0f / u_xy;
-                                            const float c_h = cosf(half_ang_circ);
-                                            const float s_h = sinf(half_ang_circ);
-                                            const float3 u_dir = make_float3(projection.ux, projection.uy, projection.uz);
-                                            const float3 e_rad = make_float3(
-                                                -u_dir.z * u_dir.x * inv_xy, -u_dir.z * u_dir.y * inv_xy, u_xy);
-                                            const float3 e_tan = make_float3(-u_dir.y * inv_xy, u_dir.x * inv_xy, 0.0f);
-                                            float cmin_x = 1e30f, cmax_x = -1e30f, cmin_y = 1e30f, cmax_y = -1e30f;
-                                            bool cone_ok = true;
-#pragma unroll
-                                            for (int k = 0; k < 16; ++k) {
-                                                float3 dk = make_float3(
-                                                    c_h * u_dir.x + s_h * (kCos16[k] * e_rad.x + kSin16[k] * e_tan.x),
-                                                    c_h * u_dir.y + s_h * (kCos16[k] * e_rad.y + kSin16[k] * e_tan.y),
-                                                    c_h * u_dir.z + s_h * (kCos16[k] * e_rad.z + kSin16[k] * e_tan.z));
-                                                auto pk = native::project<float>(
-                                                    lens..., fx, fy, cx, cy, dk.x, dk.y, dk.z);
-                                                if (!pk.valid) {
-                                                    const float d_xy = hypotf(dk.x, dk.y);
-                                                    const float th_lim = fminf(domain_lim * 0.999f, 3.05f);
-                                                    if (d_xy > 1e-6f) {
-                                                        const float s_lim = sinf(th_lim) / d_xy;
-                                                        pk = native::project<float>(
-                                                            lens..., fx, fy, cx, cy,
-                                                            dk.x * s_lim, dk.y * s_lim, cosf(th_lim));
-                                                    }
-                                                }
-                                                if (!pk.valid) {
-                                                    cone_ok = false;
-                                                    break;
-                                                }
-                                                cmin_x = fminf(cmin_x, pk.mean_x);
-                                                cmax_x = fmaxf(cmax_x, pk.mean_x);
-                                                cmin_y = fminf(cmin_y, pk.mean_y);
-                                                cmax_y = fmaxf(cmax_y, pk.mean_y);
+                                        } else if (circ_contains_neg_z) {
+                                            // Cone encircles -Z: by Jordan curve separation around (0,0) (outside
+                                            // the cone since +Z is excluded), if every valid boundary edge stays
+                                            // strictly outside the full padded sensor, the entire sensor lies in
+                                            // the disjoint interior hole and receives zero physical coverage.
+                                            if (!circ_contains_pos_z && has_sensor_box &&
+                                                s_min_x <= 0.0f && s_max_x >= 0.0f &&
+                                                s_min_y <= 0.0f && s_max_y >= 0.0f &&
+                                                !any_edge_hits_sensor) {
+                                                active = false;
                                             }
-                                            if (cone_ok) {
+                                        } else {
+                                            if (circ_contains_pos_z) {
+                                                cmin_x = fminf(cmin_x, cx);
+                                                cmax_x = fmaxf(cmax_x, cx);
+                                                cmin_y = fminf(cmin_y, cy);
+                                                cmax_y = fmaxf(cmax_y, cy);
+                                            }
+                                            if (cmin_x <= cmax_x && cmin_y <= cmax_y) {
                                                 const float2 cone_mid = make_float2(
                                                     0.5f * (cmin_x + cmax_x), 0.5f * (cmin_y + cmax_y));
                                                 const float cone_ext_x = 0.5f * (cmax_x - cmin_x) + pad;

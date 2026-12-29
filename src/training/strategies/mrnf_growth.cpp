@@ -255,23 +255,55 @@ namespace lfs::training {
             }
             use_burial = true;
         }
-        if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) &&
-            have_gpu_geom &&
-            _ray_depth_state.is_valid() && _ray_depth_state.ndim() == 2 &&
-            _ray_depth_state.device() == Device::CUDA &&
-            _ray_depth_state.shape()[0] == n &&
-            _ray_depth_state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride)) {
+        const float coarse_scale =
+            (_coarse_resolution_cap >= 1.0f) ? 1.0f : (_coarse_resolution_cap >= 0.30f ? 0.5f : 0.25f);
+        const float active_min_focal = _min_cam_focal * coarse_scale;
+        if (!surfel_mode() && peak_rows_on() && std::isfinite(_covered_log_size_floor) && have_gpu_geom &&
+            _camera_hull_valid && active_min_focal > 0.0f) {
+            flush_blend_peak_scale();
+            ensure_peak_rows();
+            const auto window_vis = visibility_accumulator();
+            if (_blend_peak.is_valid() && _blend_peak.device() == Device::CUDA && _blend_peak.numel() == n &&
+                _renders.is_valid() && _renders.device() == Device::CUDA && _renders.numel() == n &&
+                window_vis.is_valid() && window_vis.device() == Device::CUDA && window_vis.numel() > 0) {
+                _blend_peak.sync_to_stream(s);
+                _renders.sync_to_stream(s);
+                window_vis.sync_to_stream(s);
+                burial.means = _splat_data->means().ptr<float>();
+                burial.log_scales = _splat_data->scaling_raw().ptr<float>();
+                burial.raw_opacities = _splat_data->opacity_raw().ptr<float>();
+                burial.giant_log_size_floor = _covered_log_size_floor;
+                burial.cloud_filter.blend_peak = _blend_peak.ptr<float>();
+                burial.cloud_filter.renders = _renders.ptr<float>();
+                burial.cloud_filter.window_vis = window_vis.ptr<float>();
+                burial.cloud_filter.window_vis_size = window_vis.numel();
+                burial.cloud_filter.cam_centroid_x = _cam_centroid[0];
+                burial.cloud_filter.cam_centroid_y = _cam_centroid[1];
+                burial.cloud_filter.cam_centroid_z = _cam_centroid[2];
+                burial.cloud_filter.cam_max_radius = 1.10f * _orbit_radius + 2.0f;
+                burial.cloud_filter.min_focal_px = active_min_focal;
+                burial.cloud_filter.rs_omega_shear = _rs_omega_shear;
+                burial.cloud_filter.rs_dt_shear = _rs_dt_shear;
+                use_burial = true;
+            }
+        }
+        if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) && have_gpu_geom) {
             _support_envelope.grid().sync_to_stream(s);
-            _ray_depth_state.sync_to_stream(s);
             burial.env = _support_envelope.kernel_params();
             burial.means = _splat_data->means().ptr<float>();
             burial.log_scales = _splat_data->scaling_raw().ptr<float>();
             burial.raw_opacities = _splat_data->opacity_raw().ptr<float>();
-            burial.ray_depth_state = _ray_depth_state.ptr<float>();
             burial.giant_log_size_floor = _covered_log_size_floor;
             burial.ray_min_depth = 0.50f * burial.env.floor_margin;
             burial.ray_min_plunge_tan = 0.20f;
             burial.faint_opacity_cutoff = 0.05f;
+            if (_ray_depth_state.is_valid() && _ray_depth_state.ndim() == 2 &&
+                _ray_depth_state.device() == Device::CUDA &&
+                _ray_depth_state.shape()[0] == n &&
+                _ray_depth_state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride)) {
+                _ray_depth_state.sync_to_stream(s);
+                burial.ray_depth_state = _ray_depth_state.ptr<float>();
+            }
             use_burial = true;
         }
         if (_refine_weight_max.device() == Device::CUDA &&

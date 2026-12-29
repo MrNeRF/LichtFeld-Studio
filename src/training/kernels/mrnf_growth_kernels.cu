@@ -53,9 +53,16 @@ namespace lfs::training::mrnf_strategy {
                     have_scales ? burial.log_scales + 3 * i : nullptr,
                     burial.rotations ? burial.rotations + 4 * i : nullptr);
             }
+            bool positive_support = false;
+            bool coherent_positive_support = false;
             if (burial.signed_evidence != nullptr) {
                 const auto ev = signed_evidence::evaluate(
                     burial.signed_evidence + i * static_cast<size_t>(signed_evidence::kStateStride));
+                positive_support = signed_evidence::has_strong_positive_consensus(ev) ||
+                                   (ev.signed_ratio > 0.10f && ev.n_eff >= 1.5f);
+                coherent_positive_support = signed_evidence::has_strong_positive_consensus(ev) ||
+                                            (ev.pos_observers >= 2 && ev.n_eff >= 1.5f &&
+                                             ev.signed_ratio > 0.55f && ev.coherence > 0.40f);
                 if (clearance_pen > 0.0f && ((burial.rotations && clearance_pen > 0.15f) ||
                                              !signed_evidence::has_strong_positive_consensus(ev))) {
                     if (clearance_pen > 0.35f) {
@@ -76,30 +83,40 @@ namespace lfs::training::mrnf_strategy {
                 const float keep = 1.0f - clearance_pen;
                 w *= keep * keep;
             }
-            if (burial.env.grid != nullptr && have_means && have_scales &&
-                burial.raw_opacities != nullptr && burial.ray_depth_state != nullptr && is_giant) {
-                const float* row = burial.ray_depth_state + i * 6u;
-                if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
-                    const float mx = burial.means[i * 3u + 0u];
-                    const float my = burial.means[i * 3u + 1u];
-                    const float mz = burial.means[i * 3u + 2u];
-                    if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
-                        const SupportEnvelopeParams& env = burial.env;
-                        const float u_a = row[0] * env.e1_x + row[1] * env.e1_y + row[2] * env.e1_z;
-                        const float v_a = row[0] * env.e2_x + row[1] * env.e2_y + row[2] * env.e2_z;
-                        const float h_a = row[0] * env.n_x + row[1] * env.n_y + row[2] * env.n_z;
-                        const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
-                        const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
-                        const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
-                        const bool buried =
-                            eval_local_burial_dev(env, u_m, v_m, h_m, h_a, 0.0f) ||
-                            eval_observer_ray_crossing_dda_dev(
-                                env, u_a, v_a, h_a, u_m, v_m, h_m,
-                                burial.ray_min_depth, burial.ray_min_plunge_tan);
-                        if (buried) {
-                            const float op = 1.0f / (1.0f + expf(-burial.raw_opacities[i]));
-                            w = (op < burial.faint_opacity_cutoff) ? 0.0f : fminf(w, x);
+            // Prevent actively occluded oversized volumetric clouds from hijacking NEED growth,
+            // using the exact same mip-safe, window-visible, positive-support-aware predicate as decay.
+            if (is_oversized_occluded_cloud(
+                    i, burial.cloud_filter, burial.means, burial.log_scales, burial.raw_opacities,
+                    burial.giant_log_size_floor, coherent_positive_support)) {
+                return 0.0f;
+            }
+            if (!positive_support && burial.env.grid != nullptr && have_means && have_scales &&
+                burial.raw_opacities != nullptr && is_giant) {
+                const float mx = burial.means[i * 3u + 0u];
+                const float my = burial.means[i * 3u + 1u];
+                const float mz = burial.means[i * 3u + 2u];
+                if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
+                    const SupportEnvelopeParams& env = burial.env;
+                    bool buried = is_buried_below_support_envelope(env, mx, my, mz);
+                    if (!buried && burial.ray_depth_state != nullptr) {
+                        const float* row = burial.ray_depth_state + i * 6u;
+                        if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
+                            const float u_a = row[0] * env.e1_x + row[1] * env.e1_y + row[2] * env.e1_z;
+                            const float v_a = row[0] * env.e2_x + row[1] * env.e2_y + row[2] * env.e2_z;
+                            const float h_a = row[0] * env.n_x + row[1] * env.n_y + row[2] * env.n_z;
+                            const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
+                            const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
+                            const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
+                            buried =
+                                eval_local_burial_dev(env, u_m, v_m, h_m, h_a, 0.0f) ||
+                                eval_observer_ray_crossing_dda_dev(
+                                    env, u_a, v_a, h_a, u_m, v_m, h_m,
+                                    burial.ray_min_depth, burial.ray_min_plunge_tan);
                         }
+                    }
+                    if (buried) {
+                        // Verified buried giants must not reproduce into subterranean cloud layers.
+                        return 0.0f;
                     }
                 }
             }

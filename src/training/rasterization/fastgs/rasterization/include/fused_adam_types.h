@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lfs/training/camera_clearance.cuh"
+#include "lfs/training/support_envelope.cuh"
 #include <cstddef>
 #include <cstdint>
 
@@ -216,6 +217,7 @@ namespace fast_lfs::rasterization {
         float ray_depth_far_limit = 0.0f; // the rasterizer's far plane, world units
         bool ray_depth_symmetric = false;
         lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope{};
         // SERV-inspired signed multiview opacity-gradient evidence [N, kStateStride] float32; null: off.
         float* signed_evidence = nullptr;
         int signed_evidence_n = 0;

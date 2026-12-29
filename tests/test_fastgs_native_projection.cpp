@@ -950,6 +950,224 @@ namespace {
         const auto diag_out = fastgs_render(diag_cam, diag_splat);
         const float px_alpha = diag_out.alpha[size_t{3390} * 3840 + 2927];
         EXPECT_GT(px_alpha, 0.004f);
+
+        // 4. Rear-hemisphere antipode-wrapping off-sensor splats (non-enclosing: d_mahal2 > k2,
+        // cone stays strictly outside the sensor corner radius) must NEVER bleed onto visible pixels.
+        for (const float sigma : {0.0929f, 0.0930f, 0.15f}) {
+            const float th_wrap = 2.70f;
+            auto wrap_splat = single_gaussian(
+                {0.f, std::sin(th_wrap), std::cos(th_wrap)},
+                {std::log(sigma), std::log(sigma), std::log(sigma)},
+                {1.f, 0.f, 0.f, 0.f}, std::log(0.9f / 0.1f));
+            const auto wrap_out = fastgs_render(cam, wrap_splat);
+            EXPECT_EQ(std::accumulate(wrap_out.alpha.begin(), wrap_out.alpha.end(), 0.0), 0.0)
+                << "rear antipode-wrapping/enclosing splat bled with sigma=" << sigma;
+        }
+
+        // 5. Elongated on-sensor rear-hemisphere Gaussians whose bounding sphere encloses the camera
+        // or reaches the antipode, while the actual oriented ellipsoid stays compact and visible,
+        // must NOT be falsely culled (ray-aligned along u at theta=1.68 rad, azimuth=0).
+        {
+            // Rotate local +X axis onto u = (sin(th), 0, cos(th)) via Ry(th - pi/2).
+            const float half_rot = 0.5f * (th_diag - 1.5707963268f);
+            const std::array<float, 4> q_ray = {std::cos(half_rot), 0.f, std::sin(half_rot), 0.f};
+            for (const float long_sigma : {0.295f, 0.300f}) {
+                auto elongated = single_gaussian(
+                    {std::sin(th_diag), 0.f, std::cos(th_diag)},
+                    {std::log(long_sigma), std::log(0.005f), std::log(0.005f)},
+                    q_ray, std::log(0.9f / 0.1f));
+                const auto elong_out = fastgs_render(diag_cam, elongated);
+                // Center projects to (1920 + 1101 * 1.68, 1920) = (3769.68, 1920).
+                const float center_alpha = elong_out.alpha[size_t{1920} * 3840 + 3770];
+                EXPECT_GT(center_alpha, 0.5f)
+                    << "legitimate elongated on-sensor rear fisheye splat falsely culled at sigma=" << long_sigma;
+            }
+        }
+
+        // 6. Oblique asymmetric tangential-ray rear fisheye Gaussian (long axis halfway between u_dir
+        // and e_tan): strongly asymmetric s_tan bounds must still capture the interior X extremum at
+        // azimuth 0 without culling the on-sensor Gaussian center.
+        {
+            // Build orthonormal basis with col0 = (u_dir + e_tan)/sqrt(2), col2 = e_rad, col1 = col2 x col0.
+            // Here u_dir = (sin(th), 0, cos(th)), e_tan = (0, 1, 0), e_rad = (-cos(th), 0, sin(th)).
+            // Rotating Ry(th - pi/2) maps +X -> u_dir, +Y -> e_tan, +Z -> -e_rad; then Rz(pi/4) tilts +X
+            // halfway toward +Y (e_tan).
+            const float ha = 0.5f * (th_diag - 1.5707963268f);
+            const float hb = 0.5f * (3.1415926535f * 0.25f);
+            // Quaternion product q_y(ha) * q_z(hb):
+            const std::array<float, 4> q_oblique = {
+                std::cos(ha) * std::cos(hb),
+                std::sin(ha) * std::sin(hb),
+                std::sin(ha) * std::cos(hb),
+                std::cos(ha) * std::sin(hb),
+            };
+            auto oblique = single_gaussian(
+                {std::sin(th_diag), 0.f, std::cos(th_diag)},
+                {std::log(0.35f), std::log(0.005f), std::log(0.005f)},
+                q_oblique, std::log(0.9f / 0.1f));
+            const auto ob_out = fastgs_render(diag_cam, oblique);
+            const float center_alpha = ob_out.alpha[size_t{1920} * 3840 + 3770];
+            EXPECT_GT(center_alpha, 0.5f)
+                << "asymmetric oblique rear fisheye splat falsely culled by sparse cone sampling";
+        }
+
+        // 7. Crop-invariance for A <= 0 non-enclosing rear fisheye Gaussian (15 deg radial tilt):
+        // rendering a tile ending at X = 3760 (excluding projected center X = 3769.68) must match the
+        // full-frame alpha on overlapping pixels (e.g., X = 3740, Y = 1920).
+        {
+            const float tilt_rad = 15.f * 3.1415926535f / 180.f;
+            // Ry(th_diag - pi/2 - tilt_rad) tilts local +X 15 deg from u_dir toward +e_rad.
+            const float h_tilt = 0.5f * (th_diag - 1.5707963268f - tilt_rad);
+            const std::array<float, 4> q_tilt = {std::cos(h_tilt), 0.f, std::sin(h_tilt), 0.f};
+            auto tilted = single_gaussian(
+                {std::sin(th_diag), 0.f, std::cos(th_diag)},
+                {std::log(0.32f), std::log(0.005f), std::log(0.005f)},
+                q_tilt, std::log(0.9f / 0.1f));
+            const auto full_out = fastgs_render(diag_cam, tilted);
+            Tensor bg = Tensor::zeros({3}, Device::CUDA);
+            auto tile_fwd = fast_rasterize_forward(diag_cam, tilted, bg, 3600, 1888, 160, 64, false);
+            ASSERT_TRUE(tile_fwd);
+            const auto tile_alpha = tile_fwd->first.alpha.cpu().contiguous().to_vector();
+            const float full_px = full_out.alpha[size_t{1920} * 3840 + 3740];
+            const float tile_px = tile_alpha[size_t{1920 - 1888} * 160 + (3740 - 3600)];
+            EXPECT_GT(full_px, 0.2f);
+            EXPECT_NEAR(tile_px, full_px, 1e-5f)
+                << "rear fisheye visibility depended on render crop tile";
+        }
+
+        // 8. Off-sensor near-antipode Gaussian whose support reaches far into the visible sensor
+        //    (D=1m, theta=1.80 rad, az=0, sigma=0.29m, op=0.9: theta_min=0.526, theta_max=3.074)
+        //    must NOT be rejected by an antipode threshold — for BOTH static and rolling-shutter cameras.
+        {
+            const float th_ant = 1.80f;
+            auto near_ant = single_gaussian(
+                {std::sin(th_ant), 0.f, std::cos(th_ant)},
+                {std::log(0.29f), std::log(0.29f), std::log(0.29f)},
+                {1.f, 0.f, 0.f, 0.f}, std::log(0.9f / 0.1f));
+            const auto ant_out = fastgs_render(diag_cam, near_ant);
+            EXPECT_GT(ant_out.alpha[size_t{1920} * 3840 + 3800], 0.80f)
+                << "visible near-antipode rear fisheye splat falsely culled (static)";
+
+            // Identical start/end rolling-shutter pose (valid rolling-shutter camera configuration):
+            // variance inflation must never convert physical containment into complete rejection.
+            Camera rs_diag_cam = make_camera(CameraModelType::FISHEYE, {0.f, 0.f, 0.f, 0.f}, {},
+                                             1101.f, 1101.f, 1920.f, 1920.f, 3840, 3840, Device::CUDA);
+            const std::array<float, 16> I16 = {1.f, 0.f, 0.f, 0.f,
+                                               0.f, 1.f, 0.f, 0.f,
+                                               0.f, 0.f, 1.f, 0.f,
+                                               0.f, 0.f, 0.f, 1.f};
+            rs_diag_cam.set_rolling_shutter_poses(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM, I16, I16);
+            const auto rs_out = fastgs_render(rs_diag_cam, near_ant);
+            EXPECT_GT(rs_out.alpha[size_t{1920} * 3840 + 3800], 0.80f)
+                << "visible near-antipode rear fisheye splat falsely culled (rolling shutter)";
+        }
+
+        // 9. Strongly anisotropic rear-hemisphere Gaussian (D=1m, theta=1.72, az=1.53,
+        //    sigmas=(0.30, 0.10, 1.50) aligned with u_dir, e_rad, e_tan): interval-arithmetic
+        //    circumscribed cone bounds must preserve valid coverage at pixel (3824, 3616) (alpha ~0.40).
+        {
+            const float th = 1.72f, az = 1.53f;
+            const float ca = std::cos(az), sa = std::sin(az);
+            const float st = std::sin(th), ct = std::cos(th);
+            // Columns of R_g = [u_dir, e_rad, e_tan] (right-handed: u_dir x e_rad = e_tan? Check:
+            // u = (st*ca, st*sa, ct), e_rad = (-ct*ca, -ct*sa, st), e_tan = (-sa, ca, 0).
+            // u x e_rad = (st*sa*st - ct*(-ct*sa), ct*(-ct*ca) - st*ca*st, st*ca*(-ct*sa) - st*sa*(-ct*ca))
+            //           = (sa, -ca, 0) = -e_tan, so col2 = -e_tan = (sa, -ca, 0) gives det = +1!).
+            const float R[3][3] = {
+                {st * ca, -ct * ca, sa},
+                {st * sa, -ct * sa, -ca},
+                {ct, st, 0.f},
+            };
+            // Convert rotation matrix R to unit quaternion (w, x, y, z).
+            const float tr = R[0][0] + R[1][1] + R[2][2];
+            float qw, qx, qy, qz;
+            if (tr > 0.f) {
+                const float s = 2.f * std::sqrt(tr + 1.f);
+                qw = 0.25f * s;
+                qx = (R[2][1] - R[1][2]) / s;
+                qy = (R[0][2] - R[2][0]) / s;
+                qz = (R[1][0] - R[0][1]) / s;
+            } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+                const float s = 2.f * std::sqrt(1.f + R[0][0] - R[1][1] - R[2][2]);
+                qw = (R[2][1] - R[1][2]) / s;
+                qx = 0.25f * s;
+                qy = (R[0][1] + R[1][0]) / s;
+                qz = (R[0][2] + R[2][0]) / s;
+            } else if (R[1][1] > R[2][2]) {
+                const float s = 2.f * std::sqrt(1.f + R[1][1] - R[0][0] - R[2][2]);
+                qw = (R[0][2] - R[2][0]) / s;
+                qx = (R[0][1] + R[1][0]) / s;
+                qy = 0.25f * s;
+                qz = (R[1][2] + R[2][1]) / s;
+            } else {
+                const float s = 2.f * std::sqrt(1.f + R[2][2] - R[0][0] - R[1][1]);
+                qw = (R[1][0] - R[0][1]) / s;
+                qx = (R[0][2] + R[2][0]) / s;
+                qy = (R[1][2] + R[2][1]) / s;
+                qz = 0.25f * s;
+            }
+            auto aniso = single_gaussian(
+                {st * ca, st * sa, ct},
+                {std::log(0.30f), std::log(0.10f), std::log(1.50f)},
+                {qw, qx, qy, qz}, std::log(0.9f / 0.1f));
+            const auto aniso_out = fastgs_render(diag_cam, aniso);
+            EXPECT_GT(aniso_out.alpha[size_t{3616} * 3840 + 3824], 0.35f)
+                << "strongly anisotropic rear fisheye splat clipped valid coverage at (3824, 3616)";
+        }
+
+        // 10. Rim continuity for camera-containing elongated rear fisheye splat (f=1101, 3840^2,
+        //     D=1m, ray-aligned scales=(0.31, 0.005, 0.005), op=0.9): moving projected center
+        //     from X=3839.5 (on sensor) to X=3840.5 (0.5 px outside sensor) must NOT create a
+        //     discontinuous cull cliff at pixel (3839, 1920) for either static or rolling shutter.
+        {
+            Camera rs_rim_cam = make_camera(CameraModelType::FISHEYE, {0.f, 0.f, 0.f, 0.f}, {},
+                                            1101.f, 1101.f, 1920.f, 1920.f, 3840, 3840, Device::CUDA);
+            const std::array<float, 16> I16 = {1.f, 0.f, 0.f, 0.f,
+                                               0.f, 1.f, 0.f, 0.f,
+                                               0.f, 0.f, 1.f, 0.f,
+                                               0.f, 0.f, 0.f, 1.f};
+            rs_rim_cam.set_rolling_shutter_poses(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM, I16, I16);
+            for (const float target_x : {3839.5f, 3840.5f}) {
+                const float th_rim = (target_x - 1920.f) / 1101.f;
+                const float half_rot = 0.5f * (th_rim - 1.5707963268f);
+                const std::array<float, 4> q_rim = {std::cos(half_rot), 0.f, std::sin(half_rot), 0.f};
+                auto rim = single_gaussian(
+                    {std::sin(th_rim), 0.f, std::cos(th_rim)},
+                    {std::log(0.31f), std::log(0.005f), std::log(0.005f)},
+                    q_rim, std::log(0.9f / 0.1f));
+                const auto static_out = fastgs_render(diag_cam, rim);
+                const auto rs_out = fastgs_render(rs_rim_cam, rim);
+                EXPECT_GT(static_out.alpha[size_t{1920} * 3840 + 3839], 0.85f)
+                    << "static rim discontinuity at X=" << target_x;
+                EXPECT_GT(rs_out.alpha[size_t{1920} * 3840 + 3839], 0.85f)
+                    << "rolling-shutter rim discontinuity at X=" << target_x;
+            }
+        }
+
+        // 11. Moving rolling-shutter fisheye camera (3840x1080, f=1101, c=(1920,540), w2c Z from
+        //     +0.2 to -0.2 m, theta=1.68, scales=(0.004, 0.08, 0.004), op=0.9, mip=false):
+        //     scanline shear + readout sweep validly illuminates pixel (3822, 669) with alpha ~0.615
+        //     and must NOT be discarded by single-pose static cone tightening.
+        {
+            Camera rs_move_cam = make_camera(CameraModelType::FISHEYE, {0.f, 0.f, 0.f, 0.f}, {},
+                                             1101.f, 1101.f, 1920.f, 540.f, 3840, 1080, Device::CUDA);
+            const std::array<float, 16> w2c_start = {1.f, 0.f, 0.f, 0.f,
+                                                     0.f, 1.f, 0.f, 0.f,
+                                                     0.f, 0.f, 1.f, 0.2f,
+                                                     0.f, 0.f, 0.f, 1.f};
+            const std::array<float, 16> w2c_end = {1.f, 0.f, 0.f, 0.f,
+                                                   0.f, 1.f, 0.f, 0.f,
+                                                   0.f, 0.f, 1.f, -0.2f,
+                                                   0.f, 0.f, 0.f, 1.f};
+            rs_move_cam.set_rolling_shutter_poses(lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM, w2c_start, w2c_end);
+            auto moving_splat = single_gaussian(
+                {std::sin(1.68f), 0.f, std::cos(1.68f)},
+                {std::log(0.004f), std::log(0.08f), std::log(0.004f)},
+                {1.f, 0.f, 0.f, 0.f}, std::log(0.9f / 0.1f));
+            const auto move_out = fastgs_render(rs_move_cam, moving_splat);
+            EXPECT_GT(move_out.alpha[size_t{669} * 3840 + 3822], 0.55f)
+                << "moving rolling-shutter fisheye contribution discarded by single-pose cone";
+        }
     }
 
     TEST(FastGSNativeRender, MultistepMrnfSparseBackwardMatchesDense) {

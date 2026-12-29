@@ -389,7 +389,8 @@ namespace lfs::training::mrnf_strategy {
         float median_scale,
         float max_logit,
         size_t N,
-        uint64_t seed) {
+        uint64_t seed,
+        const SupportEnvelopeParams support_envelope) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -418,10 +419,19 @@ namespace lfs::training::mrnf_strategy {
         const float4 n = curand_normal4(&rng);
         const float noise_xyz[3] = {n.x, n.y, n.z};
 
+        float old_xyz[3];
+        float new_xyz[3];
         for (int d = 0; d < 3; ++d) {
+            old_xyz[d] = means[idx * 3 + d];
             const float noise = noise_xyz[d] * weight;
             const float clamped_noise = fminf(fmaxf(noise, -median_scale), median_scale);
-            means[idx * 3 + d] += clamped_noise;
+            new_xyz[d] = old_xyz[d] + clamped_noise;
+        }
+        if (support_envelope.grid != nullptr) {
+            clamp_descent_against_support_envelope(support_envelope, old_xyz, new_xyz);
+        }
+        for (int d = 0; d < 3; ++d) {
+            means[idx * 3 + d] = new_xyz[d];
         }
     }
 
@@ -436,7 +446,8 @@ namespace lfs::training::mrnf_strategy {
         float median_scale,
         size_t N,
         uint64_t seed,
-        void* stream) {
+        void* stream,
+        const SupportEnvelopeParams* support_envelope) {
 
         if (N == 0)
             return;
@@ -456,11 +467,13 @@ namespace lfs::training::mrnf_strategy {
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
+        const SupportEnvelopeParams env_arg =
+            support_envelope ? *support_envelope : SupportEnvelopeParams{};
 
         mrnf_noise_injection_kernel<<<blocks, threads, 0, s>>>(
             means, raw_opacities, vis_count,
             frozen_mask, frozen_mask_size,
-            lr_mean, noise_weight, median_scale, max_logit, N, seed);
+            lr_mean, noise_weight, median_scale, max_logit, N, seed, env_arg);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.noise_injection");
     }
 
@@ -483,7 +496,10 @@ namespace lfs::training::mrnf_strategy {
         const float* __restrict__ means,
         const CameraClearanceParams camera_clearance,
         const float* __restrict__ signed_evidence,
-        const float* __restrict__ rotations) {
+        const float* __restrict__ rotations,
+        const SupportEnvelopeParams support_envelope,
+        const float covered_log_size_floor,
+        const OccludedCloudFilterParams cloud_filter) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -534,8 +550,37 @@ namespace lfs::training::mrnf_strategy {
             }
         }
 
+        // 2 equal positive EMA observations yield n_eff ~= 1.9965, so require n_eff >= 1.5
+        // (never rejecting genuinely dual-supported surfaces due to EMA rounding).
+        const bool positive_support =
+            have_ev && (signed_evidence::has_strong_positive_consensus(ev) ||
+                        (ev.signed_ratio > 0.10f && ev.n_eff >= 1.5f));
+        const bool coherent_positive_support =
+            have_ev && (signed_evidence::has_strong_positive_consensus(ev) ||
+                        (ev.pos_observers >= 2 && ev.n_eff >= 1.5f &&
+                         ev.signed_ratio > 0.55f && ev.coherence > 0.40f));
+
+        // Preserve RenderedOnly and positive multi-view surface support across burial classification
+        // so sparse lower surfaces on multi-level terrain or unseen views are never destructively eroded.
+        const bool buried_below_support =
+            !is_planar_wall && !positive_support &&
+            (!RenderedOnly || rendered_count[idx] > 0.0f) &&
+            support_envelope.grid != nullptr && means != nullptr &&
+            is_buried_below_support_envelope(
+                support_envelope, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
+
+        // Revoke keep-covered reach shelter and tighten oversized scale ONLY on actively occluded
+        // giant volumetric backing clouds using the shared mip-safe, positive-support-aware predicate.
+        const bool oversized_occluded_cloud =
+            !is_planar_wall && !buried_below_support &&
+            (!RenderedOnly || rendered_count[idx] > 0.0f) &&
+            is_oversized_occluded_cloud(
+                idx, cloud_filter, means, log_scales, raw_opacities,
+                covered_log_size_floor, coherent_positive_support);
+
         // Both decays scale by the row's reach (1 without one); reach 1 gives exactly the plain decay.
-        const float r = (clearance_pen > 0.0f || evidence_decay_boost > 0.0f)
+        const float r = (clearance_pen > 0.0f || evidence_decay_boost > 0.0f ||
+                         buried_below_support || oversized_occluded_cloud)
                             ? 1.0f
                             : (reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f);
         const float t_shrink = (1.0f - train_t) * r;
@@ -543,13 +588,19 @@ namespace lfs::training::mrnf_strategy {
         const float opacity_delta = opacity_decay * t_shrink;
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
-        if ((clearance_pen > 0.0f || !RenderedOnly || rendered_count[idx] > 0.0f) &&
+        if ((clearance_pen > 0.0f ||
+             !RenderedOnly || rendered_count[idx] > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             const float op = d_sigmoid(raw_opacities[idx]);
             float eff_delta = opacity_delta;
-            const float total_boost = fmaxf(4.0f * clearance_pen, evidence_decay_boost);
+            const float total_boost = fmaxf(
+                fmaxf(4.0f * clearance_pen, evidence_decay_boost),
+                buried_below_support ? 1.5f : 0.0f);
             if (total_boost > 0.0f) {
                 eff_delta = opacity_delta * (1.0f + total_boost);
+            } else if (oversized_occluded_cloud) {
+                // Plain 1x base decay (removes OpaquePreserving immunity without amplifying decay rate).
+                eff_delta = opacity_delta;
             } else if (is_planar_wall) {
                 // Verified planar LiDAR walls: pure (1 - op)^2 relief stops o ~= 0.999
                 // wall surfels from eroding every refine while translucent haze still decays.
@@ -599,6 +650,8 @@ namespace lfs::training::mrnf_strategy {
                 // slivers while keeping strong scale decay on translucent floaters.
                 const float op_s = d_sigmoid(raw_opacities[idx]);
                 eff_scale_decay *= (0.15f + 0.85f * fmaxf(1.0f - op_s * op_s, 0.0f));
+            } else if (oversized_occluded_cloud && scale_decay > 0.0f) {
+                eff_scale_decay = fmaxf(eff_scale_decay, 0.14f);
             }
             return 1.0f - eff_scale_decay * t_shrink;
         }();
@@ -662,7 +715,10 @@ namespace lfs::training::mrnf_strategy {
         const float* means,
         const CameraClearanceParams* camera_clearance,
         const float* signed_evidence,
-        const float* rotations) {
+        const float* rotations,
+        const SupportEnvelopeParams* support_envelope,
+        const float covered_log_size_floor,
+        const OccludedCloudFilterParams* cloud_filter) {
 
         if (N == 0)
             return;
@@ -679,6 +735,10 @@ namespace lfs::training::mrnf_strategy {
 
         const CameraClearanceParams clearance_arg =
             camera_clearance ? *camera_clearance : CameraClearanceParams{};
+        const SupportEnvelopeParams envelope_arg =
+            support_envelope ? *support_envelope : SupportEnvelopeParams{};
+        const OccludedCloudFilterParams cloud_arg =
+            cloud_filter ? *cloud_filter : OccludedCloudFilterParams{};
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
@@ -690,14 +750,16 @@ namespace lfs::training::mrnf_strategy {
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence, rotations);
+                        means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                        cloud_arg);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence, rotations);
+                        means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                        cloud_arg);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -706,14 +768,16 @@ namespace lfs::training::mrnf_strategy {
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence, rotations);
+                        means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                        cloud_arg);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                        means, clearance_arg, signed_evidence, rotations);
+                        means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                        cloud_arg);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -723,14 +787,16 @@ namespace lfs::training::mrnf_strategy {
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                    means, clearance_arg, signed_evidence, rotations);
+                    means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                    cloud_arg);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
-                    means, clearance_arg, signed_evidence, rotations);
+                    means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
+                    cloud_arg);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

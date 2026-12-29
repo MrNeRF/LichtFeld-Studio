@@ -9,7 +9,10 @@
 namespace lfs::training {
 
     inline constexpr float kPerSplatMeanStepRatioMin = 1.0f;
-    inline constexpr float kPerSplatMeanStepRatioMax = 300.0f;
+    // Cap far-field per-splat mobility so isolated large-kNN peripheral points cannot teleport
+    // dozens of meters per refine window into the scene or underground while distant background
+    // ridges/skylines still retain 16x ordinary step mobility (alongside ray_depth_step).
+    inline constexpr float kPerSplatMeanStepRatioMax = 16.0f;
 
 #ifdef __CUDACC__
     __device__ __forceinline__ float per_splat_mean_step_ratio(

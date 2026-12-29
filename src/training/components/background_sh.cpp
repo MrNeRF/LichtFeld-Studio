@@ -3133,7 +3133,9 @@ namespace lfs::training {
         Tensor& sky_cnt,
         Tensor& fg_cnt,
         const Tensor& fg_bwd_mask, const Tensor& corrected_sky,
-        const FastRasterizeContext* render) const {
+        const FastRasterizeContext* render,
+        const Tensor& log_scales,
+        const Tensor& rotations) const {
         if (!means.is_valid() || !raw_opacities.is_valid() || !values_.is_valid() ||
             !raw_render_chw.is_valid() || !corr_render_chw.is_valid() || !photo_chw.is_valid() ||
             !seal_depth.is_valid() || !rendered_alpha.is_valid() || !rendered_depth.is_valid() ||
@@ -3151,20 +3153,26 @@ namespace lfs::training {
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         auto view = sky_camera(camera);
         scale_background_ray_camera(view, static_cast<int>(raw_render_chw.shape()[2]), static_cast<int>(raw_render_chw.shape()[1]));
-        if (render && camera.has_rolling_shutter()) {
-            view.shutter = render->forward_ctx.rolling.params;
-            view.fx = render->focal_x;
-            view.fy = render->focal_y;
-            view.cx = render->center_x;
-            view.cy = render->center_y;
+        if (render) {
+            view.mip_filter = render->mip_filter;
+            if (camera.has_rolling_shutter()) {
+                view.shutter = render->forward_ctx.rolling.params;
+                view.fx = render->focal_x;
+                view.fy = render->focal_y;
+                view.cx = render->center_x;
+                view.cy = render->center_y;
+            }
             const auto& lens = render->forward_ctx.lens;
-            view.radial_limit = lens.domain_limit;
+            if (lens.domain_limit > 0.0f)
+                view.radial_limit = lens.domain_limit;
             view.render_min_dx = lens.render_min_dx;
             view.render_max_dx = lens.render_max_dx;
             view.render_min_dy = lens.render_min_dy;
             view.render_max_dy = lens.render_max_dy;
         }
         if (view.model != sky::kModelPinhole && !view.calibrated)
+            return false;
+        if (means.ndim() != 2 || means.shape()[1] != 3)
             return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
         const size_t img_h = static_cast<size_t>(view.height);
@@ -3244,6 +3252,20 @@ namespace lfs::training {
         make_home(vis_cnt, stream);
         make_home(sky_cnt, stream);
         make_home(fg_cnt, stream);
+        Tensor scales_c;
+        const float* scales_ptr = nullptr;
+        Tensor rots_c;
+        const float* rots_ptr = nullptr;
+        if (log_scales.is_valid() && rotations.is_valid() &&
+            log_scales.device() == Device::CUDA && rotations.device() == Device::CUDA &&
+            log_scales.dtype() == DataType::Float32 && rotations.dtype() == DataType::Float32 &&
+            log_scales.ndim() == 2 && log_scales.shape()[0] >= n && log_scales.shape()[1] == 3 &&
+            rotations.ndim() == 2 && rotations.shape()[0] >= n && rotations.shape()[1] == 4) {
+            scales_c = contiguous_on(log_scales, stream);
+            rots_c = contiguous_on(rotations, stream);
+            scales_ptr = scales_c.ptr<float>();
+            rots_ptr = rots_c.ptr<float>();
+        }
         kernels::launch_accumulate_sfm_sky_evidence(
             means_in.ptr<float>(), raw_opacities_in.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
@@ -3251,7 +3273,8 @@ namespace lfs::training {
             sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
-            reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream, kernels::FloatImageView(sky_in));
+            reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream, kernels::FloatImageView(sky_in),
+            scales_ptr, rots_ptr);
         return true;
     }
 

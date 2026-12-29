@@ -367,7 +367,9 @@ namespace lfs::training {
             lfs::core::Tensor& fg_cnt,
             const lfs::core::Tensor& fg_bwd_mask = {},
             const lfs::core::Tensor& corrected_sky = {},
-            const FastRasterizeContext* render = nullptr) const;
+            const FastRasterizeContext* render = nullptr,
+            const lfs::core::Tensor& log_scales = {},
+            const lfs::core::Tensor& rotations = {}) const;
 
         // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
         [[nodiscard]] size_t suppress_sfm_sky_redundant(

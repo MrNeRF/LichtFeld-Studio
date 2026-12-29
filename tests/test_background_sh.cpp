@@ -1350,11 +1350,220 @@ TEST(BackgroundShTest, SfmSkyEvidenceEnforcesOcclusionExposureInvarianceAndSurfa
     EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
     EXPECT_EQ(vis.cpu().to_vector()[1], 0);
 
-    // 6) Non-direct (fg_bwd_mask = 255) pixels never accumulate sky_cnt even if seal_depth == -2.
+    // 6) Non-direct (fg_bwd_mask = 255) pixels never accumulate sky_cnt AND never self-validate fg_cnt
+    //    on geometrically open sky (seal_depth == -2) matching sky appearance.
     const auto fg_bwd_blocked = Tensor::full({H, W}, static_cast<uint8_t>(255), Device::CUDA, DataType::UInt8);
     EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
                                                 alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_blocked));
     EXPECT_EQ(sky_c.cpu().to_vector()[0], 1); // still 1, not incremented on propagated/blocked mask
+    EXPECT_EQ(fg_c.cpu().to_vector()[0], 1);  // still 1, clipped/blocked open sky must NOT earn fg_cnt!
+
+    // 6b) Giant cloud behind an occluding wall whose center is occluded (depth=22.4m vs rd=11.18m)
+    //     while its 1.5-sigma wing pokes into unoccluded open sky earns sky_cnt via footprint wing sampling.
+    {
+        std::vector<float> split_rd(static_cast<size_t>(H * W), 0.9f * 11.18f);
+        std::vector<float> split_ra(static_cast<size_t>(H * W), 0.9f);
+        for (int y = 0; y < H; ++y) {
+            for (int x = W / 2 + 2; x < W; ++x) {
+                split_ra[static_cast<size_t>(y * W + x)] = 0.0f; // right half is unoccluded open sky!
+                split_rd[static_cast<size_t>(y * W + x)] = 0.0f;
+            }
+        }
+        const auto ra_half = Tensor::from_vector(split_ra, {H, W}, Device::CUDA);
+        const auto rd_half = Tensor::from_vector(split_rd, {H, W}, Device::CUDA);
+        auto giant_mean = Tensor::from_vector(std::vector<float>{0.0f, -10.0f, 20.0f}, {1, 3}, Device::CUDA);
+        auto giant_op = Tensor::from_vector(std::vector<float>{2.0f}, {1}, Device::CUDA);
+        auto giant_ls = Tensor::from_vector(std::vector<float>{std::log(3.0f), std::log(1.0f), std::log(1.0f)}, {1, 3}, Device::CUDA);
+        auto giant_rot = Tensor::from_vector(std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+        auto gv = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        auto gs = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        auto gf = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(giant_mean, giant_op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
+                                                    ra_half, rd_half, gv, gs, gf, empty_t, empty_t, nullptr, giant_ls, giant_rot));
+        EXPECT_EQ(gs.cpu().to_vector()[0], 1);
+        EXPECT_EQ(gf.cpu().to_vector()[0], 0);
+
+        // 6c) Wing-voting foreground safety: a strongly foreshortened 3D wing (center at z=10m,
+        //     wing poking 7m closer to z=3m -> 5 sigma in EWA screen space where alpha < 1e-5),
+        //     as well as a masked-out center (valid_mask=0), MUST NOT earn destructive sky_cnt!
+        {
+            constexpr int Wp = 1280, Hp = 256;
+            const auto Rp = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU);
+            const auto Tp = Tensor::zeros({3}, Device::CPU);
+            const auto cam_p = std::make_unique<Camera>(
+                Rp, Tp, 500.f, 500.f, Wp * 0.5f, Hp * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                "wing_safe_pinhole", std::filesystem::path{}, std::filesystem::path{}, Wp, Hp, 1);
+            std::vector<float> p_sky(static_cast<size_t>(3 * Hp * Wp));
+            for (int i = 0; i < Hp * Wp; ++i) {
+                p_sky[i] = 0.25f;
+                p_sky[Hp * Wp + i] = 0.50f;
+                p_sky[2 * Hp * Wp + i] = 0.85f;
+            }
+            const auto p_sky_t = Tensor::from_vector(p_sky, {3, Hp, Wp}, Device::CUDA);
+            const auto p_sd_sky = Tensor::full({Hp, Wp}, -2.0f, Device::CUDA, DataType::Float32);
+            // Center at (0, -1, 10) projects to (640, 78); occlude left/center, clear right wing at x > 900.
+            std::vector<float> p_ra(static_cast<size_t>(Hp * Wp), 0.9f);
+            std::vector<float> p_rd(static_cast<size_t>(Hp * Wp), 0.9f * 4.0f);
+            for (int y = 0; y < Hp; ++y) {
+                for (int x = 900; x < Wp; ++x) {
+                    p_ra[static_cast<size_t>(y * Wp + x)] = 0.0f;
+                    p_rd[static_cast<size_t>(y * Wp + x)] = 0.0f;
+                }
+            }
+            const auto p_ra_t = Tensor::from_vector(p_ra, {Hp, Wp}, Device::CUDA);
+            const auto p_rd_t = Tensor::from_vector(p_rd, {Hp, Wp}, Device::CUDA);
+            // Align local +X along unit direction (3, 0, -7)/sqrt(58) via Ry(atan2(7, 3)).
+            const float ang = std::atan2(7.0f, 3.0f);
+            const float s_long = std::sqrt(58.0f) / 1.5f;
+            auto fw_mean = Tensor::from_vector(std::vector<float>{0.f, -1.f, 10.f}, {1, 3}, Device::CUDA);
+            auto fw_op = Tensor::from_vector(std::vector<float>{std::log(0.9f / 0.1f)}, {1}, Device::CUDA);
+            auto fw_ls = Tensor::from_vector(
+                std::vector<float>{std::log(s_long), std::log(0.01f), std::log(0.01f)}, {1, 3}, Device::CUDA);
+            auto fw_rot = Tensor::from_vector(
+                std::vector<float>{std::cos(0.5f * ang), 0.f, std::sin(0.5f * ang), 0.f}, {1, 4}, Device::CUDA);
+            auto fv = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto fs = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto ff = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(fw_mean, fw_op, *cam_p, p_sky_t, p_sky_t, p_sky_t, p_sd_sky,
+                                                        empty_t, p_ra_t, p_rd_t, fv, fs, ff, empty_t, empty_t, nullptr,
+                                                        fw_ls, fw_rot));
+            EXPECT_EQ(fs.cpu().to_vector()[0], 0) << "5-sigma foreshortened non-rendered wing must never vote sky";
+
+            // Masked-out center (valid_mask=0 at center pixel) must abstain and NEVER trigger wing voting.
+            std::vector<float> vm(static_cast<size_t>(H * W), 1.0f);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x <= W / 2 + 2; ++x)
+                    vm[static_cast<size_t>(y * W + x)] = 0.0f;
+            const auto vm_t = Tensor::from_vector(vm, {H, W}, Device::CUDA);
+            auto mv = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto ms = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto mf = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(giant_mean, giant_op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky,
+                                                        vm_t, ra_half, rd_half, mv, ms, mf, empty_t, empty_t, nullptr,
+                                                        giant_ls, giant_rot));
+            EXPECT_EQ(ms.cpu().to_vector()[0], 0) << "masked center must abstain without triggering wing voting";
+
+            // Sub-pixel thin sliver rejected by FastGS mip opacity compensation (scales=(1, 0.0002, 0.0002)
+            // at z=100m, f=500 -> det_raw/det_dilated -> op_mip ~= 0.0016 << 0.08) MUST NOT earn sky_cnt.
+            std::vector<float> sl_ra(static_cast<size_t>(Hp * Wp), 0.9f);
+            std::vector<float> sl_rd(static_cast<size_t>(Hp * Wp), 0.9f * 4.0f);
+            for (int y = 0; y < Hp; ++y)
+                for (int x = 644; x < Wp; ++x) {
+                    sl_ra[static_cast<size_t>(y * Wp + x)] = 0.0f;
+                    sl_rd[static_cast<size_t>(y * Wp + x)] = 0.0f;
+                }
+            const auto sl_ra_t = Tensor::from_vector(sl_ra, {Hp, Wp}, Device::CUDA);
+            const auto sl_rd_t = Tensor::from_vector(sl_rd, {Hp, Wp}, Device::CUDA);
+            auto sl_mean = Tensor::from_vector(std::vector<float>{0.f, -10.f, 100.f}, {1, 3}, Device::CUDA);
+            auto sl_ls = Tensor::from_vector(
+                std::vector<float>{std::log(1.0f), std::log(0.0002f), std::log(0.0002f)}, {1, 3}, Device::CUDA);
+            auto sl_rot = Tensor::from_vector(std::vector<float>{1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+            auto sv2 = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto ss2 = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto sf2 = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(sl_mean, fw_op, *cam_p, p_sky_t, p_sky_t, p_sky_t, p_sd_sky,
+                                                        empty_t, sl_ra_t, sl_rd_t, sv2, ss2, sf2, empty_t, empty_t,
+                                                        nullptr, sl_ls, sl_rot));
+            EXPECT_EQ(ss2.cpu().to_vector()[0], 0) << "mip-rejected sub-pixel sliver must never earn sky_cnt via wings";
+
+            // Large world-offset (Y=4100 m) rotated thin sliver (scales=(1, 1e-5, 0.16), Rx(atan(1/8)))
+            // rejected by FastGS mip filter (op_mip ~= 0.0013 < 1/255) MUST remain translation-invariant
+            // and earn zero sky votes via wings (no float32 finite-difference cancellation artifacts).
+            {
+                const auto R_off = Tensor::from_vector(
+                    std::vector<float>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+                const auto T_off = Tensor::from_vector(std::vector<float>{0.f, -4100.f, 0.f}, {3}, Device::CUDA);
+                auto cam_off = std::make_shared<Camera>(R_off, T_off, 500.f, 500.f, 640.f, 128.f, Tensor(), Tensor(),
+                                                        CameraModelType::PINHOLE, "pin_off.png", "",
+                                                        std::filesystem::path{}, Wp, Hp, 102);
+                const float rx = std::atan(1.0f / 8.0f);
+                auto off_mean = Tensor::from_vector(std::vector<float>{0.f, 4098.75f, 10.f}, {1, 3}, Device::CUDA);
+                auto off_ls = Tensor::from_vector(
+                    std::vector<float>{std::log(1.0f), std::log(1e-5f), std::log(0.16f)}, {1, 3}, Device::CUDA);
+                auto off_rot = Tensor::from_vector(
+                    std::vector<float>{std::cos(0.5f * rx), std::sin(0.5f * rx), 0.f, 0.f}, {1, 4}, Device::CUDA);
+                auto ov = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                auto os = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                auto of = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(off_mean, fw_op, *cam_off, p_sky_t, p_sky_t, p_sky_t,
+                                                            p_sd_sky, empty_t, sl_ra_t, sl_rd_t, ov, os, of, empty_t,
+                                                            empty_t, nullptr, off_ls, off_rot));
+                EXPECT_EQ(os.cpu().to_vector()[0], 0)
+                    << "world-offset rotated mip-rejected sliver must never earn sky_cnt via wings";
+
+                // Malformed means shape [N, 2] must be rejected cleanly before kernel launch.
+                auto bad_means = Tensor::zeros({1, 2}, Device::CUDA, DataType::Float32);
+                EXPECT_FALSE(sky.accumulate_sfm_sky_evidence(bad_means, fw_op, *cam_off, p_sky_t, p_sky_t, p_sky_t,
+                                                             p_sd_sky, empty_t, sl_ra_t, sl_rd_t, ov, os, of));
+            }
+
+            // FP32 covariance parity with FastGS under severe anisotropy:
+            // Identity pinhole 3840x2160, f=2048, c=(1920.5, 1080.5), mean=(0,-0.5,1),
+            // scales=(0.5, 5e-5, exp(0.5)), q=(0.9732490182, 0.2297529131, 0, 0), mip=true.
+            // FastGS rounds cov3d->cov2d to zero Y variance (output_opacity=0); wing voting MUST match
+            // bit-identically and emit zero sky votes.
+            {
+                constexpr int W4 = 3840, H4 = 2160;
+                const auto R_id = Tensor::from_vector(
+                    std::vector<float>{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+                const auto T_id = Tensor::zeros({3}, Device::CUDA);
+                auto cam_4k = std::make_shared<Camera>(R_id, T_id, 2048.f, 2048.f, 1920.5f, 1080.5f, Tensor(), Tensor(),
+                                                       CameraModelType::PINHOLE, "pin_4k.png", "",
+                                                       std::filesystem::path{}, W4, H4, 103);
+                auto sky_4k = Tensor::zeros({3, H4, W4}, Device::CUDA, DataType::Float32);
+                sky_4k.slice(0, 0, 1).fill_(0.31f);
+                sky_4k.slice(0, 1, 2).fill_(0.49f);
+                sky_4k.slice(0, 2, 3).fill_(0.66f);
+                auto sd_4k = Tensor::full({H4, W4}, -2.0f, Device::CUDA, DataType::Float32);
+                auto ra_4k = Tensor::zeros({H4, W4}, Device::CUDA, DataType::Float32);
+                auto rd_4k = Tensor::zeros({H4, W4}, Device::CUDA, DataType::Float32);
+                // Occlude only left half (center at x=1920) while leaving positive-X wing (x~3200) open sky.
+                ra_4k.slice(1, 0, 2000).fill_(0.9f);
+                rd_4k.slice(1, 0, 2000).fill_(0.9f * 0.25f);
+                auto an_mean = Tensor::from_vector(std::vector<float>{0.f, -0.5f, 1.f}, {1, 3}, Device::CUDA);
+                auto an_ls = Tensor::from_vector(
+                    std::vector<float>{std::log(0.5f), std::log(5e-5f), 0.5f}, {1, 3}, Device::CUDA);
+                auto an_rot = Tensor::from_vector(
+                    std::vector<float>{0.9732490182f, 0.2297529131f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+                auto av = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                auto as = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                auto af = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+                EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(an_mean, fw_op, *cam_4k, sky_4k, sky_4k, sky_4k,
+                                                            sd_4k, empty_t, ra_4k, rd_4k, av, as, af, empty_t,
+                                                            empty_t, nullptr, an_ls, an_rot));
+                EXPECT_EQ(as.cpu().to_vector()[0], 0)
+                    << "FP32 cov3d->cov2d sliver rejected by FastGS must never earn sky_cnt via wings";
+            }
+
+            // Occluded HOLD center (seal_depth == 0 at occluded center, open sky at wing) MUST NOT enable wings.
+            std::vector<float> sd_hold_left(static_cast<size_t>(H * W), 0.0f);
+            for (int y = 0; y < H; ++y)
+                for (int x = W / 2 + 2; x < W; ++x)
+                    sd_hold_left[static_cast<size_t>(y * W + x)] = -2.0f;
+            const auto sd_hl_t = Tensor::from_vector(sd_hold_left, {H, W}, Device::CUDA);
+            auto hv = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto hs = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            auto hf = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+            EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(giant_mean, giant_op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_hl_t,
+                                                        empty_t, ra_half, rd_half, hv, hs, hf, empty_t, empty_t,
+                                                        nullptr, giant_ls, giant_rot));
+            EXPECT_EQ(hs.cpu().to_vector()[0], 0) << "occluded HOLD center must abstain without triggering wing voting";
+        }
+
+        // 6d) White foreground surface (0.99, 0.99, 0.99) against a blue sky dome (0.25, 0.50, 0.85)
+        //     on a HOLD pixel (sd == 0) MUST keep its verified FG vote (never confused with bright overcast).
+        {
+            const auto white_rgb = Tensor::full({3, H, W}, 0.99f, Device::CUDA, DataType::Float32);
+            const auto sd_hold = Tensor::zeros({H, W}, Device::CUDA, DataType::Float32);
+            auto wv = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            auto ws = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            auto wf = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+            EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, white_rgb, white_rgb, white_rgb, sd_hold,
+                                                        empty_t, alpha_opaque, depth_front, wv, ws, wf));
+            EXPECT_EQ(wf.cpu().to_vector()[0], 1) << "white foreground wall against blue sky must keep FG support";
+            EXPECT_EQ(ws.cpu().to_vector()[0], 0);
+        }
+    }
 
     // 7) suppress_sfm_sky_redundant: Bayesian 3:1 log-odds decision kills sky-dominant floaters
     //    and protects real surfaces with verified FG support.

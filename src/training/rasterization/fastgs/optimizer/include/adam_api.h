@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lfs/training/camera_clearance.cuh"
+#include "lfs/training/support_envelope.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -24,6 +25,8 @@ namespace fast_lfs::optimizer {
         int apply_mean_step = 0;
         // screen-share hinge applies to this entry (Scaling only)
         int apply_screen_share = 0;
+        // ground support envelope descent guard applies to this entry (Means only)
+        int apply_support_envelope = 0;
     };
 
     // Ray-depth coordinate around the unfused Adam step (lfs/training/ray_depth_step.cuh).
@@ -51,6 +54,7 @@ namespace fast_lfs::optimizer {
         float mean_step_median_extent = 0.0f;
         bool symmetric_observability = false;
         lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance{};
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope{};
     };
 
     // Before the step: steps 1-7 from the rendered parameters into proposals.
@@ -89,7 +93,8 @@ namespace fast_lfs::optimizer {
         int screen_share_n = 0,
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
-        bool zero_grad = false);
+        bool zero_grad = false,
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope = {});
 
     // One launch over a fixed-size value batch of contiguous joint params
     // (means/sh0/scale/rot/opa).
@@ -115,7 +120,8 @@ namespace fast_lfs::optimizer {
         int screen_share_n = 0,
         float screen_share_limit = 0.0f,
         float screen_share_penalty = 0.0f,
-        bool zero_grad = false);
+        bool zero_grad = false,
+        lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope = {});
 
     // Standalone closed-form lazy 16-bit joint Adam step for Sh0 (3) + Rotation (4)
     // sharing geom_last_step (compatible with FastGS flush_lazy_geom_cu).

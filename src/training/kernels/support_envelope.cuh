@@ -4,42 +4,17 @@
 
 #pragma once
 
+#include "lfs/training/support_envelope.cuh"
 #include <cmath>
 
 namespace lfs::training::mrnf_strategy {
-
-    // Immutable camera-oriented ground support envelope for classifying conservative
-    // subsurface burial and observer-ray terrain crossings during MRNF refinement.
-    struct SupportEnvelopeParams {
-        const float* grid = nullptr; // [nx * ny] float32 CUDA: local h_cut (NaN if unsupported/ambiguous)
-        int nx = 0;
-        int ny = 0;
-        float n_x = 0.0f;
-        float n_y = 0.0f;
-        float n_z = 0.0f;
-        float e1_x = 0.0f;
-        float e1_y = 0.0f;
-        float e1_z = 0.0f;
-        float e2_x = 0.0f;
-        float e2_y = 0.0f;
-        float e2_z = 0.0f;
-        float u0 = 0.0f;
-        float v0 = 0.0f;
-        float inv_cell = 0.0f;
-        float floor_h = 0.0f;
-        float floor_margin = 0.0f;
-    };
 
 #ifdef __CUDACC__
     __device__ __forceinline__ float lookup_h_cut_dev(
         const SupportEnvelopeParams& env,
         const float u,
         const float v) {
-        const int iu = __float2int_rd((u - env.u0) * env.inv_cell);
-        const int iv = __float2int_rd((v - env.v0) * env.inv_cell);
-        if (iu < 0 || iu >= env.nx || iv < 0 || iv >= env.ny)
-            return nanf("");
-        return env.grid[iu * env.ny + iv];
+        return lookup_h_cut(env, u, v);
     }
 
     // Returns true if the Gaussian at (u_m, v_m, h_m) sits strictly below a finite supported local

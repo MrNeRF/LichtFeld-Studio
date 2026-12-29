@@ -3031,11 +3031,16 @@ namespace lfs::slam {
             // Project any already-inverted starting baseline back onto the physical half-space
             // after measuring before_res on the original calibration.
             Eigen::Vector3d c1_in_c0 = -(problem.cameras[1].R_sr.transpose() * problem.cameras[1].t_sr);
-            c1_in_c0.x() = std::clamp(c1_in_c0.x(), -opts.max_opposing_lateral_baseline,
-                                      opts.max_opposing_lateral_baseline);
-            c1_in_c0.y() = std::clamp(c1_in_c0.y(), -opts.max_opposing_lateral_baseline,
-                                      opts.max_opposing_lateral_baseline);
-            c1_in_c0.z() = std::clamp(c1_in_c0.z(), -opts.max_opposing_axial_baseline, 0.0);
+            if (opts.max_opposing_lateral_baseline > 0.0) {
+                c1_in_c0.x() = std::clamp(c1_in_c0.x(), -opts.max_opposing_lateral_baseline,
+                                          opts.max_opposing_lateral_baseline);
+                c1_in_c0.y() = std::clamp(c1_in_c0.y(), -opts.max_opposing_lateral_baseline,
+                                          opts.max_opposing_lateral_baseline);
+            }
+            const double min_z = (opts.max_opposing_axial_baseline > 0.0)
+                                     ? -opts.max_opposing_axial_baseline
+                                     : -std::numeric_limits<double>::infinity();
+            c1_in_c0.z() = std::clamp(c1_in_c0.z(), min_z, 0.0);
             problem.cameras[1].t_sr = -(problem.cameras[1].R_sr * c1_in_c0);
         }
 

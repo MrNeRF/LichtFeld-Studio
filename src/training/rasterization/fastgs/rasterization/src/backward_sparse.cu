@@ -249,6 +249,7 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.ray_depth_far_limit = args.fused_adam.ray_depth_far_limit;
             geom_adam.ray_depth_symmetric = args.fused_adam.ray_depth_symmetric;
             geom_adam.camera_clearance = args.fused_adam.camera_clearance;
+            geom_adam.support_envelope = args.fused_adam.support_envelope;
             geom_adam.signed_evidence = args.fused_adam.signed_evidence;
             geom_adam.signed_evidence_n = args.fused_adam.signed_evidence_n;
             geom_adam.signed_evidence_inv_cell = args.fused_adam.signed_evidence_inv_cell;
@@ -372,6 +373,7 @@ namespace fast_lfs::rasterization::detail {
             invis_adam.mean_step_far_mask_n = args.fused_adam.mean_step_far_mask_n;
             invis_adam.splat_zone_flags = args.fused_adam.splat_zone_flags;
             invis_adam.splat_zone_flags_n = args.fused_adam.splat_zone_flags_n;
+            invis_adam.support_envelope = args.fused_adam.support_envelope;
             invis_adam.lazy_means = lazy_means;
             invis_adam.mrnf_noise = args.fused_adam.mrnf_noise;
             invis_adam.elongation = sparse_elongation;

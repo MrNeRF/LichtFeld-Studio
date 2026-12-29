@@ -418,14 +418,29 @@ namespace lfs::training {
 
         // Build final single-float local ground cutoff grid (NaN where unsupported/ambiguous).
         std::vector<float> h_cut(n_cells, kNaN);
+        std::vector<double> sup_ground_h;
+        sup_ground_h.reserve(sup_cells);
         for (size_t c = 0; c < n_cells; ++c) {
             if (!std::isfinite(h_min1[c]))
                 continue;
+            sup_ground_h.push_back(static_cast<double>(h_min1[c]));
             const double margin = std::max({0.5 * cell, 0.35 * static_cast<double>(relief1[c]), 0.015 * cam_clr});
             h_cut[c] = static_cast<float>(static_cast<double>(h_min1[c]) - margin);
         }
 
-        const double floor_margin = std::max(0.30 * cam_clr, 0.50 * std::max(0.0, h_p99 - h_p01));
+        // Scale the unsupported-region floor margin from actual terrain elevation variation
+        // (camera height spread and supported ground spread), NOT h_p99 - h_p01 which includes
+        // tall vertical structures (church spires, towers, trees) above the street.
+        std::vector<double> cam_h_sorted = cam_h;
+        const double cam_h_span =
+            cam_h_sorted.size() >= 2
+                ? std::max(0.0, sorted_percentile(cam_h_sorted, 0.99) - sorted_percentile(cam_h_sorted, 0.01))
+                : 0.0;
+        const double ground_h_span =
+            sup_ground_h.size() >= 2
+                ? std::max(0.0, sorted_percentile(sup_ground_h, 0.95) - sorted_percentile(sup_ground_h, 0.05))
+                : 0.0;
+        const double floor_margin = std::max(0.30 * cam_clr, 0.50 * std::max(cam_h_span, ground_h_span));
 
         _grid = Tensor::from_vector(h_cut, {n_cells}, Device::CUDA);
         _nx = nx;

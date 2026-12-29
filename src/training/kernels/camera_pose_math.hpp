@@ -175,4 +175,69 @@ namespace lfs::training::camera_pose {
         chain(off, g, out);
     }
 
+    // Exact Euclidean projection of v onto {x : ||x|| <= max_norm (if >= 0), x.z <= z_upper (if < 1e29)}.
+    // Computed in FP64 so magnitude clamping never pushes x.z back across z_upper.
+    // max_norm == 0 strictly clamps v to {0, 0, 0} (use < 0 for unbounded norm).
+    // Returns true if v was modified.
+    LFS_POSE_HD bool project_ball_z(float v[3], const float max_norm, const float z_upper) {
+        const bool has_ball = (max_norm >= 0.0f && max_norm < 1e30f);
+        const bool has_z = (z_upper < 1e29f);
+        if (!has_ball && !has_z)
+            return false;
+        const double x = static_cast<double>(v[0]);
+        const double y = static_cast<double>(v[1]);
+        const double z = static_cast<double>(v[2]);
+        const double R = static_cast<double>(max_norm);
+        const double U = static_cast<double>(z_upper);
+        if (has_ball && has_z && U < -R) {
+            const bool changed = (v[0] != 0.0f || v[1] != 0.0f || v[2] != -max_norm);
+            v[0] = 0.0f;
+            v[1] = 0.0f;
+            v[2] = -max_norm;
+            return changed;
+        }
+        double bx = x;
+        double by = y;
+        double bz = z;
+        if (has_ball) {
+            const double n2 = x * x + y * y + z * z;
+            if (n2 > R * R) {
+                const double s = R / std::sqrt(n2);
+                bx = x * s;
+                by = y * s;
+                bz = z * s;
+            }
+        }
+        if (has_z && bz > U) {
+            bz = U;
+            if (has_ball) {
+                const double rem2 = R * R - U * U;
+                const double r_xy = rem2 > 0.0 ? std::sqrt(rem2) : 0.0;
+                const double xy2 = x * x + y * y;
+                if (xy2 > r_xy * r_xy) {
+                    const double s = (xy2 > 0.0) ? (r_xy / std::sqrt(xy2)) : 0.0;
+                    bx = x * s;
+                    by = y * s;
+                } else {
+                    bx = x;
+                    by = y;
+                }
+            } else {
+                bx = x;
+                by = y;
+            }
+        }
+        const float ox = static_cast<float>(bx);
+        const float oy = static_cast<float>(by);
+        float oz = static_cast<float>(bz);
+        if (has_z && oz > z_upper) {
+            oz = z_upper;
+        }
+        const bool changed = (ox != v[0] || oy != v[1] || oz != v[2]);
+        v[0] = ox;
+        v[1] = oy;
+        v[2] = oz;
+        return changed;
+    }
+
 } // namespace lfs::training::camera_pose
