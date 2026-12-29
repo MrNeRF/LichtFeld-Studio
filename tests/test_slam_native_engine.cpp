@@ -18269,6 +18269,9 @@ INSTANTIATE_TEST_SUITE_P(KltCommit, KltGeometryEpochTest, ::testing::Bool(),
 
 namespace lfs::slam::engine {
     struct SlamEngineTestAccess {
+        static void markAtlasRoot(SlamEngine& engine, uint32_t id) {
+            engine.atlas_submap_roots_.insert(id);
+        }
         static bool refineAfterFocalOnlyPass(SlamEngine& engine) {
             engine.early_mono_calib_passes_ = 1;
             engine.runEarlyMonoIntrinsicsCalibration();
@@ -18362,17 +18365,20 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
         bool ordered = false;
         bool live = false;
         bool expect_locked = false;
+        bool atlas = false;
     };
     const Scenario scenarios[] = {
         {.focal = 826.0},
         {.focal = 826.0, .ordered = true},
+        {.focal = 826.0, .ordered = true, .atlas = true},
         {.focal = 845.0, .expect_locked = true},
         {.focal = 826.0, .live = true, .expect_locked = true},
     };
-    for (const auto& [focal, ordered, live, expect_locked] : scenarios) {
+    for (const auto& [focal, ordered, live, expect_locked, atlas] : scenarios) {
         SCOPED_TRACE(focal);
         SCOPED_TRACE(ordered);
         SCOPED_TRACE(live);
+        SCOPED_TRACE(atlas);
         auto cal = makePinhole(1280, 720, focal);
         cal.source = "Automatic pinhole estimate (synthetic)";
         EngineConfig cfg;
@@ -18380,12 +18386,31 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
         cfg.allow_load_shedding = live;
         SlamEngine engine(CameraModel::fromMono(cal), cfg, std::stop_token{});
         auto& map = engine.map();
+        const Eigen::Vector3d remote_point(3.0, 1.0, 8.0);
+        const Eigen::Vector3d single_point(-1.0, 0.0, 8.0);
+        uint32_t remote_id = 0, single_id = 0;
+        uint32_t shared_id = 0;
+        Eigen::Vector3d shared_truth = Eigen::Vector3d::Zero();
         {
             std::lock_guard lock(map.mutex);
             std::vector<uint32_t> landmarks;
+            auto observe = [&](const std::shared_ptr<Keyframe>& kf, uint32_t id, const Eigen::Vector3d& point) {
+                Observation obs;
+                ASSERT_TRUE(truth.projectRig(0, kf->pose_cw * point, obs.pixel, true));
+                const auto ray = engine.camera().unprojectSensor(0, obs.pixel);
+                ASSERT_TRUE(ray);
+                obs.rig_dir = obs.bearing_sensor = *ray;
+                const auto idx = static_cast<uint32_t>(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descriptors[idx % descriptors.size()].begin(), descriptors[idx % descriptors.size()].end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, idx, id);
+            };
             for (int i = 0; i < 28; ++i) {
                 auto kf = map.addKeyframe(std::make_shared<Keyframe>());
                 kf->frame_id = i;
+                if (atlas && i > 0)
+                    kf->spanning_parent = map.keyframe_order[i - 1];
                 kf->timestamp = 0.25 * i;
                 const double t = double(i) / 27.0 - 0.5;
                 kf->pose_cw.R = Eigen::AngleAxisd(0.65 * t, Eigen::Vector3d::UnitY()).toRotationMatrix();
@@ -18394,20 +18419,54 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
                     const Eigen::Vector3d point(0.22 * (j % 16 - 7.5), 0.18 * (j / 16 - 7.5), 6.0 + j % 7);
                     if (i == 0)
                         landmarks.push_back(map.createLandmark(point, kf->id, {})->id);
-                    Observation obs;
-                    ASSERT_TRUE(truth.projectRig(0, kf->pose_cw * point, obs.pixel, true));
-                    const auto ray = engine.camera().unprojectSensor(0, obs.pixel);
-                    ASSERT_TRUE(ray);
-                    obs.rig_dir = obs.bearing_sensor = *ray;
-                    kf->observations.push_back(obs);
-                    kf->descriptors.insert(kf->descriptors.end(), descriptors[j].begin(), descriptors[j].end());
-                    kf->landmark_ids.push_back(0);
-                    map.addObservation(kf->id, j, landmarks[j]);
+                    observe(kf, landmarks[j], point);
+                }
+            }
+            if (atlas) {
+                // A disconnected pair has its own scale. Perturb the main baseline
+                // so the calibration must normalize the optimized map.
+                map.getKeyframe(map.keyframe_order[1])->pose_cw.t.x() += 0.02;
+                shared_id = landmarks.front();
+                shared_truth = map.getLandmark(shared_id)->position;
+                map.getLandmark(shared_id)->position.x() += 0.02;
+                for (int i = 0; i < 2; ++i) {
+                    auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+                    kf->frame_id = 28 + i;
+                    kf->timestamp = 0.25 * kf->frame_id;
+                    kf->pose_cw.t.x() = -i;
+                    if (i == 0) {
+                        Access::markAtlasRoot(engine, kf->id);
+                        remote_id = map.createLandmark(remote_point, kf->id, {})->id;
+                        single_id = map.createLandmark(single_point, kf->id, {})->id;
+                    } else {
+                        kf->spanning_parent = map.keyframe_order[28];
+                    }
+                    observe(kf, remote_id, remote_point);
+                    observe(kf, single_id, single_point);
+                    if (i == 0) {
+                        // Only the second link has enough support in the selected component.
+                        observe(map.getKeyframe(map.keyframe_order.front()), single_id, single_point);
+                        observe(kf, shared_id, shared_truth);
+                    }
                 }
             }
         }
         EXPECT_EQ(Access::refineAfterFocalOnlyPass(engine), expect_locked);
         EXPECT_NEAR(engine.camera().monoCalibration().fx, truth.monoCalibration().fx, 1.0);
+        if (atlas) {
+            const auto remote = map.getLandmark(remote_id);
+            ASSERT_TRUE(remote);
+            EXPECT_EQ(remote->observations.size(), 2u);
+            EXPECT_EQ(remote->position, remote_point);
+            EXPECT_EQ(map.getKeyframe(map.keyframe_order.back())->pose_cw.center(), Eigen::Vector3d(1, 0, 0));
+            const auto shared = map.getLandmark(shared_id);
+            ASSERT_TRUE(shared);
+            EXPECT_LT((shared->position - shared_truth).norm(), 1e-3);
+            const auto single = map.getLandmark(single_id);
+            ASSERT_TRUE(single);
+            EXPECT_EQ(single->position, single_point);
+            EXPECT_EQ(single->observations.size(), 3u);
+        }
     }
 }
 
