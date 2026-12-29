@@ -1033,6 +1033,7 @@ namespace lfs::slam::engine {
         std::vector<size_t> init_proj_cnt(work_indices.size(), 0);
 
         constexpr double kRadToDegLocal = 180.0 / std::numbers::pi;
+        constexpr double kMedianErrorTolerancePx = 0.05;
         if (!work_indices.empty()) {
             tbb::parallel_for(
                 tbb::blocked_range<size_t>(0, work_indices.size(), 8),
@@ -1172,7 +1173,7 @@ namespace lfs::slam::engine {
                                                  pre_inlier_errs.begin() + pre_inlier_errs.size() / 2,
                                                  pre_inlier_errs.end());
                                 const double med_pre_inl = pre_inlier_errs[pre_inlier_errs.size() / 2];
-                                if (med_post > med_pre_inl + 0.05)
+                                if (med_post > med_pre_inl + kMedianErrorTolerancePx)
                                     continue;
                                 err_before_med[wi] = med_pre_inl;
                             }
@@ -1219,6 +1220,9 @@ namespace lfs::slam::engine {
         // both immediate trusted neighbors) in a two-pass read-only sweep so adjacent spikes or
         // loop-closure seams are never order-dependent.
         if (has_med_step) {
+            // A monocular map can have arbitrary units. Use the observed step and
+            // chord for refined poses, retaining the absolute floor for rigs.
+            const double spike_floor = camera.isRig() ? 0.04 : 0.0;
             std::vector<uint8_t> spike_cand(n, 0);
             for (size_t i = 1; i + 1 < n; ++i) {
                 if (is_kf_rec[i] || trajectory[i].pruned || !trusted[i])
@@ -1241,11 +1245,17 @@ namespace lfs::slam::engine {
                 const double u = (trajectory[i].timestamp - trajectory[i - 1].timestamp) / dt_adj;
                 const Eigen::Vector3d c_mid = (1.0 - u) * P0.center() + u * P2.center();
                 const double dev_mid = (P1.center() - c_mid).norm();
-                const double spike_thresh = std::max({4.0 * med_step, 2.5 * chord_adj, 0.04});
+                const double spike_thresh = std::max({4.0 * med_step, 2.5 * chord_adj, spike_floor});
                 if (d01 > spike_thresh && d12 > spike_thresh && dev_mid > spike_thresh)
                     spike_cand[i] = 1;
             }
             const std::vector<uint8_t> orig_trusted = trusted;
+            // In mono keep the refined pose until the bracket wins on visual support.
+            const auto demote = [&](size_t i) {
+                if (camera.isRig())
+                    accepted[idx_to_wi[i]] = 0;
+                trusted[i] = 0;
+            };
             for (size_t i = 1; i + 1 < n;) {
                 if (!spike_cand[i]) {
                     ++i;
@@ -1257,10 +1267,7 @@ namespace lfs::slam::engine {
                     ++run_end;
                 }
                 if (run_end == i) {
-                    const size_t wi = idx_to_wi[i];
-                    if (wi < accepted.size())
-                        accepted[wi] = 0;
-                    trusted[i] = 0;
+                    demote(i);
                 } else {
                     // Contiguous candidate run (e.g., alternating A->B->A->B->A excursion): evaluate each
                     // member against linear interpolation between the outer trusted poses [L, R] and demote
@@ -1276,16 +1283,12 @@ namespace lfs::slam::engine {
                         const Eigen::Vector3d cL = final_poses[L].center();
                         const Eigen::Vector3d cR = final_poses[R].center();
                         const double chord_out = (cR - cL).norm();
-                        const double run_thresh = std::max({4.0 * med_step, 1.5 * chord_out, 0.04});
+                        const double run_thresh = std::max({4.0 * med_step, 1.5 * chord_out, spike_floor});
                         for (size_t k = i; k <= run_end; ++k) {
                             const double uk = (trajectory[k].timestamp - trajectory[L].timestamp) / dt_out;
                             const Eigen::Vector3d c_exp = (1.0 - uk) * cL + uk * cR;
-                            if ((final_poses[k].center() - c_exp).norm() > run_thresh) {
-                                const size_t wi = idx_to_wi[k];
-                                if (wi < accepted.size())
-                                    accepted[wi] = 0;
-                                trusted[k] = 0;
-                            }
+                            if ((final_poses[k].center() - c_exp).norm() > run_thresh)
+                                demote(k);
                         }
                     }
                 }
@@ -1317,7 +1320,7 @@ namespace lfs::slam::engine {
                 if (trajectory[i].pruned)
                     continue;
                 const size_t wi = idx_to_wi[i];
-                if (wi >= work_indices.size() || accepted[wi])
+                if (wi >= work_indices.size())
                     continue;
                 const double u = (trajectory[i].timestamp - trajectory[a].timestamp) / dt;
                 if (!(u > 0.0 && u < 1.0))
@@ -1344,13 +1347,18 @@ namespace lfs::slam::engine {
                     const bool step_spike = has_med_step && dev_pos > step_pos_thresh;
                     kinematic_outlier = severe_outlier || step_spike;
                 }
-                if (invalid_cur || bad_reproj || kinematic_outlier) {
+                // A refined monocular pose inside this gap already failed the
+                // relative spike test. Keep its fit unless the bracket improves
+                // reprojection, without applying a second absolute distance gate.
+                const bool refined_spike = accepted[wi] != 0;
+                if (refined_spike || invalid_cur || bad_reproj || kinematic_outlier) {
                     // When sufficient visual anchors project under a finite pose, require bracket
                     // interpolation to actually improve median reprojection error before replacing it
                     // (preserves genuine sharp turns with <12 anchors while keeping kinematic fallback
                     // when visual evidence is insufficient).
-                    bool allow_bridge = true;
+                    bool allow_bridge = !refined_spike;
                     if (!invalid_cur && valid_obs_cnt[wi] >= 6) {
+                        size_t cur_inliers = 0, interp_inliers = 0;
                         std::vector<double> cur_errs;
                         std::vector<double> interp_errs;
                         cur_errs.reserve(trajectory[i].anchors.size());
@@ -1362,34 +1370,39 @@ namespace lfs::slam::engine {
                             const unsigned sensor =
                                 camera.isRig() ? unsigned(a.sensor) : unsigned(trajectory[i].mono_camera_index);
                             const Eigen::Vector2d px(double(a.u), double(a.v));
-                            Eigen::Vector2d uv_cur;
-                            if (camera.projectRig(sensor, cur * lm->position, uv_cur, false)) {
-                                const double e = (uv_cur - px).norm();
-                                if (std::isfinite(e))
-                                    cur_errs.push_back(e);
-                            }
-                            Eigen::Vector2d uv_interp;
-                            if (camera.projectRig(sensor, interp * lm->position, uv_interp, false)) {
-                                const double e = (uv_interp - px).norm();
-                                if (std::isfinite(e))
-                                    interp_errs.push_back(e);
-                            }
+                            const auto measure = [&](const SE3& pose, std::vector<double>& errors, size_t& inliers) {
+                                Eigen::Vector2d uv;
+                                if (!camera.projectRig(sensor, pose * lm->position, uv, refined_spike))
+                                    return false;
+                                const double e2 = (uv - px).squaredNorm();
+                                if (!std::isfinite(e2))
+                                    return false;
+                                errors.push_back(std::sqrt(e2));
+                                if (refined_spike && e2 < PoseOnlyObs::kInlierChi2 * std::max(0.25, double(a.sigma_px) * a.sigma_px))
+                                    ++inliers;
+                                return true;
+                            };
+                            if (!measure(cur, cur_errs, cur_inliers) && refined_spike)
+                                continue;
+                            measure(interp, interp_errs, interp_inliers);
                         }
                         if (cur_errs.size() * 2 >= valid_obs_cnt[wi]) {
-                            if (interp_errs.size() * 2 < valid_obs_cnt[wi]) {
+                            if (interp_errs.size() * 2 < valid_obs_cnt[wi] ||
+                                (refined_spike && (interp_errs.size() != cur_errs.size() || interp_inliers < cur_inliers))) {
                                 allow_bridge = false;
                             } else {
                                 std::nth_element(cur_errs.begin(), cur_errs.begin() + cur_errs.size() / 2, cur_errs.end());
                                 std::nth_element(interp_errs.begin(),
                                                  interp_errs.begin() + interp_errs.size() / 2,
                                                  interp_errs.end());
-                                if (!(interp_errs[interp_errs.size() / 2] < cur_errs[cur_errs.size() / 2]))
-                                    allow_bridge = false;
+                                const double margin = refined_spike ? kMedianErrorTolerancePx : 0.0;
+                                allow_bridge = interp_errs[interp_errs.size() / 2] + margin < cur_errs[cur_errs.size() / 2];
                             }
                         }
                     }
                     if (allow_bridge) {
                         final_poses[i] = interp;
+                        accepted[wi] = 0;
                         bridged_flag[wi] = 1;
                         ++stats.bridged;
                     }

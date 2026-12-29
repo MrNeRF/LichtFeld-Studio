@@ -160,7 +160,7 @@ namespace lfs::slam::engine {
             return result;
 
         constexpr std::array<double, 2> kHuberDeltas = {3.5, 2.447};
-        constexpr std::array<double, 2> kChi2Cutoffs = {9.210, 5.991};
+        constexpr std::array<double, 2> kChi2Cutoffs = {9.210, PoseOnlyObs::kInlierChi2};
 
         SE3 pose = initial_pose_cw;
         const bool use_rot_prior = rot_prior && rot_prior->inv_var > 0.0 && rot_prior->R_cw_prior.allFinite();
