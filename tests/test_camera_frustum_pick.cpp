@@ -4,8 +4,10 @@
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
 #include "io/formats/colmap.hpp"
+#include "rendering/camera_interaction_service.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
+#include "scene/scene_manager.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -394,6 +396,92 @@ namespace {
         picked = engine->pickCameraFrustum({eq_cam}, req);
         ASSERT_TRUE(picked.has_value());
         EXPECT_EQ(*picked, -1);
+    }
+
+    TEST(CameraFrustumPickGeometryTest, ClickBypassThrottleResolvesImmediateSecondPick) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "requires CUDA";
+
+        const auto engine = RenderingEngine::create();
+        lfs::vis::SceneManager scene_manager;
+
+        auto cam_a = makeSyntheticCamera(
+            lfs::core::CameraModelType::PINHOLE, 1280, 720, 640.0f, 640.0f, {}, {}, 101);
+        auto cam_b = makeSyntheticCamera(
+            lfs::core::CameraModelType::PINHOLE, 1280, 720, 640.0f, 640.0f, {}, {}, 202);
+        auto& scene = scene_manager.getScene();
+        const auto cam_a_id = scene.addCamera("cam_a", lfs::core::NULL_NODE, std::move(cam_a));
+        const auto cam_b_id = scene.addCamera("cam_b", lfs::core::NULL_NODE, std::move(cam_b));
+        scene.setNodeTransform("cam_a", glm::translate(glm::mat4(1.0f), glm::vec3(-1.2f, 0.0f, 0.0f)));
+        scene.setNodeTransform("cam_b", glm::translate(glm::mat4(1.0f), glm::vec3(1.2f, 0.0f, 0.0f)));
+        ASSERT_NE(cam_a_id, lfs::core::NULL_NODE);
+        ASSERT_NE(cam_b_id, lfs::core::NULL_NODE);
+
+        lfs::vis::ViewportInteractionContext ctx;
+        ctx.scene_manager = &scene_manager;
+        ctx.pick_context_valid = true;
+        ctx.panel_count = 1;
+        ctx.panels[0].viewport_pos = {0.0f, 0.0f};
+        ctx.panels[0].viewport_size = {1280.0f, 720.0f};
+        ctx.panels[0].viewport_data.size = {1280, 720};
+        ctx.panels[0].viewport_data.rotation = glm::mat3(1.0f);
+        ctx.panels[0].viewport_data.translation = {0.0f, 0.0f, 5.0f};
+        ctx.panels[0].viewport_data.focal_length_mm = 35.0f;
+
+        lfs::vis::RenderSettings settings;
+        settings.show_camera_frustums = true;
+        settings.camera_frustum_scale = 1.0f;
+
+        const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+            ctx.panels[0].viewport_data.size, ctx.panels[0].viewport_data.focal_length_mm);
+        const auto project_world = [&](const glm::vec3& world) -> glm::vec2 {
+            const glm::vec3 v = world - ctx.panels[0].viewport_data.translation;
+            return {
+                ctx.panels[0].viewport_size.x * 0.5f + v.x * fx / -v.z,
+                ctx.panels[0].viewport_size.y * 0.5f - v.y * fy / -v.z,
+            };
+        };
+
+        const glm::vec2 pos_a = project_world(
+            glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(
+                          glm::translate(glm::mat4(1.0f), glm::vec3(-1.2f, 0.0f, 0.0f)))[3]));
+        const glm::vec2 pos_b = project_world(
+            glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(
+                          glm::translate(glm::mat4(1.0f), glm::vec3(1.2f, 0.0f, 0.0f)))[3]));
+
+        // Warm up CUDA pick kernels so the subsequent throttle check is not skewed by first-launch JIT.
+        lfs::vis::CameraInteractionService warmup_service;
+        bool hover_changed = false;
+        ASSERT_EQ(warmup_service.pickCameraFrustum(
+                      engine.get(), &scene_manager, ctx, settings, pos_a, hover_changed, /*bypass_throttle=*/true),
+                  101);
+
+        lfs::vis::CameraInteractionService service;
+        const auto pick_start = std::chrono::steady_clock::now();
+        const int first_pick = service.pickCameraFrustum(
+            engine.get(), &scene_manager, ctx, settings, pos_a, hover_changed, /*bypass_throttle=*/false);
+        EXPECT_EQ(first_pick, 101);
+        EXPECT_TRUE(hover_changed);
+
+        // Immediately picking cam_b within the 8 ms hover throttle returns the cached cam_a id.
+        const int throttled_pick = service.pickCameraFrustum(
+            engine.get(), &scene_manager, ctx, settings, pos_b, hover_changed, /*bypass_throttle=*/false);
+        if (std::chrono::steady_clock::now() - pick_start < lfs::vis::CameraInteractionService::PICK_THROTTLE_INTERVAL) {
+            EXPECT_EQ(throttled_pick, 101);
+            EXPECT_FALSE(hover_changed);
+        }
+
+        // Bypassing the hover throttle (as on click press) immediately resolves cam_b.
+        const int click_pick = service.pickCameraFrustum(
+            engine.get(), &scene_manager, ctx, settings, pos_b, hover_changed, /*bypass_throttle=*/true);
+        EXPECT_EQ(click_pick, 202);
+        EXPECT_EQ(hover_changed, throttled_pick != 202);
+
+        // Bypassed click pick outside any valid panel returns -1 instead of stale cached hover.
+        const int outside_click_pick = service.pickCameraFrustum(
+            engine.get(), &scene_manager, ctx, settings, {-50.0f, -50.0f}, hover_changed, /*bypass_throttle=*/true);
+        EXPECT_EQ(outside_click_pick, -1);
     }
 
 } // namespace

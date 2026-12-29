@@ -657,7 +657,7 @@ namespace lfs::vis {
         return viewport_artifact_service_.getCapturedImageIfCurrent();
     }
 
-    int RenderingManager::pickCameraFrustum(const glm::vec2& mouse_pos) {
+    int RenderingManager::pickCameraFrustum(const glm::vec2& mouse_pos, const bool bypass_throttle) {
         const int previous_hovered_camera = camera_interaction_service_.hoveredCameraId();
         bool hover_changed = false;
         auto* const engine = getRenderingEngine();
@@ -667,7 +667,8 @@ namespace lfs::vis {
             viewport_interaction_context_,
             settings_,
             mouse_pos,
-            hover_changed);
+            hover_changed,
+            bypass_throttle);
 
         if (hover_changed) {
             LOG_DEBUG("Camera hover changed: {} -> {}", previous_hovered_camera, hovered_camera);

@@ -179,6 +179,9 @@ namespace lfs::vis {
             return drag_mode_ == DragMode::Orbit || drag_mode_ == DragMode::Pan ||
                    drag_mode_ == DragMode::Rotate;
         }
+        [[nodiscard]] bool hasActivePointerDrag() const {
+            return drag_mode_ != DragMode::None || isValueDragActive() || isNodeRectDragging();
+        }
         // A held pointer gesture only changes the camera when motion arrives.
         // Stored drag velocity is not an animation until the button is released.
         [[nodiscard]] bool needsCameraAnimationFrame() const {

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/export.hpp"
 #include "rendering_types.hpp"
 #include "viewport_interaction_context.hpp"
 #include <chrono>
@@ -22,7 +23,7 @@ namespace lfs::rendering {
 namespace lfs::vis {
     class SceneManager;
 
-    class CameraInteractionService {
+    class LFS_VIS_API CameraInteractionService {
     public:
         static constexpr auto PICK_THROTTLE_INTERVAL = std::chrono::milliseconds(8);
 
@@ -44,7 +45,8 @@ namespace lfs::vis {
                                             const ViewportInteractionContext& viewport_context,
                                             const RenderSettings& settings,
                                             const glm::vec2& mouse_pos,
-                                            bool& hover_changed);
+                                            bool& hover_changed,
+                                            bool bypass_throttle = false);
 
     private:
         [[nodiscard]] bool shouldThrottlePick(std::chrono::steady_clock::time_point now) const {

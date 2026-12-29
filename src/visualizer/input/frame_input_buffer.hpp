@@ -73,6 +73,7 @@ namespace lfs::vis {
 
         bool had_event = false;
         bool mouse_moved = false;
+        bool mouse_moved_with_button = false;
         bool window_event = false;
         bool user_event = false;
         SDL_Keymod key_mods = SDL_KMOD_NONE;
@@ -83,6 +84,16 @@ namespace lfs::vis {
         [[nodiscard]] bool hasUserInput() const {
             return mouse_moved || window_event || mouse_wheel != 0.0f || mouse_wheel_x != 0.0f ||
                    !mouse_button_events.empty() || !input_events.empty() || !keys_pressed.empty();
+        }
+
+        // Input that requires breaking out of autonomous display-rate pacing immediately.
+        // Passive pointer motion (no button pressed) stays paced at display cadence so
+        // high-polling-rate mice do not accelerate background animations or SLAM redraws.
+        [[nodiscard]] bool hasImmediateInput() const {
+            return window_event || mouse_wheel != 0.0f || mouse_wheel_x != 0.0f ||
+                   !mouse_button_events.empty() || !input_events.empty() || !keys_pressed.empty() ||
+                   mouse_moved_with_button ||
+                   (mouse_moved && (mouse_down[0] || mouse_down[1] || mouse_down[2]));
         }
 
         void beginFrame() {
@@ -99,8 +110,17 @@ namespace lfs::vis {
 
             had_event = false;
             mouse_moved = false;
+            mouse_moved_with_button = false;
             window_event = false;
             user_event = false;
+        }
+
+        // Preserve finalized pixel-space passive motion across pacing waits without re-scaling.
+        void mergeCarriedPassiveMotion(const float dx_px, const float dy_px) {
+            had_event = true;
+            mouse_moved = true;
+            mouse_dx += dx_px;
+            mouse_dy += dy_px;
         }
 
         void processEvent(const SDL_Event& event, const SDL_WindowID target_window_id = 0) {
@@ -116,6 +136,8 @@ namespace lfs::vis {
             switch (event.type) {
             case SDL_EVENT_MOUSE_MOTION:
                 mouse_moved = true;
+                if (event.motion.state != 0)
+                    mouse_moved_with_button = true;
                 mouse_dx += event.motion.xrel;
                 mouse_dy += event.motion.yrel;
                 break;

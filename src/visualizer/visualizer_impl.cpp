@@ -2817,6 +2817,34 @@ namespace lfs::vis {
         return !gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y);
     }
 
+    bool VisualizerImpl::allowsDeferredPassiveMotion() const {
+        if (!window_manager_)
+            return false;
+        if (window_manager_->hasActivePointerGesture() ||
+            window_manager_->inputRouter().state().pointer_capture != input::InputTarget::None)
+            return false;
+        if (input_controller_ && input_controller_->hasActivePointerDrag())
+            return false;
+        if (gui_manager_ && gui_manager_->hasActivePointerInteraction())
+            return false;
+        if (op::operators().hasModalOperator())
+            return false;
+        if ((align_tool_ && align_tool_->isEnabled()) ||
+            (scale_distance_tool_ && scale_distance_tool_->isEnabled()) ||
+            (selection_tool_ && selection_tool_->isEnabled()))
+            return false;
+        return true;
+    }
+
+    bool VisualizerImpl::hasImmediatePacingInput() const {
+        if (!window_manager_)
+            return false;
+        const auto& input = window_manager_->frameInput();
+        if (input.hasImmediateInput())
+            return true;
+        return input.mouse_moved && !allowsDeferredPassiveMotion();
+    }
+
     bool VisualizerImpl::inputFrameRequestsRender() const {
         if (!window_manager_)
             return false;
@@ -3574,7 +3602,10 @@ namespace lfs::vis {
             const auto ready_at = *last_presented_frame_start_ +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double>(displayFrameInterval()));
-            while (!window_manager_->frameInput().hasUserInput() && !window_manager_->shouldClose()) {
+            bool carried_passive_motion = false;
+            float carried_mouse_dx = 0.0f;
+            float carried_mouse_dy = 0.0f;
+            while (!hasImmediatePacingInput() && !window_manager_->shouldClose()) {
                 if (hasPendingWork())
                     break;
                 double remaining =
@@ -3589,8 +3620,19 @@ namespace lfs::vis {
                         break;
                     remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
                 }
-                window_manager_->waitEvents(remaining);
+                if (const auto& input = window_manager_->frameInput(); input.mouse_moved) {
+                    carried_passive_motion = true;
+                    carried_mouse_dx += input.mouse_dx;
+                    carried_mouse_dy += input.mouse_dy;
+                }
+                window_manager_->waitEvents(remaining, allowsDeferredPassiveMotion());
             }
+            window_manager_->flushDeferredMouseMotion();
+            if (carried_passive_motion) {
+                window_manager_->mergeCarriedPassiveMotion(carried_mouse_dx, carried_mouse_dy);
+            }
+        } else if (window_manager_) {
+            window_manager_->flushDeferredMouseMotion();
         }
         const auto frame_started_at = std::chrono::steady_clock::now();
 
@@ -3859,11 +3901,8 @@ namespace lfs::vis {
         const DirtyMask pending_dirty = rendering_manager_->pendingDirtyMask();
         const bool camera_frame = input_controller_ && input_controller_->isCameraNavigating() &&
                                   (frame_demand.continuous_input || (pending_dirty & DirtyFlag::CAMERA));
-        const auto& input = window_manager_->frameInput();
-        const bool discrete_input = input.window_event || !input.mouse_button_events.empty() ||
-                                    !input.input_events.empty() || !input.keys_pressed.empty() ||
-                                    input.mouse_wheel != 0.0f || input.mouse_wheel_x != 0.0f;
-        const bool camera_animation_only = frame_demand.continuous_input && !input.mouse_moved && !discrete_input &&
+        const bool camera_animation_only = frame_demand.continuous_input && !hasImmediatePacingInput() &&
+                                           !frame_demand.input_event &&
                                            !(pending_dirty & ~(DirtyFlag::CAMERA | DirtyFlag::OVERLAY)) &&
                                            !frame_demand.viewport_export_locked && !frame_demand.python_animation &&
                                            !frame_demand.python_overlay && !frame_demand.python_redraw &&
@@ -3879,7 +3918,7 @@ namespace lfs::vis {
                 // MAILBOX does not pace autonomous camera motion. Keep its
                 // invalidation until the next display interval. Fresh pointer
                 // and keyboard input bypass this wait and render immediately.
-                window_manager_->waitEvents(std::max(0.001, wait));
+                window_manager_->waitEvents(std::max(0.001, wait), allowsDeferredPassiveMotion());
                 last_wake_reason_ = window_manager_->frameInput().had_event ? "event" : "timeout";
                 last_wake_timeout_source_ = "camera_animation";
                 return;

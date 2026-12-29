@@ -1354,6 +1354,12 @@ namespace lfs::vis {
                 tool_mode == input::ToolMode::SELECTION;
             const bool camera_selection_modifier =
                 (mods & (input::KEYMOD_CTRL | input::KEYMOD_SHIFT)) != 0;
+            if (allow_camera_frustum_pick && !over_gizmo && !over_transform_gizmo &&
+                isInViewport(x, y) && services().renderingOrNull()) {
+                hovered_camera_id_ = services().renderingOrNull()->pickCameraFrustum(
+                    glm::vec2(static_cast<float>(x), static_cast<float>(y)),
+                    /*bypass_throttle=*/true);
+            }
             if (allow_camera_frustum_pick &&
                 hovered_camera_id_ >= 0 && !over_gizmo && !over_transform_gizmo) {
                 if (!camera_selection_modifier && is_double_click &&
@@ -1504,7 +1510,9 @@ namespace lfs::vis {
                 if (const auto interaction = resolvePanelInteraction(x, y); interaction && interaction->valid()) {
                     const int context_camera_id =
                         is_right_button && services().renderingOrNull()
-                            ? services().renderingOrNull()->pickCameraFrustum(glm::vec2(x, y))
+                            ? services().renderingOrNull()->pickCameraFrustum(
+                                  glm::vec2(static_cast<float>(x), static_cast<float>(y)),
+                                  /*bypass_throttle=*/true)
                             : -1;
                     if (is_right_button &&
                         context_camera_id >= 0 &&

@@ -750,6 +750,20 @@ namespace lfs::vis {
         void mapContextWindow(Rml::Context* context, SDL_Window* window) {
             manager().context_windows_[context] = window;
         }
+        void simulateWatchedEventWithTrailing(SDL_Event& watched, const SDL_Event& trailing) {
+            window_->frame_input_.beginFrame();
+            window_->pumping_events_ = true;
+            WindowManager::watchEvent(window_, &watched);
+            window_->pumping_events_ = false;
+            window_->dispatched_events_.clear();
+            SDL_Event trailing_copy = trailing;
+            SDL_PeepEvents(&trailing_copy, 1, SDL_ADDEVENT, 0, 0);
+            window_->drainQueuedEvents(/*flush_motion=*/true);
+            window_->frame_input_.finalize(window_->getWindow());
+        }
+        std::optional<SDL_Event> pendingMouseMotion() const {
+            return window_->pending_mouse_motion_;
+        }
         void attachInputHost(gui::RmlPanelHost& host, int width, int height, const char* markup) {
             // Input uses the real host and null geometry renderer, without a GPU frame.
             manager().vulkan_render_interface_ = &input_renderer_;
@@ -5217,6 +5231,147 @@ namespace lfs::vis {
         EXPECT_TRUE(input.mouse_button_events[0].down);
         EXPECT_FLOAT_EQ(input.mouse_button_events[0].x, 30.0f);
         EXPECT_FLOAT_EQ(input.mouse_button_events[0].y, 30.0f);
+    }
+
+    TEST_F(WindowInputDispatchTest, DeferredPassiveMotionCoalescesAcrossWaitsAndFlushesBeforeClick) {
+        const SDL_WindowID window_id = SDL_GetWindowID(window_->getWindow());
+        ASSERT_NE(window_id, 0u);
+        const auto scale = input::windowPixelScale(window_->getWindow());
+        // Drain any initial SDL window-creation events before testing deferred motion.
+        window_->pollEvents();
+
+        auto make_motion = [](const SDL_WindowID target_window_id,
+                              const float x, const float y,
+                              const float dx, const float dy,
+                              const Uint64 ts,
+                              const SDL_MouseButtonFlags state = 0,
+                              const SDL_MouseID which = 1) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_MOUSE_MOTION;
+            ev.common.timestamp = ts;
+            ev.motion.windowID = target_window_id;
+            ev.motion.which = which;
+            ev.motion.state = state;
+            ev.motion.x = x;
+            ev.motion.y = y;
+            ev.motion.xrel = dx;
+            ev.motion.yrel = dy;
+            return ev;
+        };
+        auto push_event = [](SDL_Event ev) {
+            SDL_PeepEvents(&ev, 1, SDL_ADDEVENT, 0, 0);
+        };
+
+        // 1. Coalesce passive motion across deferred waits, then flush once at display deadline.
+        push_event(make_motion(window_id, 10.0f, 20.0f, 4.0f, 2.0f, 1001));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        EXPECT_TRUE(window_->hasDeferredMouseMotion());
+        EXPECT_FALSE(window_->frameInput().mouse_moved);
+        EXPECT_FALSE(window_->frameInput().hasImmediateInput());
+
+        push_event(make_motion(window_id, 18.0f, 25.0f, 8.0f, 5.0f, 1002));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        EXPECT_TRUE(window_->hasDeferredMouseMotion());
+        EXPECT_FALSE(window_->frameInput().mouse_moved);
+        ASSERT_TRUE(pendingMouseMotion().has_value());
+        EXPECT_FLOAT_EQ(pendingMouseMotion()->motion.xrel, 12.0f);
+        EXPECT_FLOAT_EQ(pendingMouseMotion()->motion.yrel, 7.0f);
+
+        window_->flushDeferredMouseMotion();
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+        EXPECT_TRUE(window_->frameInput().mouse_moved);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 12.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, 7.0f * scale.y);
+
+        // 1b. Incompatible motion devices sharing a deferred wait preserve already-dispatched deltas.
+        push_event(make_motion(window_id, 18.0f, 25.0f, 3.0f, 2.0f, 10021, 0, 1));
+        push_event(make_motion(window_id, 20.0f, 26.0f, 2.0f, 1.0f, 10022, 0, 2));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        window_->flushDeferredMouseMotion();
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+        EXPECT_TRUE(window_->frameInput().mouse_moved);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 5.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, 3.0f * scale.y);
+
+        // 2. Initial non-deferred passive wake preserved across a subsequent pacing timeout.
+        push_event(make_motion(window_id, 22.0f, 27.0f, 3.0f, 1.0f, 1003));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/false);
+        ASSERT_TRUE(window_->frameInput().mouse_moved);
+        const float carried_dx = window_->frameInput().mouse_dx;
+        const float carried_dy = window_->frameInput().mouse_dy;
+
+        window_->waitEvents(0.002, /*defer_passive_motion=*/true);
+        window_->flushDeferredMouseMotion();
+        window_->mergeCarriedPassiveMotion(carried_dx, carried_dy);
+        EXPECT_TRUE(window_->frameInput().had_event);
+        EXPECT_TRUE(window_->frameInput().mouse_moved);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 3.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, 1.0f * scale.y);
+
+        // 3. Already-queued button-held motion breaks a positive-timeout deferred wait immediately
+        //    both on the main window and on an external tool/panel window.
+        push_event(make_motion(window_id, 30.0f, 35.0f, 5.0f, -2.0f, 1004, SDL_BUTTON_LMASK));
+        auto t0 = std::chrono::steady_clock::now();
+        window_->waitEvents(0.25, /*defer_passive_motion=*/true);
+        double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_LT(elapsed_s, 0.10);
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+        EXPECT_TRUE(window_->frameInput().hasImmediateInput());
+        EXPECT_TRUE(window_->frameInput().mouse_moved_with_button);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 5.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, -2.0f * scale.y);
+
+        push_event(make_motion(window_id + 999, 12.0f, 15.0f, 4.0f, 1.0f, 10041, SDL_BUTTON_LMASK));
+        t0 = std::chrono::steady_clock::now();
+        window_->waitEvents(0.25, /*defer_passive_motion=*/true);
+        elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_LT(elapsed_s, 0.10);
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+
+        // 4. SDL_EVENT_USER between deferred waits flushes pending passive motion cleanly.
+        push_event(make_motion(window_id, 34.0f, 39.0f, 4.0f, 4.0f, 1005));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        EXPECT_TRUE(window_->hasDeferredMouseMotion());
+
+        SDL_Event user_ev{};
+        user_ev.type = SDL_EVENT_USER;
+        user_ev.common.timestamp = 1006;
+        push_event(user_ev);
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+        EXPECT_TRUE(window_->frameInput().user_event);
+        EXPECT_TRUE(window_->frameInput().mouse_moved);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 4.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, 4.0f * scale.y);
+
+        // 5. Watched click coalesces deferred motion A with queued motion B before click,
+        //    and preserves trailing motion C after the click.
+        push_event(make_motion(window_id, 40.0f, 50.0f, 6.0f, 3.0f, 1007));
+        window_->waitEvents(0.0, /*defer_passive_motion=*/true);
+        EXPECT_TRUE(window_->hasDeferredMouseMotion());
+
+        push_event(make_motion(window_id, 45.0f, 54.0f, 5.0f, 4.0f, 1008));
+
+        SDL_Event click{};
+        click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        click.common.timestamp = 1009;
+        click.button.windowID = window_id;
+        click.button.button = SDL_BUTTON_LEFT;
+        click.button.x = 45.0f;
+        click.button.y = 54.0f;
+        click.button.clicks = 1;
+
+        simulateWatchedEventWithTrailing(click, make_motion(window_id, 47.0f, 55.0f, 2.0f, 1.0f, 1010));
+
+        EXPECT_FALSE(window_->hasDeferredMouseMotion());
+        EXPECT_TRUE(window_->frameInput().hasImmediateInput());
+        EXPECT_TRUE(window_->frameInput().mouse_moved);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dx, 13.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_dy, 8.0f * scale.y);
+        ASSERT_EQ(window_->frameInput().mouse_button_events.size(), 1u);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_button_events[0].x, 45.0f * scale.x);
+        EXPECT_FLOAT_EQ(window_->frameInput().mouse_button_events[0].y, 54.0f * scale.y);
     }
 
     TEST_F(ScenePanelRefreshTest, AddGroupRefreshesCachedTreeWithCapturedFrameContext) {

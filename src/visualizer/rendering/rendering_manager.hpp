@@ -799,7 +799,7 @@ namespace lfs::vis {
         }
 
         // Camera frustum picking
-        int pickCameraFrustum(const glm::vec2& mouse_pos);
+        int pickCameraFrustum(const glm::vec2& mouse_pos, bool bypass_throttle = false);
 
         // Depth access for tools: camera-space depth along the view axis at a pixel. The
         // sample carries its own validity, so a signed orthographic depth (the eye setback

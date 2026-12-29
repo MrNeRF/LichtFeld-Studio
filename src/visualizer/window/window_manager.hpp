@@ -77,7 +77,18 @@ namespace lfs::vis {
         void updateWindowSize(const char* reason = "manual",
                               ResizeIntent intent = ResizeIntent::Exact);
         void pollEvents();
-        void waitEvents(std::optional<double> timeout_seconds = std::nullopt);
+        void waitEvents(std::optional<double> timeout_seconds = std::nullopt,
+                        bool defer_passive_motion = false);
+        void flushDeferredMouseMotion();
+        void mergeCarriedPassiveMotion(const float dx_px, const float dy_px) {
+            frame_input_.mergeCarriedPassiveMotion(dx_px, dy_px);
+        }
+        [[nodiscard]] bool hasActivePointerGesture() const {
+            return isManualResizeActive() || titlebar_drag_active_;
+        }
+        [[nodiscard]] bool hasDeferredMouseMotion() const {
+            return pending_mouse_motion_.has_value();
+        }
         bool shouldClose() const;
         void requestClose() { should_close_ = true; }
         void cancelClose();
@@ -126,7 +137,7 @@ namespace lfs::vis {
         void flushPendingMouseMotion();
         void flushGamepadEvents();
         std::vector<SDL_Event> gamepad_events_;
-        bool drainQueuedEvents();
+        bool drainQueuedEvents(bool flush_motion = true, bool* dispatched_event = nullptr);
         static bool watchEvent(void* userdata, ::SDL_Event* event);
         bool pumping_events_ = false;
         bool watching_event_ = false;
