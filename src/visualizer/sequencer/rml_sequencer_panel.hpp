@@ -287,6 +287,7 @@ namespace lfs::vis {
             bool show_film_strip = false;
             bool show_pip_preview = false;
             bool equirectangular = false;
+            uint64_t reveal_shader_generation = 0;
 
             bool operator==(const RenderSignature&) const = default;
         };

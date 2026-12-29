@@ -426,6 +426,15 @@ namespace lfs::vis {
         const int height,
         const std::size_t theme_signature,
         std::string language) const {
+        // A custom reveal clip labels itself with the bound shader's name, so a
+        // shader rename has to invalidate the cached render even though the
+        // timeline did not change.
+        uint64_t reveal_shader_generation = 0;
+        if (const auto& reveal = controller_.timeline().revealClip();
+            reveal && reveal->effect == sequencer::RevealEffect::Custom && reveal->shader_id) {
+            if (const auto* const shader_service = controller_.shaderService())
+                reveal_shader_generation = shader_service->generation();
+        }
         return {
             .width = width,
             .height = height,
@@ -456,6 +465,7 @@ namespace lfs::vis {
             .show_film_strip = ui_state_.show_film_strip,
             .show_pip_preview = ui_state_.show_pip_preview,
             .equirectangular = ui_state_.equirectangular,
+            .reveal_shader_generation = reveal_shader_generation,
         };
     }
 

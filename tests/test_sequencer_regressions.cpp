@@ -13,6 +13,7 @@
 #include "licht_test_support.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
+#include "user_shader_test_access.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "scene/scene_manager.hpp"
@@ -2507,6 +2508,28 @@ namespace lfs::vis {
         RecordProperty("cached_batch_us", std::to_string(cached[2]));
         RecordProperty("fresh_batch_us", std::to_string(fresh[2]));
         EXPECT_LT(cached[2], fresh[2] * 0.5);
+    }
+
+    TEST_F(SequencerMarkupRegressionTest, CustomRevealShaderRenameInvalidatesRenderSignature) {
+        namespace shaders = lfs::vis::shaders;
+        lfs::core::Scene scene;
+        shaders::ShaderService service(scene, {}, [] {});
+        struct Detach {
+            SequencerController& controller;
+            ~Detach() { controller.setShaderService(nullptr); }
+        } detach{controller_};
+        controller_.setShaderService(&service);
+        const auto asset = ShaderCommands{service}.createAsset("Reveal", "draft");
+        ASSERT_TRUE(asset);
+        const sequencer::RevealClip clip{1.f, 4.f, .2f, sequencer::RevealEffect::Custom, *asset};
+        ASSERT_TRUE(controller_.setRevealClip(clip));
+        const auto before = panel_->makeRenderSignature(1000, 300, 0, "en");
+        EXPECT_EQ(before.reveal_shader_generation, service.generation());
+        ASSERT_TRUE(ShaderCommands{service}.renameAsset(*asset, "Renamed"));
+        EXPECT_NE(service.generation(), before.reveal_shader_generation);
+        const auto after = panel_->makeRenderSignature(1000, 300, 0, "en");
+        EXPECT_FALSE(after == before);
+        EXPECT_EQ(after.reveal_shader_generation, service.generation());
     }
 
 } // namespace lfs::vis
