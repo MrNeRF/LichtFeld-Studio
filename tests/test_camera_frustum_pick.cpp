@@ -445,10 +445,10 @@ namespace {
 
         const glm::vec2 pos_a = project_world(
             glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(
-                          glm::translate(glm::mat4(1.0f), glm::vec3(-1.2f, 0.0f, 0.0f)))[3]));
+                glm::translate(glm::mat4(1.0f), glm::vec3(-1.2f, 0.0f, 0.0f)))[3]));
         const glm::vec2 pos_b = project_world(
             glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(
-                          glm::translate(glm::mat4(1.0f), glm::vec3(1.2f, 0.0f, 0.0f)))[3]));
+                glm::translate(glm::mat4(1.0f), glm::vec3(1.2f, 0.0f, 0.0f)))[3]));
 
         // Warm up CUDA pick kernels so the subsequent throttle check is not skewed by first-launch JIT.
         lfs::vis::CameraInteractionService warmup_service;

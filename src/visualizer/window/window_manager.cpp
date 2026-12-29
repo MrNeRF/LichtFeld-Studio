@@ -1232,7 +1232,7 @@ namespace lfs::vis {
             drained_dispatched = true;
         }
         const bool drained_immediate = drained_events && (!defer_passive_motion || drained_dispatched);
-        const int timeout_ms = drained_immediate ? 0
+        const int timeout_ms = drained_immediate  ? 0
                                : !timeout_seconds ? -1
                                : *timeout_seconds <= 0.0
                                    ? 0
