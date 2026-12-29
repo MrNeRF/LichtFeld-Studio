@@ -42,6 +42,7 @@
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/visualizer_impl.hpp"
+#include "visualizer_cuda_test_utils.hpp"
 #include <cstdlib>
 
 namespace lfs::vis {
@@ -912,6 +913,8 @@ namespace lfs::vis::op {
     };
 
     TEST_F(AutoLevelTest, PreviewsTheRoomUprightWithTheFloorAtZeroAndAppliesOneUndoStep) {
+        if (!test::cuda_device_available())
+            GTEST_SKIP() << "Camera construction requires CUDA";
         addPhonePhotos();
         const auto original = roomTransform();
         action(PointPickState::UiAction::AutoLevel);
@@ -954,6 +957,8 @@ namespace lfs::vis::op {
     }
 
     TEST_F(AutoLevelTest, StartsFromTheToolbarWithoutAPointAndKeepsPhotoConflictsVisible) {
+        if (!test::cuda_device_available())
+            GTEST_SKIP() << "Camera construction requires CUDA";
         addPhonePhotos(8);
         OperatorProperties properties;
         properties.set("auto_level", true);
@@ -964,7 +969,6 @@ namespace lfs::vis::op {
     }
 
     TEST_F(AutoLevelTest, ALevelIsDroppedWhenTheSelectionMovedMeanwhile) {
-        addPhonePhotos();
         action(PointPickState::UiAction::AutoLevel);
         action(PointPickState::UiAction::TogglePreview);
         ASSERT_TRUE(operation_.autoLevel());
@@ -991,6 +995,8 @@ namespace lfs::vis::op {
     }
 
     TEST_F(AutoLevelTest, PhotosOfOtherDatasetsInTheSameGroupAreIgnored) {
+        if (!test::cuda_device_available())
+            GTEST_SKIP() << "Camera construction requires CUDA";
         auto& scene = manager_->getScene();
         addPhonePhotos();
         const auto group = scene.addGroup("project");
