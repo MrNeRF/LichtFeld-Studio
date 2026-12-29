@@ -10988,7 +10988,8 @@ namespace lfs::training {
                             r_existing_norm = std::max(r_existing_norm, frame_r98);
                         }
                     }
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
+                    LOG_DEBUG("Skipping fisheye mask at frame {}: {}", midx, error.what());
                     continue;
                 }
             }
@@ -11040,7 +11041,8 @@ namespace lfs::training {
                     const auto [pw, ph, pc] = lfs::core::probe_image_info(path);
                     if (pw > 0 && ph > 0)
                         dims = std::pair<int, int>{pw, ph};
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
+                    LOG_DEBUG("Cannot probe fisheye image dimensions for {}: {}", key, error.what());
                 }
                 header_dim_cache.emplace(key, dims);
                 return dims;
@@ -11448,7 +11450,8 @@ namespace lfs::training {
                             ring_sector_ratios[ri][s].push_back(sp50 / sec_ref_med[s]);
                         }
                     }
-                } catch (const std::exception&) {
+                } catch (const std::exception& error) {
+                    LOG_DEBUG("Skipping fisheye preview at frame {}: {}", idx, error.what());
                     continue;
                 }
             }
