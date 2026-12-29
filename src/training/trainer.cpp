@@ -15013,13 +15013,19 @@ namespace lfs::training {
                         }
 
                         // Mask-gate ALL zconc_backward terms (depth coherence, LiDAR LOS carving,
-                        // solid/band_tau sealing, and sky carving) on ignored pixels.
-                        const bool needs_depth_mask = run_fastgs_gaussian_backward &&
+                        // solid/band_tau sealing, and sky carving) and independently route MRNF
+                        // ignored-pixel visibility (_blend_peak / dens_weight / dens_error) on
+                        // non-LiDAR MaskMode::Ignore steps so RGB-only steps stay masked too.
+                        const bool needs_zconc_mask = run_fastgs_gaussian_backward &&
                                                       (fused_extra_gradients.depth_coherence_reg_weight > 0.f ||
                                                        fused_extra_gradients.lidar_los_weight > 0.f ||
                                                        fused_extra_gradients.lidar_solid_weight > 0.f ||
                                                        fused_extra_gradients.lidar_band_weight > 0.f);
-                        if (needs_depth_mask && output.alpha.is_valid()) {
+                        const bool needs_mrnf_ignore_vis_mask =
+                            run_fastgs_gaussian_backward && !lidar_priors_active_ &&
+                            use_mask && step_params.mask_mode == lfs::core::param::MaskMode::Ignore &&
+                            core::param::is_mrnf_strategy(step_params.strategy);
+                        if ((needs_zconc_mask || needs_mrnf_ignore_vis_mask) && output.alpha.is_valid()) {
                             const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
                             const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
                             const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
@@ -15033,7 +15039,10 @@ namespace lfs::training {
                                 compose_binary_mask_f32(zconc_valid_mask_tile, fit->validity(), mask_stream);
                             if (zconc_valid_mask_tile.is_valid()) {
                                 zconc_valid_mask_tile.sync_to_stream(output.image.stream());
-                                fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
+                                if (needs_zconc_mask)
+                                    fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
+                                if (needs_mrnf_ignore_vis_mask)
+                                    fused_extra_gradients.mrnf_valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
                             }
                         }
 
@@ -16281,12 +16290,25 @@ namespace lfs::training {
                             const float repeat = skybox_->refinement_weight();
                             const float carve_weight = skybox_->has_sky_prior() ? repeat : 0.0f;
                             const float* sfm_ray_support = nullptr;
+                            lfs::core::Tensor native_sfm_ray_support;
                             if (view_lens) {
                                 sfm_ray_support = owned_support.ptr<float>();
                             } else if (roi_weight.is_valid() && roi_weight.numel() == output.alpha.numel()) {
-                                const auto& support = float_roi();
-                                support.sync_to_stream(lfs::core::getCurrentCUDAStream());
-                                sfm_ray_support = support.ptr<float>();
+                                if (saved_mask_for_error.is_valid() &&
+                                    saved_mask_for_error.numel() == output.alpha.numel()) {
+                                    native_sfm_ray_support = (float_roi() * saved_mask_for_error).contiguous();
+                                    native_sfm_ray_support.sync_to_stream(lfs::core::getCurrentCUDAStream());
+                                    sfm_ray_support = native_sfm_ray_support.ptr<float>();
+                                } else {
+                                    const auto& support = float_roi();
+                                    support.sync_to_stream(lfs::core::getCurrentCUDAStream());
+                                    sfm_ray_support = support.ptr<float>();
+                                }
+                            } else if (saved_mask_for_error.is_valid() &&
+                                       saved_mask_for_error.numel() == output.alpha.numel()) {
+                                native_sfm_ray_support = saved_mask_for_error.contiguous();
+                                native_sfm_ray_support.sync_to_stream(lfs::core::getCurrentCUDAStream());
+                                sfm_ray_support = native_sfm_ray_support.ptr<float>();
                             }
                             kernels::launch_sfm_ray_gradients(
                                 sfm_seal_depth_buffer_.ptr<float>(), output.alpha.ptr<float>(), raster_grad.ptr<float>(),

@@ -81,6 +81,11 @@ namespace lfs::slam {
         Eigen::Vector3d extrinsic_trans_prior = Eigen::Vector3d::Zero();
         Eigen::Vector3d extrinsic_trans_prior_sigma = Eigen::Vector3d(0.005, 0.005, 0.020);
         double max_extrinsic_trans_norm = 0.0; // > 0 bounds ||t_10|| <= max_extrinsic_trans_norm
+        // For back-to-back opposing dual-fisheye rigs (R_10(2,2) < -0.5), Lens 1's optical center
+        // in Lens 0's frame (-R_10^T * t_10) must sit behind Lens 0 (z <= 0) within physical housing bounds.
+        bool enforce_opposing_lens_halfspace = false;
+        double max_opposing_axial_baseline = 0.0;
+        double max_opposing_lateral_baseline = 0.0;
         bool use_principal_point_prior = false;
         std::array<Eigen::Vector2d, 2> principal_point_prior = {Eigen::Vector2d::Zero(), Eigen::Vector2d::Zero()};
         double principal_point_prior_sigma_px = 6.0;

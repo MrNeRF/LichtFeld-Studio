@@ -399,6 +399,27 @@ namespace lfs::io::project {
         friend bool operator==(const CropPolygonRecord&, const CropPolygonRecord&) = default;
     };
 
+    struct CameraRollingShutterRecord {
+        std::string shutter_type = "GLOBAL";
+        float readout_seconds = 0.0f;
+        std::array<float, 3> omega_camera{};
+        std::array<float, 3> velocity_camera{};
+        std::array<float, 16> start_rel{
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+        std::array<float, 16> end_rel{
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+
+        friend bool operator==(const CameraRollingShutterRecord&, const CameraRollingShutterRecord&) = default;
+    };
+
     // Camera calibration in SCNG is always the source (pre-rectification) calibration
     // that belongs to the stored distortion model; rectified calibration is derived runtime state.
     struct CameraRecord {
@@ -434,6 +455,7 @@ namespace lfs::io::project {
         std::uint64_t sfm_observation_count = 0;
 
         std::optional<double> capture_seconds;
+        std::optional<CameraRollingShutterRecord> rolling_shutter;
 
         friend bool operator==(const CameraRecord&, const CameraRecord&) = default;
     };

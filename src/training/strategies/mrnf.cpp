@@ -2534,6 +2534,11 @@ namespace lfs::training {
                 _temporal_motion->replace_rows(filled, inherited_motion.slice(0, 0, append_start),
                                                reset_motion.slice(0, 0, append_start));
             }
+            // Reset split-parent (in-place child 1) and reused-slot peak/render history BEFORE
+            // append_child_rows enlarges _splat_data so auxiliary history tensor lengths still match.
+            clear_peak_history(chunk_indices);
+            if (append_start > 0)
+                clear_peak_history(filled);
             const size_t rows_before_append = static_cast<size_t>(_splat_data->size());
             const size_t appended = append_child_rows(
                 child_means,
@@ -2967,6 +2972,17 @@ namespace lfs::training {
     void MRNF::clear_rendered_support(const lfs::core::Tensor& indices) {
         if (_rendered_count.is_valid() && indices.numel() > 0)
             _rendered_count.index_put_(indices, lfs::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
+    }
+
+    void MRNF::clear_peak_history(const lfs::core::Tensor& indices) {
+        if (indices.numel() == 0)
+            return;
+        flush_blend_peak_scale();
+        for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
+            if (rows->is_valid() && rows->numel() > 0) {
+                rows->index_put_(indices, lfs::core::Tensor::zeros({indices.numel()}, rows->device()));
+            }
+        }
     }
 
     void MRNF::clear_planar_surfel_mask(const lfs::core::Tensor& indices) {

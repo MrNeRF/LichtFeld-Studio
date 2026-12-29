@@ -738,6 +738,28 @@ namespace lfs::core {
         sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
     }
 
+    void Camera::set_rolling_shutter_relative(const RollingShutter& rolling_shutter) {
+        if (rolling_shutter.type == ShutterType::GLOBAL ||
+            !std::isfinite(rolling_shutter.readout_seconds) ||
+            rolling_shutter.readout_seconds < 0.0f ||
+            !all_finite(rolling_shutter.omega_camera) ||
+            !all_finite(rolling_shutter.velocity_camera) ||
+            !all_finite(rolling_shutter.start_rel) ||
+            !all_finite(rolling_shutter.end_rel)) {
+            clear_rolling_shutter();
+            return;
+        }
+        _rolling_shutter = rolling_shutter;
+        if (_world_view_transform.is_valid() && _world_view_transform.numel() == 16) {
+            const auto mid_vec = _world_view_transform.cpu().contiguous().to_vector();
+            std::array<float, 16> mid_w2c{};
+            std::copy_n(mid_vec.begin(), 16, mid_w2c.begin());
+            if (all_finite(mid_w2c)) {
+                sync_rolling_shutter_transforms_from_host(mid_w2c, nullptr, true);
+            }
+        }
+    }
+
     void Camera::clear_rolling_shutter() {
         _rolling_shutter = {};
         _rs_start_rel = {};

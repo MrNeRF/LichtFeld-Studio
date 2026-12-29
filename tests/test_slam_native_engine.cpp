@@ -9706,6 +9706,26 @@ TEST(RigSelfCalibration, MetricPolishRecoversZBaselineAndStaysBoundedUnderNoise)
         const double rot_err_rad = std::acos(std::clamp((dR.trace() - 1.0) * 0.5, -1.0, 1.0));
         EXPECT_LT(rot_err_rad, 1e-4);
     }
+
+    // 5. Opposing dual-fisheye metric polish enforces physical back-to-back half-space (c1_in_c0.z <= 0)
+    //    even when initialized from an inverted baseline (+4.7 cm) or corrupted observations.
+    {
+        SCOPED_TRACE("Opposing dual-fisheye half-space prevents inverted Z baseline");
+        const auto gt_rig = make_osmo_rig(Eigen::Vector3d(0.0, 0.0, -0.025));
+        SlamMap map;
+        build_map(map, gt_rig, /*metric_map=*/true, /*noise_sigma_px=*/0.12, 1.3, 4.2);
+
+        rig::RigFrontendOptions inverted_rig = gt_rig;
+        inverted_rig.cameras[1].t_sr = Eigen::Vector3d(0.002, -0.001, +0.047);
+        const bool ok = refineRigCalibrationFromSlamMap(
+            map, inverted_rig, /*optimize_intrinsics=*/false, nullptr, {}, /*factory_calibrated_priors=*/false);
+        ASSERT_TRUE(ok);
+        const Eigen::Vector3d c1_in_c0 = -(inverted_rig.cameras[1].R_sr.transpose() * inverted_rig.cameras[1].t_sr);
+        EXPECT_LE(c1_in_c0.z(), 1e-6);
+        EXPECT_NEAR(c1_in_c0.z(), -0.025, 0.005);
+        EXPECT_LE(std::abs(c1_in_c0.x()), 0.015 + 1e-6);
+        EXPECT_LE(std::abs(c1_in_c0.y()), 0.015 + 1e-6);
+    }
 }
 
 TEST(SubmapMerge, HeterogeneousRemapAndUnificationKeepObservationSensorsInSync) {

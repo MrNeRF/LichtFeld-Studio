@@ -716,6 +716,7 @@ namespace lfs::training::kernels {
         constexpr uint8_t kCellOpenAperture = 8u;
         // Unsupported in-frame cell holding two or more distant landmarks low over the horizon.
         constexpr uint8_t kCellLandscape = 16u;
+        constexpr uint32_t kPatchHasDomeColor = 1u << 26;
         constexpr uint32_t kPatchValidSupport = 1u << 27;
 
         __device__ inline bool pixel_in_lens(const BackgroundShCamera& cam, const int px, const int py) {
@@ -750,7 +751,10 @@ namespace lfs::training::kernels {
             uint32_t* __restrict__ sup_count,
             uint32_t* __restrict__ sup_zmin_bits,
             uint32_t* __restrict__ edge_hits,
-            float* __restrict__ landscape_hits) {
+            float* __restrict__ landscape_hits,
+            const int cols,
+            const int rows,
+            uint32_t* __restrict__ patch_sup) {
             __shared__ float m[12];
             if (threadIdx.x < 12)
                 m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
@@ -820,6 +824,14 @@ namespace lfs::training::kernels {
                 const int gidx = gy * scols_ex + gx;
                 atomicAdd(&sup_count[gidx], 1u);
                 atomicMin(&sup_zmin_bits[gidx], __float_as_uint(depth));
+            }
+            if (patch_sup != nullptr &&
+                u >= 0.0f && u < static_cast<float>(cam.width) &&
+                v >= 0.0f && v < static_cast<float>(cam.height)) {
+                const int px = min(cols - 1, static_cast<int>(u) / kSupportPatch);
+                const int py = min(rows - 1, static_cast<int>(v) / kSupportPatch);
+                const int cell = py * cols + px;
+                atomicOr(&patch_sup[cell >> 5], 1u << (cell & 31));
             }
             if ((!cam.calibrated || cam.model == sky::kModelPinhole) &&
                 u >= 0.0f && u < static_cast<float>(cam.width)) {
@@ -1049,8 +1061,11 @@ namespace lfs::training::kernels {
                 return true;
             };
 
+            // Planar finite-surface interior F: run for unsupported cells AND partially supported
+            // coarse cells (sup_px > kSupportPatch) so unsupported fine subpatches inside a
+            // coarse cell on a real wall/roof still receive planar finite-interior protection.
             float cq0 = 0.0f, cq1 = 0.0f, cq2 = 1.0f;
-            if (!has_sup && cell_ray_basis(gx, gy, cq0, cq1, cq2)) {
+            if ((!has_sup || sup_px > kSupportPatch) && cell_ray_basis(gx, gy, cq0, cq1, cq2)) {
                 constexpr float kRayDx[16] = {
                     1.0000000f, 0.9238795f, 0.7071068f, 0.3826834f,
                     0.0000000f, -0.3826834f, -0.7071068f, -0.9238795f,
@@ -1249,7 +1264,7 @@ namespace lfs::training::kernels {
             if (idx >= scols * srows)
                 return;
             const uint8_t flags = cell_flags[idx];
-            if ((flags & kCellFiniteF) == 0u)
+            if ((flags & kCellFiniteF) == 0u || (flags & kCellSupport) != 0u)
                 return;
             constexpr float min_depth = 1e-3f;
             const float min_dist2 = min_depth * min_depth;
@@ -1484,7 +1499,8 @@ namespace lfs::training::kernels {
             uint32_t* __restrict__ gain_hist,
             const float* __restrict__ sh_coeffs,
             const int sh_degree,
-            const SfmSkyPriorGrid prior, const SkyResidualGrid residual) {
+            const SfmSkyPriorGrid prior, const SkyResidualGrid residual,
+            const uint32_t* __restrict__ patch_sup) {
             constexpr int side = kSupportPatch;
             const int bx = static_cast<int>(blockIdx.x);
             const int by = static_cast<int>(blockIdx.y);
@@ -1541,14 +1557,63 @@ namespace lfs::training::kernels {
             __syncthreads();
 
             const float wx = s_wx, wy = s_wy, wz = s_wz, el_sin = s_el;
+            const bool has_fine_sup =
+                (patch_sup != nullptr)
+                    ? (((patch_sup[cell >> 5] >> (cell & 31)) & 1u) != 0u)
+                    : ((flags & kCellSupport) != 0u);
 
-            if ((flags & kCellSupport) != 0u || s_center_ok == 0 || el_sin <= 0.04f) {
+            auto eval_patch_dome = [&](float& out_sr, float& out_sg, float& out_sb) -> bool {
+                if (sh_coeffs == nullptr || sh_degree < 0 || sh_degree > sky::kMaxDegree)
+                    return false;
+                float basis[sky::kMaxCoeffs]{};
+                int k_cnt = 1;
+                if (sh_degree == 0) {
+                    sky::eval_basis<0, float>(wx, wy, wz, basis);
+                    k_cnt = 1;
+                } else if (sh_degree == 1) {
+                    sky::eval_basis<1, float>(wx, wy, wz, basis);
+                    k_cnt = 4;
+                } else if (sh_degree == 2) {
+                    sky::eval_basis<2, float>(wx, wy, wz, basis);
+                    k_cnt = 9;
+                } else {
+                    sky::eval_basis<3, float>(wx, wy, wz, basis);
+                    k_cnt = 16;
+                }
+                out_sr = out_sg = out_sb = sky::kColorOffset;
+                for (int k = 0; k < k_cnt; ++k) {
+                    out_sr += sh_coeffs[k * 3 + 0] * basis[k];
+                    out_sg += sh_coeffs[k * 3 + 1] * basis[k];
+                    out_sb += sh_coeffs[k * 3 + 2] * basis[k];
+                }
+                if (residual.res_rgb) {
+                    const auto tap = compute_sky_res_tap(residual, wx, wy, wz);
+                    if (tap.gate > 0.f) {
+                        out_sr += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 0);
+                        out_sg += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 1);
+                        out_sb += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 2);
+                    }
+                    out_sr = core::sky_radiance(out_sr);
+                    out_sg = core::sky_radiance(out_sg);
+                    out_sb = core::sky_radiance(out_sb);
+                } else {
+                    out_sr = fmaxf(out_sr, 0.f);
+                    out_sg = fmaxf(out_sg, 0.f);
+                    out_sb = fmaxf(out_sb, 0.f);
+                }
+                return true;
+            };
+
+            if (has_fine_sup || s_center_ok == 0 || el_sin <= 0.04f) {
                 if (t == 0) {
                     patch_info[cell] = {};
                     uint32_t packed = 0u;
                     if (valid != nullptr || cam.calibrated)
                         packed = (s_center_ok != 0 && valid_size >= side * side / 2) ? kPatchValidSupport : 0u;
-                    patch_dome[cell] = make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(packed));
+                    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                    if (s_center_ok != 0 && el_sin > 0.04f && eval_patch_dome(sr, sg, sb))
+                        packed |= kPatchHasDomeColor;
+                    patch_dome[cell] = make_float4(sr, sg, sb, __uint_as_float(packed));
                 }
                 return;
             }
@@ -1640,6 +1705,9 @@ namespace lfs::training::kernels {
                 uint32_t packed = 0u;
                 if (valid != nullptr || cam.calibrated)
                     packed = size >= side * side / 2 ? kPatchValidSupport : 0u;
+                const bool have_dome = eval_patch_dome(sr, sg, sb);
+                if (have_dome)
+                    packed |= kPatchHasDomeColor;
                 if (ok) {
                     float p_max = 0.0f;
                     const bool has_prior = prior.p_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0;
@@ -1663,43 +1731,7 @@ namespace lfs::training::kernels {
                     if (prior_gate_ok)
                         packed |= (1u << 29);
 
-                    if (sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree) {
-                        float basis[sky::kMaxCoeffs]{};
-                        int k_cnt = 1;
-                        if (sh_degree == 0) {
-                            sky::eval_basis<0, float>(wx, wy, wz, basis);
-                            k_cnt = 1;
-                        } else if (sh_degree == 1) {
-                            sky::eval_basis<1, float>(wx, wy, wz, basis);
-                            k_cnt = 4;
-                        } else if (sh_degree == 2) {
-                            sky::eval_basis<2, float>(wx, wy, wz, basis);
-                            k_cnt = 9;
-                        } else {
-                            sky::eval_basis<3, float>(wx, wy, wz, basis);
-                            k_cnt = 16;
-                        }
-                        sr = sg = sb = sky::kColorOffset;
-                        for (int k = 0; k < k_cnt; ++k) {
-                            sr += sh_coeffs[k * 3 + 0] * basis[k];
-                            sg += sh_coeffs[k * 3 + 1] * basis[k];
-                            sb += sh_coeffs[k * 3 + 2] * basis[k];
-                        }
-                        if (residual.res_rgb) {
-                            const auto tap = compute_sky_res_tap(residual, wx, wy, wz);
-                            if (tap.gate > 0.f) {
-                                sr += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 0);
-                                sg += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 1);
-                                sb += tap.gate * eval_sky_res_channel(residual.res_rgb, tap, 2);
-                            }
-                            sr = core::sky_radiance(sr);
-                            sg = core::sky_radiance(sg);
-                            sb = core::sky_radiance(sb);
-                        } else {
-                            sr = fmaxf(sr, 0.f);
-                            sg = fmaxf(sg, 0.f);
-                            sb = fmaxf(sb, 0.f);
-                        }
+                    if (have_dome) {
                         const float s_sq = sr * sr + sg * sg + sb * sb;
                         const float p_sum = mean.x + mean.y + mean.z;
                         const float s_sum = sr + sg + sb;
@@ -1734,7 +1766,7 @@ namespace lfs::training::kernels {
                             if (sky_color_ok) {
                                 packed |= (1u << 31);
                                 if (prior_gate_ok &&
-                                    (flags & (kCellOverhead | kCellFiniteF)) == 0u) {
+                                    (flags & (kCellOverhead | kCellFiniteF | kCellSupport)) == 0u) {
                                     const int bin = max(0, min(63, static_cast<int>((ratio - 0.65f) / 0.90f * 64.0f)));
                                     // Keep sun-clipped white glare (mse > 0.020) out of the primary gain histogram
                                     // so partial glare cannot skew k80/k50; fall back to [64..127] only when the
@@ -1884,7 +1916,7 @@ namespace lfs::training::kernels {
             // and smooth gradients outside +/-15% still flood via sky_ok_i) so disconnected shaded walls
             // whose roofline is far off-frame cannot self-seed; fall back to sky_ok_i on step-0 cold dome.
             const bool primary_match = sky_ok_i && (!has_primary_gain || dome_ok(i, false, 0.15f * 0.15f, true, true));
-            const bool primary_ok = (fl & (kCellOverhead | kCellFiniteF)) == 0u && prior_ok_i && primary_match;
+            const bool primary_ok = (fl & (kCellOverhead | kCellFiniteF | kCellSupport)) == 0u && prior_ok_i && primary_match;
             // Secondary anchor recovers sky pockets separated by towers/blades/lattices (never via
             // clipped-white bypass) when k_photo was calibrated from primary sky and match <= 7%.
             const bool secondary_ok = !primary_ok && prior_ok_i && has_primary_gain && ok07_strict;
@@ -1924,7 +1956,8 @@ namespace lfs::training::kernels {
             // 14% calibrated sky chroma (no clipped-white bypass), while disconnected pockets under roofs
             // still require strict 7% secondary_ok. Crossing a 1-support-cell bar requires kCellOpenAperture.
             uint16_t links = 0u;
-            const bool overhead_blocks_flood = ((fl & kCellOverhead) != 0u) && !is_open_ap && !ok14_strict;
+            const bool overhead_blocks_flood =
+                ((fl & (kCellOverhead | kCellSupport)) != 0u) && !is_open_ap && !(has_primary_gain && ok14_strict);
             const int max_step = min(15, max(1, sup_scale + 1));
             if (!overhead_blocks_flood && (prior_ok_i || is_open_ap) && sky_ok_i) {
                 constexpr int kDx[4] = {-1, 1, 0, 0};
@@ -2104,7 +2137,10 @@ namespace lfs::training::kernels {
                                    const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
                                    uint8_t* clear, bool refine,
                                    const uint8_t* cell_flags, int sup_scale, int scols, int srows,
-                                   const uint8_t* valid) {
+                                   const uint8_t* valid,
+                                   const uint32_t* patch_sup,
+                                   const float4* patch_dome,
+                                   const float* photo_gain) {
             __shared__ float m[12];
             if (threadIdx.x < 12)
                 m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
@@ -2138,6 +2174,10 @@ namespace lfs::training::kernels {
             const int sy = min(by / sup_scale, srows - 1);
             const uint8_t fl = cell_flags[sy * scols + sx];
             const bool has_sfm_support = (fl & kCellSupport) != 0u;
+            const bool has_direct_sfm_support =
+                (patch_sup != nullptr)
+                    ? (((patch_sup[cell >> 5] >> (cell & 31)) & 1u) != 0u)
+                    : has_sfm_support;
             const bool finite_interior = (fl & kCellFiniteF) != 0u;
             const bool open_aperture = (fl & kCellOpenAperture) != 0u;
             const bool landscape = (fl & kCellLandscape) != 0u;
@@ -2176,10 +2216,41 @@ namespace lfs::training::kernels {
                         cost = fminf(cost, distance(seeds[py * cols + px]));
             }
             const auto sky = nearby[cell];
+            // Check calibrated sky-dome compatibility for above-horizon rays outside direct SfM
+            // support and planar finite interiors (rescues bare-tree sky gaps and near-roof sky
+            // from false foreground sealing without touching dark branches, walls, roofs, or ground).
+            bool dome_sky_match = false;
+            bool dome_sky_tight = false;
+            float4 dome_ref{};
+            if (above_horizon && !has_direct_sfm_support && !(finite_interior && seeds[cell].w == 0.f) &&
+                !landscape && photo_gain != nullptr && patch_dome != nullptr) {
+                const float k_med = photo_gain[1];
+                const float4 d = patch_dome[cell];
+                const uint32_t pk = __float_as_uint(d.w);
+                if (k_med > 0.5f && (pk & kPatchHasDomeColor) != 0u) {
+                    const float sr = k_med * d.x;
+                    const float sg = k_med * d.y;
+                    const float sb = k_med * d.z;
+                    const float s_sq = sr * sr + sg * sg + sb * sb;
+                    const float max_rgb = fmaxf(r, fmaxf(g, b));
+                    if (s_sq > 1e-4f && max_rgb < 0.96f) {
+                        const float dr = r - sr, dg = g - sg, db = b - sb;
+                        const float d2 = dr * dr + dg * dg + db * db;
+                        if (d2 <= (0.11f * 0.11f) * s_sq) {
+                            dome_sky_match = true;
+                            dome_sky_tight = (sky.w > 0.f) && ((fl & kCellOverhead) == 0u) &&
+                                             (d2 <= (0.08f * 0.08f) * s_sq);
+                            dome_ref = make_float4(sr, sg, sb, s_sq);
+                        }
+                    }
+                }
+            }
+            const float4 crossing_sky = (sky.w > 0.f) ? sky : (dome_sky_match ? dome_ref : float4{});
             // Never trigger gap-carving crossings inside a verified planar finite interior F (e.g.
             // narrow white plaster pillar between two dark windows); open coplanar apertures clear F.
-            if (!finite_interior && !well_below_horizon && sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
-                const float background = sky.x + sky.y + sky.z;
+            if (!finite_interior && !well_below_horizon && crossing_sky.w > 0.f &&
+                x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
+                const float background = crossing_sky.x + crossing_sky.y + crossing_sky.z;
                 const float value = r + g + b;
                 float coverage = crossing_alpha<6>(cam, photo, valid, n, i, x, y, 1, 0, 1, value, background);
                 if (coverage < 0.f)
@@ -2187,17 +2258,26 @@ namespace lfs::training::kernels {
                 // Once initial visibility has been fitted, also check
                 // intervals as wide as a support patch. Missing the second
                 // transition at the fine scale is not evidence of a surface.
-                if (refine && coverage < 0.f && distance(sky) < 0.0225f &&
+                if (refine && coverage < 0.f && distance(crossing_sky) < 0.0225f &&
                     x >= 15 && y >= 15 && x + 15 < w && y + 15 < h) {
                     coverage = crossing_alpha<15>(cam, photo, valid, n, i, x, y, 1, 0, 1, value, background);
                     if (coverage < 0.f)
                         coverage = crossing_alpha<15>(cam, photo, valid, n, i, x, y, 0, 1, w, value, background);
                 }
                 if (coverage >= 0.f) {
-                    // Only an above-horizon, zero-support near-sky peak backed by nearby
-                    // verified open-sky seeds may request a gap (12% RMS tolerance).
-                    const bool gap = !has_sfm_support && above_horizon && coverage < 0.2f && cost < 0.0144f;
-                    raw[i] = gap ? 64 : (coverage > 0.8f ? 192 : 128);
+                    // Only an above-horizon, zero-direct-support near-sky peak backed by nearby
+                    // verified open-sky seeds (sky.w > 0) may request gap carving. For wide bare
+                    // tree canopies (>64 px from an unobstructed seed), also allow a gap when the
+                    // pixel is unobstructed overhead, matches the nearby verified open-sky seed
+                    // AND tightly matches the calibrated directional sky dome (never clipped white),
+                    // so white walls between dark windows remain protected while bare-tree sky gaps clear.
+                    const bool near_verified_sky =
+                        sky.w > 0.f &&
+                        (cost < 0.0144f ||
+                         (dome_sky_match && distance(sky) < 0.0144f && (fl & kCellOverhead) == 0u));
+                    const bool gap = !has_direct_sfm_support && above_horizon && coverage < 0.2f &&
+                                     near_verified_sky;
+                    raw[i] = gap ? 64 : (coverage > 0.8f ? 192 : (dome_sky_tight ? 96 : 128));
                     clear[i] = 0;
                     return;
                 }
@@ -2225,22 +2305,23 @@ namespace lfs::training::kernels {
             }
             const bool low_contrast = contrast < 0.004f * (r * r + g * g + b * b);
             const bool low_contrast_match = cost < 0.01f && low_contrast;
-            const bool direct_sky_seed = (seeds[cell].w > 0.f) && !has_sfm_support;
+            const bool direct_sky_seed = (seeds[cell].w > 0.f) && !has_direct_sfm_support;
             const bool open = direct_sky_seed && above_horizon && direct_cost < 0.01f && low_contrast;
-            // Inside supported cells or planar finite interiors F (that are not verified open sky),
+            // Inside directly supported patches or planar finite interiors F (that are not verified open sky),
             // tighten the neutral band from 15% to 12% so smooth white/cream plaster walls exit the
             // 128 photometric nullspace and seal as foreground (255), while real clouds/sky stay neutral.
             // Distant landscape tightens it too, unless the ray is open sky or an open aperture.
-            const bool finite_protected = has_sfm_support || (finite_interior && seeds[cell].w == 0.f) ||
+            const bool finite_protected = has_direct_sfm_support || (finite_interior && seeds[cell].w == 0.f) ||
                                           (landscape && !open_aperture && !open);
             const float ref_cost = fminf(cost, distance(sky));
             const float neutral_thresh =
                 (near_open_aperture && above_horizon) ? 0.04f : (finite_protected ? 0.0144f : 0.0225f);
             const bool uncertain = !well_below_horizon &&
-                                   ((!open && !finite_protected && low_contrast_match) || (ref_cost < neutral_thresh));
+                                   ((!open && !finite_protected && low_contrast_match) ||
+                                    (ref_cost < neutral_thresh) || dome_sky_match);
             // A frame's exposure is not evidence against sky. Exclude locally clipped samples at either end.
             const bool safe_sky_bwd = fminf(r, fminf(g, b)) > 0.005f && fmaxf(r, fmaxf(g, b)) < 0.995f;
-            raw[i] = open ? 0 : (uncertain ? 128 : 255);
+            raw[i] = open ? 0 : (uncertain ? (dome_sky_tight ? 96 : 128) : 255);
             clear[i] = open ? (safe_sky_bwd ? 3u : 2u) : 0u;
         }
 
@@ -2258,6 +2339,14 @@ namespace lfs::training::kernels {
             const float a = alpha[i];
             const float carve = fminf(fmaxf(carve_weight, 0.0f), 1.0f);
             const float lam = 0.75f * carve;
+            if (labels[i] == -0.05f) {
+                // Non-destructive sky-appearance neutral pixel (e.g. bare-tree canopy gap that
+                // failed 16x16 patch smoothness): never carve opacity or alter RGB gradients, only
+                // attenuate MRNF densification error so sky residuals stop financing finite clouds.
+                if (error && carve > 0.f)
+                    error[i] *= (1.f - 0.95f * carve);
+                return;
+            }
             const bool mixed = labels[i] == -1.25f || labels[i] == -0.25f;
             if (mixed) {
                 const float gap = labels[i] == -0.25f ? 1.f : 0.f;
@@ -2266,9 +2355,10 @@ namespace lfs::training::kernels {
                 if (defect > 0.05f && scale > 0.f)
                     alpha_grad[i] += scale * weight * (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
                 // Preserve the photometric edge derivative on both sides.
-                // A gap should not attract new finite samples when carving is enabled.
+                // Suppress densification error on verified sky gaps without bootstrap inflation,
+                // while keeping full coverage error boost on thin dark foreground (gap == 0).
                 if (error)
-                    error[i] = (1.f - gap * repeat * carve) * (error[i] + weight * 4.f * defect);
+                    error[i] = (1.f - gap * carve) * (error[i] + (1.f - gap) * weight * 4.f * defect);
             } else if (labels[i] == -1.f && a < 0.995f) {
                 // Bootstrap with the hit likelihood. After one pass also
                 // minimize the remaining optical depth deficit. Unlike the
@@ -2349,6 +2439,10 @@ namespace lfs::training::kernels {
                 fg_bwd_out[idx] = 255u;
                 if (c == 64u || c == 192u) {
                     seal_depth_out[idx] = c == 64u ? -0.25f : -1.25f;
+                    continue;
+                }
+                if (c == 96u) {
+                    seal_depth_out[idx] = -0.05f;
                     continue;
                 }
 
@@ -2718,11 +2812,15 @@ namespace lfs::training::kernels {
             const float wz = vz * inv_d;
             const float el_sin = wx * up_axis.x + wy * up_axis.y + wz * up_axis.z;
             const bool direct_clear_sky = (fg_bwd_mask == nullptr || fg_bwd_mask[pidx] == 0u);
-            const bool is_open_sky = direct_clear_sky && (seal_depth != nullptr && seal_depth[pidx] < -1.5f);
+            const float sd = (seal_depth != nullptr) ? seal_depth[pidx] : -1.0f;
+            const bool is_open_sky = direct_clear_sky && (seal_depth != nullptr && sd < -1.5f);
+            const bool is_sky_gap = (seal_depth != nullptr && sd > -0.5f && sd < -0.1f);
+            const bool is_ambiguous_sky = (seal_depth != nullptr && sd > -0.08f && sd < -0.02f);
 
-            // Outcome A: an above-horizon eroded open ray consistent with the sky hypothesis.
+            // Outcome A: an above-horizon eroded open ray, verified narrow sky gap, or sky-compatible
+            // neutral ray. Never allow sky-colored clouds on ambiguous/gap rays to self-validate as FG.
             bool block_open_sky_fg = false;
-            if (el_sin > 0.04f && is_open_sky) {
+            if (el_sin > 0.04f && (is_open_sky || is_sky_gap || is_ambiguous_sky)) {
                 float basis[K];
                 sky::eval_basis<Degree, float>(wx, wy, wz, basis);
                 float sr = sky_channel<Degree>(shared_coeffs, basis, 0);
@@ -2757,21 +2855,29 @@ namespace lfs::training::kernels {
                 const float e_ren_vs_sky =
                     ((cr - sr_p) * (cr - sr_p) + (cg - sg_p) * (cg - sg_p) + (cb - sb_p) * (cb - sb_p)) / 3.0f;
                 constexpr float kSkyBeatMargin = 0.0025f; // 0.05^2 RMS
+                constexpr float kOpenSkyPhotoMatchMse = 0.0081f;  // 0.09^2 RMS
+                constexpr float kOpenSkyRenderMatchMse = 0.0064f; // 0.08^2 RMS
                 const bool ppisp_active = fabsf(k_ppisp - 1.0f) > 0.02f;
                 const bool sky_match = corrected_sky.data
                                            ? e_sky_ppisp - e_corr <= kSkyBeatMargin
                                            : (e_sky - e_raw <= kSkyBeatMargin ||
                                               (ppisp_active && e_sky_ppisp - e_corr <= kSkyBeatMargin));
-                if (sky_match) {
+                if (is_open_sky && sky_match) {
                     vis_cnt[i] += 1u;
                     sky_cnt[i] += 1u;
                     return;
                 }
-                // Inside verified open sky, prevent sky-colored floaters from earning foreground
-                // support while still letting genuinely non-sky walls earn fg_cnt.
-                constexpr float kOpenSkyPhotoMatchMse = 0.0081f;  // 0.09^2 RMS
-                constexpr float kOpenSkyRenderMatchMse = 0.0064f; // 0.08^2 RMS
-                block_open_sky_fg = (e_sky_ppisp <= kOpenSkyPhotoMatchMse) || (e_ren_vs_sky <= kOpenSkyRenderMatchMse);
+                // On verified open sky or tightly matching above-horizon neutral/gap rays, prevent
+                // sky-colored floaters from self-validating fg_cnt while letting non-sky surfaces
+                // earn fg_cnt. Never cast destructive sky_cnt votes from non-open-sky rays.
+                if (is_open_sky) {
+                    block_open_sky_fg =
+                        (e_sky_ppisp <= kOpenSkyPhotoMatchMse) || (e_ren_vs_sky <= kOpenSkyRenderMatchMse);
+                } else {
+                    constexpr float kStrictNeutralSkyMse = 0.0036f; // 0.06^2 RMS
+                    block_open_sky_fg =
+                        (e_sky_ppisp <= kStrictNeutralSkyMse) && (e_ren_vs_sky <= kStrictNeutralSkyMse);
+                }
             }
 
             // Outcome B: verified physical surface support (splat lies on the rendered opaque surface
@@ -3150,6 +3256,11 @@ namespace lfs::training::kernels {
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->sup_zmin_bits, 0x7f, ex_cells * sizeof(uint32_t), stream));
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->edge_hits, 0, static_cast<size_t>(2 * geom->scols) * sizeof(uint32_t), stream));
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->gain_hist, 0, 128u * sizeof(uint32_t), stream));
+            if (geom->patch_sup != nullptr) {
+                const size_t patch_sup_words =
+                    (static_cast<size_t>(cols) * static_cast<size_t>(rows) + 31u) / 32u;
+                LFS_CUDA_CHECK(cudaMemsetAsync(geom->patch_sup, 0, patch_sup_words * sizeof(uint32_t), stream));
+            }
             // The landscape counts borrow the head of scratch: scols <= cols and srows <= rows, and patch_info
             // is first written by candidate_patches_and_gain_kernel, after the finite field read them.
             const int scells = geom->scols * geom->srows;
@@ -3160,7 +3271,8 @@ namespace lfs::training::kernels {
                 project_support_field_fn<<<(count + 255) / 256, 256, 0, stream>>>(
                     camera, up, points, count, kSupportPatch * geom->sup_scale,
                     geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
-                    geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits);
+                    geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits,
+                    cols, rows, geom->patch_sup);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project_field");
             }
             const auto compute_finite_field_fn = select_shutter<decltype(&compute_finite_field_kernel<false>)>(camera, compute_finite_field_kernel<false>, compute_finite_field_kernel<true>);
@@ -3177,7 +3289,8 @@ namespace lfs::training::kernels {
             const auto candidate_patches_and_gain_fn = select_shutter<decltype(&candidate_patches_and_gain_kernel<false>)>(camera, candidate_patches_and_gain_kernel<false>, candidate_patches_and_gain_kernel<true>);
             candidate_patches_and_gain_fn<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
                 camera, up, geom->cell_flags, geom->sup_scale, geom->scols, geom->srows,
-                photo, valid, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val, residual);
+                photo, valid, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val, residual,
+                geom->patch_sup);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.candidates");
 
             compute_photo_gain_kernel<<<1, 64, 0, stream>>>(geom->gain_hist, geom->photo_gain);
@@ -3216,7 +3329,8 @@ namespace lfs::training::kernels {
             const auto label_rays_fn = select_shutter(camera, label_rays<false>, label_rays<true>);
             label_rays_fn<<<(w * h + 255) / 256, 256, 0, stream>>>(
                 camera, up, photo, seeds, nearby, cols, rows, raw, clear, refine,
-                geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, valid);
+                geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, valid,
+                geom->patch_sup, geom->patch_dome, geom->photo_gain);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         }
         finalize_sfm_sky_masks_kernel<<<blocks_for(camera, kMaxForwardBlocks), kThreads, 0, stream>>>(

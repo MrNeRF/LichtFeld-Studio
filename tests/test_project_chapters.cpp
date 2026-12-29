@@ -1227,6 +1227,45 @@ namespace {
         EXPECT_FALSE((*nodes)[2].camera->has_image);
     }
 
+    TEST(ProjectChapterTest, SceneGraphCameraRollingShutterRoundTrip) {
+        const auto cam_id =
+            uuid_literal("53000000-0000-4000-8000-000000000042");
+        auto cam = make_chapter_camera(true);
+        cam.rolling_shutter = CameraRollingShutterRecord{
+            .shutter_type = "ROLLING_TOP_TO_BOTTOM",
+            .readout_seconds = 0.012988f,
+            .omega_camera = {0.01f, -0.02f, 0.005f},
+            .velocity_camera = {0.15f, -0.03f, 0.8f},
+            .start_rel = {1.0f, 0.001f, -0.002f, 0.005f,
+                          -0.001f, 1.0f, 0.003f, -0.001f,
+                          0.002f, -0.003f, 1.0f, 0.004f,
+                          0.0f, 0.0f, 0.0f, 1.0f},
+            .end_rel = {1.0f, -0.001f, 0.002f, -0.005f,
+                        0.001f, 1.0f, -0.003f, 0.001f,
+                        -0.002f, 0.003f, 1.0f, -0.004f,
+                        0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.upsert_node(SceneNodeRecord{
+            .uuid = cam_id,
+            .type = "camera",
+            .name = "rs-cam",
+            .child_order = 0,
+            .visible = true,
+            .training_enabled = true,
+            .camera = cam,
+        }));
+
+        auto reparsed = SceneGraphChapter::from_bytes(chapter.to_bytes());
+        ASSERT_TRUE(reparsed) << lfs::format_for_developer(reparsed.error());
+        auto nodes = reparsed->nodes();
+        ASSERT_TRUE(nodes) << lfs::format_for_developer(nodes.error());
+        ASSERT_EQ(nodes->size(), 1u);
+        ASSERT_TRUE(nodes->front().camera.has_value());
+        ASSERT_TRUE(nodes->front().camera->rolling_shutter.has_value());
+        EXPECT_EQ(*nodes->front().camera->rolling_shutter, *cam.rolling_shutter);
+    }
+
     TEST(ProjectChapterTest, SceneGraphPointCloudSourceRoundTripsAndDefaultsFalse) {
         const auto id = uuid_literal("53000000-0000-4000-8000-000000000011");
         SceneGraphChapter chapter;

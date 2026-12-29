@@ -1210,6 +1210,7 @@ namespace lfs::training::kernels {
         uint16_t* flood_links = nullptr;   // [rows * cols]: 4 bits/dir (L,R,U,D) step in [0..15]
         uint8_t* flood_a = nullptr;        // [rows * cols]
         uint8_t* flood_b = nullptr;        // [rows * cols]
+        uint32_t* patch_sup = nullptr;     // bitset [(rows * cols + 31) / 32]: bit set if finite SfM point hits 16x16 patch
         SfmMultiViewThumbs mv_thumbs{};    // optional compact multi-view thumbnail bank for F verification
     };
 

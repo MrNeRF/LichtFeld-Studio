@@ -2211,6 +2211,28 @@ TEST(BackgroundShTest, SfmRayGradientsSealStrictlyBeatsCarveAndPreservesNoPrior)
         EXPECT_FLOAT_EQ(r[2], 0.0f);
         EXPECT_FLOAT_EQ(e[0], 0.0f);
     }
+    // Verify non-destructive sky-appearance neutral label (-0.05f) attenuates densification error
+    // only when carve > 0 while leaving alpha_grad and rgb_grad strictly untouched.
+    for (const float carve : {0.0f, 0.5f, 1.0f}) {
+        Tensor labels = Tensor::from_vector(std::vector<float>{-0.05f}, {size_t{1}}, Device::CUDA);
+        Tensor alpha = Tensor::from_vector(std::vector<float>{0.8f}, {size_t{1}}, Device::CUDA);
+        Tensor rgb = Tensor::from_vector(std::vector<float>{1.5f, -2.0f, 0.75f}, {size_t{3}}, Device::CUDA);
+        Tensor grad = Tensor::zeros({size_t{1}}, Device::CUDA, DataType::Float32);
+        Tensor err = Tensor::from_vector(std::vector<float>{2.0f}, {size_t{1}}, Device::CUDA);
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        bsh_kernels::launch_sfm_ray_gradients(
+            labels.ptr<float>(), alpha.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(),
+            err.ptr<float>(), 1, 0.8f, stream, nullptr, carve);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const auto g = grad.cpu().to_vector();
+        const auto r = rgb.cpu().to_vector();
+        const auto e = err.cpu().to_vector();
+        EXPECT_FLOAT_EQ(g[0], 0.0f) << "carve=" << carve;
+        EXPECT_FLOAT_EQ(r[0], 1.5f) << "carve=" << carve;
+        EXPECT_FLOAT_EQ(r[1], -2.0f) << "carve=" << carve;
+        EXPECT_FLOAT_EQ(r[2], 0.75f) << "carve=" << carve;
+        EXPECT_NEAR(e[0], 2.0f * (1.0f - 0.95f * carve), 1e-5f) << "carve=" << carve;
+    }
 }
 
 TEST(BackgroundShTest, SfmSupportPruneRecomputesEnclosureAndSmallCaptureRadiusFloor) {

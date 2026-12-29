@@ -21,8 +21,13 @@ namespace fast_lfs::rasterization {
         float4 t1;
         float4 omega;
         float4 dt;
+        float4 origin; // xyz = anchor near start camera centre, w = ||omega||
+        float4 p0;     // R_start * origin + t_start
+        float4 p1;     // R_end * origin + t_end
+        float4 d1;     // axis x (R_start * origin)
+        float4 d2;     // axis x d1
     };
-    static_assert(sizeof(RollingConstants) == 96);
+    static_assert(sizeof(RollingConstants) == 176);
     static_assert(alignof(RollingConstants) == 16);
     static_assert(std::is_trivially_copyable_v<RollingConstants>);
     static_assert(std::is_standard_layout_v<RollingConstants>);
@@ -56,10 +61,20 @@ namespace fast_lfs::rasterization {
             return {{m[0], m[4], m[8]}, {m[1], m[5], m[9]}, {m[2], m[6], m[10]}};
         }
         __device__ inline vec3 translation(const float* m) { return {m[3], m[7], m[11]}; }
+        __device__ inline glm::dmat3 d_rotation(const float* m) {
+            return {{static_cast<double>(m[0]), static_cast<double>(m[4]), static_cast<double>(m[8])},
+                    {static_cast<double>(m[1]), static_cast<double>(m[5]), static_cast<double>(m[9])},
+                    {static_cast<double>(m[2]), static_cast<double>(m[6]), static_cast<double>(m[10])}};
+        }
+        __device__ inline glm::dvec3 d_translation(const float* m) {
+            return {static_cast<double>(m[3]), static_cast<double>(m[7]), static_cast<double>(m[11])};
+        }
 
         struct Motion {
             glm::quat start, end;
             vec3 ts, te, omega, dt;
+            vec3 origin, p0, p1, d1, d2;
+            float theta;
 
             __device__ Motion() = default;
 
@@ -69,21 +84,67 @@ namespace fast_lfs::rasterization {
                   ts(c.t0.x, c.t0.y, c.t0.z),
                   te(c.t1.x, c.t1.y, c.t1.z),
                   omega(c.omega.x, c.omega.y, c.omega.z),
-                  dt(c.dt.x, c.dt.y, c.dt.z) {}
+                  dt(c.dt.x, c.dt.y, c.dt.z),
+                  origin(c.origin.x, c.origin.y, c.origin.z),
+                  p0(c.p0.x, c.p0.y, c.p0.z),
+                  p1(c.p1.x, c.p1.y, c.p1.z),
+                  d1(c.d1.x, c.d1.y, c.d1.z),
+                  d2(c.d2.x, c.d2.y, c.d2.z),
+                  theta(c.origin.w) {}
 
-            __device__ explicit Motion(const RollingShutterParams& rs)
-                : start(glm::normalize(glm::quat_cast(rotation(rs.w2c_start)))),
-                  end(glm::normalize(glm::quat_cast(rotation(rs.w2c_end)))),
-                  ts(translation(rs.w2c_start)),
-                  te(translation(rs.w2c_end)),
-                  dt(te - ts) {
+            __device__ explicit Motion(const RollingShutterParams& rs) {
+                const glm::dmat3 Rs_in = d_rotation(rs.w2c_start);
+                const glm::dmat3 Re_in = d_rotation(rs.w2c_end);
+                const glm::dvec3 ts_d = d_translation(rs.w2c_start);
+                const glm::dvec3 te_d = d_translation(rs.w2c_end);
+                const glm::dquat qs = glm::normalize(glm::quat_cast(Rs_in));
+                glm::dquat qe = glm::normalize(glm::quat_cast(Re_in));
+                if (glm::dot(qs, qe) < 0.0)
+                    qe = -qe;
+                start = glm::quat(static_cast<float>(qs.w), static_cast<float>(qs.x),
+                                  static_cast<float>(qs.y), static_cast<float>(qs.z));
+                end = glm::quat(static_cast<float>(qe.w), static_cast<float>(qe.x),
+                                static_cast<float>(qe.y), static_cast<float>(qe.z));
+                ts = vec3(static_cast<float>(ts_d.x), static_cast<float>(ts_d.y), static_cast<float>(ts_d.z));
+                te = vec3(static_cast<float>(te_d.x), static_cast<float>(te_d.y), static_cast<float>(te_d.z));
+                const glm::dvec3 dt_d = te_d - ts_d;
+                dt = vec3(static_cast<float>(dt_d.x), static_cast<float>(dt_d.y), static_cast<float>(dt_d.z));
                 // Short arc log(R_e R_s^T), in camera axes. R' = [omega]x R.
-                auto q = end * glm::conjugate(start);
-                if (q.w < 0.f)
-                    q = -q;
-                const vec3 v(q.x, q.y, q.z);
-                const float r = glm::length(v);
-                omega = (r > 1.e-7f ? 2.f * atan2f(r, q.w) / r : 2.f) * v;
+                glm::dquat dq = qe * glm::conjugate(qs);
+                if (dq.w < 0.0)
+                    dq = -dq;
+                const glm::dvec3 v(dq.x, dq.y, dq.z);
+                const double r = glm::length(v);
+                const double th = r > 1.e-12 ? 2.0 * atan2(r, dq.w) : 2.0 * r;
+                const glm::dvec3 omega_d = (r > 1.e-12 ? th / r : 2.0) * v;
+                omega = vec3(static_cast<float>(omega_d.x), static_cast<float>(omega_d.y),
+                             static_cast<float>(omega_d.z));
+                theta = static_cast<float>(th);
+
+                // Anchor relative camera-space evaluation near C_start so (X - origin) avoids
+                // catastrophic float32 cancellation far from the world origin.
+                const glm::dmat3 Rs = glm::mat3_cast(qs);
+                const glm::dmat3 Re = glm::mat3_cast(qe);
+                const glm::dvec3 cs_d = -(glm::transpose(Rs) * ts_d);
+                origin = vec3(static_cast<float>(cs_d.x), static_cast<float>(cs_d.y),
+                              static_cast<float>(cs_d.z));
+                const glm::dvec3 O(static_cast<double>(origin.x), static_cast<double>(origin.y),
+                                   static_cast<double>(origin.z));
+                const glm::dvec3 rsO = Rs * O;
+                const glm::dvec3 p0_d = rsO + ts_d;
+                const glm::dvec3 p1_d = Re * O + te_d;
+                p0 = vec3(static_cast<float>(p0_d.x), static_cast<float>(p0_d.y), static_cast<float>(p0_d.z));
+                p1 = vec3(static_cast<float>(p1_d.x), static_cast<float>(p1_d.y), static_cast<float>(p1_d.z));
+                if (th > 1.e-12) {
+                    const glm::dvec3 axis = omega_d / th;
+                    const glm::dvec3 d1_d = glm::cross(axis, rsO);
+                    const glm::dvec3 d2_d = glm::cross(axis, d1_d);
+                    d1 = vec3(static_cast<float>(d1_d.x), static_cast<float>(d1_d.y), static_cast<float>(d1_d.z));
+                    d2 = vec3(static_cast<float>(d2_d.x), static_cast<float>(d2_d.y), static_cast<float>(d2_d.z));
+                } else {
+                    d1 = vec3(0.f);
+                    d2 = vec3(0.f);
+                }
             }
         };
 
@@ -103,6 +164,11 @@ namespace fast_lfs::rasterization {
             dst->t1 = pack3(m.te);
             dst->omega = pack3(m.omega);
             dst->dt = pack3(m.dt);
+            dst->origin = make_float4(m.origin.x, m.origin.y, m.origin.z, m.theta);
+            dst->p0 = pack3(m.p0);
+            dst->p1 = pack3(m.p1);
+            dst->d1 = pack3(m.d1);
+            dst->d2 = pack3(m.d2);
         }
 
         struct Pose {
@@ -114,16 +180,60 @@ namespace fast_lfs::rasterization {
             }
         };
 
+        __device__ inline void rodrigues_chord_coeffs(const float theta, const float u,
+                                                      float& c1, float& c2, float& dc1, float& dc2) {
+            if (theta <= 0.f) {
+                c1 = c2 = dc1 = dc2 = 0.f;
+                return;
+            }
+            if (theta < 0.1f) {
+                const float th2 = theta * theta;
+                const float th3 = th2 * theta;
+                const float th4 = th2 * th2;
+                const float th5 = th4 * theta;
+                const float th6 = th4 * th2;
+                const float th7 = th6 * theta;
+                const float u2 = u * u;
+                const float u3 = u2 * u;
+                const float u4 = u2 * u2;
+                const float u5 = u4 * u;
+                const float u6 = u4 * u2;
+                c1 = u * ((1.f - u2) * (th3 * (1.f / 6.f)) - (1.f - u4) * (th5 * (1.f / 120.f)) +
+                          (1.f - u6) * (th7 * (1.f / 5040.f)));
+                c2 = u * ((u - 1.f) * (th2 * 0.5f) - (u3 - 1.f) * (th4 * (1.f / 24.f)) +
+                          (u5 - 1.f) * (th6 * (1.f / 720.f)));
+                dc1 = (1.f - 3.f * u2) * (th3 * (1.f / 6.f)) - (1.f - 5.f * u4) * (th5 * (1.f / 120.f)) +
+                      (1.f - 7.f * u6) * (th7 * (1.f / 5040.f));
+                dc2 = (2.f * u - 1.f) * (th2 * 0.5f) - (4.f * u3 - 1.f) * (th4 * (1.f / 24.f)) +
+                      (6.f * u5 - 1.f) * (th6 * (1.f / 720.f));
+                return;
+            }
+            const double th_d = static_cast<double>(theta);
+            const double u_d = static_cast<double>(u);
+            const double uth_d = u_d * th_d;
+            const double sin_th = sin(th_d);
+            const double one_minus_cos_th = 1.0 - cos(th_d);
+            const double sin_uth = sin(uth_d);
+            const double cos_uth = cos(uth_d);
+            c1 = static_cast<float>(sin_uth - u_d * sin_th);
+            c2 = static_cast<float>((1.0 - cos_uth) - u_d * one_minus_cos_th);
+            dc1 = static_cast<float>(th_d * cos_uth - sin_th);
+            dc2 = static_cast<float>(th_d * sin_uth - one_minus_cos_th);
+        }
+
         __device__ inline Pose pose_at_u(const Motion& motion, float u) {
             const mat3 R = glm::mat3_cast(glm::normalize(glm::slerp(motion.start, motion.end, u)));
             const vec3 t = (1.f - u) * motion.ts + u * motion.te;
-            return {R, t, -(glm::transpose(R) * t)};
+            float c1, c2, dc1, dc2;
+            rodrigues_chord_coeffs(motion.theta, u, c1, c2, dc1, dc2);
+            const vec3 p_origin = (1.f - u) * motion.p0 + u * motion.p1 + c1 * motion.d1 + c2 * motion.d2;
+            return {R, t, motion.origin - (glm::transpose(R) * p_origin)};
         }
 
         struct Projection {
             Pose pose;
             native::Projection<float> p;
-            vec3 camera_point, velocity, omega;
+            vec3 camera_point, velocity, omega, p_origin, v_origin;
             vec2 a, b;
             float inv_d, u;
             vec3 k0, k1; // rows of K = (I - a b^T)^-1 J_pi
@@ -169,21 +279,29 @@ namespace fast_lfs::rasterization {
             const auto& rs = lens.frame.params;
             const Motion motion = load_motion(rs);
             const Scan scan(rs);
+            const vec3 dx = vec(mean) - motion.origin;
+            const vec3 dp_origin = motion.p1 - motion.p0;
             Projection s{};
             s.omega = motion.omega;
 #pragma unroll 1
             for (int step = 0; step <= (Replay ? 0 : 3); ++step) {
                 s.u = u;
-                s.pose = pose_at_u(motion, u);
-                const vec3 rx = s.pose.R * vec(mean);
-                s.camera_point = rx + s.pose.t;
+                const mat3 R = glm::mat3_cast(glm::normalize(glm::slerp(motion.start, motion.end, u)));
+                const vec3 t = (1.f - u) * motion.ts + u * motion.te;
+                float c1, c2, dc1, dc2;
+                rodrigues_chord_coeffs(motion.theta, u, c1, c2, dc1, dc2);
+                s.p_origin = (1.f - u) * motion.p0 + u * motion.p1 + c1 * motion.d1 + c2 * motion.d2;
+                s.v_origin = dp_origin + dc1 * motion.d1 + dc2 * motion.d2;
+                s.pose = {R, t, motion.origin - (glm::transpose(R) * s.p_origin)};
+                const vec3 rdx = R * dx;
+                s.camera_point = rdx + s.p_origin;
                 const vec3& P = s.camera_point;
                 auto& p = s.p;
                 p = native::project<float>(lens, fx, fy, cx, cy, P.x, P.y, P.z);
                 if (!p.valid)
                     return s;
                 const vec3 j0(p.j[0], p.j[1], p.j[2]), j1(p.j[3], p.j[4], p.j[5]);
-                s.velocity = glm::cross(motion.omega, rx) + motion.dt;
+                s.velocity = glm::cross(motion.omega, rdx) + s.v_origin;
                 s.a = {glm::dot(j0, s.velocity), glm::dot(j1, s.velocity)};
                 const float target = Replay ? u : scan.time(p.mean_x, p.mean_y);
                 s.b = scan.slope(step == 3 ? u : target);
@@ -198,7 +316,7 @@ namespace fast_lfs::rasterization {
                     continue;
                 }
                 // Reject unresolved folds instead of emitting a spurious ellipse.
-                if (fabsf(target - u) > 1.e-6f)
+                if (fabsf(target - u) > 1.e-5f)
                     p.valid = false;
                 const vec3 h = s.inv_d * (s.b.x * j0 + s.b.y * j1);
                 s.k0 = j0 + s.a.x * h;
@@ -253,7 +371,7 @@ namespace fast_lfs::rasterization {
             const vec3 dt = rs.prepared
                                 ? vec3(rs.prepared->dt.x, rs.prepared->dt.y, rs.prepared->dt.z)
                                 : (translation(rs.w2c_end) - translation(rs.w2c_start));
-            const vec3 dc = (glm::cross(s.omega, s.pose.t) - dt) * R;
+            const vec3 dc = (glm::cross(s.omega, s.p_origin) - s.v_origin) * R;
             float gu = glm::dot(gp, s.velocity) + glm::dot(gc, dc) +
                        glm::dot(gv, glm::cross(s.omega, s.velocity - dt));
 #pragma unroll

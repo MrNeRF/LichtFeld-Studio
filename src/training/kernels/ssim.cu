@@ -3043,16 +3043,23 @@ namespace lfs::training::kernels {
         }
 
         // One decoupled SSIM branch from window means (luminance of mc, contrast-structure of raw).
+        // Photometric SSIM uses standard C2 while cs_map uses the tighter CS_MAP_C2_SCALE stabilizer,
+        // matching the plain SSIM path so dark textured surfaces keep consistent densification gain
+        // across resolution transitions.
         __device__ __forceinline__ float bt_branch(const float mc, const float mr, const float mrr, const float my,
-                                                   const float myy, const float mry, const float ssim_weight, float& cs,
-                                                   float (&p)[4]) {
+                                                   const float myy, const float mry, const float ssim_weight,
+                                                   float& cs_map_out, float (&p)[4]) {
             constexpr float C1 = 0.01f * 0.01f, C2 = 0.03f * 0.03f;
+            constexpr float C2_MAP = C2 * CS_MAP_C2_SCALE;
             const float A = mc * mc + my * my + C1;
             const float Cn = 2.f * mc * my + C1;
             const float lum = Cn / A;
-            const float B = (mrr - mr * mr) + (myy - my * my) + C2;
-            const float D = 2.f * (mry - mr * my) + C2;
-            cs = D / B;
+            const float var_sum = (mrr - mr * mr) + (myy - my * my);
+            const float cov2 = 2.f * (mry - mr * my);
+            const float B = var_sum + C2;
+            const float D = cov2 + C2;
+            const float cs = D / B;
+            cs_map_out = (cov2 + C2_MAP) / (var_sum + C2_MAP);
             const float ds1 = ssim_weight * (-(lum * D) / (B * B));
             const float ds12 = ssim_weight * ((2.f * lum) / B);
             p[0] = ds1 * (-2.f * mr) + ds12 * (-my);

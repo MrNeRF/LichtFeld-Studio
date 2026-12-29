@@ -844,37 +844,50 @@ namespace lfs::app {
                 }
             }
             // The temporal capture loader resolves sidecars inside each frame dataset.
+            const bool needs_mask_rebind =
+                checkpoint_params.optimization.mask_mode != core::param::MaskMode::None ||
+                camera_masks_overridden;
+            const auto all_resumed_cameras = scene.getAllCameras();
+            const bool project_has_rolling_shutter = std::ranges::any_of(
+                all_resumed_cameras, [](const auto& cam) { return cam && cam->has_rolling_shutter(); });
+            const bool dataset_has_rolling_shutter_sidecar =
+                !project_has_rolling_shutter &&
+                !checkpoint_params.dataset.data_path.empty() &&
+                (core::native_fs::exists(checkpoint_params.dataset.data_path / "rolling-shutter.json") ||
+                 core::native_fs::exists(checkpoint_params.dataset.data_path / "sparse" / "rolling-shutter.json") ||
+                 core::native_fs::exists(checkpoint_params.dataset.data_path / "sparse" / "0" / "rolling-shutter.json") ||
+                 core::native_fs::exists(checkpoint_params.dataset.data_path / "colmap" / "sparse" / "0" / "rolling-shutter.json"));
             if (!checkpoint_params.temporal_training &&
-                (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None ||
-                 camera_masks_overridden)) {
-                auto mask_source = io::Loader::create()->load(
+                (needs_mask_rebind || dataset_has_rolling_shutter_sidecar)) {
+                auto sidecar_source = io::Loader::create()->load(
                     checkpoint_params.dataset.data_path,
                     io::LoadOptions{
                         .resize_factor = checkpoint_params.dataset.resize_factor,
                         .max_width = checkpoint_params.dataset.max_width,
                         .images_folder = checkpoint_params.dataset.images,
                         .min_track_length = checkpoint_params.dataset.min_track_length,
-                        .load_masks = true,
+                        .load_masks = needs_mask_rebind,
                         .camera_masks = checkpoint_params.dataset.camera_masks,
                     });
-                if (!mask_source) {
+                if (!sidecar_source) {
                     return training_project_error(
                         lfs::ErrorCode::InvalidArgument,
                         std::format(
-                            "Could not load sidecar masks for resumed project: {}",
-                            mask_source.error().format()),
+                            "Could not load dataset sidecars for resumed project: {}",
+                            sidecar_source.error().format()),
                         LFS_SOURCE_SITE_CURRENT());
                 }
-                const auto* loaded_scene = std::get_if<io::LoadedScene>(&mask_source->data);
+                const auto* loaded_scene = std::get_if<io::LoadedScene>(&sidecar_source->data);
                 if (!loaded_scene) {
                     return training_project_error(
                         lfs::ErrorCode::InvalidArgument,
                         "The resumed dataset did not load as a camera scene",
                         LFS_SOURCE_SITE_CURRENT());
                 }
-                struct LoadedMaskBinding {
+                struct LoadedSidecarBinding {
                     std::filesystem::path primary;
                     std::vector<std::filesystem::path> extras;
+                    core::Camera::RollingShutter rolling_shutter{};
                 };
                 const auto norm_root = io::normalize_absolute_dir_path(effective_dataset_root);
                 const auto norm_images = io::normalize_absolute_dir_path(
@@ -885,23 +898,25 @@ namespace lfs::app {
                     std::replace(key.begin(), key.end(), '\\', '/');
                     return key;
                 };
-                std::unordered_map<std::string, LoadedMaskBinding> masks_by_image;
+                std::unordered_map<std::string, LoadedSidecarBinding> sidecars_by_image;
                 std::unordered_set<std::string> ambiguous_image_keys;
                 for (const auto& camera : loaded_scene->cameras) {
                     if (!camera)
                         continue;
                     const std::string key = make_camera_key(*camera);
-                    const auto [it, inserted] = masks_by_image.try_emplace(
+                    const auto [it, inserted] = sidecars_by_image.try_emplace(
                         key,
-                        LoadedMaskBinding{
+                        LoadedSidecarBinding{
                             .primary = camera->mask_path(),
                             .extras = camera->extra_mask_paths(),
+                            .rolling_shutter = camera->rolling_shutter(),
                         });
                     if (!inserted)
                         ambiguous_image_keys.insert(key);
                 }
                 size_t bound_mask_count = 0;
-                for (const auto& camera : scene.getAllCameras()) {
+                size_t bound_rs_count = 0;
+                for (const auto& camera : all_resumed_cameras) {
                     if (!camera) {
                         continue;
                     }
@@ -910,15 +925,24 @@ namespace lfs::app {
                         return training_project_error(
                             lfs::ErrorCode::InvalidArgument,
                             std::format(
-                                "Ambiguous camera image key '{}' when rebinding masks for resumed project",
+                                "Ambiguous camera image key '{}' when rebinding sidecars for resumed project",
                                 key),
                             LFS_SOURCE_SITE_CURRENT());
                     }
-                    const auto it = masks_by_image.find(key);
-                    if (it == masks_by_image.end()) {
+                    const auto it = sidecars_by_image.find(key);
+                    if (it == sidecars_by_image.end()) {
                         continue;
                     }
                     const auto& loaded = it->second;
+                    if (!project_has_rolling_shutter && !camera->has_rolling_shutter() &&
+                        loaded.rolling_shutter.type != core::ShutterType::GLOBAL) {
+                        camera->set_rolling_shutter_relative(loaded.rolling_shutter);
+                        if (camera->has_rolling_shutter())
+                            ++bound_rs_count;
+                    }
+                    if (!needs_mask_rebind) {
+                        continue;
+                    }
                     if (camera_masks_overridden) {
                         if (!camera->has_in_memory_mask() && !camera->mask_asset_uuid() &&
                             camera->mask_path().empty() && !loaded.primary.empty()) {
@@ -953,10 +977,16 @@ namespace lfs::app {
                         }
                     }
                 }
-                scene.rebaseCameraAssetPaths(
-                    effective_dataset_root,
-                    effective_dataset_root);
+                if (needs_mask_rebind) {
+                    scene.rebaseCameraAssetPaths(
+                        effective_dataset_root,
+                        effective_dataset_root);
+                }
                 LOG_DEBUG("Bound {} sidecar masks to resumed project cameras", bound_mask_count);
+                if (bound_rs_count > 0) {
+                    LOG_INFO("Rebound rolling-shutter state onto {}/{} resumed project cameras",
+                             bound_rs_count, all_resumed_cameras.size());
+                }
             }
             if (hydration->checkpoint_header->iteration < 0) {
                 return training_project_error(

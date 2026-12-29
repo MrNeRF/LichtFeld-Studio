@@ -195,6 +195,34 @@ namespace lfs::io::project {
             return host_floats(value);
         }
 
+        std::string shutter_type_name(const lfs::core::ShutterType type) {
+            switch (type) {
+            case lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM:
+                return "ROLLING_TOP_TO_BOTTOM";
+            case lfs::core::ShutterType::ROLLING_LEFT_TO_RIGHT:
+                return "ROLLING_LEFT_TO_RIGHT";
+            case lfs::core::ShutterType::ROLLING_BOTTOM_TO_TOP:
+                return "ROLLING_BOTTOM_TO_TOP";
+            case lfs::core::ShutterType::ROLLING_RIGHT_TO_LEFT:
+                return "ROLLING_RIGHT_TO_LEFT";
+            case lfs::core::ShutterType::GLOBAL:
+            default:
+                return "GLOBAL";
+            }
+        }
+
+        lfs::core::ShutterType parse_shutter_type(const std::string_view name) {
+            if (name == "ROLLING_TOP_TO_BOTTOM")
+                return lfs::core::ShutterType::ROLLING_TOP_TO_BOTTOM;
+            if (name == "ROLLING_LEFT_TO_RIGHT")
+                return lfs::core::ShutterType::ROLLING_LEFT_TO_RIGHT;
+            if (name == "ROLLING_BOTTOM_TO_TOP")
+                return lfs::core::ShutterType::ROLLING_BOTTOM_TO_TOP;
+            if (name == "ROLLING_RIGHT_TO_LEFT")
+                return lfs::core::ShutterType::ROLLING_RIGHT_TO_LEFT;
+            return lfs::core::ShutterType::GLOBAL;
+        }
+
         CameraRecord capture_camera(const lfs::core::Camera& camera,
                                     const lfs::core::Uuid& node_uuid) {
             const auto rotation_values =
@@ -247,6 +275,17 @@ namespace lfs::io::project {
                 camera.split() == lfs::core::CameraSplit::Train ? "train" : "eval";
             result.sfm_observation_count = camera.sfm_observation_count();
             result.capture_seconds = camera.capture_seconds();
+            if (camera.has_rolling_shutter()) {
+                const auto& rs = camera.rolling_shutter();
+                result.rolling_shutter = CameraRollingShutterRecord{
+                    .shutter_type = shutter_type_name(rs.type),
+                    .readout_seconds = rs.readout_seconds,
+                    .omega_camera = rs.omega_camera,
+                    .velocity_camera = rs.velocity_camera,
+                    .start_rel = rs.start_rel,
+                    .end_rel = rs.end_rel,
+                };
+            }
             return result;
         }
 
@@ -514,6 +553,17 @@ namespace lfs::io::project {
             camera->set_has_alpha(value.has_alpha);
             camera->set_has_image(value.has_image);
             camera->set_capture_seconds(value.capture_seconds);
+            if (value.rolling_shutter && value.rolling_shutter->shutter_type != "GLOBAL") {
+                const auto& rs_rec = *value.rolling_shutter;
+                lfs::core::Camera::RollingShutter rs{};
+                rs.type = parse_shutter_type(rs_rec.shutter_type);
+                rs.readout_seconds = rs_rec.readout_seconds;
+                rs.omega_camera = rs_rec.omega_camera;
+                rs.velocity_camera = rs_rec.velocity_camera;
+                rs.start_rel = rs_rec.start_rel;
+                rs.end_rel = rs_rec.end_rel;
+                camera->set_rolling_shutter_relative(rs);
+            }
             camera->set_split(value.split == "train" ? lfs::core::CameraSplit::Train
                                                      : lfs::core::CameraSplit::Eval);
             if (value.sfm_observation_count > 0) {

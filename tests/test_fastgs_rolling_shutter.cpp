@@ -350,4 +350,40 @@ namespace {
                 group(26, 3, 1.e-4, [&](int i) -> double& { return s.center[i]; });
             }
     }
+
+    TEST_F(FastGSRollingShutter, FarFromWorldOriginAvoidsFloat32CancellationRejection) {
+        // Reproduces large street-walk coordinates (~60 m from world origin) where
+        // naive R*mean + t suffers float32 cancellation and drops valid near-camera splats.
+        const dvec3 world_shift(39.65, 1.94, 45.02);
+        for (bool prism : {false, true}) {
+            for (int direction : directions) {
+                SCOPED_TRACE(testing::Message() << prism << " direction " << direction);
+                Scene s{prism, direction};
+                s.x += world_shift;
+                s.center += world_shift;
+                s.t = -(s.mid * s.center);
+                const auto uv = s.project(s.x);
+                const auto origin = glm::ivec2(uv) - side / 2;
+                const auto out = render(s, origin, true);
+                EXPECT_LT(glm::length(out.mean - uv), 0.005);
+                const auto pixel = dvec2(origin) + dvec2(37.5, 28.5);
+                EXPECT_NEAR(out.loss, s.loss(pixel), 5.e-5);
+                double error = 0., norm = 0.;
+                constexpr double h = 1.e-5;
+                for (int i = 0; i < 3; ++i) {
+                    const double old = s.x[i];
+                    s.x[i] = old + h;
+                    const double plus = s.loss(pixel);
+                    s.x[i] = old - h;
+                    const double minus = s.loss(pixel);
+                    s.x[i] = old;
+                    const double fd = (plus - minus) / (2 * h);
+                    error += std::pow(out.grad[i] - fd, 2);
+                    norm += fd * fd;
+                }
+                EXPECT_GT(norm, 0.);
+                EXPECT_LT(std::sqrt(error / norm), 5.e-4);
+            }
+        }
+    }
 } // namespace

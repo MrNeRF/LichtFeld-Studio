@@ -115,6 +115,9 @@ namespace lfs::training {
         // pinhole, and its pixels take calibrated rays even without coefficients.
         bool native_lens_domain = false;
         bool has_rolling_shutter = false;
+        // True when a rolling-shutter view has verified sub-pixel motion at 96x96 thumbnail scale
+        // so midpoint-pose multiview aperture verification stays geometrically valid.
+        bool rs_thumbnail_safe = false;
         int photograph_uid = -1;
         std::vector<ParallaxThumbnailFace> thumbnail_faces;
     };

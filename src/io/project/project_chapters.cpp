@@ -2560,6 +2560,85 @@ namespace lfs::io::project {
             return value;
         }
 
+        bool is_valid_shutter_type_name(const std::string_view name) {
+            return name == "ROLLING_TOP_TO_BOTTOM" ||
+                   name == "ROLLING_LEFT_TO_RIGHT" ||
+                   name == "ROLLING_BOTTOM_TO_TOP" ||
+                   name == "ROLLING_RIGHT_TO_LEFT" ||
+                   name == "GLOBAL";
+        }
+
+        lfs::Result<std::optional<CameraRollingShutterRecord>> parse_optional_rolling_shutter(
+            const Json& value, const std::string_view field) {
+            const auto found = value.find("rolling_shutter");
+            if (found == value.end() || found->is_null()) {
+                return std::optional<CameraRollingShutterRecord>{};
+            }
+            const std::string rs_field = std::format("{}.rolling_shutter", field);
+            if (auto valid = require_object(*found, "SCNG", rs_field); !valid) {
+                return std::move(valid).error();
+            }
+            auto shutter_type = required<std::string>(*found, "shutter_type", "SCNG", rs_field);
+            auto readout_seconds = required<float>(*found, "readout_seconds", "SCNG", rs_field);
+            const auto omega_member = found->find("omega_camera");
+            const auto velocity_member = found->find("velocity_camera");
+            const auto start_rel_member = found->find("start_rel");
+            const auto end_rel_member = found->find("end_rel");
+            if (omega_member == found->end() || velocity_member == found->end() ||
+                start_rel_member == found->end() || end_rel_member == found->end()) {
+                return fail<std::optional<CameraRollingShutterRecord>>(
+                    lfs::ErrorCode::DataLoss, "A scene camera rolling-shutter record is incomplete.",
+                    std::format("SCNG.{} is missing motion or relative-pose fields", rs_field),
+                    "SCNG", rs_field);
+            }
+            auto omega_camera = fixed_array<float, 3>(
+                *omega_member, "SCNG", std::format("{}.omega_camera", rs_field));
+            auto velocity_camera = fixed_array<float, 3>(
+                *velocity_member, "SCNG", std::format("{}.velocity_camera", rs_field));
+            auto start_rel = fixed_array<float, 16>(
+                *start_rel_member, "SCNG", std::format("{}.start_rel", rs_field));
+            auto end_rel = fixed_array<float, 16>(
+                *end_rel_member, "SCNG", std::format("{}.end_rel", rs_field));
+            if (auto error = first_error(shutter_type, readout_seconds, omega_camera,
+                                         velocity_camera, start_rel, end_rel)) {
+                return std::move(*error);
+            }
+            if (!is_valid_shutter_type_name(*shutter_type) ||
+                !std::isfinite(*readout_seconds) || *readout_seconds < 0.0f ||
+                !std::ranges::all_of(*omega_camera, [](float v) { return std::isfinite(v); }) ||
+                !std::ranges::all_of(*velocity_camera, [](float v) { return std::isfinite(v); }) ||
+                !std::ranges::all_of(*start_rel, [](float v) { return std::isfinite(v); }) ||
+                !std::ranges::all_of(*end_rel, [](float v) { return std::isfinite(v); })) {
+                return fail<std::optional<CameraRollingShutterRecord>>(
+                    lfs::ErrorCode::DataLoss, "A scene camera rolling-shutter record is invalid.",
+                    std::format("SCNG.{} has invalid shutter_type, readout_seconds, or non-finite values", rs_field),
+                    "SCNG", rs_field);
+            }
+            if (*shutter_type == "GLOBAL") {
+                return std::optional<CameraRollingShutterRecord>{};
+            }
+            return std::optional<CameraRollingShutterRecord>(CameraRollingShutterRecord{
+                .shutter_type = std::move(*shutter_type),
+                .readout_seconds = *readout_seconds,
+                .omega_camera = *omega_camera,
+                .velocity_camera = *velocity_camera,
+                .start_rel = *start_rel,
+                .end_rel = *end_rel,
+            });
+        }
+
+        Json rolling_shutter_json(const CameraRollingShutterRecord& value) {
+            Json::object_t fields;
+            fields.reserve(6);
+            fields.emplace_back("shutter_type", value.shutter_type);
+            fields.emplace_back("readout_seconds", value.readout_seconds);
+            fields.emplace_back("omega_camera", json_array(value.omega_camera));
+            fields.emplace_back("velocity_camera", json_array(value.velocity_camera));
+            fields.emplace_back("start_rel", json_array(value.start_rel));
+            fields.emplace_back("end_rel", json_array(value.end_rel));
+            return Json(std::move(fields));
+        }
+
         lfs::Result<CameraRecord> parse_camera(const Json& value,
                                                const std::string_view field) {
             if (auto valid = require_object(value, "SCNG", field); !valid) {
@@ -2616,6 +2695,7 @@ namespace lfs::io::project {
                 optional<bool>(value, "has_image", "SCNG", field);
             auto split = required<std::string>(value, "split", "SCNG", field);
             auto capture_seconds = optional<double>(value, "capture_seconds", "SCNG", field);
+            auto rolling_shutter = parse_optional_rolling_shutter(value, field);
             std::uint64_t sfm_observation_count = 0;
             if (const auto found = value.find("sfm_observations"); found != value.end()) {
                 if (!found->is_number_unsigned()) {
@@ -2643,7 +2723,7 @@ namespace lfs::io::project {
                                 model, camera_width, camera_height, image_width,
                                 image_height, image_name, image_path, mask_path, extra_mask_paths,
                                 mask_asset_uuid, depth_path, normal_path, has_alpha, has_image,
-                                split, capture_seconds)) {
+                                split, capture_seconds, rolling_shutter)) {
                 return std::move(*error);
             }
             if (*camera_width < 0 || *camera_height < 0 || *image_width < 0 ||
@@ -2685,6 +2765,7 @@ namespace lfs::io::project {
                 .split = std::move(*split),
                 .sfm_observation_count = sfm_observation_count,
                 .capture_seconds = *capture_seconds,
+                .rolling_shutter = std::move(*rolling_shutter),
             };
         }
 
@@ -2716,6 +2797,8 @@ namespace lfs::io::project {
             fields.emplace_back("split", value.split);
             if (value.capture_seconds)
                 fields.emplace_back("capture_seconds", *value.capture_seconds);
+            if (value.rolling_shutter && value.rolling_shutter->shutter_type != "GLOBAL")
+                fields.emplace_back("rolling_shutter", rolling_shutter_json(*value.rolling_shutter));
             if (value.sfm_observation_count > 0)
                 fields.emplace_back("sfm_observations", value.sfm_observation_count);
             if (value.mask_asset_uuid)

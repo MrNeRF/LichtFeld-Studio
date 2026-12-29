@@ -203,6 +203,9 @@ namespace lfs::training {
         float lidar_band_weight = 0.0f;
         float lidar_band_conic_scale = 0.0f;
         const float* valid_pixel_mask = nullptr;
+        // Independent valid-pixel mask [H, W] float32 strictly for MRNF ignored-pixel visibility
+        // (_blend_peak / dens_weight / dens_error), decoupled from depth-coherence and LiDAR masks.
+        const float* mrnf_valid_pixel_mask = nullptr;
         const bool* lidar_solid_band_mask = nullptr;
         int lidar_solid_band_mask_n = 0;
         float sky_carve_cap_center_x = 0.0f;

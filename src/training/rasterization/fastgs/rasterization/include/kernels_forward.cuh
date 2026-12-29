@@ -468,6 +468,123 @@ namespace fast_lfs::rasterization::kernels::forward {
                                                 ? compute_screen_tile_bounds<true>(mean2d, extent_x, extent_y,
                                                                                    min(grid_width, 65535u), min(grid_height, 65535u))
                                                 : make_uint4(0u, 0u, 0u, 0u);
+                            // For rear-hemisphere fisheye primitives (theta > 95 deg), the linearized EWA
+                            // Jacobian inflates by theta/sin(theta) and can bleed across the entire image
+                            // onto physically unreachable rays (biasing road depth & depth-coherence).
+                            // Intersect screen_bounds with the exact 3D physical support-cone projection.
+                            if (active && ((lens.kind == ProjectionKind::Fisheye) && ...) &&
+                                projection.uz < -0.08715574f) {
+                                const float max_s = fmaxf(fmaxf(clamped_scale.x, clamped_scale.y), clamped_scale.z);
+                                const float r_margin = ROLLING ? 1.10f : 1.02f;
+                                const float r_phys = expf(max_s) * power_threshold_factor * r_margin;
+                                if (r_phys < projection.depth) {
+                                    const float half_ang = asinf(fminf(r_phys / projection.depth, 1.0f));
+                                    const float half_ang_circ =
+                                        (half_ang < 1.48f) ? atanf(tanf(half_ang) / 0.98078528f) : half_ang;
+                                    const float theta_c = acosf(fmaxf(fminf(projection.uz, 1.0f), -1.0f));
+                                    const float theta_min = theta_c - half_ang;
+                                    const float domain_lim = ((lens.domain_limit), ...);
+                                    const float pad = power_threshold_factor * sqrtf(kernel_size) +
+                                                      (ROLLING ? 16.0f : 4.0f);
+                                    constexpr float kCos16[16] = {
+                                        1.0f, 0.92387953f, 0.70710678f, 0.38268343f,
+                                        0.0f, -0.38268343f, -0.70710678f, -0.92387953f,
+                                        -1.0f, -0.92387953f, -0.70710678f, -0.38268343f,
+                                        0.0f, 0.38268343f, 0.70710678f, 0.92387953f};
+                                    constexpr float kSin16[16] = {
+                                        0.0f, 0.38268343f, 0.70710678f, 0.92387953f,
+                                        1.0f, 0.92387953f, 0.70710678f, 0.38268343f,
+                                        0.0f, -0.38268343f, -0.70710678f, -0.92387953f,
+                                        -1.0f, -0.92387953f, -0.70710678f, -0.38268343f};
+                                    if (theta_min >= domain_lim) {
+                                        active = false;
+                                    } else if (theta_c + half_ang_circ >= 3.05f) {
+                                        // Cone wraps across or near the -Z antipode: its image is the exterior
+                                        // of the theta = theta_min ring. Cull if the entire sensor circumcircle
+                                        // lies strictly inside that ring.
+                                        const float sin_m = sinf(theta_min);
+                                        const float cos_m = cosf(theta_min);
+                                        const float img_w = static_cast<float>(grid_width * config::tile_width);
+                                        const float img_h = static_cast<float>(grid_height * config::tile_height);
+                                        const float max_dx = fmaxf(cx, img_w - cx);
+                                        const float max_dy = fmaxf(cy, img_h - cy);
+                                        const float sensor_r = hypotf(max_dx, max_dy) + pad;
+                                        bool all_outside = true;
+#pragma unroll
+                                        for (int k = 0; k < 16; ++k) {
+                                            const auto pk = native::project<float>(
+                                                lens..., fx, fy, cx, cy,
+                                                sin_m * kCos16[k], sin_m * kSin16[k], cos_m);
+                                            if (!pk.valid)
+                                                continue;
+                                            if (hypotf(pk.mean_x - cx, pk.mean_y - cy) <= sensor_r) {
+                                                all_outside = false;
+                                                break;
+                                            }
+                                        }
+                                        if (all_outside) {
+                                            active = false;
+                                        }
+                                    } else {
+                                        const float u_xy = hypotf(projection.ux, projection.uy);
+                                        if (u_xy > 1e-6f) {
+                                            const float inv_xy = 1.0f / u_xy;
+                                            const float c_h = cosf(half_ang_circ);
+                                            const float s_h = sinf(half_ang_circ);
+                                            const float3 u_dir = make_float3(projection.ux, projection.uy, projection.uz);
+                                            const float3 e_rad = make_float3(
+                                                -u_dir.z * u_dir.x * inv_xy, -u_dir.z * u_dir.y * inv_xy, u_xy);
+                                            const float3 e_tan = make_float3(-u_dir.y * inv_xy, u_dir.x * inv_xy, 0.0f);
+                                            float cmin_x = 1e30f, cmax_x = -1e30f, cmin_y = 1e30f, cmax_y = -1e30f;
+                                            bool cone_ok = true;
+#pragma unroll
+                                            for (int k = 0; k < 16; ++k) {
+                                                float3 dk = make_float3(
+                                                    c_h * u_dir.x + s_h * (kCos16[k] * e_rad.x + kSin16[k] * e_tan.x),
+                                                    c_h * u_dir.y + s_h * (kCos16[k] * e_rad.y + kSin16[k] * e_tan.y),
+                                                    c_h * u_dir.z + s_h * (kCos16[k] * e_rad.z + kSin16[k] * e_tan.z));
+                                                auto pk = native::project<float>(
+                                                    lens..., fx, fy, cx, cy, dk.x, dk.y, dk.z);
+                                                if (!pk.valid) {
+                                                    const float d_xy = hypotf(dk.x, dk.y);
+                                                    const float th_lim = fminf(domain_lim * 0.999f, 3.05f);
+                                                    if (d_xy > 1e-6f) {
+                                                        const float s_lim = sinf(th_lim) / d_xy;
+                                                        pk = native::project<float>(
+                                                            lens..., fx, fy, cx, cy,
+                                                            dk.x * s_lim, dk.y * s_lim, cosf(th_lim));
+                                                    }
+                                                }
+                                                if (!pk.valid) {
+                                                    cone_ok = false;
+                                                    break;
+                                                }
+                                                cmin_x = fminf(cmin_x, pk.mean_x);
+                                                cmax_x = fmaxf(cmax_x, pk.mean_x);
+                                                cmin_y = fminf(cmin_y, pk.mean_y);
+                                                cmax_y = fmaxf(cmax_y, pk.mean_y);
+                                            }
+                                            if (cone_ok) {
+                                                const float2 cone_mid = make_float2(
+                                                    0.5f * (cmin_x + cmax_x), 0.5f * (cmin_y + cmax_y));
+                                                const float cone_ext_x = 0.5f * (cmax_x - cmin_x) + pad;
+                                                const float cone_ext_y = 0.5f * (cmax_y - cmin_y) + pad;
+                                                const uint4 cone_bounds = compute_screen_tile_bounds<true>(
+                                                    cone_mid, cone_ext_x, cone_ext_y,
+                                                    min(grid_width, 65535u), min(grid_height, 65535u));
+                                                screen_bounds.x = max(screen_bounds.x, cone_bounds.x);
+                                                screen_bounds.y = min(screen_bounds.y, cone_bounds.y);
+                                                screen_bounds.z = max(screen_bounds.z, cone_bounds.z);
+                                                screen_bounds.w = min(screen_bounds.w, cone_bounds.w);
+                                                if (screen_bounds.x >= screen_bounds.y ||
+                                                    screen_bounds.z >= screen_bounds.w) {
+                                                    active = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             screen_bounds = compute_screen_tile_bounds(
                                 mean2d, extent_x, extent_y, grid_width, grid_height);

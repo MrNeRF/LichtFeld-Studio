@@ -55,7 +55,8 @@ namespace fast_lfs::rasterization::detail {
                         args.height,
                         args.grid_x,
                         args.color_variance,
-                        args.value_only_geometry_grad);
+                        args.value_only_geometry_grad,
+                        args.depth_coherence.mrnf_valid_pixel_mask);
                 LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.blend_backward");
             };
 
@@ -132,7 +133,8 @@ namespace fast_lfs::rasterization::detail {
                         ZCONC_CHANNEL ? args.grad_depth_helper : nullptr,
                         zconc_weight_inv_hw,
                         fg_spill_weight_inv_hw,
-                        ZCONC_CHANNEL ? args.depth_coherence.grad_opacity_spill : nullptr);
+                        ZCONC_CHANNEL ? args.depth_coherence.grad_opacity_spill : nullptr,
+                        args.depth_coherence.mrnf_valid_pixel_mask);
                 LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.blend_backward_subtile");
             };
 

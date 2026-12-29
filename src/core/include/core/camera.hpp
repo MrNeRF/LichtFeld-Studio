@@ -211,6 +211,7 @@ namespace lfs::core {
                                        float readout_seconds = 0.0f,
                                        std::array<float, 3> omega_camera = {0.0f, 0.0f, 0.0f},
                                        std::array<float, 3> velocity_camera = {0.0f, 0.0f, 0.0f});
+        void set_rolling_shutter_relative(const RollingShutter& rolling_shutter);
         void clear_rolling_shutter();
 
         [[nodiscard]] bool has_rolling_shutter() const noexcept {

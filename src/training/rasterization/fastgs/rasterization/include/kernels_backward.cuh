@@ -1612,8 +1612,18 @@ namespace fast_lfs::rasterization::kernels::backward {
             adam_step_row<3, false>(mean_grads, means_p, primitive_idx, mean_elements,
                                     fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         }
+        const bool hold_invis_row = !contributed && fused_adam.mrnf_fold.hold_invisible_means;
+        const bool has_scale_hinge =
+            fused_adam.scaling.screen_share_max != nullptr &&
+            primitive_idx < static_cast<uint>(fused_adam.scaling.screen_share_n) &&
+            fused_adam.scaling.screen_share_limit > 0.0f &&
+            fused_adam.scaling.screen_share_limit < 1.0f &&
+            fused_adam.scaling.screen_share_penalty > 0.0f &&
+            fused_adam.scaling.screen_share_max[primitive_idx] > fused_adam.scaling.screen_share_limit;
+        const bool scale_zero_grad = (scale_grads[0] == 0.0f && scale_grads[1] == 0.0f && scale_grads[2] == 0.0f);
+        const uint scale_elements = (hold_invis_row && scale_zero_grad && !has_scale_hinge) ? 0u : 3u;
         adam_step_row<4, false>(rotation_grads, fused_adam.rotation, primitive_idx, 4, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
-        adam_step_row<3, true>(scale_grads, fused_adam.scaling, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+        adam_step_row<3, true>(scale_grads, fused_adam.scaling, primitive_idx, scale_elements, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         if constexpr (!DISABLED_FEATURES) {
             if (__builtin_expect(fused_adam.elongation.enabled && fused_adam.scaling.gradient_out == nullptr && in_range, 0)) {
                 const bool do_elong = isfinite(fused_adam.elongation.max_ratio) && fused_adam.elongation.max_ratio > 1.0f;
@@ -3753,7 +3763,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint height,
         const uint grid_width,
         const ColorVarianceLoss color_variance = {},
-        const bool value_only_geometry_grad = false) {
+        const bool value_only_geometry_grad = false,
+        const float* __restrict__ mrnf_valid_pixel_mask = nullptr) {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "quadrant layout assumes 16x16 tiles");
         static_assert(config::block_size_blend_backward == 128, "four warps, one 8x8 quadrant each");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
@@ -3798,6 +3809,7 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         // Reverse-walk state of the thread's two pixels (rows y0 and y0 + 1).
         bool inside[2];
+        bool supervised[2];
         uint pixel_idx[2], last[2];
         float T[2], grad_T[2], pixel_error[2], variance_scale[2];
         [[maybe_unused]] float grad_d[2];
@@ -3808,6 +3820,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const uint y = pixel_y0 + k;
             inside[k] = pixel_x < width && y < height;
             pixel_idx[k] = inside[k] ? width * y + pixel_x : 0u;
+            supervised[k] = inside[k] && (mrnf_valid_pixel_mask == nullptr || mrnf_valid_pixel_mask[pixel_idx[k]] >= 0.5f);
             const uint pixel_rank = (tile_y0 + k) * static_cast<uint>(config::tile_width) + tile_x;
             last[k] = inside[k] ? tile_n_contributions[pixel_idx[k]] : 0u;
             T[k] = inside[k] ? tile_final_transmittance[tile_idx * config::block_size_blend + pixel_rank] : 1.0f;
@@ -3997,8 +4010,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const bool saturated = unclamped >= config::max_fragment_alpha;
                 const float T_before = accepted ? T[k] * rcp_approx(1.0f - alpha) : T[k];
                 const float w = alpha * T_before;
+                const float w_sup = supervised[k] ? w : 0.0f;
                 if constexpr (BLEND_PEAK)
-                    sums.peak = fmaxf(sums.peak, w);
+                    sums.peak = fmaxf(sums.peak, w_sup);
                 const float3 pixel_grad_color = accepted ? grad_c[k] : make_float3(0.0f);
                 float pixel_grad_depth = 0.0f;
                 float depth_k = 0.0f;
@@ -4049,8 +4063,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     sums.u[kUNormal + 2] += w * pixel_grad_normal.z;
                 }
                 if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF) {
-                    sums.u[kUDensification] += w;
-                    sums.u[kUDensification + 1] += w * pixel_error[k];
+                    sums.u[kUDensification] += w_sup;
+                    sums.u[kUDensification + 1] += w_sup * pixel_error[k];
                 } else if constexpr (DENSIFICATION_TYPE == DensificationType::MCMC) {
                     sums.u[kUDensification] += w * pixel_error[k];
                 }
@@ -4461,7 +4475,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         float* __restrict__ grad_depth_helper = nullptr,
         const float zconc_weight_inv_hw = 0.0f,
         const float fg_spill_weight_inv_hw = 0.0f,
-        float* __restrict__ grad_opacity_spill = nullptr) {
+        float* __restrict__ grad_opacity_spill = nullptr,
+        const float* __restrict__ mrnf_valid_pixel_mask = nullptr) {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "subtile layout assumes 16x16 tiles");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
                       "coverage bits address 8x4 regions");
@@ -4506,6 +4521,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint pixel_y = origin_y + tile_y;
         const bool inside = pixel_x < width && pixel_y < height;
         const uint pixel_idx = inside ? (width * pixel_y + pixel_x) : 0u;
+        const bool pixel_supervised =
+            inside && (mrnf_valid_pixel_mask == nullptr || mrnf_valid_pixel_mask[pixel_idx] >= 0.5f);
         const uint pixel_rank = tile_y * 16u + tile_x;
 
         const float center_x = __uint2float_rn(pixel_x) + 0.5f;
@@ -4603,8 +4620,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint last_key = ::min(last, 0x1fffffffu) << 3;
 
         // Masked-out regions have no gradient, error or edge weight in the whole warp. All sums are
-        // then zero, except the MRNF fragment weight and the blend peak.
+        // then zero, except MRNF fragment weight and blend peak on supervised pixels.
         constexpr bool kSumsWithoutSignal = DENSIFICATION_TYPE == DensificationType::MRNF || BLEND_PEAK;
+        const bool warp_supervised = __any_sync(0xffffffffu, pixel_supervised);
         bool lane_signal = grad_c.x != 0.0f || grad_c.y != 0.0f || grad_c.z != 0.0f || grad_T != 0.0f;
         if constexpr (DEPTH_CHANNEL)
             lane_signal = lane_signal || (grad_d != 0.0f);
@@ -4618,8 +4636,9 @@ namespace fast_lfs::rasterization::kernels::backward {
             lane_signal = lane_signal || (zconc_inv_tau > 0.0f);
         const bool warp_signal = __any_sync(0xffffffffu, lane_signal);
         if (!warp_signal) {
+            const bool need_sums = kSumsWithoutSignal && warp_supervised;
             // The touched flags still have to be set: they select the Adam step of a covered splat.
-            if (!kSumsWithoutSignal && primitive_touched == nullptr)
+            if (!need_sums && primitive_touched == nullptr)
                 return;
 
             int remaining = traversal_count;
@@ -4643,7 +4662,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                             tile_instance_range, tile_idx, entry, status, work_idx)) {
                         if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
                             primitive_touched[work_idx] = 1u;
-                        if constexpr (kSumsWithoutSignal) {
+                        if (need_sums) {
                             staged = true;
                             const uint slot = warp_base + lane;
                             const float2 mean2d = projected_geometry[work_idx].mean2d;
@@ -4658,7 +4677,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     }
                 }
 
-                if constexpr (kSumsWithoutSignal) {
+                if (need_sums) {
                     unsigned mask = __ballot_sync(0xffffffffu, staged);
                     __syncwarp();
                     while (mask != 0u) {
@@ -4680,12 +4699,13 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 T = T_before;
                             }
                         }
-                        if (!__any_sync(0xffffffffu, w != 0.0f))
+                        const float w_sup = pixel_supervised ? w : 0.0f;
+                        if (!__any_sync(0xffffffffu, w_sup != 0.0f))
                             continue;
 
                         if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF) {
                             // Same summation tree as the halving steps of the gradient walk.
-                            float sum_w = w;
+                            float sum_w = w_sup;
 #pragma unroll
                             for (int offset = 16; offset > 0; offset >>= 1)
                                 sum_w += __shfl_xor_sync(0xffffffffu, sum_w, offset);
@@ -4693,7 +4713,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 atomicAdd(&grad_geom[s_meta[slot].y].dens_weight, sum_w);
                         }
                         if constexpr (BLEND_PEAK)
-                            accumulate_warp_peak(grad_geom, s_meta[slot].y, lane, w);
+                            accumulate_warp_peak(grad_geom, s_meta[slot].y, lane, w_sup);
                     }
                 }
                 __syncwarp();
@@ -4892,8 +4912,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                     const bool saturated = unclamped >= config::max_fragment_alpha;
                     const float T_before = T * rcp_approx(1.0f - alpha);
                     const float w = alpha * T_before;
+                    const float w_sup = pixel_supervised ? w : 0.0f;
                     if constexpr (BLEND_PEAK)
-                        peak = w;
+                        peak = w_sup;
 
                     float contrib_dot = dot(color, grad_c);
                     if constexpr (DEPTH_CHANNEL) {
@@ -4921,8 +4942,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     u[kUColor + 1] = w * grad_c.y;
                     u[kUColor + 2] = w * grad_c.z;
                     if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF) {
-                        u[kUDens + 0] = w;
-                        u[kUDens + 1] = w * pixel_error;
+                        u[kUDens + 0] = w_sup;
+                        u[kUDens + 1] = w_sup * pixel_error;
                     } else if constexpr (DENSIFICATION_TYPE == DensificationType::MCMC) {
                         u[kUDens + 0] = w * pixel_error;
                     }

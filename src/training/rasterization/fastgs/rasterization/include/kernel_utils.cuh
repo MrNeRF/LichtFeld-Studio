@@ -1456,7 +1456,7 @@ namespace fast_lfs::rasterization::kernels {
 
                     const float m = beta1 * g1 + (1.0f - beta1) * (g_reg + hinge);
                     const float v = beta2 * g2 + (1.0f - beta2) * (g_reg * g_reg);
-                    if (!param.hold_invisible && m != 0.0f) {
+                    if ((!param.hold_invisible || g_reg != 0.0f || has_hinge) && m != 0.0f) {
                         const float denom = sqrtf(v) * param.bias_correction2_sqrt_rcp + eps;
                         param.param[base + i] -= row_step_size * m / denom;
                     }

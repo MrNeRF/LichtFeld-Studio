@@ -916,6 +916,42 @@ namespace {
         EXPECT_GT(std::accumulate(corner_out.alpha.begin(), corner_out.alpha.end(), 0.0), 1.0);
     }
 
+    TEST(FastGSNativeRender, FisheyeRearHemisphereSplatBoundedToPhysicalSupportCone) {
+        // Wide-angle 190 deg THIN_PRISM_FISHEYE lens matching typical dual-fisheye capture geometry.
+        auto cam = gpu_camera(kThinPrism, 110.f, 110.f, 192.f, 192.f, 384, 384);
+        // 1. Rear-hemisphere splat at theta = 162 deg, depth = 1.5 m, physical 3-sigma radius = 0.66 m
+        // (~26 deg half-angle): its true 3D support stays behind theta > 135 deg and must never leak
+        // across the visible lower hemisphere (theta <= 95 deg) due to linearized EWA Jacobian blowup.
+        const float th_rear = 162.f * 3.1415926535f / 180.f;
+        auto rear = single_gaussian({0.f, 1.5f * std::sin(th_rear), 1.5f * std::cos(th_rear)},
+                                    {std::log(0.12f), std::log(0.22f), std::log(0.02f)},
+                                    {1.f, 0.f, 0.f, 0.f}, 2.f);
+        const auto rear_out = fastgs_render(cam, rear);
+        EXPECT_EQ(std::accumulate(rear_out.alpha.begin(), rear_out.alpha.end(), 0.0), 0.0);
+
+        // 2. Legitimate near-seam splat at theta = 85 deg on the visible disk still renders normally.
+        const float th_seam = 85.f * 3.1415926535f / 180.f;
+        auto seam = single_gaussian({0.f, 1.5f * std::sin(th_seam), 1.5f * std::cos(th_seam)},
+                                    {std::log(0.05f), std::log(0.05f), std::log(0.05f)},
+                                    {1.f, 0.f, 0.f, 0.f}, 2.f);
+        const auto seam_out = fastgs_render(cam, seam);
+        EXPECT_GT(std::accumulate(seam_out.alpha.begin(), seam_out.alpha.end(), 0.0), 5.0);
+
+        // 3. Conservative rear-hemisphere rim clip at diagonal azimuth (theta = 1.68 rad, az = 47 deg):
+        // circumscribed 16-gon must preserve physically valid rim contributions (> 1/255) on diagonal pixels.
+        auto diag_cam = make_camera(CameraModelType::FISHEYE, {0.f, 0.f, 0.f, 0.f}, {},
+                                    1101.f, 1101.f, 1920.f, 1920.f, 3840, 3840, Device::CUDA);
+        const float th_diag = 1.68f;
+        const float az_diag = 47.f * 3.1415926535f / 180.f;
+        auto diag_splat = single_gaussian(
+            {std::sin(th_diag) * std::cos(az_diag), std::sin(th_diag) * std::sin(az_diag), std::cos(th_diag)},
+            {std::log(0.05f), std::log(0.05f), std::log(0.05f)},
+            {1.f, 0.f, 0.f, 0.f}, std::log(0.9f / 0.1f));
+        const auto diag_out = fastgs_render(diag_cam, diag_splat);
+        const float px_alpha = diag_out.alpha[size_t{3390} * 3840 + 2927];
+        EXPECT_GT(px_alpha, 0.004f);
+    }
+
     TEST(FastGSNativeRender, MultistepMrnfSparseBackwardMatchesDense) {
         struct ScopedModes {
             bool prev = fast_lfs::rasterization::force_generic_preprocess_for_testing();

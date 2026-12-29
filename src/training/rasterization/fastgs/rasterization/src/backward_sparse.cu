@@ -193,6 +193,7 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.means.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             geom_adam.sh0 = args.fused_adam.sh0;
             geom_adam.scaling = args.fused_adam.scaling;
+            geom_adam.scaling.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             geom_adam.rotation = args.fused_adam.rotation;
             geom_adam.opacity = args.fused_adam.opacity;
             geom_adam.geom_last_step = args.fused_adam.geom_last_step;
@@ -348,6 +349,7 @@ namespace fast_lfs::rasterization::detail {
             invis_adam.means.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             invis_adam.sh0 = args.fused_adam.sh0;
             invis_adam.scaling = args.fused_adam.scaling;
+            invis_adam.scaling.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             invis_adam.rotation = args.fused_adam.rotation;
             invis_adam.opacity = args.fused_adam.opacity;
             invis_adam.step_seed = args.fused_adam.step_seed;

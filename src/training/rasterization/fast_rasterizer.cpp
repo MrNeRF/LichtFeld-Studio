@@ -1505,6 +1505,7 @@ namespace lfs::training {
             fused_extra_gradients.lidar_solid_weight > 0.0f && fused_extra_gradients.lidar_solid_depth_map != nullptr;
         const bool want_lidar_band =
             fused_extra_gradients.lidar_band_weight > 0.0f && fused_extra_gradients.lidar_band_depth_map != nullptr;
+        depth_coherence.mrnf_valid_pixel_mask = fused_extra_gradients.mrnf_valid_pixel_mask;
         if (want_depth_coherence || want_lidar_los || want_lidar_solid || want_lidar_band) {
             if (want_depth_coherence &&
                 (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W))) {

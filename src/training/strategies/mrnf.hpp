@@ -87,6 +87,7 @@ class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
+class MRNFStrategyTest_SplitParentsResetsPeakAndRenderHistoryOnBothChildren_Test;
 
 namespace lfs::training {
 
@@ -266,8 +267,10 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain_Test;
         friend class ::MRNFStrategyTest_ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes_Test;
         friend class ::MRNFStrategyTest_SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat_Test;
+        friend class ::MRNFStrategyTest_SplitParentsResetsPeakAndRenderHistoryOnBothChildren_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
+        void clear_peak_history(const lfs::core::Tensor& indices);
         void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
         // quaternion (early exit in preprocessing) and fresh optimizer state.

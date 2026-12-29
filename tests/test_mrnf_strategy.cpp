@@ -5683,3 +5683,46 @@ TEST(MRNFStrategyTest, ObserverBucketingCollapsesNonConcentricDualLensPairsWitho
     EXPECT_GE(buckets_fwd.at(300), 0);
     EXPECT_EQ(buckets_fwd.at(300), buckets_fwd.at(301));
 }
+
+TEST(MRNFStrategyTest, SplitParentsResetsPeakAndRenderHistoryOnBothChildren) {
+    auto splats = create_mrnf_test_splat_data(4, 0);
+    MRNF strategy(splats);
+    auto params = vanilla_mrnf_params();
+    params.max_cap = 16;
+    strategy.initialize(params);
+
+    const size_t n = static_cast<size_t>(splats.size());
+    ASSERT_EQ(n, 4u);
+    strategy._blend_peak = Tensor::full({n}, 0.8f, Device::CUDA);
+    strategy._step_blend_peak = Tensor::full({n}, 0.6f, Device::CUDA);
+    strategy._renders = Tensor::full({n}, 250.0f, Device::CUDA);
+    strategy._blend_peak_scale = 0.5;
+
+    const auto parents = Tensor::from_vector(std::vector<int>{0, 1}, TensorShape({2}), Device::CUDA).to(DataType::Int64);
+    const auto [reused, appended] = strategy.split_parents_into_children(parents, 2, false);
+    ASSERT_EQ(reused, 0u);
+    ASSERT_EQ(appended, 2u);
+    ASSERT_EQ(static_cast<size_t>(splats.size()), 6u);
+
+    EXPECT_DOUBLE_EQ(strategy._blend_peak_scale, 1.0);
+    // Peak/render tensors extend lazily on the next step; in-place split parents (0, 1)
+    // must be cleared immediately while untouched parents (2, 3) retain flushed history.
+    const auto peak = strategy._blend_peak.cpu().to_vector();
+    const auto step_peak = strategy._step_blend_peak.cpu().to_vector();
+    const auto renders = strategy._renders.cpu().to_vector();
+    ASSERT_EQ(peak.size(), 4u);
+    ASSERT_EQ(step_peak.size(), 4u);
+    ASSERT_EQ(renders.size(), 4u);
+
+    for (const size_t child : {size_t{0}, size_t{1}}) {
+        EXPECT_FLOAT_EQ(peak[child], 0.0f) << "child " << child;
+        EXPECT_FLOAT_EQ(step_peak[child], 0.0f) << "child " << child;
+        EXPECT_FLOAT_EQ(renders[child], 0.0f) << "child " << child;
+    }
+    // Untouched parents (rows 2, 3) retain flushed peak and render history.
+    for (const size_t untouched : {size_t{2}, size_t{3}}) {
+        EXPECT_NEAR(peak[untouched], 0.4f, 1e-5f) << "row " << untouched;
+        EXPECT_NEAR(step_peak[untouched], 0.6f, 1e-5f) << "row " << untouched;
+        EXPECT_NEAR(renders[untouched], 250.0f, 1e-4f) << "row " << untouched;
+    }
+}
