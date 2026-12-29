@@ -3939,13 +3939,17 @@ TEST(BackgroundShTest, ComputeFisheyeSkyboxSkipCircleAccountsForMarginAndCalibra
 
     // Non-finite or negative loaded displacement / reach disables skipping conservatively.
     EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
-        guard, 512, 512, true, 0.0030f, std::numeric_limits<float>::infinity()).has_value());
+                     guard, 512, 512, true, 0.0030f, std::numeric_limits<float>::infinity())
+                     .has_value());
     EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
-        guard, 512, 512, true, std::numeric_limits<float>::quiet_NaN(), 0.0f).has_value());
+                     guard, 512, 512, true, std::numeric_limits<float>::quiet_NaN(), 0.0f)
+                     .has_value());
     EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
-        guard, 512, 512, true, 0.0030f, -1.0f).has_value());
+                     guard, 512, 512, true, 0.0030f, -1.0f)
+                     .has_value());
 
     // Guard + margin reaching all corners leaves nothing to skip and returns nullopt.
     EXPECT_FALSE(compute_fisheye_skybox_skip_circle(
-        {0.5f, 0.5f, 0.70f}, 512, 512, false, 0.0f, 0.0f).has_value());
+                     {0.5f, 0.5f, 0.70f}, 512, 512, false, 0.0f, 0.0f)
+                     .has_value());
 }

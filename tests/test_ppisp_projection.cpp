@@ -1171,9 +1171,9 @@ namespace {
         using lfs::core::CameraModelType;
         using lfs::core::param::MaskMode;
         using lfs::training::CalibrationCorrection;
-        using lfs::training::FisheyeCalibrationMargin;
         using lfs::training::compute_fisheye_aperture_bound_r2;
         using lfs::training::fisheye_mask_aperture_policy;
+        using lfs::training::FisheyeCalibrationMargin;
 
         const Tensor eye = Tensor::eye(3, Device::CPU);
         const Tensor zero_t = Tensor::zeros({3}, Device::CPU);
@@ -1339,7 +1339,8 @@ namespace {
             lens_b.set_has_image(false);
             const std::vector<const Camera*> two_lenses{&lens_a, &lens_b};
             const std::unordered_map<int, std::array<float, 3>> two_guards{
-                {1, {0.5f, 0.5f, 0.48f}}, {2, {0.5f, 0.5f, 0.48f}}};
+                {1, {0.5f, 0.5f, 0.48f}},
+                {2, {0.5f, 0.5f, 0.48f}}};
             const auto make_slot_field = [](const float dx0, const float dy0, const float dx1, const float dy1) {
                 Tensor f = Tensor::zeros({2, CalibrationCorrection::grid, CalibrationCorrection::grid, 2}, Device::CPU);
                 float* p = f.ptr<float>();

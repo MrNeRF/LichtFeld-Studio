@@ -10952,9 +10952,8 @@ namespace lfs::training {
             for (size_t mp = 0; mp < n_mask_probes; ++mp) {
                 const size_t midx = (n_mask_probes == 1) ? 0 : (mp * (cams.size() - 1)) / (n_mask_probes - 1);
                 try {
-                    auto sample_mask = const_cast<lfs::core::Camera*>(cams[midx])->read_mask_prior(
-                        params_.dataset.resize_factor, params_.dataset.max_width,
-                        /*invert_mask=*/false, params_.optimization.mask_threshold, /*binarize=*/true);
+                    auto sample_mask = const_cast<lfs::core::Camera*>(cams[midx])->read_mask_prior(params_.dataset.resize_factor, params_.dataset.max_width,
+                                                                                                   /*invert_mask=*/false, params_.optimization.mask_threshold, /*binarize=*/true);
                     if (sample_mask.is_valid() && sample_mask.numel() > 0) {
                         auto mask_cpu = sample_mask.cpu().contiguous();
                         const int mh = static_cast<int>(mask_cpu.ndim() == 3 ? mask_cpu.shape()[1] : mask_cpu.shape()[0]);

@@ -62,16 +62,16 @@ namespace lfs::training {
         double final_lr_factor = 0.01;
 
         // Regularization weights (matching Python PPISP)
-        float exposure_mean = 1.0f;     // Encourage exposure mean ~ 0 (resolve SH ambiguity)
-        float vig_center = 0.02f;       // Encourage vignetting optical center near image center
-        float vig_channel = 0.1f;       // Encourage similar vignetting across RGB channels
-        float vig_non_pos = 0.01f;      // Penalize positive vignetting alpha coefficients
-        float color_mean = 1.0f;        // Encourage color correction mean ~ 0
-        float crf_channel = 0.1f;       // Encourage similar CRF across RGB channels
-        bool train_crf = true;          // When false, CRF stays at identity and is not stepped
-        bool sparse_frame_adam = false; // Only step active per-frame params with per-param step bias correction
-        double exposure_lr_scale = 1.0; // Multiplier on current_lr_ for per-frame exposure
-        double color_lr_scale = 1.0;    // Multiplier on current_lr_ for per-frame color
+        float exposure_mean = 1.0f;              // Encourage exposure mean ~ 0 (resolve SH ambiguity)
+        float vig_center = 0.02f;                // Encourage vignetting optical center near image center
+        float vig_channel = 0.1f;                // Encourage similar vignetting across RGB channels
+        float vig_non_pos = 0.01f;               // Penalize positive vignetting alpha coefficients
+        float color_mean = 1.0f;                 // Encourage color correction mean ~ 0
+        float crf_channel = 0.1f;                // Encourage similar CRF across RGB channels
+        bool train_crf = true;                   // When false, CRF stays at identity and is not stepped
+        bool sparse_frame_adam = false;          // Only step active per-frame params with per-param step bias correction
+        double exposure_lr_scale = 1.0;          // Multiplier on current_lr_ for per-frame exposure
+        double color_lr_scale = 1.0;             // Multiplier on current_lr_ for per-frame color
         bool visited_exposure_centering = false; // Periodically center only stepped exposures (exposure_steps > 0)
         uint32_t visited_center_period = 256;    // Committed PPISP optimizer steps between visited projections
     };

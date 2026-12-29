@@ -1717,8 +1717,8 @@ TEST(CameraPoseOffsetsTest, SharedCheckpointRoundTripBakedUnbakedAndRejectsMisma
     CameraPoseOffsets uncommitted({{u0_1, {u0_1}}, {u0_2, {u0_2}}, {u1_1, {u1_1}}, {u1_2, {u1_2}}},
                                   true, {}, {}, RigExtrinsicsMode::RigidSharedOnly);
     auto small_exported = exported;
-    small_exported.shared_rho = {0.0017f, 0.0f, 0.0f};   // ~0.1 deg (< 0.25 deg)
-    small_exported.shared_trans = {0.0f, 0.0f, 0.002f};  // 2 mm (< 5 mm)
+    small_exported.shared_rho = {0.0017f, 0.0f, 0.0f};  // ~0.1 deg (< 0.25 deg)
+    small_exported.shared_trans = {0.0f, 0.0f, 0.002f}; // 2 mm (< 5 mm)
     ASSERT_TRUE(uncommitted.restore_shared_checkpoint_state(small_exported, /*scene_poses_from_checkpoint=*/false));
     uncommitted.sync_camera_pose(*u0_2, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -1729,7 +1729,8 @@ TEST(CameraPoseOffsetsTest, SharedCheckpointRoundTripBakedUnbakedAndRejectsMisma
     const auto applied_u0_2_c = u0_2->cam_position().cpu().to_vector();
     const double moved_mm = std::hypot(applied_u0_2_c[0] - orig_u0_2_c[0],
                                        applied_u0_2_c[1] - orig_u0_2_c[1],
-                                       applied_u0_2_c[2] - orig_u0_2_c[2]) * 1000.0;
+                                       applied_u0_2_c[2] - orig_u0_2_c[2]) *
+                            1000.0;
     EXPECT_NEAR(moved_mm, 2.0, 0.05);
 
     // Reusing the same instance with default restore MUST invalidate and recompose published camera poses
@@ -1741,7 +1742,8 @@ TEST(CameraPoseOffsetsTest, SharedCheckpointRoundTripBakedUnbakedAndRejectsMisma
     const auto reset_u0_2_c = u0_2->cam_position().cpu().to_vector();
     const double reset_err_mm = std::hypot(reset_u0_2_c[0] - orig_u0_2_c[0],
                                            reset_u0_2_c[1] - orig_u0_2_c[1],
-                                           reset_u0_2_c[2] - orig_u0_2_c[2]) * 1000.0;
+                                           reset_u0_2_c[2] - orig_u0_2_c[2]) *
+                                1000.0;
     EXPECT_NEAR(reset_err_mm, 0.0, 0.02);
 
     // Zero-correction standalone restore (with zeroed step counters so only shared_revision_ triggers
@@ -1759,7 +1761,8 @@ TEST(CameraPoseOffsetsTest, SharedCheckpointRoundTripBakedUnbakedAndRejectsMisma
     const auto zero_commit_c = u0_2->cam_position().cpu().to_vector();
     const double zero_commit_mm = std::hypot(zero_commit_c[0] - orig_u0_2_c[0],
                                              zero_commit_c[1] - orig_u0_2_c[1],
-                                             zero_commit_c[2] - orig_u0_2_c[2]) * 1000.0;
+                                             zero_commit_c[2] - orig_u0_2_c[2]) *
+                                  1000.0;
     EXPECT_NEAR(zero_commit_mm, 0.0, 0.02);
 
     // 3) Reject changed split (different pair count), same-count different fingerprint, AND mismatched geometry.
