@@ -121,8 +121,12 @@ namespace lfs::io::video {
         if (source_path.empty())
             return {};
         std::error_code ec;
-        const auto canonical = core::native_fs::weakly_canonical(source_path, ec);
-        return ec ? source_path.lexically_normal() : canonical.lexically_normal();
+        // A missing relative path can remain relative after weakly_canonical.
+        const auto absolute = source_path.is_absolute() ? source_path : std::filesystem::absolute(source_path, ec);
+        if (ec)
+            return source_path.lexically_normal();
+        const auto canonical = core::native_fs::weakly_canonical(absolute, ec);
+        return (ec ? absolute : canonical).lexically_normal();
     }
 
     VideoColorStreamKey VideoColorStreamKey::make(const std::filesystem::path& source_path,
