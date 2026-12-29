@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Colora le aree mascherate nelle anteprime fotocamera SLAM in tempo reale per verificare le zone escluse."
   },
   "capture": {
+    "flight_height_alignment": "Verticale stimata dalla quota di volo DJI",
     "range_reset_all_intervals": "Ripristina tutti gli intervalli e la densità dei fotogrammi",
     "range_reset_clip_intervals": "Ripristina gli intervalli di questa clip",
     "range_keep_one_frame": "Mantieni almeno un fotogramma in questa clip oppure escludila dall’elenco.",

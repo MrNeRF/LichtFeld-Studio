@@ -33,8 +33,12 @@ namespace lfs::slam::engine {
 } // namespace lfs::slam::engine
 
 namespace {
-    using namespace lfs::slam;
     using namespace lfs::slam::engine;
+    using lfs::slam::Calibration;
+    using lfs::slam::kRootSiftDim;
+    using lfs::slam::parseDjiFlightSample;
+    using lfs::slam::SparseCheckView;
+    using lfs::slam::SparseDepthCheck;
     using Access = SlamEngineTestAccess;
 
     constexpr int kPerLap = 40;

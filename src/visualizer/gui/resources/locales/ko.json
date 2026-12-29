@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "실시간 SLAM 카메라 미리보기에 마스크 영역을 표시하여 제외된 부분을 확인합니다."
   },
   "capture": {
+    "flight_height_alignment": "DJI 비행 고도로 수직 방향 추정",
     "range_reset_all_intervals": "모든 구간 및 프레임 밀도 초기화",
     "range_reset_clip_intervals": "이 클립의 구간 초기화",
     "range_keep_one_frame": "이 클립에 프레임을 하나 이상 남기거나 목록에서 클립을 제외하세요.",

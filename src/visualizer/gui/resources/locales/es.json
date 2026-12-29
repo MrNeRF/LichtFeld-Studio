@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Resaltar las regiones enmascaradas en la vista previa de cámara de SLAM en directo para comprobar las zonas excluidas."
   },
   "capture": {
+    "flight_height_alignment": "Vertical estimada a partir de la altitud de vuelo DJI",
     "range_reset_all_intervals": "Restablecer todos los intervalos y la densidad de fotogramas",
     "range_reset_clip_intervals": "Restablecer intervalos de este clip",
     "range_keep_one_frame": "Conserva al menos un fotograma en este clip o exclúyelo desde la lista.",

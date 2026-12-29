@@ -86,9 +86,10 @@ namespace lfs::slam {
         void setApertureMasks(uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask);
         void process(const VideoFrame& frame, Snapshot& state,
                      const std::shared_ptr<PreparedSlamFeatures>& prepared = {});
-        void finish(Snapshot& state, const std::function<void()>& publish,
-                    const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera = {},
-                    const RecordingMetadata* metadata = nullptr);
+        // Defer any flight-derived vertical until depth processing has finished.
+        GravityAlignment finish(Snapshot& state, const std::function<void()>& publish,
+                                const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera = {},
+                                const RecordingMetadata* metadata = nullptr);
 
         [[nodiscard]] bool tryProcessRigKlt(uint64_t pair_index, double timestamp,
                                             const std::array<core::Tensor, 2>& lens_rgb,

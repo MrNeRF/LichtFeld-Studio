@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Hariç tutulan alanları doğrulamak için canlı SLAM kamera önizlemelerinde maskeli bölgeleri renklendirir."
   },
   "capture": {
+    "flight_height_alignment": "Dikey yön DJI uçuş irtifasından tahmin edildi",
     "range_reset_all_intervals": "Tüm aralıkları ve kare yoğunluğunu sıfırla",
     "range_reset_clip_intervals": "Bu klipteki aralıkları sıfırla",
     "range_keep_one_frame": "Bu klipte en az bir kare bırakın veya klibi listeden hariç tutun.",

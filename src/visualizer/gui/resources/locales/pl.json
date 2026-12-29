@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Podświetl zamaskowane obszary w podglądzie kamer SLAM na żywo, aby sprawdzić wykluczone miejsca."
   },
   "capture": {
+    "flight_height_alignment": "Pion oszacowany na podstawie wysokości lotu DJI",
     "range_reset_all_intervals": "Zresetuj wszystkie przedziały i gęstość klatek",
     "range_reset_clip_intervals": "Zresetuj przedziały tego klipu",
     "range_keep_one_frame": "Zachowaj co najmniej jedną klatkę w tym klipie lub wyklucz go z listy.",

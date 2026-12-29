@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "在实时 SLAM 相机预览上着色显示蒙版区域，便于确认排除范围。"
   },
   "capture": {
+    "flight_height_alignment": "根据 DJI 飞行高度估算竖直方向",
     "range_reset_all_intervals": "重置所有区间和帧密度",
     "range_reset_clip_intervals": "重置此片段的区间",
     "range_keep_one_frame": "请在此片段中至少保留一帧，或从列表中排除该片段。",

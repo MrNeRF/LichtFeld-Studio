@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Tint masked regions on the live SLAM camera previews to verify excluded areas."
   },
   "capture": {
+    "flight_height_alignment": "Vertical estimated from DJI flight altitude",
     "range_reset_all_intervals": "Reset all ranges and frame density",
     "range_reset_clip_intervals": "Reset intervals in this clip",
     "range_keep_one_frame": "Keep at least one frame in this clip, or exclude the clip from the list.",
