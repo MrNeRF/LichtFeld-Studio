@@ -427,6 +427,8 @@ namespace lfs::slam::engine {
         [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
         [[nodiscard]] const GpsMetricReport& lastGpsMetricReport() const { return last_gps_metric_report_; }
 
+        // Uniform metric conversion after tracking has stopped and workers have been drained.
+        void rescaleWorld(double scale);
         // Reusable GPS Sim(3) fit & metric rescaling helpers shared with multi-video submap merging.
         [[nodiscard]] static GpsMetricReport fitGpsSim3OnMap(const SlamMap& map);
         [[nodiscard]] static GpsMetricReport applyGpsMetricRescalingToMap(SlamMap& map,

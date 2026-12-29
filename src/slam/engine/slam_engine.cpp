@@ -17505,40 +17505,8 @@ namespace lfs::slam::engine {
                 final_gps.median_err_m <= max_metric_err_m) {
                 const double sc = 1.0 / final_gps.scale;
                 if (std::isfinite(sc) && sc >= 1e-3 && sc <= 1e3) {
-                    if (std::abs(sc - 1.0) > 1e-3) {
-                        {
-                            std::lock_guard lock(map_.mutex);
-                            for (auto& [id, kf] : map_.keyframes) {
-                                if (!kf)
-                                    continue;
-                                kf->pose_cw.t *= sc;
-                                if (!kf->erased)
-                                    map_.markKeyframePoseDirty(kf->id);
-                            }
-                            for (auto& [id, lm] : map_.landmarks) {
-                                if (!lm || lm->erased)
-                                    continue;
-                                lm->position *= sc;
-                                map_.updateLandmarkGeometry(*lm);
-                                map_.dirty_landmarks.insert(lm->id);
-                            }
-                            map_.rescaleCameraUnits([&](uint32_t) { return sc; });
-                            for (auto& rec : map_.trajectory) {
-                                rec.rel_pose_from_ref.t *= sc;
-                                rec.cached_pose_cw.t *= sc;
-                            }
-                            if (live_gps_anchor_.valid) {
-                                live_gps_anchor_.scale *= sc;
-                                live_gps_anchor_.t_map *= sc;
-                            }
-                            loop_consistency_.clear();
-                            map_.advanceWarpEpoch();
-                            map_.publication_reset = true;
-                            map_.bumpGeometryVersion();
-                        }
-                        prev_median_depth_ *= sc;
-                        has_velocity_ = false;
-                    }
+                    if (std::abs(sc - 1.0) > 1e-3)
+                        rescaleWorld(sc);
                     last_gps_metric_report_.rescaled = true;
                     last_gps_metric_report_.scale_applied = sc;
                     last_gps_metric_report_.scale = 1.0;
@@ -17743,6 +17711,20 @@ namespace lfs::slam::engine {
         return report;
     }
 
+    void SlamEngine::rescaleWorld(const double scale) {
+        std::lock_guard lock(map_.mutex);
+        map_.rescaleWorld(scale);
+        // The live camera is published separately from the map's trajectory.
+        curr_frame_.pose_cw.t *= scale;
+        if (live_gps_anchor_.valid) {
+            live_gps_anchor_.scale *= scale;
+            live_gps_anchor_.t_map *= scale;
+        }
+        loop_consistency_.clear();
+        prev_median_depth_ *= scale;
+        has_velocity_ = false;
+    }
+
     SlamEngine::GpsMetricReport SlamEngine::applyGpsMetricRescalingToMap(SlamMap& map,
                                                                          const CameraModel& camera) {
         GpsMetricReport report = fitGpsSim3OnMap(map);
@@ -17758,28 +17740,7 @@ namespace lfs::slam::engine {
             return report;
         if (std::abs(sc - 1.0) > 1e-3) {
             std::lock_guard lock(map.mutex);
-            for (auto& [id, kf] : map.keyframes) {
-                if (!kf)
-                    continue;
-                kf->pose_cw.t *= sc;
-                if (!kf->erased)
-                    map.markKeyframePoseDirty(kf->id);
-            }
-            for (auto& [id, lm] : map.landmarks) {
-                if (!lm || lm->erased)
-                    continue;
-                lm->position *= sc;
-                map.updateLandmarkGeometry(*lm);
-                map.dirty_landmarks.insert(lm->id);
-            }
-            map.rescaleCameraUnits([&](uint32_t) { return sc; });
-            for (auto& rec : map.trajectory) {
-                rec.rel_pose_from_ref.t *= sc;
-                rec.cached_pose_cw.t *= sc;
-            }
-            map.advanceWarpEpoch();
-            map.publication_reset = true;
-            map.bumpGeometryVersion();
+            map.rescaleWorld(sc);
         }
         report.rescaled = true;
         report.scale_applied = sc;

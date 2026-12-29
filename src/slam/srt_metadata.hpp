@@ -12,6 +12,7 @@
 namespace lfs::slam {
 
     struct DjiFlightSample {
+        double time_s = 0.0;
         std::optional<double> distance_m;
         std::optional<double> relative_height_m;
         std::optional<double> horizontal_speed_mps;

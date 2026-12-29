@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "capture_motion.hpp"
+#include "engine/map.hpp"
 #include "gpmf_metadata.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
@@ -10,6 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/logger.hpp>
+#include <iterator>
+#include <map>
 #include <numbers>
 
 namespace lfs::slam {
@@ -20,6 +24,35 @@ namespace lfs::slam {
             const size_t index = std::min(values.size() - 1, static_cast<size_t>(fraction * (values.size() - 1)));
             std::nth_element(values.begin(), values.begin() + index, values.end());
             return values[index];
+        }
+
+        // Integrate the reported 3D speed on the exact video interval. Never
+        // extrapolate through the ends of the clip, a missing cue or a hover.
+        std::optional<double> flightDistance(const std::vector<DjiFlightSample>& track, double start, double end) {
+            auto next = std::upper_bound(track.begin(), track.end(), start,
+                                         [](double t, const auto& sample) { return t < sample.time_s; });
+            if (next == track.begin() || end > track.back().time_s)
+                return std::nullopt;
+            auto speed = [](const DjiFlightSample& sample) {
+                if (!sample.horizontal_speed_mps || !sample.vertical_speed_mps ||
+                    !(*sample.horizontal_speed_mps >= 0.0))
+                    return 0.0;
+                return std::hypot(*sample.horizontal_speed_mps, *sample.vertical_speed_mps);
+            };
+            double distance = 0.0;
+            double v0 = speed(*std::prev(next));
+            for (; next != track.end() && start < end; ++next) {
+                const double t0 = std::prev(next)->time_s;
+                const double dt = next->time_s - t0;
+                const double v1 = speed(*next);
+                if (!(dt > 0.0 && dt <= 1.5 && v0 >= 1.0 && v0 <= 60.0 && v1 >= 1.0 && v1 <= 60.0))
+                    return std::nullopt;
+                const double t1 = std::min(end, next->time_s);
+                distance += (t1 - start) * std::lerp(v0, v1, (0.5 * (start + t1) - t0) / dt);
+                start = t1;
+                v0 = v1;
+            }
+            return distance;
         }
 
         Eigen::Vector3d estimateStationaryGyroBias(const std::vector<ViImuSample>& imu) {
@@ -1306,4 +1339,85 @@ namespace lfs::slam {
         }
         return result;
     }
+
+    std::optional<double> estimateFlightScale(const engine::SlamMap& map, const engine::CameraModel& camera,
+                                              const RecordingMetadata& metadata, const std::stop_token stop) {
+        const auto& tracks = metadata.flight_tracks;
+        if (tracks.empty() || camera.isRig() || stop.stop_requested())
+            return std::nullopt;
+
+        std::lock_guard lock(map.mutex);
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<const engine::Keyframe*>> groups;
+        for (const auto& [id, kf] : map.keyframes) {
+            if (!kf || kf->erased)
+                continue;
+            if (kf->clip_id >= tracks.size() || kf->motion.position_enu || kf->motion.gps_track ||
+                kf->motion.source || !std::isfinite(kf->source_local_timestamp))
+                return std::nullopt;
+            groups[{kf->clip_id, kf->spanning_root}].push_back(kf.get());
+        }
+
+        // A speed integral measures path length, not displacement. Use disjoint,
+        // nearly straight stretches with at least one intermediate visual check.
+        // Never fit across clip boundaries, relocalizations or long tracking gaps.
+        std::vector<double> ratios;
+        std::vector<size_t> group_ends;
+        for (auto& [key, views] : groups) {
+            const auto& track = tracks[key.first];
+            if (track.size() < 2)
+                return std::nullopt;
+            for (size_t i = 1; i < track.size(); ++i)
+                if (!(track[i].time_s > track[i - 1].time_s))
+                    return std::nullopt;
+            std::ranges::sort(views, {}, &engine::Keyframe::source_local_timestamp);
+            const size_t first = ratios.size();
+            size_t start = 0;
+            double path = 0.0;
+            for (size_t i = 1; i < views.size(); ++i) {
+                const auto& a = *views[start];
+                const auto& b = *views[i];
+                const auto& prev = *views[i - 1];
+                const double dt = b.source_local_timestamp - prev.source_local_timestamp;
+                if (dt > 0.0 && dt <= 3.0) {
+                    path += (b.pose_cw.center() - prev.pose_cw.center()).norm();
+                    const double duration = b.source_local_timestamp - a.source_local_timestamp;
+                    if (i == start + 1 || duration < 2.0)
+                        continue;
+                    const double chord = (b.pose_cw.center() - a.pose_cw.center()).norm();
+                    if (duration <= 6.0 && chord > 1e-6 && chord >= 0.97 * path) {
+                        if (const auto meters = flightDistance(track, a.source_local_timestamp, b.source_local_timestamp))
+                            ratios.push_back(*meters / chord);
+                    }
+                }
+                start = i;
+                path = 0.0;
+            }
+            if (ratios.size() - first < 3) {
+                LOG_DEBUG("Flight scale skipped: {} usable intervals for {} views in clip {} root {}",
+                          ratios.size() - first, views.size(), key.first, key.second);
+                return std::nullopt;
+            }
+            group_ends.push_back(ratios.size());
+        }
+        if (ratios.size() < 8)
+            return std::nullopt;
+        const double scale = quantile(ratios, 0.5);
+        if (!(scale >= 1e-3 && scale <= 1e3) || std::abs(scale - 1.0) <= 1e-3)
+            return std::nullopt;
+        // A long segment must not outvote another segment with incompatible units.
+        size_t first = 0;
+        for (const size_t end : group_ends) {
+            const auto inliers = std::count_if(ratios.begin() + first, ratios.begin() + end,
+                                               [scale](double ratio) { return std::abs(ratio / scale - 1.0) <= 0.15; });
+            if (3 * size_t(inliers) < 2 * (end - first))
+                return std::nullopt;
+            first = end;
+        }
+        if (stop.stop_requested())
+            return std::nullopt;
+        LOG_INFO("Flight speed map rescaling: {:.5f} m/unit across {} intervals in {} segments",
+                 scale, ratios.size(), group_ends.size());
+        return scale;
+    }
+
 } // namespace lfs::slam

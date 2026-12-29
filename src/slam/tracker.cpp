@@ -3738,7 +3738,8 @@ namespace lfs::slam {
     }
 
     void Tracker::finish(Snapshot& state, const std::function<void()>& publish,
-                         const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera) {
+                         const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera,
+                         const RecordingMetadata* metadata) {
         auto& p = *impl_;
         state.phase = SlamPhase::Refining;
         state.state = "Refining";
@@ -4355,6 +4356,10 @@ namespace lfs::slam {
                 LOG_INFO("Monocular Global BA refined intrinsics ({}x{}): fx={:.2f} fy={:.2f} cx={:.2f} cy={:.2f} k1={:.5f} k2={:.5f}",
                          refined.width, refined.height, refined.fx, refined.fy,
                          refined.cx, refined.cy, refined.k[0], refined.k[1]);
+            }
+            if (metadata && !p.engine->isMetricMap() && !p.engine->lastGpsMetricReport().valid) {
+                if (const auto scale = estimateFlightScale(p.engine->map(), p.camera, *metadata, p.stop_token))
+                    p.engine->rescaleWorld(*scale);
             }
             p.publishMonoSnapshot(state, true);
         }

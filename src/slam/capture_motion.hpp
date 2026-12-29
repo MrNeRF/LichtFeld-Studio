@@ -7,6 +7,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,15 @@ namespace lfs::slam {
     struct GpmfMetadata;
     struct RecordingMetadata;
     struct SrtMetadata;
+    namespace engine {
+        class SlamMap;
+        class CameraModel;
+    } // namespace engine
+
+    // Speed supplies one metric scale only, never a GPS position or an attitude.
+    [[nodiscard]] std::optional<double> estimateFlightScale(const engine::SlamMap& map, const engine::CameraModel& camera,
+                                                            const RecordingMetadata& metadata, std::stop_token stop);
+
     namespace rig {
         struct RigFrontendOptions;
     }
