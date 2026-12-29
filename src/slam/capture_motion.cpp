@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <numbers>
+#include <set>
 
 namespace lfs::slam {
     namespace {
@@ -1347,30 +1348,33 @@ namespace lfs::slam {
             return std::nullopt;
 
         std::lock_guard lock(map.mutex);
-        std::map<std::pair<uint32_t, uint32_t>, std::vector<const engine::Keyframe*>> groups;
+        struct Segment {
+            std::vector<const engine::Keyframe*> views;
+            std::vector<double> ratios;
+        };
+        std::map<std::pair<uint32_t, uint32_t>, Segment> groups;
         for (const auto& [id, kf] : map.keyframes) {
             if (!kf || kf->erased)
                 continue;
             if (kf->clip_id >= tracks.size() || kf->motion.position_enu || kf->motion.gps_track ||
                 kf->motion.source || !std::isfinite(kf->source_local_timestamp))
                 return std::nullopt;
-            groups[{kf->clip_id, kf->spanning_root}].push_back(kf.get());
+            groups[{kf->clip_id, kf->spanning_root}].views.push_back(kf.get());
         }
 
         // A speed integral measures path length, not displacement. Use disjoint,
         // nearly straight stretches with at least one intermediate visual check.
         // Never fit across clip boundaries, relocalizations or long tracking gaps.
-        std::vector<double> ratios;
-        std::vector<size_t> group_ends;
-        for (auto& [key, views] : groups) {
+        std::vector<double> votes;
+        for (auto& [key, segment] : groups) {
+            auto& [views, ratios] = segment;
             const auto& track = tracks[key.first];
-            if (track.size() < 2)
+            if (track.size() < 2 || stop.stop_requested())
                 return std::nullopt;
             for (size_t i = 1; i < track.size(); ++i)
                 if (!(track[i].time_s > track[i - 1].time_s))
                     return std::nullopt;
             std::ranges::sort(views, {}, &engine::Keyframe::source_local_timestamp);
-            const size_t first = ratios.size();
             size_t start = 0;
             double path = 0.0;
             for (size_t i = 1; i < views.size(); ++i) {
@@ -1392,31 +1396,49 @@ namespace lfs::slam {
                 start = i;
                 path = 0.0;
             }
-            if (ratios.size() - first < 3) {
-                LOG_DEBUG("Flight scale skipped: {} usable intervals for {} views in clip {} root {}",
-                          ratios.size() - first, views.size(), key.first, key.second);
+            if (ratios.size() < 2)
                 return std::nullopt;
-            }
-            group_ends.push_back(ratios.size());
+            if (ratios.size() >= 3)
+                votes.insert(votes.end(), ratios.begin(), ratios.end());
         }
-        if (ratios.size() < 8)
+        if (votes.size() < 8)
             return std::nullopt;
-        const double scale = quantile(ratios, 0.5);
+        const double scale = quantile(votes, 0.5);
         if (!(scale >= 1e-3 && scale <= 1e3) || std::abs(scale - 1.0) <= 1e-3)
             return std::nullopt;
         // A long segment must not outvote another segment with incompatible units.
-        size_t first = 0;
-        for (const size_t end : group_ends) {
-            const auto inliers = std::count_if(ratios.begin() + first, ratios.begin() + end,
-                                               [scale](double ratio) { return std::abs(ratio / scale - 1.0) <= 0.15; });
-            if (3 * size_t(inliers) < 2 * (end - first))
+        for (const auto& [key, segment] : groups) {
+            const auto& [views, ratios] = segment;
+            const auto inliers = std::ranges::count_if(ratios, [scale](double r) { return std::abs(r / scale - 1.0) <= 0.15; });
+            if (3 * size_t(inliers) < 2 * ratios.size())
                 return std::nullopt;
-            first = end;
+            if (ratios.size() >= 3)
+                continue;
+            // A reconnected segment keeps its original spanning root. Two
+            // agreeing windows may confirm (never vote for) the scale only if
+            // distinct views on both sides share strong, direct visual links.
+            std::set<uint32_t> local, external;
+            for (const auto* view : views) {
+                for (auto [id, weight] : view->covisibility) {
+                    if (weight < 12)
+                        continue;
+                    const auto other = map.getKeyframe(id);
+                    if (!other || other->clip_id != key.first || other->spanning_root == key.second)
+                        continue;
+                    const auto anchor = groups.find({key.first, other->spanning_root});
+                    if (anchor != groups.end() && anchor->second.ratios.size() >= 3) {
+                        local.insert(view->id);
+                        external.insert(id);
+                    }
+                }
+            }
+            if (local.size() < 2 || external.size() < 2)
+                return std::nullopt;
         }
         if (stop.stop_requested())
             return std::nullopt;
         LOG_INFO("Flight speed map rescaling: {:.5f} m/unit across {} intervals in {} segments",
-                 scale, ratios.size(), group_ends.size());
+                 scale, votes.size(), groups.size());
         return scale;
     }
 
