@@ -14425,29 +14425,19 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                     .emit();
             ASSERT_FALSE(viewer.allowclose());
 
-            EXPECT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
-                return viewer.getWindowManager()->shouldClose();
-            }));
-            ASSERT_TRUE(
-                viewer.getWindowManager()
-                    ->shouldClose());
-            ASSERT_EQ(
-                viewer.project_lifecycle_
-                    ->beginOrPollCloseSave(),
-                project::ProjectLifecycle::
-                    CloseSaveStatus::Failed);
+            // Save recovery cancels the pending exit before publishing the error.
+            viewer.projectWaitWrite();
+            ASSERT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
+            EXPECT_FALSE(viewer.project_lifecycle_->closeSaveError().empty());
+            EXPECT_FALSE(viewer.getWindowManager()->shouldClose());
+            const auto dirty = viewer.projectIsDirty();
+            ASSERT_TRUE(dirty);
+            EXPECT_TRUE(*dirty);
 
             std::filesystem::remove_all(
                 project_path);
             std::filesystem::rename(
                 backup_path, project_path);
-            lfs::core::events::cmd::
-                CancelExit{}
-                    .emit();
-            EXPECT_FALSE(
-                viewer.getWindowManager()
-                    ->shouldClose());
-
             viewer.getWindowManager()
                 ->requestClose();
             EXPECT_FALSE(viewer.allowclose());
