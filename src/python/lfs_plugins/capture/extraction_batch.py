@@ -12,6 +12,19 @@ import lichtfeld as lf
 from .extraction_settings import apply_sequence_sampling, next_output, queued_source_info, validated, validated_format
 
 
+def selection_snapshot(source, selection):
+    """Match exportFrames: videos share a timeline, rig cameras may differ."""
+    if getattr(source, "kind", None) not in ("lidar_rig_mcap", "tersus_mcap"):
+        return source.select_frames(selection)
+    # Include lengths so changes across lens boundaries invalidate prior results.
+    snapshot = array("Q")
+    for lens in range(source.lens_count):
+        indices = source.select_frames(selection, lens)
+        snapshot.append(len(indices))
+        snapshot.extend(indices)
+    return snapshot if len(snapshot) > source.lens_count else ()
+
+
 class ExtractionResult(NamedTuple):
     count: int
     warning: str
@@ -141,7 +154,7 @@ class ExtractionBatch:
                     opts = validated_format(opts, validation_labels)
                     if opts["sequence_mode"] != "all":
                         apply_sequence_sampling(job_selection, opts, validation_labels)
-                        frames = job_source.select_frames(job_selection)
+                        frames = selection_snapshot(job_source, job_selection)
                         if not frames:
                             raise ValueError(empty_selection)
                         if key in composite_frames:

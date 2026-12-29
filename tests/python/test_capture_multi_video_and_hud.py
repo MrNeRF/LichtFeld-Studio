@@ -623,6 +623,7 @@ def test_extraction_keeps_trim_without_inheriting_tracking_density(capture_modul
     ctrl.frame_count, ctrl.frame_times = 4, [0, 1, 2, 3]
     capture_modules.lf.capture.CaptureDensityMode = SimpleNamespace(ALL=0, EVERY_NTH=1, BY_DISTANCE=2, FPS=3)
     ctrl.capture_range = SimpleNamespace(clip_density=[(0, 1)], in_time=1, out_time=3, excluded_spans=[])
+    ctrl.source.frame_count.return_value = ctrl.frame_count
     ctrl.source.select_frames.side_effect = lambda r: list(range(r.in_time, r.out_time + 1, 2 if r.clip_density else 1))
     ctrl.extraction.enabled = True
     assert ctrl.active_density == "all" and ctrl.kept_indices() == [1, 2, 3]
@@ -7840,6 +7841,31 @@ def test_step5_native_lf_cancelled_error_never_triggers_disk_fallback(capture_mo
         assert ctrl.handoff_phase == "ready"
         assert ctrl.error == ""
         assert export_called == []
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_extractor_rig_jobs_track_each_lens_selection(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    try:
+        ctrl.capture_path = "dual.bag"
+        ctrl.source_kind, ctrl.lens_count = "lidar_rig_mcap", 2
+        indices = [[], [0, 1]]
+        ctrl.source = SimpleNamespace(kind=ctrl.source_kind, lens_count=2,
+                                      select_frames=lambda rng, lens: indices[lens])
+        ctrl._copy_capture_range = Mock(return_value=object())
+        ex = ctrl.extraction
+        module = importlib.import_module(ex.__module__)
+        opts, _, _, frames, _ = next(ex._jobs(ctrl, batch=False, retry=False))
+        ex.results[opts["video"]] = module.ExtractionResult(
+            2, "", None, "", None, range_revision=ctrl.range_rev,
+            selected_frames=module.array("Q", frames).tobytes())
+        indices[:] = [[0], [1]]
+        ctrl.range_rev += 1
+        ex.range_changed(ctrl)
+        assert not ex.results
+        indices[:] = [[], []]
+        assert not list(ex._jobs(ctrl, batch=False, retry=False))
     finally:
         ctrl.pool.shutdown(wait=True)
 

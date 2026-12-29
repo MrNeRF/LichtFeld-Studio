@@ -1372,7 +1372,7 @@ namespace lfs::slam {
                 const auto& optics = lenses()[lens];
                 const double cx = optics.width > 0 ? optics.cx * w / optics.width : w * 0.5;
                 const double cy = optics.height > 0 ? optics.cy * h / optics.height : h * 0.5;
-                base = buildFisheyeCircleMask(w, h, cx, cy, masks->lens_circle_radius_fraction);
+                base = buildFisheyeCircleMask(w, h, cx, cy, masks->effectiveCircleRadiusFraction(lens, optics.circle_radius_fraction));
             }
             auto valid = masks->composeNativeValidMask(lens, frame, w, h, base);
             if (!valid.is_valid())

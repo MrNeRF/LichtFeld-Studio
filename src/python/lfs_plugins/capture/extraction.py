@@ -10,7 +10,7 @@ from threading import Lock
 
 import lichtfeld as lf
 
-from .extraction_batch import ExtractionBatch, ExtractionResult
+from .extraction_batch import ExtractionBatch, ExtractionResult, selection_snapshot
 from .extraction_settings import DEFAULTS, apply_sequence_sampling, next_output, queued_source_info, validated, validated_format
 
 
@@ -374,7 +374,7 @@ class Extraction:
                         except ValueError:
                             del self.results[path]
                             continue
-                        frames = array("Q", s.source.select_frames(selection)).tobytes()
+                        frames = array("Q", selection_snapshot(s.source, selection)).tobytes()
                         if frames == result.selected_frames:
                             self.results[path] = result._replace(range_revision=s.range_rev)
                             continue
@@ -478,7 +478,7 @@ class Extraction:
                     if frames:
                         yield self.settings(s, i), None, selection, frames, i
             else:
-                frames = source.select_frames(selection)
+                frames = selection_snapshot(source, selection)
                 if frames:
                     yield self.settings(s), None, selection, frames, None
 

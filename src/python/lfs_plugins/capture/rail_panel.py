@@ -1882,7 +1882,7 @@ class CaptureRailPanel(Panel):
                 brand = model if model.lower().startswith("share") else f"SHARE {model}"
             else:
                 brand = f"Tersus {model}"
-            return brand if cls._controller().extraction.enabled else f"{brand} · LiDAR · fisheye · IMU"
+            return brand if s.extraction.enabled else f"{brand} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
             if s.is_fisheye and s.lens_count == 2:
                 return lf.ui.tr("capture.source_dual_fisheye")
