@@ -2454,6 +2454,24 @@ class OptimizationParams:
     def densify_error_map(self, arg: DensifyErrorMap, /) -> None: ...
 
     @property
+    def bg_equirect_rotation(self) -> float:
+        """
+        Equirectangular background yaw in degrees (viewport environment rotation convention)
+        """
+
+    @bg_equirect_rotation.setter
+    def bg_equirect_rotation(self, arg: float, /) -> None: ...
+
+    @property
+    def bg_equirect_auto_rotation(self) -> bool:
+        """
+        Estimate the equirectangular background yaw from sky-masked pixels at training start
+        """
+
+    @bg_equirect_auto_rotation.setter
+    def bg_equirect_auto_rotation(self, arg: bool, /) -> None: ...
+
+    @property
     def max_screen_share(self) -> float:
         """
         Shrink Gaussians that cover more than this share of the view; 0 or 1 disables
@@ -2780,20 +2798,6 @@ class OptimizationParams:
     def bg_image_path(self, arg: str, /) -> None: ...
 
     @property
-    def bg_equirect_rotation(self) -> float:
-        """Equirectangular background yaw in degrees (viewport environment rotation convention)"""
-
-    @bg_equirect_rotation.setter
-    def bg_equirect_rotation(self, arg: float, /) -> None: ...
-
-    @property
-    def bg_equirect_auto_rotation(self) -> bool:
-        """Estimate the equirectangular background yaw from sky-masked pixels at training start"""
-
-    @bg_equirect_auto_rotation.setter
-    def bg_equirect_auto_rotation(self, arg: bool, /) -> None: ...
-
-    @property
     def random(self) -> bool:
         """Use random initialization instead of SfM"""
 
@@ -2902,7 +2906,7 @@ class OptimizationParams:
     @property
     def supports_training_schedule(self) -> bool:
         """
-        Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data
+        Fast and Linear are available for static SfM or LiDAR training with MRNF, without GUT or frozen geometry
         """
 
     @property
