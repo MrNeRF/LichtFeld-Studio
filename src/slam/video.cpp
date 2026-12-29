@@ -9,6 +9,7 @@
 #include "io/video/frame_color_range.hpp"
 #include "io/video/log_detection.hpp"
 #include "io/video/stream_display_rotation.hpp"
+#include "io/video/video_decoder_utils.hpp"
 #include "io/video/video_metadata.hpp"
 #include "motion.hpp"
 #include "vi_mcap.hpp"
@@ -39,7 +40,9 @@ extern "C" {
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <exception>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -712,30 +715,49 @@ namespace lfs::slam {
         }
         if (!options.causal_replay && avformat_find_stream_info(d.format, nullptr) < 0)
             throw std::runtime_error("Cannot read video stream information");
-        const AVCodec* software_decoder = nullptr;
         if (options.video_stream_index) {
             const int selected = *options.video_stream_index;
             if (selected < 0 || selected >= static_cast<int>(d.format->nb_streams))
                 throw std::runtime_error("Requested video stream index is out of range");
             const AVStream* selected_stream = d.format->streams[selected];
-            if (!selected_stream || !selected_stream->codecpar ||
-                selected_stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-                (selected_stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
-                selected_stream->attached_pic.size > 0)
+            if (!io::video::isNonAttachedVideoStream(selected_stream))
                 throw std::runtime_error(
                     "Requested video stream is not a non-attached video stream");
             d.stream = selected;
-            software_decoder = avcodec_find_decoder(selected_stream->codecpar->codec_id);
             d.diagnostics.video_stream_explicit = true;
         } else {
-            d.stream = av_find_best_stream(d.format, AVMEDIA_TYPE_VIDEO, -1, -1,
-                                           &software_decoder, 0);
+            const bool allow_sw =
+                options.decoder == VideoDecoder::Software || options.allow_cpu_fallback;
+            const bool allow_hw = options.decoder != VideoDecoder::Software;
+            d.stream = io::video::selectDecodableVideoStream(
+                d.format, allow_sw, allow_hw, [](const AVCodecID id) noexcept {
+                    const char* const name = hw_decoder_name(id);
+                    return name && avcodec_find_decoder_by_name(name) != nullptr;
+                });
+            if (d.stream < 0) {
+                // Report a codec-specific actionable error if a video track exists but has no supported decoder.
+                const int fallback = av_find_best_stream(d.format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+                if (fallback >= 0 && io::video::isNonAttachedVideoStream(d.format->streams[fallback])) {
+                    const AVCodecID fallback_id = d.format->streams[fallback]->codecpar->codec_id;
+                    throw std::runtime_error(
+                        io::video::unsupportedVideoDecoderMessage(fallback_id, allow_hw));
+                }
+            }
         }
-        if (d.stream < 0 || !software_decoder)
+        if (d.stream < 0)
             throw std::runtime_error(options.video_stream_index
                                          ? "Requested video stream has no supported decoder"
                                          : "No supported video stream");
         auto* stream = d.format->streams[d.stream];
+        const AVCodecID codec_id = stream->codecpar->codec_id;
+        const AVCodec* const software_decoder = io::video::findSoftwareVideoDecoder(codec_id);
+        const char* const hw_name = hw_decoder_name(codec_id);
+        const AVCodec* const hw_decoder = hw_name ? avcodec_find_decoder_by_name(hw_name) : nullptr;
+        d.diagnostics.software_decoder_available = (software_decoder != nullptr);
+        if (options.decoder == VideoDecoder::Software && !software_decoder)
+            throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, false));
+        if (!software_decoder && !hw_decoder)
+            throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, true));
         d.display_rotation = io::video::streamDisplayRotation(*stream);
         {
             std::optional<io::video::ResolvedVideoColor> authoritative = options.resolved_color_override;
@@ -833,8 +855,7 @@ namespace lfs::slam {
         }
         const AVCodec* decoder = software_decoder;
         if (options.decoder != VideoDecoder::Software && !avoid_cuvid_for_dolby_vision) {
-            const char* name = hw_decoder_name(stream->codecpar->codec_id);
-            decoder = name ? avcodec_find_decoder_by_name(name) : nullptr;
+            decoder = hw_decoder;
             // Attach this worker to the runtime's primary context and let
             // FFmpeg use it with its existing flags. Asking FFmpeg to create
             // a primary context requests blocking scheduling and fails when
@@ -854,15 +875,30 @@ namespace lfs::slam {
             d.using_hw_decode = false;
             decoder = software_decoder;
             if (!decoder)
-                throw std::runtime_error("No software video decoder available");
+                throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, false));
         } else if (!decoder) {
             if (options.decoder == VideoDecoder::NVDEC && !options.allow_cpu_fallback)
                 throw std::runtime_error("NVDEC was requested but CUDA/NVDEC is unavailable");
             d.diagnostics.cpu_fallback = options.decoder != VideoDecoder::Software;
             d.using_hw_decode = false;
             decoder = software_decoder;
-            if (!decoder)
-                throw std::runtime_error("No software video decoder available");
+            if (!decoder) {
+                if (!options.video_stream_index && options.allow_cpu_fallback) {
+                    const int sw_stream = io::video::selectDecodableVideoStream(
+                        d.format, /*allow_software=*/true, /*allow_hardware=*/false,
+                        [](const AVCodecID) noexcept { return false; });
+                    if (sw_stream >= 0 && sw_stream != d.stream) {
+                        auto fallback_opts = options;
+                        fallback_opts.video_stream_index = sw_stream;
+                        fallback_opts.decoder = VideoDecoder::Software;
+                        Video fallback(path, max_width, stop, std::move(fallback_opts));
+                        impl_ = std::move(fallback.impl_);
+                        return;
+                    }
+                }
+                throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(
+                    codec_id, options.decoder != VideoDecoder::Software));
+            }
         }
 
         auto open_codec = [&](const AVCodec* candidate, const bool hardware) {
@@ -899,6 +935,25 @@ namespace lfs::slam {
             d.using_hw_decode = false;
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
+            if (!software_decoder) {
+                // Mixed-codec container fallback: if auto-selected stream had only a hardware decoder
+                // that failed to open (e.g. av1_cuvid on a GPU without AV1 HW decode and no SW AV1
+                // decoder), retry a remaining software-decodable video track (e.g. H.264) before failing.
+                if (!options.video_stream_index) {
+                    const int sw_stream = io::video::selectDecodableVideoStream(
+                        d.format, /*allow_software=*/true, /*allow_hardware=*/false,
+                        [](const AVCodecID) noexcept { return false; });
+                    if (sw_stream >= 0 && sw_stream != d.stream) {
+                        auto fallback_opts = options;
+                        fallback_opts.video_stream_index = sw_stream;
+                        fallback_opts.decoder = VideoDecoder::Software;
+                        Video fallback(path, max_width, stop, std::move(fallback_opts));
+                        impl_ = std::move(fallback.impl_);
+                        return;
+                    }
+                }
+                throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, true));
+            }
             if (!open_codec(software_decoder, false))
                 throw std::runtime_error("Cannot start software video decoder");
         }
@@ -910,6 +965,8 @@ namespace lfs::slam {
             d.using_hw_decode = false;
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
+            if (!software_decoder)
+                throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, true));
             if (!open_codec(software_decoder, false))
                 throw std::runtime_error("Cannot start software video decoder");
         }
@@ -937,6 +994,8 @@ namespace lfs::slam {
             d.using_hw_decode = false;
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
+            if (!software_decoder)
+                throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(codec_id, true));
             if (!open_codec(software_decoder, false))
                 throw std::runtime_error("Cannot start software video decoder");
         }
@@ -1844,26 +1903,42 @@ namespace lfs::slam {
             throw std::runtime_error("Cannot read video stream information from '" + core::path_to_utf8(source) + "'");
 
         int stream_idx = -1;
-        const AVCodec* software_decoder = nullptr;
+        const bool allow_sw = (decoder == VideoDecoder::Software) || allow_cpu_fallback;
+        const bool allow_hw = (decoder != VideoDecoder::Software);
         if (video_stream_index) {
             const int selected = *video_stream_index;
             if (selected < 0 || selected >= static_cast<int>(fmt->nb_streams))
                 throw std::runtime_error("Requested video stream index is out of range");
             const AVStream* selected_stream = fmt->streams[selected];
-            if (!selected_stream || !selected_stream->codecpar ||
-                selected_stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-                (selected_stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
-                selected_stream->attached_pic.size > 0)
+            if (!io::video::isNonAttachedVideoStream(selected_stream))
                 throw std::runtime_error("Requested video stream is not a non-attached video stream");
             stream_idx = selected;
-            software_decoder = avcodec_find_decoder(selected_stream->codecpar->codec_id);
         } else {
-            stream_idx = av_find_best_stream(fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, &software_decoder, 0);
+            stream_idx = io::video::selectDecodableVideoStream(
+                fmt.get(), allow_sw, allow_hw, [](const AVCodecID id) noexcept {
+                    const char* const name = hw_decoder_name(id);
+                    return name && avcodec_find_decoder_by_name(name) != nullptr;
+                });
+            if (stream_idx < 0) {
+                const int fallback = av_find_best_stream(fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+                if (fallback >= 0 && io::video::isNonAttachedVideoStream(fmt->streams[fallback])) {
+                    throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(
+                        fmt->streams[fallback]->codecpar->codec_id, allow_hw));
+                }
+            }
         }
-        if (stream_idx < 0 || !software_decoder)
+        if (stream_idx < 0)
             throw std::runtime_error(video_stream_index
                                          ? "Requested video stream has no supported decoder"
                                          : "No supported video stream");
+        const AVCodecID preflight_codec_id = fmt->streams[stream_idx]->codecpar->codec_id;
+        const bool has_sw = io::video::findSoftwareVideoDecoder(preflight_codec_id) != nullptr;
+        const char* const preflight_hw = hw_decoder_name(preflight_codec_id);
+        const bool has_hw = preflight_hw && avcodec_find_decoder_by_name(preflight_hw) != nullptr;
+        if (decoder == VideoDecoder::Software && !has_sw)
+            throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(preflight_codec_id, false));
+        if (!has_sw && !has_hw)
+            throw std::runtime_error(io::video::unsupportedVideoDecoderMessage(preflight_codec_id, true));
 
         std::optional<io::video::ResolvedVideoColor> resolved;
         if (resolved_colors) {
@@ -1906,9 +1981,9 @@ namespace lfs::slam {
         vopts.color = color;
         vopts.resolved_colors = std::move(resolved_colors);
         vopts.use_demux_timeline = std::ranges::any_of(requests, &NativeFrameRequest::exact_timestamp);
-        Video video(source, /*max_width=*/0, stop, vopts);
+        auto video = std::make_unique<Video>(source, /*max_width=*/0, stop, vopts);
 
-        const auto diagnostics = video.diagnostics();
+        const auto diagnostics = video->diagnostics();
         const auto exactSourcePts = [](const NativeFrameRequest& request) {
             return request.exact_timestamp && request.source_pts != AV_NOPTS_VALUE;
         };
@@ -1926,41 +2001,66 @@ namespace lfs::slam {
         VideoFrame frame;
         std::optional<NativeFrameRequest> previous;
         core::Tensor previous_rgb;
+        size_t delivered = 0;
         for (const auto& req : requests) {
             if (stop.stop_requested())
                 break;
             if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts &&
                 req.exact_timestamp == previous->exact_timestamp) {
                 on_frame(req.user_id, previous_rgb);
+                ++delivered;
                 continue;
             }
             previous.reset();
             const bool exact_pts = exactSourcePts(req);
             const double target_ts = targetTime(req);
+            const bool need_rewind = current_ts >= 0.0 && target_ts <= current_ts + 1e-4;
+            bool seek_ok = false;
             try {
-                video.seekForTarget(current_ts, target_ts);
+                seek_ok = video->seekForTarget(current_ts, target_ts);
             } catch (const std::exception& e) {
                 LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
+                seek_ok = false;
+            }
+            if (need_rewind && !seek_ok) {
+                LOG_DEBUG("Backward seek to t={:.3f}s (from {:.3f}s) did not rewind; reopening '{}'",
+                          target_ts, current_ts, core::path_to_utf8(source));
+                video = std::make_unique<Video>(source, /*max_width=*/0, stop, vopts);
+                try {
+                    video->seekForTarget(-1.0, target_ts);
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("Fresh-open forward seek fallback at t={:.3f}s: {}", req.timestamp, e.what());
+                }
             }
             const double min_ts = req.exact_timestamp ? target_ts : std::max(0.0, target_ts - 0.002);
-            if (!video.next(frame, min_ts)) {
-                if (req.exact_timestamp && !stop.stop_requested())
+            if (!video->next(frame, min_ts)) {
+                if (stop.stop_requested())
+                    break;
+                if (req.exact_timestamp)
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
-                break;
+                throw std::runtime_error(std::format(
+                    "Native video extraction from '{}' reached unexpected EOF at t={:.3f}s "
+                    "(delivered {}/{} frames)",
+                    core::path_to_utf8(source), req.timestamp, delivered, requests.size()));
             }
             current_ts = frame.timestamp;
             if (req.exact_timestamp) {
                 if (exact_pts ? frame.source_pts != req.source_pts : std::abs(frame.timestamp - req.timestamp) > 1e-6)
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
             }
-            if (frame.rgb.is_valid()) {
-                const auto rgb = frame.rgb.contiguous();
-                if (reuse_identical_requests) {
-                    previous = req;
-                    previous_rgb = rgb;
-                }
-                on_frame(req.user_id, rgb);
+            if (!frame.rgb.is_valid()) {
+                throw std::runtime_error(std::format(
+                    "Native video extraction from '{}' decoded an empty frame at t={:.3f}s "
+                    "(delivered {}/{} frames)",
+                    core::path_to_utf8(source), req.timestamp, delivered, requests.size()));
             }
+            const auto rgb = frame.rgb.contiguous();
+            if (reuse_identical_requests) {
+                previous = req;
+                previous_rgb = rgb;
+            }
+            on_frame(req.user_id, rgb);
+            ++delivered;
         }
     }
 
@@ -2102,11 +2202,25 @@ namespace lfs::slam {
 
         // Partition each stream's sorted requests into sequential chunks
         // without splitting identical (timestamp, source_pts) pairs (packed dual-fisheye).
+        enum class GroupReadiness : uint8_t {
+            Unprobed,
+            Probing,
+            HardwareOnly,
+            SoftwareOnly,
+            HardwareAndSoftware,
+        };
+        struct TrackedRequest {
+            NativeFrameRequest request;
+            size_t ordinal = 0;
+        };
         struct GroupQueue {
             std::filesystem::path source;
             std::optional<int> stream_index;
-            std::vector<std::vector<NativeFrameRequest>> chunks;
-            std::atomic<size_t> next_chunk{0};
+            std::vector<std::vector<TrackedRequest>> chunks;
+            std::deque<size_t> pending_chunks;
+            GroupReadiness readiness = GroupReadiness::Unprobed;
+            bool helpers_disabled = false;
+            size_t in_flight = 0;
         };
 
         std::vector<std::unique_ptr<GroupQueue>> queues;
@@ -2114,6 +2228,7 @@ namespace lfs::slam {
         // Keep the last chunks short when hardware and software workers share a stream.
         constexpr size_t chunk_target = 32;
         size_t total_chunks = 0;
+        size_t next_ordinal = 0;
         for (auto& b : batches) {
             std::sort(b.requests.begin(), b.requests.end(),
                       [](const NativeFrameRequest& a, const NativeFrameRequest& c) {
@@ -2132,10 +2247,11 @@ namespace lfs::slam {
                         ++end;
                     }
                 }
-                std::vector<NativeFrameRequest> chunk;
+                std::vector<TrackedRequest> chunk;
                 chunk.reserve(end - pos);
                 for (size_t i = pos; i < end; ++i)
-                    chunk.push_back(b.requests[i]);
+                    chunk.push_back(TrackedRequest{b.requests[i], next_ordinal++});
+                q->pending_chunks.push_back(q->chunks.size());
                 q->chunks.push_back(std::move(chunk));
                 pos = end;
             }
@@ -2160,128 +2276,305 @@ namespace lfs::slam {
         std::stop_source local_stop;
         std::stop_callback forward_stop(stop, [&] { local_stop.request_stop(); });
 
-        // Track whether the Auto decoder actually activated hardware NVDEC so CPU helper
-        // workers only engage alongside hardware decode and never oversubscribe software-only runs.
-        std::mutex hw_state_mutex;
-        std::condition_variable hw_state_cv;
-        int hw_state = 0; // 0 = probing, 1 = hardware NVDEC active, -1 = software only / aborted
+        // Per-group readiness and stop-aware condition variable scheduling:
+        // avoids startup-order races across mixed-codec groups, keeps CPU helpers off
+        // hardware-only streams (e.g. AV1 without dav1d) and software-only streams, and
+        // gracefully returns helper chunks to Auto workers if a software decoder fails.
+        std::mutex sched_mutex;
+        std::condition_variable_any sched_cv;
+        std::vector<uint8_t> delivered(next_ordinal, 0u);
+        size_t delivered_count = 0;
 
-        auto signal_hw_state = [&](const int state_val) {
-            {
-                std::lock_guard lock(hw_state_mutex);
-                if (hw_state == 0)
-                    hw_state = state_val;
+        auto has_pending_or_inflight_locked = [&]() -> bool {
+            for (const auto& q : queues) {
+                if (!q->pending_chunks.empty() || q->in_flight > 0)
+                    return true;
             }
-            hw_state_cv.notify_all();
+            return false;
+        };
+
+        auto helper_can_ever_claim_locked = [&]() -> bool {
+            const size_t reserve = num_hw_workers > 0 ? size_t{2} : size_t{0};
+            for (const auto& q : queues) {
+                if (q->helpers_disabled)
+                    continue;
+                if (q->readiness == GroupReadiness::HardwareAndSoftware && q->pending_chunks.size() > reserve)
+                    return true;
+                if ((q->readiness == GroupReadiness::Unprobed || q->readiness == GroupReadiness::Probing) &&
+                    (q->pending_chunks.size() > reserve || q->in_flight > 0))
+                    return true;
+            }
+            return false;
         };
 
         auto run_worker = [&](const size_t pref_group, const VideoDecoder decoder_mode, const int sw_threads) {
-            try {
-                if (decoder_mode == VideoDecoder::Software) {
-                    std::unique_lock lock(hw_state_mutex);
-                    hw_state_cv.wait(lock, [&] { return hw_state != 0 || local_stop.stop_requested(); });
-                    if (hw_state != 1 || local_stop.stop_requested())
-                        return;
-                }
+            const bool is_helper = (decoder_mode == VideoDecoder::Software);
+            const size_t reserve_for_hw = (is_helper && num_hw_workers > 0) ? size_t{2} : size_t{0};
 
-                size_t open_group = SIZE_MAX;
-                std::unique_ptr<Video> video;
-                double current_ts = -1.0;
-
-                auto claim_chunk = [&]() -> std::pair<size_t, size_t> {
-                    const size_t reserve_for_hw =
-                        (decoder_mode == VideoDecoder::Software && num_hw_workers > 0) ? size_t{2} : size_t{0};
-                    for (size_t offset = 0; offset < num_groups; ++offset) {
-                        const size_t gi = (pref_group + offset) % num_groups;
-                        const size_t count = queues[gi]->chunks.size();
-                        const size_t limit = count > reserve_for_hw ? count - reserve_for_hw : 0;
-                        if (reserve_for_hw == 0) {
-                            const size_t ci = queues[gi]->next_chunk.fetch_add(1, std::memory_order_relaxed);
-                            if (ci < count)
-                                return {gi, ci};
-                        } else {
-                            size_t ci = queues[gi]->next_chunk.load(std::memory_order_relaxed);
-                            while (ci < limit) {
-                                if (queues[gi]->next_chunk.compare_exchange_weak(
-                                        ci, ci + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                                    return {gi, ci};
-                                }
-                            }
-                        }
-                    }
-                    return {SIZE_MAX, SIZE_MAX};
-                };
-
-                while (!local_stop.stop_requested()) {
-                    const auto [gi, ci] = claim_chunk();
-                    if (gi == SIZE_MAX)
-                        break;
-
-                    if (gi != open_group || !video) {
-                        video.reset();
-                        VideoOptions vopts;
-                        vopts.decoder = decoder_mode;
-                        vopts.color_matrix = color_matrix;
-                        vopts.allow_cpu_fallback = (decoder_mode != VideoDecoder::NVDEC);
-                        vopts.retain_cpu_preview = false;
-                        vopts.download_rgb = !keep_decoded_device;
-                        vopts.read_motion_metadata = false;
-                        vopts.video_stream_index = queues[gi]->stream_index;
-                        vopts.color = color;
-                        vopts.resolved_colors = resolved_colors;
-                        vopts.software_decode_threads = sw_threads;
-                        video = std::make_unique<Video>(queues[gi]->source, /*max_width=*/0,
-                                                        local_stop.get_token(), vopts);
-                        open_group = gi;
-                        current_ts = -1.0;
-                        if (decoder_mode == VideoDecoder::Auto) {
-                            signal_hw_state(video->diagnostics().hardware_active ? 1 : -1);
-                        }
-                    }
-
-                    const auto& chunk = queues[gi]->chunks[ci];
-                    VideoFrame frame;
-                    std::optional<NativeFrameRequest> previous;
-                    core::Tensor previous_rgb;
-                    for (const auto& req : chunk) {
-                        if (local_stop.stop_requested())
-                            break;
-                        if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts) {
-                            on_frame(req.user_id, previous_rgb);
-                            continue;
-                        }
-                        previous.reset();
-                        try {
-                            video->seekForTarget(current_ts, req.timestamp);
-                        } catch (const std::exception& e) {
-                            LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}",
-                                      req.timestamp, e.what());
-                        }
-                        const double min_ts = std::max(0.0, req.timestamp - 0.002);
-                        if (!video->next(frame, min_ts))
-                            break;
-                        current_ts = frame.timestamp;
-                        if (frame.rgb.is_valid()) {
-                            const auto rgb = frame.rgb.contiguous();
-                            if (reuse_identical_requests) {
-                                previous = req;
-                                previous_rgb = rgb;
-                            }
-                            on_frame(req.user_id, rgb);
-                        }
-                    }
-                }
-                if (decoder_mode == VideoDecoder::Auto)
-                    signal_hw_state(-1);
-            } catch (...) {
-                // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
-                signal_hw_state(-1);
+            auto record_fatal = [&](std::exception_ptr ex) {
                 {
                     std::lock_guard lock(err_mutex);
                     if (!first_error)
-                        first_error = std::current_exception();
+                        first_error = std::move(ex);
                 }
                 local_stop.request_stop();
+                sched_cv.notify_all();
+            };
+
+            size_t open_group = SIZE_MAX;
+            std::unique_ptr<Video> video;
+            double current_ts = -1.0;
+
+            auto open_group_video = [&](const size_t target_gi, const std::optional<int> target_stream) {
+                video.reset();
+                VideoOptions vopts;
+                vopts.decoder = decoder_mode;
+                vopts.color_matrix = color_matrix;
+                vopts.allow_cpu_fallback = (decoder_mode != VideoDecoder::NVDEC);
+                vopts.retain_cpu_preview = false;
+                vopts.download_rgb = !keep_decoded_device;
+                vopts.read_motion_metadata = false;
+                vopts.video_stream_index = target_stream;
+                vopts.color = color;
+                vopts.resolved_colors = resolved_colors;
+                vopts.software_decode_threads = sw_threads;
+                video = std::make_unique<Video>(queues[target_gi]->source, /*max_width=*/0,
+                                                local_stop.get_token(), vopts);
+                open_group = target_gi;
+                current_ts = -1.0;
+            };
+
+            try {
+                while (!local_stop.stop_requested()) {
+                    size_t gi = SIZE_MAX;
+                    std::vector<TrackedRequest> chunk_copy;
+                    std::optional<int> claimed_stream_index;
+                    {
+                        std::unique_lock lock(sched_mutex);
+                        auto try_claim = [&]() -> bool {
+                            for (size_t offset = 0; offset < num_groups; ++offset) {
+                                const size_t idx = (pref_group + offset) % num_groups;
+                                auto& q = *queues[idx];
+                                if (is_helper) {
+                                    if (q.helpers_disabled ||
+                                        q.readiness != GroupReadiness::HardwareAndSoftware ||
+                                        q.pending_chunks.size() <= reserve_for_hw) {
+                                        continue;
+                                    }
+                                    gi = idx;
+                                    const size_t ci = q.pending_chunks.front();
+                                    q.pending_chunks.pop_front();
+                                    chunk_copy = q.chunks[ci];
+                                    claimed_stream_index = q.stream_index;
+                                    ++q.in_flight;
+                                    return true;
+                                }
+                                if (q.readiness == GroupReadiness::Probing)
+                                    continue;
+                                if (!q.pending_chunks.empty()) {
+                                    gi = idx;
+                                    const size_t ci = q.pending_chunks.front();
+                                    q.pending_chunks.pop_front();
+                                    chunk_copy = q.chunks[ci];
+                                    claimed_stream_index = q.stream_index;
+                                    if (q.readiness == GroupReadiness::Unprobed)
+                                        q.readiness = GroupReadiness::Probing;
+                                    ++q.in_flight;
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+
+                        sched_cv.wait(lock, local_stop.get_token(), [&]() {
+                            if (local_stop.stop_requested())
+                                return true;
+                            if (try_claim())
+                                return true;
+                            if (is_helper)
+                                return !helper_can_ever_claim_locked();
+                            return !has_pending_or_inflight_locked();
+                        });
+                        if (gi == SIZE_MAX || local_stop.stop_requested())
+                            break;
+                    }
+
+                    size_t req_pos = 0;
+                    auto finish_chunk = [&](const bool requeue_remaining, const bool disable_helpers) {
+                        std::lock_guard lock(sched_mutex);
+                        auto& q = *queues[gi];
+                        if (!is_helper && q.readiness == GroupReadiness::Probing)
+                            q.readiness = GroupReadiness::Unprobed;
+                        if (disable_helpers)
+                            q.helpers_disabled = true;
+                        if (requeue_remaining && req_pos < chunk_copy.size()) {
+                            std::vector<TrackedRequest> rem(chunk_copy.begin() + static_cast<std::ptrdiff_t>(req_pos),
+                                                            chunk_copy.end());
+                            const size_t new_ci = q.chunks.size();
+                            q.chunks.push_back(std::move(rem));
+                            q.pending_chunks.push_front(new_ci);
+                        }
+                        if (q.in_flight > 0)
+                            --q.in_flight;
+                        sched_cv.notify_all();
+                    };
+
+                    if (gi != open_group || !video) {
+                        try {
+                            open_group_video(gi, claimed_stream_index);
+                            if (!is_helper) {
+                                const auto diag = video->diagnostics();
+                                std::lock_guard lock(sched_mutex);
+                                auto& q = *queues[gi];
+                                if (!q.stream_index && diag.video_stream_index >= 0) {
+                                    q.stream_index = diag.video_stream_index;
+                                    claimed_stream_index = q.stream_index;
+                                }
+                                if (diag.hardware_active && diag.software_decoder_available) {
+                                    q.readiness = GroupReadiness::HardwareAndSoftware;
+                                } else if (diag.hardware_active) {
+                                    q.readiness = GroupReadiness::HardwareOnly;
+                                } else {
+                                    q.readiness = GroupReadiness::SoftwareOnly;
+                                }
+                                sched_cv.notify_all();
+                            }
+                        } catch (const std::exception& e) {
+                            if (is_helper && num_hw_workers > 0) {
+                                LOG_WARN("CPU helper decoder disabled for '{}': {} (handing chunk back to Auto workers)",
+                                         core::path_to_utf8(queues[gi]->source), e.what());
+                                video.reset();
+                                open_group = SIZE_MAX;
+                                finish_chunk(/*requeue_remaining=*/true, /*disable_helpers=*/true);
+                                continue;
+                            }
+                            finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                            throw;
+                        }
+                    }
+
+                    VideoFrame frame;
+                    std::optional<NativeFrameRequest> previous;
+                    core::Tensor previous_rgb;
+                    bool helper_fallback = false;
+                    for (; req_pos < chunk_copy.size(); ++req_pos) {
+                        if (local_stop.stop_requested())
+                            break;
+                        const auto& tracked = chunk_copy[req_pos];
+                        const auto& req = tracked.request;
+                        if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts) {
+                            on_frame(req.user_id, previous_rgb);
+                            std::lock_guard lock(sched_mutex);
+                            if (!delivered[tracked.ordinal]) {
+                                delivered[tracked.ordinal] = 1u;
+                                ++delivered_count;
+                            }
+                            continue;
+                        }
+                        previous.reset();
+                        const bool need_rewind = current_ts >= 0.0 && req.timestamp <= current_ts + 1e-4;
+                        bool seek_ok = false;
+                        try {
+                            seek_ok = video->seekForTarget(current_ts, req.timestamp);
+                        } catch (const std::exception& e) {
+                            LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}",
+                                      req.timestamp, e.what());
+                            seek_ok = false;
+                        }
+                        if (need_rewind && !seek_ok) {
+                            // Never satisfy an earlier/requeued request from a decoder already at or past
+                            // req.timestamp: reopen fresh from 0.0 so minimum-timestamp decode cannot return
+                            // a later frame under the earlier frame's ID.
+                            LOG_DEBUG("Backward seek to t={:.3f}s (from {:.3f}s) did not rewind; reopening '{}'",
+                                      req.timestamp, current_ts, core::path_to_utf8(queues[gi]->source));
+                            try {
+                                open_group_video(gi, claimed_stream_index);
+                                try {
+                                    video->seekForTarget(-1.0, req.timestamp);
+                                } catch (const std::exception& e) {
+                                    LOG_DEBUG("Fresh-open forward seek fallback at t={:.3f}s: {}",
+                                              req.timestamp, e.what());
+                                }
+                            } catch (const std::exception& e) {
+                                if (is_helper && num_hw_workers > 0) {
+                                    LOG_WARN("CPU helper reopen failed on '{}': {} (returning remaining frames to Auto workers)",
+                                             core::path_to_utf8(queues[gi]->source), e.what());
+                                    video.reset();
+                                    open_group = SIZE_MAX;
+                                    helper_fallback = true;
+                                    break;
+                                }
+                                finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                                throw;
+                            }
+                        }
+                        const double min_ts = std::max(0.0, req.timestamp - 0.002);
+                        bool got_frame = false;
+                        try {
+                            got_frame = video->next(frame, min_ts);
+                        } catch (const std::exception& e) {
+                            if (is_helper && num_hw_workers > 0) {
+                                LOG_WARN("CPU helper decode error on '{}': {} (returning remaining frames to Auto workers)",
+                                         core::path_to_utf8(queues[gi]->source), e.what());
+                                video.reset();
+                                open_group = SIZE_MAX;
+                                helper_fallback = true;
+                                break;
+                            }
+                            finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                            throw;
+                        }
+                        if (!got_frame) {
+                            if (local_stop.stop_requested())
+                                break;
+                            if (is_helper && num_hw_workers > 0) {
+                                video.reset();
+                                open_group = SIZE_MAX;
+                                helper_fallback = true;
+                                break;
+                            }
+                            finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                            throw std::runtime_error(std::format(
+                                "Native video extraction from '{}' reached unexpected EOF at t={:.3f}s",
+                                core::path_to_utf8(queues[gi]->source), req.timestamp));
+                        }
+                        current_ts = frame.timestamp;
+                        if (!frame.rgb.is_valid()) {
+                            if (is_helper && num_hw_workers > 0) {
+                                video.reset();
+                                open_group = SIZE_MAX;
+                                helper_fallback = true;
+                                break;
+                            }
+                            finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                            throw std::runtime_error(std::format(
+                                "Native video extraction from '{}' decoded an empty frame at t={:.3f}s",
+                                core::path_to_utf8(queues[gi]->source), req.timestamp));
+                        }
+                        const auto rgb = frame.rgb.contiguous();
+                        if (reuse_identical_requests) {
+                            previous = req;
+                            previous_rgb = rgb;
+                        }
+                        try {
+                            on_frame(req.user_id, rgb);
+                        } catch (...) {
+                            finish_chunk(/*requeue_remaining=*/false, /*disable_helpers=*/false);
+                            throw;
+                        }
+                        {
+                            std::lock_guard lock(sched_mutex);
+                            if (!delivered[tracked.ordinal]) {
+                                delivered[tracked.ordinal] = 1u;
+                                ++delivered_count;
+                            }
+                        }
+                    }
+                    finish_chunk(/*requeue_remaining=*/helper_fallback, /*disable_helpers=*/helper_fallback);
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
+                record_fatal(std::current_exception());
             }
         };
 
@@ -2301,6 +2594,11 @@ namespace lfs::slam {
         workers.clear();
         if (first_error)
             std::rethrow_exception(first_error);
+        if (!stop.stop_requested() && delivered_count != next_ordinal) {
+            throw std::runtime_error(std::format(
+                "Incomplete native video extraction: delivered {}/{} requested frame(s)",
+                delivered_count, next_ordinal));
+        }
     }
 
     std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(

@@ -18,6 +18,7 @@
         "avcodec",
         "avfilter",
         "avformat",
+        "dav1d",
         "nvcodec",
         "swscale",
         "x264"

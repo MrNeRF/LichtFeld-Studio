@@ -3,6 +3,7 @@
 
 #include "io/hdr_tonemap.hpp"
 #include "io/video/video_color.hpp"
+#include "io/video/video_decoder_utils.hpp"
 #include "io/video_frame_extractor.hpp"
 
 extern "C" {
@@ -361,4 +362,41 @@ TEST(VideoColorResolution, RuntimeAvailabilityPreflightGatesHdrWithoutProbingSdr
 
     EXPECT_TRUE(isHdrToSdrAvailable(HdrFormat::HLG, nullptr, available_probe));
     EXPECT_EQ(probe_calls, 2);
+}
+
+TEST(VideoDecoderUtils, SoftwareAv1LookupRejectsHardwareHybridAndStubDecoders) {
+    using namespace lfs::io::video;
+
+    // Independent property checks without passing stack-allocated fake AVCodec structs to
+    // av_codec_is_decoder() (which accesses FFmpeg's larger private FFCodec layout).
+    EXPECT_FALSE(isSoftwareVideoDecoderProps("av1", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                             AV_CODEC_CAP_DR1, AV_CODEC_ID_AV1));
+    EXPECT_FALSE(isSoftwareVideoDecoderProps("av1_qsv", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                             AV_CODEC_CAP_HYBRID, AV_CODEC_ID_AV1));
+    EXPECT_FALSE(isSoftwareVideoDecoderProps("av1_cuvid", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                             AV_CODEC_CAP_HARDWARE, AV_CODEC_ID_AV1));
+    EXPECT_FALSE(isSoftwareVideoDecoderProps("av1_unknown_hw", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                             0, AV_CODEC_ID_AV1));
+    EXPECT_TRUE(isSoftwareVideoDecoderProps("libdav1d", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                            AV_CODEC_CAP_DR1, AV_CODEC_ID_AV1));
+    EXPECT_TRUE(isSoftwareVideoDecoderProps("libaom-av1", AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_AV1,
+                                            AV_CODEC_CAP_DR1, AV_CODEC_ID_AV1));
+    if (const AVCodec* real_av1_stub = avcodec_find_decoder_by_name("av1")) {
+        EXPECT_FALSE(isSoftwareVideoDecoder(real_av1_stub, AV_CODEC_ID_AV1));
+        EXPECT_TRUE(isHardwareOnlyVideoDecoder(real_av1_stub));
+    }
+
+    const AVCodec* av1_sw = findSoftwareVideoDecoder(AV_CODEC_ID_AV1);
+    ASSERT_NE(av1_sw, nullptr) << "FFmpeg must ship a software AV1 decoder (libdav1d)";
+    EXPECT_TRUE(std::strcmp(av1_sw->name, "libdav1d") == 0 ||
+                std::strcmp(av1_sw->name, "libaom-av1") == 0);
+    EXPECT_FALSE(isHardwareOnlyVideoDecoder(av1_sw));
+
+    const AVCodec* h264_sw = findSoftwareVideoDecoder(AV_CODEC_ID_H264);
+    ASSERT_NE(h264_sw, nullptr);
+    EXPECT_FALSE(isHardwareOnlyVideoDecoder(h264_sw));
+
+    const std::string msg = unsupportedVideoDecoderMessage(AV_CODEC_ID_AV1, true);
+    EXPECT_NE(msg.find("AV1"), std::string::npos);
+    EXPECT_NE(msg.find("libdav1d"), std::string::npos);
 }

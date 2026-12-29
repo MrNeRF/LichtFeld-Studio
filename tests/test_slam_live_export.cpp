@@ -4885,6 +4885,61 @@ TEST(SlamVideoSeek, KeyframeIndexGuidedSeekAndNativeExtractionMatchExactFrames) 
     fs::remove_all(root, ec);
 }
 
+TEST(SlamColmapExport, Av1SoftwareDecodeExtractsNativeFramesViaLibdav1d) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_av1_sw_decode";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    const fs::path av1_clip = root / "sample_av1.mp4";
+    const std::string cmd =
+        "ffmpeg -y -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x120:rate=10:duration=1 "
+        "-c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p \"" + av1_clip.string() + "\"";
+    if (std::system(cmd.c_str()) != 0 || !fs::exists(av1_clip)) {
+        fs::remove_all(root, ec);
+        GTEST_SKIP() << "system ffmpeg with libaom-av1 unavailable to generate synthetic AV1 clip";
+    }
+
+    // Force CPU-only decoding (exact scenario of GPUs without AV1 NVDEC): must use libdav1d cleanly.
+    VideoOptions opts{};
+    opts.decoder = VideoDecoder::Software;
+    opts.color_matrix = VideoColorMatrix::SoftwareDefault;
+    opts.allow_cpu_fallback = false;
+    Video video(av1_clip, 0, {}, opts);
+    EXPECT_EQ(video.width(), 160);
+    EXPECT_EQ(video.height(), 120);
+    int decoded = 0;
+    VideoFrame f;
+    while (video.next(f, -1.0)) {
+        ASSERT_TRUE(f.rgb.is_valid());
+        EXPECT_FALSE(f.hardware);
+        EXPECT_EQ(f.rgb.shape()[0], 120u);
+        EXPECT_EQ(f.rgb.shape()[1], 160u);
+        ++decoded;
+    }
+    EXPECT_EQ(decoded, 10);
+
+    // Verify extractNativeVideoFrames delivers every requested frame cleanly from the AV1 clip.
+    std::vector<NativeFrameRequest> reqs = {
+        {10u, 0.0, -1},
+        {20u, 0.4, -1},
+        {30u, 0.9, -1},
+    };
+    int delivered = 0;
+    extractNativeVideoFrames(
+        av1_clip, std::nullopt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
+        [&](uint64_t, const lfs::core::Tensor& rgb) {
+            EXPECT_TRUE(rgb.is_valid());
+            EXPECT_EQ(rgb.shape()[0], 120u);
+            EXPECT_EQ(rgb.shape()[1], 160u);
+            ++delivered;
+        });
+    EXPECT_EQ(delivered, 3);
+
+    fs::remove_all(root, ec);
+}
+
 TEST(SlamColmapExport, ParallelMultiClipVideoExtractionWritesDeterministicImagesAndProgress) {
     if (!hasCudaDeviceForVideoTests())
         GTEST_SKIP() << "CUDA device required to encode synthetic MP4 fixtures";

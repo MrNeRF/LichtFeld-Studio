@@ -118,5 +118,5 @@ target_link_libraries(lfs_slam
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(lfs_slam INTERFACE
-        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
+        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a:libdav1d.a")
 endif()

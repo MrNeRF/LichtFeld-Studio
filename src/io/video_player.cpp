@@ -9,6 +9,7 @@
 #include "io/hdr_tonemap.hpp"
 #include "io/video/cube_lut.cuh"
 #include "io/video/ffmpeg_logging.hpp"
+#include "io/video/video_decoder_utils.hpp"
 #include "video/frame_color_range.hpp"
 #include "video/log_detection.hpp"
 #include "video/probed_stream_rewind.hpp"
@@ -219,8 +220,9 @@ namespace lfs::io {
             }
 
             if (!codec) {
-                codec = avcodec_find_decoder(codec_id);
+                codec = video::findSoftwareVideoDecoder(codec_id);
                 if (!codec) {
+                    setError(video::unsupportedVideoDecoderMessage(codec_id, hw_decoder_name != nullptr));
                     close();
                     return false;
                 }
@@ -277,9 +279,12 @@ namespace lfs::io {
                     avcodec_free_context(&codec_ctx_);
                     av_buffer_unref(&hw_device_ctx_);
                     using_hw_decode_ = false;
-                    codec = avcodec_find_decoder(codec_id);
+                    codec = video::findSoftwareVideoDecoder(codec_id);
                     if (codec)
                         continue;
+                    setError(video::unsupportedVideoDecoderMessage(codec_id, true));
+                    close();
+                    return false;
                 }
 
                 setError("Failed to open video decoder: " + ffmpegError(codec_open_result));

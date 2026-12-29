@@ -95,6 +95,7 @@ namespace lfs::slam {
         bool hardware_requested = false;
         bool hardware_active = false;
         bool cpu_fallback = false;
+        bool software_decoder_available = false;
         bool source_is_p010 = false;
         bool source_full_range = false;
         // Declared colour metadata uses FFmpeg enumerators (libavutil/pixfmt.h).

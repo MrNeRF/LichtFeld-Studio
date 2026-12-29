@@ -13,6 +13,7 @@
 #include "io/video/cube_lut.cuh"
 #include "io/video/ffmpeg_logging.hpp"
 #include "io/video/video_color.hpp"
+#include "io/video/video_decoder_utils.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
 #include "video/cuda_frame_handoff.hpp"
@@ -1051,9 +1052,9 @@ namespace lfs::io {
                 }
 
                 if (!codec) {
-                    codec = avcodec_find_decoder(codec_id);
+                    codec = video::findSoftwareVideoDecoder(codec_id);
                     if (!codec) {
-                        error = "Unsupported codec";
+                        error = video::unsupportedVideoDecoderMessage(codec_id, hw_decoder_name != nullptr);
                         if (hw_device_ctx)
                             av_buffer_unref(&hw_device_ctx);
                         avformat_close_input(&fmt_ctx);
@@ -1125,9 +1126,9 @@ namespace lfs::io {
                     avcodec_free_context(&codec_ctx);
                     av_buffer_unref(&hw_device_ctx);
                     using_hw_decode = false;
-                    codec = avcodec_find_decoder(codec_id);
+                    codec = video::findSoftwareVideoDecoder(codec_id);
                     if (!codec) {
-                        error = "Unsupported codec";
+                        error = video::unsupportedVideoDecoderMessage(codec_id, true);
                         avformat_close_input(&fmt_ctx);
                         return false;
                     }

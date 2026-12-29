@@ -196,7 +196,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # FFmpeg assembly references archive-local data directly. Keep those symbols
     # local in every ELF consumer, including Python modules reached transitively.
     target_link_options(lfs_video INTERFACE
-            "LINKER:--exclude-libs,libavcodec.a:libavutil.a")
+            "LINKER:--exclude-libs,libavcodec.a:libavutil.a:libdav1d.a")
 endif()
 
 # libplacebo's static pkg-config dependency chain includes shaderc and

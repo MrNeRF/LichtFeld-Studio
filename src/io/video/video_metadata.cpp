@@ -42,6 +42,8 @@ namespace lfs::io::video {
                 const AVStream* const stream = context->streams[i];
                 const AVCodecParameters* const parameters = stream ? stream->codecpar : nullptr;
                 if (parameters && parameters->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+                    stream->attached_pic.size <= 0 &&
                     parameters->codec_id != AV_CODEC_ID_NONE && parameters->width > 0 &&
                     parameters->height > 0) {
                     return static_cast<int>(i);
