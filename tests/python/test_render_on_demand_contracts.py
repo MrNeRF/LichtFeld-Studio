@@ -67,9 +67,11 @@ def test_viewport_wait_uses_a_runtime_deadline() -> None:
     wait_events = source.split("void WindowManager::waitEvents(", 1)[1]
     deadline, wait_function, arguments = wait_events.partition("SDL_WaitEventTimeout")
     assert wait_function
-    assert re.search(r"\*timeout_seconds\s*\*\s*1000(?:\.0+)?\b", deadline)
-    assert re.search(r"std::max(?:\s*<[^>]+>)?\s*\(\s*0[lL]?\s*,", deadline)
-    assert re.search(r":\s*-1\s*;", deadline)
+    timeout = deadline.split("timeout_ms", 1)[1].split(";", 1)[0]
+    assert re.search(r"=\s*drained_immediate\s*\?\s*0\s*:", timeout)
+    assert re.search(r"!\s*timeout_seconds\s*\?\s*-1\s*:", timeout)
+    assert re.search(r"\*timeout_seconds\s*<=\s*0(?:\.0+)?\s*\?\s*0\s*:", timeout)
+    assert re.search(r"std::ceil\(\s*\*timeout_seconds\s*\*\s*1000(?:\.0+)?\s*\)", timeout)
     assert re.search(r"\(\s*&event\s*,\s*timeout_ms\s*\)", arguments)
 
 
@@ -78,7 +80,7 @@ def test_builtin_plugins_do_not_redraw_from_a_loop() -> None:
     offenders: list[str] = []
     for path in root.rglob("*.py"):
         try:
-            tree = ast.parse(path.read_text())
+            tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
         for node in ast.walk(tree):
