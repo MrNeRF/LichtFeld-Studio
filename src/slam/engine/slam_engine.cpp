@@ -13131,16 +13131,16 @@ namespace lfs::slam::engine {
         // Anchor every connected component in monocular BA that lacks sufficient per-component GPS
         // coverage (never leaving a GPS-less disconnected component unanchored just because another
         // component has GPS priors).
-        void anchorMonocularBaComponents(std::vector<BaPose>& ba_poses,
-                                         const std::vector<BaPoint>& ba_points,
-                                         const std::vector<BaEdge>& ba_edges,
-                                         const std::vector<uint32_t>& pose_clips,
-                                         const std::vector<BaPosPrior>& pos_priors,
-                                         std::vector<BaDistPrior>& dist_priors,
-                                         const bool opt_mono_intrinsics) {
+        std::vector<std::vector<int>> anchorMonocularBaComponents(std::vector<BaPose>& ba_poses,
+                                                                  const std::vector<BaPoint>& ba_points,
+                                                                  const std::vector<BaEdge>& ba_edges,
+                                                                  const std::vector<uint32_t>& pose_clips,
+                                                                  const std::vector<BaPosPrior>& pos_priors,
+                                                                  std::vector<BaDistPrior>& dist_priors,
+                                                                  const bool opt_mono_intrinsics) {
             const size_t n_kf = ba_poses.size();
             if (n_kf == 0)
-                return;
+                return {};
             std::vector<int> uf(n_kf);
             std::iota(uf.begin(), uf.end(), 0);
             auto uf_find = [&](int x) {
@@ -13201,6 +13201,7 @@ namespace lfs::slam::engine {
             }
             const double med_b = steps.empty() ? 0.1 : std::max(1e-4, medianOf(std::move(steps)));
 
+            std::vector<std::vector<int>> independent_groups;
             for (auto& [root, members] : comps) {
                 if (members.empty())
                     continue;
@@ -13237,8 +13238,11 @@ namespace lfs::slam::engine {
                     } else {
                         ba_poses[size_t(anchor_b)].fixed = true;
                     }
+                    if (comps.size() > 1)
+                        independent_groups.push_back(std::move(members));
                 }
             }
+            return independent_groups;
         }
 
         struct LandmarkSnapshotObs {
@@ -15182,6 +15186,7 @@ namespace lfs::slam::engine {
             cur_poses[i] = hr_kfs[i].pose_cw;
         CameraModel cur_cam = camera_;
 
+        std::vector<std::vector<int>> independent_groups;
         auto run_hr_ba_pass = [&](std::vector<SE3>& poses_io,
                                   CameraModel& cam_io,
                                   std::vector<BaPoint>& ba_points,
@@ -15225,8 +15230,8 @@ namespace lfs::slam::engine {
                     }
                 }
             }
-            anchorMonocularBaComponents(ba_poses, ba_points, ba_edges, pose_clips, pos_priors, dist_priors,
-                                        opt_mono_intrinsics);
+            auto groups = anchorMonocularBaComponents(ba_poses, ba_points, ba_edges, pose_clips, pos_priors, dist_priors,
+                                                      opt_mono_intrinsics);
 
             BaOptions opts;
             opts.max_iterations = max_iters;
@@ -15263,6 +15268,7 @@ namespace lfs::slam::engine {
                 ps.applied = false;
                 return ps;
             }
+            independent_groups = std::move(groups);
             for (size_t i = 0; i < n_kf; ++i)
                 poses_io[i] = ba_poses[i].pose_cw;
             if (opt_mono_intrinsics)
@@ -15354,12 +15360,14 @@ namespace lfs::slam::engine {
         const double med_err_trk = exactMedian(hr_errs);
         if (!std::isfinite(med_err_trk) || med_err_trk > 1.5)
             return {};
+        const auto well_supported = [&](size_t i) { return hr_kf_surviving_obs[i] >= 20; };
+        const auto covered = [](size_t count, size_t total) { return count * 100 >= total * 85; };
         size_t hr_well_supported_kfs = 0;
         for (size_t i = 0; i < n_kf; ++i) {
-            if (hr_kf_surviving_obs[i] >= 20)
+            if (well_supported(i))
                 ++hr_well_supported_kfs;
         }
-        if (hr_well_supported_kfs * 100 < orig_kfs.size() * 85) {
+        if (!covered(hr_well_supported_kfs, orig_kfs.size())) {
             LOG_WARN("High-res monocular refinement rejected: insufficient post-BA total-KF coverage ({}/{})",
                      hr_well_supported_kfs, orig_kfs.size());
             return {};
@@ -15441,6 +15449,16 @@ namespace lfs::slam::engine {
         }
         if (expired(0.0))
             return {};
+
+        // A well-covered component cannot constrain a disconnected one. Keep the tracking
+        // poses as seeds for the existing pose-only alignment in under-covered groups.
+        for (const auto& group : independent_groups) {
+            const size_t count = std::count_if(group.begin(), group.end(), well_supported);
+            if (!covered(count, group.size())) {
+                for (const int idx : group)
+                    kf_id_to_hr.erase(hr_kfs[size_t(idx)].kf_id);
+            }
+        }
 
         std::unordered_map<uint32_t, SE3> cand_kf_poses;
         cand_kf_poses.reserve(kf_snaps.size());
