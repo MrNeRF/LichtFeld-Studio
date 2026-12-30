@@ -316,6 +316,10 @@ namespace lfs::vis {
     void RmlSequencerPanel::clearElementCache() {
         timeline_markup_.clear();
         reveal_shader_options_rml_.clear();
+        cached_reveal_shader_service_ = nullptr;
+        cached_reveal_shader_id_.reset();
+        cached_reveal_shader_generation_ = 0;
+        cached_reveal_shader_name_.clear();
         elements_cached_ = false;
         el_panel_ = nullptr;
         el_floating_header_ = nullptr;
@@ -428,6 +432,15 @@ namespace lfs::vis {
         const int height,
         const std::size_t theme_signature,
         std::string language) const {
+        // A custom reveal clip labels itself with the bound shader's name, so a
+        // shader rename has to invalidate the cached render even though the
+        // timeline did not change.
+        uint64_t reveal_shader_generation = 0;
+        if (const auto& reveal = controller_.timeline().revealClip();
+            reveal && reveal->effect == sequencer::RevealEffect::Custom && reveal->shader_id) {
+            if (const auto* const shader_service = controller_.shaderService())
+                reveal_shader_generation = shader_service->generation();
+        }
         return {
             .width = width,
             .height = height,
@@ -458,6 +471,7 @@ namespace lfs::vis {
             .show_film_strip = ui_state_.show_film_strip,
             .show_pip_preview = ui_state_.show_pip_preview,
             .equirectangular = ui_state_.equirectangular,
+            .reveal_shader_generation = reveal_shader_generation,
         };
     }
 
@@ -818,6 +832,33 @@ namespace lfs::vis {
         }
     }
 
+    std::string RmlSequencerPanel::revealClipLabel(const sequencer::RevealClip& clip) {
+        std::string label = LOC(revealEffectKey(clip.effect));
+        if (clip.effect != sequencer::RevealEffect::Custom || !clip.shader_id)
+            return label;
+        const auto* const service = controller_.shaderService();
+        if (!service)
+            return label;
+        const auto generation = service->generation();
+        if (cached_reveal_shader_service_ != service ||
+            cached_reveal_shader_id_ != clip.shader_id ||
+            cached_reveal_shader_generation_ != generation) {
+            cached_reveal_shader_service_ = service;
+            cached_reveal_shader_id_ = clip.shader_id;
+            cached_reveal_shader_generation_ = generation;
+            cached_reveal_shader_name_.clear();
+            for (const auto& asset : service->assets(false)) {
+                if (asset.id == *clip.shader_id) {
+                    cached_reveal_shader_name_ = asset.name;
+                    break;
+                }
+            }
+        }
+        if (!cached_reveal_shader_name_.empty())
+            label += " · " + cached_reveal_shader_name_;
+        return label;
+    }
+
     void RmlSequencerPanel::rebuildPlySequenceClip() {
         if (!elements_cached_ || !el_sequence_strip_)
             return;
@@ -835,7 +876,7 @@ namespace lfs::vis {
                 const auto html = fmt::format(
                     "<div id=\"reveal-clip\" class=\"sequence-clip reveal-clip\" style=\"left: {:.1f}px; width: {:.1f}px;\"><span class=\"sequence-clip-label\">{}</span></div>",
                     start_x, std::max(2.0f * cached_dp_ratio_, end_x - start_x),
-                    Rml::StringUtilities::EncodeRml(LOC(revealEffectKey(reveal->effect))));
+                    Rml::StringUtilities::EncodeRml(revealClipLabel(*reveal)));
                 setTimelineMarkup(strip, html);
                 if (auto* el = document_->GetElementById("reveal-clip")) {
                     el->RemoveEventListener(Rml::EventId::Click, &transport_listener_);
