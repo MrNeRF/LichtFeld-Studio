@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/camera_raw.hpp"
 #include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
@@ -248,7 +249,8 @@ namespace lfs::io {
         explicit RecursiveFileCache(const std::filesystem::path& root_path,
                                     const CancelCallback& cancel_requested = nullptr,
                                     const std::function<void(const std::filesystem::path&)>& on_file = nullptr,
-                                    const std::function<void(const std::filesystem::path&)>& on_dir = nullptr) {
+                                    const std::function<void(const std::filesystem::path&)>& on_dir = nullptr)
+            : root_path_(root_path) {
             if (!safe_is_directory(root_path))
                 return;
 
@@ -397,6 +399,33 @@ namespace lfs::io {
             return {};
         }
 
+        // Cameras are usually solved on JPEGs. When the named image is absent, accept
+        // the camera RAW of the same shot (IMG_1.JPG -> IMG_1.CR2).
+        [[nodiscard]] FileLookupResult lookup_image(const std::filesystem::path& relative_or_name) const {
+            if (relative_or_name.empty())
+                return {};
+            const auto find_raw = [&](const auto& find_file) -> FileLookupResult {
+                for (const auto extension : lfs::core::CAMERA_RAW_EXTENSIONS) {
+                    auto candidate = relative_or_name;
+                    candidate.replace_extension(std::filesystem::path(extension));
+                    if (auto raw = find_file(candidate); raw.status != LookupStatus::NotFound)
+                        return raw;
+                }
+                return {};
+            };
+            // The named file always wins, unless only a mask or prior in a sidecar folder has that name.
+            auto named = lookup(relative_or_name);
+            const bool sidecar = named.found() && in_sidecar_folder(named.path);
+            if (named.status != LookupStatus::NotFound && !sidecar)
+                return named;
+            if (auto raw = find_raw([&](const auto& path) { return lookup_exact(path); }); raw.found())
+                return raw;
+            // An ambiguous RAW is no worse than the missing image it would replace.
+            if (auto raw = find_raw([&](const auto& path) { return lookup(path); }); raw.found())
+                return raw;
+            return named;
+        }
+
         [[nodiscard]] std::filesystem::path find(const std::filesystem::path& relative_or_name) const {
             if (auto result = lookup(relative_or_name); result.found()) {
                 return result.path;
@@ -405,6 +434,19 @@ namespace lfs::io {
         }
 
     private:
+        [[nodiscard]] bool in_sidecar_folder(const std::filesystem::path& file) const {
+            const auto relative = file.lexically_relative(root_path_);
+            if (std::distance(relative.begin(), relative.end()) < 2)
+                return false;
+            auto folder = lfs::core::path_to_utf8(*relative.begin());
+            detail::ascii_lower_inplace(folder);
+            const auto matches = [&](const char* name) { return folder == name; };
+            return std::ranges::any_of(MASK_SEARCH_FOLDERS, matches) ||
+                   std::ranges::any_of(DEPTH_SEARCH_FOLDERS, matches) ||
+                   std::ranges::any_of(NORMAL_SEARCH_FOLDERS, matches);
+        }
+
+        std::filesystem::path root_path_;
         std::unordered_map<std::string, std::filesystem::path> raw_entries_;
         std::unordered_map<std::string, std::filesystem::path> exact_entries_;
         std::unordered_map<std::string, std::filesystem::path> basename_entries_;
@@ -445,13 +487,14 @@ namespace lfs::io {
         std::string ext = lfs::core::path_to_utf8(path.extension());
         detail::ascii_lower_inplace(ext);
 
-        return std::find(image_extensions.begin(), image_extensions.end(), ext) != image_extensions.end();
+        return std::find(image_extensions.begin(), image_extensions.end(), ext) != image_extensions.end() ||
+               lfs::core::is_camera_raw_file(path);
     }
 
     inline bool is_legacy_image_file(const std::filesystem::path& path) {
         auto ext = path.extension().string();
         detail::ascii_lower_inplace(ext);
-        return ext != ".exr" && ext != ".webp" && ext != ".avif" && ext != ".jxl" && ext != ".heif" && ext != ".heic" && is_image_file(path);
+        return ext != ".exr" && ext != ".webp" && ext != ".avif" && ext != ".jxl" && ext != ".heif" && ext != ".heic" && !lfs::core::is_camera_raw_file(path) && is_image_file(path);
     }
 
     inline std::string strip_extension(const std::string& filename) {

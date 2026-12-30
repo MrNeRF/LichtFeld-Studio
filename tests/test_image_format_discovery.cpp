@@ -129,6 +129,31 @@ namespace {
         ASSERT_TRUE(lfs::io::project::first_dataset_image(config));
         EXPECT_EQ(lfs::io::project::first_dataset_image(config)->lexically_normal(), image);
     }
+    TEST_F(ImageFormatDiscoveryTest, CameraRawStandsInForAnAbsentJpegOnly) {
+        const auto images = temp_dir_ / "images";
+        write_text_file(images / "IMG_1.CR2", "raw");
+        write_text_file(images / "IMG_2.JPG", "jpeg");
+        write_text_file(images / "IMG_2.CR2", "raw");
+        EXPECT_TRUE(lfs::io::is_image_file(images / "IMG_1.CR2"));
+        EXPECT_FALSE(lfs::io::is_legacy_image_file(images / "IMG_1.CR2"));
+        EXPECT_EQ(lfs::io::count_image_files(images, false), 2);
+        const lfs::io::RecursiveFileCache cache(images);
+        EXPECT_EQ(cache.lookup_image("IMG_1.JPG").path.filename(), "IMG_1.CR2");
+        EXPECT_EQ(cache.lookup_image("IMG_2.JPG").path.filename(), "IMG_2.JPG");
+        EXPECT_FALSE(cache.lookup_image("IMG_3.JPG").found());
+        EXPECT_FALSE(cache.lookup("IMG_1.JPG").found());
+        // Originals above a folder of exports, and duplicate RAW names, must not change what loads.
+        write_text_file(images / "IMG_4.CR2", "raw");
+        write_text_file(images / "jpg" / "IMG_4.JPG", "jpeg");
+        write_text_file(images / "card1" / "IMG_5.NEF", "raw");
+        write_text_file(images / "card2" / "IMG_5.NEF", "raw");
+        const lfs::io::RecursiveFileCache nested(images);
+        EXPECT_EQ(nested.lookup_image("IMG_4.JPG").path.filename(), "IMG_4.JPG");
+        EXPECT_EQ(nested.lookup_image("IMG_5.JPG").status, lfs::io::LookupStatus::NotFound);
+        // A generated normal map shares the photo's name but must not replace the photo.
+        write_text_file(images / "normals" / "IMG_1.jpg", "normal map");
+        EXPECT_EQ(lfs::io::RecursiveFileCache(images).lookup_image("IMG_1.JPG").path.filename(), "IMG_1.CR2");
+    }
     TEST_F(ImageFormatDiscoveryTest, FlatExrAndWebpDatasetsUseExistingCpuDecoders) {
         for (const auto extension : {".exr", ".webp"}) {
             const auto dataset = temp_dir_ / std::string(extension + 1);

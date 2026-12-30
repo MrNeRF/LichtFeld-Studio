@@ -9,6 +9,7 @@
 #include "cuda/image_format_kernels.cuh"
 #include "image_execution_cuda.hpp"
 #endif
+#include "core/camera_raw.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/host_metrics.hpp"
 #include "core/image_io.hpp"
@@ -599,7 +600,8 @@ namespace lfs::io {
             return finish_cached_rgb(staging.permute({2, 0, 1}).contiguous().to(lfs::core::DataType::Float32).mul(257.0f).mul(1.0f / 65535.f),
                                      params);
         }
-        if (decode_16bit || params.decode_16bit || params.undistort) {
+        if (decode_16bit || params.decode_16bit || params.undistort ||
+            (!params.output_uint8 && lfs::core::is_camera_raw_file(path))) {
             auto [data, width, height, channels] = lfs::core::load_image_u16(path, 1, 0);
             const std::unique_ptr<uint16_t, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
             require_rgb(data, channels);

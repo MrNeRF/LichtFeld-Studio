@@ -2,13 +2,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/exif.hpp"
+#include "core/camera_raw.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "image_raw.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <span>
@@ -447,7 +450,38 @@ namespace lfs::core {
             return {};
         }
 
+        // Vendor containers differ, so camera RAW metadata comes from the RAW decoder.
+        PhotoExif read_raw_photo_exif(const std::filesystem::path& image) {
+            image_codecs::RawExposure exposure;
+            std::string error;
+            if (!image_codecs::read_raw_exposure(image, exposure, error))
+                return {};
+            ExposureTags tags;
+            if (usable_positive(exposure.shutter))
+                tags.exposure_time = exposure.shutter;
+            if (usable_positive(exposure.aperture))
+                tags.f_number = exposure.aperture;
+            if (usable_positive(exposure.iso))
+                tags.iso = exposure.iso;
+            PhotoExif result;
+            result.exposure_ev = ev_from_tags(tags, result.complete_exposure);
+            std::tm local{};
+#ifdef _WIN32
+            const bool dated = exposure.timestamp > 0 && localtime_s(&local, &exposure.timestamp) == 0;
+#else
+            const bool dated = exposure.timestamp > 0 && localtime_r(&exposure.timestamp, &local) != nullptr;
+#endif
+            if (dated) {
+                using namespace std::chrono;
+                result.capture_time = local_days{year{local.tm_year + 1900} / (local.tm_mon + 1) / local.tm_mday} +
+                                      hours{local.tm_hour} + minutes{local.tm_min} + seconds{local.tm_sec};
+            }
+            return result;
+        }
+
         PhotoExif read_photo_exif(const std::filesystem::path& image) {
+            if (is_camera_raw_file(image))
+                return read_raw_photo_exif(image);
             std::ifstream file;
             if (!open_file_for_read(image, std::ios::in | std::ios::binary, file)) {
                 return {};

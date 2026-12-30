@@ -420,6 +420,11 @@ elseif(LFS_HAS_CUDA)
     message(WARNING "nvImageCodec target not found - JPEG hardware decode will not work")
 endif()
 
+# lfs_core does not export the image kernels from its Windows DLL.
+if(WIN32 AND TARGET lfs_shared_image_cuda)
+    target_link_libraries(lfs_io PRIVATE lfs_shared_image_cuda)
+endif()
+
 # media_cuda_backend.cpp uses NvCodecImageLoader and the LUT kernels from lfs_io.
 # Keeping the edge strictly lfs_video -> lfs_io avoids static link cycles.
 target_link_libraries(lfs_video PRIVATE lfs_io)

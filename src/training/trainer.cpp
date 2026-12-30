@@ -13,6 +13,7 @@
 #include "components/temporal_motion_state.hpp"
 #include "core/assert.hpp"
 #include "core/camera_frame_normalizer.hpp"
+#include "core/camera_raw.hpp"
 #include "core/camera_training.hpp"
 #include "core/camera_views.hpp"
 #include "core/checked_arithmetic.hpp"
@@ -5182,6 +5183,13 @@ namespace lfs::training {
                     return std::unexpected(
                         "Scene has no cameras with image files available for training");
                 }
+                trains_camera_raw_ = std::ranges::any_of(source_cameras, [](const auto& camera) {
+                    return lfs::core::is_camera_raw_file(camera->image_path());
+                });
+                if (trains_camera_raw_ && !params_.dataset.loading_params.use_16bit_color) {
+                    LOG_INFO("Camera RAW images found: training with 16-bit color");
+                    params_.dataset.loading_params.use_16bit_color = true;
+                }
 
                 const bool hold_out = params.optimization.holds_out_eval_images();
                 const bool keep_project_split = params.resume_project && hold_out &&
@@ -6424,6 +6432,8 @@ namespace lfs::training {
         }
 
         auto accepted = with_colors_only(params);
+        if (trains_camera_raw_)
+            accepted.dataset.loading_params.use_16bit_color = true;
         accepted.optimization.bg_modulation =
             (accepted.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         std::optional<lfs::core::param::TrainingParameters> update;

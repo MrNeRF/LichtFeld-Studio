@@ -432,7 +432,7 @@ namespace lfs::io {
         // Bound derived undistort caching strictly by RAM cache capacity (excluding disk spill)
         // so oversized working sets keep compact source JPEGs in RAM instead of spilling.
         derived_budget_ = config_.max_cache_bytes - config_.max_cache_bytes / 4;
-        if (config_.derived_working_set_bytes > derived_budget_)
+        if (config_.derived_working_set_bytes > derived_budget_ && !config_.slow_source_decode)
             derived_budget_ = 0;
 
         {
@@ -450,6 +450,11 @@ namespace lfs::io {
         running_ = true;
         spill_writer_thread_ = std::thread([this] { spill_writer_thread_func(); });
         cuda_decode_stage_ = attach_cuda_decode_stage();
+        if (config_.slow_source_decode && !nvcodec_hot_path_) {
+            LOG_WARN("[PipelinedImageLoader] Camera RAW photos may be decoded again on every visit, which can take "
+                     "several seconds per training step: the lossless image cache needs CUDA and a working nvImageCodec. "
+                     "Exporting the photos as 16-bit TIFF or PNG first avoids the demosaic.");
+        }
         for (size_t i = 0; i < config_.io_threads; ++i) {
             io_threads_.emplace_back([this] { prefetch_thread_func(); });
         }

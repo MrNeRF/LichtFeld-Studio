@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "compare_images.hpp"
+#include "core/camera_raw.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -21,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <utility>
 
 namespace lfs::training {
 
@@ -47,7 +49,8 @@ namespace lfs::training {
 
         bool is_image(const std::filesystem::path& path) {
             const auto extension = lowercase(lfs::core::path_to_utf8(path.extension()));
-            return std::ranges::find(IMAGE_EXTENSIONS, extension) != IMAGE_EXTENSIONS.end();
+            return std::ranges::find(IMAGE_EXTENSIONS, extension) != IMAGE_EXTENSIONS.end() ||
+                   lfs::core::is_camera_raw_file(path);
         }
 
         std::map<std::string, std::filesystem::path> images_by_key(const std::filesystem::path& folder,
@@ -64,10 +67,12 @@ namespace lfs::training {
                 collect(lfs::core::native_fs::recursive_directory_iterator(folder));
             else
                 collect(lfs::core::native_fs::directory_iterator(folder));
-            std::ranges::sort(files);
+            // As in training, a RAW only stands in for a missing developed image.
+            std::ranges::sort(files, {}, [](const auto& file) { return std::pair{lfs::core::is_camera_raw_file(file), file}; });
             std::map<std::string, std::filesystem::path> images;
             for (const auto& file : files) {
-                if (!images.emplace(pairing_key(file.lexically_relative(folder)), file).second)
+                if (!images.emplace(pairing_key(file.lexically_relative(folder)), file).second &&
+                    !lfs::core::is_camera_raw_file(file))
                     duplicates.push_back(file);
             }
             return images;

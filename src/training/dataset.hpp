@@ -6,6 +6,7 @@
 
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
+#include "core/camera_raw.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/image_loader.hpp"
 #include "core/image_sharpen.hpp"
@@ -656,6 +657,9 @@ namespace lfs::training {
                 const size_t normal_bytes = aux_config_.load_normals ? pixels * 2 : 0;
                 config_.derived_working_set_bytes += rgb_bytes + normal_bytes + 64;
             }
+            config_.slow_source_decode = std::ranges::any_of(dataset_->get_cameras(), [](const auto& cam) {
+                return cam && lfs::core::is_camera_raw_file(cam->image_path());
+            });
             loader_ = std::make_shared<lfs::io::PipelinedImageLoader>(config_);
             // Start with the bounded prefetch window. The loader prepares and
             // caches each image on first use; scanning the entire dataset here

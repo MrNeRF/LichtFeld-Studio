@@ -1040,7 +1040,7 @@ namespace lfs::io {
                 }
             }
 
-            const auto image_lookup = caches.images->lookup(image_rel_path);
+            const auto image_lookup = caches.images->lookup_image(image_rel_path);
             if (!options.camera_masks.empty()) {
                 camera_mask_layout_entries.push_back(
                     camera_mask_layout_entry(image, image_lookup, norm_base, norm_images));
@@ -3266,7 +3266,7 @@ namespace lfs::io {
                 std::filesystem::path image_path = images_path / image_rel_path;
 
                 if (!safe_exists(image_path)) {
-                    if (auto image_lookup = image_cache.lookup(image_rel_path);
+                    if (auto image_lookup = image_cache.lookup_image(image_rel_path);
                         image_lookup.found()) {
                         used_recursive_image_lookup.store(true, std::memory_order_relaxed);
                         image_path = std::move(image_lookup.path);
@@ -3406,6 +3406,20 @@ namespace lfs::io {
                                         "Intrinsics will be scaled independently in x and y; check for cropping or incorrect camera metadata.",
                                         img.name, img_w, img_h, img.camera_id, cam_data.width, cam_data.height,
                                         std::abs(aspect_scale - 1.0) * 100.0),
+                                    .fields = lfs::SmallFields{},
+                                };
+                            } else if (lfs::core::is_camera_raw_file(image_path) &&
+                                       (img_w != cam_data.width || img_h != cam_data.height) &&
+                                       std::abs(static_cast<double>(img_w) / cam_data.width - 1.0) < 0.03) {
+                                // Nearly equal sizes mean a different crop, not a resized copy.
+                                output.image_aspect_warning = Diagnostic{
+                                    .code = lfs::ErrorCode::InvalidArgument,
+                                    .message = std::format(
+                                        "Camera RAW '{}' decodes to {}x{} but COLMAP camera {} is {}x{}. The RAW keeps border pixels "
+                                        "that the JPEG lacks, so the image can be slightly misaligned. Solve the cameras on images "
+                                        "exported from these RAW files for the best result.",
+                                        lfs::core::path_to_utf8(image_path.filename()), img_w, img_h, img.camera_id,
+                                        cam_data.width, cam_data.height),
                                     .fields = lfs::SmallFields{},
                                 };
                             }
@@ -5192,7 +5206,7 @@ namespace lfs::io {
                 if (invalid_camera_ids.contains(image.camera_id)) {
                     continue;
                 }
-                const auto file = image_files.lookup(lfs::core::utf8_to_path(image.name).lexically_normal());
+                const auto file = image_files.lookup_image(lfs::core::utf8_to_path(image.name).lexically_normal());
                 entries.push_back(camera_mask_layout_entry(image, file, norm_base, norm_images));
             }
             return discover_dataset_camera_masks(base, entries);

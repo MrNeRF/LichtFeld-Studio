@@ -7,6 +7,7 @@
 #include "lens_lookup.hpp"
 
 #include "core/camera.hpp"
+#include "core/camera_raw.hpp"
 #include "core/environment.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -60,6 +61,7 @@
 #include <mutex>
 #include <optional>
 #include <semaphore>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -209,7 +211,7 @@ namespace {
         const auto ext = lower_copy(lfs::core::path_to_utf8(path.extension()));
         return ext == ".jpg" || ext == ".jpeg" || ext == ".png" ||
                ext == ".bmp" || ext == ".tif" || ext == ".tiff" ||
-               ext == ".webp";
+               ext == ".webp" || lfs::core::is_camera_raw_file(path);
     }
 
     const char* backend_name(lfs::core::param::InferenceBackend) {
@@ -590,6 +592,26 @@ namespace {
                 add_if_image(*it);
         }
         std::sort(images.begin(), images.end());
+        // Priors are named after the image stem, so a RAW beside its developed copy would write the
+        // same files. Another folder may be another camera with the same numbering, so only a folder
+        // that is called "raw" is matched against the rest.
+        const auto stem = [](const fs::path& image) { return lower_copy(lfs::core::path_to_utf8(image.stem())); };
+        const auto folder = [](const fs::path& image) { return lower_copy(lfs::core::path_to_utf8(image.parent_path())); };
+        std::set<std::string> developed;
+        std::set<std::pair<std::string, std::string>> developed_in_folder;
+        for (const auto& image : images) {
+            if (!lfs::core::is_camera_raw_file(image)) {
+                developed.insert(stem(image));
+                developed_in_folder.emplace(folder(image), stem(image));
+            }
+        }
+        std::erase_if(images, [&](const fs::path& image) {
+            if (!lfs::core::is_camera_raw_file(image))
+                return false;
+            const auto name = lower_copy(lfs::core::path_to_utf8(image.parent_path().filename()));
+            return developed_in_folder.contains({folder(image), stem(image)}) ||
+                   ((name == "raw" || name == "raws") && developed.contains(stem(image)));
+        });
         return images;
     }
 

@@ -1077,6 +1077,8 @@ namespace lfs::training {
         std::optional<core::TemporalSplatTimeRange> temporal_range_;
         std::shared_ptr<CameraDataset> val_dataset_;
         std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
+        // Camera RAW datasets always train on 16-bit colors; 8 bits would discard sensor tones.
+        bool trains_camera_raw_ = false;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
         // Released once train() has built its loader, which then holds the decoders.
         std::future<std::unique_ptr<lfs::io::ImageDecoderWarmup>> image_decoder_warmup_;
