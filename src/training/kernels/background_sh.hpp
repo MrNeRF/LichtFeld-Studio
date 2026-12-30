@@ -1165,6 +1165,11 @@ namespace lfs::training::kernels {
     void launch_complete_sphere(const SkyResidualGrid& grid, const float* coefficients, int degree,
                                 const float* confidence, float* scratch, float* output, const float* reference, cudaStream_t stream);
 
+    // Blends the smooth harmonic completion with the live residual by observation confidence,
+    // collapsing zenith and nadir rows across azimuth for pole invariance.
+    void launch_compose_sky_residual(const float* raw_state, const float* completed, const float* confidence,
+                                     int width, int height, float* out_render, cudaStream_t stream = nullptr);
+
     inline constexpr int kSupportPatch = 16;
 
     inline constexpr int kSfmThumbChannels = 4;

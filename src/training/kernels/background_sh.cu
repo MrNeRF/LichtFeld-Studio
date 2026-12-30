@@ -388,7 +388,11 @@ namespace lfs::training::kernels {
                     for (int c = 0; c < 3; ++c)
                         acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
                 }
-                if (learn_res && tap.gate > 0.0f && photo_w > (residual.el_min <= -kHalfPiF ? 0.97f : 0.35f)) {
+                const bool has_explicit_sky_mask = (mask.sky_fg_bwd_mask != nullptr);
+                const float min_photo_w =
+                    (residual.el_min <= -kHalfPiF && !has_explicit_sky_mask) ? 0.97f : 0.35f;
+                if (learn_res && tap.gate > 0.0f && photo_w > min_photo_w &&
+                    (!has_explicit_sky_mask || open_share >= 0.95f)) {
                     const float h00 = photo_w * tap.gate * tap.w00;
                     const float h10 = photo_w * tap.gate * tap.w10;
                     const float h01 = photo_w * tap.gate * tap.w01;
@@ -552,18 +556,19 @@ namespace lfs::training::kernels {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= n_tex)
                 return;
-            if (hits[idx] < adam.min_hits)
-                return;
 
             const int x = static_cast<int>(idx % static_cast<size_t>(W));
             const int y = static_cast<int>(idx / static_cast<size_t>(W));
+            const float el_span = fmaxf(kHalfPiF - adam.el_min, 1e-4f);
+            const float el = adam.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(H - 1), 1.0f)) * el_span;
+            const float cos_el = fmaxf(cosf(el), 0.05f);
+            if (hits[idx] < adam.min_hits * cos_el)
+                return;
+
             const int xl = (x + W - 1) % W;
             const int xr = (x + 1) % W;
             const int yd = max(0, y - 1);
             const int yu = min(H - 1, y + 1);
-
-            const float el_span = fmaxf(kHalfPiF - adam.el_min, 1e-4f);
-            const float el = adam.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(H - 1), 1.0f)) * el_span;
             const float inv_cos = 1.0f / fmaxf(cosf(el), 0.12f);
 
             const size_t il = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xl)) * 3u;
@@ -582,8 +587,9 @@ namespace lfs::training::kernels {
             }
 
             // Constrain the sum, including chromatic drift orthogonal to a common RGB offset.
-            // A weakly observed cell should not learn an inverse exposure or white balance.
-            const float trust = smoothstep_f(1.f, 8.f, adam.confidence ? adam.confidence[idx] : hits[idx]);
+            // Scale spherical regularizers by solid angle dOmega ~ cos(el) to match data gradients
+            // across latitudes so high-elevation clouds are not over-damped relative to the horizon.
+            const float trust = smoothstep_f(0.5f, 3.f, adam.confidence ? adam.confidence[idx] : (hits[idx] / cos_el));
             const float weak = 1.f - trust;
             if (adam.coefficients && adam.reference) {
                 const auto base = sky_base(adam.grid, adam.coefficients, adam.degree, x, y);
@@ -593,8 +599,8 @@ namespace lfs::training::kernels {
                 const float mean = (delta[0] + delta[1] + delta[2]) / 3.f;
                 for (int c = 0; c < 3; ++c) {
                     const float range = rgb[c] - fminf(1.f, fmaxf(0.08f, rgb[c]));
-                    grad[idx * 3u + c] += 2.e-5f * range +
-                                          (0.5e-6f + weak * 2.e-6f) * (delta[c] + (delta[c] - mean));
+                    grad[idx * 3u + c] += cos_el * (2.e-5f * range +
+                                                    (0.5e-6f + weak * 2.e-6f) * (delta[c] + (delta[c] - mean)));
                 }
             }
             const float eps2 = adam.tv_eps * adam.tv_eps;
@@ -618,7 +624,8 @@ namespace lfs::training::kernels {
             for (int c = 0; c < 3; ++c) {
                 const size_t p = idx * 3u + static_cast<size_t>(c);
                 const float g_tv =
-                    adam.lambda_tv * (1.f + 0.5f * weak) * (wl * (rc[c] - rl[c]) + wr * (rc[c] - rr[c]) + wd * (rc[c] - rd[c]) + wu * (rc[c] - ru[c]));
+                    adam.lambda_tv * cos_el * (1.f + 0.5f * weak) *
+                    (wl * (rc[c] - rl[c]) + wr * (rc[c] - rr[c]) + wd * (rc[c] - rd[c]) + wu * (rc[c] - ru[c]));
                 grad[p] += g_tv;
             }
         }
@@ -635,21 +642,27 @@ namespace lfs::training::kernels {
             if (idx >= n_tex)
                 return;
 
+            const int y = static_cast<int>(idx / static_cast<size_t>(W));
+            const float el_span = fmaxf(kHalfPiF - adam.el_min, 1e-4f);
+            const float el = adam.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(H - 1), 1.0f)) * el_span;
+            const float cos_el = fmaxf(cosf(el), 0.05f);
+            const float eff_min_hits = adam.min_hits * cos_el;
+
             const size_t stride_state = n_tex * 3u;
             const float hit = hits[idx];
             hits[idx] = 0.0f;
             if (adam.confidence) {
-                // Cap each view's influence independently of its focal length.
-                // Finite memory allows old, contaminated observations to expire.
-                const float weight = hit >= adam.min_hits ? fminf(1.f, hit / 4.f) : 0.f;
+                // Cap each view's influence independently of focal length and equirectangular
+                // latitude shrinkage cos(el). Finite memory lets old observations expire.
+                const float weight = hit >= eff_min_hits ? fminf(1.f, hit / cos_el) : 0.f;
                 // Limit memory to one pass so a frequently revisited
                 // photograph cannot indefinitely certify its own residual.
                 const float decay = 1.f - 1.f / fminf(2000.f, fmaxf(1.f, adam.view_count));
                 adam.confidence[idx] = adam.confidence[idx] * decay + weight;
             }
 
-            const float trust = smoothstep_f(1.f, 8.f, adam.confidence ? adam.confidence[idx] : hit);
-            if (hit < adam.min_hits) {
+            const float trust = smoothstep_f(0.5f, 3.f, adam.confidence ? adam.confidence[idx] : (hit / cos_el));
+            if (hit < eff_min_hits) {
                 for (int c = 0; c < 3; ++c) {
                     const size_t p = idx * 3u + static_cast<size_t>(c);
                     state[p] *= adam.unhit_decay + (1.f - adam.unhit_decay) * trust;
@@ -664,11 +677,12 @@ namespace lfs::training::kernels {
             for (int c = 0; c < 3; ++c) {
                 const size_t p = idx * 3u + static_cast<size_t>(c);
                 const float rc = state[p];
-                // Penalize disagreement with the screened field. Without
-                // this term the optimizer can learn an inverse filter that
-                // amplifies a single photograph's exposure at its boundary.
+                // Regularize weakly observed cells (trust < 1) toward the smooth harmonic
+                // completion so single-photograph boundaries cannot ring, while letting
+                // multi-view confirmed sky (trust -> 1) preserve sharp cloud detail.
                 const float disagreement = adam.consensus ? rc - adam.consensus[p] : 0.f;
-                const float g = grad[p] + adam.lambda_l2 * (2.f - trust) * rc + adam.repeat * hit * disagreement / n_tex;
+                const float g = grad[p] + adam.lambda_l2 * cos_el * (2.f - trust) * rc +
+                                adam.repeat * (1.f - trust) * fminf(hit, 4.0f * cos_el) * disagreement / n_tex;
                 grad[p] = 0.0f;
                 if (!isfinite(g))
                     continue;
@@ -3064,7 +3078,7 @@ namespace lfs::training::kernels {
             const auto* r = grid.res_rgb + 3 * i;
             // Require repeated open observations. The solid angle of a cell
             // shrinks towards the poles, which must not dominate coarser levels.
-            const float mass = sinf(kPiF * (y + 0.5f) / grid.height) * smoothstep_f(1.f, 8.f, confidence[i]);
+            const float mass = sinf(kPiF * (y + 0.5f) / grid.height) * smoothstep_f(0.5f, 3.f, confidence[i]);
             observations[i] = make_float4(base.x + r[0], base.y + r[1], base.z + r[2], mass);
         }
 
@@ -3177,7 +3191,83 @@ namespace lfs::training::kernels {
             result[3 * i + 1] = field[i].y - base.y;
             result[3 * i + 2] = field[i].z - base.z;
         }
+
+        __global__ void __launch_bounds__(kThreads) compose_sky_residual_kernel(
+            const float* __restrict__ raw_state,
+            const float* __restrict__ completed,
+            const float* __restrict__ confidence,
+            const int count,
+            float* __restrict__ out_render) {
+            const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (i >= count)
+                return;
+            const float trust = smoothstep_f(0.5f, 3.f, confidence[i]);
+            const size_t base = static_cast<size_t>(i) * 3u;
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float comp = completed[base + c];
+                out_render[base + c] = comp + trust * (raw_state[base + c] - comp);
+            }
+        }
+
+        // Keep zenith and nadir rows azimuth-invariant after blending in live observations.
+        __global__ void collapse_residual_poles_kernel(
+            float* __restrict__ render_rgb,
+            const float* __restrict__ confidence,
+            const int w,
+            const int h) {
+            __shared__ float4 sums[256];
+            const int t = static_cast<int>(threadIdx.x);
+            const int row = static_cast<int>(blockIdx.x) * (h - 1) * w;
+            float4 s{};
+            for (int x = t; x < w; x += static_cast<int>(blockDim.x)) {
+                const int idx = row + x;
+                const float wt = 0.05f + smoothstep_f(0.5f, 3.f, confidence[idx]);
+                const size_t p = static_cast<size_t>(idx) * 3u;
+                s.x += render_rgb[p + 0] * wt;
+                s.y += render_rgb[p + 1] * wt;
+                s.z += render_rgb[p + 2] * wt;
+                s.w += wt;
+            }
+            sums[t] = s;
+            __syncthreads();
+            for (int step = static_cast<int>(blockDim.x) / 2; step > 0; step /= 2) {
+                if (t < step) {
+                    sums[t].x += sums[t + step].x;
+                    sums[t].y += sums[t + step].y;
+                    sums[t].z += sums[t + step].z;
+                    sums[t].w += sums[t + step].w;
+                }
+                __syncthreads();
+            }
+            const float inv = 1.f / fmaxf(sums[0].w, 1.e-12f);
+            const float r0 = sums[0].x * inv;
+            const float g0 = sums[0].y * inv;
+            const float b0 = sums[0].z * inv;
+            for (int x = t; x < w; x += static_cast<int>(blockDim.x)) {
+                const size_t p = static_cast<size_t>(row + x) * 3u;
+                render_rgb[p + 0] = r0;
+                render_rgb[p + 1] = g0;
+                render_rgb[p + 2] = b0;
+            }
+        }
     } // namespace
+
+    void launch_compose_sky_residual(const float* raw_state, const float* completed, const float* confidence,
+                                     const int width, const int height, float* out_render, cudaStream_t stream) {
+        LFS_ASSERT_MSG(raw_state && completed && confidence && out_render,
+                       "compose_sky_residual buffers must not be null");
+        if (width <= 0 || height <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const int count = width * height;
+        compose_sky_residual_kernel<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+            raw_state, completed, confidence, count, out_render);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.compose_sky_residual");
+        const int pole_blocks = height > 1 ? 2 : 1;
+        collapse_residual_poles_kernel<<<pole_blocks, 256, 0, stream>>>(out_render, confidence, width, height);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.compose_sky_residual.poles");
+    }
 
     void launch_complete_sphere(const SkyResidualGrid& grid, const float* coefficients, int degree,
                                 const float* confidence, float* scratch, float* output, const float* reference, cudaStream_t stream) {

@@ -3975,3 +3975,161 @@ TEST(BackgroundShTest, ComputeFisheyeSkyboxSkipCircleAccountsForMarginAndCalibra
                      {0.5f, 0.5f, 0.70f}, 512, 512, false, 0.0f, 0.0f)
                      .has_value());
 }
+
+TEST(BackgroundShTest, CompleteSpherePreservesHighElevationCloudContrastAndSmoothNadir) {
+    // Regression test for #4816: calibrated OPENCV_FISHEYE taking the unified SfM 1024x512
+    // complete-sphere path must preserve high-elevation cloud contrast (no screened-diffusion
+    // blur / consensus crush / missing cos(el) scaling), learn through explicit sky_fg_bwd_mask
+    // when alpha < 0.65, match baked snapshots, and keep unobserved nadir smoothly neutral.
+    constexpr int W = 512;
+    constexpr int H = 384;
+    // Camera looking straight up toward zenith (-Y in world coordinates: camera +Z = (0, -1, 0)).
+    const std::array<float, 9> r_up = {
+        1.0f,
+        0.0f,
+        0.0f,
+        0.0f,
+        0.0f,
+        1.0f,
+        0.0f,
+        -1.0f,
+        0.0f,
+    };
+    const auto make_fisheye = [&](int uid) {
+        return std::make_shared<Camera>(
+            Tensor::from_vector(std::vector<float>(r_up.begin(), r_up.end()), {3, 3}, Device::CPU),
+            Tensor::from_vector(std::vector<float>{0.0f, 0.0f, 0.0f}, {3}, Device::CPU),
+            180.0f, 180.0f, 0.5f * W, 0.5f * H,
+            Tensor::from_vector(std::vector<float>{-0.05f, 0.01f, 0.0f, 0.0f}, {4}, Device::CPU),
+            Tensor{}, CameraModelType::FISHEYE, "fisheye_sky_" + std::to_string(uid),
+            std::filesystem::path{}, std::filesystem::path{}, W, H, uid);
+    };
+    const auto cam = make_fisheye(0);
+    const std::vector<std::shared_ptr<Camera>> cams{
+        cam, make_fisheye(1), make_fisheye(2), make_fisheye(3)};
+
+    BackgroundSH sky(3);
+    sky.set_gut_lens_domain(false);
+    sky.initialize_neutral_learnable({0.5f, 0.65f, 0.85f});
+    // Lower-hemisphere SfM support -> has_sfm_support() == true, enclosed == false.
+    const auto pts = make_spherical_sfm_support(sky.up_axis(), /*zenith=*/false, /*frac=*/0.0);
+    sky.set_sfm_support(cams, Tensor::from_vector(pts, {pts.size() / 3, 3}, Device::CUDA), /*refinement_horizon=*/20);
+    ASSERT_TRUE(sky.has_sfm_support());
+    ASSERT_FALSE(sky.is_sfm_enclosed());
+
+    sky.enable_residual_map(/*use_prior_gate=*/false, /*width=*/1024, /*height=*/512,
+                            /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    ASSERT_TRUE(sky.has_residual_map());
+
+    // Build ground-truth cloudy upper sky directly in camera pixel space via calibrated fisheye rays.
+    const auto cam_view = lfs::training::background_ray_camera(*cam, /*gut_lens_domain=*/false);
+    std::vector<float> gt_chw(static_cast<size_t>(3 * H * W), 0.0f);
+    std::vector<uint8_t> valid_high(static_cast<size_t>(H * W), 0u);
+    std::vector<uint8_t> fg_bwd_open(static_cast<size_t>(H * W), 255u);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            float local[3];
+            if (!lfs::training::kernels::calibrated_camera_ray(cam_view, x, y, local))
+                continue;
+            // world_dir = R^T * local (r_up is row-major w2c).
+            const float wx = r_up[0] * local[0] + r_up[3] * local[1] + r_up[6] * local[2];
+            const float wy = r_up[1] * local[0] + r_up[4] * local[1] + r_up[7] * local[2];
+            const float wz = r_up[2] * local[0] + r_up[5] * local[1] + r_up[8] * local[2];
+            const float inv_n = 1.0f / std::max(std::sqrt(wx * wx + wy * wy + wz * wz), 1e-12f);
+            const float dx = wx * inv_n, dy = wy * inv_n, dz = wz * inv_n;
+            const float sin_el = -dy; // up_axis = (0, -1, 0)
+            if (sin_el <= 0.10f)
+                continue;
+            // Multi-scale ~6 deg and ~3 deg clouds over Rayleigh blue sky.
+            const float c1 = std::sin(36.0f * dx + 0.4f) * std::cos(36.0f * dz - 0.7f);
+            const float c2 = std::cos(72.0f * dx - 1.1f) * std::sin(72.0f * dz + 0.3f);
+            const float cloud = std::clamp(0.45f + 0.35f * c1 + 0.20f * c2, 0.0f, 1.0f);
+            const float base_r = 0.34f + 0.12f * (1.0f - sin_el);
+            const float base_g = 0.54f + 0.12f * (1.0f - sin_el);
+            const float base_b = 0.84f + 0.05f * (1.0f - sin_el);
+            const float mix = 0.65f * cloud;
+            gt_chw[idx] = base_r * (1.0f - mix) + 0.94f * mix;
+            gt_chw[static_cast<size_t>(H * W) + idx] = base_g * (1.0f - mix) + 0.94f * mix;
+            gt_chw[static_cast<size_t>(2 * H * W) + idx] = base_b * (1.0f - mix) + 0.95f * mix;
+            fg_bwd_open[idx] = 0u;
+            if (sin_el >= 0.707f && sin_el <= 0.996f) // 45..85 deg elevation
+                valid_high[idx] = 1u;
+        }
+    }
+
+    const Tensor gt_gpu = Tensor::from_vector(gt_chw, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    auto fg_bwd_cpu = Tensor::empty({static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CPU, DataType::UInt8);
+    std::memcpy(fg_bwd_cpu.ptr<uint8_t>(), fg_bwd_open.data(), fg_bwd_open.size());
+    const Tensor fg_bwd_gpu = fg_bwd_cpu.cuda();
+    const Tensor alpha_translucent = Tensor::full({1, static_cast<size_t>(H), static_cast<size_t>(W)}, 0.25f, Device::CUDA);
+    const Tensor alpha_clear = Tensor::zeros({1, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    BackgroundSHMask bwd_mask;
+    bwd_mask.sky_fg_bwd_mask = fg_bwd_gpu;
+
+    // 1) Train past bootstrap (so refinement_weight() > 0 engages consensus) and across multiple
+    //    complete_sphere() refreshes, including translucent alpha = 0.25 on early steps.
+    //    End on a multiple of 16 steps so complete_sphere() has just synchronized nadir with SH3.
+    const float inv_3n = 1.0f / static_cast<float>(3 * H * W);
+    Tensor pred;
+    for (int iter = 0; iter < 192; ++iter) {
+        sky.render(*cam, pred);
+        const Tensor diff = pred - gt_gpu;
+        const Tensor grad = (diff / (diff.abs() + 0.01f)) * (0.8f * inv_3n);
+        sky.zero_grad();
+        sky.backward(*cam, grad, iter < 40 ? alpha_translucent : alpha_clear, &bwd_mask);
+        sky.step();
+    }
+    EXPECT_GT(sky.refinement_weight(), 0.8f);
+
+    // 2) Verify high-elevation cloud fidelity (PSNR & contrast kept) in render().
+    sky.render(*cam, pred);
+    const auto pred_cpu = pred.cpu().to_vector();
+    double sse = 0.0, sum_gt = 0.0, sum_gt2 = 0.0, sum_pr = 0.0, sum_pr2 = 0.0;
+    size_t count = 0;
+    for (size_t i = 0; i < static_cast<size_t>(H * W); ++i) {
+        if (!valid_high[i])
+            continue;
+        for (int c = 0; c < 3; ++c) {
+            const double g = gt_chw[static_cast<size_t>(c) * H * W + i];
+            const double p = pred_cpu[static_cast<size_t>(c) * H * W + i];
+            const double d = p - g;
+            sse += d * d;
+            sum_gt += g;
+            sum_gt2 += g * g;
+            sum_pr += p;
+            sum_pr2 += p * p;
+            ++count;
+        }
+    }
+    ASSERT_GT(count, 10000u);
+    const double mse = sse / static_cast<double>(count);
+    const double psnr = -10.0 * std::log10(std::max(mse, 1e-12));
+    const double var_gt = sum_gt2 / static_cast<double>(count) - std::pow(sum_gt / static_cast<double>(count), 2);
+    const double var_pr = sum_pr2 / static_cast<double>(count) - std::pow(sum_pr / static_cast<double>(count), 2);
+    const double contrast_kept = std::sqrt(std::max(var_pr, 0.0) / std::max(var_gt, 1e-12));
+    EXPECT_GT(psnr, 34.0) << "high-elevation clouds washed out (mse=" << mse << ")";
+    EXPECT_GT(contrast_kept, 0.90) << "high-elevation cloud contrast degraded";
+
+    // 3) Baked snapshot matches render() exactly, zenith is azimuth-invariant, and unobserved
+    //    nadir remains smoothly anchored neutral.
+    lfs::core::SkyboxSHSnapshot snap;
+    snap.degree = sky.degree();
+    const auto coeffs_vec = sky.coefficient_values();
+    ASSERT_EQ(coeffs_vec.size(), snap.coeffs.size());
+    std::copy(coeffs_vec.begin(), coeffs_vec.end(), snap.coeffs.begin());
+    sky.bake_residual_to_snapshot(snap);
+    ASSERT_TRUE(snap.has_residual());
+    const auto z0 = lfs::core::eval_skybox_sh_rgb(snap, 1e-4f, -1.0f, 0.0f);
+    const auto z1 = lfs::core::eval_skybox_sh_rgb(snap, -1e-4f, -1.0f, 0.0f);
+    const auto z2 = lfs::core::eval_skybox_sh_rgb(snap, 0.0f, -1.0f, 1e-4f);
+    for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(z0[c], z1[c], 2e-3f);
+        EXPECT_NEAR(z0[c], z2[c], 2e-3f);
+    }
+    const auto nadir = lfs::core::eval_skybox_sh_rgb(snap, 0.0f, 1.0f, 0.0f);
+    EXPECT_NEAR(nadir[0], nadir[1], 1e-3f);
+    EXPECT_NEAR(nadir[1], nadir[2], 1e-3f);
+    EXPECT_GT(nadir[0], 0.19f);
+    EXPECT_LT(nadir[0], 0.56f);
+}
