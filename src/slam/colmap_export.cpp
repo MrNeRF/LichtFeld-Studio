@@ -2503,6 +2503,7 @@ namespace lfs::slam {
                 if (matched_kf && !kf_used[*matched_kf]) {
                     kf_used[*matched_kf] = 1;
                     CameraSample s = *kfs[*matched_kf];
+                    s.starts_segment = s.starts_segment || t.starts_segment;
                     if (s.sharpness < 0.0f && t.sharpness >= 0.0f)
                         s.sharpness = t.sharpness;
                     pool.push_back(std::move(s));

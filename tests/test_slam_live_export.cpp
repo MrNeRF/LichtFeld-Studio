@@ -3438,6 +3438,22 @@ TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTar
         lfs::core::free_image(data);
     }
     EXPECT_GE(checked, 30u);
+
+    // The tracker can mark a restart on the trajectory while publishing
+    // the refined pose for that exposure separately as a keyframe.
+    snap.trajectory[15].starts_segment = true;
+    snap.trajectory[30].starts_segment = true;
+    snap.trajectory[30].source_pts = INT64_MIN; // Match this image by timestamp.
+    snap.cameras[3].starts_segment = true;
+    const auto candidates = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(candidates.size(), kTracked);
+    for (size_t i : {15u, 30u, 45u}) {
+        EXPECT_EQ(candidates[i].id, snap.cameras[i / 15].id);
+        EXPECT_TRUE(candidates[i].starts_segment);
+        EXPECT_FALSE(candidates[i - 1].starts_segment);
+    }
+    EXPECT_FALSE(snap.cameras[1].starts_segment);
+    EXPECT_FALSE(snap.trajectory[45].starts_segment);
 }
 
 TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
