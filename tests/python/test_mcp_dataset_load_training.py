@@ -181,6 +181,55 @@ def test_dataset_load_preserves_active_training(tmp_path, paused, endpoint):
     assert not state()["is_running"]
 
 
+def test_sparse_visibility_respects_training_lifetime(tmp_path, endpoint):
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def splats():
+        return [n["name"] for n in tool("scene_list_nodes")["nodes"] if n["type"] == "splat"]
+
+    def simplify(method):
+        job = tool("scene_simplify_splats", source_name="Model", method=method, ratio=0.1)
+        response = _call(endpoint, "tools/call", {
+            "name": "runtime_job_wait",
+            "arguments": {"job_id": job["job_id"], "until": "inactive", "timeout_ms": 10000},
+        })
+        return response["structuredContent"]
+
+    dataset = _dataset(tmp_path / "source", 60, camera_count=4)
+    assert tool("scene_load_dataset", path=dataset, min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 10000, "max_cap": 2000})
+    tool("training_start")
+    try:
+        _wait(lambda: tool("training_get_state")["iteration"] > 10)
+        for paused in (False, True):
+            if paused:
+                tool("runtime_job_control", job_id="training.main", action="pause")
+                _wait(lambda: tool("training_get_state")["is_paused"])
+            before = tool("training_get_state")
+            original = splats()
+            result = simplify("sparse")
+            assert result["status"] == "failed", result
+            assert "SPARSE" in result["error"]["message"], result
+            assert splats() == original
+            merged = simplify("sparse-merge")
+            assert merged["status"] == "finished", merged
+            copies = splats()
+            assert len(copies) == len(original) + 1 and set(original) <= set(copies)
+            after = tool("training_get_state")
+            assert after["is_paused"] == paused
+            if paused:
+                assert after["iteration"] == before["iteration"]
+            else:
+                _wait(lambda: tool("training_get_state")["iteration"] > before["iteration"])
+        tool("runtime_job_control", job_id="training.main", action="resume")
+        _wait(lambda: tool("training_get_state")["iteration"] > before["iteration"])
+    finally:
+        _stop_training(tool)
+
+
 @pytest.mark.parametrize("state", ["stopped", "running", "paused", "stopping"])
 def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
     dataset = Path(_dataset(tmp_path / "source", 60, camera_count=4))
