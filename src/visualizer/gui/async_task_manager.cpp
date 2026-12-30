@@ -4948,11 +4948,7 @@ namespace lfs::vis::gui {
                         throw core::collisionError("collision.source_unavailable", "Collision source is no longer available");
                     auto& manager = *scene_manager;
                     auto& scene = manager.getScene();
-                    std::optional<std::shared_lock<std::shared_mutex>> lock;
-                    if (auto* mutex = scene.liveModelMutex(); mutex && core::Scene::live_model_lock_depth() == 0)
-                        lock.emplace(*mutex);
-                    scene.noteLiveModelLockAcquired();
-                    const ScopeExit release_depth([&scene] { scene.noteLiveModelLockReleased(); });
+                    const core::Scene::LiveModelSharedLock lock(scene.liveModelMutex());
                     if (scene.collisionSourceIdentity(collision_source_->id) != collision_source_)
                         throw core::collisionError("collision.source_unavailable", "Collision source changed during generation; generate it again");
                     const op::SceneGraphCaptureOptions options{.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true};

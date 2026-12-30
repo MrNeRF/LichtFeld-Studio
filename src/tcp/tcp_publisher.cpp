@@ -192,8 +192,10 @@ namespace lfs::tcp {
 
     void PublisherServer::stop() {
         auto state = queue_state_;
-        if (state)
+        if (state) {
+            std::lock_guard lock(state->mutex);
             state->accepting.store(false, std::memory_order_release);
+        }
 
         for (auto& unsubscribe : subscriptions_) {
             unsubscribe();
@@ -204,8 +206,13 @@ namespace lfs::tcp {
             log_handler_token_ = std::nullopt; // prevent double-removal on a second stop()/dtor call
         }
 
-        if (state)
+        if (state) {
+            {
+                std::lock_guard lock(state->mutex);
+                state->accepting.store(false, std::memory_order_release);
+            }
             state->cv.notify_all();
+        }
         join();
 
         if (state) {

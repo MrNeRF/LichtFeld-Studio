@@ -18,6 +18,41 @@
 namespace lfs::python {
 
     namespace {
+        std::shared_ptr<nb::object> make_safe_py_object(nb::object obj) {
+            return std::shared_ptr<nb::object>(
+                new nb::object(std::move(obj)),
+                [](nb::object* ptr) {
+                    if (!ptr)
+                        return;
+                    if (Py_IsInitialized()) {
+                        nb::gil_scoped_acquire gil;
+                        delete ptr;
+                    } else {
+                        // Avoid decrementing Python refcounts after interpreter finalization.
+                        (void)ptr->release();
+                        delete ptr;
+                    }
+                });
+        }
+
+        std::mutex g_py_undo_observers_mutex;
+        std::vector<uint64_t> g_py_undo_observer_ids;
+
+        void cleanup_py_undo_observers_and_history() {
+            std::vector<uint64_t> ids;
+            {
+                std::lock_guard lock(g_py_undo_observers_mutex);
+                ids.swap(g_py_undo_observer_ids);
+            }
+            nb::gil_scoped_release release;
+            for (const uint64_t id : ids) {
+                vis::op::undoHistory().unsubscribe(id);
+            }
+            vis::op::undoHistory().clear();
+        }
+    } // namespace
+
+    namespace {
         vis::op::HistoryResult play_history(const bool undo_direction, const size_t count = 1) {
             const auto play = [undo_direction, count]() -> lfs::Result<vis::op::HistoryResult> {
                 auto& history = vis::op::undoHistory();
@@ -74,24 +109,23 @@ namespace lfs::python {
           id_(std::move(id)),
           source_(std::move(source)),
           scope_(std::move(scope)),
-          undo_fn_(std::move(undo_fn)),
-          redo_fn_(std::move(redo_fn)),
+          undo_fn_(make_safe_py_object(std::move(undo_fn))),
+          redo_fn_(make_safe_py_object(std::move(redo_fn))),
           estimated_bytes_(estimated_bytes),
           dirty_flags_(dirty_flags == 0 ? vis::DirtyFlag::ALL : dirty_flags),
           updated_at_(std::chrono::steady_clock::now()),
           merge_window_(merge_window) {}
 
     PyUndoEntry::~PyUndoEntry() {
-        nb::gil_scoped_acquire gil;
-        undo_fn_ = nb::object();
-        redo_fn_ = nb::object();
+        undo_fn_.reset();
+        redo_fn_.reset();
     }
 
     void PyUndoEntry::undo() {
         nb::gil_scoped_acquire gil;
         try {
-            if (undo_fn_.is_valid() && !undo_fn_.is_none()) {
-                undo_fn_();
+            if (undo_fn_ && undo_fn_->is_valid() && !undo_fn_->is_none()) {
+                (*undo_fn_)();
             }
         } catch (const std::exception& e) {
             LOG_ERROR("PyUndoEntry undo: {}", e.what());
@@ -102,8 +136,8 @@ namespace lfs::python {
     void PyUndoEntry::redo() {
         nb::gil_scoped_acquire gil;
         try {
-            if (redo_fn_.is_valid() && !redo_fn_.is_none()) {
-                redo_fn_();
+            if (redo_fn_ && redo_fn_->is_valid() && !redo_fn_->is_none()) {
+                (*redo_fn_)();
             }
         } catch (const std::exception& e) {
             LOG_ERROR("PyUndoEntry redo: {}", e.what());
@@ -146,9 +180,11 @@ namespace lfs::python {
             return false;
         }
 
-        nb::gil_scoped_acquire gil;
+        // Swap shared_ptr handles without acquiring the GIL or dropping Python refcounts
+        // while UndoHistory::mutex_ is held; the caller retires `incoming` (now holding the
+        // replaced redo callback) after releasing all history locks.
         name_ = other->name_;
-        redo_fn_ = other->redo_fn_;
+        std::swap(redo_fn_, other->redo_fn_);
         estimated_bytes_ = std::max(estimated_bytes_, other->estimated_bytes_);
         dirty_flags_ |= other->dirty_flags_;
         updated_at_ = other->updated_at_;
@@ -172,42 +208,61 @@ namespace lfs::python {
     }
 
     void PyTransaction::enter() {
-        vis::op::undoHistory().beginTransaction(name_);
+        {
+            nb::gil_scoped_release release;
+            vis::op::undoHistory().beginTransaction(name_);
+        }
         active_ = true;
     }
 
     void PyTransaction::exit(const bool commit) {
         if (!active_)
             return;
-        active_ = false;
 
         if (!commit) {
-            vis::op::undoHistory().rollbackTransaction();
+            vis::op::HistoryResult res;
+            {
+                nb::gil_scoped_release release;
+                res = vis::op::undoHistory().rollbackTransaction();
+            }
+            if (!res.success && res.error == "History playback already in progress") {
+                throw std::runtime_error(res.error);
+            }
+            active_ = false;
+            if (!res.success && !res.error.empty()) {
+                throw std::runtime_error(res.error);
+            }
             return;
         }
 
+        active_ = false;
+        nb::gil_scoped_release release;
         vis::op::undoHistory().commitTransaction();
     }
 
     void PyTransaction::add(nb::object undo_fn, nb::object redo_fn) {
-        nb::gil_scoped_acquire gil;
-        validate_undo_callback(undo_fn, "undo");
-        validate_undo_callback(redo_fn, "redo");
-        try {
-            if (redo_fn.is_valid() && !redo_fn.is_none())
-                redo_fn();
-        } catch (const std::exception& e) {
-            LOG_ERROR("Transaction add: {}", e.what());
-            throw;
-        }
+        std::unique_ptr<PyUndoEntry> entry;
+        {
+            nb::gil_scoped_acquire gil;
+            validate_undo_callback(undo_fn, "undo");
+            validate_undo_callback(redo_fn, "redo");
+            try {
+                if (redo_fn.is_valid() && !redo_fn.is_none())
+                    redo_fn();
+            } catch (const std::exception& e) {
+                LOG_ERROR("Transaction add: {}", e.what());
+                throw;
+            }
 
-        auto entry = std::make_unique<PyUndoEntry>(
-            name_,
-            std::move(undo_fn),
-            std::move(redo_fn),
-            "python.transaction",
-            "python",
-            "grouped");
+            entry = std::make_unique<PyUndoEntry>(
+                name_,
+                std::move(undo_fn),
+                std::move(redo_fn),
+                "python.transaction",
+                "python",
+                "grouped");
+        }
+        nb::gil_scoped_release release;
         vis::op::undoHistory().push(std::move(entry));
     }
 
@@ -270,6 +325,7 @@ namespace lfs::python {
                     estimated_bytes,
                     normalize_dirty_flags(dirty_flags),
                     std::chrono::milliseconds(merge_window_ms));
+                nb::gil_scoped_release release;
                 vis::op::undoHistory().push(std::move(entry));
             },
             nb::arg("name"),
@@ -307,8 +363,14 @@ namespace lfs::python {
         undo.def(
             "can_redo", []() { return vis::op::undoHistory().canRedo(); }, "Check if redo is available");
         undo.def(
-            "clear", []() { vis::op::undoHistory().clear(); }, "Clear undo history");
-        nb::module_::import_("atexit").attr("register")(undo.attr("clear"));
+            "clear",
+            []() {
+                nb::gil_scoped_release release;
+                vis::op::undoHistory().clear();
+            },
+            "Clear undo history");
+        nb::module_::import_("atexit").attr("register")(
+            nb::cpp_function(&cleanup_py_undo_observers_and_history));
 
         undo.def(
             "get_undo_name",
@@ -358,7 +420,10 @@ namespace lfs::python {
             "Get the configured total retained history byte budget");
         undo.def(
             "set_max_bytes",
-            [](size_t max_bytes) { vis::op::undoHistory().setMaxBytes(max_bytes); },
+            [](size_t max_bytes) {
+                nb::gil_scoped_release release;
+                vis::op::undoHistory().setMaxBytes(max_bytes);
+            },
             nb::arg("max_bytes"),
             "Set the retained history byte budget");
 
@@ -400,28 +465,43 @@ namespace lfs::python {
         undo.def(
             "subscribe",
             [](nb::callable callback) {
-                nb::object cb = nb::borrow<nb::object>(callback);
-                return vis::op::undoHistory().subscribe([cb]() {
-                    nb::gil_scoped_acquire gil;
-                    try {
-                        cb();
-                    } catch (const std::exception& e) {
-                        LOG_ERROR("lf.undo.subscribe callback failed: {}", e.what());
-                    } catch (...) {
-                        LOG_ERROR("lf.undo.subscribe callback failed: unknown exception");
-                    }
-                });
+                auto cb_holder = make_safe_py_object(nb::borrow<nb::object>(callback));
+                uint64_t id = 0;
+                {
+                    nb::gil_scoped_release release;
+                    id = vis::op::undoHistory().subscribe([cb_holder = std::move(cb_holder)]() {
+                        nb::gil_scoped_acquire gil;
+                        try {
+                            (*cb_holder)();
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("lf.undo.subscribe callback failed: {}", e.what());
+                        } catch (...) {
+                            LOG_ERROR("lf.undo.subscribe callback failed: unknown exception");
+                        }
+                    });
+                }
+                {
+                    std::lock_guard lock(g_py_undo_observers_mutex);
+                    g_py_undo_observer_ids.push_back(id);
+                }
+                return id;
             },
             nb::arg("callback"),
             "Subscribe to shared history changes and return a subscription id");
         undo.def(
             "unsubscribe",
-            [](uint64_t subscription_id) { vis::op::undoHistory().unsubscribe(subscription_id); },
+            [](uint64_t subscription_id) {
+                nb::gil_scoped_release release;
+                vis::op::undoHistory().unsubscribe(subscription_id);
+            },
             nb::arg("subscription_id"),
             "Unsubscribe a shared history observer");
         undo.def(
             "shrink_to_fit",
-            [](size_t target_gpu_bytes) { vis::op::undoHistory().shrinkToFit(target_gpu_bytes); },
+            [](size_t target_gpu_bytes) {
+                nb::gil_scoped_release release;
+                vis::op::undoHistory().shrinkToFit(target_gpu_bytes);
+            },
             nb::arg("target_gpu_bytes"),
             "Offload history to CPU and evict cold entries until GPU usage fits the requested budget");
 

@@ -363,8 +363,6 @@ namespace lfs::python {
     }
 
     void PyPanelRegistry::register_panel(nb::object panel_class) {
-        std::lock_guard lock(mutex_);
-
         if (!panel_class.is_valid())
             throw_type_error("register_panel: invalid panel class");
 
@@ -535,8 +533,17 @@ namespace lfs::python {
                 auto adapter = info.panel;
                 if (!gui::PanelRegistry::instance().register_panel(std::move(info)))
                     return false;
-                // Release the old adapter and its named Rml context before the next draw.
-                panels_[id] = {std::move(adapter), module_prefix};
+                // Release the old adapter and its named Rml context outside mutex_
+                // while still holding the GIL.
+                std::shared_ptr<gui::IPanel> previous_adapter;
+                {
+                    std::lock_guard lock(mutex_);
+                    if (auto it = panels_.find(id); it != panels_.end()) {
+                        previous_adapter = std::move(it->second.adapter);
+                    }
+                    panels_[id] = {std::move(adapter), module_prefix};
+                }
+                previous_adapter.reset();
                 return true;
             },
             false);
@@ -547,8 +554,6 @@ namespace lfs::python {
     }
 
     void PyPanelRegistry::unregister_panel(nb::object panel_class) {
-        std::lock_guard lock(mutex_);
-
         std::string panel_id;
         if (nb::hasattr(panel_class, "id")) {
             panel_id = parse_string_value(panel_class.attr("id"), "id");
@@ -560,41 +565,59 @@ namespace lfs::python {
         invoke_on_viewer([this, panel_id]() {
             const nb::gil_scoped_acquire acquire;
             gui::PanelRegistry::instance().unregister_panel(panel_id);
-            panels_.erase(panel_id);
+            std::shared_ptr<gui::IPanel> removed_adapter;
+            {
+                std::lock_guard lock(mutex_);
+                if (auto it = panels_.find(panel_id); it != panels_.end()) {
+                    removed_adapter = std::move(it->second.adapter);
+                    panels_.erase(it);
+                }
+            }
+            removed_adapter.reset();
         });
     }
 
     void PyPanelRegistry::unregister_all() {
-        std::lock_guard lock(mutex_);
         invoke_on_viewer([this]() {
             const nb::gil_scoped_acquire acquire;
             gui::PanelRegistry::instance().unregister_all_non_native();
-            panels_.clear();
+            std::unordered_map<std::string, RegisteredPanel> removed;
+            {
+                std::lock_guard lock(mutex_);
+                removed.swap(panels_);
+            }
+            removed.clear();
         });
     }
 
     void PyPanelRegistry::unregister_for_module(const std::string& prefix) {
-        std::lock_guard lock(mutex_);
-
         if (prefix.empty() || prefix == "lfs_plugins") {
             LOG_WARN("Refusing to unregister panels for broad module prefix '{}'", prefix);
             return;
         }
 
-        std::vector<std::string> to_remove;
-        for (const auto& [panel_id, entry] : panels_) {
-            if (entry.module_prefix == prefix || entry.module_prefix.starts_with(prefix + ".")) {
-                to_remove.push_back(panel_id);
-            }
-        }
-
-        invoke_on_viewer([this, to_remove = std::move(to_remove), prefix]() {
+        invoke_on_viewer([this, prefix]() {
             const nb::gil_scoped_acquire acquire;
+            std::vector<std::string> to_remove;
+            std::vector<std::shared_ptr<gui::IPanel>> removed_adapters;
+            {
+                std::lock_guard lock(mutex_);
+                for (auto it = panels_.begin(); it != panels_.end();) {
+                    if (it->second.module_prefix == prefix ||
+                        it->second.module_prefix.starts_with(prefix + ".")) {
+                        to_remove.push_back(it->first);
+                        removed_adapters.push_back(std::move(it->second.adapter));
+                        it = panels_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             for (const auto& panel_id : to_remove) {
                 gui::PanelRegistry::instance().unregister_panel(panel_id);
-                panels_.erase(panel_id);
                 LOG_INFO("Unregistered panel '{}' for module '{}'", panel_id, prefix);
             }
+            removed_adapters.clear();
         });
     }
 

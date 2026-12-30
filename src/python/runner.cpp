@@ -115,9 +115,13 @@ namespace lfs::python {
             return nullptr;
         }
         if (text && *text) {
-            std::lock_guard lock(g_output_mutex);
-            if (g_output_callback) {
-                g_output_callback(text, is_stderr != 0);
+            std::function<void(const std::string&, bool)> callback;
+            {
+                std::lock_guard lock(g_output_mutex);
+                callback = g_output_callback;
+            }
+            if (callback) {
+                callback(text, is_stderr != 0);
             } else {
                 if (is_stderr) {
                     LOG_WARN("[Python] {}", text);
@@ -179,9 +183,13 @@ sys.stderr = OutputCapture(True)
     }
 
     void write_output(const std::string& text, bool is_error) {
-        std::lock_guard lock(g_output_mutex);
-        if (g_output_callback) {
-            g_output_callback(text, is_error);
+        std::function<void(const std::string&, bool)> callback;
+        {
+            std::lock_guard lock(g_output_mutex);
+            callback = g_output_callback;
+        }
+        if (callback) {
+            callback(text, is_error);
         }
     }
 
@@ -1592,10 +1600,18 @@ _add_dll_dirs()
     }
 
     void install_output_redirect() {
-        call_once_redirect([] {
-            const GilAcquire gil;
-            redirect_output();
-        });
+        static std::atomic<bool> installed{false};
+        if (installed.load(std::memory_order_acquire)) {
+            return;
+        }
+        // Acquire the GIL before checking/installing so concurrent callers that already
+        // hold the GIL cannot invert lock order against std::call_once.
+        const GilAcquire gil;
+        if (installed.load(std::memory_order_acquire)) {
+            return;
+        }
+        redirect_output();
+        installed.store(true, std::memory_order_release);
     }
 
     static std::thread g_repl_thread;
@@ -1786,8 +1802,8 @@ _repl_out.close()
 
         const GilAcquire gil;
 
-        // Install output redirect (calls redirect_output() once)
-        call_once_redirect([] { redirect_output(); });
+        // Install output redirect once using the synchronized helper.
+        install_output_redirect();
 
         // Add Python module directory (where lichtfeld.so lives) to sys.path
         {

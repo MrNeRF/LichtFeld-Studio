@@ -334,15 +334,14 @@ namespace lfs::vis {
             return device_buffer;
         }
 
-        [[nodiscard]] std::optional<std::shared_lock<std::shared_mutex>> acquireLiveModelRenderLock(
+        [[nodiscard]] lfs::core::Scene::LiveModelSharedLock acquireLiveModelRenderLock(
             const SceneManager* const scene_manager) {
-            std::optional<std::shared_lock<std::shared_mutex>> lock;
             if (const auto* tm = scene_manager ? scene_manager->getTrainerManager() : nullptr) {
                 if (const auto* trainer = tm->getTrainer()) {
-                    lock.emplace(trainer->getRenderMutex());
+                    return lfs::core::Scene::LiveModelSharedLock(&trainer->getRenderMutex());
                 }
             }
-            return lock;
+            return lfs::core::Scene::LiveModelSharedLock(nullptr);
         }
 
         [[nodiscard]] float distanceSquaredToSegment(const glm::vec2 point,

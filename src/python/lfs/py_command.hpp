@@ -44,8 +44,8 @@ namespace lfs::python {
         std::string id_;
         std::string source_;
         std::string scope_;
-        nb::object undo_fn_;
-        nb::object redo_fn_;
+        std::shared_ptr<nb::object> undo_fn_;
+        mutable std::shared_ptr<nb::object> redo_fn_;
         size_t estimated_bytes_ = 0;
         vis::DirtyMask dirty_flags_ = vis::DirtyFlag::ALL;
         std::chrono::steady_clock::time_point updated_at_;

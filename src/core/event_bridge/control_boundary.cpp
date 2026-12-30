@@ -55,26 +55,33 @@ namespace lfs::training {
             return;
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = callbacks_.find(hook);
-        if (it == callbacks_.end()) {
-            return;
-        }
+        std::vector<Registration> retired_regs;
+        std::vector<PendingCallback> retired_pending;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = callbacks_.find(hook);
+            if (it == callbacks_.end()) {
+                return;
+            }
 
-        auto& vec = it->second;
-        vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                 [&](const Registration& r) { return r.id == handle; }),
-                  vec.end());
-        pending_callbacks_.erase(
-            std::remove_if(pending_callbacks_.begin(), pending_callbacks_.end(),
-                           [&](const PendingCallback& pending) {
-                               return pending.registration_id == handle;
-                           }),
-            pending_callbacks_.end());
+            auto& vec = it->second;
+            for (auto reg_it = vec.begin(); reg_it != vec.end();) {
+                if (reg_it->id == handle) {
+                    retired_regs.push_back(std::move(*reg_it));
+                    reg_it = vec.erase(reg_it);
+                } else {
+                    ++reg_it;
+                }
+            }
+            retired_pending = take_matching(pending_callbacks_, [handle](const PendingCallback& pending) {
+                return pending.registration_id == handle;
+            });
 
-        if (vec.empty()) {
-            callbacks_.erase(it);
+            if (vec.empty()) {
+                callbacks_.erase(it);
+            }
         }
+        // Destroy retired callbacks outside mutex_ (Python callbacks may acquire the GIL).
     }
 
     void ControlBoundary::notify(ControlHook hook, const HookContext& ctx) {
@@ -136,9 +143,14 @@ namespace lfs::training {
     }
 
     void ControlBoundary::clear_all() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        callbacks_.clear();
-        pending_callbacks_.clear();
+        decltype(callbacks_) retired_callbacks;
+        std::vector<PendingCallback> retired_pending;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            retired_callbacks.swap(callbacks_);
+            retired_pending.swap(pending_callbacks_);
+        }
+        // Destroy retired callbacks outside mutex_.
     }
 
 } // namespace lfs::training

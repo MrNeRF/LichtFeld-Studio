@@ -379,6 +379,7 @@ namespace lfs::io {
             bool prior_own_size = false; // depth or normal travels at its file's size
             MaskParams mask_params;      // Invert/threshold params (only used if is_mask)
             bool alpha_as_mask = false;
+            bool is_embedded_alpha = false;
             bool alpha_is_transparency = false;
             MaskParams alpha_mask_params;
             bool fill_masked_rgb = true;
@@ -728,6 +729,7 @@ namespace lfs::io {
 
         ThreadSafeQueue<ImageRequest> prefetch_queue_;
         ThreadSafeQueue<PrefetchedImage> hot_queue_;
+        ThreadSafeQueue<PrefetchedImage> hot_sidecar_queue_;
         ThreadSafeQueue<PrefetchedImage> cold_queue_;
         ThreadSafeQueue<std::uint64_t> output_queue_;
 

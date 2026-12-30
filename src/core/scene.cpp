@@ -3053,16 +3053,7 @@ namespace lfs::core {
     }
 
     std::vector<Scene::SplatSnapshot> Scene::snapshotVisibleSplats() const {
-        std::optional<std::shared_lock<std::shared_mutex>> live_lock;
-        if (auto* mutex = liveModelMutex(); mutex && live_model_lock_depth() == 0)
-            live_lock.emplace(*mutex);
-        // Scene mutation is excluded by the caller's UI safe point. Keep the
-        // trainer exclusion until the copy fence has completed too.
-        noteLiveModelLockAcquired();
-        struct LockDepthGuard {
-            const Scene& scene;
-            ~LockDepthGuard() { scene.noteLiveModelLockReleased(); }
-        } depth_guard{*this};
+        const LiveModelSharedLock live_lock(liveModelMutex());
         const auto visible = getVisibleSplatNodeSlots();
         if (visible.empty())
             return {};
@@ -3274,18 +3265,13 @@ namespace lfs::core {
 
         // One-lock: serialize live-model reads with trainer densify commit/trim
         // and the cadenced preview path (Trainer::render_mutex_). Nested acquires
-        // on the same thread (preview already holds shared + noteLiveModelLock*)
-        // are skipped. Prefer try_to_lock so status/UI never stalls densify; if
-        // densify holds exclusive, leave the cache invalid and retry next tick.
-        std::shared_lock<std::shared_mutex> live_lock;
-        if (std::shared_mutex* const live_mu = liveModelMutex()) {
-            if (live_model_lock_depth() == 0) {
-                live_lock = std::shared_lock<std::shared_mutex>(*live_mu, std::try_to_lock);
-                if (!live_lock.owns_lock()) {
-                    // Densify exclusive held: skip rebuild this tick.
-                    return;
-                }
-            }
+        // on the same thread are handled re-entrantly via LiveModelSharedLock.
+        // Prefer try_to_lock so status/UI never stalls densify; if densify holds
+        // exclusive, leave the cache invalid and retry next tick.
+        const LiveModelSharedLock live_lock(liveModelMutex(), /*try_lock=*/true);
+        if (!live_lock.acquired()) {
+            // Densify exclusive held: skip rebuild this tick.
+            return;
         }
 
         std::lock_guard<std::mutex> lock(combined_model_mutex_);
@@ -4965,9 +4951,7 @@ namespace lfs::core {
     }
 
     std::optional<Scene::CollisionSourceIdentity> Scene::collisionSourceIdentity(NodeId id) const {
-        std::optional<std::shared_lock<std::shared_mutex>> lock;
-        if (auto* mutex = liveModelMutex(); mutex && live_model_lock_depth() == 0)
-            lock.emplace(*mutex);
+        const LiveModelSharedLock lock(liveModelMutex());
         const auto* node = getNodeById(id);
         const auto* model = consolidated_ ? cached_combined_.get() : (node ? node->model.get() : nullptr);
         if (!node || node->type != NodeType::SPLAT || !model)
@@ -4979,14 +4963,7 @@ namespace lfs::core {
     }
 
     CollisionSource Scene::captureCollisionSource(NodeId id, CollisionSourceIdentity* identity) const {
-        std::optional<std::shared_lock<std::shared_mutex>> lock;
-        if (auto* mutex = liveModelMutex(); mutex && live_model_lock_depth() == 0)
-            lock.emplace(*mutex);
-        noteLiveModelLockAcquired();
-        struct DepthGuard {
-            const Scene& scene;
-            ~DepthGuard() { scene.noteLiveModelLockReleased(); }
-        } depth_guard{*this};
+        const LiveModelSharedLock lock(liveModelMutex());
         if (consolidated_)
             (void)getCombinedModel();
         const auto captured_identity = collisionSourceIdentity(id);

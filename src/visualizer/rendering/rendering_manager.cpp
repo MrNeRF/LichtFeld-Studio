@@ -180,6 +180,14 @@ namespace lfs::vis {
         setupEventHandlers();
     }
 
+    void RenderingManager::stopCameraMetricsWorker() {
+        camera_metrics_worker_.request_stop();
+        camera_metrics_cv_.notify_all();
+        if (camera_metrics_worker_.joinable()) {
+            camera_metrics_worker_.join();
+        }
+    }
+
     RenderingManager::~RenderingManager() {
         event_handlers_ = lfs::event::ScopedHandler{};
         invalidateGTComparisonImageCache();
@@ -192,8 +200,7 @@ namespace lfs::vis {
         if (lod_controller_) {
             lod_controller_->setReadyCallback(nullptr);
         }
-        camera_metrics_worker_.request_stop();
-        camera_metrics_cv_.notify_all();
+        stopCameraMetricsWorker();
         lfs::rendering::releaseEnvironmentMapCaches();
     }
 

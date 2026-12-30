@@ -598,17 +598,28 @@ namespace lfs::vis {
         shutdown();
     }
 
+    void VulkanContext::setLastError(std::string message) {
+        const std::lock_guard lock(last_error_mutex_);
+        last_error_ = std::move(message);
+    }
+
+    void VulkanContext::clearLastError() {
+        const std::lock_guard lock(last_error_mutex_);
+        last_error_.clear();
+    }
+
     bool VulkanContext::fail(std::string message, const std::source_location location) {
         if (rendererTerminalState() != RendererTerminalState::Running &&
             terminal_failure_reported_.exchange(true, std::memory_order_acq_rel))
             return false;
-        last_error_ = std::format("{} ({}:{})",
-                                  std::move(message),
-                                  location.file_name(),
-                                  location.line());
+        const std::string formatted = std::format("{} ({}:{})",
+                                                  std::move(message),
+                                                  location.file_name(),
+                                                  location.line());
+        setLastError(formatted);
         if (rendererTerminalState() != RendererTerminalState::Running)
-            lfs::core::write_crash_diagnostic("Vulkan terminal: " + last_error_);
-        LOG_ERROR("Vulkan: {}", last_error_);
+            lfs::core::write_crash_diagnostic("Vulkan terminal: " + formatted);
+        LOG_ERROR("Vulkan: {}", formatted);
         return false;
     }
 
@@ -663,7 +674,7 @@ namespace lfs::vis {
             case WaitOutcome::Shutdown:
                 // Soft skip-frame / soft interop fail — no last_error_ (gui_manager
                 // only LOG_WARNs beginFrame failure when lastError() is non-empty).
-                last_error_.clear();
+                clearLastError();
                 return false;
             case WaitOutcome::Quarantined:
                 return fail(std::format(
@@ -750,6 +761,30 @@ namespace lfs::vis {
                           vkResultToString(idle_result),
                           static_cast<int>(idle_result));
             }
+            // Drain any worker-thread external-memory imports or sparse binds that started
+            // before context_shutdown_started_ was latched, then retire any work they queued
+            // before clearing queue synchronization hooks.
+            {
+                const std::unique_lock external_lock(external_resource_mutex_);
+                const VkResult post_drain_idle = lfs::rendering::vk_device_wait_idle_synced(device_);
+                if (post_drain_idle == VK_SUCCESS) {
+                    std::lock_guard deferred_lock(deferred_external_buffers_mutex_);
+                    for (auto& deferred : deferred_external_buffers_) {
+                        if (deferred.fence != VK_NULL_HANDLE) {
+                            vkDestroyFence(device_, deferred.fence, nullptr);
+                        }
+                        if (deferred.buffer != VK_NULL_HANDLE) {
+                            vkDestroyBuffer(device_, deferred.buffer, nullptr);
+                        }
+                        for (VkDeviceMemory memory : deferred.memories) {
+                            if (memory != VK_NULL_HANDLE) {
+                                vkFreeMemory(device_, memory, nullptr);
+                            }
+                        }
+                    }
+                    deferred_external_buffers_.clear();
+                }
+            }
         }
         if (owns_scene_runtimes_)
             lfs::rendering::set_graphics_queue_external_sync(
@@ -826,10 +861,16 @@ namespace lfs::vis {
         }
         saveAndDestroyPipelineCache();
         destroyAllocator();
-        if (device_ != VK_NULL_HANDLE) {
-            debug_name_writer_.reset();
-            vkDestroyDevice(device_, nullptr);
-            device_ = VK_NULL_HANDLE;
+        {
+            const std::unique_lock external_lock(external_resource_mutex_);
+            if (device_ != VK_NULL_HANDLE) {
+                {
+                    std::lock_guard debug_lock(debug_name_mutex_);
+                    debug_name_writer_.reset();
+                }
+                vkDestroyDevice(device_, nullptr);
+                device_ = VK_NULL_HANDLE;
+            }
         }
         if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE) {
             SDL_Vulkan_DestroySurface(instance_, surface_, nullptr);
@@ -891,7 +932,7 @@ namespace lfs::vis {
             framebuffer_resize_allow_headroom_ = *allow_headroom;
         }
         framebuffer_resize_last_change_ = now;
-        last_error_.clear();
+        clearLastError();
         // A rebuild already forced by an out-of-date swapchain or a failed recreate keeps
         // its immediacy: debouncing it would park an unpresentable swapchain until the
         // drag goes quiet.
@@ -914,7 +955,7 @@ namespace lfs::vis {
         framebuffer_resize_deferred_ = false;
         framebuffer_resize_requires_recreate_ = false;
         framebuffer_resized_ = true;
-        last_error_.clear();
+        clearLastError();
     }
 
     bool VulkanContext::pendingSwapchainResizeReady() const {
@@ -1020,7 +1061,7 @@ namespace lfs::vis {
         }
 
         if (!pendingSwapchainResizeReady()) {
-            last_error_.clear();
+            clearLastError();
 #if defined(__linux__)
             return framebufferFitsSwapchainExtent();
 #else
@@ -1123,7 +1164,7 @@ namespace lfs::vis {
             framebuffer_resize_deferred_ = false;
             framebuffer_resize_requires_recreate_ = false;
             framebuffer_resize_last_change_ = std::chrono::steady_clock::now();
-            last_error_.clear();
+            clearLastError();
         }
     }
 
@@ -1150,14 +1191,15 @@ namespace lfs::vis {
                 if (rendererTerminalState() != RendererTerminalState::Running) {
                     return false;
                 }
+                const std::string detail = lastError();
                 LOG_WARN("Deferring Vulkan bootstrap frame until window is shown: {}",
-                         last_error_.empty() ? "surface extent unavailable" : last_error_);
-                last_error_.clear();
+                         detail.empty() ? "surface extent unavailable" : detail);
+                clearLastError();
                 return true;
             }
         }
         LOG_WARN("Deferring Vulkan bootstrap frame after repeated out-of-date swapchain");
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -1200,7 +1242,7 @@ namespace lfs::vis {
                 frame_index_));
         }
         if (framebuffer_width_ <= 0 || framebuffer_height_ <= 0) {
-            last_error_.clear();
+            clearLastError();
             return false;
         }
 
@@ -1362,7 +1404,7 @@ namespace lfs::vis {
                 }
                 // Stop/shutdown on acquire: soft skip-frame, no recreate.
                 if (err.code() == lfs::ErrorCode::Cancelled) {
-                    last_error_.clear();
+                    clearLastError();
                     return false;
                 }
                 if (err.code() == lfs::ErrorCode::DeviceLost) {
@@ -1504,7 +1546,7 @@ namespace lfs::vis {
         frame_active_ = true;
         offscreen_frame_ = false;
         beginFrameRendering(frame, &clear_value);
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -2081,7 +2123,7 @@ namespace lfs::vis {
         const bool scene_before_overlays, const bool keep_offscreen_targets) {
         auto fail_capture = [this](std::string message) -> std::expected<WindowCapture, std::string> {
             fail(std::move(message));
-            return std::unexpected(last_error_);
+            return std::unexpected(lastError());
         };
 
         if (!frame_active_)
@@ -2199,7 +2241,7 @@ namespace lfs::vis {
         VkCommandBuffer command_buffer = command_buffers_[active_frame_index_];
         if (!finishActiveRendering(command_buffer)) {
             destroy_staging();
-            return std::unexpected(last_error_);
+            return std::unexpected(lastError());
         }
 
         if (!scene_before_overlays) {
@@ -2231,8 +2273,9 @@ namespace lfs::vis {
         const auto capture_slot = active_frame_index_;
         const auto previous_submit = lastSuccessfulFrameSubmitSerial();
         if (!endFrame()) {
-            const std::string error = last_error_.empty() ? "Vulkan frame submission failed during window capture"
-                                                          : last_error_;
+            const std::string current_error = lastError();
+            const std::string error = current_error.empty() ? "Vulkan frame submission failed during window capture"
+                                                            : current_error;
             if (previous_submit == lastSuccessfulFrameSubmitSerial()) {
                 destroy_staging();
             } else {
@@ -2243,8 +2286,9 @@ namespace lfs::vis {
         }
         if (!waitForSubmittedFrames()) {
             capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
-            return std::unexpected(last_error_.empty() ? "Timed out waiting for window capture readback"
-                                                       : last_error_);
+            const std::string current_error = lastError();
+            return std::unexpected(current_error.empty() ? "Timed out waiting for window capture readback"
+                                                         : current_error);
         }
 
         result = static_cast<VkResult>(vmaInvalidateAllocation(allocator_, staging_allocation, 0, byte_size));
@@ -2289,7 +2333,7 @@ namespace lfs::vis {
         destroy_staging();
         if (!keep_offscreen_targets && offscreen_last_submit_ == lastSuccessfulFrameSubmitSerial())
             destroyOffscreenTargets();
-        last_error_.clear();
+        clearLastError();
         return capture;
     }
 
@@ -2349,7 +2393,7 @@ namespace lfs::vis {
                             frame_submit_serials_[current_frame]))) {
             return false;
         }
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -2480,7 +2524,7 @@ namespace lfs::vis {
             }
         }
         pending_immediate_submits_.clear();
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -2492,7 +2536,7 @@ namespace lfs::vis {
         if (result != VK_SUCCESS) {
             return setVkFailure(std::format("vkDeviceWaitIdle failed: {}", vkResultToString(result)), result);
         }
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -3506,7 +3550,8 @@ namespace lfs::vis {
     }
 
     std::string VulkanContext::makeAllocationDiagnosticLabel(const std::string_view label) {
-        const std::uint64_t serial = ++allocation_diagnostic_serial_;
+        const std::uint64_t serial =
+            allocation_diagnostic_serial_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (label.empty()) {
             return std::format("allocation#{}", serial);
         }
@@ -3968,10 +4013,27 @@ namespace lfs::vis {
                                              ExternalBuffer& out,
                                              const std::string_view diagnostic_scope,
                                              const std::string_view diagnostic_label) {
+        const std::shared_lock external_lock(external_resource_mutex_);
+        return importExternalBufferLocked(handle,
+                                          buffer_size,
+                                          exported_allocation_size,
+                                          usage,
+                                          out,
+                                          diagnostic_scope,
+                                          diagnostic_label);
+    }
+
+    bool VulkanContext::importExternalBufferLocked(ExternalNativeHandle handle,
+                                                   const VkDeviceSize buffer_size,
+                                                   const VkDeviceSize exported_allocation_size,
+                                                   const VkBufferUsageFlags usage,
+                                                   ExternalBuffer& out,
+                                                   const std::string_view diagnostic_scope,
+                                                   const std::string_view diagnostic_label) {
         out = {};
 
-        if (!device_ || !physical_device_) {
-            return fail("Cannot import external Vulkan buffer before device initialization");
+        if (context_shutdown_started_.load(std::memory_order_acquire) || !device_ || !physical_device_) {
+            return fail("Cannot import external Vulkan buffer before device initialization or during shutdown");
         }
         if (buffer_size == 0 || exported_allocation_size == 0) {
             return fail("Imported external Vulkan buffer requires non-zero buffer and allocation sizes");
@@ -4034,7 +4096,7 @@ namespace lfs::vis {
         out.diagnostic_scope = diagnostic_scope.empty() ? "vulkan.external.imported_buffer" : std::string(diagnostic_scope);
         out.diagnostic_label = makeAllocationDiagnosticLabel(diagnostic_label);
         if (memory_requirements.size > exported_allocation_size) {
-            destroyExternalBuffer(out);
+            destroyExternalBufferLocked(out);
             return fail(std::format(
                 "Imported external allocation is smaller than the Vulkan buffer requirements (buffer_bytes={}, allocation_bytes={}, required_bytes={})",
                 buffer_size,
@@ -4064,7 +4126,7 @@ namespace lfs::vis {
         // (see ExportHandle contract in exportable_storage.hpp).
         const int dup_fd = ::dup(handle);
         if (dup_fd < 0) {
-            destroyExternalBuffer(out);
+            destroyExternalBufferLocked(out);
             return fail("dup() of external memory fd failed for Vulkan import");
         }
 #ifndef NDEBUG
@@ -4130,7 +4192,7 @@ namespace lfs::vis {
 #ifndef _WIN32
             ::close(dup_fd);
 #endif
-            destroyExternalBuffer(out);
+            destroyExternalBufferLocked(out);
             return fail(std::format(
                 "Could not find a compatible Vulkan device-local memory type for imported buffer (buffer_type_bits={:#x}, compatible_type_bits={:#x})",
                 memory_requirements.memoryTypeBits,
@@ -4154,7 +4216,7 @@ namespace lfs::vis {
             // On failure the driver did NOT take the fd; close it ourselves.
             ::close(dup_fd);
 #endif
-            destroyExternalBuffer(out);
+            destroyExternalBufferLocked(out);
             return setVkFailure(std::format("vkAllocateMemory(import) failed: {}", vkResultToString(result)), result);
         }
         setDebugObjectNamef(VK_OBJECT_TYPE_DEVICE_MEMORY,
@@ -4164,7 +4226,7 @@ namespace lfs::vis {
 
         result = vkBindBufferMemory(device_, out.buffer, out.memory, 0);
         if (result != VK_SUCCESS) {
-            destroyExternalBuffer(out);
+            destroyExternalBufferLocked(out);
             return setVkFailure(std::format("vkBindBufferMemory(import) failed: {}", vkResultToString(result)), result);
         }
 
@@ -4195,9 +4257,18 @@ namespace lfs::vis {
                                               ExternalBuffer& out,
                                               const std::string_view diagnostic_scope,
                                               const std::string_view diagnostic_label) {
+        const std::shared_lock external_lock(external_resource_mutex_);
+        return importExportableBlockLocked(block, usage, out, diagnostic_scope, diagnostic_label);
+    }
+
+    bool VulkanContext::importExportableBlockLocked(const lfs::core::ExportableBlock& block,
+                                                    const VkBufferUsageFlags usage,
+                                                    ExternalBuffer& out,
+                                                    const std::string_view diagnostic_scope,
+                                                    const std::string_view diagnostic_label) {
         out = {};
-        if (!device_ || !physical_device_) {
-            return fail("Cannot import exportable block before device initialization");
+        if (context_shutdown_started_.load(std::memory_order_acquire) || !device_ || !physical_device_) {
+            return fail("Cannot import exportable block before device initialization or during shutdown");
         }
         if (block.device_ptr == nullptr || block.reserved_bytes == 0) {
             return fail("Imported exportable block requires a reserved CUDA VA range");
@@ -4220,13 +4291,13 @@ namespace lfs::vis {
                     "sparseBinding is required to import a multi-chunk or partially-committed "
                     "exportable CUDA block"));
             }
-            if (!importExternalBuffer(block.chunks[0].handle.native,
-                                      static_cast<VkDeviceSize>(block.reserved_bytes),
-                                      static_cast<VkDeviceSize>(block.chunks[0].bytes),
-                                      usage,
-                                      out,
-                                      diagnostic_scope,
-                                      diagnostic_label)) {
+            if (!importExternalBufferLocked(block.chunks[0].handle.native,
+                                            static_cast<VkDeviceSize>(block.reserved_bytes),
+                                            static_cast<VkDeviceSize>(block.chunks[0].bytes),
+                                            usage,
+                                            out,
+                                            diagnostic_scope,
+                                            diagnostic_label)) {
                 return false;
             }
             out.bound_chunk_offsets.push_back(0);
@@ -4274,8 +4345,24 @@ namespace lfs::vis {
                             "interop.imported.sparse[{}]",
                             block.reserved_bytes);
 
-        if (!bindNewChunks(out, block)) {
-            destroyExternalBuffer(out);
+        bool bind_in_flight = false;
+        if (!bindNewChunksLocked(out, block, &bind_in_flight)) {
+            if (bind_in_flight) {
+                // Sparse bind is still queued on the GPU: defer resource destruction until
+                // shutdown() successfully retires the device, avoiding GPU UAF.
+                if (!out.diagnostic_scope.empty() && !out.diagnostic_label.empty()) {
+                    recordCurrentVulkanBytes(out.diagnostic_scope, out.diagnostic_label, 0);
+                }
+                std::lock_guard deferred_lock(deferred_external_buffers_mutex_);
+                deferred_external_buffers_.push_back(DeferredInFlightExternalBuffer{
+                    .buffer = out.buffer,
+                    .memories = std::move(out.memories),
+                    .fence = VK_NULL_HANDLE,
+                });
+                out = {};
+            } else {
+                destroyExternalBufferLocked(out);
+            }
             return false;
         }
         gpu_object_census_.onCreate(GpuObjectKind::ExternalBuffer, out.diagnostic_scope);
@@ -4289,8 +4376,15 @@ namespace lfs::vis {
     }
 
     bool VulkanContext::bindNewChunks(ExternalBuffer& imported, const lfs::core::ExportableBlock& block) {
-        if (!device_ || imported.buffer == VK_NULL_HANDLE) {
-            return fail("bindNewChunks requires an imported VkBuffer");
+        const std::shared_lock external_lock(external_resource_mutex_);
+        return bindNewChunksLocked(imported, block);
+    }
+
+    bool VulkanContext::bindNewChunksLocked(ExternalBuffer& imported,
+                                            const lfs::core::ExportableBlock& block,
+                                            bool* bind_in_flight) {
+        if (context_shutdown_started_.load(std::memory_order_acquire) || !device_ || imported.buffer == VK_NULL_HANDLE) {
+            return fail("bindNewChunks requires a live Vulkan device and imported VkBuffer");
         }
         if (imported.bound_chunk_offsets.size() > block.chunks.size()) {
             return fail("bindNewChunks: bound offsets exceed CUDA chunk count");
@@ -4442,6 +4536,17 @@ namespace lfs::vis {
         if (!mapWaitOutcome(std::move(outcome), "sparse bind fence wait")) {
             // The bind is queued: its fence and chunk memories stay alive with the queue.
             imported.memories.insert(imported.memories.end(), new_memories.begin(), new_memories.end());
+            if (bind_in_flight) {
+                *bind_in_flight = true;
+            }
+            if (!bind_ready && fence != VK_NULL_HANDLE) {
+                std::lock_guard deferred_lock(deferred_external_buffers_mutex_);
+                deferred_external_buffers_.push_back(DeferredInFlightExternalBuffer{
+                    .buffer = VK_NULL_HANDLE,
+                    .memories = {},
+                    .fence = fence,
+                });
+            }
             return false;
         }
 
@@ -4469,6 +4574,11 @@ namespace lfs::vis {
     }
 
     void VulkanContext::destroyExternalBuffer(ExternalBuffer& buffer) {
+        const std::shared_lock external_lock(external_resource_mutex_);
+        destroyExternalBufferLocked(buffer);
+    }
+
+    void VulkanContext::destroyExternalBufferLocked(ExternalBuffer& buffer) {
         const bool was_live = buffer.buffer != VK_NULL_HANDLE || buffer.memory != VK_NULL_HANDLE ||
                               !buffer.memories.empty();
         const bool census_counted = buffer.census_counted;
@@ -4669,7 +4779,7 @@ namespace lfs::vis {
     bool VulkanContext::transitionImageLayoutsImmediate(
         const std::span<const ImmediateLayoutTransition> transitions) {
         if (transitions.empty()) {
-            last_error_.clear();
+            clearLastError();
             return true;
         }
         if (device_ == VK_NULL_HANDLE || immediate_command_pool_ == VK_NULL_HANDLE ||
@@ -4732,7 +4842,7 @@ namespace lfs::vis {
             active.push_back(&t);
         }
         if (active.empty()) {
-            last_error_.clear();
+            clearLastError();
             return true;
         }
 
@@ -5006,7 +5116,7 @@ namespace lfs::vis {
                 }
             }
         }
-        last_error_.clear();
+        clearLastError();
         return true;
     }
 
@@ -5038,7 +5148,7 @@ namespace lfs::vis {
                     framebuffer_width, framebuffer_height));
             }
             // Surface reports zero extent (window minimized); skip creation and retry next frame.
-            last_error_.clear();
+            clearLastError();
             return false;
         }
 
@@ -5611,6 +5721,7 @@ namespace lfs::vis {
                                            const std::uint64_t object_handle,
                                            const std::string_view name) const {
         const std::string owned_name{name};
+        std::lock_guard debug_lock(debug_name_mutex_);
         const VkResult result = debug_name_writer_.set(object_type, object_handle, owned_name);
         if (result != VK_SUCCESS) {
             LOG_WARN("vkSetDebugUtilsObjectNameEXT failed for '{}': {}", owned_name, vkResultToString(result));
@@ -5970,14 +6081,14 @@ namespace lfs::vis {
             vkDestroySwapchainKHR(device_, old_swapchain, nullptr);
         }
         if (!created) {
-            const std::string error = last_error_;
+            const std::string error = lastError();
             if (swapchain_created) {
                 destroySwapchain();
             } else {
                 swapchain_ = old_swapchain;
             }
             framebuffer_resized_ = true;
-            last_error_ = error;
+            setLastError(error);
             return false;
         }
         framebuffer_resized_ = false;

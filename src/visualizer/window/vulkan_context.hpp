@@ -104,7 +104,10 @@ namespace lfs::vis {
         [[nodiscard]] double secondsUntilPendingSwapchainResizeReady() const;
 
         [[nodiscard]] bool presentBootstrapFrame(float r, float g, float b, float a);
-        [[nodiscard]] const std::string& lastError() const { return last_error_; }
+        [[nodiscard]] std::string lastError() const {
+            const std::lock_guard lock(last_error_mutex_);
+            return last_error_;
+        }
         // Preserve terminal errors crossing a renderer's legacy string-result boundary.
         void noteFailure(const std::exception& exception);
 
@@ -543,6 +546,24 @@ namespace lfs::vis {
         [[nodiscard]] VkFormat chooseDepthStencilFormat() const;
         [[nodiscard]] uint32_t findMemoryType(uint32_t type_filter, VkMemoryPropertyFlags properties) const;
         [[nodiscard]] std::string makeAllocationDiagnosticLabel(std::string_view label);
+        void setLastError(std::string message);
+        void clearLastError();
+        void destroyExternalBufferLocked(ExternalBuffer& buffer);
+        [[nodiscard]] bool importExternalBufferLocked(ExternalNativeHandle handle,
+                                                      VkDeviceSize buffer_size,
+                                                      VkDeviceSize exported_allocation_size,
+                                                      VkBufferUsageFlags usage,
+                                                      ExternalBuffer& out,
+                                                      std::string_view diagnostic_scope,
+                                                      std::string_view diagnostic_label);
+        [[nodiscard]] bool importExportableBlockLocked(const lfs::core::ExportableBlock& block,
+                                                       VkBufferUsageFlags usage,
+                                                       ExternalBuffer& out,
+                                                       std::string_view diagnostic_scope,
+                                                       std::string_view diagnostic_label);
+        [[nodiscard]] bool bindNewChunksLocked(ExternalBuffer& imported,
+                                               const lfs::core::ExportableBlock& block,
+                                               bool* bind_in_flight = nullptr);
         VkInstance instance_ = VK_NULL_HANDLE;
         VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
         VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -681,6 +702,7 @@ namespace lfs::vis {
         bool draw_indirect_count_enabled_ = false;
         std::mutex graphics_queue_mutex_;
         std::shared_mutex device_queue_access_mutex_;
+        mutable std::shared_mutex external_resource_mutex_;
         VulkanDeviceHooks device_hooks_;
         std::vector<std::string> instance_extensions_;
         std::vector<std::string> device_extensions_;
@@ -693,7 +715,15 @@ namespace lfs::vis {
         bool has_fill_mode_non_solid_ = false;
         bool has_wide_lines_ = false;
         std::array<float, 2> line_width_range_{1.0f, 1.0f};
+        mutable std::mutex debug_name_mutex_;
         lfs::rendering::VulkanDebugNameWriter debug_name_writer_;
+        struct DeferredInFlightExternalBuffer {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            std::vector<VkDeviceMemory> memories;
+            VkFence fence = VK_NULL_HANDLE;
+        };
+        std::mutex deferred_external_buffers_mutex_;
+        std::vector<DeferredInFlightExternalBuffer> deferred_external_buffers_;
         PFN_vkCmdPushDescriptorSetKHR vk_cmd_push_descriptor_set_ = nullptr;
         PFN_vkCmdBeginConditionalRenderingEXT vk_cmd_begin_conditional_rendering_ = nullptr;
         PFN_vkCmdEndConditionalRenderingEXT vk_cmd_end_conditional_rendering_ = nullptr;
@@ -702,8 +732,9 @@ namespace lfs::vis {
         std::size_t active_frame_index_ = 0;
         int framebuffer_width_ = 0;
         int framebuffer_height_ = 0;
-        std::uint64_t allocation_diagnostic_serial_ = 0;
+        std::atomic<std::uint64_t> allocation_diagnostic_serial_{0};
 
+        mutable std::mutex last_error_mutex_;
         std::string last_error_;
     };
 

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +42,7 @@ namespace lfs::vis {
 
     private:
         using Key = std::pair<GpuObjectKind, std::string>;
+        mutable std::mutex mutex_;
         std::map<Key, std::int64_t> counts_;
         bool underflow_flagged_ = false;
     };

@@ -67,6 +67,7 @@
 #include "mcp/mcp_tools.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
+#include "window/gpu_object_census.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
@@ -26799,6 +26800,141 @@ namespace lfs::vis::gui {
 
     TEST_F(CollisionJobsTest, ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity) {
         ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity();
+    }
+
+    TEST(ConcurrencyRegressionTest, LiveModelSharedLockPreventsRecursiveWriterPreferringDeadlock) {
+        std::shared_mutex mu_a;
+        std::shared_mutex mu_b;
+        std::atomic<bool> stop{false};
+        std::atomic<bool> writer_started{false};
+        std::atomic<int> writer_acquires{0};
+        std::thread writer([&]() {
+            writer_started.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+                std::unique_lock lock(mu_a);
+                writer_acquires.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+        });
+        while (!writer_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 400; ++i) {
+            const core::Scene::LiveModelSharedLock outer(&mu_a);
+            ASSERT_TRUE(outer.acquired());
+            EXPECT_TRUE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu_a));
+            EXPECT_FALSE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu_b));
+            // Give the writer time to queue on mu_a (writer-preferring rwlock).
+            std::this_thread::yield();
+            // Nested lock on the same mutex must succeed re-entrantly without blocking.
+            const core::Scene::LiveModelSharedLock nested_a(&mu_a);
+            EXPECT_TRUE(nested_a.acquired());
+            // Distinct mutex tracks independently.
+            const core::Scene::LiveModelSharedLock other_b(&mu_b);
+            EXPECT_TRUE(other_b.acquired());
+            EXPECT_TRUE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu_b));
+        }
+        while (writer_acquires.load(std::memory_order_relaxed) == 0) {
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+        writer.join();
+        EXPECT_FALSE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu_a));
+        EXPECT_FALSE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu_b));
+        EXPECT_GT(writer_acquires.load(), 0);
+    }
+
+    TEST(ConcurrencyRegressionTest, GpuObjectCensusConcurrentStressHasNoUnderflowOrLeak) {
+        GpuObjectCensus census;
+        constexpr int kThreads = 8;
+        constexpr int kOpsPerThread = 500;
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                const std::string scope = "scope_" + std::to_string(t % 3);
+                for (int i = 0; i < kOpsPerThread; ++i) {
+                    census.onCreate(GpuObjectKind::ExternalBuffer, scope);
+                    if ((i % 17) == 0) {
+                        (void)census.report();
+                    }
+                    census.onDestroy(GpuObjectKind::ExternalBuffer, scope);
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        EXPECT_FALSE(census.underflowFlagged());
+        EXPECT_TRUE(census.report().empty());
+    }
+
+    TEST(ConcurrencyRegressionTest, OperatorRegistryPollReentryAndUndoHistoryNoABBADeadlock) {
+        auto& reg = op::operators();
+        auto& history = op::undoHistory();
+        reg.clear();
+        history.clear();
+
+        op::OperatorDescriptor desc;
+        desc.python_class_id = "reentrant_poll_test";
+        desc.flags = op::OperatorFlags::REGISTER | op::OperatorFlags::UNDO;
+        desc.poll_deps = op::PollDependency::ALL;
+        reg.registerCallbackOperator(
+            desc,
+            op::CallbackOperator{
+                .poll =
+                    []() {
+                        // Reentrantly locking OperatorRegistry::mutex_ from inside poll_fn
+                        // previously deadlocked on non-recursive mutex_.
+                        return !op::operators().hasModalOperator();
+                    },
+                .invoke = [](op::OperatorProperties&) { return op::OperatorResult::FINISHED; },
+                .modal = nullptr,
+                .cancel = nullptr,
+            });
+
+        std::atomic<bool> stop{false};
+        std::thread history_thread([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                history.setMaxBytes(64 * 1024 * 1024);
+                history.shrinkToFit(0);
+                reg.invalidatePollCache(op::PollDependency::ALL);
+            }
+        });
+        for (int i = 0; i < 300; ++i) {
+            EXPECT_TRUE(reg.poll(desc.id()));
+            const auto res = reg.invoke(desc.id(), nullptr);
+            EXPECT_EQ(res.status, op::OperatorResult::FINISHED);
+        }
+        stop.store(true, std::memory_order_release);
+        history_thread.join();
+        reg.unregisterOperator(desc.id());
+        history.clear();
+    }
+
+    TEST(ConcurrencyRegressionTest, UndoHistoryUnsubscribeDestroysObserverOutsideLock) {
+        auto& history = op::undoHistory();
+        history.clear();
+
+        struct ReentrantDtor {
+            std::atomic<bool>* destroyed;
+            explicit ReentrantDtor(std::atomic<bool>* d) : destroyed(d) {}
+            ~ReentrantDtor() {
+                // Previously deadlocked if invoked while UndoHistory::mutex_ was held.
+                (void)op::undoHistory().canUndo();
+                (void)op::undoHistory().canRedo();
+                destroyed->store(true, std::memory_order_release);
+            }
+        };
+
+        std::atomic<bool> destroyed{false};
+        auto guard = std::make_shared<ReentrantDtor>(&destroyed);
+        const uint64_t id = history.subscribe([guard]() { (void)guard; });
+        guard.reset();
+        EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
+        history.unsubscribe(id);
+        EXPECT_TRUE(destroyed.load(std::memory_order_acquire));
+        history.clear();
     }
 
 } // namespace lfs::vis::gui

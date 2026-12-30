@@ -1471,6 +1471,10 @@ NB_MODULE(lichtfeld, m) {
     m.def(
         "project_save",
         [](const bool wait, const bool regenerate_preview) {
+            if (wait && g_active_hook_snapshot.has_value()) {
+                throw nb::value_error(
+                    "project_save(wait=True) cannot block inside a training callback; use wait=False");
+            }
             nb::gil_scoped_release release;
             emit_project_cmd_marshaled(
                 "python.project_save",
@@ -1504,6 +1508,10 @@ NB_MODULE(lichtfeld, m) {
     m.def(
         "project_save_as",
         [](const std::string& path, bool wait) {
+            if (wait && g_active_hook_snapshot.has_value()) {
+                throw nb::value_error(
+                    "project_save_as(wait=True) cannot block inside a training callback; use wait=False");
+            }
             nb::gil_scoped_release release;
             const auto project_path =
                 python_utf8_path(path);
@@ -1529,6 +1537,10 @@ NB_MODULE(lichtfeld, m) {
     m.def(
         "project_save_as_for_training_start",
         [](const std::string& path, bool wait) {
+            if (wait && g_active_hook_snapshot.has_value()) {
+                throw nb::value_error(
+                    "project_save_as_for_training_start(wait=True) cannot block inside a training callback; use wait=False");
+            }
             nb::gil_scoped_release release;
             const auto project_path =
                 python_utf8_path(path);

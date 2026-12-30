@@ -142,3 +142,21 @@ TEST(TcpPublisherTest, TrainingCompletedGoldenWireMessage) {
     EXPECT_TRUE(clean_data["error"].is_null());
     EXPECT_TRUE(clean_data["error_info"].is_null());
 }
+
+TEST(TcpPublisherTest, RepeatedStartStopCyclesNeverHang) {
+    auto& bridge = lfs::event::EventBridge::instance();
+    bridge.clear_all();
+    for (int cycle = 0; cycle < 40; ++cycle) {
+        lfs::tcp::PublisherServer publisher(0, nullptr, lfs::core::LogLevel::Off, false);
+        publisher.start();
+        lfs::core::events::state::TrainingProgress{
+            .iteration = cycle,
+            .loss = 0.5f,
+            .num_gaussians = 10,
+            .is_refining = false}
+            .emit();
+        publisher.stop();
+    }
+    EXPECT_EQ(bridge.handler_count(typeid(lfs::core::events::state::TrainingProgress)), 0u);
+    bridge.clear_all();
+}

@@ -307,14 +307,28 @@ namespace lfs::vis::op {
         return instance;
     }
 
-    void UndoHistory::clearStack(std::deque<UndoEntryPtr>& stack, size_t& bytes) {
+    void UndoHistory::clearStack(std::deque<UndoEntryPtr>& stack, size_t& bytes,
+                                 std::vector<UndoEntryPtr>* const retired) {
+        if (retired) {
+            retired->reserve(retired->size() + stack.size());
+            for (auto& entry : stack) {
+                retired->push_back(std::move(entry));
+            }
+        }
         stack.clear();
         bytes = 0;
     }
 
-    void UndoHistory::clearLocked() {
-        clearStack(undo_stack_, undo_bytes_);
-        clearStack(redo_stack_, redo_bytes_);
+    void UndoHistory::clearLocked(std::vector<UndoEntryPtr>* const retired) {
+        clearStack(undo_stack_, undo_bytes_, retired);
+        clearStack(redo_stack_, redo_bytes_, retired);
+        if (retired) {
+            for (auto& frame : transactions_) {
+                for (auto& entry : frame.entries) {
+                    retired->push_back(std::move(entry));
+                }
+            }
+        }
         transactions_.clear();
         updateAvailabilityLocked();
     }
@@ -426,24 +440,30 @@ namespace lfs::vis::op {
         }
     }
 
-    void UndoHistory::trimUndoStack() {
+    void UndoHistory::trimUndoStack(std::vector<UndoEntryPtr>* const retired) {
         while (undo_stack_.size() > 1 && (undo_stack_.size() > MAX_ENTRIES || undo_bytes_ > max_bytes_)) {
             undo_bytes_ -= entryBytes(undo_stack_.front());
+            if (retired) {
+                retired->push_back(std::move(undo_stack_.front()));
+            }
             undo_stack_.pop_front();
         }
         updateAvailabilityLocked();
     }
 
-    void UndoHistory::trimRedoStack() {
+    void UndoHistory::trimRedoStack(std::vector<UndoEntryPtr>* const retired) {
         while (redo_stack_.size() > 1 && (redo_stack_.size() > MAX_ENTRIES || redo_bytes_ > max_bytes_)) {
             redo_bytes_ -= entryBytes(redo_stack_.front());
+            if (retired) {
+                retired->push_back(std::move(redo_stack_.front()));
+            }
             redo_stack_.pop_front();
         }
         updateAvailabilityLocked();
     }
 
-    void UndoHistory::resetRedoStack() {
-        clearStack(redo_stack_, redo_bytes_);
+    void UndoHistory::resetRedoStack(std::vector<UndoEntryPtr>* const retired) {
+        clearStack(redo_stack_, redo_bytes_, retired);
         updateAvailabilityLocked();
     }
 
@@ -460,8 +480,9 @@ namespace lfs::vis::op {
         bool changed = false;
         bool merged = false;
         bool invalidate_poll = false;
-        std::unique_lock playback_lock(playback_mutex_);
+        std::vector<UndoEntryPtr> retired;
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             if (playback_depth_ > 0 && playback_thread_id_ == std::this_thread::get_id()) {
                 LOG_WARN("Ignoring history push '{}' during playback", entry->name());
@@ -471,6 +492,7 @@ namespace lfs::vis::op {
             if (!transactions_.empty()) {
                 auto& frame = transactions_.back();
                 if (tryMergeBackEntry(frame.entries, frame.estimated_bytes, entry)) {
+                    retired.push_back(std::move(entry));
                     bumpGenerationLocked();
                     changed = true;
                     merged = true;
@@ -487,20 +509,21 @@ namespace lfs::vis::op {
                           frame.entries.size());
             } else {
                 if (tryMergeBackEntry(undo_stack_, undo_bytes_, entry)) {
-                    resetRedoStack();
+                    retired.push_back(std::move(entry));
+                    resetRedoStack(&retired);
                     invalidate_poll = true;
                     bumpGenerationLocked();
-                    trimUndoStack();
+                    trimUndoStack(&retired);
                     refreshResidencyLocked();
                     changed = true;
                     merged = true;
                 } else {
                     undo_stack_.push_back(std::move(entry));
                     undo_bytes_ += entry_bytes;
-                    resetRedoStack();
+                    resetRedoStack(&retired);
                     invalidate_poll = true;
                     bumpGenerationLocked(); // First, so that a caller can tell after a failure that the entry is in.
-                    trimUndoStack();
+                    trimUndoStack(&retired);
                     refreshResidencyLocked();
                     changed = true;
                 }
@@ -514,6 +537,7 @@ namespace lfs::vis::op {
                 }
             }
         }
+        retired.clear();
         if (changed) {
             if (invalidate_poll) {
                 invalidateUndoRedoPollState();
@@ -566,6 +590,10 @@ namespace lfs::vis::op {
             }
         }
 
+        // Declare retirement container before playback_lock so evicted/cleared entries
+        // (including Python callbacks that acquire the GIL in their destructors) are
+        // always destroyed strictly after releasing both mutex_ and playback_mutex_.
+        std::vector<UndoEntryPtr> retired;
         std::unique_lock playback_lock(playback_mutex_, std::try_to_lock);
         if (!playback_lock.owns_lock()) {
             return HistoryResult{
@@ -659,7 +687,7 @@ namespace lfs::vis::op {
                           undo_direction ? "undo" : "redo", entry->name(), e.what());
                 {
                     std::lock_guard lock(mutex_);
-                    clearLocked();
+                    clearLocked(&retired);
                     bumpGenerationLocked();
                 }
                 result.success = false;
@@ -714,9 +742,9 @@ namespace lfs::vis::op {
                 target_stack.push_back(std::move(entry));
                 target_bytes += bytes;
                 if (undo_direction) {
-                    trimRedoStack();
+                    trimRedoStack(&retired);
                 } else {
-                    trimUndoStack();
+                    trimUndoStack(&retired);
                 }
                 refreshResidencyLocked();
                 updateAvailabilityLocked();
@@ -753,19 +781,21 @@ namespace lfs::vis::op {
 
     void UndoHistory::clear() {
         bool changed = false;
-        std::unique_lock playback_lock(playback_mutex_);
+        std::vector<UndoEntryPtr> retired;
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             if (playback_depth_ > 0 && playback_thread_id_ == std::this_thread::get_id()) {
                 LOG_WARN("Ignoring history clear during playback");
                 return;
             }
             changed = !undo_stack_.empty() || !redo_stack_.empty() || !transactions_.empty();
-            clearLocked();
+            clearLocked(&retired);
             if (changed) {
                 bumpGenerationLocked();
             }
         }
+        retired.clear();
         invalidateUndoRedoPollState();
         if (changed) {
             notifyObservers();
@@ -785,8 +815,8 @@ namespace lfs::vis::op {
     }
 
     void UndoHistory::beginTransaction(std::string name) {
-        std::unique_lock playback_lock(playback_mutex_);
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             if (playback_depth_ > 0 && playback_thread_id_ == std::this_thread::get_id()) {
                 LOG_WARN("Ignoring history transaction begin during playback");
@@ -807,9 +837,10 @@ namespace lfs::vis::op {
         UndoEntryPtr committed_entry;
         bool changed = false;
         bool invalidate_poll = false;
+        std::vector<UndoEntryPtr> retired;
 
-        std::unique_lock playback_lock(playback_mutex_);
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             if (playback_depth_ > 0 && playback_thread_id_ == std::this_thread::get_id()) {
                 LOG_WARN("Ignoring history transaction commit during playback");
@@ -842,11 +873,11 @@ namespace lfs::vis::op {
                     bumpGenerationLocked();
                     changed = true;
                 } else {
-                    resetRedoStack();
+                    resetRedoStack(&retired);
                     invalidate_poll = true;
                     undo_bytes_ += committed_bytes;
                     undo_stack_.push_back(std::move(committed_entry));
-                    trimUndoStack();
+                    trimUndoStack(&retired);
                     refreshResidencyLocked();
                     updateAvailabilityLocked();
                     bumpGenerationLocked();
@@ -860,6 +891,7 @@ namespace lfs::vis::op {
                 }
             }
         }
+        retired.clear();
 
         if (changed) {
             if (invalidate_poll) {
@@ -870,15 +902,20 @@ namespace lfs::vis::op {
     }
 
     HistoryResult UndoHistory::rollbackTransaction() {
-        std::unique_lock playback_lock(playback_mutex_, std::try_to_lock);
-        if (!playback_lock.owns_lock()) {
-            return HistoryResult{
-                .success = false,
-                .changed = false,
-                .steps_performed = 0,
-                .error = "History playback already in progress",
-            };
+        // Reject same-thread reentrant rollback during active playback without deadlocking
+        // on non-recursive playback_mutex_, while serializing cleanly against other threads.
+        {
+            std::lock_guard lock(mutex_);
+            if (playback_depth_ > 0 && playback_thread_id_ == std::this_thread::get_id()) {
+                return HistoryResult{
+                    .success = false,
+                    .changed = false,
+                    .steps_performed = 0,
+                    .error = "History playback already in progress",
+                };
+            }
         }
+        std::unique_lock playback_lock(playback_mutex_);
 
         TransactionFrame frame;
         {
@@ -930,15 +967,27 @@ namespace lfs::vis::op {
             transactions_.push_back(std::move(frame));
             bumpGenerationLocked();
         };
-        auto clear_history = [this]() {
+        std::vector<UndoEntryPtr> retired;
+        auto clear_history = [this, &retired]() {
             std::lock_guard lock(mutex_);
-            clearLocked();
+            clearLocked(&retired);
             bumpGenerationLocked();
+        };
+
+        auto finish_rollback = [&](const DirtyMask flags, const bool do_refresh) {
+            if (playback_lock.owns_lock()) {
+                playback_lock.unlock();
+            }
+            retired.clear();
+            if (do_refresh) {
+                refreshAfterHistoryPlayback(flags);
+            }
+            notifyObservers();
         };
 
         auto& entries = frame.entries;
         if (entries.empty()) {
-            notifyObservers();
+            finish_rollback(0, false);
             return result;
         }
 
@@ -954,8 +1003,7 @@ namespace lfs::vis::op {
                 clear_history();
                 result.success = false;
                 result.error = "Rollback failed and history was cleared: " + std::string(e.what());
-                refreshAfterHistoryPlayback();
-                notifyObservers();
+                finish_rollback(DirtyFlag::ALL, true);
                 return result;
             } catch (const std::exception& e) {
                 LOG_ERROR("Rollback failed for '{}': {}", (*it)->name(), e.what());
@@ -968,22 +1016,19 @@ namespace lfs::vis::op {
                     result.success = false;
                     result.error =
                         "Rollback failed and compensation failed; history cleared: " + std::string(rollback_error.what());
-                    refreshAfterHistoryPlayback();
-                    notifyObservers();
+                    finish_rollback(DirtyFlag::ALL, true);
                     return result;
                 } catch (...) {
                     LOG_ERROR("Rollback compensation failed: unknown exception");
                     clear_history();
                     result.success = false;
                     result.error = "Rollback failed and compensation failed; history cleared: unknown exception";
-                    refreshAfterHistoryPlayback();
-                    notifyObservers();
+                    finish_rollback(DirtyFlag::ALL, true);
                     return result;
                 }
                 result.success = false;
                 result.error = e.what();
-                refreshAfterHistoryPlayback();
-                notifyObservers();
+                finish_rollback(DirtyFlag::ALL, true);
                 return result;
             } catch (...) {
                 LOG_ERROR("Rollback failed for '{}': unknown exception", (*it)->name());
@@ -996,30 +1041,26 @@ namespace lfs::vis::op {
                     result.success = false;
                     result.error =
                         "Rollback failed and compensation failed; history cleared: " + std::string(rollback_error.what());
-                    refreshAfterHistoryPlayback();
-                    notifyObservers();
+                    finish_rollback(DirtyFlag::ALL, true);
                     return result;
                 } catch (...) {
                     LOG_ERROR("Rollback compensation failed: unknown exception");
                     clear_history();
                     result.success = false;
                     result.error = "Rollback failed and compensation failed; history cleared: unknown exception";
-                    refreshAfterHistoryPlayback();
-                    notifyObservers();
+                    finish_rollback(DirtyFlag::ALL, true);
                     return result;
                 }
                 result.success = false;
                 result.error = "unknown exception";
-                refreshAfterHistoryPlayback();
-                notifyObservers();
+                finish_rollback(DirtyFlag::ALL, true);
                 return result;
             }
         }
 
         result.changed = undone_count > 0;
         result.steps_performed = undone_count;
-        refreshAfterHistoryPlayback(dirty_flags);
-        notifyObservers();
+        finish_rollback(dirty_flags, true);
         return result;
     }
 
@@ -1176,20 +1217,22 @@ namespace lfs::vis::op {
 
     void UndoHistory::setMaxBytes(const size_t max_bytes) {
         bool changed = false;
-        std::unique_lock playback_lock(playback_mutex_);
+        std::vector<UndoEntryPtr> retired;
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             max_bytes_ = std::max<size_t>(1, max_bytes);
             const auto before_undo = undo_stack_.size();
             const auto before_redo = redo_stack_.size();
-            trimUndoStack();
-            trimRedoStack();
+            trimUndoStack(&retired);
+            trimRedoStack(&retired);
             refreshResidencyLocked();
             changed = before_undo != undo_stack_.size() || before_redo != redo_stack_.size();
             if (changed) {
                 bumpGenerationLocked();
             }
         }
+        retired.clear();
 
         if (changed) {
             invalidateUndoRedoPollState();
@@ -1199,8 +1242,9 @@ namespace lfs::vis::op {
 
     void UndoHistory::shrinkToFit(const size_t target_gpu_bytes) {
         bool changed = false;
-        std::unique_lock playback_lock(playback_mutex_);
+        std::vector<UndoEntryPtr> retired;
         {
+            std::unique_lock playback_lock(playback_mutex_);
             std::lock_guard lock(mutex_);
             const auto before_memory = totalMemoryLocked();
 
@@ -1221,12 +1265,14 @@ namespace lfs::vis::op {
             while (totalMemoryLocked().gpu_bytes > target_gpu_bytes) {
                 if (!undo_stack_.empty()) {
                     undo_bytes_ -= entryBytes(undo_stack_.front());
+                    retired.push_back(std::move(undo_stack_.front()));
                     undo_stack_.pop_front();
                     changed = true;
                     continue;
                 }
                 if (!redo_stack_.empty()) {
                     redo_bytes_ -= entryBytes(redo_stack_.front());
+                    retired.push_back(std::move(redo_stack_.front()));
                     redo_stack_.pop_front();
                     changed = true;
                     continue;
@@ -1242,6 +1288,7 @@ namespace lfs::vis::op {
                 bumpGenerationLocked();
             }
         }
+        retired.clear();
 
         if (changed) {
             invalidateUndoRedoPollState();
@@ -1263,8 +1310,15 @@ namespace lfs::vis::op {
         if (id == 0) {
             return;
         }
-        std::lock_guard lock(mutex_);
-        observers_.erase(id);
+        Observer removed;
+        {
+            std::lock_guard lock(mutex_);
+            if (auto it = observers_.find(id); it != observers_.end()) {
+                removed = std::move(it->second);
+                observers_.erase(it);
+            }
+        }
+        // Destroy any captured Python/callable state outside mutex_.
     }
 
 } // namespace lfs::vis::op

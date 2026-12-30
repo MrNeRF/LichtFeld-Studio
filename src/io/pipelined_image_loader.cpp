@@ -247,6 +247,24 @@ namespace lfs::io {
         }
 
         std::vector<std::shared_ptr<Lease>> acquire_batch(const size_t requested) {
+            return acquire_batch_impl(requested, std::nullopt);
+        }
+
+        std::vector<std::shared_ptr<Lease>> try_acquire_batch_for(
+            const size_t requested, const std::chrono::milliseconds timeout) {
+            return acquire_batch_impl(requested, std::chrono::steady_clock::now() + timeout);
+        }
+
+        void wake_waiters() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+            }
+            cv_.notify_all();
+        }
+
+        std::vector<std::shared_ptr<Lease>> acquire_batch_impl(
+            const size_t requested,
+            const std::optional<std::chrono::steady_clock::time_point> deadline) {
             std::unique_lock<std::mutex> lock(mutex_);
             while (running_ && running_->load(std::memory_order_acquire)) {
                 const size_t count = std::min(requested, capacity_limit_);
@@ -254,23 +272,35 @@ namespace lfs::io {
                     slots_.begin(), slots_.begin() + capacity_limit_,
                     [](const Slot& slot) { return !slot.in_use; }));
                 if (count > 0 && free_slots >= count && live_count_ + count <= capacity_limit_) {
+                    // Allocate lease objects before mutating slot state or setting owner so
+                    // an allocation failure cannot trigger ~Lease() -> release() while mutex_ is held.
                     std::vector<std::shared_ptr<Lease>> leases;
                     leases.reserve(count);
                     for (size_t i = 0; i < count; ++i) {
-                        const auto it = std::find_if(
-                            slots_.begin(), slots_.begin() + capacity_limit_,
-                            [](const Slot& slot) { return !slot.in_use; });
-                        it->in_use = true;
+                        leases.push_back(std::make_shared<Lease>());
+                    }
+                    const auto self = shared_from_this();
+                    size_t slot_cursor = 0;
+                    for (size_t i = 0; i < count; ++i) {
+                        while (slot_cursor < capacity_limit_ && slots_[slot_cursor].in_use) {
+                            ++slot_cursor;
+                        }
+                        slots_[slot_cursor].in_use = true;
                         ++live_count_;
-                        auto lease = std::make_shared<Lease>();
-                        lease->storage = it->storage;
-                        lease->owner = shared_from_this();
-                        lease->index = static_cast<size_t>(std::distance(slots_.begin(), it));
-                        leases.push_back(std::move(lease));
+                        leases[i]->storage = slots_[slot_cursor].storage;
+                        leases[i]->index = slot_cursor;
+                        leases[i]->owner = self;
+                        ++slot_cursor;
                     }
                     return leases;
                 }
-                cv_.wait(lock);
+                if (deadline) {
+                    if (cv_.wait_until(lock, *deadline) == std::cv_status::timeout) {
+                        return {};
+                    }
+                } else {
+                    cv_.wait(lock);
+                }
             }
             return {};
         }
@@ -285,7 +315,12 @@ namespace lfs::io {
             cv_.notify_all();
         }
 
-        void cancel() { cv_.notify_all(); }
+        void cancel() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+            }
+            cv_.notify_all();
+        }
 
         [[nodiscard]] bool cancelled() const noexcept {
             return !running_ || !running_->load(std::memory_order_acquire);
@@ -1087,6 +1122,7 @@ namespace lfs::io {
 
         prefetch_queue_.signal_shutdown();
         hot_queue_.signal_shutdown();
+        hot_sidecar_queue_.signal_shutdown();
         cold_queue_.signal_shutdown();
         output_queue_.signal_shutdown();
         {
@@ -1659,6 +1695,7 @@ namespace lfs::io {
         loader_generation_.fetch_add(1, std::memory_order_acq_rel);
         prefetch_queue_.clear();
         hot_queue_.clear();
+        hot_sidecar_queue_.clear();
         cold_queue_.clear();
         reconcile_ledger_on_shutdown();
         reset_pipeline_gpu_bytes();
@@ -1720,7 +1757,7 @@ namespace lfs::io {
         s.failed_sequences = failed_sequences_.load(std::memory_order_relaxed);
         s.cancelled_sequences = cancelled_sequences_.load(std::memory_order_relaxed);
         s.prefetch_queue_size = prefetch_queue_.size();
-        s.hot_queue_size = hot_queue_.size();
+        s.hot_queue_size = hot_queue_.size() + hot_sidecar_queue_.size();
         s.cold_queue_size = cold_queue_.size();
         s.output_queue_size = output_queue_.size();
         const auto gpu_stats = get_gpu_memory_stats();
@@ -3660,7 +3697,9 @@ namespace lfs::io {
                                       : nullptr) {
                     depth_result.jpeg_data = std::move(cached);
                     depth_result.is_cache_hit = true;
-                    hot_queue_.push(std::move(depth_result));
+                    hot_sidecar_queue_.push(std::move(depth_result));
+                    if (decoded_frame_ring_)
+                        decoded_frame_ring_->wake_waiters();
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
                     return;
@@ -3707,7 +3746,9 @@ namespace lfs::io {
                                       : nullptr) {
                     normal_result.jpeg_data = std::move(cached);
                     normal_result.is_cache_hit = true;
-                    hot_queue_.push(std::move(normal_result));
+                    hot_sidecar_queue_.push(std::move(normal_result));
+                    if (decoded_frame_ring_)
+                        decoded_frame_ring_->wake_waiters();
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
                     return;
@@ -3805,10 +3846,15 @@ namespace lfs::io {
                     mask_item.cache_key = alpha_key;
                     mask_item.jpeg_data = cached_alpha;
                     mask_item.is_mask = true;
+                    mask_item.is_embedded_alpha = true;
                     mask_item.mask_params = request.alpha_mask_params;
+                    mask_item.alpha_mask_params = request.alpha_mask_params;
                     mask_item.alpha_is_transparency = request.alpha_is_transparency;
+                    mask_item.undistort = request.undistort;
                     mask_item.is_cache_hit = true;
-                    hot_queue_.push(std::move(mask_item));
+                    hot_sidecar_queue_.push(std::move(mask_item));
+                    if (decoded_frame_ring_)
+                        decoded_frame_ring_->wake_waiters();
 
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
@@ -3996,7 +4042,9 @@ namespace lfs::io {
                     } else if (auto cached = gpu_decode ? load_cached_jpeg_blob(mask_result.cache_key, mask_result.params) : nullptr) {
                         mask_result.jpeg_data = cached;
                         mask_result.is_cache_hit = true;
-                        hot_queue_.push(std::move(mask_result));
+                        hot_sidecar_queue_.push(std::move(mask_result));
+                        if (decoded_frame_ring_)
+                            decoded_frame_ring_->wake_waiters();
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.mask_cache_hits;
                     } else {
@@ -4052,12 +4100,143 @@ namespace lfs::io {
         std::vector<PrefetchedImage> batch;
         batch.reserve(config_.jpeg_batch_size);
 
+        auto decode_sidecar_item = [&](PrefetchedImage& item,
+                                       std::shared_ptr<NvCodecImageLoader>& nvcodec_cache) {
+            const auto route_to_cold_or_fail = [&](PrefetchedImage&& fallback_item,
+                                                   const std::string& reason) {
+                if (config_.cold_process_threads == 0) {
+                    std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
+                    const auto kind = fallback_item.is_mask    ? SidecarKind::Mask
+                                      : fallback_item.is_depth ? SidecarKind::Depth
+                                                               : SidecarKind::Normal;
+                    fail_sidecar_locked(fallback_item.sequence_id, fallback_item.loader_generation,
+                                        kind, fallback_item.path, reason, lock);
+                    return;
+                }
+                fallback_item.params.cuda_stream = nullptr;
+                cold_queue_.push(std::move(fallback_item));
+            };
+            try {
+                if (!nvcodec_cache && use_nvcodec()) {
+                    nvcodec_cache = acquire_nvcodec_loader(config_.decoder_pool_size);
+                }
+                if (!nvcodec_cache) {
+                    route_to_cold_or_fail(std::move(item), "GPU decoder unavailable for sidecar");
+                    return;
+                }
+                item.params.cuda_stream = decode_stream_;
+                if (item.is_depth || item.is_normal) {
+                    auto sidecar = decode_cached_sidecar(*nvcodec_cache, item, decode_stream_);
+                    if (!sidecar.is_valid() || sidecar.numel() == 0) {
+                        LOG_WARN("[PipelinedImageLoader] GPU sidecar decode failed for {}",
+                                 lfs::core::path_to_utf8(item.path));
+                        throw std::runtime_error("Invalid sidecar tensor");
+                    }
+                    auto ready_event = record_sidecar_ready_event(decode_stream_);
+                    if (item.is_depth) {
+                        try_complete_pair(item.sequence_id, item.loader_generation,
+                                          std::nullopt, std::nullopt, nullptr,
+                                          std::move(sidecar), std::nullopt, ready_event);
+                    } else {
+                        try_complete_pair(item.sequence_id, item.loader_generation,
+                                          std::nullopt, std::nullopt, nullptr,
+                                          std::nullopt, std::move(sidecar), ready_event);
+                    }
+                } else if (item.is_mask) {
+                    if (!item.jpeg_data) {
+                        throw std::runtime_error("Missing cached mask payload");
+                    }
+                    lfs::core::Tensor mask_tensor;
+                    const auto& bytes = *item.jpeg_data;
+                    const bool is_jpeg2k = bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0x4f;
+                    if (is_jpeg2k) {
+                        mask_tensor = nvcodec_cache->decode_jpeg2k_16bit_from_memory_gpu(
+                            bytes, decode_stream_, false, true, !item.alpha_is_transparency);
+                    } else {
+                        mask_tensor = nvcodec_cache->load_image_from_memory_gpu(
+                            bytes, 1, 0, decode_stream_, DecodeFormat::Mask);
+                    }
+                    if (!mask_tensor.is_valid() || mask_tensor.numel() == 0) {
+                        LOG_WARN("[PipelinedImageLoader] GPU mask decode failed for {}",
+                                 lfs::core::path_to_utf8(item.path));
+                        throw std::runtime_error("Invalid mask tensor");
+                    }
+                    if (mask_tensor.dtype() == lfs::core::DataType::UInt8)
+                        mask_tensor = lfs::core::cuda::normalize_mask_bytes(mask_tensor);
+                    if (item.mask_params.invert)
+                        mask_tensor = mask_tensor * -1.0f + 1.0f;
+                    mask_tensor = finish_mask(mask_tensor, item.mask_params.threshold);
+                    try_complete_pair(item.sequence_id, item.loader_generation,
+                                      std::nullopt, std::move(mask_tensor), nullptr);
+                }
+            } catch (...) {
+                const auto message =
+                    describe_current_exception("non-standard nvImageCodec exception");
+                if (item.is_cache_hit) {
+                    const char* kind = item.is_depth    ? "depth sidecar"
+                                       : item.is_normal ? "normal sidecar"
+                                                        : "mask";
+                    LOG_WARN("[PipelinedImageLoader] Cached {} decode failed for {}; "
+                             "evicting cache entry and reprocessing: {}",
+                             kind,
+                             lfs::core::path_to_utf8(item.path),
+                             message);
+                    invalidate_cache_entry(item.cache_key);
+                }
+                item.is_cache_hit = false;
+                item.needs_processing = true;
+                if (item.raw_bytes.empty() && !item.is_embedded_alpha) {
+                    try {
+                        item.raw_bytes = read_file(item.path);
+                    } catch (...) {
+                        const auto failure_message = describe_current_exception(
+                            "failed to read sidecar for decoder fallback");
+                        std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
+                        const auto kind = item.is_mask    ? SidecarKind::Mask
+                                          : item.is_depth ? SidecarKind::Depth
+                                                          : SidecarKind::Normal;
+                        fail_sidecar_locked(item.sequence_id, item.loader_generation,
+                                            kind, item.path, failure_message, lock);
+                        return;
+                    }
+                }
+                route_to_cold_or_fail(std::move(item), message);
+            }
+        };
+
+        auto drain_hot_sidecars = [&]() -> bool {
+            bool drained = false;
+            std::shared_ptr<NvCodecImageLoader> nvcodec_cache;
+            while (running_) {
+                auto sidecar = hot_sidecar_queue_.try_pop();
+                if (!sidecar)
+                    break;
+                drained = true;
+                decode_sidecar_item(*sidecar, nvcodec_cache);
+            }
+            return drained;
+        };
+
+        auto acquire_ring_leases = [&](const size_t requested) {
+            while (running_) {
+                drain_hot_sidecars();
+                auto leases = decoded_frame_ring_->try_acquire_batch_for(
+                    requested, std::chrono::milliseconds{5});
+                if (!leases.empty() || decoded_frame_ring_->cancelled()) {
+                    return leases;
+                }
+            }
+            return std::vector<std::shared_ptr<DecodedFrameRing::Lease>>{};
+        };
+
         while (running_) {
             batch.clear();
+            drain_hot_sidecars();
             const auto deadline = std::chrono::steady_clock::now() + config_.batch_collect_timeout;
 
             try {
-                auto first = hot_queue_.try_pop_for(config_.output_wait_timeout);
+                const auto wait_timeout = std::min(config_.output_wait_timeout, std::chrono::milliseconds{5});
+                auto first = hot_queue_.try_pop_for(wait_timeout);
                 if (!first)
                     continue;
                 batch.push_back(std::move(*first));
@@ -4113,7 +4292,7 @@ namespace lfs::io {
 
                 if (!decoded_u8_batch_indices.empty()) {
                     const auto acquire_begin = std::chrono::steady_clock::now();
-                    auto leases = decoded_frame_ring_->acquire_batch(decoded_u8_batch_indices.size());
+                    auto leases = acquire_ring_leases(decoded_u8_batch_indices.size());
                     ring_wait += std::chrono::steady_clock::now() - acquire_begin;
                     if (leases.empty()) {
                         if (decoded_frame_ring_->cancelled()) {
@@ -4305,7 +4484,7 @@ namespace lfs::io {
                 if (!rgb_batch_indices.empty()) {
                     used_nvcodec_batch = true;
                     const auto acquire_begin = std::chrono::steady_clock::now();
-                    auto leases = decoded_frame_ring_->acquire_batch(rgb_batch_indices.size());
+                    auto leases = acquire_ring_leases(rgb_batch_indices.size());
                     ring_wait += std::chrono::steady_clock::now() - acquire_begin;
                     if (leases.empty()) {
                         if (decoded_frame_ring_->cancelled()) {
@@ -4808,6 +4987,41 @@ namespace lfs::io {
                         }
                     }
 
+                } else if (item.is_mask && item.is_embedded_alpha) {
+                    // Fallback for a failed cached embedded-alpha sidecar: decode RGBA and
+                    // extract channel 3 (never grayscale RGB luminance) and complete only the mask.
+                    const cudaStream_t alpha_stream = sidecar_stream;
+                    const lfs::core::CUDAStreamGuard stream_guard(alpha_stream);
+                    item.params.cuda_stream = alpha_stream;
+                    const auto decode_params = decode_params_for(item.params);
+                    auto rgba = load_rgba_image_cpu_decoded(
+                        item.path,
+                        item.undistort ? 1 : item.params.resize_factor,
+                        item.undistort ? 0 : item.params.max_width,
+                        alpha_stream,
+                        decodes_16bit(decode_params), !item.alpha_is_transparency,
+                        nullptr,
+                        item.undistort ? lfs::core::MaskSampling::Continuous : item.mask_params.sampling,
+                        false, decodes_float(item.path, decode_params));
+                    auto alpha = rgba.slice(0, 3, 4).squeeze(0).clone();
+                    rgba = {};
+                    alpha.sync_to_stream(alpha_stream);
+                    if (item.undistort) {
+                        const auto scaled = lfs::core::prepare_undistort_params(
+                            *item.undistort,
+                            static_cast<int>(alpha.shape()[1]), static_cast<int>(alpha.shape()[0]),
+                            item.params.resize_factor, item.params.max_width);
+                        const UndistortSlotGuard slot;
+                        alpha = lfs::core::undistort_mask_area(
+                            alpha, scaled, alpha_stream, item.mask_params.sampling);
+                    }
+                    if (item.mask_params.invert)
+                        alpha = alpha * -1.0f + 1.0f;
+                    alpha = finish_mask(alpha, item.mask_params.threshold);
+                    auto ready_event = record_sidecar_ready_event(alpha_stream);
+                    try_complete_pair(item.sequence_id, item.loader_generation,
+                                      std::nullopt, std::move(alpha), nullptr,
+                                      std::nullopt, std::nullopt, ready_event);
                 } else if (item.is_mask || item.is_depth) {
                     const cudaStream_t aux_stream = sidecar_stream;
                     const lfs::core::CUDAStreamGuard stream_guard(aux_stream);

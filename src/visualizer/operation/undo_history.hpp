@@ -119,12 +119,13 @@ namespace lfs::vis::op {
             std::chrono::steady_clock::time_point started_at;
         };
 
-        void clearStack(std::deque<UndoEntryPtr>& stack, size_t& bytes);
-        void clearLocked();
+        void clearStack(std::deque<UndoEntryPtr>& stack, size_t& bytes,
+                        std::vector<UndoEntryPtr>* retired = nullptr);
+        void clearLocked(std::vector<UndoEntryPtr>* retired = nullptr);
         void updateAvailabilityLocked();
-        void trimUndoStack();
-        void trimRedoStack();
-        void resetRedoStack();
+        void trimUndoStack(std::vector<UndoEntryPtr>* retired = nullptr);
+        void trimRedoStack(std::vector<UndoEntryPtr>* retired = nullptr);
+        void resetRedoStack(std::vector<UndoEntryPtr>* retired = nullptr);
         void notifyObservers();
         void bumpGenerationLocked();
         [[nodiscard]] size_t transactionBytesLocked() const;

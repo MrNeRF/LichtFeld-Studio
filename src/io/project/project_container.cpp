@@ -4518,6 +4518,21 @@ namespace lfs::io::project {
                     records.size(),
                     std::max(1u, std::thread::hardware_concurrency()));
                 std::vector<std::jthread> workers;
+                struct FramedDecodeUnwindGuard {
+                    std::mutex& mutex;
+                    std::condition_variable& cv;
+                    bool& read_done;
+                    bool& read_failed;
+                    ~FramedDecodeUnwindGuard() {
+                        {
+                            std::scoped_lock lock(mutex);
+                            if (!read_done) {
+                                read_failed = true;
+                            }
+                        }
+                        cv.notify_all();
+                    }
+                } decode_unwind_guard{worker_mutex, worker_cv, read_done, read_failed};
                 const auto workers_started = std::chrono::steady_clock::now();
                 try {
                     workers.reserve(worker_count);

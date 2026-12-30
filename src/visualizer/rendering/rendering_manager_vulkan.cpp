@@ -159,59 +159,16 @@ namespace lfs::vis {
             return state;
         }
 
-        struct LiveModelLockBundle {
-            std::shared_lock<std::shared_mutex> lock;
-            const lfs::core::Scene* scene = nullptr;
-            LiveModelLockBundle() = default;
-            LiveModelLockBundle(std::shared_lock<std::shared_mutex>&& l, const lfs::core::Scene* s)
-                : lock(std::move(l)),
-                  scene(s) {
-                if (scene && lock.owns_lock()) {
-                    scene->noteLiveModelLockAcquired();
-                }
-            }
-            LiveModelLockBundle(LiveModelLockBundle&& other) noexcept
-                : lock(std::move(other.lock)),
-                  scene(other.scene) {
-                other.scene = nullptr;
-            }
-            LiveModelLockBundle& operator=(LiveModelLockBundle&& other) noexcept {
-                if (this != &other) {
-                    if (scene && lock.owns_lock()) {
-                        scene->noteLiveModelLockReleased();
-                    }
-                    lock = std::move(other.lock);
-                    scene = other.scene;
-                    other.scene = nullptr;
-                }
-                return *this;
-            }
-            ~LiveModelLockBundle() {
-                if (scene && lock.owns_lock()) {
-                    scene->noteLiveModelLockReleased();
-                }
-            }
-            LiveModelLockBundle(const LiveModelLockBundle&) = delete;
-            LiveModelLockBundle& operator=(const LiveModelLockBundle&) = delete;
-            [[nodiscard]] bool owns_lock() const { return lock.owns_lock(); }
-        };
-
-        [[nodiscard]] std::optional<LiveModelLockBundle> acquireLiveModelRenderLock(
+        [[nodiscard]] std::optional<lfs::core::Scene::LiveModelSharedLock> acquireLiveModelRenderLock(
             const SceneManager* const scene_manager,
             const bool try_lock = false) {
             if (const auto* tm = scene_manager ? scene_manager->getTrainerManager() : nullptr) {
                 if (const auto* trainer = tm->getTrainer()) {
-                    const lfs::core::Scene* scene = trainer->getScene();
-                    if (try_lock) {
-                        std::shared_lock<std::shared_mutex> candidate(
-                            trainer->getRenderMutex(), std::try_to_lock);
-                        if (!candidate.owns_lock()) {
-                            return std::nullopt;
-                        }
-                        return LiveModelLockBundle(std::move(candidate), scene);
+                    lfs::core::Scene::LiveModelSharedLock guard(&trainer->getRenderMutex(), try_lock);
+                    if (!guard.acquired()) {
+                        return std::nullopt;
                     }
-                    return LiveModelLockBundle(
-                        std::shared_lock<std::shared_mutex>(trainer->getRenderMutex()), scene);
+                    return guard;
                 }
             }
             return std::nullopt;
@@ -3143,12 +3100,15 @@ namespace lfs::vis {
         }
 
         // Training previews never wait for a step-boundary read, including
-        // discrete layout resizes. On contention, retain the previous matching
-        // frame and retry on the next cadence tick; the GUI commits a staged
-        // layout only after matches_viewport_extent reports a fresh output.
-        // This also applies without a cached frame: model growth can hold the
-        // exclusive lock while waiting for chunk binding on this viewer thread.
-        const bool training_try_lock = is_training;
+        // discrete layout resizes and Starting/Stopping transitions while the
+        // worker may still hold render_mutex_ exclusively. On contention,
+        // retain the previous matching frame and retry on the next cadence tick.
+        const bool trainer_may_mutate =
+            is_training ||
+            (trainer_manager &&
+             (trainer_manager->getState() == TrainingState::Starting ||
+              trainer_manager->getState() == TrainingState::Stopping));
+        const bool training_try_lock = trainer_may_mutate;
         auto render_lock = acquireLiveModelRenderLock(scene_manager, training_try_lock);
         const bool render_lock_contended = training_try_lock && !render_lock.has_value() &&
                                            scene_manager && scene_manager->getTrainerManager() &&
@@ -3249,7 +3209,9 @@ namespace lfs::vis {
             has_render_content =
                 has_visible_gaussian_model || has_point_cloud || has_comparison_point_cloud || has_meshes || has_environment;
         };
-        refresh_content_flags();
+        if (!render_lock_contended) {
+            refresh_content_flags();
+        }
         if (context.offscreen_capture && !has_visible_gaussian_model && has_point_cloud)
             return {.offscreen_unsupported = true};
         const size_t model_ptr = comparison_identity != 0 ? comparison_identity

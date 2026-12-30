@@ -53,15 +53,14 @@ namespace lfs::vis::gui {
             return std::make_shared<lfs::core::Tensor>(tensor->clone());
         }
 
-        [[nodiscard]] std::optional<std::shared_lock<std::shared_mutex>> acquireLiveModelRenderLock(
+        [[nodiscard]] lfs::core::Scene::LiveModelSharedLock acquireLiveModelRenderLock(
             const lfs::vis::SceneManager& scene_manager) {
-            std::optional<std::shared_lock<std::shared_mutex>> lock;
             if (const auto* tm = scene_manager.getTrainerManager()) {
                 if (const auto* trainer = tm->getTrainer()) {
-                    lock.emplace(trainer->getRenderMutex());
+                    return lfs::core::Scene::LiveModelSharedLock(&trainer->getRenderMutex());
                 }
             }
-            return lock;
+            return lfs::core::Scene::LiveModelSharedLock(nullptr);
         }
 
     } // namespace

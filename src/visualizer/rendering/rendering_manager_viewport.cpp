@@ -47,15 +47,26 @@ namespace lfs::vis {
             return error.find("tile-instance prefix sum overflowed signed 32-bit capacity") !=
                    std::string_view::npos;
         }
-        [[nodiscard]] std::optional<std::shared_lock<std::shared_mutex>> acquireLiveModelRenderLock(
-            const SceneManager* const scene_manager) {
-            std::optional<std::shared_lock<std::shared_mutex>> lock;
+        [[nodiscard]] bool isTrainerConcurrentlyMutating(const SceneManager* const scene_manager) {
+            const auto* tm = scene_manager ? scene_manager->getTrainerManager() : nullptr;
+            if (!tm) {
+                return false;
+            }
+            const auto state = tm->getState();
+            return tm->isTrainingActive() ||
+                   state == TrainingState::Starting ||
+                   state == TrainingState::Stopping;
+        }
+
+        [[nodiscard]] lfs::core::Scene::LiveModelSharedLock acquireLiveModelRenderLock(
+            const SceneManager* const scene_manager,
+            const bool try_lock = false) {
             if (const auto* tm = scene_manager ? scene_manager->getTrainerManager() : nullptr) {
                 if (const auto* trainer = tm->getTrainer()) {
-                    lock.emplace(trainer->getRenderMutex());
+                    return lfs::core::Scene::LiveModelSharedLock(&trainer->getRenderMutex(), try_lock);
                 }
             }
-            return lock;
+            return lfs::core::Scene::LiveModelSharedLock(nullptr, try_lock);
         }
 
         [[nodiscard]] bool previewRenderNeedsTiling(const int width, const int height) {
@@ -638,14 +649,7 @@ namespace lfs::vis {
             return {};
         }
 
-        std::optional<std::shared_lock<std::shared_mutex>> render_lock;
-        if (const auto* tm = viewport_interaction_context_.scene_manager
-                                 ? viewport_interaction_context_.scene_manager->getTrainerManager()
-                                 : nullptr) {
-            if (const auto* trainer = tm->getTrainer()) {
-                render_lock.emplace(trainer->getRenderMutex());
-            }
-        }
+        const auto render_lock = acquireLiveModelRenderLock(viewport_interaction_context_.scene_manager);
 
         auto readback_result = engine_->readbackGpuFrameColor(*viewport_artifact_service_.gpuFrame());
         if (!readback_result) {
@@ -746,7 +750,7 @@ namespace lfs::vis {
                 focal_length_mm,
                 width,
                 height,
-                render_lock.has_value(),
+                render_lock.owns_lock(),
                 background_color_override,
                 orthographic_override,
                 ortho_scale_override,
@@ -762,7 +766,7 @@ namespace lfs::vis {
             focal_length_mm,
             width,
             height,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             std::nullopt,
             orthographic_override,
             ortho_scale_override,
@@ -884,7 +888,7 @@ namespace lfs::vis {
             focal_length_mm,
             width,
             height,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             expected_depth,
             std::nullopt,
             background_color_override,
@@ -1014,7 +1018,7 @@ namespace lfs::vis {
                 focal_length_mm,
                 width,
                 height,
-                render_lock.has_value(),
+                render_lock.owns_lock(),
                 background_color_override,
                 orthographic_override,
                 ortho_scale_override,
@@ -1031,7 +1035,7 @@ namespace lfs::vis {
             focal_length_mm,
             width,
             height,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             std::nullopt,
             orthographic_override,
             ortho_scale_override,
@@ -1085,7 +1089,7 @@ namespace lfs::vis {
         auto image = renderPreviewImageWithState(
             scene_manager, *model, std::move(state), rotation, position,
             lfs::rendering::vFovToFocalLength(fov_degrees), width, height,
-            render_lock.has_value(), intrinsics, false, std::nullopt, std::nullopt,
+            render_lock.owns_lock(), intrinsics, false, std::nullopt, std::nullopt,
             PreviewImageReadback::UInt8Rgb, 1.0f, false, &settings, false);
         releasePreviewImageResources();
         return image;
@@ -1125,7 +1129,7 @@ namespace lfs::vis {
                 focal_length_mm,
                 width,
                 height,
-                render_lock.has_value(),
+                render_lock.owns_lock(),
                 std::nullopt,
                 orthographic_override,
                 ortho_scale_override,
@@ -1142,7 +1146,7 @@ namespace lfs::vis {
             focal_length_mm,
             width,
             height,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             std::nullopt,
             orthographic_override,
             ortho_scale_override,
@@ -1649,7 +1653,7 @@ namespace lfs::vis {
             request.focal_length_mm,
             request.width,
             request.height,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             std::nullopt,
             request.orthographic_override,
             ortho_scale,
@@ -1761,7 +1765,7 @@ namespace lfs::vis {
                         request.focal_length_mm,
                         width,
                         band_height,
-                        render_lock.has_value(),
+                        render_lock.owns_lock(),
                         intrinsics,
                         {0, band_y},
                         {width, height},
@@ -2363,7 +2367,11 @@ namespace lfs::vis {
             return DepthSample::unavailable();
         }
 
-        auto render_lock = acquireLiveModelRenderLock(request.scene_manager);
+        const bool nonblocking = isTrainerConcurrentlyMutating(request.scene_manager);
+        auto render_lock = acquireLiveModelRenderLock(request.scene_manager, nonblocking);
+        if (!render_lock.acquired()) {
+            return DepthSample::unavailable();
+        }
         const auto settings = getSettings();
         SceneRenderState scene_state;
         const lfs::core::SplatData* model = nullptr;
@@ -2417,7 +2425,7 @@ namespace lfs::vis {
             request.frame_view.focal_length_mm,
             request.frame_view.size.x,
             request.frame_view.size.y,
-            render_lock.has_value(),
+            render_lock.owns_lock(),
             true,
             request.frame_view.intrinsics_override,
             std::nullopt,

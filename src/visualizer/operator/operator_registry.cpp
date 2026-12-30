@@ -122,68 +122,97 @@ namespace lfs::vis::op {
     }
 
     void OperatorRegistry::unregisterOperator(BuiltinOp op) {
-        std::lock_guard lock(mutex_);
-        const auto idx = static_cast<size_t>(op);
-        assert(idx < builtins_.size());
+        std::shared_ptr<Operator> cancelled_modal;
+        std::optional<OperatorContext> modal_ctx;
+        {
+            std::lock_guard lock(mutex_);
+            const auto idx = static_cast<size_t>(op);
+            assert(idx < builtins_.size());
 
-        const std::string id = to_string(op);
+            const std::string id = to_string(op);
 
-        if (active_modal_builtin_.load() == op) {
-            if (active_modal_) {
-                if (auto ctx = makeContext()) {
-                    active_modal_->cancel(*ctx);
+            if (active_modal_builtin_.load() == op) {
+                if (active_modal_) {
+                    if (scene_manager_) {
+                        modal_ctx.emplace(*scene_manager_);
+                    }
+                    cancelled_modal = std::move(active_modal_);
                 }
-                active_modal_.reset();
+                setActiveModalBuiltin(BuiltinOp::_Count);
             }
-            setActiveModalBuiltin(BuiltinOp::_Count);
-        }
 
-        builtins_[idx] = RegisteredOperator{};
-        poll_cache_.erase(id);
+            builtins_[idx] = RegisteredOperator{};
+            poll_cache_.erase(id);
+        }
+        if (cancelled_modal && modal_ctx) {
+            cancelled_modal->cancel(*modal_ctx);
+        }
     }
 
     void OperatorRegistry::unregisterOperator(const std::string& class_id) {
-        std::lock_guard lock(mutex_);
+        std::function<void()> cancel_fn;
+        RegisteredOperator removed_reg;
+        {
+            std::lock_guard lock(mutex_);
 
-        if (active_modal_id_ == class_id) {
-            auto it = python_operators_.find(class_id);
-            if (it != python_operators_.end() && it->second.cancel_fn) {
-                it->second.cancel_fn();
+            if (active_modal_id_ == class_id) {
+                auto it = python_operators_.find(class_id);
+                if (it != python_operators_.end() && it->second.cancel_fn) {
+                    cancel_fn = it->second.cancel_fn;
+                }
+                active_modal_id_.clear();
             }
-            active_modal_id_.clear();
-        }
 
-        python_operators_.erase(class_id);
-        poll_cache_.erase(class_id);
+            if (auto it = python_operators_.find(class_id); it != python_operators_.end()) {
+                removed_reg = std::move(it->second);
+                python_operators_.erase(it);
+            }
+            poll_cache_.erase(class_id);
+        }
+        if (cancel_fn) {
+            cancel_fn();
+        }
     }
 
     void OperatorRegistry::unregisterAllPython() {
-        std::lock_guard lock(mutex_);
+        std::shared_ptr<Operator> cancelled_modal;
+        std::optional<OperatorContext> modal_ctx;
+        std::function<void()> cancel_fn;
+        std::unordered_map<std::string, RegisteredOperator> removed_ops;
+        {
+            std::lock_guard lock(mutex_);
 
-        if (active_modal_ && active_modal_builtin_.load() == BuiltinOp::_Count) {
-            if (auto ctx = makeContext()) {
-                active_modal_->cancel(*ctx);
+            if (active_modal_ && active_modal_builtin_.load() == BuiltinOp::_Count) {
+                if (scene_manager_) {
+                    modal_ctx.emplace(*scene_manager_);
+                }
+                cancelled_modal = std::move(active_modal_);
             }
-            active_modal_.reset();
+
+            if (!active_modal_id_.empty()) {
+                auto it = python_operators_.find(active_modal_id_);
+                if (it != python_operators_.end() && it->second.cancel_fn) {
+                    cancel_fn = it->second.cancel_fn;
+                }
+                active_modal_id_.clear();
+            }
+
+            removed_ops.swap(python_operators_);
+
+            std::erase_if(poll_cache_, [this](const auto& pair) {
+                auto builtin = builtin_op_from_string(pair.first);
+                if (builtin.has_value()) {
+                    return !builtins_[static_cast<size_t>(*builtin)].is_registered;
+                }
+                return true;
+            });
         }
-
-        if (!active_modal_id_.empty()) {
-            auto it = python_operators_.find(active_modal_id_);
-            if (it != python_operators_.end() && it->second.cancel_fn) {
-                it->second.cancel_fn();
-            }
-            active_modal_id_.clear();
+        if (cancelled_modal && modal_ctx) {
+            cancelled_modal->cancel(*modal_ctx);
         }
-
-        python_operators_.clear();
-
-        std::erase_if(poll_cache_, [this](const auto& pair) {
-            auto builtin = builtin_op_from_string(pair.first);
-            if (builtin.has_value()) {
-                return !builtins_[static_cast<size_t>(*builtin)].is_registered;
-            }
-            return true;
-        });
+        if (cancel_fn) {
+            cancel_fn();
+        }
     }
 
     std::vector<const OperatorDescriptor*> OperatorRegistry::getAllOperators() const {
@@ -225,24 +254,30 @@ namespace lfs::vis::op {
         return it != python_operators_.end() ? &it->second.descriptor : nullptr;
     }
 
-    bool OperatorRegistry::pollImpl(const RegisteredOperator& reg, const OperatorProperties* props) const {
+    bool OperatorRegistry::pollImpl(std::unique_lock<std::mutex>& lock,
+                                    const RegisteredOperator& reg,
+                                    const OperatorProperties* props) const {
         // A running instance can poll against session state rather than the idle cache.
         if (!props && active_modal_id_.empty() && active_modal_ &&
             reg.descriptor.builtin_id == active_modal_builtin_.load()) {
+            const auto modal = active_modal_;
             auto ctx = makeContext();
-            return ctx && active_modal_->poll(*ctx);
+            ScopedUnlock unlock(lock);
+            return ctx && modal->poll(*ctx);
         }
         if (props != nullptr) {
-            if (reg.poll_fn) {
-                return reg.poll_fn();
+            const auto poll_fn = reg.poll_fn;
+            const auto factory = reg.factory;
+            if (poll_fn) {
+                ScopedUnlock unlock(lock);
+                return poll_fn();
             }
 
-            if (reg.factory) {
-                auto op = reg.factory();
-                if (op) {
-                    auto local_ctx = makeContext();
-                    return local_ctx && op->poll(*local_ctx, props);
-                }
+            if (factory) {
+                auto local_ctx = makeContext();
+                ScopedUnlock unlock(lock);
+                auto op = factory();
+                return op && local_ctx && op->poll(*local_ctx, props);
             }
 
             return false;
@@ -274,15 +309,20 @@ namespace lfs::vis::op {
             }
         }
 
+        const auto poll_fn = reg.poll_fn;
+        const auto factory = reg.factory;
+        auto local_ctx = (!poll_fn && factory) ? makeContext() : std::nullopt;
         bool result = false;
 
-        if (reg.poll_fn) {
-            result = reg.poll_fn();
-        } else if (reg.factory) {
-            auto op = reg.factory();
-            if (op) {
-                auto local_ctx = makeContext();
-                result = local_ctx && op->poll(*local_ctx, nullptr);
+        {
+            ScopedUnlock unlock(lock);
+            if (poll_fn) {
+                result = poll_fn();
+            } else if (factory) {
+                auto op = factory();
+                if (op) {
+                    result = local_ctx && op->poll(*local_ctx, nullptr);
+                }
             }
         }
 
@@ -291,18 +331,18 @@ namespace lfs::vis::op {
     }
 
     bool OperatorRegistry::poll(BuiltinOp op) const {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         const auto idx = static_cast<size_t>(op);
         assert(idx < builtins_.size());
 
         if (!builtins_[idx].is_registered) {
             return false;
         }
-        return pollImpl(builtins_[idx]);
+        return pollImpl(lock, builtins_[idx]);
     }
 
     bool OperatorRegistry::poll(const std::string& class_id) const {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
 
         auto builtin = builtin_op_from_string(class_id);
         if (builtin.has_value()) {
@@ -310,14 +350,14 @@ namespace lfs::vis::op {
             if (!builtins_[idx].is_registered) {
                 return false;
             }
-            return pollImpl(builtins_[idx]);
+            return pollImpl(lock, builtins_[idx]);
         }
 
         const auto it = python_operators_.find(class_id);
         if (it == python_operators_.end()) {
             return false;
         }
-        return pollImpl(it->second);
+        return pollImpl(lock, it->second);
     }
 
     void OperatorRegistry::invalidatePollCache(PollDependency changed) {
@@ -354,21 +394,44 @@ namespace lfs::vis::op {
         const auto poll_fn = reg.poll_fn;
         const auto invoke_fn = reg.invoke_fn;
         const auto modal_fn = reg.modal_fn;
+        const auto factory = reg.factory;
         const bool history_txn = requiresUndoTransaction(reg.descriptor);
-        std::optional<TransactionGuard> transaction;
-        if (history_txn) {
-            transaction.emplace(historyLabel(reg.descriptor, id));
-        }
+        const std::string txn_label = history_txn ? historyLabel(reg.descriptor, id) : std::string{};
 
+        // Never call into UndoHistory (playback_mutex_) or Python poll/invoke callbacks
+        // while holding OperatorRegistry::mutex_ (ABBA with UndoHistory -> invalidatePollCache
+        // and recursive reentrancy / GIL inversion). Keep TransactionGuard scoped strictly
+        // inside ScopedUnlock so even an exception unwinds TransactionGuard BEFORE mutex_
+        // is re-acquired.
         if (invoke_fn) {
-            if (poll_fn && !poll_fn()) {
+            bool allowed = true;
+            OperatorResult result = OperatorResult::CANCELLED;
+            bool modal_transaction_started = false;
+            {
+                ScopedUnlock unlock(lock);
+                std::optional<TransactionGuard> transaction;
+                if (history_txn) {
+                    transaction.emplace(txn_label);
+                }
+                if (poll_fn && !poll_fn()) {
+                    allowed = false;
+                } else {
+                    result = invoke_fn(props_ref);
+                    if (transaction) {
+                        if (result == OperatorResult::RUNNING_MODAL) {
+                            transaction->release();
+                            modal_transaction_started = true;
+                        } else if (result == OperatorResult::FINISHED) {
+                            transaction->commit();
+                        } else {
+                            transaction->rollback();
+                        }
+                    }
+                }
+            }
+            if (!allowed) {
                 return OperatorReturnValue::cancelled();
             }
-
-            const OperatorResult result = [&]() {
-                ScopedUnlock unlock(lock);
-                return invoke_fn(props_ref);
-            }();
 
             if (result == OperatorResult::RUNNING_MODAL && modal_fn) {
                 if (!active_modal_id_.empty() && active_modal_id_ != id) {
@@ -379,25 +442,15 @@ namespace lfs::vis::op {
                 active_modal_id_ = id;
                 modal_props_ = props_ref;
             }
-
-            {
-                ScopedUnlock unlock(lock);
-                finalizeUndoTransaction(transaction ? &*transaction : nullptr,
-                                        result,
-                                        active_modal_has_undo_transaction_);
+            if (history_txn) {
+                active_modal_has_undo_transaction_ = modal_transaction_started;
             }
 
             return {result, {}};
         }
 
-        if (!reg.factory) {
+        if (!factory) {
             LOG_ERROR("Operator has no factory or invoke callback: {}", id);
-            return OperatorReturnValue::cancelled();
-        }
-
-        auto op = reg.factory();
-        if (!op) {
-            LOG_ERROR("Failed to create operator: {}", id);
             return OperatorReturnValue::cancelled();
         }
 
@@ -407,14 +460,39 @@ namespace lfs::vis::op {
             return OperatorReturnValue::cancelled();
         }
 
-        if (!op->poll(*ctx, &props_ref)) {
+        std::shared_ptr<Operator> op;
+        bool allowed = true;
+        OperatorResult result = OperatorResult::CANCELLED;
+        bool modal_transaction_started = false;
+        {
+            ScopedUnlock unlock(lock);
+            std::optional<TransactionGuard> transaction;
+            if (history_txn) {
+                transaction.emplace(txn_label);
+            }
+            op = factory();
+            if (!op) {
+                LOG_ERROR("Failed to create operator: {}", id);
+                allowed = false;
+            } else if (!op->poll(*ctx, &props_ref)) {
+                allowed = false;
+            } else {
+                result = op->invoke(*ctx, props_ref);
+                if (transaction) {
+                    if (result == OperatorResult::RUNNING_MODAL) {
+                        transaction->release();
+                        modal_transaction_started = true;
+                    } else if (result == OperatorResult::FINISHED) {
+                        transaction->commit();
+                    } else {
+                        transaction->rollback();
+                    }
+                }
+            }
+        }
+        if (!allowed) {
             return OperatorReturnValue::cancelled();
         }
-
-        const OperatorResult result = [&]() {
-            ScopedUnlock unlock(lock);
-            return op->invoke(*ctx, props_ref);
-        }();
 
         if (result == OperatorResult::RUNNING_MODAL) {
             if (active_modal_) {
@@ -425,12 +503,8 @@ namespace lfs::vis::op {
             active_modal_ = std::move(op);
             modal_props_ = props_ref;
         }
-
-        {
-            ScopedUnlock unlock(lock);
-            finalizeUndoTransaction(transaction ? &*transaction : nullptr,
-                                    result,
-                                    active_modal_has_undo_transaction_);
+        if (history_txn) {
+            active_modal_has_undo_transaction_ = modal_transaction_started;
         }
 
         return {result, {}};
@@ -547,11 +621,14 @@ namespace lfs::vis::op {
             lock.lock();
 
             if (result == OperatorResult::FINISHED || result == OperatorResult::CANCELLED) {
-                if (result == OperatorResult::CANCELLED && cancel_fn && active_modal_id_ == modal_id) {
-                    cancel_fn();
-                }
+                const bool should_cancel =
+                    (result == OperatorResult::CANCELLED && cancel_fn && active_modal_id_ == modal_id);
                 if (active_modal_id_ == modal_id) {
                     active_modal_id_.clear();
+                }
+                if (should_cancel) {
+                    ScopedUnlock unlock(lock);
+                    cancel_fn();
                 }
             } else if (active_modal_id_ == modal_id) {
                 modal_props_ = props;
@@ -560,9 +637,10 @@ namespace lfs::vis::op {
             const bool finalize_history = (result == OperatorResult::FINISHED || result == OperatorResult::CANCELLED) &&
                                           active_modal_has_undo_transaction_;
             if (finalize_history) {
-                lock.unlock();
-                finalizeUndoTransaction(true, result, active_modal_has_undo_transaction_);
-                lock.lock();
+                active_modal_has_undo_transaction_ = false;
+                ScopedUnlock unlock(lock);
+                bool unused_flag = true;
+                finalizeUndoTransaction(true, result, unused_flag);
             }
 
             return result;
@@ -587,22 +665,29 @@ namespace lfs::vis::op {
 
         lock.lock();
 
+        bool should_cancel_builtin = false;
         if (result == OperatorResult::RUNNING_MODAL || result == OperatorResult::PASS_THROUGH) {
             active_modal_ = std::move(op);
             modal_props_ = props;
         } else if (result == OperatorResult::CANCELLED) {
-            op->cancel(*ctx);
+            should_cancel_builtin = true;
             setActiveModalBuiltin(BuiltinOp::_Count);
         } else {
             setActiveModalBuiltin(BuiltinOp::_Count);
         }
 
+        if (should_cancel_builtin) {
+            ScopedUnlock unlock(lock);
+            op->cancel(*ctx);
+        }
+
         const bool finalize_history = (result == OperatorResult::FINISHED || result == OperatorResult::CANCELLED) &&
                                       active_modal_has_undo_transaction_;
         if (finalize_history) {
-            lock.unlock();
-            finalizeUndoTransaction(true, result, active_modal_has_undo_transaction_);
-            lock.lock();
+            active_modal_has_undo_transaction_ = false;
+            ScopedUnlock unlock(lock);
+            bool unused_flag = true;
+            finalizeUndoTransaction(true, result, unused_flag);
         }
 
         return result;
@@ -612,15 +697,21 @@ namespace lfs::vis::op {
         std::unique_lock lock(mutex_);
 
         if (!active_modal_id_.empty()) {
+            std::function<void()> cancel_fn;
             auto it = python_operators_.find(active_modal_id_);
             if (it != python_operators_.end() && it->second.cancel_fn) {
-                it->second.cancel_fn();
+                cancel_fn = it->second.cancel_fn;
             }
             active_modal_id_.clear();
             const bool finalize_history = active_modal_has_undo_transaction_;
+            active_modal_has_undo_transaction_ = false;
             lock.unlock();
+            if (cancel_fn) {
+                cancel_fn();
+            }
             if (finalize_history) {
-                finalizeUndoTransaction(true, OperatorResult::CANCELLED, active_modal_has_undo_transaction_);
+                bool unused_flag = true;
+                finalizeUndoTransaction(true, OperatorResult::CANCELLED, unused_flag);
             }
             return;
         }
@@ -629,49 +720,65 @@ namespace lfs::vis::op {
             return;
         }
 
-        if (auto ctx = makeContext()) {
-            active_modal_->cancel(*ctx);
-        }
-        active_modal_.reset();
+        auto modal = std::move(active_modal_);
+        auto ctx = makeContext();
         setActiveModalBuiltin(BuiltinOp::_Count);
         const bool finalize_history = active_modal_has_undo_transaction_;
+        active_modal_has_undo_transaction_ = false;
         lock.unlock();
+        if (ctx) {
+            modal->cancel(*ctx);
+        }
         if (finalize_history) {
-            finalizeUndoTransaction(true, OperatorResult::CANCELLED, active_modal_has_undo_transaction_);
+            bool unused_flag = true;
+            finalizeUndoTransaction(true, OperatorResult::CANCELLED, unused_flag);
         }
     }
 
     void OperatorRegistry::clear() {
-        std::unique_lock lock(mutex_);
+        std::function<void()> cancel_fn;
+        std::shared_ptr<Operator> cancelled_modal;
+        std::optional<OperatorContext> modal_ctx;
+        std::unordered_map<std::string, RegisteredOperator> removed_python_ops;
+        bool finalize_history = false;
+        {
+            std::unique_lock lock(mutex_);
 
-        if (!active_modal_id_.empty()) {
-            auto it = python_operators_.find(active_modal_id_);
-            if (it != python_operators_.end() && it->second.cancel_fn) {
-                it->second.cancel_fn();
+            if (!active_modal_id_.empty()) {
+                auto it = python_operators_.find(active_modal_id_);
+                if (it != python_operators_.end() && it->second.cancel_fn) {
+                    cancel_fn = it->second.cancel_fn;
+                }
+                active_modal_id_.clear();
             }
-            active_modal_id_.clear();
-        }
 
-        if (active_modal_) {
-            if (auto ctx = makeContext()) {
-                active_modal_->cancel(*ctx);
+            if (active_modal_) {
+                if (scene_manager_) {
+                    modal_ctx.emplace(*scene_manager_);
+                }
+                cancelled_modal = std::move(active_modal_);
             }
-            active_modal_.reset();
+
+            setActiveModalBuiltin(BuiltinOp::_Count);
+            finalize_history = active_modal_has_undo_transaction_;
+            active_modal_has_undo_transaction_ = false;
+
+            for (auto& reg : builtins_) {
+                reg = RegisteredOperator{};
+            }
+            removed_python_ops.swap(python_operators_);
+            poll_cache_.clear();
+            scene_manager_ = nullptr;
         }
-
-        setActiveModalBuiltin(BuiltinOp::_Count);
-        const bool finalize_history = active_modal_has_undo_transaction_;
-
-        for (auto& reg : builtins_) {
-            reg = RegisteredOperator{};
+        if (cancel_fn) {
+            cancel_fn();
         }
-        python_operators_.clear();
-        poll_cache_.clear();
-        scene_manager_ = nullptr;
-
-        lock.unlock();
+        if (cancelled_modal && modal_ctx) {
+            cancelled_modal->cancel(*modal_ctx);
+        }
         if (finalize_history) {
-            finalizeUndoTransaction(true, OperatorResult::CANCELLED, active_modal_has_undo_transaction_);
+            bool unused_flag = true;
+            finalizeUndoTransaction(true, OperatorResult::CANCELLED, unused_flag);
         }
     }
 

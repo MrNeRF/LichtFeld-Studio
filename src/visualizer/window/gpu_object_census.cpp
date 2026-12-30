@@ -7,10 +7,12 @@
 namespace lfs::vis {
 
     void GpuObjectCensus::onCreate(const GpuObjectKind kind, const std::string_view scope) {
+        const std::lock_guard lock(mutex_);
         ++counts_[Key{kind, std::string(scope)}];
     }
 
     void GpuObjectCensus::onDestroy(const GpuObjectKind kind, const std::string_view scope) {
+        const std::lock_guard lock(mutex_);
         const Key key{kind, std::string(scope)};
         const auto it = counts_.find(key);
         if (it == counts_.end() || it->second <= 0) {
@@ -27,6 +29,7 @@ namespace lfs::vis {
     }
 
     std::vector<GpuObjectCensusRow> GpuObjectCensus::report() const {
+        const std::lock_guard lock(mutex_);
         std::vector<GpuObjectCensusRow> rows;
         rows.reserve(counts_.size());
         for (const auto& [key, count] : counts_) {
@@ -44,6 +47,7 @@ namespace lfs::vis {
     }
 
     bool GpuObjectCensus::underflowFlagged() const noexcept {
+        const std::lock_guard lock(mutex_);
         return underflow_flagged_;
     }
 

@@ -459,6 +459,7 @@ namespace lfs::vis {
         }
         offscreen_interop_.reset();
         if (rendering_manager_) {
+            rendering_manager_->stopCameraMetricsWorker();
             rendering_manager_->releaseSceneModelResources();
             rendering_manager_->setShaderService(nullptr);
         }
@@ -1578,6 +1579,21 @@ namespace lfs::vis {
         if (gui_manager_) {
             gui_manager_->asyncTasks().shutdownAprilTagScan();
             gui_manager_->asyncTasks().shutdownExport();
+        }
+        // Unconditionally release any MCP/Python waiters blocked on pending training
+        // start preparation before stopping HTTP servers or workers (covers RendererDead
+        // and exceptional exits). Cancel ProjectLifecycle's pending preparation first so
+        // its state stays consistent before trainer_manager_ notifies waiters.
+        if (project_lifecycle_) {
+            project_lifecycle_->cancelTrainingStartPreparation();
+        }
+        if (trainer_manager_) {
+            trainer_manager_->finishTrainingStartPreparation(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Cancelled,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Training start cancelled during viewer shutdown",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
         }
 
         std::function<void()> shutdown_callback;
@@ -4279,6 +4295,7 @@ namespace lfs::vis {
             gui_manager_->shutdownVulkanViewportPass();
         }
         if (rendering_manager_) {
+            rendering_manager_->stopCameraMetricsWorker();
             rendering_manager_->releaseSceneModelResources();
         }
         if (window_manager_) {
@@ -4319,6 +4336,12 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::run() {
+        struct ShutdownOnExit {
+            VisualizerImpl* self;
+            ~ShutdownOnExit() {
+                self->beginShutdown("run_exit");
+            }
+        } shutdown_on_exit{this};
         main_loop_->run();
     }
 

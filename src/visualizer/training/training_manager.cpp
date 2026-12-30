@@ -424,10 +424,10 @@ namespace lfs::vis {
                 return {};
             }
 
-            return [context, viewer](lfs::core::TensorShape shape,
-                                     const size_t capacity,
-                                     const lfs::core::DataType dtype,
-                                     const std::string_view name) -> lfs::core::Tensor {
+            return [context](lfs::core::TensorShape shape,
+                             const size_t capacity,
+                             const lfs::core::DataType dtype,
+                             const std::string_view name) -> lfs::core::Tensor {
                 auto allocate = [context,
                                  shape = std::move(shape),
                                  capacity,
@@ -459,17 +459,10 @@ namespace lfs::vis {
                     return std::move(*tensor);
                 };
 
-                if (viewer && !viewer->isOnViewerThread()) {
-                    return post_work_and_wait(
-                        [viewer](Visualizer::WorkItem work) {
-                            return viewer->postWork(std::move(work));
-                        },
-                        std::move(allocate),
-                        []() -> lfs::core::Tensor {
-                            throw lfs::core::TensorError(
-                                "Vulkan-external training tensor allocation cancelled during viewer shutdown");
-                        });
-                }
+                // Execute directly on the calling thread: VulkanContext external-memory
+                // import is thread-safe, and hopping synchronously to the viewer thread
+                // while holding render_mutex_ / model_access_mutex_ deadlocks against any
+                // viewer-thread render lock acquisition.
                 return allocate();
             };
         }
@@ -1226,23 +1219,9 @@ namespace lfs::vis {
                     return makeSplatExportableInteropAllocator(
                         *vk_ctx, *splat_storage_, &splat_interop_parent_);
                 };
-                auto interop_alloc_result = viewer_ && !viewer_->isOnViewerThread()
-                                                ? post_work_and_wait(
-                                                      [this](Visualizer::WorkItem work) {
-                                                          return viewer_->postWork(std::move(work));
-                                                      },
-                                                      make_interop_allocator,
-                                                      []() -> lfs::Result<lfs::core::SplatTensorAllocator> {
-                                                          return lfs::Result<lfs::core::SplatTensorAllocator>(
-                                                              lfs::make_error(lfs::ErrorInit{
-                                                                  .code = lfs::ErrorCode::Cancelled,
-                                                                  .domain = lfs::ErrorDomain::Vulkan,
-                                                                  .user_message =
-                                                                      "Vulkan interop import cancelled during viewer shutdown",
-                                                                  .detection = LFS_SOURCE_SITE_CURRENT(),
-                                                              }));
-                                                      })
-                                                : make_interop_allocator();
+                // Execute directly on the calling thread: VulkanContext importExportableBlock
+                // and bindNewChunks are thread-safe, avoiding viewer-thread AB-BA deadlocks.
+                auto interop_alloc_result = make_interop_allocator();
                 if (interop_alloc_result) {
                     splat_interop_allocator_ = std::move(*interop_alloc_result);
                     tensor_allocator = splat_interop_allocator_;
@@ -1398,17 +1377,11 @@ namespace lfs::vis {
         }
 
         if (splat_interop_parent_) {
-            const auto bind_new_chunks = [this] {
-                return splat_interop_parent_->bindNewExportableChunks(*splat_storage_->block);
-            };
-            const bool bound = viewer_ && !viewer_->isOnViewerThread()
-                                   ? post_work_and_wait(
-                                         [this](Visualizer::WorkItem work) {
-                                             return viewer_->postWork(std::move(work));
-                                         },
-                                         bind_new_chunks,
-                                         [] { return false; })
-                                   : bind_new_chunks();
+            // Bind new sparse chunks directly on the training thread rather than
+            // synchronously posting to the viewer thread while render_mutex_ and
+            // combined_model_mutex_ are held exclusively (AB-BA deadlock with
+            // viewer-thread render/depth/selection locks).
+            const bool bound = splat_interop_parent_->bindNewExportableChunks(*splat_storage_->block);
             if (!bound) {
                 LOG_ERROR("Exportable Vulkan bindNewChunks after grow failed; restoring capacity");
                 splat_storage_->restoreCapacity(old_capacity, old_bytes, old_generation);
@@ -1468,7 +1441,10 @@ namespace lfs::vis {
                     loss_buffer_.clear();
                 }
                 clearEvaluationMetrics();
-                last_error_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(last_error_mutex_);
+                    last_error_.clear();
+                }
                 last_training_error_.clear();
             }
         });
@@ -2295,15 +2271,18 @@ namespace lfs::vis {
 
         const auto reject_start = [this](std::string message, const lfs::ErrorCode code) {
             LOG_ERROR("Cannot start training: {}", message);
-            last_error_ = std::move(message);
-            lfs::Error typed = training_start_error(last_error_, code);
+            {
+                std::lock_guard lock(last_error_mutex_);
+                last_error_ = message;
+            }
+            lfs::Error typed = training_start_error(message, code);
             state::TrainingCompleted{
                 .iteration = 0,
                 .final_loss = 0.0f,
                 .elapsed_seconds = 0.0f,
                 .success = false,
                 .user_stopped = false,
-                .error = last_error_,
+                .error = message,
                 .error_info = core::to_wire_error(typed)}
                 .emit();
             last_training_error_.set(std::move(typed));
@@ -3117,6 +3096,38 @@ namespace lfs::vis {
         completion_pending_.store(true, std::memory_order_release);
 
         last_training_error_.clear();
+        bool worker_launched = false;
+        struct LaunchRollbackGuard {
+            TrainerManager* self;
+            bool* launched;
+            ~LaunchRollbackGuard() {
+                if (*launched) {
+                    return;
+                }
+                const auto err = training_initialization_error(
+                    "Failed to launch training initialization thread");
+                {
+                    std::lock_guard lock(self->initialization_mutex_);
+                    self->training_preparation_pending_ = false;
+                    self->initialization_complete_ = true;
+                    if (!self->initialization_error_) {
+                        self->initialization_error_ = err;
+                    }
+                }
+                self->initialization_cv_.notify_all();
+                {
+                    std::lock_guard lock(self->completion_mutex_);
+                    self->training_joined_ = true;
+                    self->pending_completion_.reset();
+                }
+                self->completion_pending_.store(false, std::memory_order_release);
+                self->completion_cv_.notify_all();
+                if (self->state_machine_.getState() == TrainingState::Starting) {
+                    (void)self->state_machine_.transitionTo(TrainingState::Ready);
+                }
+            }
+        } rollback_guard{this, &worker_launched};
+
         syncCropBox();
         auto worker = std::make_unique<std::jthread>(
             [this](const std::stop_token stop_token) {
@@ -3127,6 +3138,7 @@ namespace lfs::vis {
             training_stop_source_ = worker->get_stop_source();
             initialization_thread_ = std::move(worker);
         }
+        worker_launched = true;
         training_thread_cv_.notify_one();
     }
 
@@ -3830,7 +3842,10 @@ namespace lfs::vis {
             const bool user_stopped = stop_token.stop_requested();
             if (!user_stopped) {
                 LOG_ERROR("Training initialization failed: {}", error_message);
-                last_error_ = error_message;
+                {
+                    std::lock_guard lock(last_error_mutex_);
+                    last_error_ = error_message;
+                }
                 last_training_error_.set(typed);
             }
 
@@ -3997,7 +4012,10 @@ namespace lfs::vis {
                                                 const bool resource_exhausted,
                                                 const std::optional<lfs::Error>& typed_error) {
         if (!error.empty()) {
-            last_error_ = error;
+            {
+                std::lock_guard lock(last_error_mutex_);
+                last_error_ = error;
+            }
             LOG_ERROR("Training error: {}", error);
         }
         if (typed_error) {
@@ -4117,21 +4135,27 @@ namespace lfs::vis {
         const int camera_id,
         const bool include_ssim,
         const lfs::training::Trainer::CameraMetricsAppearanceConfig& appearance) const {
-        std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
-
-        if (!trainer_) {
-            return std::unexpected("trainer unavailable");
+        std::shared_ptr<lfs::training::Trainer> trainer;
+        std::shared_ptr<lfs::core::Camera> cam;
+        {
+            std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
+            if (!trainer_) {
+                return std::unexpected("trainer unavailable");
+            }
+            if (!scene_) {
+                return std::unexpected("scene unavailable");
+            }
+            trainer = trainer_;
+            cam = scene_->getCameraByUid(camera_id);
         }
-        if (!scene_) {
-            return std::unexpected("scene unavailable");
-        }
 
-        const auto cam = scene_->getCameraByUid(camera_id);
         if (!cam) {
             return std::unexpected(std::format("camera {} not found", camera_id));
         }
 
-        return trainer_->computeCameraMetrics(*cam, include_ssim, appearance);
+        // Release trainer_lifetime_mutex_ before acquiring render_mutex_ inside
+        // computeCameraMetrics to avoid three-thread lock inversion with project writes.
+        return trainer->computeCameraMetrics(*cam, include_ssim, appearance);
     }
 
     bool TrainerManager::hasInitializedTrainer() const {

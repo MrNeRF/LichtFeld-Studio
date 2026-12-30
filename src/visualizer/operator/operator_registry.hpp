@@ -94,7 +94,8 @@ namespace lfs::vis::op {
 
         void setActiveModalBuiltin(BuiltinOp op); // Called with mutex_ held.
         [[nodiscard]] std::optional<OperatorContext> makeContext() const;
-        [[nodiscard]] bool pollImpl(const RegisteredOperator& reg,
+        [[nodiscard]] bool pollImpl(std::unique_lock<std::mutex>& lock,
+                                    const RegisteredOperator& reg,
                                     const OperatorProperties* props = nullptr) const;
         OperatorReturnValue invokeImpl(std::unique_lock<std::mutex>& lock,
                                        RegisteredOperator& reg, const std::string& id,

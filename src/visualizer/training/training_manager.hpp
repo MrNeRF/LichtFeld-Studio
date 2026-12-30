@@ -284,8 +284,11 @@ namespace lfs::vis {
         // Wait for training to complete (blocking)
         [[nodiscard]] bool waitForCompletion();
 
-        // Get last error message
-        const std::string& getLastError() const { return last_error_; }
+        // Get last error message (thread-safe snapshot)
+        [[nodiscard]] std::string getLastError() const {
+            std::lock_guard lock(last_error_mutex_);
+            return last_error_;
+        }
 
         // Most recent training failure as a typed error. During an
         // active run this may briefly differ from the legacy getLastError()
@@ -457,6 +460,7 @@ namespace lfs::vis {
         bool finalizing_ready_publication_ = false;
         mutable std::mutex pending_fresh_start_mutex_;
         std::optional<PendingFreshStartSnapshot> pending_fresh_start_;
+        mutable std::mutex last_error_mutex_;
         std::string last_error_;
         core::ErrorLatch last_training_error_;
         mutable std::mutex state_mutex_;

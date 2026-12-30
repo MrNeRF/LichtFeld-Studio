@@ -105,7 +105,7 @@ namespace lfs::vis::op {
     ModelReadGuard::ModelReadGuard(training::Trainer* const trainer) : trainer_(trainer) {
         if (!trainer_)
             return;
-        render_lock_ = std::shared_lock(trainer_->getRenderMutex());
+        render_lock_ = core::Scene::LiveModelSharedLock(&trainer_->getRenderMutex());
         access_lock_ = std::shared_lock(trainer_->getModelAccessMutex());
         (void)trainer_->beginModelRead(stream_);
     }

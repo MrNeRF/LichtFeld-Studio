@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "geometry/model_registration.hpp"
@@ -35,7 +36,8 @@ namespace lfs::vis::op {
     private:
         training::Trainer* trainer_;
         cudaStream_t stream_ = core::getCurrentCUDAStream();
-        std::shared_lock<std::shared_mutex> render_lock_, access_lock_;
+        core::Scene::LiveModelSharedLock render_lock_;
+        std::shared_lock<std::shared_mutex> access_lock_;
     };
 
 } // namespace lfs::vis::op
