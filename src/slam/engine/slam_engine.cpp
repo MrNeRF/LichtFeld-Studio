@@ -31,6 +31,7 @@ namespace lfs::slam::engine {
         constexpr int32_t kStrictMatchDot = 192000; // cos > ~0.73 (angular < ~0.75 rad)
         constexpr int32_t kFuseMatchDot = 198000;   // cos > ~0.755 (angular < ~0.71 rad)
         constexpr size_t kFirstMonoCalibrationKeyframes = 15;
+        constexpr double kMinPolishSeconds = 0.5;
         // Heuristics: leave sparse bootstrap alone and judge translation relative to scene scale.
         constexpr size_t kMinShortBaselineLandmarks = 110;
         constexpr double kShortBaselineRangeRatio = 0.01;
@@ -17182,12 +17183,13 @@ namespace lfs::slam::engine {
             vi_state.active && vi_state.map_rescaled && vi_state.deskewed && clean_vi_fit;
         const int max_polish_passes =
             (can_run_highres || metric_deskewed_rig) ? 1 : (opt_mono_intrinsics ? 4 : 2);
+        const double reserve_stage3d = !opt_mono_intrinsics ? std::min(16.0, 0.25 * total_budget) : 0.0;
+        const auto remaining_polish = [&] {
+            const double elapsed = std::chrono::duration<double>(Clock::now() - ba_start).count();
+            return total_budget - elapsed - reserve_stage3d;
+        };
         for (int polish = 0; polish < max_polish_passes && stats.applied && !stop_.stop_requested(); ++polish) {
-            const double elapsed_p =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double reserve_stage3d = !opt_mono_intrinsics ? std::min(16.0, 0.25 * total_budget) : 0.0;
-            const double rem_budget = total_budget - elapsed_p - reserve_stage3d;
-            if (rem_budget <= (polish == 0 ? 0.8 : 0.6))
+            if (remaining_polish() <= (polish == 0 ? 0.8 : 0.6))
                 break;
             if (polish > 0 && !prev_intr_shifted && prev_pass_links < 200)
                 break;
@@ -17221,30 +17223,28 @@ namespace lfs::slam::engine {
                     if (!near_applied)
                         sel.push_back(seed);
                 }
-                if (!sel.empty() && applyDeferredLoopSeeds(sel) > 0 && !stop_.stop_requested()) {
+                if (!sel.empty() && !stop_.stop_requested() && applyDeferredLoopSeeds(sel) > 0) {
                     applied_polish_seeds = true;
-                    links += enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, nullptr, gate_px,
-                                                       /*wide_baseline=*/true);
+                    // Prefer settling the loop to looking for more matches on a tight budget.
+                    if (!stop_.stop_requested() && remaining_polish() > kMinPolishSeconds)
+                        links += enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, nullptr, gate_px,
+                                                           /*wide_baseline=*/true);
                 }
             }
             prev_pass_links = links;
             const double rel_drop = (stats.initial_cost - stats.final_cost) / std::max(1.0, stats.initial_cost);
-            const double elapsed_b =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double avail_b = std::max(0.0, total_budget - elapsed_b - reserve_stage3d);
             // Keep the full budget after loop corrections or an uncertain post-BA VI fit.
             if (applied_polish_seeds)
                 short_rig_polish = false;
-            double pass_cap = applied_polish_seeds ? 24.0 : 20.0;
+            double pass_budget = detail::polishBaBudget(remaining_polish(), applied_polish_seeds);
             if ((short_rig_polish || metric_deskewed_rig) && clean_vi_fit &&
                 std::abs(vi_state.last_rescale - 1.0) <= 0.015) {
-                pass_cap = metric_deskewed_rig ? 7.5 : 12.0;
+                pass_budget = std::min(pass_budget, metric_deskewed_rig ? 7.5 : 12.0);
             }
-            const double pass_budget = std::min(pass_cap, avail_b);
             const bool worth_running =
                 (polish == 0) ? (links >= 100 || rel_drop >= 1e-3 || !polish_seeds.empty())
                               : (links >= 150 || prev_intr_shifted);
-            if (pass_budget <= 0.5 || !worth_running || stop_.stop_requested())
+            if (pass_budget <= 0.0 || !worth_running || stop_.stop_requested())
                 break;
 
             const auto cal_pre_pass = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
@@ -17260,8 +17260,13 @@ namespace lfs::slam::engine {
                 polish == 0 ? std::clamp(stats.final_lambda, 1e-6, 1e-2) : 1e-5,
                 rigid_ba_outlier_chi2,
                 polish == 0 ? 55.0 : 35.0);
-            if (!pass_p.applied)
+            if (!pass_p.applied) {
+                if (applied_polish_seeds && pass_p.budget_exhausted && !stop_.stop_requested()) {
+                    stats.budget_exhausted = true;
+                    LOG_WARN("Global BA ran out of time before accepting a step after loop correction");
+                }
                 break;
+            }
             stats.iterations += pass_p.iterations;
             stats.outlier_edges += pass_p.outlier_edges;
             stats.final_cost = pass_p.final_cost;
@@ -17591,6 +17596,14 @@ namespace lfs::slam::engine {
     }
 
     namespace detail {
+        double polishBaBudget(const double remaining_seconds, const bool loop_applied) {
+            // A committed loop has already warped poses and fused tracks. Give BA a
+            // chance to settle them before filtering, even if the warp used the last slice.
+            if (loop_applied)
+                return std::clamp(remaining_seconds, kMinPolishSeconds, 24.0);
+            return remaining_seconds > kMinPolishSeconds ? std::min(remaining_seconds, 20.0) : 0.0;
+        }
+
         OdometryGate judgeLoopAgainstOdometry(const bool rig, const bool free_scale, const size_t hops,
                                               const double arc_len, const double median_span,
                                               const double warp_rot_deg, const double warp_abs_log_s,

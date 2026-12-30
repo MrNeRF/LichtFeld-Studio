@@ -161,6 +161,9 @@ namespace lfs::slam::engine {
         // another on another scale. Tracked scale drifts or breaks, but does not dip and return.
         [[nodiscard]] std::vector<uint8_t> isolatedScaleDips(std::span<const LoopScaleClaim> claims);
 
+        // Zero skips optional polish. A loop already applied to the map needs a follow-up solve.
+        [[nodiscard]] double polishBaBudget(double remaining_seconds, bool loop_applied);
+
         // Largest frozen tracking cost a High-Res refinement may leave behind.
         [[nodiscard]] double frozenCostLimit(double pre_cost, size_t edge_count);
     } // namespace detail
