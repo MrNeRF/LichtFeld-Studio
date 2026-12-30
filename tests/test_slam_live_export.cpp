@@ -3438,6 +3438,95 @@ TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTar
         lfs::core::free_image(data);
     }
     EXPECT_GE(checked, 30u);
+
+    // The tracker can mark a restart on the trajectory while publishing
+    // the refined pose for that exposure separately as a keyframe.
+    snap.trajectory[15].starts_segment = true;
+    snap.trajectory[30].starts_segment = true;
+    snap.trajectory[30].source_pts = INT64_MIN; // Match this image by timestamp.
+    snap.cameras[3].starts_segment = true;
+    const auto candidates = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(candidates.size(), kTracked);
+    for (size_t i : {15u, 30u, 45u}) {
+        EXPECT_EQ(candidates[i].id, snap.cameras[i / 15].id);
+        EXPECT_TRUE(candidates[i].starts_segment);
+        EXPECT_FALSE(candidates[i - 1].starts_segment);
+    }
+    EXPECT_FALSE(snap.cameras[1].starts_segment);
+    EXPECT_FALSE(snap.trajectory[45].starts_segment);
+}
+
+TEST(SlamColmapExport, RollingShutterMotionStopsAtOmittedTrajectoryRestarts) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory dir("lfs-motion-restart");
+    Snapshot snap;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.fx = snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+    snap.rolling_shutter_readout_s = 0.012;
+    const auto rgb = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    // Each segment moves at 0.1 units/s. The jump at frame 4 is not camera motion.
+    for (uint32_t i = 0; i < 10; ++i) {
+        CameraSample sample;
+        sample.id = i;
+        sample.timestamp = i * 0.1;
+        sample.center.x = 0.1 * sample.timestamp + (i >= 4 ? 10.0 : 0.0);
+        sample.starts_segment = i == 4 || i == 9;
+        sample.sharpness = (i == 4 || i == 5) ? 1.0f : 80.0f;
+        sample.source_image_path = dir.path / std::format("{}.jpg", i);
+        sample.image_width = 64;
+        sample.image_height = 48;
+        lfs::core::save_image_u8(sample.source_image_path, rgb, 90);
+        if (i == 6) {
+            sample.has_velocity_camera = true;
+            sample.velocity_camera.x = 1.25;
+        }
+        snap.trajectory.push_back(sample);
+        if (i != 4 && i != 5) {
+            sample.is_slam_keyframe = true;
+            sample.starts_segment = false;
+            snap.cameras.push_back(sample);
+        }
+    }
+
+    // Reject the first two frames of the second segment. Keep measured velocity
+    // on the next exposure and leave the final, isolated pose without an estimate.
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.spatial_select = false;
+    opts.target_max_frames = 10;
+    const auto selected = proposeDatasetKeyframes(snap, opts);
+    ASSERT_EQ(selected.proposed_keyframes, 8u);
+    EXPECT_EQ(selected.blurry_rejected, 2u);
+    const std::array<double, 8> expected{0.1, 0.1, 0.1, 0.1, 1.25, 0.1, 0.1, 0.0};
+    const auto rs = buildLoadedSceneFromSnapshot(snap, dir.path / "handoff", {}, opts);
+    const auto& views = std::get<lfs::io::LoadedScene>(rs.load_result.data).cameras;
+    ASSERT_EQ(views.size(), expected.size());
+    for (size_t i = 0; i < views.size(); ++i)
+        EXPECT_NEAR(views[i]->rolling_shutter().velocity_camera[0], expected[i], 1e-5) << i;
+
+    // Keyframe-only export reads the tracker's shared history. The last restart
+    // belongs to the final keyframe despite a 1 ms timestamp difference.
+    auto history = std::make_shared<RevisionedBuffer<TrackedCameraPose>>();
+    for (const auto& frame : snap.trajectory) {
+        TrackedCameraPose pose;
+        pose.timestamp = frame.timestamp + 0.001;
+        pose.starts_segment = frame.starts_segment;
+        history->upsert(frame.id, pose, 1);
+    }
+    snap.trajectory.clear();
+    snap.trajectory_history = history;
+    const auto disk = dir.path / "export";
+    exportColmapDataset(snap, disk);
+    std::ifstream input(lfs::core::native_fs::native_path(disk / "sparse" / "0" / "rolling-shutter.json"));
+    ASSERT_TRUE(input);
+    const auto doc = nlohmann::json::parse(input);
+    const auto& exported = doc.at("views");
+    ASSERT_EQ(exported.size(), expected.size());
+    for (size_t i = 0; i < exported.size(); ++i)
+        EXPECT_NEAR(exported[i].at("velocity_camera")[0].get<double>(), expected[i], 1e-5) << i;
 }
 
 TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {

@@ -159,6 +159,7 @@ namespace lfs::slam {
             int64_t source_pts = std::numeric_limits<int64_t>::min();
             double timestamp = 0.0;
             double timeline_timestamp = 0.0;
+            uint32_t source_video_index = 0;
             bool starts_segment = false;
             int video_stream_index = -1;
             unsigned lens_index = 0;
@@ -1958,6 +1959,7 @@ namespace lfs::slam {
                                         const CameraSample& sample,
                                         const glm::dmat3& R_disp_from_sens) {
             img.timeline_timestamp = sample.timestamp;
+            img.source_video_index = sample.source_video_index;
             img.starts_segment = sample.starts_segment;
             if (sample.has_omega_camera && vectorFinite(sample.omega_camera)) {
                 img.omega_camera = R_disp_from_sens * sample.omega_camera;
@@ -1970,22 +1972,78 @@ namespace lfs::slam {
             }
         }
 
-        void fillMissingRollingShutterKinematics(std::vector<ColmapImage>& images) {
+        bool isLiveSample(const Snapshot& state, uint32_t id) {
+            return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
+        }
+
+        constexpr int64_t kExposureToleranceMs = 2;
+
+        void fillMissingRollingShutterKinematics(std::vector<ColmapImage>& images,
+                                                 const Snapshot& state,
+                                                 std::span<const CameraSample> pool) {
             if (images.size() < 2)
                 return;
-            std::map<std::pair<std::string, unsigned>, std::vector<size_t>> groups;
+
+            // Selection, missing media or decoding can drop the restart frame. A
+            // keyframe-only export also needs breaks between its surviving views.
+            using Track = std::pair<uint32_t, unsigned>; // clip, lens
+            struct Restart {
+                double timestamp;
+                int64_t source_pts;
+            };
+            std::map<Track, std::vector<Restart>> restarts;
+            const auto collect = [&](const auto& sample, unsigned lens) {
+                if (sample.starts_segment && std::isfinite(sample.timestamp))
+                    restarts[{sample.source_video_index, lens}].push_back({sample.timestamp, sample.source_pts});
+            };
+            for (const auto& sample : pool) {
+                if (!isLiveSample(state, sample.id))
+                    collect(sample, sample.lens_index);
+            }
+            if (state.lens_count == 1) {
+                // Visit the shared history directly, without copying all poses or their media.
+                if (state.trajectory_history) {
+                    state.trajectory_history->from(0, [&](uint64_t, const TrackedCameraPose* pose, uint64_t) {
+                        if (pose)
+                            collect(*pose, 0);
+                    });
+                }
+                for (const auto& sample : state.trajectory)
+                    collect(sample, sample.lens_index);
+            }
+
+            std::map<std::pair<Track, std::string>, std::vector<size_t>> groups;
             for (size_t i = 0; i < images.size(); ++i) {
-                groups[{core::path_to_utf8(images[i].source_video_path), images[i].lens_index}].push_back(i);
+                const auto& img = images[i];
+                groups[{{img.source_video_index, img.lens_index}, core::path_to_utf8(img.source_video_path)}].push_back(i);
             }
             constexpr double kMinDt = 1e-4;
             constexpr double kMaxDt = 1.5;
             for (auto& [key, idxs] : groups) {
-                (void)key;
                 if (idxs.size() < 2)
                     continue;
                 std::stable_sort(idxs.begin(), idxs.end(), [&](const size_t a, const size_t b) {
                     return images[a].timeline_timestamp < images[b].timeline_timestamp;
                 });
+                if (const auto it = restarts.find(key.first); it != restarts.end()) {
+                    for (const auto& restart : it->second) {
+                        auto first = std::lower_bound(idxs.begin(), idxs.end(), restart.timestamp, [&](size_t i, double t) {
+                            return images[i].timeline_timestamp < t;
+                        });
+                        // A matched keyframe can precede its trajectory timestamp slightly.
+                        // Never move the break back onto a different known exposure.
+                        if (first != idxs.begin() && (first == idxs.end() || images[*first].timeline_timestamp > restart.timestamp)) {
+                            const auto& prev = images[*(first - 1)];
+                            const bool have_pts = prev.source_pts != INT64_MIN && restart.source_pts != INT64_MIN;
+                            if (have_pts ? prev.source_pts == restart.source_pts
+                                         : std::llround(restart.timestamp * 1000.0) - std::llround(prev.timeline_timestamp * 1000.0) <= kExposureToleranceMs)
+                                --first;
+                        }
+                        if (first != idxs.end())
+                            images[*first].starts_segment = true;
+                    }
+                }
+
                 const size_t n = idxs.size();
                 std::vector<glm::dmat3> Rs(n);
                 std::vector<glm::dvec3> Cs(n);
@@ -2342,9 +2400,6 @@ namespace lfs::slam {
             const Snapshot& state,
             const std::vector<CameraSample>& display_cameras,
             bool require_panorama_faces = false) {
-            const auto is_live = [&](uint32_t id) {
-                return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
-            };
             std::unordered_map<std::string, bool> file_exists_cache;
             const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
                 if (p.empty())
@@ -2361,7 +2416,7 @@ namespace lfs::slam {
             std::vector<const CameraSample*> candidates;
             if (state.equirectangular) {
                 for (const auto& c : display_cameras) {
-                    if (is_live(c.id))
+                    if (isLiveSample(state, c.id))
                         continue;
                     if (file_exists_cached(c.source_image_path)) {
                         candidates.push_back(&c);
@@ -2375,7 +2430,7 @@ namespace lfs::slam {
             }
             if (state.lens_count == 2) {
                 for (const auto& c : display_cameras) {
-                    if (is_live(c.id))
+                    if (isLiveSample(state, c.id))
                         continue;
                     if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
                         (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
@@ -2392,7 +2447,7 @@ namespace lfs::slam {
                 }
             } else {
                 for (const auto& c : display_cameras) {
-                    if (is_live(c.id))
+                    if (isLiveSample(state, c.id))
                         continue;
                     if (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
                         file_exists_cached(resolveSampleVideo(state, c).path)) {
@@ -2413,9 +2468,6 @@ namespace lfs::slam {
             const Snapshot& state,
             const DatasetFrameSelectionOptions& options) {
             const auto& display_cameras = state.displayCameras();
-            const auto is_live = [&](uint32_t id) {
-                return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
-            };
             if (!options.enabled || !options.use_tracked_trajectory)
                 return display_cameras;
             if (!state.tracked_rig_cameras.empty())
@@ -2461,7 +2513,7 @@ namespace lfs::slam {
             std::vector<const CameraSample*> kfs;
             kfs.reserve(display_cameras.size());
             for (const auto& c : display_cameras) {
-                if (is_live(c.id))
+                if (isLiveSample(state, c.id))
                     continue;
                 const size_t kidx = kfs.size();
                 kfs.push_back(&c);
@@ -2493,7 +2545,7 @@ namespace lfs::slam {
                 }
                 if (!matched_kf) {
                     const int64_t ms = static_cast<int64_t>(std::llround(t.timestamp * 1000.0));
-                    for (int64_t dms = -2; dms <= 2; ++dms) {
+                    for (int64_t dms = -kExposureToleranceMs; dms <= kExposureToleranceMs; ++dms) {
                         if (const auto it = kf_by_ms.find({t.source_video_index, ms + dms}); it != kf_by_ms.end()) {
                             matched_kf = it->second;
                             break;
@@ -2503,6 +2555,7 @@ namespace lfs::slam {
                 if (matched_kf && !kf_used[*matched_kf]) {
                     kf_used[*matched_kf] = 1;
                     CameraSample s = *kfs[*matched_kf];
+                    s.starts_segment = s.starts_segment || t.starts_segment;
                     if (s.sharpness < 0.0f && t.sharpness >= 0.0f)
                         s.sharpness = t.sharpness;
                     pool.push_back(std::move(s));
@@ -4965,7 +5018,7 @@ namespace lfs::slam {
         const bool has_rolling_shutter =
             std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
         if (has_rolling_shutter)
-            fillMissingRollingShutterKinematics(images);
+            fillMissingRollingShutterKinematics(images, state, candidate_storage);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         std::vector<RollingShutterViewRecord> rs_views;
@@ -5852,7 +5905,7 @@ namespace lfs::slam {
         const bool has_rolling_shutter =
             std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
         if (has_rolling_shutter)
-            fillMissingRollingShutterKinematics(images);
+            fillMissingRollingShutterKinematics(images, state, candidate_storage);
         io::UndistortionCache undistortions;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
