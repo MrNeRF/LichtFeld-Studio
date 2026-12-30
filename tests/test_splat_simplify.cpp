@@ -776,6 +776,12 @@ TEST(SplatSimplify, SparsePreservesTargetAndUsesViewWeights) {
     ASSERT_TRUE(isolated) << isolated.error();
     ASSERT_EQ((*isolated)->size(), 1u);
     EXPECT_FALSE(simplify_requires_views(10, merge_only));
+    auto history = simplify_splats_with_history(*source, merge_only);
+    ASSERT_TRUE(history) << history.error();
+    EXPECT_EQ(history->merge_tree.leaf_count(), 10);
+    EXPECT_EQ(history->merge_tree.final_roots.size(), 1u);
+    EXPECT_EQ(history->merge_tree.merge_count() + history->merge_tree.pruned_leaf_ids.size(), 9u);
+    EXPECT_EQ(history->splat->means_raw().to_vector(), (*isolated)->means_raw().to_vector());
     std::array<double, 10> weights{};
     auto invisible = simplify_splats(*source, opts, {}, weights);
     ASSERT_FALSE(invisible);

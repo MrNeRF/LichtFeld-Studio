@@ -1,7 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-FileCopyrightText: 2026 The SPARSE Authors
  *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+ * SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0 */
 
 #include "core/splat_simplify.hpp"
 #include "core/splat_simplify_history.hpp"
