@@ -277,6 +277,7 @@ namespace lfs::training {
 
     // Accumulates FP64 removal energy into aligned CUDA UInt8 [N, sizeof(double)] storage.
     // The caller zeros these bytes once; each call adds a view without clearing them.
+    lfs::Status fast_accumulate_visibility(const FastRasterizeContext& ctx, lfs::core::Tensor& scores);
     lfs::Status fast_accumulate_pop_scores(const FastRasterizeContext& ctx, lfs::core::Tensor& scores);
 
     [[nodiscard]] fast_lfs::rasterization::FusedAdamSettings make_fastgs_fused_adam_settings(

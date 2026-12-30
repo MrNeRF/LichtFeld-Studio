@@ -70,7 +70,7 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::Status fast_accumulate_pop_scores(const FastRasterizeContext& ctx, core::Tensor& scores) try {
+    static lfs::Status accumulate_fast_scores(const FastRasterizeContext& ctx, core::Tensor& scores, bool visibility_only) try {
         const size_t n = ctx.means.is_valid() && ctx.means.ndim() > 0 ? ctx.means.shape()[0] : 0;
         if (auto status = validate_pop(scores, n, ctx.width, ctx.height, ctx.bg_color, ctx.bg_image); !status)
             return status;
@@ -81,7 +81,7 @@ namespace lfs::training {
         const auto stream = core::prepare_inputs_for_stream({&scores}, ctx.forward_ctx.stream ? ctx.forward_ctx.stream : core::getCurrentCUDAStream());
         prepare_background(ctx.bg_color, ctx.bg_image, stream);
         fast_lfs::rasterization::accumulate_pop_scores(ctx.forward_ctx, ctx.width, ctx.height,
-                                                       optional_float(ctx.bg_color), optional_float(ctx.bg_image), reinterpret_cast<double*>(scores.data_ptr()), n, stream);
+                                                       optional_float(ctx.bg_color), optional_float(ctx.bg_image), reinterpret_cast<double*>(scores.data_ptr()), n, stream, visibility_only);
         scores.set_stream(stream);
         return {};
     } catch (const lfs::Exception& e) {
@@ -89,6 +89,14 @@ namespace lfs::training {
     } catch (const std::exception& e) {
         // LFS-CENSUS-OK(empty-catch): pop_runtime_error() returns a typed rendering error with the exception detail.
         return pop_runtime_error(e);
+    }
+
+    lfs::Status fast_accumulate_pop_scores(const FastRasterizeContext& ctx, core::Tensor& scores) {
+        return accumulate_fast_scores(ctx, scores, false);
+    }
+
+    lfs::Status fast_accumulate_visibility(const FastRasterizeContext& ctx, core::Tensor& scores) {
+        return accumulate_fast_scores(ctx, scores, true);
     }
 
     lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {

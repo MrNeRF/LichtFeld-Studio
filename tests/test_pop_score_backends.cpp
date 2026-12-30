@@ -87,9 +87,14 @@ namespace {
         auto bg_image = image_background ? Tensor::from_vector({0.83f, 0.29f, 0.11f}, {3, 1, 1}, Device::CUDA) : Tensor{};
         const RGB background = image_background ? RGB{0.83f, 0.29f, 0.11f} : RGB{0.17f, 0.37f, 0.73f};
         auto scores = Tensor::zeros({n, sizeof(double)}, Device::CUDA, DataType::UInt8);
+        std::vector<double> visibility(n);
         if (fast) {
             auto render = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, bg_image);
             ASSERT_TRUE(render.has_value());
+            auto weights = Tensor::zeros({n, sizeof(double)}, Device::CUDA, DataType::UInt8);
+            ASSERT_TRUE(fast_accumulate_visibility(render->second, weights));
+            const auto host = weights.cpu();
+            std::memcpy(visibility.data(), host.data_ptr(), n * sizeof(double));
             ASSERT_TRUE(fast_accumulate_pop_scores(render->second, scores).has_value());
             ASSERT_TRUE(fast_accumulate_pop_scores(render->second, scores).has_value());
             if (capture_gradients) {
@@ -143,6 +148,14 @@ namespace {
             transmittance = next;
             if (fast && next < 1.e-4f)
                 break;
+        }
+        if (fast) {
+            float remaining = 1;
+            for (size_t i = 0; i < n; ++i) {
+                const float weight = i < accepted.size() ? remaining * alphas[i] : 0.f;
+                EXPECT_NEAR(visibility[i], weight, 2.e-7 + weight * 2.e-4) << i;
+                remaining -= weight;
+            }
         }
         const auto full = composite(alphas, colors, accepted, background, n);
         for (size_t i = 0; i < n; ++i) {
