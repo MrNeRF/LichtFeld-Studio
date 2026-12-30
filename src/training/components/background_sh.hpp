@@ -471,11 +471,15 @@ namespace lfs::training {
         lfs::core::Tensor confidence_;
         mutable lfs::core::Tensor completion_scratch_;
         lfs::core::Tensor completed_residual_;
+        lfs::core::Tensor render_residual_;
         mutable lfs::core::Tensor res_baked_scratch_;
         void complete_sphere();
+        void refresh_render_residual();
         [[nodiscard]] kernels::SkyResidualGrid residual_grid(cudaStream_t stream) const;
         [[nodiscard]] const lfs::core::Tensor& render_residual() const {
-            return completed_residual_.is_valid() ? completed_residual_ : res_state_;
+            return render_residual_.is_valid()
+                       ? render_residual_
+                       : (completed_residual_.is_valid() ? completed_residual_ : res_state_);
         }
     };
 

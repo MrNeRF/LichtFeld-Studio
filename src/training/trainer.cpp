@@ -12476,7 +12476,7 @@ namespace lfs::training {
                                             .segment_and_ignore = false};
                                     }
                                     skybox_bwd_mask = BackgroundSHMask{
-                                        .mask = sfm_fg_bwd_mask_,
+                                        .sky_fg_bwd_mask = sfm_fg_bwd_mask_,
                                         .segment_and_ignore = false};
                                     sfm_seal_labels_valid = true;
                                 }

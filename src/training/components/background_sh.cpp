@@ -2122,6 +2122,7 @@ namespace lfs::training {
         res_hits_ = Tensor::zeros({h, w}, Device::CUDA, DataType::Float32);
         confidence_ = complete ? Tensor::zeros({h, w}, Device::CUDA, DataType::Float32) : Tensor{};
         completed_residual_ = {};
+        render_residual_ = {};
         completion_scratch_ = {};
         res_baked_scratch_ = {};
     }
@@ -2174,6 +2175,25 @@ namespace lfs::training {
             .strength = 1.f};
         kernels::launch_complete_sphere(grid, values_.ptr<float>(), degree_, confidence_.ptr<float>(),
                                         completion_scratch_.ptr<float>(), result.ptr<float>(), c_init_.ptr<float>(), stream);
+        refresh_render_residual();
+    }
+
+    void BackgroundSH::refresh_render_residual() {
+        if (!confidence_.is_valid() || !completed_residual_.is_valid() || !res_state_.is_valid() ||
+            res_width_ <= 0 || res_height_ <= 0)
+            return;
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        const auto h = static_cast<size_t>(res_height_);
+        const auto w = static_cast<size_t>(res_width_);
+        if (!render_residual_.is_valid() || render_residual_.shape() != lfs::core::TensorShape{h, w, 3})
+            render_residual_ = Tensor::empty({h, w, 3}, Device::CUDA, DataType::Float32);
+        make_home(render_residual_, stream);
+        res_state_.sync_to_stream(stream);
+        completed_residual_.sync_to_stream(stream);
+        confidence_.sync_to_stream(stream);
+        kernels::launch_compose_sky_residual(res_state_.ptr<float>(), completed_residual_.ptr<float>(),
+                                             confidence_.ptr<float>(), res_width_, res_height_,
+                                             render_residual_.ptr<float>(), stream);
     }
 
     void BackgroundSH::bake_residual_to_snapshot(lfs::core::SkyboxSHSnapshot& snapshot) const {
@@ -3332,7 +3352,7 @@ namespace lfs::training {
                 .lambda_tv = 1.5e-6f,
                 .tv_eps = 2.0e-3f,
                 .lambda_l2 = 5.0e-7f,
-                .min_hits = 1.0f,
+                .min_hits = 0.25f,
                 .unhit_decay = 0.9998f,
                 .confidence = confidence_.is_valid() ? confidence_.ptr<float>() : nullptr,
                 .consensus = repeat > 0.f && completed_residual_.is_valid() ? completed_residual_.ptr<float>() : nullptr,
@@ -3349,8 +3369,12 @@ namespace lfs::training {
             kernels::launch_background_sh_res_adam(
                 res_state_.ptr<float>(), res_grad_.ptr<float>(), res_hits_.ptr<float>(),
                 res_width_, res_height_, radam, stream);
-            if (confidence_.is_valid() && (res_step_ == 1 || res_step_ % 16 == 0))
-                complete_sphere();
+            if (confidence_.is_valid()) {
+                if (res_step_ == 1 || res_step_ % 16 == 0 || !completed_residual_.is_valid())
+                    complete_sphere();
+                else
+                    refresh_render_residual();
+            }
         }
     }
 
@@ -3388,6 +3412,7 @@ namespace lfs::training {
         }
         confidence_ = {};
         completed_residual_ = {};
+        render_residual_ = {};
         completion_scratch_ = {};
         const auto k = static_cast<size_t>(num_coeffs());
         values_.zero_();
@@ -3443,6 +3468,10 @@ namespace lfs::training {
             res_grad_.zero_();
         if (res_hits_.is_valid())
             res_hits_.zero_();
+        if (confidence_.is_valid())
+            confidence_.zero_();
+        completed_residual_ = {};
+        render_residual_ = {};
     }
 
     std::vector<float> BackgroundSH::coefficient_values() const {
@@ -3810,6 +3839,7 @@ namespace lfs::training {
         }
         confidence_ = {};
         completed_residual_ = {};
+        render_residual_ = {};
         completion_scratch_ = {};
         degree_ = state.degree;
         step_ = state.step;
