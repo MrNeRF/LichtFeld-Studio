@@ -16362,6 +16362,90 @@ TEST(SlamMapRefinement, PreservesVisuallyCorroboratedTurnAndDemotesAlternatingSp
     }
 }
 
+TEST(SlamMapRefinement, MonocularSpikeDecisionSurvivesChangeOfMapUnits) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = cal.fy = 500.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    const auto camera = CameraModel::fromMono(cal);
+
+    enum class Motion {
+        Spike,
+        Alternating,
+        RealTurn,
+        TwoPlanes,
+        ForegroundLoss,
+    };
+    for (double scale : {1.0 / 64.0, 1.0, 64.0}) {
+        for (auto motion : {Motion::Spike, Motion::Alternating, Motion::RealTurn, Motion::TwoPlanes, Motion::ForegroundLoss}) {
+            SCOPED_TRACE(::testing::Message() << scale << " motion " << int(motion));
+            const bool alternating = motion == Motion::Alternating;
+            const bool real_turn = motion == Motion::RealTurn;
+            const bool two_planes = motion == Motion::TwoPlanes;
+            const bool foreground_loss = motion == Motion::ForegroundLoss;
+            SlamMap map;
+            uint32_t ref = 0;
+            for (int i = 0; i <= 16; ++i) {
+                const double t = i / 30.0;
+                // Keep all fits inside the upstream motion gate even without its
+                // absolute floor. This exercises the decision on refined poses.
+                const Eigen::Vector3d center = scale * Eigen::Vector3d(0.0016 * i, 0, 0);
+                SE3 pose(Eigen::Matrix3d::Identity(), -center);
+                std::vector<TrackedPoseAnchor> anchors;
+                if (std::abs(i - 8) > (alternating ? 1 : 0)) {
+                    auto kf = std::make_shared<Keyframe>();
+                    kf->frame_id = i;
+                    kf->timestamp = t;
+                    kf->pose_cw = pose;
+                    ref = map.addKeyframe(kf)->id;
+                } else {
+                    if (!alternating || i != 8)
+                        pose.t.y() -= scale * 0.016;
+                    // A small foreground cluster biases the fit. In the control the
+                    // background also sees the excursion, so it must be preserved.
+                    for (int k = 0; k < 60; ++k) {
+                        const bool near_point = k < 12;
+                        // On two planes the median gain is marginal. A closer
+                        // foreground makes the bracket lose 12 inliers.
+                        constexpr double depths[] = {4.0, 7.0, 10.0, 14.0, 20.0};
+                        const double z = near_point ? (foreground_loss ? 1.0 : depths[0]) : (two_planes ? 12.0 : depths[k / 12]);
+                        const Eigen::Vector3d x = center + scale * z * Eigen::Vector3d((k % 4 - 1.5) * 0.2, ((k / 4) % 3 - 1) * 0.2, 1.0);
+                        auto lm = map.createLandmark(x, ref, {});
+                        Eigen::Vector2d uv;
+                        const Eigen::Vector3d view = near_point || real_turn ? pose * x : Eigen::Vector3d(x - center);
+                        ASSERT_TRUE(camera.projectRig(0, view, uv, true));
+                        anchors.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+                    }
+                }
+                map.recordTrackedPose(i, t, ref, pose, false, 0, 0, nullptr, std::move(anchors));
+            }
+            const auto stats = map.refineTrajectoryAgainstMap(camera);
+            const bool keep = real_turn || two_planes || foreground_loss;
+            EXPECT_EQ(stats.bridged, keep ? 0u : (alternating ? 2u : 1u));
+            EXPECT_EQ(stats.refined, motion == Motion::Spike ? 0u : 1u);
+            EXPECT_EQ(stats.fallback, 0u);
+            for (size_t i = 7; i <= 9; ++i) {
+                const Eigen::Vector3d center = map.trajectory[i].cached_pose_cw.center() / scale;
+                if ((two_planes || foreground_loss) && i == 8)
+                    EXPECT_GT(center.y(), 0.01);
+                else
+                    EXPECT_NEAR(center.y(), real_turn && i == 8 ? 0.016 : 0.0, 1e-5);
+                const auto& record = map.trajectory[i];
+                for (const auto& anchor : record.anchors) {
+                    const auto lm = map.getLandmark(anchor.lm_id);
+                    ASSERT_TRUE(lm);
+                    Eigen::Vector2d projected;
+                    ASSERT_TRUE(camera.projectRig(0, record.cached_pose_cw * lm->position, projected, true));
+                    EXPECT_LT((projected - Eigen::Vector2d(anchor.u, anchor.v)).norm(), 2.45);
+                }
+            }
+        }
+    }
+}
+
 TEST(OptimizerLiveBudget, DenseLargeLiveGraphProgressesWithinShortBudget) {
     Calibration cal;
     cal.model = Calibration::Model::Pinhole;

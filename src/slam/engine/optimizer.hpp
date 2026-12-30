@@ -15,6 +15,8 @@
 namespace lfs::slam::engine {
 
     struct PoseOnlyObs {
+        static constexpr double kInlierChi2 = 5.991;
+
         Eigen::Vector3d world = Eigen::Vector3d::Zero();
         Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
         unsigned sensor = 0;
