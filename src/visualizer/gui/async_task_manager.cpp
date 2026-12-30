@@ -2808,9 +2808,7 @@ namespace lfs::vis::gui {
         if (is_managed_scene_export(format)) {
             // MCP can mutate the scene during a GUI export too.
             try {
-                std::optional<std::shared_lock<std::shared_mutex>> snapshot_lock;
-                if (model_mutex)
-                    snapshot_lock.emplace(*model_mutex);
+                const core::Scene::LiveModelSharedLock snapshot_lock(model_mutex);
                 for (auto& source : splats) {
                     source.snapshot = std::make_unique<core::SplatData>(source.data->to(core::Device::CPU));
                     if (source.data->lod_tree)
@@ -2869,7 +2867,7 @@ namespace lfs::vis::gui {
                 bool cancelled = false;
                 std::string error_msg;
                 std::unique_ptr<lfs::core::SplatData> splat_data;
-                std::optional<std::shared_lock<std::shared_mutex>> model_lock;
+                core::Scene::LiveModelSharedLock model_lock;
 
                 try {
                     if (!update_progress(0.0f, LOC(lichtfeld::Strings::Runtime::EXPORT_PREPARING_DATA))) {
@@ -2878,7 +2876,7 @@ namespace lfs::vis::gui {
                     }
 
                     if (!cancelled && model_mutex) {
-                        model_lock.emplace(*model_mutex);
+                        model_lock = core::Scene::LiveModelSharedLock(model_mutex);
                     }
 
                     if (!cancelled &&

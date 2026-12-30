@@ -3052,6 +3052,67 @@ namespace lfs::core {
         return extracted;
     }
 
+    namespace {
+        [[nodiscard]] std::vector<std::pair<const std::shared_mutex*, int>>& live_model_mutex_depths_tls() noexcept {
+            thread_local std::vector<std::pair<const std::shared_mutex*, int>> depths;
+            return depths;
+        }
+    } // namespace
+
+    int& Scene::live_model_lock_depth() noexcept {
+        thread_local int depth = 0;
+        return depth;
+    }
+
+    void Scene::noteLiveModelMutexAcquired(const std::shared_mutex* const mutex) noexcept {
+        ++live_model_lock_depth();
+        if (!mutex) {
+            return;
+        }
+        auto& entries = live_model_mutex_depths_tls();
+        for (auto& [m, count] : entries) {
+            if (m == mutex) {
+                ++count;
+                return;
+            }
+        }
+        entries.emplace_back(mutex, 1);
+    }
+
+    void Scene::noteLiveModelMutexReleased(const std::shared_mutex* const mutex) noexcept {
+        auto& d = live_model_lock_depth();
+        if (d > 0) {
+            --d;
+        }
+        if (!mutex) {
+            return;
+        }
+        auto& entries = live_model_mutex_depths_tls();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->first == mutex) {
+                if (it->second <= 1) {
+                    entries.erase(it);
+                } else {
+                    --it->second;
+                }
+                return;
+            }
+        }
+    }
+
+    bool Scene::isLiveModelMutexHeldByCurrentThread(const std::shared_mutex* const mutex) noexcept {
+        if (!mutex) {
+            return false;
+        }
+        const auto& entries = live_model_mutex_depths_tls();
+        for (const auto& [m, count] : entries) {
+            if (m == mutex && count > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::vector<Scene::SplatSnapshot> Scene::snapshotVisibleSplats() const {
         const LiveModelSharedLock live_lock(liveModelMutex());
         const auto visible = getVisibleSplatNodeSlots();

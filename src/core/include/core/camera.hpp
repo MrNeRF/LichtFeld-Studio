@@ -407,8 +407,14 @@ namespace lfs::core {
         // The scene camera a pinhole view is cut from; any other camera is its own photograph.
         int photograph_uid() const noexcept { return _photograph_uid.value_or(_uid); }
 
-        float FoVx() const noexcept { return _FoVx; }
-        float FoVy() const noexcept { return _FoVy; }
+        float FoVx() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _FoVx;
+        }
+        float FoVy() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _FoVy;
+        }
 
         // Translate the camera by trans in world space (cam_pos += trans, T updated accordingly)
         void translate(const Tensor& trans);

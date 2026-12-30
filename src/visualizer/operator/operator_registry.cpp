@@ -44,27 +44,6 @@ namespace lfs::vis::op {
             return fallback_id;
         }
 
-        void finalizeUndoTransaction(TransactionGuard* transaction,
-                                     const OperatorResult result,
-                                     bool& modal_transaction_active) {
-            if (!transaction) {
-                return;
-            }
-
-            if (result == OperatorResult::RUNNING_MODAL) {
-                modal_transaction_active = true;
-                transaction->release();
-                return;
-            }
-
-            modal_transaction_active = false;
-            if (result == OperatorResult::FINISHED) {
-                transaction->commit();
-            } else {
-                transaction->rollback();
-            }
-        }
-
         void finalizeUndoTransaction(const bool active, const OperatorResult result, bool& modal_transaction_active) {
             if (!active) {
                 return;
@@ -290,6 +269,8 @@ namespace lfs::vis::op {
 
         const PollDependency deps = reg.descriptor.poll_deps;
         const std::string id = reg.descriptor.id();
+        const bool is_builtin = reg.descriptor.source == OperatorSource::CPP;
+        const std::optional<BuiltinOp> builtin_id = reg.descriptor.builtin_id;
 
         auto cache_it = poll_cache_.find(id);
         if (cache_it != poll_cache_.end()) {
@@ -326,7 +307,15 @@ namespace lfs::vis::op {
             }
         }
 
-        poll_cache_[id] = {result, gen, has_sel, training, deps};
+        const bool still_registered =
+            is_builtin
+                ? (builtin_id.has_value() &&
+                   static_cast<size_t>(*builtin_id) < builtins_.size() &&
+                   builtins_[static_cast<size_t>(*builtin_id)].is_registered)
+                : (python_operators_.find(id) != python_operators_.end());
+        if (still_registered) {
+            poll_cache_[id] = {result, gen, has_sel, training, deps};
+        }
         return result;
     }
 
@@ -418,7 +407,7 @@ namespace lfs::vis::op {
                 } else {
                     result = invoke_fn(props_ref);
                     if (transaction) {
-                        if (result == OperatorResult::RUNNING_MODAL) {
+                        if (result == OperatorResult::RUNNING_MODAL && modal_fn) {
                             transaction->release();
                             modal_transaction_started = true;
                         } else if (result == OperatorResult::FINISHED) {
@@ -441,8 +430,6 @@ namespace lfs::vis::op {
                 }
                 active_modal_id_ = id;
                 modal_props_ = props_ref;
-            }
-            if (history_txn) {
                 active_modal_has_undo_transaction_ = modal_transaction_started;
             }
 
@@ -502,8 +489,6 @@ namespace lfs::vis::op {
             }
             active_modal_ = std::move(op);
             modal_props_ = props_ref;
-        }
-        if (history_txn) {
             active_modal_has_undo_transaction_ = modal_transaction_started;
         }
 

@@ -67,7 +67,6 @@
 #include "mcp/mcp_tools.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
-#include "window/gpu_object_census.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
@@ -99,6 +98,7 @@
 #include "visualizer/project/session_state.hpp"
 #include "visualizer/training/skybox_training_notice.hpp"
 #include "visualizer/visualizer_impl.hpp"
+#include "window/gpu_object_census.hpp"
 #include "window/vulkan_context.hpp"
 #include "window/vulkan_result.hpp"
 #include <vk_mem_alloc.h>
@@ -26934,6 +26934,90 @@ namespace lfs::vis::gui {
         EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
         history.unsubscribe(id);
         EXPECT_TRUE(destroyed.load(std::memory_order_acquire));
+        history.clear();
+    }
+
+    TEST(ConcurrencyRegressionTest, LiveModelSharedLockSharesDepthAcrossCoreLibraryBoundary) {
+        core::Scene scene;
+        std::shared_mutex mu;
+        scene.setLiveModelMutex(&mu);
+
+        std::atomic<bool> stop{false};
+        std::atomic<bool> writer_started{false};
+        std::atomic<int> writer_acquires{0};
+        std::thread writer([&]() {
+            writer_started.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+                std::unique_lock lock(mu);
+                writer_acquires.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+        });
+        while (!writer_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 200; ++i) {
+            const core::Scene::LiveModelSharedLock outer(&mu);
+            ASSERT_TRUE(outer.acquired());
+            std::this_thread::yield();
+            // Calls into liblfs_core.so which itself acquires LiveModelSharedLock(liveModelMutex()).
+            // Must share the same thread-local lock table across DSO boundaries without deadlocking.
+            const auto snaps = scene.snapshotVisibleSplats();
+            EXPECT_TRUE(snaps.empty());
+            EXPECT_FALSE(scene.collisionSourceIdentity(core::NULL_NODE).has_value());
+        }
+        while (writer_acquires.load(std::memory_order_relaxed) == 0) {
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+        writer.join();
+        scene.setLiveModelMutex(nullptr);
+        EXPECT_FALSE(core::Scene::isLiveModelMutexHeldByCurrentThread(&mu));
+    }
+
+    TEST(ConcurrencyRegressionTest, OperatorRegistryRunningModalWithoutModalFnRollsBackTransaction) {
+        auto& reg = op::operators();
+        auto& history = op::undoHistory();
+        reg.clear();
+        history.clear();
+
+        op::OperatorDescriptor desc;
+        desc.python_class_id = "missing_modal_fn_test";
+        desc.flags = op::OperatorFlags::REGISTER | op::OperatorFlags::UNDO;
+        reg.registerCallbackOperator(
+            desc,
+            op::CallbackOperator{
+                .poll = []() { return true; },
+                .invoke = [](op::OperatorProperties&) { return op::OperatorResult::RUNNING_MODAL; },
+                .modal = nullptr,
+                .cancel = nullptr,
+            });
+
+        const auto res = reg.invoke(desc.id(), nullptr);
+        EXPECT_EQ(res.status, op::OperatorResult::RUNNING_MODAL);
+        EXPECT_FALSE(reg.hasModalOperator());
+        EXPECT_FALSE(history.hasActiveTransaction());
+
+        // Re-entrant self-unregistration inside poll must not re-populate poll_cache_.
+        op::OperatorDescriptor self_unreg;
+        self_unreg.python_class_id = "self_unregister_in_poll";
+        self_unreg.poll_deps = op::PollDependency::ALL;
+        reg.registerCallbackOperator(
+            self_unreg,
+            op::CallbackOperator{
+                .poll =
+                    [id = self_unreg.id()]() {
+                        op::operators().unregisterOperator(id);
+                        return true;
+                    },
+                .invoke = [](op::OperatorProperties&) { return op::OperatorResult::FINISHED; },
+                .modal = nullptr,
+                .cancel = nullptr,
+            });
+        EXPECT_TRUE(reg.poll(self_unreg.id()));
+        EXPECT_FALSE(reg.poll(self_unreg.id()));
+
+        reg.unregisterOperator(desc.id());
         history.clear();
     }
 

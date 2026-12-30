@@ -2003,7 +2003,7 @@ namespace lfs::app {
 
         struct BorrowExportPlan {
             core::Scene::MergeStorageMode storage_mode = core::Scene::MergeStorageMode::Clone;
-            std::optional<std::shared_lock<std::shared_mutex>> model_lock;
+            core::Scene::LiveModelSharedLock model_lock;
         };
 
         [[nodiscard]] core::ProvenanceStamp make_gui_export_stamp(const vis::SceneManager& scene_manager) {
@@ -2050,7 +2050,7 @@ namespace lfs::app {
                 if (trainer && trainer->is_running() && !trainer->is_paused())
                     return plan;
                 if (trainer)
-                    plan.model_lock.emplace(trainer->getRenderMutex());
+                    plan.model_lock = core::Scene::LiveModelSharedLock(&trainer->getRenderMutex());
             }
 
             plan.storage_mode = core::Scene::MergeStorageMode::BorrowSingleIdentity;

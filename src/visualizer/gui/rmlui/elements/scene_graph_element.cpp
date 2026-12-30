@@ -827,9 +827,7 @@ namespace lfs::vis::gui {
                 if (trainer && trainer->isRunning())
                     throw std::runtime_error("Training resumed before transfer");
                 auto& scene = live->getScene();
-                std::optional<std::shared_lock<std::shared_mutex>> lock;
-                if (auto* mutex = scene.liveModelMutex())
-                    lock.emplace(*mutex);
+                core::Scene::LiveModelSharedLock lock(scene.liveModelMutex());
                 std::vector<SplatTransferSource> sources;
                 std::deque<core::SplatData> without_noise;
                 for (const auto& [id, uuid] : identity) {

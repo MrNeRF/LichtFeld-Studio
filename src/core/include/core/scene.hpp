@@ -1012,62 +1012,18 @@ namespace lfs::core {
 
         /// Nesting note for threads that already hold liveModelMutex() shared
         /// (preview draw). Prevents non-recursive re-acquire in rebuild.
-        static void noteLiveModelMutexAcquired(const std::shared_mutex* mutex) noexcept {
-            ++live_model_lock_depth();
-            if (!mutex) {
-                return;
-            }
-            auto& entries = live_model_mutex_depths();
-            for (auto& [m, count] : entries) {
-                if (m == mutex) {
-                    ++count;
-                    return;
-                }
-            }
-            entries.emplace_back(mutex, 1);
-        }
-        static void noteLiveModelMutexReleased(const std::shared_mutex* mutex) noexcept {
-            auto& d = live_model_lock_depth();
-            if (d > 0) {
-                --d;
-            }
-            if (!mutex) {
-                return;
-            }
-            auto& entries = live_model_mutex_depths();
-            for (auto it = entries.begin(); it != entries.end(); ++it) {
-                if (it->first == mutex) {
-                    if (it->second <= 1) {
-                        entries.erase(it);
-                    } else {
-                        --it->second;
-                    }
-                    return;
-                }
-            }
-        }
-        [[nodiscard]] static bool isLiveModelMutexHeldByCurrentThread(const std::shared_mutex* mutex) noexcept {
-            if (!mutex) {
-                return false;
-            }
-            const auto& entries = live_model_mutex_depths();
-            for (const auto& [m, count] : entries) {
-                if (m == mutex && count > 0) {
-                    return true;
-                }
-            }
-            return false;
-        }
+        /// Defined out-of-line in lfs_core so all shared libraries / DLLs share
+        /// one process-wide thread-local lock table.
+        static void noteLiveModelMutexAcquired(const std::shared_mutex* mutex) noexcept;
+        static void noteLiveModelMutexReleased(const std::shared_mutex* mutex) noexcept;
+        [[nodiscard]] static bool isLiveModelMutexHeldByCurrentThread(const std::shared_mutex* mutex) noexcept;
         void noteLiveModelLockAcquired() const noexcept {
             noteLiveModelMutexAcquired(liveModelMutex());
         }
         void noteLiveModelLockReleased() const noexcept {
             noteLiveModelMutexReleased(liveModelMutex());
         }
-        [[nodiscard]] static int& live_model_lock_depth() noexcept {
-            thread_local int depth = 0;
-            return depth;
-        }
+        [[nodiscard]] static int& live_model_lock_depth() noexcept;
 
         /// Re-entrant-safe shared lock for Trainer::render_mutex_ / Scene::liveModelMutex().
         /// Tracks ownership per mutex pointer on the current thread so nested scene
@@ -1140,14 +1096,6 @@ namespace lfs::core {
             const std::shared_mutex* mutex_ = nullptr;
             bool engaged_ = false;
         };
-
-    private:
-        [[nodiscard]] static std::vector<std::pair<const std::shared_mutex*, int>>& live_model_mutex_depths() noexcept {
-            thread_local std::vector<std::pair<const std::shared_mutex*, int>> depths;
-            return depths;
-        }
-
-    public:
 
         /// E2 discrimination: exclusive access to the combined-model cache mutex.
         /// Trainer holds this across commit+trim for the experiment; production

@@ -2769,10 +2769,8 @@ namespace lfs::vis {
                     auto* const rendering_manager = viewer_->getRenderingManager();
                     auto* const window_manager = viewer_->getWindowManager();
                     auto* const vulkan_context = window_manager ? window_manager->getVulkanContext() : nullptr;
-                    std::shared_lock scene_lock(trainer_->getRenderMutex(), std::defer_lock);
-                    if (scene_) {
-                        scene_lock.lock();
-                    }
+                    const core::Scene::LiveModelSharedLock scene_lock(
+                        scene_ ? &trainer_->getRenderMutex() : nullptr);
                     auto* const model = scene_ ? scene_->getTrainingModel() : nullptr;
                     if (rendering_manager && vulkan_context && model) {
                         glm::ivec2 prime_size = rendering_manager->getRenderedSize();
@@ -3339,7 +3337,7 @@ namespace lfs::vis {
 
         // Legacy fallback for non-scene-backed trainers.
         if (trainer_->isInitialized()) {
-            const std::shared_lock lock(trainer_->getRenderMutex());
+            const core::Scene::LiveModelSharedLock lock(&trainer_->getRenderMutex());
             return without_noise(trainer_->get_strategy().get_model().size());
         }
         return 0;

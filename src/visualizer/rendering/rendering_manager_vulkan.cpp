@@ -3211,6 +3211,9 @@ namespace lfs::vis {
         };
         if (!render_lock_contended) {
             refresh_content_flags();
+        } else {
+            has_environment = environmentBackgroundEnabled(frame_settings, has_learned_skybox);
+            has_render_content = has_environment;
         }
         if (context.offscreen_capture && !has_visible_gaussian_model && has_point_cloud)
             return {.offscreen_unsupported = true};
@@ -3338,8 +3341,10 @@ namespace lfs::vis {
         // retry (releasing any arena handoff so the trainer finishes cleanly).
         if (render_lock_contended) {
             noteTrainingPreviewDeferred(frame_dirty);
-            if (frame_dirty != 0) {
-                queueLockRetry(vksplatSharedScratchRetryDirty(frame_dirty));
+            const DirtyMask retry_dirty =
+                (frame_dirty != 0) ? frame_dirty : (!has_cached_viewport_output ? DirtyFlag::ALL : DirtyMask{0});
+            if (retry_dirty != 0) {
+                queueLockRetry(vksplatSharedScratchRetryDirty(retry_dirty));
             } else if (vksplat_viewport_renderer_) {
                 vksplat_viewport_renderer_->cancelArenaHandoff();
             }

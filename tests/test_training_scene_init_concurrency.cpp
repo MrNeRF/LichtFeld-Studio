@@ -717,3 +717,48 @@ TEST_F(TrainingSceneInitConcurrencyTest, StartTrainingWaitsForOwnerBeforeReplaci
     }));
     std::filesystem::remove_all(params.dataset.output_path);
 }
+
+TEST_F(TrainingSceneInitConcurrencyTest, ColdContendedViewportParksLockRetry) {
+    lfs::vis::SceneManager scene_manager;
+    scene_manager.changeContentType(lfs::vis::SceneManager::ContentType::Dataset);
+    auto& scene = scene_manager.getScene();
+    const auto dataset = scene.addDataset("Dataset");
+    const auto cameras = scene.addCameraGroup("Training (1)", dataset, 1);
+    ASSERT_NE(scene.addCamera("camera.png", cameras, make_test_camera()), lfs::core::NULL_NODE);
+    lfs::vis::TrainerManager manager;
+    manager.setTrainer(std::make_unique<lfs::training::Trainer>(scene_manager.getScene()));
+    lfs::vis::services().set(&manager);
+    set_running(manager);
+
+    lfs::vis::RenderingManager rendering;
+    Viewport viewport(640, 480);
+    viewport.frameBufferSize = {640, 480};
+    lfs::vis::RenderSettings settings;
+    settings.environment_mode = lfs::vis::EnvironmentBackgroundMode::SolidColor;
+    const lfs::vis::RenderingManager::RenderContext context{
+        .viewport = viewport,
+        .settings = settings,
+        .scene_manager = &scene_manager};
+
+    std::promise<void> locked;
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    std::jthread worker([&] {
+        std::unique_lock lock(manager.getTrainer()->getRenderMutex());
+        locked.set_value();
+        (void)release_future.wait_for(std::chrono::seconds(2));
+    });
+    locked.get_future().wait();
+
+    const auto deferred = rendering.renderVulkanFrame(context);
+    release.set_value();
+    worker.join();
+
+    EXPECT_FALSE(deferred.matches_viewport_extent);
+    EXPECT_EQ(deferred.image, nullptr);
+    EXPECT_TRUE(rendering.hasParkedLockRetry());
+
+    rendering.pollParkedLockRetry(&scene_manager);
+    EXPECT_FALSE(rendering.hasParkedLockRetry());
+    EXPECT_NE(rendering.pendingDirtyMask(), 0u);
+}

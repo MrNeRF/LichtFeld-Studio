@@ -7519,7 +7519,7 @@ namespace lfs::training {
             camera, params,
             [&](lfs::core::Camera& render_camera, const float dilation_scale)
                 -> lfs::Result<EvaluationRenderResult> {
-                const std::shared_lock lock(render_mutex_);
+                const lfs::core::Scene::LiveModelSharedLock lock(&render_mutex_);
                 // Exclude the non-refining optimizer writes for the metric read window
                 // so the live model cannot be mutated mid-render.
                 const std::shared_lock model_read_lock(model_access_mutex_);
@@ -9228,7 +9228,7 @@ namespace lfs::training {
                 request.pose_shared_state = &*pose_shared_state;
             }
         }
-        std::shared_lock<std::shared_mutex> render_lock(render_mutex_);
+        lfs::core::Scene::LiveModelSharedLock render_lock(&render_mutex_);
         std::shared_lock<std::shared_mutex> model_lock(model_access_mutex_);
         std::shared_ptr<lfs::io::project::ProjectReader> effective_source_reader;
         bool has_effective_source_path = false;
@@ -9425,7 +9425,7 @@ namespace lfs::training {
         auto pending =
             project_snapshot_service_->capture(
                 std::move(prepared), request);
-        render_lock.unlock();
+        render_lock.reset();
         model_lock.unlock();
 
         const auto path =
