@@ -66,20 +66,24 @@ namespace lfs::training {
     std::expected<std::unique_ptr<IStrategy>, std::string>
     StrategyFactory::create(const std::string& name, core::SplatData& model) const {
         const std::string key = canonical_strategy_key(name);
-        std::shared_lock lock(mutex_);
-        const auto it = registry_.find(key);
-        if (it == registry_.end()) {
-            std::string available;
-            for (const auto& [n, _] : registry_) {
-                if (!available.empty()) {
-                    available += ", ";
+        Creator creator;
+        {
+            std::shared_lock lock(mutex_);
+            const auto it = registry_.find(key);
+            if (it == registry_.end()) {
+                std::string available;
+                for (const auto& [n, _] : registry_) {
+                    if (!available.empty()) {
+                        available += ", ";
+                    }
+                    available += n;
                 }
-                available += n;
+                return std::unexpected(
+                    std::format("Unknown strategy: '{}'. Available: {}", name, available));
             }
-            return std::unexpected(
-                std::format("Unknown strategy: '{}'. Available: {}", name, available));
+            creator = it->second;
         }
-        return it->second(model);
+        return creator(model);
     }
 
     bool StrategyFactory::has(const std::string& name) const {

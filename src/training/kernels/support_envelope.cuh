@@ -153,6 +153,52 @@ namespace lfs::training::mrnf_strategy {
         }
         return false;
     }
+
+    // Multi-observer ground-crossing classification for unsupported below-floor points:
+    // returns true when (x, y, z) has non-finite local h_cut, sits strictly below
+    // env.floor_h - env.floor_margin, AND rays from >= 4 spatially distributed training
+    // camera anchors cross strictly above->below finite supported ground cells (sparing
+    // unobstructed distant valleys/cliffs while catching shallow-angle distant underground blobs).
+    __device__ __forceinline__ bool is_multi_observer_buried_below_support_envelope_dev(
+        const SupportEnvelopeParams& env,
+        const float x,
+        const float y,
+        const float z) {
+        if (env.grid == nullptr || env.nx <= 0 || env.ny <= 0 || !(env.inv_cell > 0.0f) ||
+            env.observer_uvh == nullptr || env.num_observers < 4) {
+            return false;
+        }
+        const float u = env.e1_x * x + env.e1_y * y + env.e1_z * z;
+        const float v = env.e2_x * x + env.e2_y * y + env.e2_z * z;
+        const float h = env.n_x * x + env.n_y * y + env.n_z * z;
+        if (!isfinite(u) || !isfinite(v) || !isfinite(h))
+            return false;
+        if (isfinite(lookup_h_cut_dev(env, u, v)))
+            return false;
+        const float floor_cut = env.floor_h - env.floor_margin;
+        if (!(h < floor_cut))
+            return false;
+        const float min_depth = 0.5f * env.floor_margin;
+        const int n_obs = env.num_observers < SupportEnvelopeParams::kMaxObserverAnchors
+                              ? env.num_observers
+                              : SupportEnvelopeParams::kMaxObserverAnchors;
+        int eligible_obs = 0;
+        int crossings = 0;
+        for (int k = 0; k < n_obs; ++k) {
+            const float ou = env.observer_uvh[k * 3 + 0];
+            const float ov = env.observer_uvh[k * 3 + 1];
+            const float oh = env.observer_uvh[k * 3 + 2];
+            if (!(oh > floor_cut))
+                continue;
+            ++eligible_obs;
+            if (eval_observer_ray_crossing_dda_dev(
+                    env, ou, ov, oh,
+                    u, v, h, min_depth, /*min_plunge_tan=*/0.0f)) {
+                ++crossings;
+            }
+        }
+        return (eligible_obs >= 4) && (crossings >= 4) && (crossings * 5 >= eligible_obs);
+    }
 #endif
 
 } // namespace lfs::training::mrnf_strategy

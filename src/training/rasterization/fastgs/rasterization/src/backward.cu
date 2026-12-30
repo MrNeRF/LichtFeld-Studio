@@ -113,10 +113,15 @@ bool fast_lfs::rasterization::backward(
     auto* fastgs_status = per_primitive_buffers.forward_status;
 
     const int warp_cull_mode = warp_cull_mode_for_testing();
+    const bool record_polish_vis =
+        fused_adam.polish_window_vis != nullptr ||
+        fused_adam.window_expected_alpha != nullptr ||
+        fused_adam.window_contrib_views != nullptr;
     const DensificationType effective_blend_dens_type =
         (warp_cull_mode == 2) ? DensificationType::None
-        : (densification_weight != nullptr && densification_error != nullptr &&
-           (densification_type == DensificationType::MRNF || densification_error_map != nullptr))
+        : ((densification_weight != nullptr && densification_error != nullptr &&
+            (densification_type == DensificationType::MRNF || densification_error_map != nullptr)) ||
+           (densification_type == DensificationType::MRNF && record_polish_vis))
             ? DensificationType::MRNF
         : (densification_error != nullptr && densification_error_map != nullptr)
             ? DensificationType::MCMC
@@ -256,12 +261,15 @@ bool fast_lfs::rasterization::backward(
         const bool sky_null_active =
             fused_adam.sky_nullspace_reg_weight > 0.0f &&
             fused_adam.sky_sh_coeffs != nullptr;
-        // projected_geometry (16B/V) is dead after blend/zconc when sky nullspace reg is off,
-        // so reuse it as the float3 (12B/V) SH-to-mean3d scratch without allocating a separate buffer.
+        const bool need_projected_geometry =
+            sky_null_active || fused_adam.window_expected_alpha != nullptr;
+        // projected_geometry (16B/V) is dead after blend/zconc when sky nullspace reg and
+        // footprint expected-alpha tracking are both off, so reuse it as the float3 (12B/V)
+        // SH-to-mean3d scratch without allocating a separate buffer.
         float3* const sparse_color_mean_helper =
             (grad_color_mean_helper != nullptr)
                 ? grad_color_mean_helper
-                : ((!sky_null_active && active_sh_bases > 1 && per_primitive_buffers.projected_geometry != nullptr)
+                : ((!need_projected_geometry && active_sh_bases > 1 && per_primitive_buffers.projected_geometry != nullptr)
                        ? reinterpret_cast<float3*>(per_primitive_buffers.projected_geometry)
                        : nullptr);
         const bool can_use_sparse =
@@ -304,7 +312,9 @@ bool fast_lfs::rasterization::backward(
                 .active_block_ids = active_block_ids,
                 .primitive_work_indices = primitive_work_indices,
                 .primitive_touched = primitive_touched,
-                .projected_geometry = sky_null_active ? per_primitive_buffers.projected_geometry : nullptr,
+                .projected_geometry = need_projected_geometry
+                                          ? per_primitive_buffers.projected_geometry
+                                          : nullptr,
                 .projected_attrs = per_primitive_buffers.projected_attrs,
                 .grad_geom_helper = grad_geom_helper,
                 .grad_color_helper = grad_color_helper,
@@ -428,6 +438,9 @@ bool fast_lfs::rasterization::backward(
                                        fused_adam.signed_evidence == nullptr &&
                                        fused_adam.grad_opacity_spill == nullptr &&
                                        fused_adam.rendered_count == nullptr &&
+                                       fused_adam.window_contrib_views == nullptr &&
+                                       fused_adam.window_expected_alpha == nullptr &&
+                                       fused_adam.polish_window_vis == nullptr &&
                                        !fused_adam.reg_rendered_only &&
                                        !fused_adam.elongation.enabled;
         if (rolling_frame.samples || lens.kind != ProjectionKind::Pinhole) {

@@ -2639,9 +2639,10 @@ namespace lfs::training {
 
         std::unique_ptr<lfs::core::SplatData> skybox_shell;
         std::optional<lfs::core::SplatData> skybox_fitted_model;
-        if (params.optimization.export_sky_shell &&
+        const auto effective_opt = trainer.getParams().optimization;
+        if (effective_opt.export_sky_shell &&
             trainer.skybox_active() &&
-            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+            effective_opt.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             if (const auto skybox = trainer.skybox_snapshot();
                 skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
                 try {

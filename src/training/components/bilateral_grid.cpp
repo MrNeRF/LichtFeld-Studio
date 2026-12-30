@@ -307,6 +307,7 @@ namespace lfs::training {
           slot_clock_(other.slot_clock_),
           copy_stream_(other.copy_stream_),
           slice_grad_(std::move(other.slice_grad_)),
+          interp_slice_dev_(std::move(other.interp_slice_dev_)),
           tv_temp_buffer_(std::move(other.tv_temp_buffer_)),
           tv_loss_scalar_(std::move(other.tv_loss_scalar_)),
           identity_mean_(std::move(other.identity_mean_)),
@@ -358,6 +359,7 @@ namespace lfs::training {
         slot_clock_ = other.slot_clock_;
         copy_stream_ = other.copy_stream_;
         slice_grad_ = std::move(other.slice_grad_);
+        interp_slice_dev_ = std::move(other.interp_slice_dev_);
         tv_temp_buffer_ = std::move(other.tv_temp_buffer_);
         tv_loss_scalar_ = std::move(other.tv_loss_scalar_);
         identity_mean_ = std::move(other.identity_mean_);
@@ -415,6 +417,133 @@ namespace lfs::training {
         kernels::launch_bilateral_grid_slice_forward(
             grid_ptr, kernels::FloatImageView(rgb_cont), kernels::MutableFloatImageView(output),
             grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr,
+            {.chw = layout.chw, .exposure_chroma = parameterization_ == BilateralGridParameterization::ExposureChroma},
+            stream, coords, clamp_01, region);
+        return output;
+    }
+
+    lfs::core::Tensor BilateralGrid::apply_interpolated(const lfs::core::Tensor& rgb, int left_idx, int right_idx,
+                                                        float fraction, kernels::GridCoordinates coords,
+                                                        lfs::core::DataType output_dtype, const bool clamp_01,
+                                                        kernels::GridRegion region) {
+        const std::lock_guard lock(resident_mutex_);
+        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply_interpolated", /*allow_fp16=*/true);
+        if (output_dtype != lfs::core::DataType::Float32 && output_dtype != lfs::core::DataType::Float16) {
+            throw std::invalid_argument("BilateralGrid::apply_interpolated: output_dtype must be Float32 or Float16");
+        }
+        const auto identity_output = [&]() {
+            lfs::core::Tensor out = rgb.contiguous();
+            if (out.dtype() != output_dtype) {
+                out = out.to(output_dtype);
+            } else {
+                out = out.clone();
+            }
+            if (clamp_01) {
+                out = out.clamp(0.0f, 1.0f);
+            }
+            return out;
+        };
+        if (left_idx < 0 || left_idx >= num_images_ || right_idx < 0 || right_idx >= num_images_) {
+            return identity_output();
+        }
+        flush_resident();
+
+        const bool left_mat = static_cast<size_t>(left_idx) < grid_materialized_.size() &&
+                              grid_materialized_[static_cast<size_t>(left_idx)] != 0u;
+        const bool right_mat = static_cast<size_t>(right_idx) < grid_materialized_.size() &&
+                               grid_materialized_[static_cast<size_t>(right_idx)] != 0u;
+        if (!left_mat && !right_mat) {
+            return identity_output();
+        }
+
+        const size_t spatial = static_cast<size_t>(grid_guidance_) *
+                               static_cast<size_t>(grid_height_) *
+                               static_cast<size_t>(grid_width_);
+        const size_t elems = static_cast<size_t>(channels_) * spatial;
+        const auto id_cpu = identity_mean_.cpu().contiguous();
+        const float* id = id_cpu.ptr<float>();
+        const auto shared_off_cpu = shared_offset_.is_valid() ? shared_offset_.cpu().contiguous() : lfs::core::Tensor{};
+        const float* shared_off = (shared_off_cpu.is_valid() && shared_off_cpu.numel() >= static_cast<size_t>(channels_))
+                                      ? shared_off_cpu.ptr<float>()
+                                      : nullptr;
+        const float* host_grids = grids_.ptr<float>();
+        const float* g_left = left_mat ? (host_grids + static_cast<size_t>(left_idx) * elems) : nullptr;
+        const float* g_right = right_mat ? (host_grids + static_cast<size_t>(right_idx) * elems) : nullptr;
+
+        const float f = std::clamp(fraction, 0.0f, 1.0f);
+        const float w_left = 1.0f - f;
+        const float w_right = f;
+        const bool distinct_neighbors = (left_idx != right_idx);
+
+        std::vector<float> blended(elems, 0.0f);
+        bool any_nonzero = false;
+        for (int c = 0; c < channels_; ++c) {
+            const double id_c = static_cast<double>(id[c]);
+            const double off_c = shared_off ? static_cast<double>(shared_off[c]) : 0.0;
+            const size_t off = static_cast<size_t>(c) * spatial;
+            double cov = 0.0;
+            double blend_e = 0.0;
+            for (size_t k = 0; k < spatial; ++k) {
+                const double eff_l = g_left ? (static_cast<double>(g_left[off + k]) + off_c) : id_c;
+                const double eff_r = g_right ? (static_cast<double>(g_right[off + k]) + off_c) : id_c;
+                const double dl = eff_l - id_c;
+                const double dr = eff_r - id_c;
+                const double db = static_cast<double>(w_left) * dl + static_cast<double>(w_right) * dr;
+                cov += dl * dr;
+                blend_e += db * db;
+            }
+            double shrink = 0.0;
+            if (blend_e > 1e-12) {
+                if (distinct_neighbors) {
+                    shrink = cov > 0.0 ? std::clamp(cov / blend_e, 0.0, 1.0) : 0.0;
+                } else {
+                    shrink = 0.5;
+                }
+            }
+            if (shrink > 1e-6)
+                any_nonzero = true;
+            for (size_t k = 0; k < spatial; ++k) {
+                const double eff_l = g_left ? (static_cast<double>(g_left[off + k]) + off_c) : id_c;
+                const double eff_r = g_right ? (static_cast<double>(g_right[off + k]) + off_c) : id_c;
+                const double dl = eff_l - id_c;
+                const double dr = eff_r - id_c;
+                const double db = static_cast<double>(w_left) * dl + static_cast<double>(w_right) * dr;
+                blended[off + k] = static_cast<float>(id_c + shrink * db);
+            }
+        }
+        if (!any_nonzero) {
+            return identity_output();
+        }
+
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        if (!interp_slice_dev_.is_valid() || interp_slice_dev_.numel() != elems) {
+            interp_slice_dev_ = lfs::core::Tensor::empty(
+                {static_cast<size_t>(channels_), static_cast<size_t>(grid_guidance_),
+                 static_cast<size_t>(grid_height_), static_cast<size_t>(grid_width_)},
+                lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        }
+        interp_slice_dev_.sync_to_stream(stream);
+        if (interp_slice_dev_.stream() != stream)
+            interp_slice_dev_.set_stream(stream);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            interp_slice_dev_.ptr<float>(), blended.data(), elems * sizeof(float),
+            cudaMemcpyHostToDevice, stream));
+        // Wait for pageable H2D copy to complete before stack vector `blended` goes out of scope.
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const auto rgb_cont = rgb.contiguous();
+        auto output = lfs::core::Tensor::empty(rgb.shape(), lfs::core::Device::CUDA, output_dtype);
+        rgb_cont.sync_to_stream(stream);
+        output.sync_to_stream(stream);
+        if (output.stream() != stream)
+            output.set_stream(stream);
+
+        // Effective coefficients already include shared_offset_, so pass nullptr here.
+        kernels::launch_bilateral_grid_slice_forward(
+            interp_slice_dev_.ptr<float>(), kernels::FloatImageView(rgb_cont),
+            kernels::MutableFloatImageView(output),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+            nullptr,
             {.chw = layout.chw, .exposure_chroma = parameterization_ == BilateralGridParameterization::ExposureChroma},
             stream, coords, clamp_01, region);
         return output;
@@ -1505,12 +1634,17 @@ namespace lfs::training {
         std::swap(slot_clock_, loaded.slot_clock_);
         std::swap(copy_stream_, loaded.copy_stream_);
         std::swap(slice_grad_, loaded.slice_grad_);
+        interp_slice_dev_ = {};
         std::swap(tv_temp_buffer_, loaded.tv_temp_buffer_);
         std::swap(tv_loss_scalar_, loaded.tv_loss_scalar_);
         std::swap(identity_mean_, loaded.identity_mean_);
         std::swap(shared_offset_, loaded.shared_offset_);
         std::swap(channel_sum_, loaded.channel_sum_);
+        const double preserved_lr_scale = config_.lr_scale;
         std::swap(config_, loaded.config_);
+        if (config_.lr_scale == 1.0 && preserved_lr_scale != 1.0) {
+            config_.lr_scale = preserved_lr_scale;
+        }
         std::swap(step_, loaded.step_);
         std::swap(last_step_, loaded.last_step_);
         std::swap(current_lr_, loaded.current_lr_);

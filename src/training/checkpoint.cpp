@@ -203,6 +203,8 @@ namespace lfs::training {
         constexpr uint32_t PPISP_VIGNETTING_STEPS_TAG = 0x4C465056; // "LFPV"
         // Shared per-lens calibration slot-map metadata (follows LFCC so legacy builds skip by length).
         constexpr uint32_t CALIBRATION_SHARED_META_TAG = 0x4C465343; // "LFSC"
+        // Shared physical lens intrinsics calibration state (follows LFSC so legacy builds skip by length).
+        constexpr uint32_t CALIBRATION_PHYSICAL_LENS_TAG = 0x4C46504C; // "LFPL"
         // Shared multi-lens rig calibration + Adam state (follows trailing blocks so legacy builds skip by length).
         constexpr uint32_t POSE_SHARED_RIG_TAG = 0x4C465247; // "LFRG"
 
@@ -889,7 +891,7 @@ namespace lfs::training {
                 calibration_correction->is_shared()) {
                 write_trailing_block(destination, CALIBRATION_SHARED_META_TAG, [&](std::ostream& os) {
                     const uint32_t version = 1u;
-                    const uint32_t lens_slots = static_cast<uint32_t>(calibration_correction->field().shape()[0]);
+                    const uint32_t lens_slots = static_cast<uint32_t>(std::as_const(*calibration_correction).field().shape()[0]);
                     const auto& slot_map = calibration_correction->slot_map();
                     const uint32_t map_size = static_cast<uint32_t>(slot_map.size());
                     os.write(reinterpret_cast<const char*>(&version), sizeof(version));
@@ -900,6 +902,11 @@ namespace lfs::training {
                                  static_cast<std::streamsize>(slot_map.size() * sizeof(int)));
                     }
                 });
+                if (calibration_correction->has_active_physical_lens_slots()) {
+                    write_trailing_block(destination, CALIBRATION_PHYSICAL_LENS_TAG, [&](std::ostream& os) {
+                        calibration_correction->serialize_physical_lens_slots(os);
+                    });
+                }
             }
             if (pose_shared_state) {
                 write_trailing_block(destination, POSE_SHARED_RIG_TAG, [&](std::ostream& os) {
@@ -1388,25 +1395,43 @@ namespace lfs::training {
                 LOG_WARN("Calibration correction checkpoint grid or camera count differs; starting from zero");
                 loaded_correction = {};
             }
+            bool shared_meta_ok = false;
+            std::vector<CalibrationCorrection::PhysicalLensSlotState> loaded_physical_slots;
             if (calibration_correction && loaded_correction.is_valid() && calibration_correction->is_shared()) {
-                bool shared_meta_ok = false;
                 if (seek_trailing_block(file, header, file_size, CALIBRATION_SHARED_META_TAG)) {
                     uint64_t bytes = 0;
                     uint32_t version = 0, lens_slots = 0, map_size = 0;
                     const auto& expected_map = calibration_correction->slot_map();
+                    const uint32_t expected_slots =
+                        static_cast<uint32_t>(std::as_const(*calibration_correction).field().shape()[0]);
                     if (file.read(reinterpret_cast<char*>(&bytes), sizeof(bytes)) &&
                         bytes == sizeof(uint32_t) * 3 + expected_map.size() * sizeof(int) &&
                         file.read(reinterpret_cast<char*>(&version), sizeof(version)) &&
                         file.read(reinterpret_cast<char*>(&lens_slots), sizeof(lens_slots)) &&
                         file.read(reinterpret_cast<char*>(&map_size), sizeof(map_size)) &&
                         version == 1u &&
-                        lens_slots == static_cast<uint32_t>(calibration_correction->field().shape()[0]) &&
+                        lens_slots == expected_slots &&
                         map_size == static_cast<uint32_t>(expected_map.size())) {
                         std::vector<int> saved_map(map_size);
                         if (map_size == 0 ||
                             file.read(reinterpret_cast<char*>(saved_map.data()),
                                       static_cast<std::streamsize>(map_size * sizeof(int)))) {
                             shared_meta_ok = (saved_map == expected_map);
+                        }
+                    }
+                }
+                if (shared_meta_ok && seek_trailing_block(file, header, file_size, CALIBRATION_PHYSICAL_LENS_TAG)) {
+                    uint64_t bytes = 0;
+                    if (file.read(reinterpret_cast<char*>(&bytes), sizeof(bytes)) && bytes > 0 && bytes <= (16ull << 20)) {
+                        std::string buf(static_cast<size_t>(bytes), '\0');
+                        if (file.read(buf.data(), static_cast<std::streamsize>(bytes))) {
+                            std::istringstream iss(buf, std::ios::binary);
+                            CalibrationCorrection tmp(1);
+                            if (tmp.deserialize_physical_lens_slots(iss) &&
+                                tmp.physical_lens_slots().size() ==
+                                    std::as_const(*calibration_correction).field().shape()[0]) {
+                                loaded_physical_slots = tmp.physical_lens_slots();
+                            }
                         }
                     }
                 }
@@ -1556,6 +1581,8 @@ namespace lfs::training {
                     calibration_correction->field().zero_();
                     calibration_correction->set_loaded_field_cpu({});
                 }
+                calibration_correction->set_physical_lens_slots(std::move(loaded_physical_slots));
+                calibration_correction->refresh_shared_slot_zero_flags();
                 calibration_correction->reset_shared_accumulators();
             }
             if (skybox) {

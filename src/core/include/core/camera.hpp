@@ -257,12 +257,30 @@ namespace lfs::core {
         }
         int camera_height() const noexcept { return _camera_height; }
         int camera_width() const noexcept { return _camera_width; }
-        float focal_x() const noexcept { return _focal_x; }
-        float focal_y() const noexcept { return _focal_y; }
-        float center_x() const noexcept { return _center_x; }
-        float center_y() const noexcept { return _center_y; }
-        Tensor radial_distortion() const noexcept { return _radial_distortion; }
-        Tensor tangential_distortion() const noexcept { return _tangential_distortion; }
+        float focal_x() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _focal_x;
+        }
+        float focal_y() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _focal_y;
+        }
+        float center_x() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _center_x;
+        }
+        float center_y() const noexcept {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _center_y;
+        }
+        Tensor radial_distortion() const {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _radial_distortion;
+        }
+        Tensor tangential_distortion() const {
+            const std::lock_guard lock(_intrinsics_mutex);
+            return _tangential_distortion;
+        }
         CameraModelType camera_model_type() const noexcept { return _camera_model_type; }
         const std::string& image_name() const noexcept { return _image_name; }
         // image_path(), is_undistort_prepared() and undistort_params() read without locking and serve the
@@ -399,6 +417,10 @@ namespace lfs::core {
         // The device transform and position are rewritten in place, so their device pointers stay valid.
         void set_pose(const Tensor& R, const Tensor& T, cudaStream_t stream);
         void set_pose(const Tensor& R, const Tensor& T, cudaStream_t stream, const float* shared_centre);
+        // Updates the shared physical lens calibration (focal lengths, principal point, distortion)
+        // in source-camera pixel coordinates and refreshes cached FoV scalars.
+        void set_physical_intrinsics(float focal_x, float focal_y, float center_x, float center_y,
+                                     const Tensor& radial_distortion, const Tensor& tangential_distortion);
         // Moves only the device transform (float [16], row-major) and position (float [3]), ordered on `stream`
         // without a host sync. R() and T() keep the previous pose until set_pose.
         void set_device_pose(const float* w2c, const float* cam_position, cudaStream_t stream);
@@ -519,6 +541,9 @@ namespace lfs::core {
         // Guards the source state (image path, calibration, undistortion, pose, prior paths) and the prior
         // caches shared by training, loading and preview threads.
         mutable std::mutex _prior_mutex;
+        // Leaf lock protecting scalar intrinsics and distortion tensor handles across concurrent readers
+        // (Python bindings, copies, rasterization) and physical lens calibration updates.
+        mutable std::mutex _intrinsics_mutex;
         std::uint64_t _source_generation = 0;
 
         // A load started before the last invalidation does not publish its result.

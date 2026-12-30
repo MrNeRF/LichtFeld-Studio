@@ -3203,15 +3203,36 @@ namespace lfs::core {
                          params.optimization.use_lidar_priors);
             };
 
+            const auto clamp_mrnf_outlier_scales = [&](Tensor& scaling_t) {
+                if (!use_mrnf_seed_scaling || num_points < 64 ||
+                    params.optimization.use_lidar_priors || params.optimization.flat_init) {
+                    return;
+                }
+                // Cap extreme SfM triangulation-outlier initial scales at 12x the cloud's median
+                // scale so isolated fringe points cannot spawn 6-39m volumetric clouds at step 0
+                // while leaving distant surfaces and LiDAR/flat initialization completely untouched.
+                auto s0_cpu = scaling_t.slice(1, 0, 1).squeeze(1).cpu().contiguous();
+                std::vector<float> vals(s0_cpu.ptr<float>(), s0_cpu.ptr<float>() + num_points);
+                const size_t mid = vals.size() / 2;
+                std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+                const float med_log = vals[mid];
+                if (std::isfinite(med_log)) {
+                    const float max_log = med_log + std::log(12.0f);
+                    scaling_t.clamp_(-25.0f, max_log);
+                }
+            };
+
             if (capacity > 0) {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
 
                 if (use_mrnf_seed_scaling) {
-                    if (num_points >= 3)
+                    if (num_points >= 3) {
                         cuda::mrnf_knn_log_scales(means_, scaling_);
-                    else
+                        clamp_mrnf_outlier_scales(scaling_);
+                    } else {
                         scaling_.zero_();
+                    }
                 } else {
                     auto nn_dist = initial_neighbor_distances(means_).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
@@ -3248,8 +3269,10 @@ namespace lfs::core {
                 Tensor scaling_temp;
                 if (use_mrnf_seed_scaling) {
                     scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
-                    if (num_points >= 3)
+                    if (num_points >= 3) {
                         cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
+                        clamp_mrnf_outlier_scales(scaling_temp);
+                    }
                 } else {
                     auto nn_dist = initial_neighbor_distances(means_temp).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};

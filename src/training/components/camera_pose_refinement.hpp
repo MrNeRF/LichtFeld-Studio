@@ -109,6 +109,8 @@ namespace lfs::training {
         [[nodiscard]] bool is_rig_coupled() const { return rigid_coupled_; }
         [[nodiscard]] bool all_rows_rigid_shared() const { return all_rows_rigid_shared_; }
         [[nodiscard]] bool is_rigid_shared_camera(const core::Camera& camera) const;
+        [[nodiscard]] bool all_rows_locked_rig() const { return all_rows_locked_rig_; }
+        [[nodiscard]] bool is_locked_rig_camera(const core::Camera& camera) const;
         [[nodiscard]] RigExtrinsicsMode rig_extrinsics_mode() const { return rig_extrinsics_mode_; }
         [[nodiscard]] int owner_lens_number() const { return owner_lens_num_; }
         [[nodiscard]] int learnable_lens_number() const { return learnable_lens_num_; }
@@ -169,7 +171,13 @@ namespace lfs::training {
         void sync_camera_pose(const core::Camera& camera, cudaStream_t stream);
         // One Adam step of the drawn camera's photograph (or coupled rig), on the backward's stream.
         void step(const core::Camera& camera, float lr_rotation, float lr_translation, cudaStream_t stream,
-                  float lr_shared_rot = 0.0f, float lr_shared_trans = 0.0f, float lr_sec_trans = 0.0f);
+                  float lr_shared_rot = 0.0f, float lr_shared_trans = 0.0f, float lr_sec_trans = 0.0f,
+                  float body_spring = 0.0f, float max_body_rot = 0.0f, float max_body_trans = 0.0f);
+        // Removes coherent low-frequency local neighborhood drift along a continuous capture
+        // trajectory while preserving high-frequency per-frame pose jitter corrections.
+        void project_local_trajectory_drift(float damping, float max_rot, float max_trans, cudaStream_t stream);
+        // Test-only helper to upload explicit device offsets and step counts directly.
+        void upload_offsets_for_testing(const std::vector<float>& offsets, const std::vector<float>& steps);
         // R and T (and the device pose) to the refined poses, or back to the start poses. The caller keeps other
         // readers of the cameras' R and T out.
         void commit();
@@ -200,6 +208,7 @@ namespace lfs::training {
         std::vector<std::vector<MemberPhoto>> members_;
         bool rigid_coupled_ = false;
         bool all_rows_rigid_shared_ = false;
+        bool all_rows_locked_rig_ = false;
         bool any_elastic_ = false;
         RigExtrinsicsMode rig_extrinsics_mode_ = RigExtrinsicsMode::Auto;
         int owner_lens_num_ = -1;
@@ -222,6 +231,7 @@ namespace lfs::training {
         std::vector<uint8_t> draw_lens_slot_host_;
         core::Tensor draw_lens_slot_;
         std::vector<int> draw_member_idx_;
+        std::vector<int> row_canonical_secondary_idx_;
         bool has_opposing_z_bound_ = false;
         float shared_z_upper_ = 1e30f;
         float max_sec_trans_ = 0.0f;
@@ -316,9 +326,13 @@ namespace lfs::training {
         int hold_;
         float halvings_;
         bool couple_rigs_ = false;
+        float locked_max_trans_ = 0.004f;
+        int last_drift_proj_iter_ = -1;
+        bool final_drift_proj_done_ = false;
     };
 
     class BackgroundSH;
+    class CalibrationCorrection;
 
     // Fits each held-out photograph to the frozen model, cycling through its views for a fixed number of steps, so a model trained
     // with --pose-opt is scored from where its views fit. The fit draws private copies of the cameras and compares them
@@ -337,6 +351,7 @@ namespace lfs::training {
             float mask_threshold = 0.5f;
             bool use_alpha_as_mask = false;
             const BackgroundSH* skybox = nullptr;
+            const CalibrationCorrection* calibration_correction = nullptr;
             bool couple_rigs = false;
             RigExtrinsicsMode rig_extrinsics_mode = RigExtrinsicsMode::Auto;
             RigLayoutConstraint rig_layout{};

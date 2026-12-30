@@ -641,13 +641,24 @@ namespace lfs::training::kernels {
 
     __device__ __forceinline__ void ppisp_warm_start_commit(float ev_sum, int count, float* exposure_params,
                                                             int32_t* warm_started, int frame_idx,
-                                                            int min_valid_pixels, float damping, float max_abs_ev) {
+                                                            int min_valid_pixels, float damping, float max_abs_ev,
+                                                            float* reset_exp_avg, float* reset_exp_avg_sq,
+                                                            int32_t* reset_exposure_steps) {
         if (count < min_valid_pixels)
             return;
         const float mean_ev = ev_sum / static_cast<float>(count);
         if (isfinite(mean_ev)) {
-            exposure_params[frame_idx] = fminf(max_abs_ev, fmaxf(-max_abs_ev, damping * mean_ev));
+            const float cur = isfinite(exposure_params[frame_idx]) ? exposure_params[frame_idx] : 0.0f;
+            const float next = cur + damping * (mean_ev - cur);
+            exposure_params[frame_idx] = fminf(max_abs_ev, fmaxf(-max_abs_ev, next));
             warm_started[frame_idx] = 1;
+            // Reset Adam moments and step counter only upon committing a valid replacement estimate.
+            if (reset_exp_avg != nullptr)
+                reset_exp_avg[frame_idx] = 0.0f;
+            if (reset_exp_avg_sq != nullptr)
+                reset_exp_avg_sq[frame_idx] = 0.0f;
+            if (reset_exposure_steps != nullptr)
+                reset_exposure_steps[frame_idx] = 0;
         }
     }
 
@@ -671,7 +682,10 @@ namespace lfs::training::kernels {
                                                      float damping,
                                                      float max_abs_ev,
                                                      AppearanceGradientGate gate,
-                                                     PPISPWarmStartPartial* __restrict__ partials) {
+                                                     PPISPWarmStartPartial* __restrict__ partials,
+                                                     float* __restrict__ reset_exp_avg,
+                                                     float* __restrict__ reset_exp_avg_sq,
+                                                     int32_t* __restrict__ reset_exposure_steps) {
         if (!ppisp_warm_start_pending(warm_started, exposure_steps, frame_idx))
             return;
 
@@ -749,7 +763,8 @@ namespace lfs::training::kernels {
             partials[blockIdx.x].count = total_count;
         } else {
             ppisp_warm_start_commit(total_sum, total_count, exposure_params, warm_started, frame_idx,
-                                    min_valid_pixels, damping, max_abs_ev);
+                                    min_valid_pixels, damping, max_abs_ev,
+                                    reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
         }
     }
 
@@ -758,7 +773,10 @@ namespace lfs::training::kernels {
                                                      int num_partials, float* __restrict__ exposure_params,
                                                      int32_t* __restrict__ warm_started,
                                                      const int32_t* __restrict__ exposure_steps, int frame_idx,
-                                                     int min_valid_pixels, float damping, float max_abs_ev) {
+                                                     int min_valid_pixels, float damping, float max_abs_ev,
+                                                     float* __restrict__ reset_exp_avg,
+                                                     float* __restrict__ reset_exp_avg_sq,
+                                                     int32_t* __restrict__ reset_exposure_steps) {
         if (!ppisp_warm_start_pending(warm_started, exposure_steps, frame_idx))
             return;
 
@@ -780,7 +798,8 @@ namespace lfs::training::kernels {
         const int total_count = IntReduce(temp.i).Sum(local_count);
         if (threadIdx.x == 0) {
             ppisp_warm_start_commit(total_sum, total_count, exposure_params, warm_started, frame_idx,
-                                    min_valid_pixels, damping, max_abs_ev);
+                                    min_valid_pixels, damping, max_abs_ev,
+                                    reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
         }
     }
 
@@ -1261,7 +1280,9 @@ namespace lfs::training::kernels {
                                         bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                         const int32_t* exposure_steps, int frame_idx, int num_pixels, int width,
                                         int min_valid_pixels, float damping, float max_abs_ev, cudaStream_t stream,
-                                        AppearanceGradientGate gate, PPISPWarmStartPartial* partials) {
+                                        AppearanceGradientGate gate, PPISPWarmStartPartial* partials,
+                                        float* reset_exp_avg, float* reset_exp_avg_sq,
+                                        int32_t* reset_exposure_steps) {
             LFS_ASSERT_MSG(!gate.seal || (width > 0 && num_pixels > 0 && num_pixels % width == 0 &&
                                           appearance_gradient_gate_valid(gate, width, num_pixels / width)),
                            "PPISP warm-start appearance gate is incomplete");
@@ -1273,13 +1294,13 @@ namespace lfs::training::kernels {
             ppisp_warm_start_exposure_kernel<TargetT><<<blocks, PPISP_BLOCK_SIZE, 0, stream>>>(
                 raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore, exposure_params,
                 warm_started, exposure_steps, frame_idx, num_pixels, width, min_valid_pixels, damping, max_abs_ev,
-                gate, partials);
+                gate, partials, reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start kernel launch failed");
             if (!partials)
                 return;
             ppisp_warm_start_finalize_kernel<<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
                 partials, blocks, exposure_params, warm_started, exposure_steps, frame_idx, min_valid_pixels, damping,
-                max_abs_ev);
+                max_abs_ev, reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start finalize kernel launch failed");
         }
     } // namespace
@@ -1290,10 +1311,13 @@ namespace lfs::training::kernels {
                                               const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                               int width, int min_valid_pixels, float damping, float max_abs_ev,
                                               cudaStream_t stream, AppearanceGradientGate gate,
-                                              PPISPWarmStartPartial* partials) {
+                                              PPISPWarmStartPartial* partials,
+                                              float* reset_exp_avg, float* reset_exp_avg_sq,
+                                              int32_t* reset_exposure_steps) {
         launch_warm_start_exposure(raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore,
                                    exposure_params, warm_started, exposure_steps, frame_idx, num_pixels, width,
-                                   min_valid_pixels, damping, max_abs_ev, stream, gate, partials);
+                                   min_valid_pixels, damping, max_abs_ev, stream, gate, partials,
+                                   reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
     }
 
     void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
@@ -1302,10 +1326,13 @@ namespace lfs::training::kernels {
                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                              int width, int min_valid_pixels, float damping, float max_abs_ev,
                                              cudaStream_t stream, AppearanceGradientGate gate,
-                                             PPISPWarmStartPartial* partials) {
+                                             PPISPWarmStartPartial* partials,
+                                             float* reset_exp_avg, float* reset_exp_avg_sq,
+                                             int32_t* reset_exposure_steps) {
         launch_warm_start_exposure(raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore,
                                    exposure_params, warm_started, exposure_steps, frame_idx, num_pixels, width,
-                                   min_valid_pixels, damping, max_abs_ev, stream, gate, partials);
+                                   min_valid_pixels, damping, max_abs_ev, stream, gate, partials,
+                                   reset_exp_avg, reset_exp_avg_sq, reset_exposure_steps);
     }
 
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,

@@ -557,8 +557,6 @@ namespace lfs::core {
           _camera_id(other._camera_id),
           _photograph_uid(other._photograph_uid),
           _capture_seconds(other._capture_seconds),
-          _radial_distortion(other._radial_distortion),
-          _tangential_distortion(other._tangential_distortion),
           _camera_model_type(other._camera_model_type),
           _image_name(other._image_name),
           _mask_path(other.mask_path()),
@@ -581,7 +579,8 @@ namespace lfs::core {
         _sfm_observation_node = other._sfm_observation_node;
         _sfm_observation_count = other._sfm_observation_count;
         {
-            const std::lock_guard lock(other._prior_mutex);
+            const std::lock_guard prior_lock(other._prior_mutex);
+            const std::lock_guard intr_lock(other._intrinsics_mutex);
             _has_image = other._has_image;
             _FoVx = other._FoVx;
             _FoVy = other._FoVy;
@@ -589,6 +588,8 @@ namespace lfs::core {
             _focal_y = other._focal_y;
             _center_x = other._center_x;
             _center_y = other._center_y;
+            _radial_distortion = other._radial_distortion;
+            _tangential_distortion = other._tangential_distortion;
             _R = other._R;
             _T = other._T;
             _image_path = other._image_path;
@@ -785,6 +786,7 @@ namespace lfs::core {
     }
 
     std::tuple<float, float, float, float> Camera::get_intrinsics() const {
+        const std::lock_guard lock(_intrinsics_mutex);
         const float x_scale = static_cast<float>(_image_width) / static_cast<float>(_camera_width);
         const float y_scale = static_cast<float>(_image_height) / static_cast<float>(_camera_height);
         return {_focal_x * x_scale, _focal_y * y_scale, _center_x * x_scale, _center_y * y_scale};
@@ -1874,17 +1876,36 @@ namespace lfs::core {
         const std::lock_guard lock(_prior_mutex);
         if (_undistort_precomputed)
             return;
-        if (!has_distortion())
-            return;
+        float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
+        int cw = 0, ch = 0;
+        Tensor rad, tan;
+        {
+            const std::lock_guard intr_lock(_intrinsics_mutex);
+            const bool distorted =
+                _camera_model_type != CameraModelType::EQUIRECTANGULAR &&
+                ((_radial_distortion.is_valid() && _radial_distortion.numel() > 0) ||
+                 (_tangential_distortion.is_valid() && _tangential_distortion.numel() > 0) ||
+                 _camera_model_type != CameraModelType::PINHOLE);
+            if (!distorted)
+                return;
+            fx = _focal_x;
+            fy = _focal_y;
+            cx = _center_x;
+            cy = _center_y;
+            cw = _camera_width;
+            ch = _camera_height;
+            rad = _radial_distortion;
+            tan = _tangential_distortion;
+        }
 
         ++_source_generation;
         _depth_cache.invalidate();
         _normal_cache.invalidate();
 
         _undistort_params = compute_undistort_params(
-            _focal_x, _focal_y, _center_x, _center_y,
-            _camera_width, _camera_height,
-            _radial_distortion, _tangential_distortion,
+            fx, fy, cx, cy,
+            cw, ch,
+            rad, tan,
             _camera_model_type, blank_pixels);
 
         _undistort_precomputed = true;
@@ -1963,14 +1984,17 @@ namespace lfs::core {
                 }
             }
 
-            _focal_x = _undistort_params.dst_fx;
-            _focal_y = _undistort_params.dst_fy;
-            _center_x = _undistort_params.dst_cx;
-            _center_y = _undistort_params.dst_cy;
-            _camera_width = _undistort_params.dst_width;
-            _camera_height = _undistort_params.dst_height;
-            _FoVx = focal2fov(_focal_x, _camera_width);
-            _FoVy = focal2fov(_focal_y, _camera_height);
+            {
+                const std::lock_guard intr_lock(_intrinsics_mutex);
+                _focal_x = _undistort_params.dst_fx;
+                _focal_y = _undistort_params.dst_fy;
+                _center_x = _undistort_params.dst_cx;
+                _center_y = _undistort_params.dst_cy;
+                _camera_width = _undistort_params.dst_width;
+                _camera_height = _undistort_params.dst_height;
+                _FoVx = focal2fov(_focal_x, _camera_width);
+                _FoVy = focal2fov(_focal_y, _camera_height);
+            }
             _undistort_prepared = true;
             return;
         }
@@ -2078,10 +2102,46 @@ namespace lfs::core {
         }
     }
 
+    void Camera::set_physical_intrinsics(const float focal_x, const float focal_y,
+                                         const float center_x, const float center_y,
+                                         const Tensor& radial_distortion,
+                                         const Tensor& tangential_distortion) {
+        Tensor rad_copy = radial_distortion.is_valid()
+                              ? radial_distortion.clone()
+                              : Tensor::empty({0}, Device::CPU, DataType::Float32);
+        Tensor tan_copy = tangential_distortion.is_valid()
+                              ? tangential_distortion.clone()
+                              : Tensor::empty({0}, Device::CPU, DataType::Float32);
+        const std::lock_guard prior_lock(_prior_mutex);
+        if (_undistort_prepared)
+            return;
+        {
+            const std::lock_guard intr_lock(_intrinsics_mutex);
+            _focal_x = focal_x;
+            _focal_y = focal_y;
+            _center_x = center_x;
+            _center_y = center_y;
+            if (_camera_width > 0 && _focal_x > 0.0f) {
+                _FoVx = focal2fov(_focal_x, _camera_width);
+            }
+            if (_camera_height > 0 && _focal_y > 0.0f) {
+                _FoVy = focal2fov(_focal_y, _camera_height);
+            }
+            _radial_distortion = std::move(rad_copy);
+            _tangential_distortion = std::move(tan_copy);
+        }
+        _undistort_precomputed = false;
+        _undistort_params = {};
+        ++_source_generation;
+        _depth_cache.invalidate();
+        _normal_cache.invalidate();
+    }
+
     bool Camera::has_distortion() const noexcept {
         // A panorama has no lens correction of its own.
         if (_camera_model_type == CameraModelType::EQUIRECTANGULAR)
             return false;
+        const std::lock_guard lock(_intrinsics_mutex);
         if (_radial_distortion.is_valid() && _radial_distortion.numel() > 0)
             return true;
         if (_tangential_distortion.is_valid() && _tangential_distortion.numel() > 0)

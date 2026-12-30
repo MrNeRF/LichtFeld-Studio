@@ -277,11 +277,11 @@ namespace lfs::training::kernels {
         __global__ __launch_bounds__(256, 4) void haar_energy3_forward(
             const float* __restrict__ hp, const float* __restrict__ ht, const float* __restrict__ hm,
             float* __restrict__ partial, const int height, const int width,
-            const float epsilon, const float excess_ratio) {
+            const float epsilon, const float excess_ratio, const float signed_mix) {
             constexpr int SW = TILE_X + 2;
             constexpr int SH = TILE_Y + 2;
-            __shared__ float s_p2[SH][SW];
-            __shared__ float s_t2[SH][SW];
+            __shared__ float s_p[SH][SW];
+            __shared__ float s_t[SH][SW];
             __shared__ float s_m[SH][SW];
 
             const int n = height * width;
@@ -348,13 +348,11 @@ namespace lfs::training::kernels {
                         const int gy = y0 + ly - 1;
                         if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
                             const int j = gy * width + gx;
-                            const float pv = hp[boff + j];
-                            const float tv = ht[boff + j];
-                            s_p2[ly][lx] = pv * pv;
-                            s_t2[ly][lx] = tv * tv;
+                            s_p[ly][lx] = hp[boff + j];
+                            s_t[ly][lx] = ht[boff + j];
                         } else {
-                            s_p2[ly][lx] = 0.0f;
-                            s_t2[ly][lx] = 0.0f;
+                            s_p[ly][lx] = 0.0f;
+                            s_t[ly][lx] = 0.0f;
                         }
                     }
                     __syncthreads();
@@ -364,8 +362,10 @@ namespace lfs::training::kernels {
                         for (int dy = -1; dy <= 1; ++dy) {
 #pragma unroll
                             for (int dx = -1; dx <= 1; ++dx) {
-                                sp2 += s_p2[cy + dy][cx + dx];
-                                st2 += s_t2[cy + dy][cx + dx];
+                                const float pv = s_p[cy + dy][cx + dx];
+                                const float tv = s_t[cy + dy][cx + dx];
+                                sp2 += pv * pv;
+                                st2 += tv * tv;
                             }
                         }
                         constexpr float kInv9 = 1.0f / 9.0f;
@@ -373,7 +373,14 @@ namespace lfs::training::kernels {
                         const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
                         const float diff = ep - et;
                         const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
-                        ploss += dir_w * (charbonnier_norm(diff, eps_sq) - epsilon);
+                        const float energy_term = dir_w * (charbonnier_norm(diff, eps_sq) - epsilon);
+                        if (signed_mix > 0.0f) {
+                            const float sdiff = s_p[cy][cx] - s_t[cy][cx];
+                            const float signed_term = charbonnier_norm(sdiff, eps_sq) - epsilon;
+                            ploss += (1.0f - signed_mix) * energy_term + signed_mix * signed_term;
+                        } else {
+                            ploss += energy_term;
+                        }
                     }
                     __syncthreads();
                 }
@@ -396,7 +403,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ totals, const float* __restrict__ src_gll,
             float* __restrict__ dst_gll, float* __restrict__ dst_rgb_grad,
             const int height, const int width, const int fine_h, const int fine_w,
-            const float epsilon, const float excess_ratio) {
+            const float epsilon, const float excess_ratio, const float signed_mix) {
             constexpr int HX = TILE_X + 4;
             constexpr int HY = TILE_Y + 4;
             constexpr int CX = TILE_X + 2;
@@ -510,7 +517,16 @@ namespace lfs::training::kernels {
                                 sum_c += coeff_s[static_cast<int>(threadIdx.y) + 1 + dy][static_cast<int>(threadIdx.x) + 1 + dx];
                             }
                         }
-                        gw[b - 1] = scale * (wp_q * sum_c);
+                        float g_band = (1.0f - signed_mix) * (wp_q * sum_c);
+                        if (signed_mix > 0.0f) {
+                            const float m_self = valid_m_s[threadIdx.y + 1][threadIdx.x + 1];
+                            if (m_self > 0.0f) {
+                                const float wt_q = wt_s[threadIdx.y + 2][threadIdx.x + 2];
+                                const float sdiff = wp_q - wt_q;
+                                g_band += m_self * signed_mix * (sdiff / charbonnier_norm(sdiff, epsilon * epsilon));
+                            }
+                        }
+                        gw[b - 1] = scale * g_band;
                     }
                     __syncthreads();
                 }
@@ -927,10 +943,12 @@ namespace lfs::training::kernels {
     lfs::core::Tensor haar_detail_loss_gradient(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, lfs::core::Tensor& gradient,
-        const float weight, GradientResidualWorkspace& workspace, const lfs::core::Tensor& measure) {
+        const float weight, GradientResidualWorkspace& workspace, const lfs::core::Tensor& measure,
+        const float signed_mix) {
         using namespace lfs::core;
         if (!(weight > 0.0f) || !image.is_valid() || !target.is_valid() || !gradient.is_valid())
             return {};
+        const float mix = std::isfinite(signed_mix) ? std::clamp(signed_mix, 0.0f, 1.0f) : 0.0f;
         (void)image.data_ptr();
         (void)target.data_ptr();
         (void)gradient.data_ptr();
@@ -951,9 +969,13 @@ namespace lfs::training::kernels {
         constexpr float kExcessRatio = 0.75f;
         constexpr float kOctW0 = 1.0f;
         constexpr float kOctW1 = 0.60f;
+        constexpr float kOctW2Scale = 0.80f;
         const int h1 = h0 >> 1;
         const int w1 = w0 >> 1;
         const bool use_oct1 = (h1 >= 4 && w1 >= 4);
+        const int h2 = h1 >> 1;
+        const int w2 = w1 >> 1;
+        const bool use_oct2 = use_oct1 && (mix > 0.0f) && (h2 >= 4 && w2 >= 4);
         const bool has_pixel_mask = pixel_weight.is_valid() &&
                                     pixel_weight.numel() == static_cast<size_t>(height) * static_cast<size_t>(width);
         const bool has_measure = measure.is_valid() &&
@@ -993,9 +1015,9 @@ namespace lfs::training::kernels {
         if (gradient.stream() != stream)
             gradient.set_stream(stream);
 
-        const int hs[2] = {h0, h1};
-        const int ws[2] = {w0, w1};
-        const int n_oct = use_oct1 ? 2 : 1;
+        const int hs[3] = {h0, h1, h2};
+        const int ws[3] = {w0, w1, w2};
+        const int n_oct = use_oct2 ? 3 : (use_oct1 ? 2 : 1);
         for (int s = 0; s < n_oct; ++s) {
             const size_t sh = static_cast<size_t>(hs[s]);
             const size_t sw = static_cast<size_t>(ws[s]);
@@ -1013,10 +1035,17 @@ namespace lfs::training::kernels {
         }
         if (use_oct1) {
             const size_t sh0 = static_cast<size_t>(h0), sw0 = static_cast<size_t>(w0);
-            if (!workspace.haar_gll.is_valid() || workspace.haar_gll.shape()[0] != sh0 || workspace.haar_gll.shape()[1] != sw0)
-                workspace.haar_gll = Tensor::empty({sh0, sw0}, Device::CUDA, DataType::Float32);
-            workspace.haar_gll.set_stream(stream);
-            workspace.haar_gll.zero_();
+            if (!workspace.haar_gll[0].is_valid() || workspace.haar_gll[0].shape()[0] != sh0 || workspace.haar_gll[0].shape()[1] != sw0)
+                workspace.haar_gll[0] = Tensor::empty({sh0, sw0}, Device::CUDA, DataType::Float32);
+            workspace.haar_gll[0].set_stream(stream);
+            workspace.haar_gll[0].zero_();
+        }
+        if (use_oct2) {
+            const size_t sh1 = static_cast<size_t>(h1), sw1 = static_cast<size_t>(w1);
+            if (!workspace.haar_gll[1].is_valid() || workspace.haar_gll[1].shape()[0] != sh1 || workspace.haar_gll[1].shape()[1] != sw1)
+                workspace.haar_gll[1] = Tensor::empty({sh1, sw1}, Device::CUDA, DataType::Float32);
+            workspace.haar_gll[1].set_stream(stream);
+            workspace.haar_gll[1].zero_();
         }
 
         {
@@ -1044,7 +1073,6 @@ namespace lfs::training::kernels {
             }
         }
 
-        bool acc = false;
         if (use_oct1) {
             const dim3 block(16, 16);
             const dim3 grid((w1 + 15) / 16, (h1 + 15) / 16);
@@ -1055,14 +1083,50 @@ namespace lfs::training::kernels {
                 has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
                 h0, w0, h1, w1);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.fwd1");
+        }
+        if (use_oct2) {
+            const dim3 block(16, 16);
+            const dim3 grid((w2 + 15) / 16, (h2 + 15) / 16);
+            haar_2x2_from_ll_kernel<<<grid, block, 0, stream>>>(
+                workspace.haar_p[1].ptr<float>(), workspace.haar_t[1].ptr<float>(),
+                has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
+                workspace.haar_p[2].ptr<float>(), workspace.haar_t[2].ptr<float>(),
+                has_mask ? workspace.haar_m[2].ptr<float>() : nullptr,
+                h1, w1, h2, w2);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.fwd2");
+        }
 
+        bool acc = false;
+        if (use_oct2) {
+            const dim3 tiles2((w2 + TILE_X - 1) / TILE_X, (h2 + TILE_Y - 1) / TILE_Y);
+            const dim3 tile_threads(TILE_X, TILE_Y);
+            const int blocks2 = std::min(static_cast<int>(tiles2.x * tiles2.y), MAX_BLOCKS);
+            haar_energy3_forward<<<blocks2, BLOCK_SIZE, 0, stream>>>(
+                workspace.haar_p[2].ptr<float>(), workspace.haar_t[2].ptr<float>(),
+                has_mask ? workspace.haar_m[2].ptr<float>() : nullptr,
+                workspace.partial.ptr<float>(), h2, w2, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_fwd2");
+            reduce_haar_loss_kernel<<<1, BLOCK_SIZE, 0, stream>>>(
+                workspace.partial.ptr<float>(), workspace.totals.ptr<float>(),
+                workspace.haar_loss.ptr<float>(), blocks2, weight * kOctW2Scale * mix, acc);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.reduce2");
+            acc = true;
+            haar_energy3_backward<<<tiles2, tile_threads, 0, stream>>>(
+                workspace.haar_p[2].ptr<float>(), workspace.haar_t[2].ptr<float>(),
+                has_mask ? workspace.haar_m[2].ptr<float>() : nullptr,
+                workspace.totals.ptr<float>(), nullptr, workspace.haar_gll[1].ptr<float>(), nullptr,
+                h2, w2, h1, w1, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_bwd2");
+        }
+
+        if (use_oct1) {
             const dim3 tiles1((w1 + TILE_X - 1) / TILE_X, (h1 + TILE_Y - 1) / TILE_Y);
             const dim3 tile_threads(TILE_X, TILE_Y);
             const int blocks1 = std::min(static_cast<int>(tiles1.x * tiles1.y), MAX_BLOCKS);
             haar_energy3_forward<<<blocks1, BLOCK_SIZE, 0, stream>>>(
                 workspace.haar_p[1].ptr<float>(), workspace.haar_t[1].ptr<float>(),
                 has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
-                workspace.partial.ptr<float>(), h1, w1, GRADIENT_LOSS_EPSILON, kExcessRatio);
+                workspace.partial.ptr<float>(), h1, w1, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_fwd1");
             reduce_haar_loss_kernel<<<1, BLOCK_SIZE, 0, stream>>>(
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(),
@@ -1072,8 +1136,10 @@ namespace lfs::training::kernels {
             haar_energy3_backward<<<tiles1, tile_threads, 0, stream>>>(
                 workspace.haar_p[1].ptr<float>(), workspace.haar_t[1].ptr<float>(),
                 has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
-                workspace.totals.ptr<float>(), nullptr, workspace.haar_gll.ptr<float>(), nullptr,
-                h1, w1, h0, w0, GRADIENT_LOSS_EPSILON, kExcessRatio);
+                workspace.totals.ptr<float>(),
+                use_oct2 ? workspace.haar_gll[1].ptr<float>() : nullptr,
+                workspace.haar_gll[0].ptr<float>(), nullptr,
+                h1, w1, h0, w0, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_bwd1");
         }
 
@@ -1084,7 +1150,7 @@ namespace lfs::training::kernels {
             haar_energy3_forward<<<blocks0, BLOCK_SIZE, 0, stream>>>(
                 workspace.haar_p[0].ptr<float>(), workspace.haar_t[0].ptr<float>(),
                 has_mask ? workspace.haar_m[0].ptr<float>() : nullptr,
-                workspace.partial.ptr<float>(), h0, w0, GRADIENT_LOSS_EPSILON, kExcessRatio);
+                workspace.partial.ptr<float>(), h0, w0, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_fwd0");
             reduce_haar_loss_kernel<<<1, BLOCK_SIZE, 0, stream>>>(
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(),
@@ -1094,9 +1160,9 @@ namespace lfs::training::kernels {
                 workspace.haar_p[0].ptr<float>(), workspace.haar_t[0].ptr<float>(),
                 has_mask ? workspace.haar_m[0].ptr<float>() : nullptr,
                 workspace.totals.ptr<float>(),
-                use_oct1 ? workspace.haar_gll.ptr<float>() : nullptr,
+                use_oct1 ? workspace.haar_gll[0].ptr<float>() : nullptr,
                 nullptr, gradient.ptr<float>(),
-                h0, w0, height, width, GRADIENT_LOSS_EPSILON, kExcessRatio);
+                h0, w0, height, width, GRADIENT_LOSS_EPSILON, kExcessRatio, mix);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_bwd0");
         }
         record_borrowed_loss_view_use(gradient, stream, gradient_producer_stream);

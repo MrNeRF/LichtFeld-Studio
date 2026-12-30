@@ -74,7 +74,9 @@ namespace lfs::training::kernels {
                                               const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                               int width, int min_valid_pixels, float damping, float max_abs_ev,
                                               cudaStream_t stream = nullptr, AppearanceGradientGate gate = {},
-                                              PPISPWarmStartPartial* partials = nullptr);
+                                              PPISPWarmStartPartial* partials = nullptr,
+                                              float* reset_exp_avg = nullptr, float* reset_exp_avg_sq = nullptr,
+                                              int32_t* reset_exposure_steps = nullptr);
 
     void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
@@ -82,7 +84,9 @@ namespace lfs::training::kernels {
                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                              int width, int min_valid_pixels, float damping, float max_abs_ev,
                                              cudaStream_t stream = nullptr, AppearanceGradientGate gate = {},
-                                             PPISPWarmStartPartial* partials = nullptr);
+                                             PPISPWarmStartPartial* partials = nullptr,
+                                             float* reset_exp_avg = nullptr, float* reset_exp_avg_sq = nullptr,
+                                             int32_t* reset_exposure_steps = nullptr);
 
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.

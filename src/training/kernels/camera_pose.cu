@@ -239,9 +239,30 @@ namespace lfs::training::kernels {
                 const float bias2 = 1.0f - powf(step.beta2, t);
                 for (int k = 0; k < 6; ++k) {
                     const int i = row * 6 + k;
+                    if (step.body_spring > 0.0f) {
+                        off[k] *= fmaxf(0.0f, 1.0f - step.body_spring);
+                    }
                     const float lr = k < 3 ? step.lr_rotation : step.lr_translation;
                     adam_update_scalar(off[k], adam_m[i], adam_v[i], grad[k],
                                        lr, step.beta1, step.beta2, bias1, bias2, step.eps);
+                }
+                if (step.max_body_rot > 0.0f) {
+                    const float r2 = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
+                    if (r2 > step.max_body_rot * step.max_body_rot) {
+                        const float sc = step.max_body_rot * rsqrtf(r2);
+                        off[0] *= sc;
+                        off[1] *= sc;
+                        off[2] *= sc;
+                    }
+                }
+                if (step.max_body_trans > 0.0f) {
+                    const float d2 = off[3] * off[3] + off[4] * off[4] + off[5] * off[5];
+                    if (d2 > step.max_body_trans * step.max_body_trans) {
+                        const float sc = step.max_body_trans * rsqrtf(d2);
+                        off[3] *= sc;
+                        off[4] *= sc;
+                        off[5] *= sc;
+                    }
                 }
                 steps[row] = t;
             }

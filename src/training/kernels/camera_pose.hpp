@@ -23,6 +23,9 @@ namespace lfs::training::kernels {
         float max_sec_trans = 0.006f;       // 6 mm clamp on |dt2_local|
         float sec_trans_spring = 0.005f;    // elastic L2 decay toward 0 on dt2_local
         float shared_spring = 0.0f;         // decoupled L2 decay of both shared calibration residuals
+        float body_spring = 0.0f;           // optional proximal L2 decay toward initial rig body pose (0 = disabled)
+        float max_body_rot = 0.0f;          // optional trust-region clamp on |body rot| in rad (0 = disabled)
+        float max_body_trans = 0.0f;        // optional trust-region clamp on |body trans| in scene units (0 = disabled)
         bool has_opposing_z_bound = false;  // host-qualified back-to-back opposing rig constraint
         float shared_z_upper = 1e30f;       // group-wide upper bound on shared_trans.z (used when tree is null)
         float beta1 = 0.9f;

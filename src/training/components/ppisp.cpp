@@ -367,7 +367,7 @@ namespace lfs::training {
                                                 const lfs::core::Tensor& gt_rgb, const lfs::core::Tensor& alpha,
                                                 const lfs::core::Tensor& mask, const lfs::core::Tensor& roi_weight,
                                                 bool segment_and_ignore, kernels::AppearanceGradientGate gate,
-                                                float damping, float max_abs_ev) {
+                                                float damping, float max_abs_ev, bool allow_after_steps) {
         if (!finalized_ || !is_known_frame(uid) || !raw_rgb.is_valid() || !gt_rgb.is_valid()) {
             return;
         }
@@ -437,18 +437,46 @@ namespace lfs::training {
             warm_start_partials_.set_stream(stream);
         auto* const partials =
             reinterpret_cast<kernels::PPISPWarmStartPartial*>(warm_start_partials_.ptr<int32_t>());
+        const int32_t* const steps_ptr =
+            allow_after_steps ? nullptr : exposure_steps_.ptr<int32_t>();
+        float* const reset_m_ptr =
+            (allow_after_steps && exposure_exp_avg_.is_valid()) ? exposure_exp_avg_.ptr<float>() : nullptr;
+        float* const reset_v_ptr =
+            (allow_after_steps && exposure_exp_avg_sq_.is_valid()) ? exposure_exp_avg_sq_.ptr<float>() : nullptr;
+        int32_t* const reset_steps_ptr =
+            (allow_after_steps && exposure_steps_.is_valid()) ? exposure_steps_.ptr<int32_t>() : nullptr;
         if (gt_contig.dtype() == lfs::core::DataType::UInt8) {
             kernels::launch_ppisp_warm_start_exposure_u8(
                 raw_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
-                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
-                gate, partials);
+                steps_ptr, frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
+                gate, partials, reset_m_ptr, reset_v_ptr, reset_steps_ptr);
         } else if (gt_contig.dtype() == lfs::core::DataType::Float32) {
             kernels::launch_ppisp_warm_start_exposure_f32(
                 raw_contig.ptr<float>(), gt_contig.ptr<float>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
-                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
-                gate, partials);
+                steps_ptr, frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
+                gate, partials, reset_m_ptr, reset_v_ptr, reset_steps_ptr);
+        }
+    }
+
+    void PPISP::reset_unseeded_warm_starts() {
+        if (!finalized_ || !exposure_warm_started_.is_valid() || warm_start_attempts_.empty()) {
+            return;
+        }
+        auto ws_host = exposure_warm_started_.cpu().contiguous();
+        int32_t* ws_ptr = ws_host.ptr<int32_t>();
+        const size_t n = std::min(warm_start_attempts_.size(), static_cast<size_t>(ws_host.numel()));
+        bool any_reset = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (warm_start_attempts_[i] < 200u) {
+                warm_start_attempts_[i] = 0u;
+                ws_ptr[i] = 0;
+                any_reset = true;
+            }
+        }
+        if (any_reset) {
+            exposure_warm_started_.copy_from(ws_host);
         }
     }
 

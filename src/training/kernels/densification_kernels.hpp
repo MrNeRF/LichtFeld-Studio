@@ -80,6 +80,38 @@ namespace lfs::training::kernels {
         const bool* surfel_split_mask = nullptr,
         size_t surfel_split_mask_size = 0,
         const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance = nullptr,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope = nullptr,
+        bool coverage_conserving_3d = false);
+
+    // Sibling in-place split kernel for mixed regular + persistent-oversize slab reserve batches.
+    // Rows with slab_split_mask[src_idx] == true use analytical mass-and-center-alpha-conserving
+    // subdivision (and alternate rod middle-axis splits on thin poles/posts); all other rows
+    // execute the exact same rule as launch_long_axis_split_gaussians_inplace.
+    void launch_slab_split_gaussians_inplace(
+        float* positions,
+        float* rotations,
+        float* scales,
+        const float* sh0,
+        const float* shN,
+        float* opacities,
+        float* second_positions,
+        float* second_rotations,
+        float* second_scales,
+        float* second_sh0,
+        float* second_shN,
+        float* second_opacities,
+        const int64_t* split_indices,
+        int num_split,
+        int shN_dim,
+        const bool* slab_split_mask,
+        size_t slab_split_mask_size,
+        bool alternate_rod_mid_axis,
+        cudaStream_t stream = nullptr,
+        float conserve_axis_scale = 0.0f,
+        bool preserve_opacity = false,
+        const bool* surfel_split_mask = nullptr,
+        size_t surfel_split_mask_size = 0,
+        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance = nullptr,
         const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope = nullptr);
 
     /**

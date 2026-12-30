@@ -127,6 +127,11 @@ namespace lfs::training {
         // Optional FastGS [N] row the backward raises to each splat's largest blend weight (alpha x T)
         // over the pixels of the view. Empty when not in use.
         virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
+        // Optional FastGS [N] per-window contributing-view count, expected unoccluded projected alpha
+        // sum, and post-freeze polish visibility accumulator. Empty when not in use.
+        virtual lfs::core::Tensor window_contrib_views_scratch(int /*iter*/) { return {}; }
+        virtual lfs::core::Tensor window_expected_alpha_scratch(int /*iter*/) { return {}; }
+        virtual lfs::core::Tensor polish_window_vis_scratch(int /*iter*/) { return {}; }
         // FastGS: the scale, rank and flatten regularizers skip splats that did not contribute to the view.
         virtual bool regularize_rendered_only() const { return false; }
         // Optional per-splat raw LiDAR sub-voxel support mask [N] bool: when provided in LiDAR surfel

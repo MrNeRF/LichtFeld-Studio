@@ -3,6 +3,7 @@
 
 #include "camera_pose_refinement.hpp"
 #include "background_sh.hpp"
+#include "calibration_correction.hpp"
 #include "core/cuda_error_typed.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
@@ -594,15 +595,26 @@ namespace lfs::training {
                         std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
                         med_o[axis] = vals[vals.size() / 2];
                     }
+                    // Choose consensus reference jointly by translation AND rotation agreement
+                    // (avoiding a rotation outlier that happens to have median translation).
                     size_t ref_idx = 0;
-                    double best_dist2 = 1e30;
+                    double best_score = 1e30;
+                    const size_t stride_check = std::max<size_t>(1u, candidates.size() / 64u);
                     for (size_t k = 0; k < candidates.size(); ++k) {
                         const double dx = candidates[k].o_k[0] - med_o[0];
                         const double dy = candidates[k].o_k[1] - med_o[1];
                         const double dz = candidates[k].o_k[2] - med_o[2];
-                        const double d2 = dx * dx + dy * dy + dz * dz;
-                        if (d2 < best_dist2) {
-                            best_dist2 = d2;
+                        const double o_norm = std::sqrt(dx * dx + dy * dy + dz * dz) / kMaxRigOffsetDeviationMeters;
+                        double r_sum = 0.0;
+                        int r_cnt = 0;
+                        for (size_t m = 0; m < candidates.size(); m += stride_check) {
+                            r_sum += rotation_diff_deg(candidates[k].R_k1, candidates[m].R_k1);
+                            ++r_cnt;
+                        }
+                        const double r_norm = (r_cnt > 0 ? (r_sum / r_cnt) : 0.0) / kMaxRigRotDeviationDeg;
+                        const double score = o_norm + r_norm;
+                        if (score < best_score) {
+                            best_score = score;
                             ref_idx = k;
                         }
                     }
@@ -684,6 +696,7 @@ namespace lfs::training {
                 .lens_slot = 0u,
             });
 
+            int canonical_sec_idx = -1;
             if (const auto it = accepted_links.find(i); it != accepted_links.end()) {
                 const auto native = [](const auto& group) {
                     return std::ranges::any_of(group.drawn, [](const auto& camera) {
@@ -696,6 +709,7 @@ namespace lfs::training {
                     const bool is_native = owner_native || native(groups[j]);
                     uint8_t sec_slot = 2u;
                     if (link.lens_number == learnable_lens_num) {
+                        canonical_sec_idx = static_cast<int>(row_members.size());
                         switch (rig_extrinsics_mode_) {
                         case RigExtrinsicsMode::Locked:
                             sec_slot = 2u;
@@ -727,6 +741,7 @@ namespace lfs::training {
 
             groups_.push_back(std::move(row_group));
             members_.push_back(std::move(row_members));
+            row_canonical_secondary_idx_.push_back(canonical_sec_idx);
         }
 
         const size_t rows = groups_.size();
@@ -767,6 +782,9 @@ namespace lfs::training {
                 const int m = find_learnable_member_idx(row_members);
                 return m >= 1 && row_members[static_cast<size_t>(m)].lens_slot == 3u;
             });
+        all_rows_locked_rig_ =
+            rigid_coupled_ && rig_extrinsics_mode_ == RigExtrinsicsMode::Locked && !members_.empty() &&
+            std::ranges::all_of(members_, [](const auto& row_members) { return row_members.size() >= 2u; });
         std::array<float, 3> init_st = initial_shared_trans;
         if (rigid_coupled_) {
             std::vector<std::string> pair_keys;
@@ -775,8 +793,14 @@ namespace lfs::training {
             bool any_rigid_shared = false;
             bool any_elastic = false;
             for (size_t r = 0; r < members_.size(); ++r) {
-                const int m = find_learnable_member_idx(members_[r]);
-                if (m >= 1) {
+                int m = find_learnable_member_idx(members_[r]);
+                if (m < 1 && rig_extrinsics_mode_ == RigExtrinsicsMode::Locked &&
+                    r < row_canonical_secondary_idx_.size()) {
+                    // Retain the exact canonical secondary matching learnable_lens_num_ even when
+                    // locked so legacy RigidSharedOnly checkpoints validate and migrate cleanly.
+                    m = row_canonical_secondary_idx_[r];
+                }
+                if (m >= 1 && static_cast<size_t>(m) < members_[r].size()) {
                     const auto& lm = members_[r][static_cast<size_t>(m)];
                     if (lm.lens_slot == 3u)
                         any_rigid_shared = true;
@@ -805,10 +829,15 @@ namespace lfs::training {
             // Host-qualify back-to-back opposing half-space (never overriding zero headroom)
             // and universally project initial shared_trans against baseline-headroom norm limit.
             any_elastic_ = any_elastic;
-            const float base_st_lim = any_rigid_shared ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters;
-            const auto [st_lim, sec_lim] = compute_rig_trans_limits(
-                base_st_lim, any_elastic_, /*is_baked_restore=*/false,
-                /*ref_baseline=*/0.0, /*has_nonzero_shared=*/false, initial_member_geometry_);
+            const bool allow_shared_trans = (rig_extrinsics_mode_ != RigExtrinsicsMode::Locked);
+            const float base_st_lim =
+                allow_shared_trans ? (any_rigid_shared ? kMaxRigidSharedTransMeters : kMaxSharedTransMeters) : 0.0f;
+            const auto [st_lim, sec_lim] = allow_shared_trans
+                                               ? compute_rig_trans_limits(
+                                                     base_st_lim, any_elastic_, /*is_baked_restore=*/false,
+                                                     /*ref_baseline=*/0.0, /*has_nonzero_shared=*/false,
+                                                     initial_member_geometry_)
+                                               : std::pair<float, float>{0.0f, 0.0f};
             max_shared_trans_ = st_lim;
             max_sec_trans_ = sec_lim;
             has_opposing_z_bound_ =
@@ -820,8 +849,10 @@ namespace lfs::training {
             z_bound_tree_pow2_ = pow2;
             shared_z_upper_ = root_min;
             z_bound_tree_ = std::move(tree_gpu);
-            camera_pose::project_ball_z(init_st.data(), max_shared_trans_,
-                                        has_opposing_z_bound_ ? shared_z_upper_ : 1e30f);
+            if (allow_shared_trans) {
+                camera_pose::project_ball_z(init_st.data(), max_shared_trans_,
+                                            has_opposing_z_bound_ ? shared_z_upper_ : 1e30f);
+            }
         }
         if (initial_shared_rho != std::array<float, 3>{} || init_st != std::array<float, 3>{})
             ++shared_revision_;
@@ -877,7 +908,7 @@ namespace lfs::training {
         if (!rigid_coupled_ || shared_revision_ == 0)
             return;
         const int row = draw_of_uid_.at(camera.uid()).row;
-        if (last_synced_revision_[row] == shared_revision_ || find_learnable_member_idx(members_[row]) < 1)
+        if (last_synced_revision_[row] == shared_revision_)
             return;
         kernels::launch_camera_pose_recompose(
             start_.ptr<float>(), offsets_.ptr<float>(), rotations_.ptr<float>(), lens_to_owner_.ptr<float>(),
@@ -889,7 +920,8 @@ namespace lfs::training {
 
     void CameraPoseOffsets::step(const core::Camera& camera, const float lr_rotation, const float lr_translation,
                                  cudaStream_t stream, const float lr_shared_rot, const float lr_shared_trans,
-                                 const float lr_sec_trans) {
+                                 const float lr_sec_trans, const float body_spring, const float max_body_rot,
+                                 const float max_body_trans) {
         const auto it = draw_of_uid_.find(camera.uid());
         if (it == draw_of_uid_.end())
             throw std::logic_error(std::format("camera '{}' has no pose offset", camera.image_name()));
@@ -912,6 +944,9 @@ namespace lfs::training {
         adam.lr_sec_trans = (allow_sec_trans && max_sec_trans_ > 0.0f) ? lr_sec_trans : 0.0f;
         adam.max_sec_trans = max_sec_trans_;
         adam.sec_trans_spring = kSecTransSpring;
+        adam.body_spring = body_spring;
+        adam.max_body_rot = max_body_rot;
+        adam.max_body_trans = max_body_trans;
         if (slot == 3u) {
             const float rate = std::max(adam.lr_shared_rot / kRigidSharedRotLr,
                                         adam.lr_shared_trans / kRigidSharedTransLr);
@@ -1008,6 +1043,15 @@ namespace lfs::training {
         return m >= 1 && row_members[static_cast<size_t>(m)].lens_slot == 3u;
     }
 
+    bool CameraPoseOffsets::is_locked_rig_camera(const core::Camera& camera) const {
+        if (!rigid_coupled_ || rig_extrinsics_mode_ != RigExtrinsicsMode::Locked)
+            return false;
+        const auto it = draw_of_uid_.find(camera.uid());
+        if (it == draw_of_uid_.end())
+            return false;
+        return members_[static_cast<size_t>(it->second.row)].size() >= 2u;
+    }
+
     CameraPoseSharedCheckpointState CameraPoseOffsets::export_shared_checkpoint_state(const bool poses_committed) const {
         CameraPoseSharedCheckpointState state{};
         state.rig_extrinsics_mode = static_cast<uint8_t>(rig_extrinsics_mode_);
@@ -1080,10 +1124,17 @@ namespace lfs::training {
     std::optional<CameraPoseOffsets::PreparedSharedRestore> CameraPoseOffsets::prepare_shared_checkpoint_restore(
         const CameraPoseSharedCheckpointState& state,
         const bool scene_poses_from_checkpoint) const {
+        if (rig_extrinsics_mode_ == RigExtrinsicsMode::Locked &&
+            state.rig_extrinsics_mode == static_cast<uint8_t>(RigExtrinsicsMode::Locked)) {
+            return std::nullopt;
+        }
+        const bool legacy_shared_to_locked =
+            (rig_extrinsics_mode_ == RigExtrinsicsMode::Locked) &&
+            (state.rig_extrinsics_mode == static_cast<uint8_t>(RigExtrinsicsMode::RigidSharedOnly));
         if (!rigid_coupled_ || state.version != CameraPoseSharedCheckpointState::kVersion ||
             state.coupled_rig_count != static_cast<uint32_t>(coupled_rig_count_) ||
             state.pair_fingerprint != pair_fingerprint_ ||
-            state.rig_extrinsics_mode != static_cast<uint8_t>(rig_extrinsics_mode_) ||
+            (state.rig_extrinsics_mode != static_cast<uint8_t>(rig_extrinsics_mode_) && !legacy_shared_to_locked) ||
             state.rig_extrinsics_mode == static_cast<uint8_t>(RigExtrinsicsMode::Locked)) {
             LOG_WARN("Shared rig checkpoint metadata mismatch (mode={} vs {}, rigs={} vs {}, fingerprint={:#x} vs {:#x}); "
                      "ignoring LFRG block",
@@ -1186,6 +1237,88 @@ namespace lfs::training {
         prepared.already_baked = already_baked;
         prepared.summary = state;
         prepared.log_restore = true;
+
+        if (legacy_shared_to_locked) {
+            if (!already_baked) {
+                std::array<float, 3> migrated_trans = state.shared_trans;
+                const bool has_nonzero_st =
+                    (migrated_trans[0] != 0.0f || migrated_trans[1] != 0.0f || migrated_trans[2] != 0.0f);
+                const double ref_b = norm3(state.ref_o_2.data());
+                const auto [mig_st_lim, _mig_sec] = compute_rig_trans_limits(
+                    kMaxRigidSharedTransMeters, /*any_elastic=*/false, /*is_baked_restore=*/false,
+                    ref_b, has_nonzero_st, prepared.member_geometry);
+                const bool mig_qual =
+                    (mig_st_lim > 0.0f) && qualifies_opposing_outward_rig(prepared.member_geometry);
+                const auto [_pow2, mig_z_upper, _tree] =
+                    build_z_bound_tree(groups_.size(), mig_qual, prepared.member_geometry);
+                (void)camera_pose::project_ball_z(
+                    migrated_trans.data(), mig_st_lim, mig_qual ? mig_z_upper : 1e30f);
+
+                for (auto& [r, geom] : prepared.member_geometry) {
+                    auto& R_cur = geom.first;
+                    auto& o_cur = geom.second;
+                    double R_baked[9];
+                    for (int i = 0; i < 3; ++i) {
+                        for (int j = 0; j < 3; ++j) {
+                            R_baked[i * 3 + j] =
+                                static_cast<double>(R_cur[i * 3 + 0]) * S[0 * 3 + j] +
+                                static_cast<double>(R_cur[i * 3 + 1]) * S[1 * 3 + j] +
+                                static_cast<double>(R_cur[i * 3 + 2]) * S[2 * 3 + j];
+                        }
+                    }
+                    for (int k = 0; k < 9; ++k)
+                        R_cur[k] = static_cast<float>(R_baked[k]);
+                    for (int axis = 0; axis < 3; ++axis)
+                        o_cur[axis] += migrated_trans[axis];
+
+                    const int base_draw = first_draw_[r];
+                    const size_t draw_count = groups_[r].drawn.size();
+                    int target_member = find_learnable_member_idx(members_[r]);
+                    if (target_member < 1 && r < row_canonical_secondary_idx_.size())
+                        target_member = row_canonical_secondary_idx_[r];
+                    if (target_member < 1)
+                        continue;
+                    for (size_t i = 0; i < draw_count; ++i) {
+                        const int d = base_draw + static_cast<int>(i);
+                        if (static_cast<size_t>(d) >= draw_member_idx_.size() ||
+                            draw_member_idx_[static_cast<size_t>(d)] != target_member) {
+                            continue;
+                        }
+                        std::copy_n(R_cur.begin(), 9, prepared.lens_to_owner_host.begin() + 9 * d);
+                        std::copy_n(o_cur.begin(), 3, prepared.draw_offset_host.begin() + 3 * d);
+                    }
+                }
+                prepared.bump_revision = true;
+            } else {
+                prepared.reset_revision = true;
+            }
+            prepared.summary.shared_rho = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_m = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_v = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_step = 0.0f;
+            prepared.summary.shared_trans = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_trans_m = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_trans_v = {0.0f, 0.0f, 0.0f};
+            prepared.summary.shared_trans_step = 0.0f;
+            prepared.max_shared_trans = 0.0f;
+            prepared.max_sec_trans = 0.0f;
+            prepared.has_opposing_z_bound = false;
+            prepared.shared_z_upper = 1e30f;
+            const size_t total_draws = rotations_host_.size() / 9;
+            prepared.lens_to_owner = Tensor::from_vector(prepared.lens_to_owner_host, {total_draws, 9}, Device::CUDA);
+            prepared.draw_offset = Tensor::from_vector(prepared.draw_offset_host, {total_draws, 3}, Device::CUDA);
+            prepared.shared_rho = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_m = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_v = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_step = Tensor::zeros({1}, Device::CUDA);
+            prepared.shared_trans = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_trans_m = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_trans_v = Tensor::zeros({3}, Device::CUDA);
+            prepared.shared_trans_step = Tensor::zeros({1}, Device::CUDA);
+            LOG_INFO("Migrated legacy rigid-shared rig checkpoint into locked mode (baked={})",
+                     already_baked ? "yes" : "no");
+            return prepared;
+        }
 
         if (already_baked) {
             for (auto& [r, geom] : prepared.member_geometry) {
@@ -1351,8 +1484,10 @@ namespace lfs::training {
             return;
         for (const auto& [r, geom] : prepared.member_geometry) {
             if (r < members_.size()) {
-                const int m = find_learnable_member_idx(members_[r]);
-                if (m >= 1) {
+                int m = find_learnable_member_idx(members_[r]);
+                if (m < 1 && r < row_canonical_secondary_idx_.size())
+                    m = row_canonical_secondary_idx_[r];
+                if (m >= 1 && static_cast<size_t>(m) < members_[r].size()) {
                     members_[r][static_cast<size_t>(m)].lens_to_owner = geom.first;
                     members_[r][static_cast<size_t>(m)].offset_in_owner = geom.second;
                 }
@@ -1570,6 +1705,271 @@ namespace lfs::training {
         }
     }
 
+    void CameraPoseOffsets::upload_offsets_for_testing(const std::vector<float>& offsets,
+                                                       const std::vector<float>& steps) {
+        const size_t n = groups_.size();
+        if (offsets.size() != 6 * n || steps.size() != n)
+            return;
+        LFS_CUDA_TRY(cudaStreamSynchronize(stream_), stream_, "pose test upload sync");
+        LFS_CUDA_TRY(cudaMemcpyAsync(offsets_.ptr<float>(), offsets.data(),
+                                     offsets.size() * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                     stream_, "pose test upload offsets");
+        LFS_CUDA_TRY(cudaMemcpyAsync(steps_.ptr<float>(), steps.data(),
+                                     steps.size() * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                     stream_, "pose test upload steps");
+        LFS_CUDA_TRY(cudaStreamSynchronize(stream_), stream_, "pose test upload finish");
+        ++shared_revision_;
+        std::ranges::fill(last_synced_revision_, 0);
+    }
+
+    void CameraPoseOffsets::project_local_trajectory_drift(const float damping, const float max_rot,
+                                                           const float max_trans, cudaStream_t stream) {
+        const size_t n = groups_.size();
+        if (n < 8 || !(damping > 0.0f))
+            return;
+        const float damp = std::clamp(damping, 0.0f, 1.0f);
+        LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "pose drift projection sync");
+        auto state = download();
+        if (state.offsets.size() != 6 * n || state.steps.size() != n)
+            return;
+
+        // Natural numeric order comparator so frame_2 sorts before frame_10.
+        const auto natural_less = [](const std::string& a, const std::string& b) {
+            size_t i = 0, j = 0;
+            while (i < a.size() && j < b.size()) {
+                const bool da = std::isdigit(static_cast<unsigned char>(a[i])) != 0;
+                const bool db = std::isdigit(static_cast<unsigned char>(b[j])) != 0;
+                if (da && db) {
+                    size_t i0 = i, j0 = j;
+                    while (i < a.size() && std::isdigit(static_cast<unsigned char>(a[i])))
+                        ++i;
+                    while (j < b.size() && std::isdigit(static_cast<unsigned char>(b[j])))
+                        ++j;
+                    size_t i1 = i0, j1 = j0;
+                    while (i1 + 1 < i && a[i1] == '0')
+                        ++i1;
+                    while (j1 + 1 < j && b[j1] == '0')
+                        ++j1;
+                    const size_t len_a = i - i1;
+                    const size_t len_b = j - j1;
+                    if (len_a != len_b)
+                        return len_a < len_b;
+                    for (size_t k = 0; k < len_a; ++k) {
+                        if (a[i1 + k] != b[j1 + k])
+                            return a[i1 + k] < b[j1 + k];
+                    }
+                    if ((i - i0) != (j - j0))
+                        return (i - i0) < (j - j0);
+                } else {
+                    if (a[i] != b[j])
+                        return a[i] < b[j];
+                    ++i;
+                    ++j;
+                }
+            }
+            return a.size() < b.size();
+        };
+
+        // Sort pose groups by valid capture timestamp when available, falling back to natural
+        // image-name order and photograph UID so temporally adjacent frames are neighbors.
+        bool all_have_time = true;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = groups_[i].photograph;
+            if (!p || !p->capture_seconds().has_value() || !std::isfinite(*p->capture_seconds())) {
+                all_have_time = false;
+                break;
+            }
+        }
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+            const auto& pa = groups_[a].photograph;
+            const auto& pb = groups_[b].photograph;
+            if (pa && pb) {
+                if (all_have_time) {
+                    const double ta = *pa->capture_seconds();
+                    const double tb = *pb->capture_seconds();
+                    if (ta != tb)
+                        return ta < tb;
+                }
+                if (pa->image_name() != pb->image_name())
+                    return natural_less(pa->image_name(), pb->image_name());
+                return pa->photograph_uid() < pb->photograph_uid();
+            }
+            return a < b;
+        });
+
+        // Compute world optical centers C0 = -R0^T t0 and world-frame offsets (dC_w, dr_w).
+        std::vector<std::array<double, 3>> centers(n);
+        std::vector<std::array<double, 3>> world_trans(n);
+        std::vector<std::array<double, 3>> world_rot(n);
+        for (size_t r = 0; r < n; ++r) {
+            const float* s = start_pose(static_cast<int>(r));
+            const double tx = s[3], ty = s[7], tz = s[11];
+            centers[r] = {
+                -(static_cast<double>(s[0]) * tx + static_cast<double>(s[4]) * ty + static_cast<double>(s[8]) * tz),
+                -(static_cast<double>(s[1]) * tx + static_cast<double>(s[5]) * ty + static_cast<double>(s[9]) * tz),
+                -(static_cast<double>(s[2]) * tx + static_cast<double>(s[6]) * ty + static_cast<double>(s[10]) * tz)};
+            const auto wr = to_world(s, state.offsets.data() + 6 * r);
+            const auto wt = to_world(s, state.offsets.data() + 6 * r + 3);
+            world_rot[r] = {wr[0], wr[1], wr[2]};
+            world_trans[r] = {wt[0], wt[1], wt[2]};
+        }
+
+        // Partition the ordered trajectory into continuous segments using ALL adjacent steps
+        // (including stationary steps) so unrelated captures or teleports never average together.
+        std::vector<double> all_steps(n - 1, 0.0);
+        std::vector<double> nonzero_steps;
+        nonzero_steps.reserve(n - 1);
+        std::vector<double> time_steps;
+        if (all_have_time)
+            time_steps.reserve(n - 1);
+        for (size_t k = 0; k + 1 < n; ++k) {
+            const auto& c0 = centers[order[k]];
+            const auto& c1 = centers[order[k + 1]];
+            const double d = std::sqrt((c1[0] - c0[0]) * (c1[0] - c0[0]) +
+                                       (c1[1] - c0[1]) * (c1[1] - c0[1]) +
+                                       (c1[2] - c0[2]) * (c1[2] - c0[2]));
+            all_steps[k] = std::isfinite(d) ? d : std::numeric_limits<double>::infinity();
+            if (std::isfinite(d) && d > 1e-8)
+                nonzero_steps.push_back(d);
+            if (all_have_time) {
+                const double dt = *groups_[order[k + 1]].photograph->capture_seconds() -
+                                  *groups_[order[k]].photograph->capture_seconds();
+                if (std::isfinite(dt) && dt > 0.0)
+                    time_steps.push_back(dt);
+            }
+        }
+        double med_all_step = 0.0;
+        {
+            std::vector<double> tmp = all_steps;
+            std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2, tmp.end());
+            med_all_step = tmp[tmp.size() / 2];
+        }
+        double med_nz_step = 0.0;
+        if (!nonzero_steps.empty()) {
+            std::nth_element(nonzero_steps.begin(), nonzero_steps.begin() + nonzero_steps.size() / 2,
+                             nonzero_steps.end());
+            med_nz_step = nonzero_steps[nonzero_steps.size() / 2];
+        }
+        // Use the tighter of all-step median and nonzero median when stationary clusters dominate.
+        const double ref_step = (med_all_step > 1e-6) ? med_all_step : std::min(med_nz_step, 0.5);
+        const double break_dist = ref_step > 0.0 ? std::max(6.0 * ref_step, 0.5) : 1.0;
+        double break_dt = std::numeric_limits<double>::infinity();
+        if (!time_steps.empty()) {
+            std::nth_element(time_steps.begin(), time_steps.begin() + time_steps.size() / 2, time_steps.end());
+            break_dt = std::max(6.0 * time_steps[time_steps.size() / 2], 1.0);
+        }
+
+        std::vector<int> segment_id(n, 0);
+        int cur_seg = 0;
+        for (size_t k = 0; k + 1 < n; ++k) {
+            bool split = (all_steps[k] > break_dist);
+            if (!split && all_have_time) {
+                const double dt = *groups_[order[k + 1]].photograph->capture_seconds() -
+                                  *groups_[order[k]].photograph->capture_seconds();
+                if (dt > break_dt || dt < 0.0)
+                    split = true;
+            }
+            if (split)
+                ++cur_seg;
+            segment_id[k + 1] = cur_seg;
+        }
+        const double max_neighbor_dist_sq =
+            ref_step > 0.0 ? (14.0 * ref_step) * (14.0 * ref_step) : std::numeric_limits<double>::infinity();
+
+        constexpr int kHalfWindow = 12;
+        constexpr double kSigma = 5.0;
+        bool any_changed = false;
+        std::vector<float> updated_offsets = state.offsets;
+
+        for (size_t pos = 0; pos < n; ++pos) {
+            const size_t row = order[pos];
+            if (state.steps[row] <= 0.0f)
+                continue;
+            const int seg = segment_id[pos];
+            double w_sum = 0.0;
+            int valid_neighbors = 0;
+            std::array<double, 3> mean_t{0.0, 0.0, 0.0};
+            std::array<double, 3> mean_r{0.0, 0.0, 0.0};
+            const int lo = std::max(0, static_cast<int>(pos) - kHalfWindow);
+            const int hi = std::min(static_cast<int>(n) - 1, static_cast<int>(pos) + kHalfWindow);
+            for (int j = lo; j <= hi; ++j) {
+                if (segment_id[static_cast<size_t>(j)] != seg)
+                    continue;
+                const size_t nb = order[static_cast<size_t>(j)];
+                if (state.steps[nb] <= 0.0f)
+                    continue;
+                const auto& c0 = centers[row];
+                const auto& c1 = centers[nb];
+                const double dist_sq = (c1[0] - c0[0]) * (c1[0] - c0[0]) +
+                                       (c1[1] - c0[1]) * (c1[1] - c0[1]) +
+                                       (c1[2] - c0[2]) * (c1[2] - c0[2]);
+                if (dist_sq > max_neighbor_dist_sq)
+                    continue;
+                const double delta = static_cast<double>(j - static_cast<int>(pos));
+                const double w = std::exp(-0.5 * (delta * delta) / (kSigma * kSigma));
+                w_sum += w;
+                ++valid_neighbors;
+                for (int c = 0; c < 3; ++c) {
+                    mean_t[c] += w * world_trans[nb][c];
+                    mean_r[c] += w * world_rot[nb][c];
+                }
+            }
+            if (valid_neighbors < 4 || !(w_sum > 0.0))
+                continue;
+            std::array<double, 3> new_wt, new_wr;
+            for (int c = 0; c < 3; ++c) {
+                new_wt[c] = world_trans[row][c] - static_cast<double>(damp) * (mean_t[c] / w_sum);
+                new_wr[c] = world_rot[row][c] - static_cast<double>(damp) * (mean_r[c] / w_sum);
+            }
+            // Enforce optimizer trust-region norm balls after projection so post-freeze
+            // subtraction can never push an individual offset beyond its cap.
+            if (max_rot > 0.0f) {
+                const double rn = std::sqrt(new_wr[0] * new_wr[0] + new_wr[1] * new_wr[1] + new_wr[2] * new_wr[2]);
+                if (rn > static_cast<double>(max_rot)) {
+                    const double s_r = static_cast<double>(max_rot) / rn;
+                    for (int c = 0; c < 3; ++c)
+                        new_wr[c] *= s_r;
+                }
+            }
+            if (max_trans > 0.0f) {
+                const double tn = std::sqrt(new_wt[0] * new_wt[0] + new_wt[1] * new_wt[1] + new_wt[2] * new_wt[2]);
+                if (tn > static_cast<double>(max_trans)) {
+                    const double s_t = static_cast<double>(max_trans) / tn;
+                    for (int c = 0; c < 3; ++c)
+                        new_wt[c] *= s_t;
+                }
+            }
+            // Rotate back into owner start-camera local frame: local = R0 * world.
+            const float* s = start_pose(static_cast<int>(row));
+            for (int c = 0; c < 3; ++c) {
+                const double lr = static_cast<double>(s[4 * c + 0]) * new_wr[0] +
+                                  static_cast<double>(s[4 * c + 1]) * new_wr[1] +
+                                  static_cast<double>(s[4 * c + 2]) * new_wr[2];
+                const double lt = static_cast<double>(s[4 * c + 0]) * new_wt[0] +
+                                  static_cast<double>(s[4 * c + 1]) * new_wt[1] +
+                                  static_cast<double>(s[4 * c + 2]) * new_wt[2];
+                updated_offsets[6 * row + static_cast<size_t>(c)] = static_cast<float>(lr);
+                updated_offsets[6 * row + 3 + static_cast<size_t>(c)] = static_cast<float>(lt);
+            }
+            any_changed = true;
+        }
+        if (!any_changed)
+            return;
+
+        offsets_.sync_to_stream(stream);
+        LFS_CUDA_TRY(cudaMemcpyAsync(
+                         offsets_.ptr<float>(), updated_offsets.data(),
+                         updated_offsets.size() * sizeof(float), cudaMemcpyHostToDevice, stream),
+                     stream, "pose drift projection upload");
+        LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "pose drift projection sync after upload");
+        // Mark all rows stale so sync_camera_pose refreshes device poses before next render.
+        ++shared_revision_;
+        std::ranges::fill(last_synced_revision_, 0);
+    }
+
     void CameraPoseOffsets::restore_start_poses() {
         std::ranges::fill(last_synced_revision_, 0);
         LFS_CUDA_TRY(cudaStreamSynchronize(stream_), stream_, "camera pose restore");
@@ -1602,6 +2002,42 @@ namespace lfs::training {
           hold_(iterations / 2),
           halvings_(kDefaultHalvings),
           couple_rigs_(couple_rigs) {
+        // Compute camera trajectory bounding-box extent so locked-rig translation bounds scale
+        // proportionally on arbitrary metric or non-metric COLMAP scene coordinates.
+        {
+            const size_t n_rows = offsets_.groups().size();
+            if (n_rows > 0) {
+                float min_c[3] = {1e30f, 1e30f, 1e30f};
+                float max_c[3] = {-1e30f, -1e30f, -1e30f};
+                bool any_valid = false;
+                for (size_t row = 0; row < n_rows; ++row) {
+                    const float* m = offsets_.start_pose(static_cast<int>(row));
+                    // Camera center c = -R^T * t from row-major 4x4 world-to-camera pose.
+                    const float tx = m[3], ty = m[7], tz = m[11];
+                    const float cx = -(m[0] * tx + m[4] * ty + m[8] * tz);
+                    const float cy = -(m[1] * tx + m[5] * ty + m[9] * tz);
+                    const float cz = -(m[2] * tx + m[6] * ty + m[10] * tz);
+                    if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+                        min_c[0] = std::min(min_c[0], cx);
+                        min_c[1] = std::min(min_c[1], cy);
+                        min_c[2] = std::min(min_c[2], cz);
+                        max_c[0] = std::max(max_c[0], cx);
+                        max_c[1] = std::max(max_c[1], cy);
+                        max_c[2] = std::max(max_c[2], cz);
+                        any_valid = true;
+                    }
+                }
+                if (any_valid) {
+                    const float dx = max_c[0] - min_c[0];
+                    const float dy = max_c[1] - min_c[1];
+                    const float dz = max_c[2] - min_c[2];
+                    const float extent = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (std::isfinite(extent) && extent > 0.0f) {
+                        locked_max_trans_ = std::clamp(0.00005f * extent, 0.002f, 0.05f);
+                    }
+                }
+            }
+        }
         if (offsets_.is_rig_coupled()) {
             const char* mode_name = "auto";
             switch (offsets_.rig_extrinsics_mode()) {
@@ -1619,10 +2055,17 @@ namespace lfs::training {
                 mode_name = "auto";
                 break;
             }
-            LOG_INFO("Pose refinement (rigid dual-lens, mode={}): {} photographs -> {} pose groups ({} coupled dual-lens rigs), "
-                     "from iteration {}, full rate until {}, 1/{:.0f} of it at {}",
-                     mode_name, offsets_.photograph_count(), offsets_.groups().size(), offsets_.coupled_rig_count(),
-                     start_, hold_, std::exp2(halvings_), iterations_);
+            if (offsets_.all_rows_locked_rig() && iterations_ >= 100) {
+                LOG_INFO("Pose refinement (rigid dual-lens, mode={}): {} photographs -> {} pose groups ({} coupled dual-lens rigs), "
+                         "active iterations {}..{} (max 0.14 deg / {:.4f} scene units)",
+                         mode_name, offsets_.photograph_count(), offsets_.groups().size(), offsets_.coupled_rig_count(),
+                         (iterations_ * 16) / 100, (iterations_ * 3) / 4, locked_max_trans_);
+            } else {
+                LOG_INFO("Pose refinement (rigid dual-lens, mode={}): {} photographs -> {} pose groups ({} coupled dual-lens rigs), "
+                         "from iteration {}, full rate until {}, 1/{:.0f} of it at {}",
+                         mode_name, offsets_.photograph_count(), offsets_.groups().size(), offsets_.coupled_rig_count(),
+                         start_, hold_, std::exp2(halvings_), iterations_);
+            }
         } else {
             LOG_INFO("Pose refinement: {} training cameras, from iteration {}, full rate until {}, 1/{:.0f} of it at {}",
                      offsets_.groups().size(), start_, hold_, std::exp2(halvings_), iterations_);
@@ -1630,16 +2073,22 @@ namespace lfs::training {
     }
 
     float CameraPoseRefinement::rate(const int iteration) const {
-        if (offsets_.all_rows_rigid_shared() &&
+        if ((offsets_.all_rows_rigid_shared() || offsets_.all_rows_locked_rig()) &&
             iterations_ >= 100 && iteration > (iterations_ * 3) / 4) {
+            return 0.0f;
+        }
+        if (offsets_.all_rows_locked_rig() && iterations_ >= 100 && iteration < (iterations_ * 16) / 100) {
             return 0.0f;
         }
         return pose_rate(iteration, start_, hold_, iterations_, halvings_);
     }
 
     float CameraPoseRefinement::rate_for_camera(const lfs::core::Camera& camera, const int iteration) const {
-        if (offsets_.is_rigid_shared_camera(camera) &&
+        if ((offsets_.is_rigid_shared_camera(camera) || offsets_.is_locked_rig_camera(camera)) &&
             iterations_ >= 100 && iteration > (iterations_ * 3) / 4) {
+            return 0.0f;
+        }
+        if (offsets_.is_locked_rig_camera(camera) && iterations_ >= 100 && iteration < (iterations_ * 16) / 100) {
             return 0.0f;
         }
         return pose_rate(iteration, start_, hold_, iterations_, halvings_);
@@ -1653,10 +2102,35 @@ namespace lfs::training {
     }
 
     void CameraPoseRefinement::step(const lfs::core::Camera& camera, const int iteration, cudaStream_t stream) {
-        const float r = rate_for_camera(camera, iteration);
+        if (offsets_.all_rows_locked_rig() && iterations_ >= 100 &&
+            iteration > (iterations_ * 3) / 4 && !final_drift_proj_done_) {
+            offsets_.project_local_trajectory_drift(0.85f, 0.0040f, locked_max_trans_, stream);
+            final_drift_proj_done_ = true;
+        }
+        float r = rate_for_camera(camera, iteration);
         if (r <= 0.0f)
             return;
         const bool coupled = offsets_.is_rig_coupled();
+        const bool locked_rig_row = offsets_.is_locked_rig_camera(camera);
+        float body_spring = 0.0f;
+        float max_body_rot = 0.0f;
+        float max_body_trans = 0.0f;
+        if (locked_rig_row) {
+            // Calibrated physical multi-lens rigs: start after full-resolution geometry forms
+            // (16%), ramp smoothly over 5%, and combine periodic local trajectory drift projection
+            // with gentle proximal anchoring so high-frequency per-frame SLAM jitter converges
+            // cleanly without coherent trajectory gauge drift degrading fixed-pose generalization.
+            const int locked_start = iterations_ >= 100 ? (iterations_ * 16) / 100 : start_;
+            const int warmup = std::max(1, iterations_ / 20);
+            if (iteration >= locked_start && iteration < locked_start + warmup) {
+                const float w = static_cast<float>(iteration - locked_start + 1) / static_cast<float>(warmup);
+                r *= w;
+            }
+            r *= 0.65f;
+            body_spring = 0.006f * r;
+            max_body_rot = 0.0040f; // ~0.229 deg
+            max_body_trans = locked_max_trans_;
+        }
         const bool rigid_shared_row = offsets_.is_rigid_shared_camera(camera);
         float lr_shared_rot = coupled ? (kSharedRotLr * r) : 0.0f;
         float lr_shared_trans = coupled ? (kSharedTransLr * r) : 0.0f;
@@ -1683,7 +2157,12 @@ namespace lfs::training {
             lr_sec_trans = 0.0f;
         }
         offsets_.step(camera, kRotationLr * r, kTranslationLr * r, stream, lr_shared_rot, lr_shared_trans,
-                      lr_sec_trans);
+                      lr_sec_trans, body_spring, max_body_rot, max_body_trans);
+        if (locked_rig_row && offsets_.all_rows_locked_rig() && iterations_ >= 100 &&
+            iteration > 0 && (iteration % 500) == 0 && iteration != last_drift_proj_iter_) {
+            offsets_.project_local_trajectory_drift(0.60f, max_body_rot, max_body_trans, stream);
+            last_drift_proj_iter_ = iteration;
+        }
     }
 
     bool CameraPoseRefinement::reports_at(const int iteration) const {
@@ -1880,6 +2359,15 @@ namespace lfs::training {
                 const auto lens = resolve_fastgs_lens(*copy);
                 if (!lens)
                     throw std::runtime_error(lfs::format_for_developer(lens.error()));
+                if (settings.calibration_correction && settings.calibration_correction->is_shared() &&
+                    settings.calibration_correction->slot_for(copy->photograph_uid()) >= 0) {
+                    const auto [fx, fy, cx, cy] = copy->get_intrinsics();
+                    const auto clens = CalibrationCorrection::lens(
+                        copy->camera_model_type(), fx, fy,
+                        static_cast<int>(target.shape()[2]), static_cast<int>(target.shape()[1]));
+                    target = settings.calibration_correction->apply_shared_to_target(
+                        copy->photograph_uid(), clens.fx, clens.fy, target, weight, clens.wrap);
+                }
                 if (lens->kind != core::ProjectionKind::Pinhole) {
                     auto valid = native_lens_validity(*copy, *lens, target.stream()).to(core::DataType::Float32);
                     weight = weight.is_valid() ? (weight * valid).contiguous() : std::move(valid);

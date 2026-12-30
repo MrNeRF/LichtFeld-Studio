@@ -89,6 +89,27 @@ namespace lfs::training {
         p.inv_cell = _inv_cell;
         p.floor_h = _floor_h;
         p.floor_margin = _floor_margin;
+        const int n_obs = std::min<int>(
+            static_cast<int>(_observer_uvh.size()),
+            mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors);
+        if (n_obs > 0 && _observer_uvh_dev.is_valid() &&
+            _observer_uvh_dev.numel() == static_cast<size_t>(n_obs) * 3u) {
+            p.observer_uvh = _observer_uvh_dev.ptr<float>();
+            p.num_observers = n_obs;
+        }
+        return p;
+    }
+
+    mrnf_strategy::SupportEnvelopeParams SupportEnvelope::host_params() const noexcept {
+        auto p = kernel_params();
+        p.grid = (!_host_grid.empty() && static_cast<int>(_host_grid.size()) == _nx * _ny)
+                     ? _host_grid.data()
+                     : nullptr;
+        const int n_obs = std::min<int>(
+            static_cast<int>(_observer_uvh.size()),
+            mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors);
+        p.observer_uvh = n_obs > 0 ? &_observer_uvh[0][0] : nullptr;
+        p.num_observers = n_obs;
         return p;
     }
 
@@ -299,6 +320,7 @@ namespace lfs::training {
 
         const float kNaN = std::numeric_limits<float>::quiet_NaN();
         std::vector<float> h_low_raw(n_cells, kNaN);
+        std::vector<uint8_t> rejected_ambiguous(n_cells, 0u);
         size_t pop_cells = 0;
         {
             std::vector<uint32_t> counts(n_cells, 0u);
@@ -322,6 +344,7 @@ namespace lfs::training {
                     bucket_h[write_pos[static_cast<size_t>(c)]++] = ph[i];
             }
             std::vector<double> scratch;
+            rejected_ambiguous.assign(n_cells, 0u);
             for (size_t c = 0; c < n_cells; ++c) {
                 const uint32_t cnt = counts[c];
                 if (cnt < kMinCellPoints)
@@ -340,8 +363,10 @@ namespace lfs::training {
                             scratch.begin() + static_cast<std::ptrdiff_t>(idx_lo + 1u),
                             scratch.begin() + static_cast<std::ptrdiff_t>(idx_hi),
                             scratch.end());
-                        if (scratch[idx_hi] - h_lo > max_spread_mult * cell)
+                        if (scratch[idx_hi] - h_lo > max_spread_mult * cell) {
+                            rejected_ambiguous[c] = 1u;
                             continue;
+                        }
                     }
                 }
                 h_low_raw[c] = static_cast<float>(h_lo);
@@ -428,21 +453,49 @@ namespace lfs::training {
             h_cut[c] = static_cast<float>(static_cast<double>(h_min1[c]) - margin);
         }
 
-        // Scale the unsupported-region floor margin from actual terrain elevation variation
-        // (camera height spread and supported ground spread), NOT h_p99 - h_p01 which includes
-        // tall vertical structures (church spires, towers, trees) above the street.
+        // Conservative 1-pass interior hole fill: close isolated sparse NaN gaps surrounded on
+        // >= 5 of 8 neighbors (e.g. parked-car or street-edge sparsity) using the lowest neighbor
+        // cutoff minus an extra half-cell safety cushion. Never fill cells rejected as ambiguous
+        // (multi-level / high vertical spread) so underpasses and cliffs stay strictly NaN.
+        std::vector<float> h_cut_filled = h_cut;
+        for (int ix = 1; ix + 1 < nx; ++ix) {
+            for (int iy = 1; iy + 1 < ny; ++iy) {
+                const size_t c = static_cast<size_t>(ix) * static_cast<size_t>(ny) + static_cast<size_t>(iy);
+                if (std::isfinite(h_cut[c]) || rejected_ambiguous[c] != 0u)
+                    continue;
+                int fin_n = 0;
+                float min_nb = std::numeric_limits<float>::infinity();
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const size_t row = static_cast<size_t>(ix + dx) * static_cast<size_t>(ny);
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        if (dx == 0 && dy == 0)
+                            continue;
+                        const float nv = h_cut[row + static_cast<size_t>(iy + dy)];
+                        if (std::isfinite(nv)) {
+                            ++fin_n;
+                            min_nb = std::min(min_nb, nv);
+                        }
+                    }
+                }
+                if (fin_n >= 5 && std::isfinite(min_nb)) {
+                    h_cut_filled[c] = static_cast<float>(static_cast<double>(min_nb) - 0.5 * cell);
+                }
+            }
+        }
+        h_cut.swap(h_cut_filled);
+
+        // Scale the unsupported-region floor margin from camera elevation spread and grid cell
+        // size rather than elevated roof/structure heights in sup_ground_h, which otherwise push
+        // the fallback cutoff far below actual underground blobs.
         std::vector<double> cam_h_sorted = cam_h;
         const double cam_h_span =
             cam_h_sorted.size() >= 2
                 ? std::max(0.0, sorted_percentile(cam_h_sorted, 0.99) - sorted_percentile(cam_h_sorted, 0.01))
                 : 0.0;
-        const double ground_h_span =
-            sup_ground_h.size() >= 2
-                ? std::max(0.0, sorted_percentile(sup_ground_h, 0.95) - sorted_percentile(sup_ground_h, 0.05))
-                : 0.0;
-        const double floor_margin = std::max(0.30 * cam_clr, 0.50 * std::max(cam_h_span, ground_h_span));
+        const double floor_margin = std::max({0.30 * cam_clr, 2.0 * cell, 0.50 * cam_h_span});
 
         _grid = Tensor::from_vector(h_cut, {n_cells}, Device::CUDA);
+        _host_grid = std::move(h_cut);
         _nx = nx;
         _ny = ny;
         for (int k = 0; k < 3; ++k) {
@@ -455,6 +508,50 @@ namespace lfs::training {
         _inv_cell = static_cast<float>(inv_cell);
         _floor_h = static_cast<float>(h_p01);
         _floor_margin = static_cast<float>(std::max(floor_margin, 1e-4));
+
+        // Retain up to kMaxObserverAnchors spatially distinct training camera positions in
+        // envelope (u, v, h) coordinates (greedy minimum-separation deduplication so colocated
+        // views never stack duplicate votes) for multi-observer terrain-crossing verification.
+        _observer_uvh.clear();
+        const size_t n_cams = cam_u.size();
+        const size_t max_obs = static_cast<size_t>(mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors);
+        if (n_cams > 0) {
+            const double min_sep = std::max(2.0 * cell, 0.04 * span);
+            const double min_sep2 = min_sep * min_sep;
+            _observer_uvh.reserve(std::min(n_cams, max_obs));
+            const size_t stride = std::max<size_t>(1u, n_cams / (max_obs * 4u));
+            for (size_t i = 0; i < n_cams && _observer_uvh.size() < max_obs; i += stride) {
+                const float ou = static_cast<float>(cam_u[i]);
+                const float ov = static_cast<float>(cam_v[i]);
+                const float oh = static_cast<float>(cam_h[i]);
+                if (!std::isfinite(ou) || !std::isfinite(ov) || !std::isfinite(oh))
+                    continue;
+                bool distinct = true;
+                for (const auto& prev : _observer_uvh) {
+                    const double du = static_cast<double>(ou) - static_cast<double>(prev[0]);
+                    const double dv = static_cast<double>(ov) - static_cast<double>(prev[1]);
+                    if (du * du + dv * dv < min_sep2) {
+                        distinct = false;
+                        break;
+                    }
+                }
+                if (distinct) {
+                    _observer_uvh.push_back({ou, ov, oh});
+                }
+            }
+        }
+        if (!_observer_uvh.empty()) {
+            std::vector<float> flat;
+            flat.reserve(_observer_uvh.size() * 3u);
+            for (const auto& a : _observer_uvh) {
+                flat.push_back(a[0]);
+                flat.push_back(a[1]);
+                flat.push_back(a[2]);
+            }
+            _observer_uvh_dev = Tensor::from_vector(flat, {flat.size()}, Device::CUDA);
+        } else {
+            _observer_uvh_dev = Tensor();
+        }
 
         const std::string summary = std::format(
             "MRNF: ground support envelope active (grid={}x{} cell={:.3f} cells={}, cam_above={:.1f}%, clearance={:.2f})",
@@ -491,13 +588,20 @@ namespace lfs::training {
             os.write(reinterpret_cast<const char*>(grid_cpu.ptr<float>()),
                      static_cast<std::streamsize>(grid_n * sizeof(float)));
         }
+        const uint32_t obs_n = static_cast<uint32_t>(
+            std::min<size_t>(_observer_uvh.size(), mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors));
+        os.write(reinterpret_cast<const char*>(&obs_n), sizeof(obs_n));
+        if (obs_n > 0u) {
+            os.write(reinterpret_cast<const char*>(_observer_uvh.data()),
+                     static_cast<std::streamsize>(obs_n * sizeof(std::array<float, 3>)));
+        }
     }
 
     void SupportEnvelope::read(std::istream& is) {
         using namespace lfs::core;
         WireHeader hdr{};
         serialization_detail::read_exact(is, &hdr, sizeof(hdr), "support envelope header");
-        if (hdr.fmt != kFormatVersion)
+        if (hdr.fmt != 2u && hdr.fmt != kFormatVersion)
             throw std::runtime_error("Unsupported MRNF support envelope format version");
         if (hdr.nx <= 0 || hdr.ny <= 0 || hdr.nx > kGridCap || hdr.ny > kGridCap)
             throw std::runtime_error("Invalid MRNF support envelope dimensions");
@@ -530,7 +634,33 @@ namespace lfs::training {
         std::vector<float> grid_host(static_cast<size_t>(grid_n));
         serialization_detail::read_exact(
             is, grid_host.data(), static_cast<size_t>(grid_n * sizeof(float)), "support envelope grid data");
+        if (hdr.fmt >= 3u) {
+            uint32_t obs_n = 0u;
+            serialization_detail::read_exact(is, &obs_n, sizeof(obs_n), "support envelope observer count");
+            if (obs_n > static_cast<uint32_t>(mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors))
+                throw std::runtime_error("Invalid MRNF support envelope observer count");
+            if (obs_n > 0u) {
+                env._observer_uvh.resize(obs_n);
+                serialization_detail::read_exact(
+                    is, env._observer_uvh.data(),
+                    static_cast<size_t>(obs_n) * sizeof(std::array<float, 3>),
+                    "support envelope observer anchors");
+                for (const auto& anchor : env._observer_uvh) {
+                    if (!is_finite_vec3(anchor))
+                        throw std::runtime_error("Invalid MRNF support envelope observer anchor");
+                }
+                std::vector<float> flat;
+                flat.reserve(env._observer_uvh.size() * 3u);
+                for (const auto& a : env._observer_uvh) {
+                    flat.push_back(a[0]);
+                    flat.push_back(a[1]);
+                    flat.push_back(a[2]);
+                }
+                env._observer_uvh_dev = Tensor::from_vector(flat, {flat.size()}, Device::CUDA);
+            }
+        }
         env._grid = Tensor::from_vector(grid_host, {static_cast<size_t>(grid_n)}, Device::CUDA);
+        env._host_grid = std::move(grid_host);
         *this = std::move(env);
     }
 

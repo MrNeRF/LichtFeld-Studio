@@ -2266,4 +2266,79 @@ TEST(CameraPoseOffsetsTest, GroupWideOpposingBoundInvertedRepairAndMultiLensSupp
         EXPECT_NEAR(std::hypot(st_505.shared_trans[0], st_505.shared_trans[1], st_505.shared_trans[2]), 0.0f, 1e-6f);
         EXPECT_NEAR(std::hypot(st_505.sec_trans[0], st_505.sec_trans[1], st_505.sec_trans[2]), 0.0f, 1e-6f);
     }
+
+    // 12) Legacy RigidSharedOnly -> Locked migration must preserve per-member geometry without failing
+    //     on multi-member rows.
+    {
+        const float o_mig[3]{0.08f, 0.0f, -0.02f};
+        const auto [m1, m2] = make_pair(0.0f, R_opp, o_mig, "mig_0001", 984, CameraModelType::FISHEYE);
+        CameraPoseOffsets src({{m1, {m1}}, {m2, {m2}}}, true, {}, {0.004f, -0.002f, 0.0f},
+                              RigExtrinsicsMode::RigidSharedOnly);
+        ASSERT_TRUE(src.is_rig_coupled());
+        src.commit();
+        const auto ckpt_mig = src.export_shared_checkpoint_state(/*poses_committed=*/true);
+
+        CameraPoseOffsets dst({{m1, {m1}}, {m2, {m2}}}, true, {}, {}, RigExtrinsicsMode::Locked);
+        ASSERT_TRUE(dst.is_rig_coupled());
+        EXPECT_TRUE(dst.restore_shared_checkpoint_state(ckpt_mig, /*scene_poses_from_checkpoint=*/true));
+        dst.commit();
+        const auto c1 = m1->cam_position().cpu().to_vector();
+        const auto c2 = m2->cam_position().cpu().to_vector();
+        const float baseline = std::hypot(c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]);
+        EXPECT_GT(baseline, 0.05f);
+        EXPECT_LT(baseline, 0.12f);
+    }
+
+    // 13) project_local_trajectory_drift strips coherent low-frequency trajectory drift while
+    //     preserving alternating high-frequency per-frame jitter corrections.
+    {
+        const float o_tr[3]{0.06f, 0.0f, 0.0f};
+        std::vector<CameraViewGroup> traj_groups;
+        std::vector<std::shared_ptr<Camera>> keep_alive;
+        constexpr int kFrames = 25;
+        for (int i = 0; i < kFrames; ++i) {
+            const auto stem = std::format("traj_{:04d}", i);
+            auto [a, b] = make_pair(static_cast<float>(i) * 0.5f, R_opp, o_tr, stem, 1000 + 2 * i,
+                                    CameraModelType::FISHEYE);
+            keep_alive.push_back(a);
+            keep_alive.push_back(b);
+            traj_groups.push_back({a, {a}});
+            traj_groups.push_back({b, {b}});
+        }
+        CameraPoseOffsets traj(traj_groups, true, {}, {}, RigExtrinsicsMode::Locked);
+        ASSERT_EQ(traj.coupled_rig_count(), static_cast<size_t>(kFrames));
+
+        auto st = traj.download();
+        ASSERT_EQ(st.offsets.size(), static_cast<size_t>(kFrames) * 6u);
+        for (int i = 0; i < kFrames; ++i) {
+            st.steps[static_cast<size_t>(i)] = 10.0f;
+            const float coherent_drift = 0.020f;
+            const float hf_jitter = (i % 2 == 0) ? +0.003f : -0.003f;
+            st.offsets[static_cast<size_t>(i) * 6u + 3u] = coherent_drift + hf_jitter;
+            st.offsets[static_cast<size_t>(i) * 6u + 0u] = 0.010f + ((i % 2 == 0) ? +0.0015f : -0.0015f);
+        }
+        traj.upload_offsets_for_testing(st.offsets, st.steps);
+        traj.project_local_trajectory_drift(1.0f, 0.05f, 0.05f, nullptr);
+        const auto after = traj.download();
+
+        // Also verify sync_camera_pose recomposes locked rows after projection.
+        traj.sync_camera_pose(*keep_alive[0], nullptr);
+        const auto c_synced = keep_alive[0]->cam_position().cpu().to_vector();
+        EXPECT_TRUE(std::isfinite(c_synced[0]));
+
+        double mean_tx = 0.0;
+        double hf_sum = 0.0;
+        int hf_count = 0;
+        for (int i = 4; i < kFrames - 4; ++i) {
+            const float tx = after.offsets[static_cast<size_t>(i) * 6u + 3u];
+            mean_tx += tx;
+            const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+            hf_sum += sign * tx;
+            ++hf_count;
+        }
+        mean_tx /= hf_count;
+        const double hf_amp = hf_sum / hf_count;
+        EXPECT_LT(std::abs(mean_tx), 0.002);
+        EXPECT_GT(hf_amp, 0.0024); // >80% of 0.003 m alternating jitter preserved
+    }
 }

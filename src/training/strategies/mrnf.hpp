@@ -162,6 +162,9 @@ namespace lfs::training {
             int backward_iter, bool allow_noise, void* stream, FastGSFusedMrnfHooks& out) override;
         void commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& prepared, void* stream) override;
         lfs::core::Tensor blend_peak_scratch(int iter) override;
+        lfs::core::Tensor window_contrib_views_scratch(int iter) override;
+        lfs::core::Tensor window_expected_alpha_scratch(int iter) override;
+        lfs::core::Tensor polish_window_vis_scratch(int iter) override;
         void set_raw_support_mask(lfs::core::Tensor mask) override { _raw_support_mask = std::move(mask); }
         void set_flat_class_mask(lfs::core::Tensor mask) override { _flat_class_mask = std::move(mask); }
         void set_planar_surfel_mask(lfs::core::Tensor mask) override;
@@ -382,9 +385,14 @@ namespace lfs::training {
         // then appended rows) in chunks of at most chunk_rows children.
         // Returns {children placed in free slots, children appended}. split_at_cap selects the split at
         // the cap (cap_split_axis_scale).
-        std::pair<size_t, size_t> split_parents_into_children(const lfs::core::Tensor& split_indices,
-                                                              size_t chunk_rows, bool split_at_cap = false);
+        std::pair<size_t, size_t> split_parents_into_children(
+            const lfs::core::Tensor& split_indices,
+            size_t chunk_rows,
+            bool split_at_cap = false,
+            const lfs::core::Tensor& slab_split_mask = {},
+            bool alternate_rod_mid_axis = false);
         [[nodiscard]] bool screen_share_shrink_active(int iter) const;
+        void update_persistent_screen_share(size_t n, void* stream);
         [[nodiscard]] lfs::core::Tensor compute_refine_candidates() const;
         void apply_decay(int iter);
         void inject_noise(int iter);
@@ -402,6 +410,12 @@ namespace lfs::training {
         void cancel_blob_seeding();
         size_t append_blob_seeds(BlobSeeds seeds, int iter = -1);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
+        [[nodiscard]] bool make_cloud_filter_params(
+            size_t n, mrnf_strategy::OccludedCloudFilterParams& out) const;
+        [[nodiscard]] bool make_polish_cloud_filter_params(
+            size_t n, bool terminal_audit, mrnf_strategy::OccludedCloudFilterParams& out) const;
+        [[nodiscard]] int polish_midpoint_iter() const noexcept;
+        void reset_polish_audit_buffers();
         void refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* out_samples = nullptr);
         void refresh_far_field_mask(size_t n);
         void publish_mean_step_far_mask();
@@ -458,6 +472,11 @@ namespace lfs::training {
         std::shared_ptr<CameraDataset> _views;
 
         lfs::core::Tensor _rendered_count;
+        lfs::core::Tensor _window_contrib_views;
+        lfs::core::Tensor _window_expected_alpha;
+        lfs::core::Tensor _polish_window_vis;
+        lfs::core::Tensor _polish_blend_peak;
+        int _polish_audit_steps = 0;
         // Window error per splat: the compressed sum over views, the view mean from the start of refine().
         lfs::core::Tensor _refine_weight_max;
         lfs::core::Tensor _precomputed_edge_scores;
@@ -481,6 +500,7 @@ namespace lfs::training {
         float _rs_omega_shear = 0.0f;
         float _rs_dt_shear = 0.0f;
         float _projection_limit = 1.0f;
+        bool _has_wide_lens = false;
         std::optional<bool> _restored_detail_growth;
         bool _camera_hull_valid = false;
         lfs::core::Tensor _free_mask;
@@ -505,6 +525,7 @@ namespace lfs::training {
         lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
+        lfs::core::Tensor _persistent_screen_share;                             // [N] exponentially decayed max angular screen share across refine windows
         SupportEnvelope _support_envelope;                                      // immutable camera-oriented ground envelope
         bool _support_envelope_attempted = false;                               // built or rejected once at init/resume
         bool _support_envelope_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter

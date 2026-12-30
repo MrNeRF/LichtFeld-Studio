@@ -8,6 +8,7 @@
 #include "checkpoint.hpp"
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
+#include "components/calibration_correction.hpp"
 #include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
 #include "components/corner_wedges.hpp"
@@ -1001,6 +1002,9 @@ namespace lfs::training {
         lfs::Result<std::unique_ptr<CalibrationCorrection>> create_calibration_correction(
             bool force_per_photograph = false) const;
         lfs::Status initialize_calibration_correction();
+        void init_physical_lens_slots();
+        void apply_physical_lens_calibration_step(int slot);
+        void log_physical_lens_calibration(int iteration) const;
         std::expected<void, std::string> initialize_bilateral_grid();
         void configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params = nullptr,
                                         bool render_lock_held = false);
@@ -1273,6 +1277,14 @@ namespace lfs::training {
         std::unique_ptr<PPISP> ppisp_;
         // --pose-opt; null when off.
         std::unique_ptr<CalibrationCorrection> calibration_correction_;
+        struct PhysicalLensSlotState {
+            CalibrationCorrection::PhysicalLensParams nominal;
+            CalibrationCorrection::PhysicalLensParams current;
+            float last_max_total_px = 0.0f;
+            int updates = 0;
+            bool active = false;
+        };
+        std::vector<PhysicalLensSlotState> physical_lens_slots_;
         std::unique_ptr<CameraPoseRefinement> pose_refinement_;
         std::vector<core::CameraViewGroup> held_out_pose_groups_;
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
@@ -1283,6 +1295,8 @@ namespace lfs::training {
         mutable std::atomic<int> eval_ppisp_exif_{0};
         mutable std::atomic<int> eval_ppisp_nearest_{0};
         mutable std::atomic<int> eval_ppisp_nearest_exif_{0};
+        mutable std::atomic<int> eval_shared_calib_applied_{0};
+        mutable std::atomic<int> eval_bilateral_transfer_applied_{0};
 
         // PPISP controller pool for novel-view distillation.
         // Shared CNN and per-camera FC weights for memory efficiency
@@ -1537,6 +1551,8 @@ namespace lfs::training {
         size_t sky_floater_prune_runs_total_ = 0;
         size_t sky_floater_pruned_window_ = 0;
         size_t sky_floater_prune_runs_window_ = 0;
+        bool sky_final_audit_done_ = false;
+        bool ppisp_fullres_warmstart_reset_done_ = false;
         size_t void_seeds_injected_total_ = 0;
         size_t void_seed_runs_total_ = 0;
         size_t void_seeds_injected_window_ = 0;

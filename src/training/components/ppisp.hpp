@@ -160,7 +160,11 @@ namespace lfs::training {
                                              const lfs::core::Tensor& alpha = {}, const lfs::core::Tensor& mask = {},
                                              const lfs::core::Tensor& roi_weight = {}, bool segment_and_ignore = false,
                                              kernels::AppearanceGradientGate gate = {}, float damping = 0.80f,
-                                             float max_abs_ev = 3.5f);
+                                             float max_abs_ev = 3.5f, bool allow_after_steps = false);
+
+        /// Re-enables analytical render-based exposure warm-start once on frames that were NOT
+        /// seeded from EXIF or restored from a checkpoint (warm_start_attempts_ < 200).
+        void reset_unseeded_warm_starts();
 
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }
@@ -347,6 +351,8 @@ namespace lfs::training {
         void deserialize_vignetting_steps(std::istream& is);
         void adopt_checkpoint_state(PPISP& loaded) noexcept;
 
+        [[nodiscard]] bool uses_visit_schedule() const noexcept;
+
         // Inference-only serialization (weights only, no Adam state)
         void serialize_inference(std::ostream& os) const;
         void deserialize_inference(std::istream& is);
@@ -363,7 +369,6 @@ namespace lfs::training {
             return train_vignetting_ && step_ >= vignetting_start_step();
         }
 
-        [[nodiscard]] bool uses_visit_schedule() const noexcept;
         void configure_large_capture();
         std::vector<int> rig_partner_;
         bool frame_cameras_known_ = true;

@@ -1112,6 +1112,9 @@ namespace lfs::training::kernels {
 
     // Adds dL/d(coeffs) [K, 3] (and optionally dL/d(R_sky) [H, W, 3] + hit weights [H, W]) for a render composited
     // as image = colour + (1 - alpha) * background, from grad_image [3, H, W] = dL/d(image) and alpha [H, W].
+    // When direct_target is provided alongside an explicit sky_fg_bwd_mask, certified open-sky pixels whose
+    // foreground alpha blocks composited gradients still supply a direct residual-map fitting gradient so the
+    // skybox can learn behind opaque sky cards.
     void launch_background_sh_backward(
         const float* coeffs,
         int degree,
@@ -1124,7 +1127,10 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const SkyResidualGrid* residual = nullptr,
         float* grad_residual = nullptr,
-        float* residual_hits = nullptr);
+        float* residual_hits = nullptr,
+        PhotoCHW direct_target = {},
+        const float* direct_exposure_ev = nullptr,
+        const float* direct_valid_mask = nullptr);
 
     // One Adam step on state [3, K, 3] (coefficients, first and second moments) from grad [K, 3], which it clears.
     // Adds exact gradients of the convex anchor, Dirichlet l(l+1) smoothness, and 4pi positive-floor hinge regularizers

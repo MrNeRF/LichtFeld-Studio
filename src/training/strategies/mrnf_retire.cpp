@@ -215,6 +215,12 @@ namespace lfs::training {
         if (!_params || !_splat_data || _splat_data->size() == 0) {
             return {};
         }
+        if (_topology_frozen) {
+            const size_t n = static_cast<size_t>(_splat_data->size());
+            if (_polish_blend_peak.is_valid() && _polish_blend_peak.numel() == n)
+                return _polish_blend_peak;
+            return {};
+        }
         ensure_peak_rows();
         return _step_blend_peak;
     }
@@ -304,6 +310,21 @@ namespace lfs::training {
                 }
             }
             if (se_ptr != nullptr) {
+                _signed_evidence.sync_to_stream(getCurrentCUDAStream());
+                subsurf.signed_evidence = se_ptr;
+            }
+            use_subsurf = true;
+        }
+        if (have_gpu_means && make_cloud_filter_params(n, subsurf.cloud_filter)) {
+            subsurf.means = _splat_data->means().ptr<float>();
+            subsurf.log_scales = _splat_data->scaling_raw().ptr<float>();
+            subsurf.giant_log_size_floor = _covered_log_size_floor;
+            if (_refine_weight_max.is_valid() && _refine_weight_max.device() == Device::CUDA &&
+                _refine_weight_max.numel() == n) {
+                _refine_weight_max.sync_to_stream(getCurrentCUDAStream());
+                subsurf.window_error = _refine_weight_max.ptr<float>();
+            }
+            if (se_ptr != nullptr && subsurf.signed_evidence == nullptr) {
                 _signed_evidence.sync_to_stream(getCurrentCUDAStream());
                 subsurf.signed_evidence = se_ptr;
             }
@@ -442,8 +463,15 @@ namespace lfs::training {
         const bool use_clearance = have_gpu_means && camera_clearance_guard_active();
         const auto clearance_params = use_clearance ? _camera_clearance.kernel_params()
                                                     : mrnf_strategy::CameraClearanceParams{};
+        const bool use_envelope = have_gpu_means && _support_envelope.valid();
+        const auto envelope_params = use_envelope ? _support_envelope.kernel_params()
+                                                  : mrnf_strategy::SupportEnvelopeParams{};
+        mrnf_strategy::OccludedCloudFilterParams cloud_filter{};
+        const bool use_cloud = have_gpu_means && make_cloud_filter_params(n, cloud_filter);
         if (se_ptr != nullptr)
             _signed_evidence.sync_to_stream(getCurrentCUDAStream());
+        if (use_envelope)
+            _support_envelope.grid().sync_to_stream(getCurrentCUDAStream());
         mrnf_strategy::launch_mrnf_covered_factor(
             peak.ptr<float>(), _renders.ptr<float>(),
             _splat_data->opacity_raw().ptr<float>(),
@@ -451,7 +479,9 @@ namespace lfs::training {
             MRNF_COVERED_REACH, _covered_log_size_floor, n, factor.ptr<float>(), nullptr,
             have_gpu_means ? _splat_data->means().ptr<float>() : nullptr,
             use_clearance ? &clearance_params : nullptr,
-            se_ptr, use_clearance && _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr);
+            se_ptr, use_clearance && _schedule.paced_growth ? _splat_data->rotation_raw().ptr<float>() : nullptr,
+            use_envelope ? &envelope_params : nullptr,
+            use_cloud ? &cloud_filter : nullptr);
         if (_opportunity_error.is_valid() && _opportunity_error.numel() == n) {
             factor.masked_fill_(_opportunity_error > _exchange_view_count, 1.0f);
         }

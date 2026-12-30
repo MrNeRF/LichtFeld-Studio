@@ -184,7 +184,9 @@ namespace lfs::training::mrnf_strategy {
         const float* __restrict__ means,
         const CameraClearanceParams camera_clearance,
         const float* __restrict__ signed_evidence,
-        const float* __restrict__ rotations) {
+        const float* __restrict__ rotations,
+        const SupportEnvelopeParams support_envelope,
+        const OccludedCloudFilterParams cloud_filter) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -213,6 +215,11 @@ namespace lfs::training::mrnf_strategy {
             if (revoke)
                 keep = false;
         }
+        // Keep covered_factor() decay shelter untouched for buried/cloud rows (matching
+        // covered_factor unit contracts); mrnf_decay_kernel overrides r = 1.0f directly for
+        // buried_below_support and oversized_occluded_cloud.
+        (void)support_envelope;
+        (void)cloud_filter;
         factor[idx] = keep ? r : 1.0f;
     }
     void launch_mrnf_covered_factor(
@@ -229,7 +236,9 @@ namespace lfs::training::mrnf_strategy {
         const float* means,
         const CameraClearanceParams* camera_clearance,
         const float* signed_evidence,
-        const float* rotations) {
+        const float* rotations,
+        const SupportEnvelopeParams* support_envelope,
+        const OccludedCloudFilterParams* cloud_filter) {
 
         if (N == 0)
             return;
@@ -238,9 +247,13 @@ namespace lfs::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         const CameraClearanceParams clearance_arg =
             camera_clearance ? *camera_clearance : CameraClearanceParams{};
+        const SupportEnvelopeParams envelope_arg =
+            support_envelope ? *support_envelope : SupportEnvelopeParams{};
+        const OccludedCloudFilterParams cloud_arg =
+            cloud_filter ? *cloud_filter : OccludedCloudFilterParams{};
         mrnf_covered_factor_kernel<<<blocks, threads, 0, s>>>(
             peak, renders, raw_opacities, log_scales, grace, keep_reach, log_size_floor, N, factor,
-            means, clearance_arg, signed_evidence, rotations);
+            means, clearance_arg, signed_evidence, rotations, envelope_arg, cloud_arg);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.covered_factor");
     }
 
@@ -338,7 +351,29 @@ namespace lfs::training::mrnf_strategy {
                     subsurf.category_out[idx] = burial_cat;
             }
         }
-        eligible_out[idx] = (ren >= grace) && !kept;
+        bool cloud_retire = false;
+        const bool cloud_win_err_quiet =
+            subsurf.window_error != nullptr && isfinite(subsurf.window_error[idx]) &&
+            subsurf.window_error[idx] <= 1e-6f;
+        if (cloud_win_err_quiet && subsurf.cloud_filter.min_focal_px > 0.0f &&
+            subsurf.means != nullptr && subsurf.log_scales != nullptr) {
+            if (!have_ev && subsurf.signed_evidence != nullptr) {
+                ev = signed_evidence::evaluate(
+                    subsurf.signed_evidence + idx * static_cast<size_t>(signed_evidence::kStateStride));
+                have_ev = true;
+            }
+            const bool coherent_positive_support =
+                have_ev && (signed_evidence::has_strong_positive_consensus(ev) ||
+                            (ev.pos_observers >= 2 && ev.n_eff >= 1.5f &&
+                             ev.signed_ratio > 0.55f && ev.coherence > 0.40f));
+            cloud_retire = is_oversized_occluded_cloud(
+                idx, subsurf.cloud_filter, subsurf.means, subsurf.log_scales, raw_opacities,
+                subsurf.giant_log_size_floor, coherent_positive_support);
+            if (cloud_retire) {
+                kept = false;
+            }
+        }
+        eligible_out[idx] = ((ren >= grace) || cloud_retire) && !kept;
         // Dead rows ALWAYS rank first in [-1.00, -1.00 + dead_peak), never displaced.
         if (p < dead_peak) {
             key_out[idx] = p - 1.0f;
@@ -353,7 +388,7 @@ namespace lfs::training::mrnf_strategy {
         const float denom = fmaxf(1.0f / (1.0f + expf(-raw_op)), MRNF_RETIRE_REACH_OPACITY_FLOOR);
         const float reach_key = p >= denom ? 1.0f : fminf(fmaxf(p / denom, 0.0f), 1.0f);
         // Optional post-dead band [-0.50, -0.01]: strictly behind all dead rows, ordered by lowest reach.
-        if (burial_cat != 0u && subsurf.post_dead_priority) {
+        if ((burial_cat != 0u && subsurf.post_dead_priority) || cloud_retire) {
             key_out[idx] = -0.50f + 0.49f * reach_key;
             return;
         }

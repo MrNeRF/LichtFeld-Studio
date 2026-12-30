@@ -855,8 +855,9 @@ namespace fast_lfs::rasterization {
         const bool edge_active = (edge_weight_map != nullptr && edge_score_out != nullptr);
         const bool need_separate_color_mean =
             active_sh_bases > 1 &&
-            fused_adam->sky_nullspace_reg_weight > 0.0f &&
-            fused_adam->sky_sh_coeffs != nullptr;
+            ((fused_adam->sky_nullspace_reg_weight > 0.0f &&
+              fused_adam->sky_sh_coeffs != nullptr) ||
+             fused_adam->window_expected_alpha != nullptr);
         try {
             if (grad_depth_ptr != nullptr && visible_count > 0 && !forward_ctx.depth_planes) {
                 throw std::runtime_error("Missing depth plane buffer in forward context");

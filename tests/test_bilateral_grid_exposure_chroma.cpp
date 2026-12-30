@@ -234,4 +234,37 @@ namespace {
         }
     }
 
+    TEST_F(BilateralGridExposureChromaTest, InterpolatedApplyTransfersCorrelatedAndRejectsUncorrelated) {
+        BilateralGrid grid(3, 4, 4, 4, 100, {}, BilateralGridParameterization::ExposureChroma);
+        auto host = cpu_copy(grid.grids());
+        const size_t slice_elems = host.size() / 3;
+        for (size_t i = 0; i < slice_elems; ++i) {
+            const float val = 0.20f * std::sin(0.27f * static_cast<float>(i + 1));
+            host[0 * slice_elems + i] = val;  // frame 0: +v
+            host[1 * slice_elems + i] = val;  // frame 1: +v (perfectly correlated with 0)
+            host[2 * slice_elems + i] = -val; // frame 2: -v (exact opposite of 0)
+        }
+        grid.grids().copy_from(Tensor::from_vector(host, grid.grids().shape(), Device::CUDA));
+
+        const auto image = random_image({3, 12, 12}, 7.0f);
+        const auto direct_0 = grid.apply(image, 0);
+        EXPECT_GT(max_abs_diff(direct_0, image), 1e-2f);
+
+        // Perfectly correlated neighbors: Wiener gain == 1, interpolated matches direct slice.
+        const auto interp_corr = grid.apply_interpolated(image, 0, 1, 0.4f);
+        EXPECT_LE(max_abs_diff(interp_corr, direct_0), 1e-5f);
+
+        // Opposite/uncorrelated neighbors: Wiener gain == 0, collapses cleanly to identity.
+        const auto interp_opp = grid.apply_interpolated(image, 0, 2, 0.35f);
+        EXPECT_LE(max_abs_diff(interp_opp, image), 1e-5f);
+
+        // Single endpoint (left == right): half-strength shrinkage between identity and endpoint.
+        const auto interp_end = grid.apply_interpolated(image, 0, 0, 0.0f);
+        const float diff_from_id = max_abs_diff(interp_end, image);
+        const float diff_from_full = max_abs_diff(interp_end, direct_0);
+        EXPECT_GT(diff_from_id, 1e-3f);
+        EXPECT_GT(diff_from_full, 1e-3f);
+        EXPECT_LT(diff_from_id, max_abs_diff(direct_0, image));
+    }
+
 } // namespace

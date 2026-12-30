@@ -211,7 +211,10 @@ namespace lfs::training {
                     int render_width = 0, int render_height = 0) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
-                      const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
+                      const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr,
+                      const lfs::core::Tensor* direct_target = nullptr,
+                      const float* direct_exposure_ev = nullptr,
+                      const lfs::core::Tensor* direct_valid_mask = nullptr);
 
         void step();
         void zero_grad();

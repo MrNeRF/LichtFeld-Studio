@@ -223,6 +223,9 @@ namespace lfs::training {
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;
+        float* window_contrib_views = nullptr;
+        float* window_expected_alpha = nullptr;
+        float* polish_window_vis = nullptr;
         // Optional [N] peak blend weight row (see FusedAdamSettings).
         float* blend_peak = nullptr;
         bool reg_rendered_only = false;

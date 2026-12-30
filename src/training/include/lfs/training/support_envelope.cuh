@@ -19,6 +19,7 @@ namespace lfs::training::mrnf_strategy {
     // subsurface burial, observer-ray terrain crossings, and preventing downward plunges
     // across ray-depth, ordinary Adam, and MRNF split updates.
     struct SupportEnvelopeParams {
+        static constexpr int kMaxObserverAnchors = 32;
         const float* grid = nullptr; // [nx * ny] float32 CUDA: local h_cut (NaN if unsupported/ambiguous)
         int nx = 0;
         int ny = 0;
@@ -36,6 +37,8 @@ namespace lfs::training::mrnf_strategy {
         float inv_cell = 0.0f;
         float floor_h = 0.0f;
         float floor_margin = 0.0f;
+        const float* observer_uvh = nullptr; // [num_observers * 3] packed (u, v, h) training camera anchors
+        int num_observers = 0;
     };
 
     LFS_SUPPORT_ENVELOPE_HD bool support_envelope_is_finite(const float x) {
@@ -87,11 +90,11 @@ namespace lfs::training::mrnf_strategy {
         return env.grid[static_cast<size_t>(iu) * static_cast<size_t>(env.ny) + static_cast<size_t>(iv)];
     }
 
-    // Returns true when (u, v, h) lies strictly outside the supported landmark bounding box
-    // and plunges steeply below the global floor cutoff even from the farthest corner of the
-    // supported footprint (tan(plunge) > 0.20 relative to d_far). Unsupported interior NaN cells
-    // (d_out == 0) and shallow terrain immediately outside the grid box are spared so distant
-    // valleys and gentle slopes never suffer false burial suppression.
+    // Returns true when (u, v, h) lies outside the supported landmark bounding box and plunges
+    // steeply below the global floor cutoff relative to its distance outside the supported
+    // footprint (tan(plunge) > 0.30 with a 2-cell cushion), OR lies inside the bounding box on
+    // an unsupported interior cell far below the global lowest scene floor. Shallow terrain and
+    // valleys immediately outside the grid box are spared so distant slopes never suffer false burial.
     LFS_SUPPORT_ENVELOPE_HD bool is_steeply_below_global_floor(
         const SupportEnvelopeParams& env,
         const float u,
@@ -106,12 +109,68 @@ namespace lfs::training::mrnf_strategy {
         const float du_out = fmaxf(0.0f, fmaxf(env.u0 - u, u - u1));
         const float dv_out = fmaxf(0.0f, fmaxf(env.v0 - v, v - v1));
         const float d_out2 = du_out * du_out + dv_out * dv_out;
-        if (!(d_out2 > 0.0f))
+        const float cell = env.inv_cell > 0.0f ? (1.0f / env.inv_cell) : 1.0f;
+        if (!(d_out2 > 0.0f)) {
+            // Unsupported interior NaN cell inside the landmark footprint: flag geometry
+            // plunging clearly below the global lowest floor of the scene.
+            return drop > fmaxf(1.0f, 1.5f * cell);
+        }
+        const float d_out = sqrtf(d_out2);
+        return drop > fmaxf(2.0f * cell, 0.40f * d_out);
+    }
+
+    // Computes standard deviation of a 3D Gaussian along the support-envelope up normal n_hat
+    // and returns true if a surface-level Gaussian (center >= h_cut) protrudes > 0.5m below the
+    // verified local ground cutoff. Used to flatten/shrink underground-protruding volumes without
+    // penalizing their surface opacity.
+    LFS_SUPPORT_ENVELOPE_HD bool protrudes_below_support_envelope(
+        const SupportEnvelopeParams& env,
+        const float x,
+        const float y,
+        const float z,
+        const float* log_scales,
+        const float* quat_wxyz) {
+        if (env.grid == nullptr || env.nx <= 0 || env.ny <= 0 || !(env.inv_cell > 0.0f) ||
+            log_scales == nullptr)
             return false;
-        const float du_far = fmaxf(fabsf(u - env.u0), fabsf(u - u1));
-        const float dv_far = fmaxf(fabsf(v - env.v0), fabsf(v - v1));
-        const float d_far2 = du_far * du_far + dv_far * dv_far;
-        return (drop * drop) > 0.04f * d_far2;
+        const float u = env.e1_x * x + env.e1_y * y + env.e1_z * z;
+        const float v = env.e2_x * x + env.e2_y * y + env.e2_z * z;
+        const float h = env.n_x * x + env.n_y * y + env.n_z * z;
+        if (!support_envelope_is_finite(h))
+            return false;
+        const float h_cut = lookup_h_cut(env, u, v);
+        if (!support_envelope_is_finite(h_cut) || h < h_cut)
+            return false;
+        const float ls0 = log_scales[0], ls1 = log_scales[1], ls2 = log_scales[2];
+        if (!support_envelope_is_finite(ls0) || !support_envelope_is_finite(ls1) || !support_envelope_is_finite(ls2))
+            return false;
+        const float s0 = expf(fminf(ls0, 20.0f));
+        const float s1 = expf(fminf(ls1, 20.0f));
+        const float s2 = expf(fminf(ls2, 20.0f));
+        float sigma_n = fmaxf(s0, fmaxf(s1, s2));
+        if (quat_wxyz != nullptr) {
+            const float qw = quat_wxyz[0], qx = quat_wxyz[1], qy = quat_wxyz[2], qz = quat_wxyz[3];
+            const float qn2 = qw * qw + qx * qx + qy * qy + qz * qz;
+            if (support_envelope_is_finite(qn2) && qn2 > 1e-12f) {
+                const float inv_qn = 1.0f / sqrtf(qn2);
+                const float w = qw * inv_qn, a = qx * inv_qn, b = qy * inv_qn, c = qz * inv_qn;
+                // R^T * n_hat (project up normal onto Gaussian's 3 local principal axes)
+                const float r00 = 1.0f - 2.0f * (b * b + c * c);
+                const float r10 = 2.0f * (a * b + c * w);
+                const float r20 = 2.0f * (a * c - b * w);
+                const float r01 = 2.0f * (a * b - c * w);
+                const float r11 = 1.0f - 2.0f * (a * a + c * c);
+                const float r21 = 2.0f * (b * c + a * w);
+                const float r02 = 2.0f * (a * c + b * w);
+                const float r12 = 2.0f * (b * c - a * w);
+                const float r22 = 1.0f - 2.0f * (a * a + b * b);
+                const float n0 = r00 * env.n_x + r10 * env.n_y + r20 * env.n_z;
+                const float n1 = r01 * env.n_x + r11 * env.n_y + r21 * env.n_z;
+                const float n2 = r02 * env.n_x + r12 * env.n_y + r22 * env.n_z;
+                sigma_n = sqrtf(fmaxf(0.0f, (n0 * s0) * (n0 * s0) + (n1 * s1) * (n1 * s1) + (n2 * s2) * (n2 * s2)));
+            }
+        }
+        return (h - 2.0f * sigma_n) < (h_cut - 0.5f);
     }
 
     // Returns true when world point (x, y, z) lies strictly below the local supported ground cutoff

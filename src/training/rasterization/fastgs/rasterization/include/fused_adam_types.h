@@ -189,6 +189,12 @@ namespace fast_lfs::rasterization {
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;
+        // Optional [N] per-window contributing-view count (incremented on views where dens_weight > 0 || blend_peak > 0).
+        float* window_contrib_views = nullptr;
+        // Optional [N] per-window expected unoccluded projected alpha sum on contributing in-frame views.
+        float* window_expected_alpha = nullptr;
+        // Optional [N] polish-phase accumulated dens_weight (sum T * alpha) when _densification_info is released.
+        float* polish_window_vis = nullptr;
         // Optional [N] row raised to each primitive's largest blend weight alpha * T over the pixels of the view
         // (blend backward, atomic max).
         float* blend_peak = nullptr;

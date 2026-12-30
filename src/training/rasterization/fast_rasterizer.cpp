@@ -81,6 +81,9 @@ namespace lfs::training {
         fused_adam.geom_last_step = optimizer_fused.geom_last_step;
         fused_adam.geom_last_step_n = optimizer_fused.geom_last_step_n;
         fused_adam.rendered_count = fused_extra_gradients.rendered_count;
+        fused_adam.window_contrib_views = fused_extra_gradients.window_contrib_views;
+        fused_adam.window_expected_alpha = fused_extra_gradients.window_expected_alpha;
+        fused_adam.polish_window_vis = fused_extra_gradients.polish_window_vis;
         fused_adam.blend_peak = fused_extra_gradients.blend_peak;
         fused_adam.mrnf_fold = fused_extra_gradients.mrnf_fold;
         fused_adam.mrnf_noise = fused_extra_gradients.mrnf_noise;

@@ -235,6 +235,9 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.sky_render_alpha_w = args.fused_adam.sky_render_alpha_w;
             geom_adam.sky_render_alpha_h = args.fused_adam.sky_render_alpha_h;
             geom_adam.rendered_count = args.fused_adam.rendered_count;
+            geom_adam.window_contrib_views = args.fused_adam.window_contrib_views;
+            geom_adam.window_expected_alpha = args.fused_adam.window_expected_alpha;
+            geom_adam.polish_window_vis = args.fused_adam.polish_window_vis;
             geom_adam.dc_reg_loss_out = args.fused_adam.dc_reg_loss_out;
             geom_adam.scale_reg_loss_out = args.fused_adam.scale_reg_loss_out;
             geom_adam.erank_reg_loss_out = args.fused_adam.erank_reg_loss_out;

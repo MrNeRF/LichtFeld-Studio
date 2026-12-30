@@ -174,7 +174,7 @@ namespace lfs::training {
             const float high = fmaxf(fmaxf(t11, t12), fmaxf(t21, t22));
             return fminf(fmaxf(value, low), high);
         }
-        template <bool Mapped, bool HasAlpha, class Pixel, class TileT>
+        template <bool Mapped, bool HasAlpha, bool Inverse = false, class Pixel, class TileT>
         __global__ __launch_bounds__(256, 4) void sample(
             const TileT t, const Pixel* __restrict__ src, kernels::FloatImageView render,
             const float2* __restrict__ row, float* __restrict__ output, Maps maps) {
@@ -191,7 +191,42 @@ namespace lfs::training {
                 return;
             const int n = t.w * t.h;
             const int a = ty * t.w + tx;
-            const auto p = locate<Mapped>(t, tx + t.x, ty + t.y, s_row);
+            Location p{};
+            if constexpr (Inverse && !Mapped) {
+                // Solve p + u(p) = q via bounded fixed-point iteration so evaluation aligns
+                // with forward training warps q = p + u(p) even under spatially varying fields.
+                const float qx = static_cast<float>(tx + t.x);
+                const float qy = static_cast<float>(ty + t.y);
+                const int side = t.side;
+                const int cells = side - 1;
+                float px = qx;
+                float py = qy;
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const float gx = cells * __saturatef((px + 0.5f) / static_cast<float>(t.width));
+                    const float gy = cells * __saturatef((py + 0.5f) / static_cast<float>(t.height));
+                    const int i = min(static_cast<int>(gx), cells - 1);
+                    const int j = min(static_cast<int>(gy), cells - 1);
+                    const float u = gx - i;
+                    const float v = gy - j;
+                    const int cell = i + j * side;
+                    const float2 d00 = s_row[cell];
+                    const float2 d10 = s_row[cell + 1];
+                    const float2 d01 = s_row[cell + side];
+                    const float2 d11 = s_row[cell + side + 1];
+                    const float w00 = (1.0f - u) * (1.0f - v);
+                    const float w10 = u * (1.0f - v);
+                    const float w01 = (1.0f - u) * v;
+                    const float w11 = u * v;
+                    const float dx = (w00 * d00.x + w10 * d10.x + w01 * d01.x + w11 * d11.x) * t.sx;
+                    const float dy = (w00 * d00.y + w10 * d10.y + w01 * d01.y + w11 * d11.y) * t.sy;
+                    px = qx - dx;
+                    py = qy - dy;
+                }
+                p = Location{0, 0.0f, 0.0f, px, py};
+            } else {
+                p = locate<Mapped>(t, tx + t.x, ty + t.y, s_row);
+            }
             Source s{};
             const bool valid = source(p, t, s);
             const int pixels = t.width * t.height;
@@ -860,6 +895,119 @@ namespace lfs::training {
         return sample_image(slot, fx * .001f, fy * .001f, x, y, photo, render, mask, structure, edge, first_tile, composite, wrap, view);
     }
 
+    Tensor CalibrationCorrection::apply_shared_to_render(const int photo_slot, const float fx, const float fy,
+                                                         const Tensor& render, const bool wrap) const {
+        if (!is_shared() || !field_.is_valid() || !render.is_valid() ||
+            render.device() != Device::CUDA || render.ndim() != 3 || render.shape()[0] != 3) {
+            return render;
+        }
+        const int resolved_slot = slot_for(photo_slot);
+        if (resolved_slot < 0 || static_cast<size_t>(resolved_slot) >= field_.shape()[0]) {
+            return render;
+        }
+        if (shared_slot_is_zero(resolved_slot)) {
+            return render;
+        }
+        const auto h = render.shape()[1];
+        const auto w = render.shape()[2];
+        if (h == 0 || w == 0) {
+            return render;
+        }
+        const auto stream = getCurrentCUDAStream();
+        Tensor src = render;
+        if (src.dtype() != DataType::Float32) {
+            src = src.to(DataType::Float32);
+        }
+        if (!src.is_contiguous()) {
+            src = src.contiguous();
+        }
+        src.sync_to_stream(stream);
+        field_.sync_to_stream(stream);
+        const int side = static_cast<int>(field_.shape()[1]);
+        const int points = side * side;
+        Tensor out = Tensor::empty({3, h, w}, Device::CUDA, DataType::Float32);
+        const UnmappedTile tile{
+            static_cast<int>(w), static_cast<int>(h), 0, 0,
+            static_cast<int>(w), static_cast<int>(h), side,
+            fx * 0.001f, fy * 0.001f, wrap};
+        const Maps maps{};
+        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + resolved_slot * points;
+        const dim3 sample_block(32, 8);
+        const dim3 sample_grid(static_cast<unsigned>((w + 31) / 32), static_cast<unsigned>((h + 7) / 8));
+        const size_t row_smem = static_cast<size_t>(points) * sizeof(float2);
+        sample<false, false, true><<<sample_grid, sample_block, row_smem, stream>>>(
+            tile, src.ptr<float>(), kernels::FloatImageView(src), row, out.ptr<float>(), maps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.apply_shared_to_render");
+        return out;
+    }
+
+    Tensor CalibrationCorrection::apply_shared_to_target(const int photo_slot, const float fx, const float fy,
+                                                         const Tensor& photo, Tensor& weight_inout,
+                                                         const bool wrap) const {
+        if (!is_shared() || !field_.is_valid() || !photo.is_valid() ||
+            photo.device() != Device::CUDA || photo.ndim() != 3 || photo.shape()[0] != 3) {
+            return photo;
+        }
+        const int resolved_slot = slot_for(photo_slot);
+        if (resolved_slot < 0 || static_cast<size_t>(resolved_slot) >= field_.shape()[0]) {
+            return photo;
+        }
+        if (shared_slot_is_zero(resolved_slot)) {
+            return photo;
+        }
+        const auto h = photo.shape()[1];
+        const auto w = photo.shape()[2];
+        if (h == 0 || w == 0) {
+            return photo;
+        }
+        const auto stream = getCurrentCUDAStream();
+        Tensor src = photo;
+        if (src.dtype() != DataType::Float32) {
+            src = src.to(DataType::Float32);
+        }
+        if (!src.is_contiguous()) {
+            src = src.contiguous();
+        }
+        src.sync_to_stream(stream);
+        field_.sync_to_stream(stream);
+        const int side = static_cast<int>(field_.shape()[1]);
+        const int points = side * side;
+        Tensor out = Tensor::empty({3, h, w}, Device::CUDA, DataType::Float32);
+        Tensor valid_u8 = Tensor::empty({h, w}, Device::CUDA, DataType::UInt8);
+        Maps maps{};
+        maps.out_valid = valid_u8.ptr<uint8_t>();
+        Tensor weight_src;
+        Tensor weight_out;
+        if (weight_inout.is_valid() && weight_inout.device() == Device::CUDA &&
+            weight_inout.numel() == h * w) {
+            weight_src = weight_inout.dtype() == DataType::Float32
+                             ? (weight_inout.is_contiguous() ? weight_inout : weight_inout.contiguous())
+                             : weight_inout.to(DataType::Float32).contiguous();
+            weight_src.sync_to_stream(stream);
+            weight_out = Tensor::empty({h, w}, Device::CUDA, DataType::Float32);
+            maps.mask = weight_src.ptr<float>();
+            maps.out_mask = weight_out.ptr<float>();
+            maps.mask_float = true;
+        }
+        const UnmappedTile tile{
+            static_cast<int>(w), static_cast<int>(h), 0, 0,
+            static_cast<int>(w), static_cast<int>(h), side,
+            fx * 0.001f, fy * 0.001f, wrap};
+        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + resolved_slot * points;
+        const dim3 sample_block(32, 8);
+        const dim3 sample_grid(static_cast<unsigned>((w + 31) / 32), static_cast<unsigned>((h + 7) / 8));
+        const size_t row_smem = static_cast<size_t>(points) * sizeof(float2);
+        sample<false, false><<<sample_grid, sample_block, row_smem, stream>>>(
+            tile, src.ptr<float>(), kernels::FloatImageView(src), row, out.ptr<float>(), maps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.apply_shared_to_target");
+        if (weight_out.is_valid()) {
+            weight_inout = (weight_out * valid_u8.to(DataType::Float32)).contiguous();
+        } else {
+            weight_inout = valid_u8.to(DataType::Float32).contiguous();
+        }
+        return out;
+    }
+
     Tensor CalibrationCorrection::sample_image(int slot, float sx, float sy, int x, int y, const Tensor& photo, const Tensor& render,
                                                Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile,
                                                const Composite* composite, bool wrap, const UndistortParams* view) {
@@ -1176,6 +1324,8 @@ namespace lfs::training {
             const size_t slot_idx = static_cast<size_t>(slot_);
             if (shared_accum_count_.size() != lens_slots)
                 shared_accum_count_.assign(lens_slots, 0);
+            if (shared_slot_zero_.size() != lens_slots)
+                shared_slot_zero_.assign(lens_slots, 1u);
             const bool reset = (shared_accum_count_[slot_idx] == 0);
             float* dst_slot = shared_partials_.ptr<float>() + slot_idx * static_cast<size_t>(cell_count) * partial_size;
             fold_partials_into_shared<<<cell_count, 32, 0, stream>>>(
@@ -1186,6 +1336,8 @@ namespace lfs::training {
                     row, dst_slot, 1, tile_, shared_constants, step_ * scale);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update_shared");
                 shared_accum_count_[slot_idx] = 0;
+                shared_slot_zero_[slot_idx] = 0u;
+                last_updated_shared_slot_ = static_cast<int>(slot_idx);
             }
         } else {
             update_row<false><<<1, points, 3 * points * sizeof(float), stream>>>(
@@ -1196,5 +1348,85 @@ namespace lfs::training {
             !core::bridgeStreams(stream, partials_producer_stream)) {
             throw std::runtime_error("CUDA calibration partials stream synchronization failed");
         }
+    }
+
+    bool CalibrationCorrection::download_shared_slot_and_weights(
+        const int slot,
+        std::array<float, 2 * grid * grid>& delta_u_mrad,
+        std::array<float, grid * grid>& control_weights) const {
+        delta_u_mrad.fill(0.0f);
+        control_weights.fill(0.0f);
+        if (!is_shared() || !field_.is_valid() || slot < 0 ||
+            static_cast<size_t>(slot) >= field_.shape()[0]) {
+            return false;
+        }
+        const auto stream = getCurrentCUDAStream();
+        field_.sync_to_stream(stream);
+        constexpr int points = grid * grid;
+        const float* row = field_.ptr<float>() + static_cast<size_t>(slot) * static_cast<size_t>(2 * points);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            delta_u_mrad.data(), row, static_cast<size_t>(2 * points) * sizeof(float),
+            cudaMemcpyDeviceToHost, stream));
+
+        constexpr int cells = grid - 1;
+        constexpr int cell_count = cells * cells;
+        std::array<float, cell_count * partial_size> host_partials{};
+        const bool have_partials =
+            shared_partials_.is_valid() &&
+            shared_partials_.ndim() == 3 &&
+            static_cast<size_t>(slot) < shared_partials_.shape()[0] &&
+            shared_partials_.shape()[1] == static_cast<size_t>(cell_count) &&
+            shared_partials_.shape()[2] == static_cast<size_t>(partial_size);
+        if (have_partials) {
+            shared_partials_.sync_to_stream(stream);
+            const float* src_slot =
+                shared_partials_.ptr<float>() +
+                static_cast<size_t>(slot) * static_cast<size_t>(cell_count * partial_size);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                host_partials.data(), src_slot, host_partials.size() * sizeof(float),
+                cudaMemcpyDeviceToHost, stream));
+        }
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        if (have_partials) {
+            for (int i = 0; i < points; ++i) {
+                const int x = i % grid;
+                const int y = i / grid;
+                float trace = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    const int cx = x - (k & 1);
+                    const int cy = y - (k >> 1);
+                    if (cx < 0 || cx >= cells || cy < 0 || cy >= cells)
+                        continue;
+                    const float* block = host_partials.data() + (cy * cells + cx) * partial_size;
+                    const float q2 = block[k * 5 + 2];
+                    const float q4 = block[k * 5 + 4];
+                    if (std::isfinite(q2) && std::isfinite(q4))
+                        trace += std::max(0.0f, q2 + q4);
+                }
+                control_weights[static_cast<size_t>(i)] = trace;
+            }
+        } else {
+            control_weights.fill(1.0f);
+        }
+        return true;
+    }
+
+    void CalibrationCorrection::zero_shared_slot(const int slot) {
+        if (!is_shared() || !field_.is_valid() || slot < 0 ||
+            static_cast<size_t>(slot) >= field_.shape()[0]) {
+            return;
+        }
+        const auto stream = getCurrentCUDAStream();
+        field_.sync_to_stream(stream);
+        if (field_.stream() != stream)
+            field_.set_stream(stream);
+        constexpr int points = grid * grid;
+        float* row = field_.ptr<float>() + static_cast<size_t>(slot) * static_cast<size_t>(2 * points);
+        LFS_CUDA_CHECK(cudaMemsetAsync(
+            row, 0, static_cast<size_t>(2 * points) * sizeof(float), stream));
+        if (shared_slot_zero_.size() != field_.shape()[0])
+            shared_slot_zero_.assign(field_.shape()[0], 0u);
+        shared_slot_zero_[static_cast<size_t>(slot)] = 1u;
     }
 } // namespace lfs::training

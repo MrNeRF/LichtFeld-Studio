@@ -124,21 +124,59 @@ namespace lfs::training::mrnf_strategy {
     // strictly protecting distant/sub-pixel visible geometry, positive multi-view surfaces,
     // absent-window splats, and thin planar walls/terrain.
     struct OccludedCloudFilterParams {
-        const float* blend_peak = nullptr; // [N] true flushed peak blend weight
-        const float* renders = nullptr;    // [N] historical render sightings since birth
-        const float* window_vis = nullptr; // [N_vis] current-window visibility accumulator
-        size_t window_vis_size = 0;        // bounds guard (decay runs before _densification_info resize)
-        float cam_centroid_x = 0.0f;       // training camera hull centroid
+        const float* blend_peak = nullptr;            // [N] true flushed peak blend weight
+        const float* renders = nullptr;               // [N] historical render sightings since birth
+        const float* window_vis = nullptr;            // [N_vis] current-window visibility accumulator (sum T*alpha)
+        size_t window_vis_size = 0;                   // bounds guard (decay runs before _densification_info resize)
+        const float* projected_count = nullptr;       // [N_proj] current-window frustum projections (incl. occluded)
+        size_t projected_count_size = 0;              // bounds guard
+        const float* window_contrib_views = nullptr;  // [N_cv] current-window contributing views (same window as projected_count)
+        size_t window_contrib_views_size = 0;         // bounds guard
+        const float* window_expected_alpha = nullptr; // [N_ea] current-window analytical unoccluded alpha sum on contributing in-frame views
+        size_t window_expected_alpha_size = 0;        // bounds guard
+        float cam_centroid_x = 0.0f;                  // training camera hull centroid
         float cam_centroid_y = 0.0f;
         float cam_centroid_z = 0.0f;
-        float cam_max_radius = 0.0f;       // conservative upper bound on max_c ||c - centroid||
-        float min_focal_px = 0.0f;         // min_c min_sensor sigma_min(J_pixel) at active res (<= 0 disables)
-        float rs_omega_shear = 0.0f;       // max rolling-shutter rotational scanline compression factor
-        float rs_dt_shear = 0.0f;          // max rolling-shutter translational scanline compression (m)
-        float min_sigma_px = 0.75f;        // lower bound on minor-axis screen sigma (px); reach_lb(0.75) = 0.582 >> 0.40
+        float orbit_radius = 0.0f;                    // raw max_c ||c - centroid|| for exterior classification
+        float cam_max_radius = 0.0f;                  // conservative upper bound on max_c ||c - centroid|| for d_max
+        float min_focal_px = 0.0f;                    // min_c min_sensor sigma_min(J_pixel) at active res (<= 0 disables)
+        float rs_omega_shear = 0.0f;                  // max rolling-shutter rotational scanline compression factor
+        float rs_dt_shear = 0.0f;                     // max rolling-shutter translational scanline compression (m)
+        float min_sigma_px = 0.75f;                   // lower bound on minor-axis screen sigma (px); reach_lb(0.75) = 0.582 >> 0.40
+        bool mip_filter = true;                       // conservative default; runtime sets actual _params->mip_filter
+        bool terminal_audit = false;                  // true at final post-polish step (0 recovery steps remaining)
     };
 
 #ifdef __CUDACC__
+    __device__ __forceinline__ bool eval_cloud_footprint_occlusion(
+        const size_t idx,
+        const OccludedCloudFilterParams& cloud,
+        float& out_footprint_ratio,
+        float& out_contrib_ratio,
+        float& out_expected_alpha) {
+        out_footprint_ratio = 1.0f;
+        out_contrib_ratio = 1.0f;
+        out_expected_alpha = 0.0f;
+        if (cloud.window_contrib_views != nullptr && idx < cloud.window_contrib_views_size &&
+            cloud.projected_count != nullptr && idx < cloud.projected_count_size &&
+            cloud.projected_count[idx] > 0.0f) {
+            out_contrib_ratio = cloud.window_contrib_views[idx] / cloud.projected_count[idx];
+        }
+        if (cloud.window_vis != nullptr && idx < cloud.window_vis_size &&
+            cloud.window_expected_alpha != nullptr && idx < cloud.window_expected_alpha_size) {
+            const float exp_a = cloud.window_expected_alpha[idx];
+            if (isfinite(exp_a) && exp_a > 1.0f) {
+                const float vis = cloud.window_vis[idx];
+                if (isfinite(vis) && vis >= 0.0f) {
+                    out_expected_alpha = exp_a;
+                    out_footprint_ratio = vis / exp_a;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     __device__ __forceinline__ bool is_oversized_occluded_cloud(
         const size_t idx,
         const OccludedCloudFilterParams& cloud,
@@ -150,16 +188,11 @@ namespace lfs::training::mrnf_strategy {
         if (coherent_positive_support ||
             means == nullptr || log_scales == nullptr || raw_opacities == nullptr ||
             cloud.blend_peak == nullptr || cloud.renders == nullptr ||
-            cloud.window_vis == nullptr || idx >= cloud.window_vis_size ||
-            !(cloud.window_vis[idx] > 0.0f) ||
             !(cloud.min_focal_px > 0.0f) || !isfinite(cloud.min_focal_px) ||
             !isfinite(cloud.cam_max_radius) || cloud.cam_max_radius < 0.0f ||
             !isfinite(cloud.rs_omega_shear) || cloud.rs_omega_shear < 0.0f ||
             !isfinite(cloud.rs_dt_shear) || cloud.rs_dt_shear < 0.0f ||
             !isfinite(covered_log_size_floor)) {
-            return false;
-        }
-        if (!(cloud.renders[idx] >= 30.0f)) {
             return false;
         }
         const float op_row = 1.0f / (1.0f + expf(-raw_opacities[idx]));
@@ -168,7 +201,24 @@ namespace lfs::training::mrnf_strategy {
             return false;
         }
         const float true_reach = fminf(fmaxf(cloud.blend_peak[idx] / op_row, 0.0f), 1.0f);
-        if (!(true_reach < 0.40f)) {
+        const bool has_window_vis =
+            cloud.window_vis != nullptr && idx < cloud.window_vis_size && cloud.window_vis[idx] > 0.0f;
+        const bool has_proj_history =
+            cloud.projected_count != nullptr && idx < cloud.projected_count_size &&
+            (cloud.projected_count[idx] >= 24.0f);
+        float fp_ratio = 1.0f;
+        float contrib_ratio = 1.0f;
+        float exp_alpha = 0.0f;
+        const bool have_fp = eval_cloud_footprint_occlusion(idx, cloud, fp_ratio, contrib_ratio, exp_alpha);
+        const bool footprint_heavily_occluded =
+            have_fp && has_proj_history && exp_alpha >= 64.0f &&
+            fp_ratio < 0.020f && contrib_ratio < 0.20f;
+        const bool partially_occluded =
+            has_window_vis && ((cloud.renders[idx] >= 30.0f) || has_proj_history) &&
+            ((true_reach < 0.40f) || footprint_heavily_occluded);
+        const bool completely_occluded =
+            !has_window_vis && has_proj_history && (cloud.blend_peak[idx] < 0.01f);
+        if (!partially_occluded && !completely_occluded) {
             return false;
         }
         const float ls0 = log_scales[idx * 3u + 0u];
@@ -179,19 +229,34 @@ namespace lfs::training::mrnf_strategy {
         }
         const float ls_max = fmaxf(ls0, fmaxf(ls1, ls2));
         const float ls_min = fminf(ls0, fminf(ls1, ls2));
+        const float ls_mid = ls0 + ls1 + ls2 - ls_max - ls_min;
         // covered_log_size_floor = log(6 * med_smax):
-        // + log(2.5) = 15 * med_smax, - log(2.0) = 3 * med_smax.
+        // + log(2.0) = 12 * med_smax, - log(2.0) = 3 * med_smax.
         const float log_aspect = ls_min - ls_max;
         const bool volumetric =
             (log_aspect > -1.7147984f) ||
             (log_aspect > -2.5257286f && ls_min >= covered_log_size_floor - 0.6931472f);
-        if (!volumetric || !(ls_max >= covered_log_size_floor + 0.9162907f)) {
+        const bool giant_volumetric = volumetric && (ls_max >= covered_log_size_floor + 0.6931472f);
+        const bool giant_sheet_candidate =
+            !volumetric && (ls_max >= fmaxf(covered_log_size_floor + 0.6931472f, 0.0f)) &&
+            (ls_mid >= covered_log_size_floor);
+        // Oversized perimeter wisps inside the radial hull require >99% footprint occlusion,
+        // rare contributing views (<12%), visually negligible peak (<0.08) and reach (<0.15),
+        // AND resolved projected mid-axis (>= min_sigma_px) so interior walls and distant
+        // landmarks are strictly preserved.
+        const bool footprint_wisp_candidate =
+            have_fp && has_proj_history && exp_alpha >= 128.0f &&
+            fp_ratio < 0.010f && contrib_ratio < 0.12f &&
+            cloud.blend_peak[idx] < 0.08f && true_reach < 0.15f &&
+            (ls_max >= covered_log_size_floor) &&
+            (ls_mid >= covered_log_size_floor - 0.6931472f);
+        if (!giant_volumetric && !giant_sheet_candidate && !footprint_wisp_candidate) {
             return false;
         }
-        // Triangle-inequality + exact lens-Jacobian + rolling-shutter lower bound on minor-axis
-        // screen sigma across EVERY camera and EVERY valid sensor ray in the dataset:
-        //   sigma_min_px >= (min_focal_px * s_min) / (D_max * (1 + rs_omega_shear) + rs_dt_shear).
-        // At sigma_min_px >= 0.75 px, even worst-case mip dilation (0.1 I) and pixel-center offset
+        // Triangle-inequality + exact lens-Jacobian + rolling-shutter lower bound on screen sigma
+        // across EVERY camera and EVERY valid sensor ray in the dataset:
+        //   sigma_px >= (min_focal_px * s) / (D_max * (1 + rs_omega_shear) + rs_dt_shear).
+        // At sigma_px >= 0.75 px, even worst-case mip dilation (0.1 I) and pixel-center offset
         // guarantee reach_lb >= (0.5625 / 0.6625) * exp(-0.25 / 0.6625) = 0.5822 >> 0.40.
         const float mx = means[idx * 3u + 0u];
         const float my = means[idx * 3u + 1u];
@@ -202,16 +267,73 @@ namespace lfs::training::mrnf_strategy {
         const float dx = mx - cloud.cam_centroid_x;
         const float dy = my - cloud.cam_centroid_y;
         const float dz = mz - cloud.cam_centroid_z;
-        const float d_max = sqrtf(dx * dx + dy * dy + dz * dz) + cloud.cam_max_radius;
+        const float d_centroid = sqrtf(dx * dx + dy * dy + dz * dz);
+        const float d_max = d_centroid + cloud.cam_max_radius;
         const float d_eff = d_max * (1.0f + cloud.rs_omega_shear) + cloud.rs_dt_shear;
         if (!(d_eff > 1e-6f) || !isfinite(d_eff)) {
             return false;
         }
-        const float s_min = expf(fminf(ls_min, 20.0f));
-        const float sigma_min_px_lb = cloud.min_focal_px * s_min / d_eff;
-        return sigma_min_px_lb >= cloud.min_sigma_px;
+        if (giant_volumetric) {
+            const float s_min = expf(fminf(ls_min, 20.0f));
+            const float sigma_min_px_lb = cloud.min_focal_px * s_min / d_eff;
+            if (sigma_min_px_lb >= cloud.min_sigma_px) {
+                return true;
+            }
+        }
+        const float s_mid = expf(fminf(ls_mid, 20.0f));
+        const float sigma_mid_px_lb = cloud.min_focal_px * s_mid / d_eff;
+        if (!(sigma_mid_px_lb >= cloud.min_sigma_px)) {
+            return false;
+        }
+        if (footprint_wisp_candidate) {
+            return true;
+        }
+        if (!giant_sheet_candidate) {
+            return false;
+        }
+        // Flat 2D backing sheets are ONLY classified strictly outside 1.10x the raw camera hull
+        // radius (never interior facades/walls), require a resolved middle axis (>= min_sigma_px),
+        // AND require either true_reach below the active rasterizer's minor-axis reach lower bound
+        // (respecting mip_filter=false non-attenuated 0.3 I dilation vs mip_filter=true 0.1 I)
+        // or direct footprint occlusion measured from actual projected conic_opacity.
+        const float ext_r = cloud.orbit_radius > 0.0f ? cloud.orbit_radius : cloud.cam_max_radius;
+        if (!(ext_r > 0.0f) || !(d_centroid > 1.10f * ext_r)) {
+            return false;
+        }
+        if (footprint_heavily_occluded) {
+            return true;
+        }
+        const float s_min_sheet = expf(fminf(ls_min, 20.0f));
+        const float sigma_min_sheet = cloud.min_focal_px * s_min_sheet / d_eff;
+        const float v_min_sheet = sigma_min_sheet * sigma_min_sheet;
+        const float dilation = cloud.mip_filter ? 0.1f : 0.3f;
+        const float amp_lb = cloud.mip_filter ? (v_min_sheet / (v_min_sheet + dilation)) : 1.0f;
+        const float reach_lb_sheet = amp_lb * expf(-0.25f / (v_min_sheet + dilation));
+        return true_reach < reach_lb_sheet;
     }
 #endif
+
+    // Capacity-independent mask marking demonstrably occluded underground blobs and demonstrably
+    // occluded giant volumetric backing clouds for direct pruning (sparing all visible, positive-
+    // support, active-error, freshly-split, planar, or sub-pixel distant geometry).
+    void launch_compute_mrnf_unsupported_cloud_mask(
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const float* blend_peak,
+        const float* renders,
+        const float* projected_count,
+        const float* window_error,
+        const float* signed_evidence,
+        const bool* planar_surfel_mask,
+        size_t planar_surfel_mask_size,
+        const SupportEnvelopeParams* support_envelope,
+        const OccludedCloudFilterParams* cloud_filter,
+        float covered_log_size_floor,
+        bool final_audit,
+        size_t N,
+        bool* out_mask,
+        void* stream = nullptr);
 
     void launch_mrnf_decay(
         float* raw_opacities,
@@ -237,7 +359,17 @@ namespace lfs::training::mrnf_strategy {
         const float* rotations = nullptr,
         const SupportEnvelopeParams* support_envelope = nullptr,
         float covered_log_size_floor = std::numeric_limits<float>::infinity(),
-        const OccludedCloudFilterParams* cloud_filter = nullptr);
+        const OccludedCloudFilterParams* cloud_filter = nullptr,
+        bool extent_clearance = true,
+        const float* persistent_screen_share = nullptr);
+
+    // In-place exponentially decayed max of per-splat angular screen share across refine windows.
+    void launch_update_persistent_screen_share(
+        float* persistent,
+        const float* window_max,
+        float decay,
+        size_t N,
+        void* stream = nullptr);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -485,6 +617,7 @@ namespace lfs::training::mrnf_strategy {
         bool kept_only = true;                  // if false, also classify faint/non-kept buried giants
         uint32_t* diag_counts = nullptr;        // optional [5] counters: local, ray, no_anchor, high_reach, win_err
         uint8_t* category_out = nullptr;        // optional [N] tag: 0=ordinary, 1=local_buried, 2=ray_buried
+        OccludedCloudFilterParams cloud_filter{};
     };
 
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
@@ -505,7 +638,9 @@ namespace lfs::training::mrnf_strategy {
         const float* means = nullptr,
         const CameraClearanceParams* camera_clearance = nullptr,
         const float* signed_evidence = nullptr,
-        const float* rotations = nullptr);
+        const float* rotations = nullptr,
+        const SupportEnvelopeParams* support_envelope = nullptr,
+        const OccludedCloudFilterParams* cloud_filter = nullptr);
 
     // Retire rank key, ascending: peak - 1 for a dead row (peak < dead_peak), so dead rows come first, by peak;
     // the reach of every other row, as in launch_mrnf_covered_factor.

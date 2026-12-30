@@ -318,23 +318,37 @@ namespace lfs::training::kernels {
             const bool allow_negative_recovery,
             const SkyResidualGrid residual,
             float* __restrict__ grad_residual,
-            float* __restrict__ residual_hits) {
+            float* __restrict__ residual_hits,
+            const PhotoCHW direct_target,
+            const float* __restrict__ direct_exposure_ev,
+            const float* __restrict__ direct_valid_mask) {
             constexpr int K = sky::num_coeffs(Degree);
             constexpr int V = 3 * K;
             __shared__ float shared_coeffs[V];
             __shared__ float shared_w2c[12];
             __shared__ float partial[kWarps][V];
             __shared__ fast::rolling::Motion shared_motion;
+            __shared__ float shared_direct_gain;
             for (int i = threadIdx.x; i < V; i += blockDim.x)
                 shared_coeffs[i] = coeffs[i];
             for (int i = threadIdx.x; i < 12; i += blockDim.x)
                 shared_w2c[i] = camera.world_to_camera[i];
+            if (threadIdx.x == 0) {
+                float gain = 1.0f;
+                if (direct_exposure_ev != nullptr) {
+                    const float ev = direct_exposure_ev[0];
+                    if (isfinite(ev))
+                        gain = exp2f(fminf(fmaxf(ev, -3.0f), 3.0f));
+                }
+                shared_direct_gain = gain;
+            }
             if constexpr (Rolling) {
                 if (threadIdx.x == 0)
                     shared_motion = fast::rolling::load_motion(sensor(camera));
             }
             __syncthreads();
             const fast::rolling::Motion* const cached_motion = Rolling ? &shared_motion : nullptr;
+            const float direct_gain = shared_direct_gain;
 
             float acc[V];
 #pragma unroll
@@ -353,14 +367,37 @@ namespace lfs::training::kernels {
                 if (!(open_share > 0.0f))
                     continue;
                 // Premultiplied foreground leaves (1 - alpha) of the sky derivative.
-                const float photo_w = fmaxf(1.0f - alpha[idx], 0.0f) * open_share;
-                if (!(photo_w > 0.0f))
+                const float raw_alpha_i = alpha[idx];
+                if (!isfinite(raw_alpha_i))
                     continue;
-                float photo_g[3];
+                const float alpha_i = fminf(fmaxf(raw_alpha_i, 0.0f), 1.0f);
+                const float photo_w = fmaxf(1.0f - alpha_i, 0.0f) * open_share;
+                const bool has_explicit_sky_mask = (mask.sky_fg_bwd_mask != nullptr);
+                const bool direct_valid_ok = (direct_valid_mask == nullptr) || (direct_valid_mask[idx] > 0.5f);
+                const bool direct_res_open =
+                    learn_res && static_cast<bool>(direct_target) && direct_valid_ok &&
+                    has_explicit_sky_mask && open_share >= 0.95f && alpha_i >= 0.65f;
+                if (!(photo_w > 0.0f) && !direct_res_open)
+                    continue;
+                float photo_g[3] = {0.0f, 0.0f, 0.0f};
+                bool photo_g_finite = true;
+                if (photo_w > 0.0f) {
 #pragma unroll
-                for (int c = 0; c < 3; ++c)
-                    photo_g[c] = photo_w * grad_image[static_cast<size_t>(c) * n + idx];
-                if (photo_g[0] == 0.0f && photo_g[1] == 0.0f && photo_g[2] == 0.0f)
+                    for (int c = 0; c < 3; ++c) {
+                        const float gi = grad_image[static_cast<size_t>(c) * n + idx];
+                        if (!isfinite(gi)) {
+                            photo_g_finite = false;
+                            break;
+                        }
+                        photo_g[c] = photo_w * gi;
+                    }
+                    if (!photo_g_finite) {
+                        photo_g[0] = photo_g[1] = photo_g[2] = 0.0f;
+                    }
+                }
+                const bool have_photo_g =
+                    photo_g_finite && (photo_g[0] != 0.0f || photo_g[1] != 0.0f || photo_g[2] != 0.0f);
+                if (!have_photo_g && !direct_res_open)
                     continue;
                 float dir[3];
                 float basis[K];
@@ -369,7 +406,10 @@ namespace lfs::training::kernels {
                 ResBilinearTap tap{};
                 if (has_res)
                     tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
-                float g[3];
+                float g[3] = {0.0f, 0.0f, 0.0f};
+                float g_direct[3] = {0.0f, 0.0f, 0.0f};
+                bool direct_sample_valid = direct_res_open && tap.gate > 0.0f && isfinite(direct_gain);
+                const float inv_3n = 1.0f / (3.0f * static_cast<float>(n));
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
                     float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
@@ -377,27 +417,54 @@ namespace lfs::training::kernels {
                         raw_c = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, c), raw_c);
                     if (has_res) {
                         float slope;
-                        core::sky_radiance(raw_c, &slope);
-                        g[c] = slope * photo_g[c];
-                    } else {
+                        const float rad = core::sky_radiance(raw_c, &slope);
+                        if (have_photo_g && isfinite(slope))
+                            g[c] = slope * photo_g[c];
+                        if (direct_sample_valid) {
+                            const float tgt = direct_target[static_cast<size_t>(c) * n + idx];
+                            const float raw_pred = rad * direct_gain;
+                            if (!isfinite(tgt) || !isfinite(raw_pred) || !isfinite(slope)) {
+                                direct_sample_valid = false;
+                            } else if (!(tgt >= 0.985f && raw_pred >= 0.985f)) {
+                                // Censored highlight match: never darken saturated sky when both
+                                // exposure-adjusted prediction and photograph are already clipped.
+                                const float pred = fminf(1.0f, raw_pred);
+                                const float diff = fminf(fmaxf(pred - tgt, -0.5f), 0.5f);
+                                g_direct[c] = slope * direct_gain * diff * inv_3n;
+                            }
+                        }
+                    } else if (have_photo_g) {
                         g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g[c] < 0.0f)) ? photo_g[c] : 0.0f;
                     }
                 }
-#pragma unroll
-                for (int k = 0; k < K; ++k) {
-#pragma unroll
-                    for (int c = 0; c < 3; ++c)
-                        acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
+                if (!direct_sample_valid) {
+                    g_direct[0] = g_direct[1] = g_direct[2] = 0.0f;
                 }
-                const bool has_explicit_sky_mask = (mask.sky_fg_bwd_mask != nullptr);
-                const float min_photo_w =
-                    (residual.el_min <= -kHalfPiF && !has_explicit_sky_mask) ? 0.97f : 0.35f;
-                if (learn_res && tap.gate > 0.0f && photo_w > min_photo_w &&
-                    (!has_explicit_sky_mask || open_share >= 0.95f)) {
-                    const float h00 = photo_w * tap.gate * tap.w00;
-                    const float h10 = photo_w * tap.gate * tap.w10;
-                    const float h01 = photo_w * tap.gate * tap.w01;
-                    const float h11 = photo_w * tap.gate * tap.w11;
+                if (have_photo_g) {
+#pragma unroll
+                    for (int k = 0; k < K; ++k) {
+#pragma unroll
+                        for (int c = 0; c < 3; ++c)
+                            acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
+                    }
+                }
+                // Allow the sky residual map to learn on explicitly masked open-sky rays even
+                // through translucent or opaque sky cards: when foreground alpha > 0.35 blocks
+                // compositing gradients on certified radiometrically-safe open sky, direct_res_open
+                // feeds the target photo color straight into the residual map to break the
+                // opaque-card self-reinforcement loop.
+                const bool photo_res_ok = have_photo_g || (photo_w > 0.0f && photo_g_finite);
+                const bool open_sky_res_eligible =
+                    (residual.el_min <= -kHalfPiF)
+                        ? (has_explicit_sky_mask ? (open_share >= 0.95f && ((photo_res_ok && photo_w > 0.35f) || direct_sample_valid))
+                                                 : (photo_res_ok && photo_w > 0.97f))
+                        : ((photo_res_ok && photo_w > 0.35f) || direct_sample_valid);
+                if (learn_res && tap.gate > 0.0f && open_sky_res_eligible) {
+                    const float eff_hit_w = direct_sample_valid ? fmaxf(photo_w, 0.5f * open_share) : photo_w;
+                    const float h00 = eff_hit_w * tap.gate * tap.w00;
+                    const float h10 = eff_hit_w * tap.gate * tap.w10;
+                    const float h01 = eff_hit_w * tap.gate * tap.w01;
+                    const float h11 = eff_hit_w * tap.gate * tap.w11;
                     if (h00 > 0.0f)
                         atomicAdd(&residual_hits[tap.i00], h00);
                     if (h10 > 0.0f)
@@ -408,7 +475,7 @@ namespace lfs::training::kernels {
                         atomicAdd(&residual_hits[tap.i11], h11);
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {
-                        const float gc = g[c] * tap.gate;
+                        const float gc = (g[c] + g_direct[c]) * tap.gate;
                         if (gc != 0.0f) {
                             if (tap.w00 > 0.0f)
                                 atomicAdd(&grad_residual[tap.i00 * 3 + c], gc * tap.w00);
@@ -498,6 +565,9 @@ namespace lfs::training::kernels {
                     g = fmaf(adam.lambda_lower_soft * kInvLowerCapCount, lower_sum, g);
             }
 
+            grad[i] = 0.0f;
+            if (!isfinite(g))
+                return;
             float* const exp_avg = state + n;
             float* const exp_avg_sq = state + 2 * n;
             const float m = adam.beta1 * exp_avg[i] + (1.0f - adam.beta1) * g;
@@ -505,9 +575,10 @@ namespace lfs::training::kernels {
             exp_avg[i] = m;
             exp_avg_sq[i] = v;
             const float lr = k == 0 ? adam.lr_dc : adam.lr_rest;
-            state[i] = c_val - lr * (m * adam.bias_correction1_rcp) /
-                                   (sqrtf(v) * adam.bias_correction2_sqrt_rcp + adam.eps);
-            grad[i] = 0.0f;
+            const float updated = c_val - lr * (m * adam.bias_correction1_rcp) /
+                                              (sqrtf(v) * adam.bias_correction2_sqrt_rcp + adam.eps);
+            if (isfinite(updated))
+                state[i] = updated;
         }
 
         void check_inputs(const float* coeffs, const int degree, const BackgroundShCamera& camera) {
@@ -529,7 +600,7 @@ namespace lfs::training::kernels {
 
         using ForwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, SkyResidualGrid, float*);
         using BackwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, const float*,
-                                        float*, bool, SkyResidualGrid, float*, float*);
+                                        float*, bool, SkyResidualGrid, float*, float*, PhotoCHW, const float*, const float*);
 
         template <bool Rolling>
         constexpr ForwardKernel kForwardKernels[] = {
@@ -1969,12 +2040,18 @@ namespace lfs::training::kernels {
             // agreement (sky_color_ok) and parallax prior support on both endpoints; beneath an overhead
             // overhang (e.g. lattice beams, tree branches) continuous step-1 open sky may continue within
             // 14% calibrated sky chroma (no clipped-white bypass), while disconnected pockets under roofs
-            // still require strict 7% secondary_ok. Crossing a 1-support-cell bar requires kCellOpenAperture.
+            // still require strict 7% secondary_ok. Unobstructed low-elevation patches (above 2.3 deg with
+            // zero finite/overhead/SfM support) that match the calibrated sky dome within 12% may join a
+            // contiguous step-1 flood from verified higher-elevation anchors even when the coarse parallax
+            // prior had no samples in that elevation bin (never seeding new anchors on their own).
             uint16_t links = 0u;
             const bool overhead_blocks_flood =
                 ((fl & (kCellOverhead | kCellSupport)) != 0u) && !is_open_ap && !(has_primary_gain && ok14_strict);
+            const bool low_el_flood_i =
+                ((fl & (kCellOverhead | kCellFiniteF | kCellSupport)) == 0u) &&
+                has_primary_gain && dome_ok(i, false, 0.12f * 0.12f, true);
             const int max_step = min(15, max(1, sup_scale + 1));
-            if (!overhead_blocks_flood && (prior_ok_i || is_open_ap) && sky_ok_i) {
+            if (!overhead_blocks_flood && (prior_ok_i || is_open_ap || low_el_flood_i) && sky_ok_i) {
                 constexpr int kDx[4] = {-1, 1, 0, 0};
                 constexpr int kDy[4] = {0, 0, -1, 1};
                 for (int dir = 0; dir < 4; ++dir) {
@@ -2009,12 +2086,15 @@ namespace lfs::training::kernels {
                         if (b.w > 0.0f) {
                             const uint8_t nb_fl = flags_at(nx, ny);
                             const bool nb_open_ap = (nb_fl & kCellOpenAperture) != 0u;
-                            if (step > 1 && !(is_open_ap || nb_open_ap))
+                            if (step > 1 && (!(is_open_ap || nb_open_ap) || (!prior_ok_i && !is_open_ap)))
                                 break;
                             const bool nb_prior_ok = !has_prior || ((nb_packed & (1u << 29)) != 0u);
                             const bool nb_sky_ok = !has_sh || ((nb_packed & (1u << 31)) != 0u);
                             const bool nb_f_blocks = (nb_fl & kCellFiniteF) != 0u;
-                            if (!nb_f_blocks && (nb_prior_ok || nb_open_ap) && nb_sky_ok) {
+                            const bool nb_low_el_flood =
+                                (step == 1) && ((nb_fl & (kCellOverhead | kCellFiniteF | kCellSupport)) == 0u) &&
+                                has_primary_gain && dome_ok(nb, false, 0.12f * 0.12f, true);
+                            if (!nb_f_blocks && (nb_prior_ok || nb_open_ap || nb_low_el_flood) && nb_sky_ok) {
                                 const float dr = a.x - b.x, dg = a.y - b.y, db = a.z - b.z;
                                 const float max_en = fmaxf(fmaxf(a.w, b.w), 1e-6f);
                                 if (dr * dr + dg * dg + db * db <= 0.06f * 0.06f * max_en)
@@ -2866,11 +2946,14 @@ namespace lfs::training::kernels {
                                            ? e_sky_ppisp - e_corr <= kSkyBeatMargin
                                            : (e_sky - e_raw <= kSkyBeatMargin ||
                                               (ppisp_active && e_sky_ppisp - e_corr <= kSkyBeatMargin));
-                if (is_open_sky && sky_match) {
-                    return 1;
-                }
                 const float max_i = fmaxf(ir, fmaxf(ig, ib));
                 const float min_i = fminf(ir, fminf(ig, ib));
+                const bool clipped_geom_open_sky =
+                    is_geom_open_sky && !direct_clear_sky && max_i >= 0.96f && min_i >= 0.85f;
+                if ((is_open_sky && sky_match) ||
+                    (clipped_geom_open_sky && sky_match && e_sky_ppisp <= 0.0225f)) {
+                    return 1;
+                }
                 if (is_geom_open_sky) {
                     // Block FG self-validation on both direct and radiometrically-clipped open sky.
                     block_open_sky_fg =
@@ -2897,7 +2980,7 @@ namespace lfs::training::kernels {
                     return 2;
                 }
             }
-            return 0;
+            return (!strict_fg_only && is_geom_open_sky) ? -2 : 0;
         }
 
         template <int Degree, bool Rolling>
@@ -2960,12 +3043,11 @@ namespace lfs::training::kernels {
                 rendered_alpha, rendered_depth, up_axis, corrected_sky, /*strict_fg_only=*/false,
                 &center_px, &center_depth);
 
-            // Giant clouds behind facades often have strictly occluded centers (vote == -1) while
-            // their rendered EWA wings poke into open sky. Never trigger wing voting on masked,
-            // out-of-frame, invalid-ray, or HOLD abstentions (vote == 0), and verify each sky wing
-            // pixel lies inside the Gaussian's actual projected EWA support (m2 <= 3.0, alpha >= 0.08)
-            // without extreme perspective foreshortening.
-            if (vote == -1 && log_scales != nullptr && rotations != nullptr && center_depth > 0.5f) {
+            // Giant clouds behind facades or along the skyline often have strictly occluded
+            // centers (vote == -1) or unoccluded open-sky abstaining centers (vote == -2) while
+            // their rendered EWA wings poke into verified open sky. HOLD, ambiguous, masked, and
+            // invalid centers always return 0 and never trigger wings.
+            if ((vote == -1 || vote == -2) && log_scales != nullptr && rotations != nullptr && center_depth > 0.5f) {
                 const float ls0 = log_scales[i * 3u + 0u];
                 const float ls1 = log_scales[i * 3u + 1u];
                 const float ls2 = log_scales[i * 3u + 2u];
@@ -3271,7 +3353,10 @@ namespace lfs::training::kernels {
         cudaStream_t stream,
         const SkyResidualGrid* residual,
         float* grad_residual,
-        float* residual_hits) {
+        float* residual_hits,
+        const PhotoCHW direct_target,
+        const float* direct_exposure_ev,
+        const float* direct_valid_mask) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(grad_image != nullptr && alpha != nullptr, "sky backward needs the image gradient and alpha");
         LFS_ASSERT_MSG(grad_coeffs != nullptr, "sky coefficient gradient must not be null");
@@ -3281,7 +3366,7 @@ namespace lfs::training::kernels {
         const auto kernel = select_shutter(camera, kBackwardKernels<false>[degree], kBackwardKernels<true>[degree]);
         kernel<<<blocks, kThreads, 0, stream>>>(
             coeffs, camera, mask, grad_image, alpha, grad_coeffs, allow_negative_recovery, res, grad_residual,
-            residual_hits);
+            residual_hits, direct_target, direct_exposure_ev, direct_valid_mask);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward");
     }
 
@@ -3466,12 +3551,14 @@ namespace lfs::training::kernels {
         }
 
         __global__ void sphere_to_residual(SkyResidualGrid grid, const float* coeffs, int degree,
-                                           const float4* field, float* result) {
+                                           const float* confidence, const float4* field, float* result) {
+            (void)confidence;
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= grid.width * grid.height)
                 return;
-            const auto base = sky_base(grid, coeffs, degree, i % grid.width, i / grid.width);
-            result[3 * i] = field[i].x - base.x;
+            const int y = i / grid.width;
+            const auto base = sky_base(grid, coeffs, degree, i % grid.width, y);
+            result[3 * i + 0] = field[i].x - base.x;
             result[3 * i + 1] = field[i].y - base.y;
             result[3 * i + 2] = field[i].z - base.z;
         }
@@ -3594,7 +3681,7 @@ namespace lfs::training::kernels {
             collapse_poles<<<2, 256, 0, stream>>>(a, w, h);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.poles");
         }
-        sphere_to_residual<<<(count + 255) / 256, 256, 0, stream>>>(grid, coefficients, degree, a, output);
+        sphere_to_residual<<<(count + 255) / 256, 256, 0, stream>>>(grid, coefficients, degree, confidence, a, output);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere");
     }
 

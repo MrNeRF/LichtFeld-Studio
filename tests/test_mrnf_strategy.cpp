@@ -5926,3 +5926,539 @@ TEST(MRNFStrategyTest, SplitParentsResetsPeakAndRenderHistoryOnBothChildren) {
         EXPECT_NEAR(renders[untouched], 250.0f, 1e-4f) << "row " << untouched;
     }
 }
+
+TEST(MRNFStrategyTest, CoverageConserving3DSplitPreservesCenterOpacity) {
+    const std::vector<float> alphas{0.3f, 0.5f, 0.75f, 0.90f, 0.99f};
+    const size_t n = alphas.size();
+    std::vector<float> raw(n), log_scales(3 * n), rotations(4 * n, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        raw[i] = std::log(alphas[i] / (1.0f - alphas[i]));
+        log_scales[3 * i + 0] = -1.0f;
+        log_scales[3 * i + 1] = -2.0f;
+        log_scales[3 * i + 2] = -3.0f;
+        rotations[4 * i + 0] = 1.0f;
+    }
+    std::vector<int> idx_host(n);
+    std::iota(idx_host.begin(), idx_host.end(), 0);
+    const auto split_indices = Tensor::from_vector(idx_host, {n}, Device::CUDA).to(DataType::Int64);
+
+    auto positions = Tensor::zeros({n, 3}, Device::CUDA);
+    auto quaternions = Tensor::from_vector(rotations, {n, 4}, Device::CUDA);
+    auto scales = Tensor::from_vector(log_scales, {n, 3}, Device::CUDA);
+    auto sh0 = Tensor::zeros({n, 3}, Device::CUDA);
+    auto opacities = Tensor::from_vector(raw, {n}, Device::CUDA);
+    auto child_positions = Tensor::empty({n, 3}, Device::CUDA);
+    auto child_rotations = Tensor::empty({n, 4}, Device::CUDA);
+    auto child_scales = Tensor::empty({n, 3}, Device::CUDA);
+    auto child_sh0 = Tensor::empty({n, 3}, Device::CUDA);
+    auto child_opacities = Tensor::empty({n}, Device::CUDA);
+
+    kernels::launch_long_axis_split_gaussians_inplace(
+        positions.ptr<float>(), quaternions.ptr<float>(), scales.ptr<float>(), sh0.ptr<float>(), nullptr,
+        opacities.ptr<float>(), child_positions.ptr<float>(), child_rotations.ptr<float>(),
+        child_scales.ptr<float>(), child_sh0.ptr<float>(), nullptr, child_opacities.ptr<float>(),
+        split_indices.ptr<int64_t>(), static_cast<int>(n), 0, nullptr,
+        /*conserve_axis_scale=*/0.0f, /*preserve_opacity=*/false, nullptr, 0, nullptr, nullptr,
+        /*coverage_conserving_3d=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto out_op = opacities.cpu().to_vector();
+    const auto out_s = scales.cpu().to_vector();
+    const auto sigmoid = [](const double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    constexpr double kG = 0.75483960;
+    for (size_t i = 0; i < n; ++i) {
+        const double o_child = sigmoid(out_op[i]);
+        const double composite_center = 1.0 - (1.0 - o_child * kG) * (1.0 - o_child * kG);
+        if (alphas[i] <= 0.85f) {
+            EXPECT_NEAR(composite_center, alphas[i], 1e-3) << "alpha=" << alphas[i];
+        } else {
+            EXPECT_GE(composite_center, 0.88) << "alpha=" << alphas[i];
+            EXPECT_LE(o_child, 0.9001) << "alpha=" << alphas[i];
+        }
+        EXPECT_NEAR(out_s[3 * i + 0], log_scales[3 * i + 0] + std::log(kernels::SURFEL_SPLIT_LONG_SCALE), 1e-5f);
+        EXPECT_NEAR(out_s[3 * i + 1], log_scales[3 * i + 1] + std::log(kernels::SURFEL_SPLIT_MID_SCALE), 1e-5f);
+        EXPECT_NEAR(out_s[3 * i + 2], log_scales[3 * i + 2] + std::log(kernels::SURFEL_SPLIT_MID_SCALE), 1e-5f);
+    }
+}
+
+TEST(MRNFStrategyTest, CompletelyOccludedGiantCloudCaughtAndVisibleDistantSpared) {
+    // 5 rows:
+    // 0: completely occluded giant backing cloud (projected_count=28, window_vis=0, peak=0, win_err=0)
+    // 1: partially occluded giant backing cloud (window_vis=1, renders=40, proj=40, peak=0.02, op=0.9, win_err=0)
+    // 2: visible large distant building (window_vis=1, renders=40, proj=40, peak=0.75, op=0.9, win_err=0)
+    // 3: sub-pixel far landmark (tiny sigma_min_px < 0.75, peak=0.02, op=0.9, win_err=0)
+    // 4: active-error occluded giant (win_err=0.5 > 0) -> must be spared!
+    constexpr size_t n = 5;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto means = Tensor::from_vector(
+        {20.0f, 0.0f, 0.0f,
+         20.0f, 0.0f, 0.0f,
+         20.0f, 0.0f, 0.0f,
+         2000.0f, 0.0f, 0.0f,
+         20.0f, 0.0f, 0.0f},
+        {n, 3}, Device::CUDA);
+    const auto log_scales = Tensor::from_vector(
+        {std::log(3.0f), std::log(3.0f), std::log(3.0f),
+         std::log(3.0f), std::log(3.0f), std::log(3.0f),
+         std::log(3.0f), std::log(3.0f), std::log(3.0f),
+         std::log(1.0f), std::log(1.0f), std::log(1.0f),
+         std::log(3.0f), std::log(3.0f), std::log(3.0f)},
+        {n, 3}, Device::CUDA);
+    const auto raw_op = Tensor::full({n}, raw_of(0.9f), Device::CUDA);
+    const auto peak = Tensor::from_vector({0.0f, 0.02f, 0.75f, 0.02f, 0.0f}, {n}, Device::CUDA);
+    const auto renders = Tensor::from_vector({0.0f, 40.0f, 40.0f, 40.0f, 0.0f}, {n}, Device::CUDA);
+    const auto win_vis = Tensor::from_vector({0.0f, 1.0f, 1.0f, 1.0f, 0.0f}, {n}, Device::CUDA);
+    const auto proj = Tensor::from_vector({28.0f, 40.0f, 40.0f, 40.0f, 28.0f}, {n}, Device::CUDA);
+    const auto win_err = Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f, 0.5f}, {n}, Device::CUDA);
+
+    mrnf_strategy::OccludedCloudFilterParams cloud{};
+    cloud.blend_peak = peak.ptr<float>();
+    cloud.renders = renders.ptr<float>();
+    cloud.window_vis = win_vis.ptr<float>();
+    cloud.window_vis_size = n;
+    cloud.projected_count = proj.ptr<float>();
+    cloud.projected_count_size = n;
+    cloud.cam_max_radius = 10.0f;
+    cloud.min_focal_px = 700.0f;
+    cloud.min_sigma_px = 0.75f;
+
+    auto out_mask = Tensor::zeros_bool({n}, Device::CUDA);
+    mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+        means.ptr<float>(), log_scales.ptr<float>(), raw_op.ptr<float>(),
+        peak.ptr<float>(), renders.ptr<float>(), proj.ptr<float>(), win_err.ptr<float>(),
+        nullptr, nullptr, 0, nullptr, &cloud, std::log(0.6f), /*final_audit=*/false, n, out_mask.ptr<bool>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto mask = out_mask.cpu().to_vector_bool();
+    EXPECT_TRUE(mask[0]) << "Completely occluded giant backing cloud must be pruned";
+    EXPECT_TRUE(mask[1]) << "Partially occluded giant backing cloud must be pruned";
+    EXPECT_FALSE(mask[2]) << "Visible distant building must be spared";
+    EXPECT_FALSE(mask[3]) << "Sub-pixel distant landmark must be spared";
+    EXPECT_FALSE(mask[4]) << "Active-error row must be spared";
+}
+
+TEST(MRNFStrategyTest, SupportEnvelopeProtrusionAndOutOfBoxPlunge) {
+    mrnf_strategy::SupportEnvelopeParams env{};
+    std::vector<float> grid(16, -0.5f); // 4x4 grid covering [0,4]x[0,4] with h_cut = -0.5
+    env.grid = grid.data();
+    env.nx = 4;
+    env.ny = 4;
+    env.n_y = 1.0f;
+    env.e1_x = 1.0f;
+    env.e2_z = 1.0f;
+    env.u0 = 0.0f;
+    env.v0 = 0.0f;
+    env.inv_cell = 1.0f;
+    env.floor_h = 0.0f;
+    env.floor_margin = 0.5f;
+
+    // Flat road splat at y=0.0, sigma_y=0.05: does NOT protrude > 0.5m below h_cut=-0.5
+    const float flat_ls[3] = {std::log(0.3f), std::log(0.05f), std::log(0.3f)};
+    const float id_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_FALSE(mrnf_strategy::protrudes_below_support_envelope(env, 2.0f, 0.0f, 2.0f, flat_ls, id_q));
+
+    // Giant surface splat at y=0.2, sigma_y=3.0: 0.2 - 2*3.0 = -5.8 < -1.0 -> protrudes!
+    const float giant_ls[3] = {std::log(3.0f), std::log(3.0f), std::log(3.0f)};
+    EXPECT_TRUE(mrnf_strategy::protrudes_below_support_envelope(env, 2.0f, 0.2f, 2.0f, giant_ls, id_q));
+
+    // Deep underground blob 2m outside supported grid box at y=-5.0 -> caught!
+    EXPECT_TRUE(mrnf_strategy::is_buried_below_support_envelope(env, 6.0f, -5.0f, 2.0f));
+    // Gentle valley 20m outside supported grid box at y=-2.0 (drop=1.5 < 0.30*20=6.0) -> spared!
+    EXPECT_FALSE(mrnf_strategy::is_buried_below_support_envelope(env, 24.0f, -2.0f, 2.0f));
+}
+
+TEST(MRNFStrategyTest, CloudRetireRespectsActiveErrorAndTiltedVerticalContractionWorks) {
+    // 1) Retirement cloud_retire must veto rows with active window_error > 0, and
+    //    compute_mrnf_unsupported_cloud_mask must fail closed if projected_count or window_error is null.
+    constexpr size_t n = 2;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto means = Tensor::from_vector({20.0f, 0.0f, 0.0f, 20.0f, 0.0f, 0.0f}, {n, 3}, Device::CUDA);
+    const auto log_scales = Tensor::from_vector(
+        {std::log(3.0f), std::log(3.0f), std::log(3.0f),
+         std::log(3.0f), std::log(3.0f), std::log(3.0f)},
+        {n, 3}, Device::CUDA);
+    const auto raw_op = Tensor::full({n}, raw_of(0.9f), Device::CUDA);
+    const auto peak = Tensor::from_vector({0.0f, 0.0f}, {n}, Device::CUDA);
+    const auto renders = Tensor::from_vector({0.0f, 0.0f}, {n}, Device::CUDA);
+    const auto win_vis = Tensor::from_vector({0.0f, 0.0f}, {n}, Device::CUDA);
+    const auto proj = Tensor::from_vector({28.0f, 28.0f}, {n}, Device::CUDA);
+    const auto win_err = Tensor::from_vector({0.0f, 0.25f}, {n}, Device::CUDA);
+    const auto factor = Tensor::from_vector({0.0f, 0.0f}, {n}, Device::CUDA);
+
+    mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+    subsurf.means = means.ptr<float>();
+    subsurf.log_scales = log_scales.ptr<float>();
+    subsurf.window_error = win_err.ptr<float>();
+    subsurf.giant_log_size_floor = std::log(0.6f);
+    subsurf.cloud_filter.blend_peak = peak.ptr<float>();
+    subsurf.cloud_filter.renders = renders.ptr<float>();
+    subsurf.cloud_filter.window_vis = win_vis.ptr<float>();
+    subsurf.cloud_filter.window_vis_size = n;
+    subsurf.cloud_filter.projected_count = proj.ptr<float>();
+    subsurf.cloud_filter.projected_count_size = n;
+    subsurf.cloud_filter.cam_max_radius = 10.0f;
+    subsurf.cloud_filter.min_focal_px = 700.0f;
+    subsurf.cloud_filter.min_sigma_px = 0.75f;
+
+    auto eligible = Tensor::zeros_bool({n}, Device::CUDA);
+    auto key = Tensor::zeros({n}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+        peak.ptr<float>(), renders.ptr<float>(), raw_op.ptr<float>(),
+        nullptr, nullptr, nullptr, 0, factor.ptr<float>(),
+        /*grace=*/10.0f, /*keep_reach=*/0.2f, /*dead_peak=*/0.01f, n,
+        eligible.ptr<bool>(), key.ptr<float>(), nullptr, &subsurf);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto elig_host = eligible.cpu().to_vector_bool();
+    EXPECT_TRUE(elig_host[0]) << "Quiet occluded giant cloud must become retire-eligible";
+    EXPECT_FALSE(elig_host[1]) << "Active-error occluded giant must stay protected from cloud retirement";
+
+    auto fail_closed_mask = Tensor::ones_bool({n}, Device::CUDA);
+    mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+        means.ptr<float>(), log_scales.ptr<float>(), raw_op.ptr<float>(),
+        peak.ptr<float>(), renders.ptr<float>(), /*projected_count=*/nullptr, win_err.ptr<float>(),
+        nullptr, nullptr, 0, nullptr, &subsurf.cloud_filter, std::log(0.6f), false, n, fail_closed_mask.ptr<bool>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto fc_host = fail_closed_mask.cpu().to_vector_bool();
+    EXPECT_FALSE(fc_host[0]);
+    EXPECT_FALSE(fc_host[1]);
+
+    // 2) Tilted elongated Gaussian protruding below support envelope: local up projections
+    //    (0.30, 0, 0.954) with scales (3.0, 0.1, 0.1) has dominant vertical variance on axis 0.
+    //    launch_mrnf_decay must contract axis 0 while preserving opacity.
+    const auto env_grid = Tensor::full({16}, -0.5f, Device::CUDA);
+    mrnf_strategy::SupportEnvelopeParams env{};
+    env.grid = env_grid.ptr<float>();
+    env.nx = 4;
+    env.ny = 4;
+    env.n_z = 1.0f;
+    env.e1_x = 1.0f;
+    env.e2_y = 1.0f;
+    env.u0 = 0.0f;
+    env.v0 = 0.0f;
+    env.inv_cell = 1.0f;
+    env.floor_h = 0.0f;
+    env.floor_margin = 0.5f;
+
+    // Rotation around Y by -asin(0.30) puts R[:,0].z = +0.30, R[:,1].z = 0, R[:,2].z = +sqrt(1-0.09).
+    const float theta = -std::asin(0.30f);
+    const auto tilt_means = Tensor::from_vector({2.0f, 2.0f, 0.0f}, {1, 3}, Device::CUDA);
+    auto tilt_ls = Tensor::from_vector({std::log(3.0f), std::log(0.1f), std::log(0.1f)}, {1, 3}, Device::CUDA);
+    auto tilt_op = Tensor::full({1}, raw_of(0.95f), Device::CUDA);
+    const auto tilt_rot = Tensor::from_vector(
+        {std::cos(0.5f * theta), 0.0f, std::sin(0.5f * theta), 0.0f}, {1, 4}, Device::CUDA);
+    const auto zero_ren = Tensor::zeros({1}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_decay(
+        tilt_op.ptr<float>(), tilt_ls.ptr<float>(), nullptr, 0,
+        /*opacity_decay=*/0.01f, /*scale_decay=*/0.01f, /*train_t=*/0.5f, 1, nullptr,
+        /*rendered_count=*/zero_ren.ptr<float>(), /*reach=*/nullptr,
+        /*opaque_preserving=*/true, /*scale_decay_rendered_only=*/true,
+        /*max_elongation_ratio=*/0.0f, nullptr, 0, -1.0f,
+        tilt_means.ptr<float>(), nullptr, nullptr, tilt_rot.ptr<float>(), &env,
+        std::numeric_limits<float>::infinity(), nullptr, /*extent_clearance=*/false);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto out_ls = tilt_ls.cpu().to_vector();
+    const auto out_op = tilt_op.cpu().to_vector();
+    EXPECT_LT(std::exp(out_ls[0]), 2.6f) << "Tilted dominant vertical-variance axis must contract";
+    EXPECT_NEAR(std::exp(out_ls[1]), 0.1f, 1e-4f) << "Horizontal axis must remain intact";
+    EXPECT_NEAR(out_op[0], raw_of(0.95f), 1e-5f) << "Protrusion flattening must not decay opacity";
+}
+
+TEST(MRNFStrategyTest, SlabSplitConservesCenterOpacitySplitsRodMidAxisAndExteriorSheetFilterUsesRawOrbit) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto sig = [](const float x) { return 1.0f / (1.0f + std::exp(-x)); };
+
+    // 1) Slab split analytical center-opacity & mass conservation + rod mid-axis alternation + non-slab passthrough.
+    // Row 0: opaque flat cobblestone slab (p=0.99, s=[0.15, 0.12, 0.008]) -> slab split along axis 0
+    // Row 1: faint floater (p=0.20, s=[0.20, 0.15, 0.01]) -> slab split, child opacity must NOT inflate > 0.20
+    // Row 2: thin rod-like pole (p=0.90, s=[0.0085, 0.0783, 0.0127]) -> alternate_rod_mid_axis splits axis 2!
+    // Row 3: non-slab row (slab_mask=false, p=0.50, s=[0.20, 0.10, 0.05]) -> exact cap conserve split (0.60, 1.0, 0.60)
+    constexpr size_t n = 4;
+    auto pos = Tensor::zeros({n, 3}, Device::CUDA);
+    std::vector<float> rot_h(n * 4, 0.0f);
+    for (size_t i = 0; i < n; ++i)
+        rot_h[i * 4] = 1.0f;
+    auto rot = Tensor::from_vector(rot_h, {n, 4}, Device::CUDA);
+    auto scales = Tensor::from_vector(
+        {std::log(0.15f), std::log(0.12f), std::log(0.008f),
+         std::log(0.20f), std::log(0.15f), std::log(0.010f),
+         std::log(0.0085f), std::log(0.0783f), std::log(0.0127f),
+         std::log(0.20f), std::log(0.10f), std::log(0.05f)},
+        {n, 3}, Device::CUDA);
+    auto sh0 = Tensor::zeros({n, 3}, Device::CUDA);
+    auto raw_op = Tensor::from_vector(
+        {raw_of(0.99f), raw_of(0.20f), raw_of(0.90f), raw_of(0.50f)}, {n}, Device::CUDA);
+    auto slab_mask = Tensor::from_vector(std::vector<int>{1, 1, 1, 0}, {n}, Device::CUDA).to(DataType::Bool);
+    auto idx = Tensor::from_vector(std::vector<int>{0, 1, 2, 3}, {n}, Device::CUDA).to(DataType::Int64);
+
+    auto c_pos = Tensor::empty({n, 3}, Device::CUDA);
+    auto c_rot = Tensor::empty({n, 4}, Device::CUDA);
+    auto c_scales = Tensor::empty({n, 3}, Device::CUDA);
+    auto c_sh0 = Tensor::empty({n, 3}, Device::CUDA);
+    auto c_op = Tensor::empty({n}, Device::CUDA);
+
+    kernels::launch_slab_split_gaussians_inplace(
+        pos.ptr<float>(), rot.ptr<float>(), scales.ptr<float>(), sh0.ptr<float>(), nullptr,
+        raw_op.ptr<float>(), c_pos.ptr<float>(), c_rot.ptr<float>(), c_scales.ptr<float>(),
+        c_sh0.ptr<float>(), nullptr, c_op.ptr<float>(), idx.ptr<int64_t>(), static_cast<int>(n), 0,
+        slab_mask.ptr<bool>(), n, /*alternate_rod_mid_axis=*/true, nullptr, /*conserve_axis_scale=*/0.60f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto p0_h = pos.cpu().to_vector();
+    const auto p1_h = c_pos.cpu().to_vector();
+    const auto s0_h = scales.cpu().to_vector();
+    const auto op0_h = raw_op.cpu().to_vector();
+
+    // Row 0: center composite alpha = 1 - (1 - q * exp(-0.5 * (dx / s_child)^2))^2 ~= 0.99
+    //        AND integrated alpha mass ratio a * b * (2q - 0.5*t^2) / p ~= 1.00
+    {
+        const float p = 0.99f;
+        const float t = 1.0f - std::sqrt(1.0f - p);
+        const float q = sig(op0_h[0]);
+        const float sx = std::exp(s0_h[0]);
+        const float sy = std::exp(s0_h[1]);
+        const float dx = std::abs(p0_h[0]);
+        const float g = std::exp(-0.5f * (dx / sx) * (dx / sx));
+        const float center_alpha = 1.0f - (1.0f - q * g) * (1.0f - q * g);
+        const float mass_ratio = (sx / 0.15f) * (sy / 0.12f) * (2.0f * q - 0.5f * t * t) / p;
+        EXPECT_NEAR(center_alpha, 0.99f, 5e-3f);
+        EXPECT_NEAR(mass_ratio, 1.0f, 2e-2f);
+        EXPECT_NEAR(sy, 0.12f * 0.90f, 1e-4f);
+        EXPECT_NEAR(std::exp(s0_h[2]), 0.008f, 1e-5f);
+        EXPECT_NEAR(p0_h[0], -p1_h[0], 1e-6f);
+    }
+    // Row 1: faint floater does NOT inflate opacity above 0.20
+    EXPECT_LE(sig(op0_h[1]), 0.201f);
+    // Row 2: rod-like pole splits along middle axis (axis 2: 12.7 mm), NOT longest axis (axis 1: 78.3 mm)
+    EXPECT_NEAR(std::exp(s0_h[2 * 3 + 1]), 0.0783f, 1e-5f);
+    EXPECT_LT(std::exp(s0_h[2 * 3 + 2]), 0.009f);
+    EXPECT_GT(std::abs(p0_h[2 * 3 + 2]), 0.003f);
+    EXPECT_NEAR(p0_h[2 * 3 + 1], 0.0f, 1e-6f);
+    // Row 3: non-slab passthrough uses exact conserve_axis_scale=0.60
+    EXPECT_NEAR(std::exp(s0_h[3 * 3 + 0]), 0.20f * 0.60f, 1e-5f);
+    EXPECT_NEAR(std::exp(s0_h[3 * 3 + 1]), 0.10f, 1e-5f);
+    EXPECT_NEAR(std::exp(s0_h[3 * 3 + 2]), 0.05f * 0.60f, 1e-5f);
+    EXPECT_NEAR(sig(op0_h[3]), 1.0f - std::sqrt(0.5f), 1e-5f);
+
+    // 2) Exterior flat sheet filter uses raw orbit_radius (no double-padding blind band),
+    //    spares interior walls, AND spares edge-on razor-thin visible exterior walls (mip-safe).
+    const auto means = Tensor::from_vector(
+        {60.0f, 0.0f, 0.0f,   // row 0: occluded exterior sheet past 1.10*50=55m -> caught!
+         40.0f, 0.0f, 0.0f,   // row 1: interior wall inside orbit_radius -> spared!
+         100.0f, 0.0f, 0.0f}, // row 2: razor-thin exterior wall (s_min=0.001) viewed edge-on -> spared!
+        {3, 3}, Device::CUDA);
+    const auto ls = Tensor::from_vector(
+        {std::log(3.0f), std::log(2.5f), std::log(0.05f),
+         std::log(3.0f), std::log(2.5f), std::log(0.05f),
+         std::log(3.0f), std::log(2.0f), std::log(0.001f)},
+        {3, 3}, Device::CUDA);
+    const auto op_s = Tensor::full({3}, raw_of(0.95f), Device::CUDA);
+    const auto peak = Tensor::from_vector({0.01f, 0.01f, 0.021f}, {3}, Device::CUDA);
+    const auto rend = Tensor::from_vector({10.0f, 10.0f, 40.0f}, {3}, Device::CUDA); // row 0: <30 renders, proj=30 >= 24!
+    const auto vis = Tensor::from_vector({1.0f, 1.0f, 1.0f}, {3}, Device::CUDA);
+    const auto proj = Tensor::from_vector({30.0f, 30.0f, 30.0f}, {3}, Device::CUDA);
+    const auto werr = Tensor::from_vector({0.0f, 0.0f, 0.0f}, {3}, Device::CUDA);
+
+    mrnf_strategy::OccludedCloudFilterParams cf{};
+    cf.blend_peak = peak.ptr<float>();
+    cf.renders = rend.ptr<float>();
+    cf.window_vis = vis.ptr<float>();
+    cf.window_vis_size = 3;
+    cf.projected_count = proj.ptr<float>();
+    cf.projected_count_size = 3;
+    cf.orbit_radius = 50.0f;
+    cf.cam_max_radius = 57.0f; // 1.10 * 50 + 2
+    cf.min_focal_px = 700.0f;
+    cf.min_sigma_px = 0.75f;
+
+    auto out = Tensor::zeros_bool({3}, Device::CUDA);
+    mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+        means.ptr<float>(), ls.ptr<float>(), op_s.ptr<float>(),
+        peak.ptr<float>(), rend.ptr<float>(), proj.ptr<float>(), werr.ptr<float>(),
+        nullptr, nullptr, 0, nullptr, &cf, std::log(0.6f), /*final_audit=*/false, 3, out.ptr<bool>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto out_h = out.cpu().to_vector_bool();
+    EXPECT_TRUE(out_h[0]) << "Exterior flat sheet past 1.10*orbit_radius must be caught without double-padding";
+    EXPECT_FALSE(out_h[1]) << "Interior flat wall inside orbit_radius must remain protected";
+    EXPECT_FALSE(out_h[2]) << "Edge-on razor-thin visible exterior wall must be spared by minor-axis mip reach guard";
+
+    // 3) Persistent screen share exponential decay + max + NaN hygiene.
+    auto pss = Tensor::from_vector({0.10f, std::numeric_limits<float>::quiet_NaN(), 0.02f}, {3}, Device::CUDA);
+    const auto wmax = Tensor::from_vector({0.01f, 0.04f, 0.08f}, {3}, Device::CUDA);
+    mrnf_strategy::launch_update_persistent_screen_share(pss.ptr<float>(), wmax.ptr<float>(), 0.88f, 3);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto pss_h = pss.cpu().to_vector();
+    EXPECT_NEAR(pss_h[0], 0.088f, 1e-6f);
+    EXPECT_NEAR(pss_h[1], 0.040f, 1e-6f);
+    EXPECT_NEAR(pss_h[2], 0.080f, 1e-6f);
+}
+
+TEST(MRNFStrategyTest, FootprintOcclusionNonMipSheetMultiObserverBurialAndRibbonSplit) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+
+    // 1) Multi-observer underground burial:
+    //    Supported ground patch covers u in [0, 20], v in [0, 10] with h_cut = -0.5.
+    //    floor_h = 0.0, floor_margin = 1.0 -> floor_cut = -1.0.
+    //    Six spatially distinct observers sit at u in [1, 3, 5, 7, 9, 11], v = 5, h = +1.5.
+    //    - Row 0: (u=24, v=5, h=-2.2) — outside box (d_out=4, max(2*cell, 0.40*d_out)=2.0 > drop=1.2),
+    //             so is_steeply_below_global_floor() is FALSE; rays from all 6 observers cross h=-0.5
+    //             at u in [13.4..18.0], strictly inside supported [0, 20] -> MUST BE CAUGHT!
+    //    - Row 1: (u=-12, v=5, h=-2.2) — unobstructed valley on the opposite side where all 6 rays
+    //             cross h=-0.5 at u in [-6.0..-1.4], strictly outside [0, 20] -> MUST BE SPARED!
+    {
+        constexpr int nx = 20, ny = 10;
+        std::vector<float> grid_h(nx * ny, -0.5f);
+        auto grid_dev = Tensor::from_vector(grid_h, {static_cast<size_t>(nx * ny)}, Device::CUDA);
+        std::vector<float> obs_h;
+        for (int k = 0; k < 6; ++k) {
+            obs_h.push_back(1.0f + 2.0f * static_cast<float>(k)); // u in [1, 3, 5, 7, 9, 11]
+            obs_h.push_back(5.0f);                                // v = 5.0
+            obs_h.push_back(1.5f);                                // h = 1.5
+        }
+        auto obs_dev = Tensor::from_vector(obs_h, {obs_h.size()}, Device::CUDA);
+
+        mrnf_strategy::SupportEnvelopeParams env{};
+        env.grid = grid_dev.ptr<float>();
+        env.nx = nx;
+        env.ny = ny;
+        env.e1_x = 1.0f;
+        env.e2_y = 1.0f;
+        env.n_z = 1.0f;
+        env.u0 = 0.0f;
+        env.v0 = 0.0f;
+        env.inv_cell = 1.0f;
+        env.floor_h = 0.0f;
+        env.floor_margin = 1.0f;
+        env.observer_uvh = obs_dev.ptr<float>();
+        env.num_observers = 6;
+
+        // Verify both rows escape is_steeply_below_global_floor on host
+        EXPECT_FALSE(mrnf_strategy::is_steeply_below_global_floor(env, 24.0f, 5.0f, -2.2f));
+        EXPECT_FALSE(mrnf_strategy::is_steeply_below_global_floor(env, -12.0f, 5.0f, -2.2f));
+
+        const auto means = Tensor::from_vector(
+            {24.0f, 5.0f, -2.2f,
+             -12.0f, 5.0f, -2.2f},
+            {2, 3}, Device::CUDA);
+        const auto ls = Tensor::full({2, 3}, std::log(1.0f), Device::CUDA);
+        const auto op = Tensor::full({2}, raw_of(0.95f), Device::CUDA);
+        const auto peak = Tensor::full({2}, 0.01f, Device::CUDA);
+        const auto rend = Tensor::full({2}, 10.0f, Device::CUDA);
+        const auto proj = Tensor::full({2}, 20.0f, Device::CUDA);
+        const auto werr = Tensor::zeros({2}, Device::CUDA);
+        auto out = Tensor::zeros_bool({2}, Device::CUDA);
+
+        mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+            means.ptr<float>(), ls.ptr<float>(), op.ptr<float>(),
+            peak.ptr<float>(), rend.ptr<float>(), proj.ptr<float>(), werr.ptr<float>(),
+            nullptr, nullptr, 0, &env, nullptr, std::log(0.6f), /*final_audit=*/true, 2, out.ptr<bool>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto out_h = out.cpu().to_vector_bool();
+        EXPECT_TRUE(out_h[0]) << "Shallow-slope multi-observer buried underground blob must be caught";
+        EXPECT_FALSE(out_h[1]) << "Unobstructed lower valley whose rays never cross below supported ground must be spared";
+    }
+
+    // 2) Non-mip sheet reach bound + footprint visibility (wing-peek giant + quiet wisp vs interior wall & visible building):
+    {
+        constexpr size_t n = 5;
+        const auto means = Tensor::from_vector(
+            {100.0f, 0.0f, 0.0f, // row 0: razor-thin exterior sheet (s_min=0.001) caught when mip_filter=false
+             70.0f, 0.0f, 0.0f,  // row 1: giant wing-peek exterior cloud (peak=0.30, fp_ratio=0.005, contrib=0.10)
+             40.0f, 0.0f, 0.0f,  // row 2: quiet perimeter wisp INSIDE orbit_radius (peak=0.05, fp_ratio=0.005, contrib=0.10)
+             40.0f, 0.0f, 0.0f,  // row 3: visible building INSIDE orbit_radius (fp_ratio=0.60)
+             40.0f, 0.0f, 0.0f}, // row 4: interior wall with visible peak=0.30 (must NEVER be deleted despite low fp_ratio)
+            {n, 3}, Device::CUDA);
+        const auto ls = Tensor::from_vector(
+            {std::log(3.0f), std::log(2.0f), std::log(0.001f),
+             std::log(3.0f), std::log(2.5f), std::log(1.5f),
+             std::log(1.0f), std::log(0.8f), std::log(0.05f),
+             std::log(1.0f), std::log(0.8f), std::log(0.05f),
+             std::log(1.0f), std::log(0.8f), std::log(0.05f)},
+            {n, 3}, Device::CUDA);
+        const auto op = Tensor::full({n}, raw_of(0.95f), Device::CUDA);
+        const auto peak = Tensor::from_vector({0.021f, 0.30f, 0.05f, 0.85f, 0.30f}, {n}, Device::CUDA);
+        const auto rend = Tensor::from_vector({40.0f, 40.0f, 40.0f, 40.0f, 40.0f}, {n}, Device::CUDA);
+        const auto proj = Tensor::from_vector({30.0f, 40.0f, 40.0f, 40.0f, 40.0f}, {n}, Device::CUDA);
+        const auto cv = Tensor::from_vector({2.0f, 4.0f, 4.0f, 35.0f, 4.0f}, {n}, Device::CUDA);
+        const auto vis = Tensor::from_vector({1.0f, 50.0f, 10.0f, 1200.0f, 10.0f}, {n}, Device::CUDA);
+        const auto exp_a = Tensor::from_vector({200.0f, 10000.0f, 2000.0f, 2000.0f, 2000.0f}, {n}, Device::CUDA);
+        const auto werr = Tensor::zeros({n}, Device::CUDA);
+
+        mrnf_strategy::OccludedCloudFilterParams cf{};
+        cf.blend_peak = peak.ptr<float>();
+        cf.renders = rend.ptr<float>();
+        cf.window_vis = vis.ptr<float>();
+        cf.window_vis_size = n;
+        cf.projected_count = proj.ptr<float>();
+        cf.projected_count_size = n;
+        cf.window_contrib_views = cv.ptr<float>();
+        cf.window_contrib_views_size = n;
+        cf.window_expected_alpha = exp_a.ptr<float>();
+        cf.window_expected_alpha_size = n;
+        cf.orbit_radius = 50.0f;
+        cf.cam_max_radius = 57.0f;
+        cf.min_focal_px = 700.0f;
+        cf.min_sigma_px = 0.75f;
+        cf.mip_filter = false;
+        cf.terminal_audit = false;
+
+        auto out = Tensor::zeros_bool({n}, Device::CUDA);
+        mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+            means.ptr<float>(), ls.ptr<float>(), op.ptr<float>(),
+            peak.ptr<float>(), rend.ptr<float>(), proj.ptr<float>(), werr.ptr<float>(),
+            nullptr, nullptr, 0, nullptr, &cf, std::log(0.6f), /*final_audit=*/true, n, out.ptr<bool>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto out_h = out.cpu().to_vector_bool();
+        EXPECT_TRUE(out_h[0]) << "Non-mip exterior sheet must be caught with exact 0.3 I dilation reach bound";
+        EXPECT_TRUE(out_h[1]) << "Wing-peek giant cloud (>99% footprint occluded) must be caught when recovery steps remain";
+        EXPECT_TRUE(out_h[2]) << "Quiet heavily footprint-occluded perimeter wisp inside 1.10*R must be caught";
+        EXPECT_FALSE(out_h[3]) << "Real visible building inside 1.10*R must remain protected";
+        EXPECT_FALSE(out_h[4]) << "Interior wall with active peak=0.30 must NEVER be deleted by footprint ratio alone";
+
+        // At terminal_audit=true (0 recovery steps remaining), peak=0.30 >= 0.20 wing-peek cloud
+        // must be spared so removing it cannot open a bright hole without recovery.
+        cf.terminal_audit = true;
+        auto out_term = Tensor::zeros_bool({n}, Device::CUDA);
+        mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+            means.ptr<float>(), ls.ptr<float>(), op.ptr<float>(),
+            peak.ptr<float>(), rend.ptr<float>(), proj.ptr<float>(), werr.ptr<float>(),
+            nullptr, nullptr, 0, nullptr, &cf, std::log(0.6f), /*final_audit=*/true, n, out_term.ptr<bool>());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto term_h = out_term.cpu().to_vector_bool();
+        EXPECT_TRUE(term_h[0]);
+        EXPECT_FALSE(term_h[1]) << "Terminal audit must spare peak>=0.20 rows to avoid opening unrecoverable holes";
+        EXPECT_TRUE(term_h[2]);
+        EXPECT_FALSE(term_h[3]);
+        EXPECT_FALSE(term_h[4]);
+    }
+
+    // 3) Elongated flat ribbon (pole edge: 3.4 x 1.55 x 0.29 cm) splits along middle axis on odd refines.
+    {
+        auto pos = Tensor::zeros({1, 3}, Device::CUDA);
+        auto rot = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector(
+            {std::log(0.034f), std::log(0.0155f), std::log(0.0029f)}, {1, 3}, Device::CUDA);
+        auto sh0 = Tensor::zeros({1, 3}, Device::CUDA);
+        auto raw_op = Tensor::from_vector({raw_of(0.95f)}, {1}, Device::CUDA);
+        auto slab_mask = Tensor::ones_bool({1}, Device::CUDA);
+        auto idx = Tensor::zeros({1}, Device::CUDA, DataType::Int64);
+        auto c_pos = Tensor::empty({1, 3}, Device::CUDA);
+        auto c_rot = Tensor::empty({1, 4}, Device::CUDA);
+        auto c_scales = Tensor::empty({1, 3}, Device::CUDA);
+        auto c_sh0 = Tensor::empty({1, 3}, Device::CUDA);
+        auto c_op = Tensor::empty({1}, Device::CUDA);
+
+        kernels::launch_slab_split_gaussians_inplace(
+            pos.ptr<float>(), rot.ptr<float>(), scales.ptr<float>(), sh0.ptr<float>(), nullptr,
+            raw_op.ptr<float>(), c_pos.ptr<float>(), c_rot.ptr<float>(), c_scales.ptr<float>(),
+            c_sh0.ptr<float>(), nullptr, c_op.ptr<float>(), idx.ptr<int64_t>(), 1, 0,
+            slab_mask.ptr<bool>(), 1, /*alternate_rod_mid_axis=*/true, nullptr, /*conserve_axis_scale=*/0.60f);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto p0 = pos.cpu().to_vector();
+        const auto s0 = scales.cpu().to_vector();
+        EXPECT_NEAR(std::exp(s0[0]), 0.034f, 1e-5f) << "Longest axis stays fixed on middle-axis ribbon split";
+        EXPECT_LT(std::exp(s0[1]), 0.012f) << "Middle axis shrinks on odd-refine ribbon split";
+        EXPECT_GT(std::abs(p0[1]), 0.003f) << "Children separate along middle axis";
+        EXPECT_NEAR(p0[0], 0.0f, 1e-6f);
+    }
+}

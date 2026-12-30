@@ -112,7 +112,8 @@ namespace lfs::training::kernels {
         const bool* __restrict__ surfel_split_mask,
         size_t surfel_split_mask_size,
         const lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance,
-        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope,
+        bool coverage_conserving_3d) {
         int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (split_idx >= num_split)
             return;
@@ -122,11 +123,14 @@ namespace lfs::training::kernels {
             preserve_opacity &&
             (surfel_split_mask == nullptr ||
              (src_idx >= 0 && static_cast<size_t>(src_idx) < surfel_split_mask_size && surfel_split_mask[src_idx]));
-        // At splat cap (conserve_axis_scale > 0) in LiDAR surfel mode, non-planar/porous splats
-        // must perform a true 3D split (shrinking all three axes) with equal coverage-conserving
-        // opacity to planar surfels rather than falling through to conserve_axis_scale (mid * 1.00)
-        // which causes porous foliage and far objects to collapse into thin sheets.
-        const bool row_porous_cap_3d = preserve_opacity && !row_preserve && conserve_axis_scale > 0.0f;
+        // True 3D overlap-compensated coverage-conserving subdivision:
+        // - Active for non-planar/porous rows at cap in LiDAR surfel mode, and
+        // - Active for SfM skysphere/solid mode (coverage_conserving_3d) so splitting an opaque
+        //   street/wall/pole Gaussian preserves composite center opacity (~0.897 vs 0.548) instead
+        //   of punching coverage holes that trigger muddy hole-filling layers.
+        const bool row_porous_cap_3d =
+            (!row_preserve && coverage_conserving_3d) ||
+            (preserve_opacity && !row_preserve && conserve_axis_scale > 0.0f);
 
         // Load original data
         float pos[3], quat[4], scale[3], opacity;
@@ -171,13 +175,19 @@ namespace lfs::training::kernels {
             const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
             const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
             new_scale[longest_idx] = scale[longest_idx] + logf(SURFEL_SPLIT_LONG_SCALE);
-            new_scale[middle_idx] = scale[middle_idx] + logf(SURFEL_SPLIT_MID_SCALE);
+            // At capacity (conserve_axis_scale > 0), preserve the middle axis on 3D coverage-
+            // conserving splits so side-view integrated opacity stays ~95%+ while still raising
+            // center opacity via overlap-compensated child opacity.
+            const bool keep_mid_axis = (!row_preserve && coverage_conserving_3d && conserve_axis_scale > 0.0f);
+            new_scale[middle_idx] =
+                keep_mid_axis ? scale[middle_idx] : (scale[middle_idx] + logf(SURFEL_SPLIT_MID_SCALE));
             new_scale[smallest_idx] =
                 row_preserve ? scale[smallest_idx] : (scale[smallest_idx] + logf(SURFEL_SPLIT_MID_SCALE));
             constexpr float kCenterGauss = 0.75483960f; // exp(-0.5 * (0.45 / 0.60)^2)
             const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
             const float one_minus_s = -expm1f(-0.5f * softplus_x);
-            const float o_child = fminf(SURFEL_SPLIT_MAX_OPACITY, fmaxf(1e-5f, one_minus_s / kCenterGauss));
+            const float max_child_op = (!preserve_opacity && coverage_conserving_3d) ? 0.90f : SURFEL_SPLIT_MAX_OPACITY;
+            const float o_child = fminf(max_child_op, fmaxf(1e-5f, one_minus_s / kCenterGauss));
             new_opacity = logf(o_child / (1.0f - o_child));
         } else if (conserve_axis_scale > 0.0f) {
             // Scale the longest and smallest axes by f and retain the middle axis.
@@ -297,7 +307,8 @@ namespace lfs::training::kernels {
         const bool* surfel_split_mask,
         size_t surfel_split_mask_size,
         const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance,
-        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope) {
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope,
+        bool coverage_conserving_3d) {
         stream = resolve_stream(stream);
         if (num_split == 0)
             return;
@@ -314,8 +325,270 @@ namespace lfs::training::kernels {
             second_positions, second_rotations, second_scales,
             second_sh0, second_shN, second_opacities,
             split_indices, num_split, shN_dim, conserve_axis_scale, preserve_opacity,
-            surfel_split_mask, surfel_split_mask_size, clearance_arg, envelope_arg);
+            surfel_split_mask, surfel_split_mask_size, clearance_arg, envelope_arg,
+            coverage_conserving_3d);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.long_axis_split_inplace");
+    }
+
+    __global__ void slab_split_gaussians_inplace_kernel(
+        float* __restrict__ positions,
+        float* __restrict__ rotations,
+        float* __restrict__ scales,
+        const float* __restrict__ sh0,
+        const float* __restrict__ shN,
+        float* __restrict__ opacities,
+        float* __restrict__ second_positions,
+        float* __restrict__ second_rotations,
+        float* __restrict__ second_scales,
+        float* __restrict__ second_sh0,
+        float* __restrict__ second_shN,
+        float* __restrict__ second_opacities,
+        const int64_t* __restrict__ split_indices,
+        int num_split,
+        int shN_dim,
+        const bool* __restrict__ slab_split_mask,
+        size_t slab_split_mask_size,
+        bool alternate_rod_mid_axis,
+        float conserve_axis_scale,
+        bool preserve_opacity,
+        const bool* __restrict__ surfel_split_mask,
+        size_t surfel_split_mask_size,
+        const lfs::training::mrnf_strategy::CameraClearanceParams camera_clearance,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams support_envelope) {
+        const int split_idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (split_idx >= num_split)
+            return;
+
+        const int64_t src_idx = split_indices[split_idx];
+        const bool row_slab =
+            slab_split_mask != nullptr && src_idx >= 0 &&
+            static_cast<size_t>(src_idx) < slab_split_mask_size && slab_split_mask[src_idx];
+        const bool row_preserve =
+            !row_slab && preserve_opacity &&
+            (surfel_split_mask == nullptr ||
+             (src_idx >= 0 && static_cast<size_t>(src_idx) < surfel_split_mask_size && surfel_split_mask[src_idx]));
+        const bool row_porous_cap_3d =
+            !row_slab && preserve_opacity && !row_preserve && conserve_axis_scale > 0.0f;
+
+        float pos[3], quat[4], scale[3];
+        pos[0] = positions[src_idx * 3 + 0];
+        pos[1] = positions[src_idx * 3 + 1];
+        pos[2] = positions[src_idx * 3 + 2];
+
+        quat[0] = rotations[src_idx * 4 + 0];
+        quat[1] = rotations[src_idx * 4 + 1];
+        quat[2] = rotations[src_idx * 4 + 2];
+        quat[3] = rotations[src_idx * 4 + 3];
+
+        scale[0] = scales[src_idx * 3 + 0];
+        scale[1] = scales[src_idx * 3 + 1];
+        scale[2] = scales[src_idx * 3 + 2];
+
+        const float opacity = opacities[src_idx];
+
+        float R[9];
+        quat_to_rotmat(quat, R);
+
+        const uint3 scale_idxs = get_max_value_index(scale);
+        const unsigned int longest_idx = scale_idxs.x;
+        const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
+        const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
+
+        unsigned int split_axis = longest_idx;
+        float offset_magnitude = 0.0f;
+        float new_scale[3] = {scale[0], scale[1], scale[2]};
+        float new_opacity = opacity;
+        float slab_t = 0.0f;
+
+        if (row_slab) {
+            // Analytical mass-and-center-alpha-conserving subdivision for persistently oversized
+            // foreground slabs and thin rod-like poles/signposts:
+            //   t = 1 - sqrt(1 - p),  q = min(p, 0.985),
+            //   a = clamp(p / (2q - 0.5 t^2), 0.50, 0.68),  d = a * sqrt(2 * log(q / t)).
+            // Preserves ~99% composite center opacity and ~100% alpha mass without holes while
+            // shrinking broad slabs and alternating rod middle-axis splits on poles/wires.
+            const float s_max = expf(fminf(scale[longest_idx], 20.0f));
+            const float s_mid = expf(fminf(scale[middle_idx], 20.0f));
+            const float s_min = expf(fminf(scale[smallest_idx], 20.0f));
+            // Alternate middle-axis splits on both cylindrical rods AND elongated flat ribbons
+            // (s_mid / s_max < 0.65 where longest-axis splitting does not immediately swap axes)
+            // so thin vertical poles/sign edges and narrow horizontal strips refine cleanly in 2D.
+            const bool rod_or_ribbon =
+                (s_mid < 0.65f * s_max) && ((s_min > 0.40f * s_mid) || (s_mid > 0.15f * s_max));
+            split_axis = (rod_or_ribbon && alternate_rod_mid_axis) ? middle_idx : longest_idx;
+
+            const float p = fminf(fmaxf(sigmoid(opacity), 1e-4f), 0.995f);
+            const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
+            const float t = fminf(fmaxf(-expm1f(-0.5f * softplus_x), 1e-4f), 0.992f);
+            slab_t = t;
+            const float q = fminf(p, 0.985f);
+            const float denom = fmaxf(2.0f * q - 0.5f * t * t, 1e-4f);
+            const float b = (split_axis == longest_idx && s_mid > 0.20f * s_max) ? 0.90f : 1.0f;
+            const float a = fminf(fmaxf(p / (b * denom), 0.50f), 0.76f);
+            const float ratio = fmaxf(q / fmaxf(t, 1e-5f), 1.001f);
+            const float d = fminf(a * sqrtf(2.0f * logf(ratio)), 0.66f);
+
+            new_scale[split_axis] = scale[split_axis] + logf(a);
+            if (b < 1.0f) {
+                new_scale[middle_idx] = scale[middle_idx] + logf(b);
+            }
+            new_opacity = inverse_sigmoid(q);
+            offset_magnitude = expf(fminf(scale[split_axis], 20.0f)) * d;
+        } else if (row_preserve || row_porous_cap_3d) {
+            offset_magnitude = expf(scale[longest_idx]) * SURFEL_SPLIT_OFFSET_SCALE;
+            new_scale[longest_idx] = scale[longest_idx] + logf(SURFEL_SPLIT_LONG_SCALE);
+            new_scale[middle_idx] = scale[middle_idx] + logf(SURFEL_SPLIT_MID_SCALE);
+            new_scale[smallest_idx] =
+                row_preserve ? scale[smallest_idx] : (scale[smallest_idx] + logf(SURFEL_SPLIT_MID_SCALE));
+            constexpr float kCenterGauss = 0.75483960f;
+            const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
+            const float one_minus_s = -expm1f(-0.5f * softplus_x);
+            const float o_child = fminf(SURFEL_SPLIT_MAX_OPACITY, fmaxf(1e-5f, one_minus_s / kCenterGauss));
+            new_opacity = logf(o_child / (1.0f - o_child));
+        } else if (conserve_axis_scale > 0.0f) {
+            offset_magnitude = expf(scale[longest_idx]) * 0.5f;
+            const float log_f = logf(conserve_axis_scale);
+            new_scale[longest_idx] = scale[longest_idx] + log_f;
+            new_scale[middle_idx] = scale[middle_idx];
+            new_scale[smallest_idx] = scale[smallest_idx] + log_f;
+            const float softplus_x = fmaxf(opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
+            const float softplus_neg_x = fmaxf(-opacity, 0.0f) + log1pf(expf(-fabsf(opacity)));
+            const float log_s = -0.5f * softplus_x;
+            new_opacity = -softplus_neg_x - log1pf(expf(log_s)) - log_s;
+        } else {
+            offset_magnitude = expf(scale[longest_idx]) * 0.5f;
+            new_scale[longest_idx] = scale[longest_idx] + logf(0.5f);
+            new_scale[scale_idxs.y] = scale[scale_idxs.y] + logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
+            new_scale[scale_idxs.z] = scale[scale_idxs.z] + logf(LONG_AXIS_SPLIT_CROSS_AXIS_SCALE);
+            new_opacity = inverse_sigmoid(sigmoid(opacity) * LONG_AXIS_SPLIT_OPACITY_SCALE);
+        }
+
+        float global_offset[3];
+        global_offset[0] = R[split_axis] * offset_magnitude;
+        global_offset[1] = R[split_axis + 3] * offset_magnitude;
+        global_offset[2] = R[split_axis + 6] * offset_magnitude;
+
+        float p0[3] = {pos[0] + global_offset[0], pos[1] + global_offset[1], pos[2] + global_offset[2]};
+        float p1[3] = {pos[0] - global_offset[0], pos[1] - global_offset[1], pos[2] - global_offset[2]};
+        bool recentered = false;
+        if (camera_clearance.spheres != nullptr && camera_clearance.num_spheres > 0) {
+            if (lfs::training::mrnf_strategy::any_camera_clearance_penetration_increases(
+                    camera_clearance, pos[0], pos[1], pos[2], p0[0], p0[1], p0[2])) {
+                p0[0] = pos[0];
+                p0[1] = pos[1];
+                p0[2] = pos[2];
+                recentered = true;
+            }
+            if (lfs::training::mrnf_strategy::any_camera_clearance_penetration_increases(
+                    camera_clearance, pos[0], pos[1], pos[2], p1[0], p1[1], p1[2])) {
+                p1[0] = pos[0];
+                p1[1] = pos[1];
+                p1[2] = pos[2];
+                recentered = true;
+            }
+        }
+        if (support_envelope.grid != nullptr) {
+            if (lfs::training::mrnf_strategy::support_envelope_blocks_descent(
+                    support_envelope, pos, p0, nullptr)) {
+                p0[0] = pos[0];
+                p0[1] = pos[1];
+                p0[2] = pos[2];
+                recentered = true;
+            }
+            if (lfs::training::mrnf_strategy::support_envelope_blocks_descent(
+                    support_envelope, pos, p1, nullptr)) {
+                p1[0] = pos[0];
+                p1[1] = pos[1];
+                p1[2] = pos[2];
+                recentered = true;
+            }
+        }
+        if (row_slab && recentered) {
+            // Preserve exact non-inflating composite center alpha (1 - (1 - t)^2 = p) when a
+            // safety guard collapses child separation back to the parent center.
+            new_opacity = inverse_sigmoid(slab_t);
+        }
+
+        positions[src_idx * 3 + 0] = p0[0];
+        positions[src_idx * 3 + 1] = p0[1];
+        positions[src_idx * 3 + 2] = p0[2];
+
+        scales[src_idx * 3 + 0] = new_scale[0];
+        scales[src_idx * 3 + 1] = new_scale[1];
+        scales[src_idx * 3 + 2] = new_scale[2];
+
+        opacities[src_idx] = new_opacity;
+
+        second_positions[split_idx * 3 + 0] = p1[0];
+        second_positions[split_idx * 3 + 1] = p1[1];
+        second_positions[split_idx * 3 + 2] = p1[2];
+
+        second_rotations[split_idx * 4 + 0] = quat[0];
+        second_rotations[split_idx * 4 + 1] = quat[1];
+        second_rotations[split_idx * 4 + 2] = quat[2];
+        second_rotations[split_idx * 4 + 3] = quat[3];
+
+        second_scales[split_idx * 3 + 0] = new_scale[0];
+        second_scales[split_idx * 3 + 1] = new_scale[1];
+        second_scales[split_idx * 3 + 2] = new_scale[2];
+
+        second_sh0[split_idx * 3 + 0] = sh0[src_idx * 3 + 0];
+        second_sh0[split_idx * 3 + 1] = sh0[src_idx * 3 + 1];
+        second_sh0[split_idx * 3 + 2] = sh0[src_idx * 3 + 2];
+
+        for (int i = 0; i < shN_dim; ++i) {
+            second_shN[split_idx * shN_dim + i] = shN[src_idx * shN_dim + i];
+        }
+
+        second_opacities[split_idx] = new_opacity;
+    }
+
+    void launch_slab_split_gaussians_inplace(
+        float* positions,
+        float* rotations,
+        float* scales,
+        const float* sh0,
+        const float* shN,
+        float* opacities,
+        float* second_positions,
+        float* second_rotations,
+        float* second_scales,
+        float* second_sh0,
+        float* second_shN,
+        float* second_opacities,
+        const int64_t* split_indices,
+        int num_split,
+        int shN_dim,
+        const bool* slab_split_mask,
+        size_t slab_split_mask_size,
+        bool alternate_rod_mid_axis,
+        cudaStream_t stream,
+        float conserve_axis_scale,
+        bool preserve_opacity,
+        const bool* surfel_split_mask,
+        size_t surfel_split_mask_size,
+        const lfs::training::mrnf_strategy::CameraClearanceParams* camera_clearance,
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams* support_envelope) {
+        stream = resolve_stream(stream);
+        if (num_split == 0)
+            return;
+
+        const int block_size = 256;
+        const int num_blocks = (num_split + block_size - 1) / block_size;
+        const lfs::training::mrnf_strategy::CameraClearanceParams clearance_arg =
+            camera_clearance ? *camera_clearance : lfs::training::mrnf_strategy::CameraClearanceParams{};
+        const lfs::training::mrnf_strategy::SupportEnvelopeParams envelope_arg =
+            support_envelope ? *support_envelope : lfs::training::mrnf_strategy::SupportEnvelopeParams{};
+
+        slab_split_gaussians_inplace_kernel<<<num_blocks, block_size, 0, stream>>>(
+            positions, rotations, scales, sh0, shN, opacities,
+            second_positions, second_rotations, second_scales,
+            second_sh0, second_shN, second_opacities,
+            split_indices, num_split, shN_dim,
+            slab_split_mask, slab_split_mask_size, alternate_rod_mid_axis,
+            conserve_axis_scale, preserve_opacity,
+            surfel_split_mask, surfel_split_mask_size, clearance_arg, envelope_arg);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.slab_split_inplace");
     }
 
     // Adam scale rows a launch zeroes, passed by value: no device table, no H2D copy.

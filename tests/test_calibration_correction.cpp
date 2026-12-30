@@ -839,3 +839,251 @@ TEST(CalibrationCorrectionTest, SharedPerLensPoolsMiniBatchAndRemovesMeanShift) 
     EXPECT_NEAR(mean_y / 81.0, 0.0, 1e-4);
     EXPECT_LT(std::sqrt(err_sq / 81.0), 0.15);
 }
+
+TEST(CalibrationCorrectionTest, PhysicalLensCalibrationRecoversSyntheticThinPrismAndPinholeError) {
+    // 1) THIN_PRISM_FISHEYE (6-element tangential preserving sx2, sy2 untouched)
+    {
+        CalibrationCorrection::PhysicalLensParams truth{};
+        truth.model = CameraModelType::THIN_PRISM_FISHEYE;
+        truth.width = 3840;
+        truth.height = 3840;
+        truth.fx = 1138.8;
+        truth.fy = 1139.1;
+        truth.cx = 1920.3;
+        truth.cy = 1919.6;
+        truth.radial = {0.064f, -0.029f, 0.014f, -0.004f};
+        truth.tangential = {0.0004f, -0.0003f, 0.0005f, -0.0002f, 0.00011f, -0.00009f};
+
+        CalibrationCorrection::PhysicalLensParams nominal = truth;
+        nominal.fx += 1.4;
+        nominal.fy += 1.1;
+        nominal.cx -= 0.4;
+        nominal.cy += 0.3;
+        nominal.radial[0] -= 0.0012f;
+        nominal.radial[1] += 0.0004f;
+        nominal.tangential[0] -= 0.00025f;
+        nominal.tangential[2] += 0.0003f;
+
+        auto project_tp = [](const CalibrationCorrection::PhysicalLensParams& p, double a, double b) {
+            const double s = a * a + b * b;
+            const double s2 = s * s, s3 = s2 * s, s4 = s2 * s2;
+            const double h = 1.0 + p.radial[0] * s + p.radial[1] * s2 + p.radial[2] * s3 + p.radial[3] * s4;
+            const double p1 = p.tangential[0], p2 = p.tangential[1];
+            const double sx1 = p.tangential[2], sy1 = p.tangential[3];
+            const double sx2 = p.tangential[4], sy2 = p.tangential[5];
+            const double dx = a * h + 2.0 * p1 * a * b + p2 * (s + 2.0 * a * a) + sx1 * s + sx2 * s2;
+            const double dy = b * h + 2.0 * p2 * a * b + p1 * (s + 2.0 * b * b) + sy1 * s + sy2 * s2;
+            return std::array<double, 2>{p.fx * dx + p.cx, p.fy * dy + p.cy};
+        };
+
+        auto unproject_tp = [&](const CalibrationCorrection::PhysicalLensParams& p, double px, double py,
+                                double& out_a, double& out_b) {
+            double a = (px - p.cx) / p.fx;
+            double b = (py - p.cy) / p.fy;
+            for (int it = 0; it < 12; ++it) {
+                const auto q = project_tp(p, a, b);
+                const double ex = (q[0] - px) / p.fx;
+                const double ey = (q[1] - py) / p.fy;
+                if (std::hypot(ex * p.fx, ey * p.fy) < 1e-6)
+                    break;
+                constexpr double eps = 1e-5;
+                const auto qa = project_tp(p, a + eps, b);
+                const auto qb = project_tp(p, a, b + eps);
+                const double jxx = (qa[0] - q[0]) / (eps * p.fx);
+                const double jyx = (qa[1] - q[1]) / (eps * p.fy);
+                const double jxy = (qb[0] - q[0]) / (eps * p.fx);
+                const double jyy = (qb[1] - q[1]) / (eps * p.fy);
+                const double det = jxx * jyy - jxy * jyx;
+                if (!(det > 0.1))
+                    return false;
+                a -= (jyy * ex - jxy * ey) / det;
+                b -= (-jyx * ex + jxx * ey) / det;
+            }
+            out_a = a;
+            out_b = b;
+            return std::hypot(a, b) <= 1.35;
+        };
+
+        CalibrationCorrection::PhysicalLensParams current = nominal;
+        std::array<float, CalibrationCorrection::grid * CalibrationCorrection::grid> weights{};
+        weights.fill(1.0f);
+
+        for (int iter = 0; iter < 40; ++iter) {
+            std::array<float, 2 * CalibrationCorrection::grid * CalibrationCorrection::grid> delta_u{};
+            for (int gy = 0; gy < CalibrationCorrection::grid; ++gy) {
+                for (int gx = 0; gx < CalibrationCorrection::grid; ++gx) {
+                    const double px = (static_cast<double>(gx) * current.width) / (CalibrationCorrection::grid - 1);
+                    const double py = (static_cast<double>(gy) * current.height) / (CalibrationCorrection::grid - 1);
+                    const int idx = gy * CalibrationCorrection::grid + gx;
+                    double a = 0.0, b = 0.0;
+                    if (!unproject_tp(current, px, py, a, b)) {
+                        weights[static_cast<size_t>(idx)] = 0.0f;
+                        continue;
+                    }
+                    weights[static_cast<size_t>(idx)] = 1.0f;
+                    const auto p_true = project_tp(truth, a, b);
+                    const auto p_cur = project_tp(current, a, b);
+                    delta_u[static_cast<size_t>(2 * idx)] =
+                        static_cast<float>((p_true[0] - p_cur[0]) / (0.001 * current.fx));
+                    delta_u[static_cast<size_t>(2 * idx + 1)] =
+                        static_cast<float>((p_true[1] - p_cur[1]) / (0.001 * current.fy));
+                }
+            }
+            float step_px = 0.f, total_px = 0.f;
+            ASSERT_TRUE(CalibrationCorrection::fit_physical_intrinsics_step(
+                nominal, current, delta_u, weights, &step_px, &total_px));
+            EXPECT_LE(step_px, 0.36f);
+        }
+
+        double max_err_px = 0.0;
+        double sq_err = 0.0;
+        int n_eval = 0;
+        for (int gy = 1; gy < CalibrationCorrection::grid - 1; ++gy) {
+            for (int gx = 1; gx < CalibrationCorrection::grid - 1; ++gx) {
+                const double px = (static_cast<double>(gx) * truth.width) / (CalibrationCorrection::grid - 1);
+                const double py = (static_cast<double>(gy) * truth.height) / (CalibrationCorrection::grid - 1);
+                double a = 0.0, b = 0.0;
+                if (!unproject_tp(truth, px, py, a, b) || std::hypot(a, b) > 1.25)
+                    continue;
+                const auto p_true = project_tp(truth, a, b);
+                const auto p_cur = project_tp(current, a, b);
+                const double e = std::hypot(p_true[0] - p_cur[0], p_true[1] - p_cur[1]);
+                max_err_px = std::max(max_err_px, e);
+                sq_err += e * e;
+                ++n_eval;
+            }
+        }
+        ASSERT_GT(n_eval, 20);
+        const double rms_px = std::sqrt(sq_err / n_eval);
+        EXPECT_LT(rms_px, 0.08);
+        EXPECT_LT(max_err_px, 0.15);
+        // Untouched sx2, sy2 preserved exactly
+        ASSERT_EQ(current.tangential.size(), 6u);
+        EXPECT_FLOAT_EQ(current.tangential[4], truth.tangential[4]);
+        EXPECT_FLOAT_EQ(current.tangential[5], truth.tangential[5]);
+    }
+
+    // 1b) PINHOLE with OpenCV radial+tangential distortion recovery
+    {
+        CalibrationCorrection::PhysicalLensParams truth{};
+        truth.model = CameraModelType::PINHOLE;
+        truth.width = 1600;
+        truth.height = 1200;
+        truth.fx = 1000.0;
+        truth.fy = 1002.0;
+        truth.cx = 800.0;
+        truth.cy = 600.0;
+        truth.radial = {-0.08f, 0.015f, 0.0f};
+        truth.tangential = {0.0005f, -0.0004f};
+
+        CalibrationCorrection::PhysicalLensParams nominal = truth;
+        nominal.fx += 1.5;
+        nominal.fy += 1.2;
+        nominal.radial[0] += 0.0012f;
+
+        auto project_pin = [](const CalibrationCorrection::PhysicalLensParams& p, double a, double b) {
+            const double r2 = a * a + b * b;
+            const double rad = 1.0 + p.radial[0] * r2 + p.radial[1] * r2 * r2 + p.radial[2] * r2 * r2 * r2;
+            const double p1 = p.tangential[0], p2 = p.tangential[1];
+            const double xd = a * rad + 2.0 * p1 * a * b + p2 * (r2 + 2.0 * a * a);
+            const double yd = b * rad + p1 * (r2 + 2.0 * b * b) + 2.0 * p2 * a * b;
+            return std::array<double, 2>{p.fx * xd + p.cx, p.fy * yd + p.cy};
+        };
+
+        CalibrationCorrection::PhysicalLensParams current = nominal;
+        std::array<float, CalibrationCorrection::grid * CalibrationCorrection::grid> weights{};
+        weights.fill(1.0f);
+        for (int iter = 0; iter < 30; ++iter) {
+            std::array<float, 2 * CalibrationCorrection::grid * CalibrationCorrection::grid> delta_u{};
+            for (int gy = 0; gy < CalibrationCorrection::grid; ++gy) {
+                for (int gx = 0; gx < CalibrationCorrection::grid; ++gx) {
+                    const double px = (static_cast<double>(gx) * current.width) / (CalibrationCorrection::grid - 1);
+                    const double py = (static_cast<double>(gy) * current.height) / (CalibrationCorrection::grid - 1);
+                    const double a = (px - current.cx) / current.fx;
+                    const double b = (py - current.cy) / current.fy;
+                    const int idx = gy * CalibrationCorrection::grid + gx;
+                    const auto p_true = project_pin(truth, a, b);
+                    const auto p_cur = project_pin(current, a, b);
+                    delta_u[static_cast<size_t>(2 * idx)] =
+                        static_cast<float>((p_true[0] - p_cur[0]) / (0.001 * current.fx));
+                    delta_u[static_cast<size_t>(2 * idx + 1)] =
+                        static_cast<float>((p_true[1] - p_cur[1]) / (0.001 * current.fy));
+                }
+            }
+            ASSERT_TRUE(CalibrationCorrection::fit_physical_intrinsics_step(nominal, current, delta_u, weights));
+        }
+        EXPECT_NEAR(current.fx, truth.fx, 0.25);
+        EXPECT_NEAR(current.fy, truth.fy, 0.25);
+    }
+
+    // 2) Zeroed shared slot is a strict bit-exact no-op for apply_shared_to_render/target.
+    {
+        CalibrationCorrection fit(2, std::vector<int>{0, 1}, /*batch_size=*/1);
+        EXPECT_TRUE(fit.shared_slot_is_zero(0));
+        EXPECT_TRUE(fit.shared_slot_is_zero(1));
+        auto img = texture(32, 24);
+        auto w = Tensor::ones({24, 32}, Device::CUDA);
+        const auto rendered = fit.apply_shared_to_render(0, 500.f, 500.f, img);
+        const auto targeted = fit.apply_shared_to_target(0, 500.f, 500.f, img, w);
+        const auto orig_v = img.to_vector();
+        const auto rend_v = rendered.to_vector();
+        const auto targ_v = targeted.to_vector();
+        EXPECT_EQ(std::memcmp(orig_v.data(), rend_v.data(), orig_v.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(orig_v.data(), targ_v.data(), orig_v.size() * sizeof(float)), 0);
+
+        // After an update, consume_updated_shared_slot reports the updated slot and zero_shared_slot clears it.
+        fit.warp(0, 500.f, 500.f, 0, 0, img, img * 0.8f, w, w, w);
+        fit.accumulate(img * 0.8f, img * 0.01f, {}, static_cast<float>(img.numel()));
+        fit.update(1.f);
+        EXPECT_EQ(fit.consume_updated_shared_slot(), 0);
+        EXPECT_EQ(fit.consume_updated_shared_slot(), -1);
+        EXPECT_FALSE(fit.shared_slot_is_zero(0));
+        std::array<float, 2 * CalibrationCorrection::grid * CalibrationCorrection::grid> du{};
+        std::array<float, CalibrationCorrection::grid * CalibrationCorrection::grid> cw{};
+        EXPECT_TRUE(fit.download_shared_slot_and_weights(0, du, cw));
+        fit.zero_shared_slot(0);
+        EXPECT_TRUE(fit.shared_slot_is_zero(0));
+    }
+
+    // 3) Central-only weights must NOT allow high-order distortion terms to extrapolate outside
+    //    the step/total bounds at valid outer sensor angles.
+    {
+        CalibrationCorrection::PhysicalLensParams nom{};
+        nom.model = CameraModelType::FISHEYE;
+        nom.width = 2000;
+        nom.height = 2000;
+        nom.fx = 1000.0;
+        nom.fy = 1000.0;
+        nom.cx = 1000.0;
+        nom.cy = 1000.0;
+        nom.radial = {0.0f, 0.0f, 0.0f, 0.0f};
+        CalibrationCorrection::PhysicalLensParams cur = nom;
+
+        std::array<float, CalibrationCorrection::grid * CalibrationCorrection::grid> weights{};
+        std::array<float, 2 * CalibrationCorrection::grid * CalibrationCorrection::grid> delta_u{};
+        for (int gy = 3; gy <= 5; ++gy) {
+            for (int gx = 3; gx <= 5; ++gx) {
+                const int idx = gy * CalibrationCorrection::grid + gx;
+                weights[static_cast<size_t>(idx)] = 1.0f;
+                const float nx = static_cast<float>(gx - 4);
+                const float ny = static_cast<float>(gy - 4);
+                delta_u[static_cast<size_t>(2 * idx)] = 2.0f * nx * (nx * nx + ny * ny);
+                delta_u[static_cast<size_t>(2 * idx + 1)] = 2.0f * ny * (nx * nx + ny * ny);
+            }
+        }
+        float step_px = 0.f, total_px = 0.f;
+        const bool ok = CalibrationCorrection::fit_physical_intrinsics_step(
+            nom, cur, delta_u, weights, &step_px, &total_px);
+        if (ok) {
+            EXPECT_LE(step_px, 0.36f);
+            EXPECT_LE(total_px, CalibrationCorrection::kSharedReach * 2000.0f + 1e-3f);
+            // Explicitly check outer ray at theta = 1.3 rad stays within step bound.
+            const double th = 1.3;
+            const double s = th * th;
+            const double h = 1.0 + cur.radial[0] * s + cur.radial[1] * s * s +
+                             cur.radial[2] * s * s * s + cur.radial[3] * s * s * s * s;
+            const double moved = std::abs(cur.fx * th * h + cur.cx - (nom.fx * th + nom.cx));
+            EXPECT_LE(moved, 0.50);
+        }
+    }
+}

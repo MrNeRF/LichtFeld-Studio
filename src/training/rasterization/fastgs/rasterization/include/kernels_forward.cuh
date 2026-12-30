@@ -472,19 +472,17 @@ namespace fast_lfs::rasterization::kernels::forward {
                             // Jacobian inflates by theta/sin(theta) and can bleed across the entire image
                             // onto physically unreachable rays (biasing road depth & depth-coherence).
                             // Compute the exact oriented ellipsoid support cone in camera coordinates
-                            // (Sigma_cam = (R_c R_g) diag(sigma^2) (R_c R_g)^T) when the shutter pose is
-                            // stationary (moving rolling-shutter scanline shear and readout motion sweep
-                            // can legitimately cover tiles beyond the single-pose u_0 cone).
-                            bool cone_clamp_ok = true;
+                            // (Sigma_cam = (R_c R_g) diag(sigma^2) (R_c R_g)^T) on static frames; moving
+                            // rolling-shutter trajectories are nonlinear and bypass the static cone clamp
+                            // until a trajectory-wide sweep bound is established.
+                            bool has_moving_shutter = false;
                             if constexpr (ROLLING) {
                                 const float w2 = rs.omega.x * rs.omega.x + rs.omega.y * rs.omega.y + rs.omega.z * rs.omega.z;
-                                const float v2 = rs.velocity.x * rs.velocity.x + rs.velocity.y * rs.velocity.y +
-                                                 rs.velocity.z * rs.velocity.z;
                                 const float vo2 = rs.v_origin.x * rs.v_origin.x + rs.v_origin.y * rs.v_origin.y +
                                                   rs.v_origin.z * rs.v_origin.z;
-                                cone_clamp_ok = (w2 == 0.0f && v2 == 0.0f && vo2 == 0.0f);
+                                has_moving_shutter = !(w2 == 0.0f && vo2 == 0.0f);
                             }
-                            if (active && cone_clamp_ok && ((lens.kind == ProjectionKind::Fisheye) && ...) &&
+                            if (active && !has_moving_shutter && ((lens.kind == ProjectionKind::Fisheye) && ...) &&
                                 projection.uz < -0.08715574f) {
                                 const float3 u_dir = make_float3(projection.ux, projection.uy, projection.uz);
                                 const float u_xy = hypotf(u_dir.x, u_dir.y);
@@ -508,19 +506,16 @@ namespace fast_lfs::rasterization::kernels::forward {
                                     w2c_r2.x * rotation.m13 + w2c_r2.y * rotation.m23 + w2c_r2.z * rotation.m33,
                                     w2c_r3.x * rotation.m13 + w2c_r3.y * rotation.m23 + w2c_r3.z * rotation.m33);
                                 const float k2 = 2.0f * power_threshold;
-                                // Rolling-shutter readout motion slightly widens the conservative bound;
-                                // static captures use the exact oriented ellipsoid support without inflation.
-                                const float var_scale = ROLLING ? (1.10f * 1.10f) : 1.0f;
-                                const float vx = variance.x * var_scale;
-                                const float vy = variance.y * var_scale;
-                                const float vz = variance.z * var_scale;
+                                const float D = projection.depth;
+                                const float vx = variance.x;
+                                const float vy = variance.y;
+                                const float vz = variance.z;
                                 const float sx = sqrtf(fmaxf(vx, 1e-12f));
                                 const float sy = sqrtf(fmaxf(vy, 1e-12f));
                                 const float sz = sqrtf(fmaxf(vz, 1e-12f));
                                 const float bu0 = dot(b0, u_dir);
                                 const float bu1 = dot(b1, u_dir);
                                 const float bu2 = dot(b2, u_dir);
-                                const float D = projection.depth;
                                 // Inflated whitened center q = Sigma_inf^{-1/2} mu for cone expansion.
                                 // When d_mahal2 <= k2, the 3D support ellipsoid contains the camera origin
                                 // so its visual cone covers the full sphere S^2; leaving screen_bounds

@@ -1563,9 +1563,23 @@ namespace lfs::training {
             const size_t n = pts.shape()[0];
             auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
             lfs::core::cuda::mean_knn_distances(pts, spacing);
+            // Local-density scale-invariant outlier threshold: catch extreme floating
+            // triangulation spikes (> 50x median 3-NN spacing) even on large walking captures
+            // where the global capture radius exceeds every point's local spacing.
+            float eff_radius = radius;
+            if (n >= 64) {
+                const auto sp_cpu = spacing.cpu().contiguous();
+                std::vector<float> vals(sp_cpu.ptr<float>(), sp_cpu.ptr<float>() + n);
+                const size_t mid = vals.size() / 2;
+                std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+                const float med = vals[mid];
+                if (std::isfinite(med) && med > 1e-6f) {
+                    eff_radius = std::min(radius, std::max(0.25f * radius, 50.0f * med));
+                }
+            }
             const lfs::core::TensorShape flat_shape({n});
             const auto op_cuda = opacity_raw.reshape(flat_shape).as_device(lfs::core::Device::CUDA);
-            const auto reject_mask = (spacing > radius).logical_and(op_cuda > -10.0f);
+            const auto reject_mask = (spacing > eff_radius).logical_and(op_cuda > -10.0f);
             const size_t rejected = reject_mask.count_nonzero();
             if (rejected > 0) {
                 if (opacity_raw.device() == lfs::core::Device::CUDA && opacity_raw.is_contiguous()) {
@@ -2258,8 +2272,10 @@ namespace lfs::training {
 
         const CameraCenterAdaptor center_cloud{centers};
         CameraCenterKDTree center_tree(3, center_cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
-        const double min_r = 4.0 * static_cast<double>(capture_radius);
+        const double min_r = 1.8 * static_cast<double>(capture_radius);
         const double min_r2 = min_r * min_r;
+        const double far_r = 4.0 * static_cast<double>(capture_radius);
+        const double far_r2 = far_r * far_r;
         constexpr double kMinElev = 0.13; // ~7.5 deg above horizon
         size_t suppressed = 0;
 
@@ -2318,7 +2334,11 @@ namespace lfs::training {
             const float lum = std::max({cr, cg, cb});
             const float cmin = std::min({cr, cg, cb});
             const float sat = lum > 1e-4f ? (lum - cmin) / lum : 0.0f;
-            if (diff < 0.30f || (lum > 0.62f && sat < 0.22f)) {
+            const bool is_far_sky =
+                (r2 >= far_r2) && (diff < 0.30f || (lum > 0.62f && sat < 0.22f));
+            const bool is_strict_mid_sky =
+                (r2 < far_r2) && (p0 >= 0.50f && p_min >= 0.30f && diff < 0.12f);
+            if (is_far_sky || is_strict_mid_sky) {
                 new_op[i] = -10.0f;
                 ++suppressed;
             }
@@ -2522,7 +2542,8 @@ namespace lfs::training {
     }
 
     void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
-                                const BackgroundSHMask* mask) {
+                                const BackgroundSHMask* mask, const Tensor* direct_target,
+                                const float* direct_exposure_ev, const Tensor* direct_valid_mask) {
         auto view = sky_camera(camera);
         LFS_ASSERT_MSG(grad_image.is_valid() && grad_image.ndim() == 3, "sky gradient must be CHW");
         scale_background_ray_camera(view, static_cast<int>(grad_image.shape()[2]), static_cast<int>(grad_image.shape()[1]));
@@ -2544,6 +2565,15 @@ namespace lfs::training {
         camera.world_view_transform().sync_to_stream(stream);
         const Tensor grad_in = contiguous_on(grad_image, stream);
         const Tensor alpha_in = contiguous_on(alpha, stream);
+        Tensor direct_storage;
+        kernels::PhotoCHW direct_view{};
+        if (direct_target != nullptr && direct_target->is_valid() &&
+            direct_target->device() == Device::CUDA &&
+            direct_target->shape() == lfs::core::TensorShape{3, height, width} &&
+            (direct_target->dtype() == DataType::Float32 || direct_target->dtype() == DataType::UInt8)) {
+            direct_storage = contiguous_on(*direct_target, stream);
+            direct_view = kernels::PhotoCHW(direct_storage.data_ptr(), direct_storage.dtype() == DataType::UInt8);
+        }
         Tensor mask_storage, fg_bwd_storage;
         const auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
         make_home(grad_, stream);
@@ -2555,13 +2585,25 @@ namespace lfs::training {
             make_home(res_grad_, stream);
             make_home(res_hits_, stream);
         }
+        Tensor direct_valid_storage;
+        const float* direct_valid_ptr = nullptr;
+        if (direct_valid_mask != nullptr && direct_valid_mask->is_valid() &&
+            direct_valid_mask->device() == Device::CUDA &&
+            direct_valid_mask->dtype() == DataType::Float32 &&
+            direct_valid_mask->numel() == height * width) {
+            direct_valid_storage = contiguous_on(*direct_valid_mask, stream);
+            direct_valid_ptr = direct_valid_storage.ptr<float>();
+        }
         kernels::launch_background_sh_backward(
             values_.ptr<float>(), degree_, view, kernel_mask,
             grad_in.ptr<float>(), alpha_in.ptr<float>(), grad_.ptr<float>(),
             !closed_black_, stream,
             use_res ? &res : nullptr,
             use_res ? res_grad_.ptr<float>() : nullptr,
-            use_res ? res_hits_.ptr<float>() : nullptr);
+            use_res ? res_hits_.ptr<float>() : nullptr,
+            direct_view,
+            direct_exposure_ev,
+            direct_valid_ptr);
     }
 
     void BackgroundSH::update_sfm_refinement_horizon(const size_t refinement_horizon) noexcept {
@@ -2819,12 +2861,14 @@ namespace lfs::training {
             if (normalized.ndim() != 2 || normalized.shape() != lfs::core::TensorShape{height, width}) {
                 static std::atomic<bool> warned_shape{false};
                 if (!warned_shape.exchange(true, std::memory_order_relaxed))
-                    LOG_WARN("SfM sky validity shape does not match {}x{} view; ignoring it", width, height);
+                    LOG_WARN("SfM sky validity shape does not match {}x{} view; skipping SfM sky labels", width, height);
+                return false;
             } else if (normalized.dtype() != DataType::Float32 && normalized.dtype() != DataType::UInt8 &&
                        normalized.dtype() != DataType::Bool) {
                 static std::atomic<bool> warned_dtype{false};
                 if (!warned_dtype.exchange(true, std::memory_order_relaxed))
-                    LOG_WARN("SfM sky validity has unsupported dtype; ignoring it");
+                    LOG_WARN("SfM sky validity has unsupported dtype; skipping SfM sky labels");
+                return false;
             } else if (normalized.dtype() == DataType::UInt8 && normalized.device() == Device::CUDA &&
                        normalized.is_contiguous()) {
                 normalized.sync_to_stream(stream);
@@ -3359,7 +3403,7 @@ namespace lfs::training {
             ++res_step_;
             const double r_bc1 = 1.0 - std::pow(static_cast<double>(config_.beta1), static_cast<double>(res_step_));
             const double r_bc2 = 1.0 - std::pow(static_cast<double>(config_.beta2), static_cast<double>(res_step_));
-            const float res_lr_decay = 1.0f / (1.0f + static_cast<float>(res_step_ - 1) / 3000.0f);
+            const float res_lr_decay = std::max(0.20f, 1.0f / (1.0f + static_cast<float>(res_step_ - 1) / 8000.0f));
             if (confidence_.is_valid())
                 make_home(confidence_, stream);
             const auto repeat = refinement_weight();

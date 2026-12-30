@@ -444,6 +444,81 @@ TEST(GradientResidual, HaarDetailLossFiniteDifferencesZeroDcOddDimsAndMeasure) {
     }
 }
 
+TEST(GradientResidual, HaarDetailLossSignedMixThreeOctavesFiniteDiffAndFlatMudGradient) {
+    // 1. Constant white vs constant white stays exact zero loss & gradient; flat grey vs textured
+    //    target receives a strong non-zero phase-locked gradient (solving flat-mud gradient vanishing).
+    {
+        constexpr int h = 64, w = 64;
+        const auto white = Tensor::ones({3, h, w}, Device::CUDA);
+        auto grad = Tensor::zeros_like(white);
+        GradientResidualWorkspace ws;
+        const auto zero_loss = haar_detail_loss_gradient(white, white, {}, grad, 1.5f, ws, {}, 0.55f);
+        ASSERT_TRUE(zero_loss.is_valid());
+        EXPECT_FLOAT_EQ(zero_loss.item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+
+        Tensor::manual_seed(17);
+        const auto textured = Tensor::rand({3, h, w}, Device::CUDA);
+        const auto flat = Tensor::full({3, h, w}, 0.5f, Device::CUDA);
+        grad.zero_();
+        const auto mud_loss = haar_detail_loss_gradient(flat, textured, {}, grad, 1.5f, ws, {}, 0.55f);
+        ASSERT_TRUE(mud_loss.is_valid());
+        EXPECT_GT(mud_loss.item<float>(), 0.0f);
+        EXPECT_GT(grad.abs().max().item<float>(), 1e-4f);
+    }
+
+    // 2. Finite-difference gradient check across all 3 octaves (67x71 -> 33x35 -> 16x17 -> 8x8)
+    //    with odd dimensions, masked-out hole, and Float32 measure.
+    {
+        constexpr int h = 67, w = 71;
+        constexpr int pix = h * w;
+        Tensor::manual_seed(99);
+        const auto pred = Tensor::rand({3, h, w}, Device::CUDA);
+        const auto tgt = Tensor::rand({3, h, w}, Device::CUDA);
+        std::vector<int> mask_host(pix, 255);
+        for (int y = 8; y < 16; ++y)
+            for (int x = 10; x < 18; ++x)
+                mask_host[y * w + x] = 0;
+        const auto mask_u8 = Tensor::from_vector(mask_host, {h, w}, Device::CUDA).to(DataType::UInt8);
+        const auto measure = Tensor::full({h, w}, 0.8f, Device::CUDA);
+
+        GradientResidualWorkspace ws;
+        auto grad = Tensor::zeros_like(pred);
+        const auto base_loss = haar_detail_loss_gradient(pred, tgt, mask_u8, grad, 1.5f, ws, measure, 0.55f);
+        ASSERT_TRUE(base_loss.is_valid());
+        EXPECT_TRUE(std::isfinite(base_loss.item<float>()));
+        const auto analytical = grad.cpu().to_vector();
+        const auto pixels = pred.cpu().to_vector();
+
+        constexpr float eps = 1e-3f;
+        const std::array<size_t, 6> probes = {
+            static_cast<size_t>(32 * w + 36),
+            static_cast<size_t>(pix + 34 * w + 38),
+            static_cast<size_t>(2 * pix + 28 * w + 41),
+            static_cast<size_t>(20 * w + 24),
+            static_cast<size_t>(11 * w + 13),      // inside masked-out hole -> must be 0
+            static_cast<size_t>((h - 1) * w + 11), // odd trailing row -> must be 0
+        };
+        for (const size_t idx : probes) {
+            auto plus = pixels, minus = pixels;
+            plus[idx] += eps;
+            minus[idx] -= eps;
+            auto gp = Tensor::zeros_like(pred);
+            auto gm = Tensor::zeros_like(pred);
+            const float lp = haar_detail_loss_gradient(
+                                 Tensor::from_vector(plus, pred.shape(), Device::CUDA), tgt, mask_u8, gp, 1.5f, ws, measure, 0.55f)
+                                 .item<float>();
+            const float lm = haar_detail_loss_gradient(
+                                 Tensor::from_vector(minus, pred.shape(), Device::CUDA), tgt, mask_u8, gm, 1.5f, ws, measure, 0.55f)
+                                 .item<float>();
+            const float numerical = (lp - lm) / (2.0f * eps);
+            EXPECT_NEAR(analytical[idx], numerical, 5e-5f + 0.02f * std::abs(numerical)) << "idx=" << idx;
+        }
+        EXPECT_FLOAT_EQ(analytical[11 * w + 13], 0.0f);
+        EXPECT_FLOAT_EQ(analytical[(h - 1) * w + 11], 0.0f);
+    }
+}
+
 TEST(GradientResidual, ContrastDeficitErrorMapBoostsBlurAndRespectsMask) {
     constexpr int h = 24, w = 24;
     constexpr int pix = h * w;

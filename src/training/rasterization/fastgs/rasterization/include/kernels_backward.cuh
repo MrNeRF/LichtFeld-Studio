@@ -387,9 +387,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         const float t_px = fmaxf(1.0f - alpha_px, 0.0f);
                         const float ratio = t_px / fmaxf(1.0f - op, 1e-3f);
                         const float u = fminf(fmaxf((ratio - 0.25f) * 2.0f, 0.0f), 1.0f);
-                        // Outside the foreground capture hull (w_cap > 0), keep a gentle non-zero floor
-                        // so stacked opaque sky-matching puffballs cannot self-shield by driving t_px -> 0.
-                        const float w_open = fmaxf(u * u * (3.0f - 2.0f * u), 0.25f * w_cap);
+                        const float w_open = u * u * (3.0f - 2.0f * u);
                         if (w_open <= 0.0f)
                             return 0.0f;
                         sfm_gate *= w_open;
@@ -1047,10 +1045,36 @@ namespace fast_lfs::rasterization::kernels::backward {
         float3 image_grad = make_float3(0.0f, 0.0f, 0.0f);
         if (visible) {
             const GradColor gc = grad_color[work_idx];
+            const float dw_step = grad_geom[work_idx].dens_weight;
+            const float bp_step = grad_geom[work_idx].blend_peak;
+            if constexpr (!DISABLED_FEATURES) {
+                if (fused_adam.window_contrib_views != nullptr && (dw_step > 0.0f || bp_step > 0.0f))
+                    fused_adam.window_contrib_views[primitive_idx] += 1.0f;
+                if (fused_adam.polish_window_vis != nullptr && dw_step > 0.0f)
+                    fused_adam.polish_window_vis[primitive_idx] += dw_step;
+                if (fused_adam.window_expected_alpha != nullptr && dw_step > 0.0f &&
+                    projected_geometry != nullptr && projected_attrs != nullptr) {
+                    const PackedMeanBBox geom_fp = projected_geometry[work_idx];
+                    if (geom_fp.mean2d.x >= 0.0f && geom_fp.mean2d.x < w &&
+                        geom_fp.mean2d.y >= 0.0f && geom_fp.mean2d.y < h) {
+                        const float4 co = projected_attrs[work_idx].conic_opacity;
+                        const float det_c = co.x * co.z - co.y * co.y;
+                        const float eff_op = fmaxf(co.w - (1.0f / 255.0f), 0.0f);
+                        if (det_c > 1e-12f && eff_op > 0.0f && isfinite(det_c)) {
+                            const float bw = fmaxf(0.0f, fminf(static_cast<float>(geom_fp.pixel_bbox.y), w) -
+                                                             static_cast<float>(geom_fp.pixel_bbox.x));
+                            const float bh = fmaxf(0.0f, fminf(static_cast<float>(geom_fp.pixel_bbox.w), h) -
+                                                             static_cast<float>(geom_fp.pixel_bbox.z));
+                            const float a_exp = fminf(6.2831853f * rsqrtf(det_c) * eff_op, eff_op * bw * bh);
+                            if (a_exp > 0.0f && isfinite(a_exp))
+                                fused_adam.window_expected_alpha[primitive_idx] += a_exp;
+                        }
+                    }
+                }
+            }
             if (blend_dens_weight_out != nullptr) {
-                const float dw = grad_geom[work_idx].dens_weight;
-                if (dw != 0.0f)
-                    blend_dens_weight_out[primitive_idx] += dw;
+                if (dw_step != 0.0f)
+                    blend_dens_weight_out[primitive_idx] += dw_step;
             }
             if (blend_dens_error_out != nullptr && gc.dens_error != 0.0f)
                 blend_dens_error_out[primitive_idx] += gc.dens_error;
@@ -1060,9 +1084,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     edge_score_out[primitive_idx] += es;
             }
             if (blend_peak_out != nullptr) {
-                const float bp = grad_geom[work_idx].blend_peak;
-                if (bp > 0.0f && bp > blend_peak_out[primitive_idx])
-                    blend_peak_out[primitive_idx] = bp;
+                if (bp_step > 0.0f && bp_step > blend_peak_out[primitive_idx])
+                    blend_peak_out[primitive_idx] = bp_step;
             }
             const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
             image_grad = make_float3(gc.color_r, gc.color_g, gc.color_b);
@@ -2114,6 +2137,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         int sky_render_alpha_w = 0;
         int sky_render_alpha_h = 0;
         float* rendered_count = nullptr;
+        float* window_contrib_views = nullptr;
+        float* window_expected_alpha = nullptr;
+        float* polish_window_vis = nullptr;
         float* dc_reg_loss_out = nullptr;
         float* scale_reg_loss_out = nullptr;
         float* erank_reg_loss_out = nullptr;
@@ -2676,6 +2702,29 @@ namespace fast_lfs::rasterization::kernels::backward {
             image_grad_loaded = make_float3(gc.color_r, gc.color_g, gc.color_b);
             if (geom_adam.rendered_count != nullptr)
                 geom_adam.rendered_count[primitive_idx] += 1.0f;
+            if (geom_adam.window_contrib_views != nullptr && (dens_weight_val > 0.0f || blend_peak_val > 0.0f))
+                geom_adam.window_contrib_views[primitive_idx] += 1.0f;
+            if (geom_adam.polish_window_vis != nullptr && dens_weight_val > 0.0f)
+                geom_adam.polish_window_vis[primitive_idx] += dens_weight_val;
+            if (geom_adam.window_expected_alpha != nullptr && dens_weight_val > 0.0f &&
+                projected_geometry != nullptr && projected_attrs != nullptr) {
+                const PackedMeanBBox geom_fp = projected_geometry[work_idx];
+                if (geom_fp.mean2d.x >= 0.0f && geom_fp.mean2d.x < w &&
+                    geom_fp.mean2d.y >= 0.0f && geom_fp.mean2d.y < h) {
+                    const float4 co = projected_attrs[work_idx].conic_opacity;
+                    const float det_c = co.x * co.z - co.y * co.y;
+                    const float eff_op = fmaxf(co.w - (1.0f / 255.0f), 0.0f);
+                    if (det_c > 1e-12f && eff_op > 0.0f && isfinite(det_c)) {
+                        const float bw = fmaxf(0.0f, fminf(static_cast<float>(geom_fp.pixel_bbox.y), w) -
+                                                         static_cast<float>(geom_fp.pixel_bbox.x));
+                        const float bh = fmaxf(0.0f, fminf(static_cast<float>(geom_fp.pixel_bbox.w), h) -
+                                                         static_cast<float>(geom_fp.pixel_bbox.z));
+                        const float a_exp = fminf(6.2831853f * rsqrtf(det_c) * eff_op, eff_op * bw * bh);
+                        if (a_exp > 0.0f && isfinite(a_exp))
+                            geom_adam.window_expected_alpha[primitive_idx] += a_exp;
+                    }
+                }
+            }
             if (geom_adam.edge_score_out != nullptr && grad_edge != nullptr) {
                 const float es = grad_edge[work_idx];
                 if (es != 0.0f)
