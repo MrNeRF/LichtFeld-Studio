@@ -18640,6 +18640,12 @@ INSTANTIATE_TEST_SUITE_P(KltCommit, KltGeometryEpochTest, ::testing::Bool(),
 
 namespace lfs::slam::engine {
     struct SlamEngineTestAccess {
+        static size_t repairAfterBa(SlamEngine& engine) {
+            return engine.repairOutlierKeyframes(true);
+        }
+        static void finalizeDegenerateKeyframes(SlamEngine& engine, bool retry) {
+            engine.finalizeDegenerateKeyframes(retry);
+        }
         static void markAtlasRoot(SlamEngine& engine, uint32_t id) {
             engine.atlas_submap_roots_.insert(id);
         }
@@ -19223,6 +19229,111 @@ TEST(SlamNativeEngine, GlobalBaDistinguishesDistantPointsFromUncertainNearDepth)
     check(1.0, 12.1, 9.5, 0.016, Expected::RecoverNear);
     check(1.0, 12.6, 9.5, 0.016, Expected::RecoverNear);
     check(1.0, 10.01, 8.0, 0.020, Expected::RecoverNear, View::NoisyPinhole);
+}
+
+TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeighbors) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required for GPU SIFT";
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const auto camera = CameraModel::fromMono(makePinhole(1280, 720, 820.0));
+    std::vector<SE3> truth(20);
+    for (size_t i = 0; i < truth.size(); ++i)
+        truth[i].t.x() = -0.08 * double(i);
+    std::vector<Eigen::Vector3d> points;
+    for (int i = 0; i < 80; ++i)
+        points.emplace_back(0.25 * (i % 10), 0.21 * (i / 10 - 4), 5.0 + 0.2 * (i % 7));
+    const auto descs = makeDistinctDescriptors(points.size(), 9234);
+
+    enum class Scenario { BrokenPair,
+                          SupportedTurn,
+                          BentNeighbor,
+                          Reset,
+                          Gap,
+                          WeakNeighbor,
+                          Partial,
+                          Disabled,
+                          ThreeAnchors,
+                          SingleSpike,
+                          Unprotected };
+    for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::BentNeighbor,
+                                Scenario::Reset, Scenario::Gap, Scenario::WeakNeighbor, Scenario::Partial,
+                                Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::SingleSpike}) {
+        SCOPED_TRACE(int(scenario));
+        auto observed = truth;
+        if (scenario == Scenario::BentNeighbor) {
+            // KF 8 is well observed but off the chord from 7 to 12, while 7 itself is unflagged.
+            observed[6].t.y() = -0.08;
+            observed[8].t.y() = 0.16;
+        }
+        auto poses = observed;
+        poses[9].t.y() = 0.52;
+        if (scenario != Scenario::SingleSpike)
+            poses[10].t.y() = -0.52;
+        if (scenario == Scenario::ThreeAnchors)
+            poses[8].t.y() = 0.1;
+        if (scenario == Scenario::SupportedTurn)
+            observed = poses;
+        auto fixture = buildSyntheticSubmap(0, camera, observed, points, descs, Sim3{}, 0.01, 71);
+        SlamEngine engine(camera, EngineConfig{}, std::stop_token{});
+        auto& map = engine.map();
+        map.moveDataFrom(std::move(*fixture.map));
+        const auto order = map.keyframe_order;
+        for (size_t i = 0; i < poses.size(); ++i) {
+            const auto kf = map.getKeyframe(order[i]);
+            kf->pose_cw = poses[i];
+            kf->loop_anchor = (i == 9 || i == 10) && scenario != Scenario::Unprotected;
+            if (scenario == Scenario::ThreeAnchors && i == 8)
+                kf->loop_anchor = true;
+            if (scenario == Scenario::Reset && i >= 10)
+                kf->spanning_root = order[10];
+            if (scenario == Scenario::Gap && i >= 8)
+                kf->timestamp += 3.0;
+            if (scenario == Scenario::Partial && i == 10)
+                std::fill(kf->descriptors.begin(), kf->descriptors.end(), 0);
+            if ((scenario == Scenario::WeakNeighbor && i == 8) ||
+                (scenario == Scenario::BrokenPair && (i == 9 || i == 10))) {
+                for (uint32_t j = scenario == Scenario::WeakNeighbor ? 24 : 4; j < kf->landmark_ids.size(); ++j)
+                    map.removeObservation(kf->id, j);
+            }
+        }
+        std::shared_ptr<Landmark> stale;
+        if (scenario == Scenario::BrokenPair) {
+            // This wrong two-view track loses both links when the first pose is repaired.
+            stale = map.createLandmark({2.0, 2.0, 1.0}, order[9], {0.5f, 0.5f, 0.5f});
+            map.addObservation(order[9], 0, stale->id);
+            map.addObservation(order[10], 0, stale->id);
+        }
+        // Stage 3C handles a single spike. The pair still needs the final pass.
+        // Other scenarios exercise the input to Stage 4 after the last global BA.
+        if (scenario == Scenario::SingleSpike || scenario == Scenario::BrokenPair)
+            EXPECT_EQ(Access::repairAfterBa(engine), scenario == Scenario::SingleSpike ? 1u : 0u);
+        Access::finalizeDegenerateKeyframes(engine, scenario != Scenario::Disabled);
+        if (stale)
+            EXPECT_TRUE(stale->erased);
+        ASSERT_EQ(map.numKeyframes(), poses.size() - (scenario == Scenario::Unprotected ? 2u : 0u));
+        EXPECT_EQ(map.numLandmarks(), points.size());
+        for (size_t i = 0; i < poses.size(); ++i) {
+            const auto kf = map.getKeyframe(order[i]);
+            if (scenario == Scenario::Unprotected && (i == 9 || i == 10)) {
+                EXPECT_FALSE(kf);
+                continue;
+            }
+            ASSERT_TRUE(kf);
+            const bool repair = scenario == Scenario::BrokenPair || scenario == Scenario::SingleSpike ||
+                                (scenario == Scenario::Partial && i == 9);
+            const auto& expected = repair ? observed[i] : poses[i];
+            if (scenario == Scenario::BrokenPair && (i == 9 || i == 10)) {
+                EXPECT_EQ(kf->landmark_ids, map.getKeyframe(order[8])->landmark_ids);
+                const auto retained = map.getLandmark(kf->landmark_ids.at(1));
+                ASSERT_TRUE(retained);
+                EXPECT_FALSE(retained->descriptor_dirty);
+            }
+            const auto& actual = kf->pose_cw;
+            EXPECT_LT((actual.center() - expected.center()).norm(), 0.002) << i;
+            EXPECT_LT((actual.R - expected.R).norm(), 0.001) << i;
+        }
+    }
 }
 
 TEST(SlamNativeEngine, ShortBaselineDefersWeakParallaxButKeepsNearForeground) {
