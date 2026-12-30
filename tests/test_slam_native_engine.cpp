@@ -12425,21 +12425,21 @@ TEST(EmbeddedGpsMotion, FlightScaleUsesClipTimeAndRejectsTurnsStopsAndSparseCove
         kf->source_local_timestamp = t;
         kf->pose_cw.t.x() = -(2.0 * t + 0.5 * t * t) / 4.0;
     }
-    const auto scale = estimateFlightScale(map, camera, metadata, {});
+    const auto scale = estimateFlightAlignment(map, camera, metadata, {});
     ASSERT_TRUE(scale);
-    EXPECT_NEAR(*scale, 4.0, 1e-10);
+    EXPECT_NEAR(scale->meters_per_unit, 4.0, 1e-10);
     auto& mid = *map.getKeyframe(2);
     mid.erased = true;
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
     mid.erased = false;
     mid.pose_cw.t.y() = 10.0;
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
     mid.pose_cw.t.y() = 0.0;
     track[3].horizontal_speed_mps = 0.0;
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
     track[3].horizontal_speed_mps = 5.0;
     map.getKeyframe(17)->source_local_timestamp += 3.0;
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
 }
 
 TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedScale) {
@@ -12455,7 +12455,7 @@ TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedSca
         kf->pose_cw.t.x() = -double(i);
     }
     // Two straight windows alone cannot establish the scale after a reset.
-    auto estimate = [&] { return estimateFlightScale(map, camera, metadata, {}); };
+    auto estimate = [&] { return estimateFlightAlignment(map, camera, metadata, {}); };
     EXPECT_FALSE(estimate());
     auto link = [&](uint32_t a, uint32_t b, uint32_t count) {
         map.getKeyframe(a)->covisibility[b] = count;
@@ -12468,7 +12468,7 @@ TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedSca
     link(19, 16, 24);
     const auto scale = estimate();
     ASSERT_TRUE(scale);
-    EXPECT_NEAR(*scale, 5.0, 1e-10);
+    EXPECT_NEAR(scale->meters_per_unit, 5.0, 1e-10);
     track[20].horizontal_speed_mps = 10.0;
     EXPECT_FALSE(estimate()); // An inconsistent window vetoes the result.
     track[20].horizontal_speed_mps = 5.0;
@@ -12488,6 +12488,70 @@ TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedSca
     link(23, 16, 24);
     link(24, 17, 24);
     EXPECT_TRUE(estimate());
+}
+
+TEST(EmbeddedGpsMotion, FlightHeightNeedsConsistentIndependentThreeDimensionalTracks) {
+    RecordingMetadata metadata;
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    const Eigen::Matrix3d rotation = Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    // Two helical climbs with different local altitude datums and origins.
+    for (uint32_t clip = 0; clip < 2; ++clip) {
+        auto& track = metadata.flight_tracks.emplace_back();
+        for (int i = 0; i <= 80; ++i) {
+            track.push_back({double(i), {}, 300.0 * clip + i, 1.2, 1.0});
+            auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+            kf->clip_id = clip;
+            kf->source_local_timestamp = i;
+            const Eigen::Vector3d center(12 * std::cos(i * 0.1) + 60 * clip, 12 * std::sin(i * 0.1), i);
+            kf->pose_cw.t = -rotation * center / 5.0;
+        }
+    }
+    const auto fit = estimateFlightAlignment(map, camera, metadata, {});
+    ASSERT_TRUE(fit);
+    EXPECT_NEAR(fit->meters_per_unit, 5.0, 0.02);
+    const auto& g = fit->gravity;
+    ASSERT_TRUE(g.available);
+    EXPECT_EQ(g.source, GravitySource::FlightHeight);
+    const glm::dvec3 down(0, std::sin(0.7), -std::cos(0.7));
+    EXPECT_LT(glm::length(g.down_map - down), 1e-6);
+    EXPECT_LT(glm::length(gravityOutputRotation(g, true) * down - glm::dvec3(0, 1, 0)), 1e-6);
+    EXPECT_EQ(gravityOutputRotation(g, false), glm::dmat3(1));
+
+    auto reject_height = [&](const RecordingMetadata& invalid) {
+        const auto result = estimateFlightAlignment(map, camera, invalid, {});
+        ASSERT_TRUE(result);
+        EXPECT_FALSE(result->gravity.available);
+    };
+    auto bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.relative_height_m = 0.0;
+    reject_height(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.front())
+        if (sample.time_s > 40.0)
+            sample.relative_height_m = 80.0 - sample.time_s;
+    reject_height(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.relative_height_m.reset();
+    reject_height(bad);
+    bad = metadata;
+    for (auto& track : bad.flight_tracks)
+        for (auto& sample : track)
+            sample.relative_height_m = -sample.time_s;
+    reject_height(bad); // A perfect inverted fit contradicts signed climb speed.
+    bad = metadata;
+    for (auto& track : bad.flight_tracks)
+        for (auto& sample : track)
+            sample.relative_height_m = sample.time_s + 0.85 * std::cos(0.65 * sample.time_s);
+    reject_height(bad); // Small relative to the climb, large on the weakest axis.
+    // A tilted plane can perfectly predict height but cannot determine up.
+    for (auto& [id, kf] : map.keyframes) {
+        const double t = kf->source_local_timestamp;
+        kf->pose_cw.t = -rotation * Eigen::Vector3d(1.2 * t, 3 * std::sin(0.1 * t), t) / 5.0;
+    }
+    reject_height(metadata);
 }
 
 TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCameras) {
@@ -12521,7 +12585,7 @@ TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCamera
     auto before = map.resolveTrajectoryPoses();
     const auto version = map.geometry_version;
     auto reject = [&](const RecordingMetadata& invalid) {
-        EXPECT_FALSE(estimateFlightScale(map, camera, invalid, {}));
+        EXPECT_FALSE(estimateFlightAlignment(map, camera, invalid, {}));
         EXPECT_EQ(map.geometry_version, version);
         EXPECT_DOUBLE_EQ(point->position.z(), 3);
         EXPECT_DOUBLE_EQ(map.getKeyframe(2)->pose_cw.t.x(), -1);
@@ -12543,8 +12607,8 @@ TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCamera
     reject(bad);
     std::stop_source stop;
     stop.request_stop();
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, stop.get_token()));
-    EXPECT_FALSE(estimateFlightScale(map, CameraModel::fromRig({}), metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, stop.get_token()));
+    EXPECT_FALSE(estimateFlightAlignment(map, CameraModel::fromRig({}), metadata, {}));
     map.getKeyframe(1)->spanning_root = 9;
     reject(metadata);
     map.getKeyframe(1)->spanning_root = 1;
@@ -12553,9 +12617,9 @@ TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCamera
     map.getKeyframe(1)->motion.position_enu.reset();
 
     metadata.flight_tracks.front()[1].horizontal_speed_mps = 30.0; // Single outlier.
-    const auto scale = estimateFlightScale(map, camera, metadata, {});
+    const auto scale = estimateFlightAlignment(map, camera, metadata, {});
     ASSERT_TRUE(scale);
-    engine.rescaleWorld(*scale);
+    engine.rescaleWorld(scale->meters_per_unit);
     EXPECT_EQ(map.geometry_version, version + 1);
     EXPECT_TRUE(map.publication_reset);
     EXPECT_DOUBLE_EQ(point->position.z(), 15);
@@ -12567,7 +12631,7 @@ TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCamera
         EXPECT_TRUE(after[i].R.isApprox(before[i].R));
         EXPECT_TRUE(map.resolvePose(map.trajectory[i]).t.isApprox(after[i].t));
     }
-    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
     EXPECT_EQ(map.geometry_version, version + 1);
 }
 

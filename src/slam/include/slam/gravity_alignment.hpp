@@ -20,6 +20,7 @@ namespace lfs::slam {
         VisualTrajectory = 2,
         VisualNormals = 3,
         Gps = 4,
+        FlightHeight = 5,
     };
     inline const char* gravitySourceName(GravitySource source) {
         switch (source) {
@@ -28,6 +29,7 @@ namespace lfs::slam {
         case GravitySource::VisualTrajectory: return "visual_trajectory";
         case GravitySource::VisualNormals: return "visual_normals";
         case GravitySource::Gps: return "gps";
+        case GravitySource::FlightHeight: return "flight_height";
         }
         return "none";
     }

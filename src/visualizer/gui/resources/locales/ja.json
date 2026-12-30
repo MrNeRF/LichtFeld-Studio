@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "ライブSLAMカメラプレビュー上のマスク領域を着色して除外範囲を確認します。"
   },
   "capture": {
+    "flight_height_alignment": "DJI の飛行高度から鉛直方向を推定",
     "range_reset_all_intervals": "すべての区間とフレーム密度をリセット",
     "range_reset_clip_intervals": "このクリップの区間をリセット",
     "range_keep_one_frame": "このクリップには少なくとも1フレームを残すか、リストからクリップを除外してください。",

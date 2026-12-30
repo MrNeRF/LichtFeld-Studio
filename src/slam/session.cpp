@@ -3225,7 +3225,16 @@ namespace lfs::slam {
                     ++state.bulk_revision;
                 }
             };
+            GravityAlignment flight_gravity;
             auto finish_run = [&]() {
+                // Output only. Never steer depth fusion or replace a measured
+                // orientation, a GPS alignment or a dense surface estimate.
+                if (state.phase == SlamPhase::Finished && !stop.stop_requested() && flight_gravity.available &&
+                    (state.gravity_alignment.source == GravitySource::None ||
+                     state.gravity_alignment.source == GravitySource::VisualTrajectory)) {
+                    flight_gravity.status = LOC("capture.flight_height_alignment");
+                    state.gravity_alignment = std::move(flight_gravity);
+                }
                 releaseSiftMatcherGpuCache();
                 releaseLearnedDepthRefineGpuCache();
                 state.running = false;
@@ -3738,9 +3747,10 @@ namespace lfs::slam {
                         state.source_color_matrix = options.color_matrix;
                         if (parallel_has_map && options.use_orientation && !par.gps_metric_report.valid &&
                             par.merge_report.submaps_disconnected == 0) {
-                            if (const auto scale = estimateFlightScale(*par.merged_map, par.merged_camera, refreshed_metadata, stop)) {
+                            if (auto flight = estimateFlightAlignment(*par.merged_map, par.merged_camera, refreshed_metadata, stop)) {
                                 std::lock_guard lock(par.merged_map->mutex);
-                                par.merged_map->rescaleWorld(*scale);
+                                par.merged_map->rescaleWorld(flight->meters_per_unit);
+                                flight_gravity = std::move(flight->gravity);
                             }
                         }
                         populateSnapshotFromMergedMap(par, state);
@@ -4525,7 +4535,7 @@ namespace lfs::slam {
                 if (decoder.joinable())
                     decoder.join();
                 const auto drain_begin = Clock::now();
-                tracker.finish(state, [&] { publish(state); }, {}, options.use_orientation ? &refreshed_metadata : nullptr);
+                flight_gravity = tracker.finish(state, [&] { publish(state); }, {}, options.use_orientation ? &refreshed_metadata : nullptr);
                 state.optimization_drain_seconds = seconds(drain_begin);
                 if (!stop.stop_requested() && !options.trajectory_output_dir.empty()) {
                     auto tracked = tracker.trackedTrajectoryPoses();

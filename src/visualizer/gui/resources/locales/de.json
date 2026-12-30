@@ -4518,6 +4518,7 @@
     "vis_mask_overlay_hint": "Maskierte Bereiche in der Live-SLAM-Kameravorschau einfärben, um ausgeschlossene Bereiche zu prüfen."
   },
   "capture": {
+    "flight_height_alignment": "Vertikale aus der DJI-Flughöhe geschätzt",
     "range_reset_all_intervals": "Alle Bereiche und die Bilddichte zurücksetzen",
     "range_reset_clip_intervals": "Intervalle dieses Clips zurücksetzen",
     "range_keep_one_frame": "Behalte mindestens ein Bild in diesem Clip oder schließe ihn über die Liste aus.",
