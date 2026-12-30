@@ -35,6 +35,9 @@ class SplatSimplifyPanel(Panel):
     def __init__(self):
         self._handle = None
         self._advanced = False
+        self._method = "voxel"
+        self._sparse_issue = ""
+        self._sparse_hint = ""
         self._last_label = ""
         self._simplify_target_count = 0
         self._simplify_target_touched = False
@@ -89,6 +92,10 @@ class SplatSimplifyPanel(Panel):
         model = ctx.create_data_model("splat_simplify")
         if model is None:
             return
+        model.bind("simplify_method", lambda: self._method, self._set_method)
+        model.bind_func("sparse_issue", lambda: self._sparse_issue)
+        model.bind_func("sparse_hint", lambda: self._sparse_hint)
+        model.bind_func("use_sparse", lambda: self._method != "voxel")
         model.bind_func("advanced", lambda: self._advanced)
         model.bind_event("toggle_advanced", self._toggle_advanced)
         model.bind_func("panel_label", lambda: lf.ui.tr("rendering_panel.section_simplify"))
@@ -151,7 +158,8 @@ class SplatSimplifyPanel(Panel):
         self._sync_simplify_task_state(force=True)
         self._reactive_binding.set_handle(self._handle).watch(
             RuntimeState.scene_generation, RuntimeState.selection_generation,
-            RuntimeState.splat_simplify_state, RuntimeState.language_generation, dirty="*")
+            RuntimeState.splat_simplify_state, RuntimeState.training_state, RuntimeState.language_generation,
+            refresh=self._refresh_sparse_status, dirty="*")
 
     def on_update(self, doc):
         self._sync_label()
@@ -177,6 +185,8 @@ class SplatSimplifyPanel(Panel):
             return False
 
         self._simplify_source_name = source_name
+        if source_name and self._temporal_source_selected():
+            self._set_method("voxel")
         self._simplify_original_count = source_count
         if source_count > 0:
             if self._simplify_target_touched and self._simplify_target_count > 0:
@@ -192,6 +202,7 @@ class SplatSimplifyPanel(Panel):
         if source_count <= 0 and not self._simplify_lod_base_touched:
             self._simplify_lod_base = DEFAULT_SIMPLIFY_LOD_BASE
         self._sync_simplify_scrub_spec()
+        self._refresh_sparse_status()
         self._dirty_model(
             "simplify_has_source",
             "simplify_source_name",
@@ -303,12 +314,37 @@ class SplatSimplifyPanel(Panel):
         node = scene.get_node(self._simplify_source_name) if scene and self._simplify_source_name else None
         return node is not None and getattr(node.splat_data(), "is_temporal", False)
 
+    def _set_method(self, value):
+        if value in ("voxel", "sparse", "sparse-merge") and value != self._method:
+            self._method = value
+            self._refresh_sparse_status()
+            self._dirty_model("simplify_method", "use_sparse")
+
+    def _refresh_sparse_status(self):
+        issue = hint = ""
+        if (self._method != "voxel" and self._simplify_source_name
+                and self._simplify_original_count > 0 and not self._simplify_task_active):
+            issue, count = lf.sparse_simplify_status(
+                self._simplify_source_name, self._compute_simplify_ratio(), self._method)
+            if not issue:
+                if count:
+                    hint = lf.ui.tr("scene.sparse_views").format(count=count)
+                elif self._method == "sparse-merge":
+                    hint = lf.ui.tr("scene.sparse_merge_hint")
+                else:
+                    hint = lf.ui.tr("scene.sparse_skip_views")
+        if self._sparse_issue == issue and self._sparse_hint == hint:
+            return
+        self._sparse_issue, self._sparse_hint = issue, hint
+        self._dirty_model("sparse_issue", "sparse_hint", "simplify_can_apply")
+
     def _can_run_simplify(self) -> bool:
         return bool(
             self._simplify_source_name
             and self._simplify_original_count > 0
             and self._compute_simplify_target_count() > 0
             and not self._simplify_task_active
+            and not self._sparse_issue
         )
 
     def _set_simplify_target_count(self, value):
@@ -319,6 +355,7 @@ class SplatSimplifyPanel(Panel):
             return
         self._simplify_target_count = next_value
         self._simplify_target_touched = True
+        self._refresh_sparse_status()
         self._dirty_model("simplify_target", "simplify_target_count", "simplify_output_name")
 
     def _simplify_progress_pct(self) -> str:
@@ -344,7 +381,17 @@ class SplatSimplifyPanel(Panel):
         progress = max(0.0, min(1.0, float(state.get("progress", 0.0))))
         progress_value = f"{progress:.4f}".rstrip("0").rstrip(".") or "0"
         stage = str(state.get("stage", "") or "")
+        if stage == "Pruning opacity":
+            stage = lf.ui.tr("scene.sparse_opacity")
+        elif stage == "Finding nearest splats":
+            stage = lf.ui.tr("scene.sparse_search")
+        elif stage == "Matching splats":
+            stage = lf.ui.tr("scene.sparse_match")
         error_text = str(state.get("error", "") or "")
+        if error_text == "No visible splats in the supplied views":
+            error_text = lf.ui.tr("scene.sparse_invisible")
+        elif error_text == "SPARSE requires finite input":
+            error_text = lf.ui.tr("scene.sparse_finite")
 
         changed = force or (
             active != self._simplify_task_active or
@@ -355,7 +402,9 @@ class SplatSimplifyPanel(Panel):
         if not changed:
             return False
 
-        self._simplify_task_active = active
+        if self._simplify_task_active != active:
+            self._simplify_task_active = active
+            self._refresh_sparse_status()
         self._simplify_progress_value = progress_value
         self._simplify_progress_stage = stage
         self._simplify_error_text = error_text
@@ -379,6 +428,7 @@ class SplatSimplifyPanel(Panel):
         self._dirty_model("simplify_show_error", "simplify_error_text")
         lf.simplify_splats(
             lf.get_selected_node_name(),
+            method=self._method,
             ratio=self._compute_simplify_ratio(),
             lod_base=self._compute_simplify_lod_base(),
             opacity_prune_threshold=self._compute_simplify_opacity_prune_threshold(),

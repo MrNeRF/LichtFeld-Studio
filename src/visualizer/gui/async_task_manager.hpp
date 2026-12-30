@@ -299,8 +299,14 @@ namespace lfs::vis {
             }
 
             // Splat simplification
+            [[nodiscard]] lfs::Result<std::vector<std::shared_ptr<core::Camera>>> sparseViews(
+                const core::Scene& scene, const core::SceneNode& source, const core::SplatSimplifyOptions& options) const;
+            [[nodiscard]] bool activeSimplificationUsesViews() const {
+                return isSplatSimplifyActive() && splat_simplify_state_.uses_views.load();
+            }
             void startSplatSimplify(const std::string& source_name,
                                     const lfs::core::SplatSimplifyOptions& options);
+            [[nodiscard]] std::optional<JobSnapshot> splatSimplifyJob() const { return jobs_.peek(splat_simplify_state_.job); }
             void pollSplatSimplifyCompletion();
             [[nodiscard]] bool isSplatSimplifyActive() const {
                 return jobs_.anyRunning(JobType::SplatSimplify);
@@ -571,16 +577,16 @@ namespace lfs::vis {
             void applyMesh2SplatResult();
 
             struct SplatSimplifyState {
+                std::atomic<bool> uses_views{false};
                 JobHandle job;
                 std::atomic<bool> completed{false};
-                std::atomic<bool> apply_pending{false};
                 mutable std::mutex mutex;
                 std::string source_name;
                 core::Uuid source_uuid;
                 uint64_t scene_epoch = 0;
                 std::string output_name;
                 std::unique_ptr<lfs::core::SplatData> result;
-                std::optional<std::jthread> thread;
+                std::future<void> worker;
             };
             SplatSimplifyState splat_simplify_state_;
             uint64_t splat_simplify_scene_epoch_ = 0;

@@ -114,6 +114,51 @@ def rendering_panel_module(monkeypatch):
     return module, state
 
 
+def test_sparse_localizes_invisible_model(rendering_panel_module):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+    state.error = "No visible splats in the supplied views"
+    panel._sync_simplify_task_state(force=True)
+    assert panel._simplify_error_text == "scene.sparse_invisible"
+
+
+def test_sparse_checks_native_availability_before_start(rendering_panel_module, monkeypatch):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+    state.selected_name = "Patio"
+    state.nodes["Patio"] = _make_splat_node(module.lf.scene.NodeType.SPLAT, "Patio", 100)
+    def status(name, ratio, method):
+        if method == "sparse-merge" or ratio == 0.5:
+            return "", 0
+        return ("", cameras) if cameras else ("No cameras", 0)
+
+    cameras = 0
+    monkeypatch.setattr(module.lf, "sparse_simplify_status", status, raising=False)
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: "Cameras: {count}" if key == "scene.sparse_views" else key)
+    panel._refresh_simplify_source(force=True)
+    panel._set_method("sparse")
+    assert panel._sparse_hint == "scene.sparse_skip_views"
+    panel._set_simplify_target_count(10)
+    assert panel._sparse_issue == "No cameras" and not panel._sparse_hint
+    panel._start_simplify()
+    assert not state.simplify_calls
+    cameras = 71
+    panel._refresh_sparse_status()
+    assert panel._sparse_hint == "Cameras: 71" and panel._can_run_simplify()
+    panel._set_simplify_target_count(50)
+    assert panel._sparse_hint == "scene.sparse_skip_views"
+    panel._start_simplify()
+    assert state.simplify_calls[0][1]["method"] == "sparse"
+    panel._set_method("sparse-merge")
+    assert panel._sparse_hint == "scene.sparse_merge_hint"
+    panel._set_simplify_target_count(10)
+    panel._start_simplify()
+    assert state.simplify_calls[1][1]["method"] == "sparse-merge"
+    assert state.simplify_calls[1][1]["ratio"] == pytest.approx(0.1)
+
+
 def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_panel_module):
     module, state = rendering_panel_module
     panel = module.SplatSimplifyPanel()
@@ -150,6 +195,7 @@ def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_pa
             {
                 "ratio": pytest.approx(100_000 / 608_640),
                 "lod_base": pytest.approx(3.5),
+                "method": "voxel",
                 "opacity_prune_threshold": pytest.approx(0.35),
             },
         )

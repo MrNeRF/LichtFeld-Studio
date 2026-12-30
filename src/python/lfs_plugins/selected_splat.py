@@ -45,6 +45,10 @@ def active_splat_node(*, allow_sequence_frame=False):
     if splat is None:
         return None, "", 0
 
+    # While refining, use the published training count instead of reading live tensors.
+    if selected_name == getattr(scene, "training_model_node_name", "") and lf.is_training_active():
+        return node, selected_name, int(lf.get_num_gaussians())
+
     try:
         count = int(splat.visible_count())
     except Exception:

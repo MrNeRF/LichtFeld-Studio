@@ -45,6 +45,7 @@
 #include "nanoflann.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
+#include "operator/ops/model_snapshot.hpp"
 #include "project/session_state.hpp"
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
@@ -62,6 +63,7 @@
 #include "sequencer/sequencer_controller.hpp"
 #include "shaders/shader_service.hpp"
 #include "training/noise_infill.hpp"
+#include "training/splat_simplify.hpp"
 #include "training/training_manager.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
@@ -1280,9 +1282,8 @@ namespace lfs::vis::gui {
 
         if (isSplatSimplifyActive())
             cancelSplatSimplify();
-        if (splat_simplify_state_.thread && splat_simplify_state_.thread->joinable())
-            splat_simplify_state_.thread->join();
-        splat_simplify_state_.thread.reset();
+        if (splat_simplify_state_.worker.valid())
+            splat_simplify_state_.worker.wait();
         cancelCameraSelection();
         if (camera_selection_state_.thread && camera_selection_state_.thread->joinable())
             camera_selection_state_.thread->join();
@@ -2295,7 +2296,6 @@ namespace lfs::vis::gui {
                    return !splat_load_state_.completions.empty();
                }() ||
                mesh2splat_state_.pending.load(std::memory_order_acquire) ||
-               splat_simplify_state_.apply_pending.load(std::memory_order_acquire) ||
                splat_simplify_state_.completed.load(std::memory_order_acquire) ||
                camera_selection_state_.completion.load(std::memory_order_acquire) !=
                    CameraSelectionState::Completion::Idle ||
@@ -4984,6 +4984,39 @@ namespace lfs::vis::gui {
             replacement();
     }
 
+    lfs::Result<std::vector<std::shared_ptr<core::Camera>>> AsyncTaskManager::sparseViews(
+        const core::Scene& scene, const core::SceneNode& source, const core::SplatSimplifyOptions& options) const {
+        const auto unavailable = [](const std::string_view message) {
+            return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition, .domain = lfs::ErrorDomain::Rendering, .user_message = std::string(message), .detection = LFS_SOURCE_SITE_CURRENT()});
+        };
+        if (source.type != core::NodeType::SPLAT || !source.model || source.model->temporal_time_range || source.model->temporal_rows ||
+            source.model->playback_timeline || (source.model->lod_tree && source.model->lod_tree->has_tree()))
+            return unavailable(LOC("scene.sparse_model"));
+        std::vector<std::shared_ptr<core::Camera>> views;
+        // Preview must not read live tensors while refinement changes the topology.
+        const auto count = static_cast<int>(source.id == scene.getTrainingModelNodeId()
+                                                ? scene.getTrainingModelGaussianCount()
+                                                : source.model->visible_count());
+        if (!count)
+            return unavailable(LOC("scene.sparse_model"));
+        if (!core::simplify_requires_views(count, options))
+            return views;
+        const auto* trainer = viewer_->getTrainerManager();
+        if (viewer_->isTrainingStartPending() || (trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())))
+            return unavailable(LOC("scene.sparse_training"));
+        const auto frame = scene.getWorldTransform(source.id);
+        for (const auto* node : scene.getNodes()) {
+            if (node->type != core::NodeType::CAMERA || !node->training_enabled || !node->camera || node->camera->split() == core::CameraSplit::Eval)
+                continue;
+            if (scene.getWorldTransform(node->id) != frame || !core::valid_sparse_view(*node->camera))
+                return unavailable(LOC("scene.sparse_incompatible"));
+            views.push_back(node->camera);
+        }
+        if (views.empty())
+            return unavailable(LOC("scene.sparse_unavailable"));
+        return views;
+    }
+
     void AsyncTaskManager::startSplatSimplify(const std::string& source_name,
                                               const lfs::core::SplatSimplifyOptions& options) {
         if (isSplatSimplifyActive()) {
@@ -4992,6 +5025,7 @@ namespace lfs::vis::gui {
         }
 
         struct SimplifyCapture {
+            std::vector<std::shared_ptr<core::Camera>> views;
             std::unique_ptr<lfs::core::SplatData> model;
             std::string source_name;
             core::Uuid source_uuid;
@@ -5025,15 +5059,22 @@ namespace lfs::vis::gui {
                 const auto* parent = scene.getNodeById(node->parent_id);
                 if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
                     return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                // Only the snapshot reads trainer-owned tensors. Release before dispatching the worker.
+                const op::ModelReadGuard read(node->id == scene.getTrainingModelNodeId() ? viewer_->getTrainer() : nullptr);
                 if (node->model->temporal_time_range && !node->model->has_temporal_motion())
                     return std::unexpected(LOC("scene.simplify_temporal_motion_unavailable"));
 
-                const auto input_count = static_cast<int64_t>(node->model->visible_count());
-                const auto target_count = std::clamp<int64_t>(
-                    static_cast<int64_t>(std::ceil(std::clamp(options.ratio, 0.0, 1.0) * static_cast<double>(input_count))),
-                    int64_t{1},
-                    std::max<int64_t>(int64_t{1}, input_count));
+                std::vector<std::shared_ptr<core::Camera>> views;
+                if (options.method != core::SplatSimplifyMethod::Voxel) {
+                    auto cameras = sparseViews(scene, *node, options);
+                    if (!cameras)
+                        return std::unexpected(std::string(cameras.error().user_message()));
+                    for (const auto& camera : *cameras)
+                        views.push_back(std::make_shared<core::Camera>(*camera, camera->world_view_transform().clone()));
+                }
+                const auto target_count = core::simplify_target_count(static_cast<int>(node->model->visible_count()), options);
                 return SimplifyCapture{
+                    .views = std::move(views),
                     .model = std::make_unique<lfs::core::SplatData>(node->model->clone()),
                     .source_name = node->name,
                     .source_uuid = node->uuid,
@@ -5057,11 +5098,7 @@ namespace lfs::vis::gui {
             return;
         }
 
-        if (splat_simplify_state_.thread && splat_simplify_state_.thread->joinable()) {
-            splat_simplify_state_.thread->join();
-            splat_simplify_state_.thread.reset();
-        }
-
+        splat_simplify_state_.uses_views.store(!capture->views.empty());
         if (!beginJob(
                 splat_simplify_state_.job,
                 JobType::SplatSimplify,
@@ -5069,7 +5106,6 @@ namespace lfs::vis::gui {
             return;
         }
         splat_simplify_state_.completed.store(false);
-        splat_simplify_state_.apply_pending.store(false);
         {
             const std::lock_guard lock(splat_simplify_state_.mutex);
             splat_simplify_state_.source_name = capture->source_name;
@@ -5083,65 +5119,86 @@ namespace lfs::vis::gui {
         auto opts = options;
         publishSplatSimplifyState();
         const auto job = splat_simplify_state_.job;
-        splat_simplify_state_.thread.emplace([this, job, opts, input = std::move(input)](std::stop_token stop_token) mutable {
-            jobs_.work(job);
-            bool worker_cancelled = false;
-            std::string worker_error;
-            auto progress_cb = [this, job, &stop_token](const float progress, const std::string& stage) -> bool {
-                if (stop_token.stop_requested() || jobs_.cancelRequested(job))
-                    return false;
-                jobs_.report(job, progress, stage);
-                publishSplatSimplifyState();
-                return true;
-            };
+        try {
+            splat_simplify_state_.worker = std::async(std::launch::async, [this, job, opts, views = std::move(capture->views), input = std::move(input)]() mutable {
+                const ScopeExit done([this] {
+                    splat_simplify_state_.completed.store(true, std::memory_order_release);
+                    wakeMainThreadForAsyncWork();
+                });
+                jobs_.work(job);
+                bool worker_cancelled = false;
+                std::string worker_error;
+                auto progress_cb = [this, job](const float progress, const std::string& stage) -> bool {
+                    if (jobs_.cancelRequested(job))
+                        return false;
+                    jobs_.report(job, progress, stage);
+                    publishSplatSimplifyState();
+                    return true;
+                };
 
-            auto result = lfs::core::simplify_splats(*input, opts, progress_cb);
-            if (result) {
-                {
-                    const std::lock_guard lock(splat_simplify_state_.mutex);
-                    splat_simplify_state_.result = std::move(*result);
+                auto result = lfs::training::simplify_model(*input, opts, views, progress_cb);
+                // Retire CUDA resources before the viewer can join this worker.
+                views.clear();
+                input.reset();
+                if (result) {
+                    {
+                        const std::lock_guard lock(splat_simplify_state_.mutex);
+                        splat_simplify_state_.result = std::move(*result);
+                    }
+                    jobs_.report(
+                        job, 1.0F, LOC(lichtfeld::Strings::Runtime::TASK_APPLYING));
+                    publishSplatSimplifyState();
+                } else {
+                    worker_cancelled =
+                        jobs_.cancelRequested(job) ||
+                        result.error().code() == lfs::ErrorCode::Cancelled;
+                    worker_error = worker_cancelled
+                                       ? std::string{}
+                                       : std::string(result.error().user_message());
+                    jobs_.report(
+                        job, std::nullopt,
+                        worker_cancelled ? LOC(lichtfeld::Strings::Runtime::TASK_CANCELLED)
+                                         : LOC(lichtfeld::Strings::Runtime::TASK_FAILED),
+                        worker_error);
+                    publishSplatSimplifyState();
                 }
-                jobs_.report(
-                    job, 1.0F, LOC(lichtfeld::Strings::Runtime::TASK_APPLYING));
-                splat_simplify_state_.apply_pending.store(true, std::memory_order_release);
-                publishSplatSimplifyState();
-            } else {
-                worker_cancelled =
-                    jobs_.cancelRequested(job) ||
-                    stop_token.stop_requested() ||
-                    result.error() == "Cancelled";
-                worker_error = worker_cancelled
-                                   ? std::string{}
-                                   : result.error();
-                jobs_.report(
-                    job, std::nullopt,
-                    worker_cancelled ? LOC(lichtfeld::Strings::Runtime::TASK_CANCELLED)
-                                     : LOC(lichtfeld::Strings::Runtime::TASK_FAILED),
+                jobs_.finishWork(
+                    job, worker_cancelled,
                     worker_error);
-                publishSplatSimplifyState();
-            }
-            jobs_.finishWork(
-                job, worker_cancelled,
-                worker_error);
-            splat_simplify_state_.completed.store(true, std::memory_order_release);
-            wakeMainThreadForAsyncWork();
-        });
+            });
+        } catch (const std::exception& e) {
+            LOG_ERROR("Cannot launch splat simplification: {}", e.what());
+            jobs_.failed(job, e.what(), LOC(lichtfeld::Strings::Runtime::TASK_FAILED));
+            publishSplatSimplifyState();
+        }
     }
 
     void AsyncTaskManager::pollSplatSimplifyCompletion() {
-        if (splat_simplify_state_.apply_pending.exchange(false, std::memory_order_acq_rel)) {
-            if (splat_simplify_state_.thread && splat_simplify_state_.thread->joinable()) {
-                splat_simplify_state_.thread->join();
-                splat_simplify_state_.thread.reset();
-            }
-
+        if (!splat_simplify_state_.completed.load(std::memory_order_acquire))
+            return;
+        // As with collision jobs, keep pumping viewer events until worker teardown is done.
+        auto& worker = splat_simplify_state_.worker;
+        if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            wakeMainThreadForAsyncWork();
+            return;
+        }
+        splat_simplify_state_.completed.store(false);
+        try {
+            if (worker.valid())
+                worker.get();
+        } catch (const std::exception& e) {
+            LOG_ERROR("Splat simplification worker failed: {}", e.what());
+            jobs_.failed(splat_simplify_state_.job, e.what(), LOC(lichtfeld::Strings::Runtime::TASK_FAILED));
+            publishSplatSimplifyState();
+            return;
+        }
+        if (splat_simplify_state_.result) {
             auto* const scene_manager = viewer_->getSceneManager();
             if (!scene_manager) {
                 LOG_ERROR("Splat simplify: no scene manager");
                 jobs_.failed(
                     splat_simplify_state_.job,
                     "No scene manager");
-                splat_simplify_state_.completed.store(false);
                 publishSplatSimplifyState();
                 return;
             }
@@ -5167,17 +5224,6 @@ namespace lfs::vis::gui {
                 jobs_.report(splat_simplify_state_.job, std::nullopt,
                              LOC(lichtfeld::Strings::Runtime::TASK_CANCELLED));
                 jobs_.canceled(splat_simplify_state_.job);
-                splat_simplify_state_.completed.store(false);
-                publishSplatSimplifyState();
-                return;
-            }
-
-            if (!result) {
-                LOG_ERROR("Splat simplify: missing result payload");
-                jobs_.failed(
-                    splat_simplify_state_.job,
-                    "Missing result payload");
-                splat_simplify_state_.completed.store(false);
                 publishSplatSimplifyState();
                 return;
             }
@@ -5195,19 +5241,10 @@ namespace lfs::vis::gui {
                 jobs_.completed(
                     splat_simplify_state_.job);
             }
-            splat_simplify_state_.completed.store(false);
             publishSplatSimplifyState();
             return;
         }
 
-        if (!splat_simplify_state_.completed.load())
-            return;
-
-        if (splat_simplify_state_.thread && splat_simplify_state_.thread->joinable()) {
-            splat_simplify_state_.thread->join();
-            splat_simplify_state_.thread.reset();
-        }
-        splat_simplify_state_.completed.store(false);
         if (const auto state =
                 jobs_.update(
                     splat_simplify_state_.job);
@@ -5234,9 +5271,6 @@ namespace lfs::vis::gui {
             splat_simplify_state_.job,
             LOC(lichtfeld::Strings::Runtime::TASK_CANCELLING));
         publishSplatSimplifyState();
-        if (splat_simplify_state_.thread) {
-            splat_simplify_state_.thread->request_stop();
-        }
     }
 
     namespace {

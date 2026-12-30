@@ -3622,6 +3622,8 @@ namespace lfs::vis::gui {
         if (node->type == core::NodeType::SPLAT) {
             items.push_back(makeAction(tr("export.export") + "...",
                                        prefixedAction(std::format("export_splat:{}", node_id)), !items.empty()));
+            if (node->model)
+                items.push_back(makeAction(tr("rendering_panel.section_simplify"), prefixedAction(std::format("simplify:{}", node_id))));
         }
         if (selected_ids_.size() == 2 && selected_ids_.contains(node_id)) {
             const auto other = std::ranges::find_if(selected_ids_, [node_id](const auto id) { return id != node_id; });
@@ -4152,13 +4154,18 @@ namespace lfs::vis::gui {
                 return;
             scene_manager->selectNode(node->name);
             op::operators().invoke("lfs_plugins.file_menu.CollisionOperator");
-        } else if (kind == "export_splat" && parts.size() >= 2) {
+        } else if ((kind == "export_splat" || kind == "simplify") && parts.size() >= 2) {
             core::NodeId id = core::NULL_NODE;
             if (!parseNodeId(parts[1], id))
                 return;
             const auto* node = scene->getNodeById(id);
             if (!node || node->type != core::NodeType::SPLAT)
                 return;
+            if (kind == "simplify") {
+                scene_manager->selectNode(id);
+                PanelRegistry::instance().set_panel_enabled("lfs.splat_simplify", true);
+                return;
+            }
             if (!selected_ids_.contains(id)) {
                 scene_manager->clearSelection();
                 scene_manager->selectNode(node->name);
