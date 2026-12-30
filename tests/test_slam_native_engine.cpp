@@ -12409,6 +12409,168 @@ TEST(SubmapMerge, RobustAutoPinholeClusteringAbsorbsUnlockedOutliersAndSeparates
     }
 }
 
+TEST(EmbeddedGpsMotion, FlightScaleUsesClipTimeAndRejectsTurnsStopsAndSparseCoverage) {
+    RecordingMetadata metadata;
+    auto& track = metadata.flight_tracks.emplace_back();
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    // Clip-local t starts at 2.25 s. Speed = 2 + t, so the exact integrated
+    // distance is quadratic. Neither whole cues nor global timestamps suffice.
+    for (int i = 0; i <= 20; ++i)
+        track.push_back({double(i), {}, {}, 2.0 + i, 0.0});
+    for (int i = 0; i <= 16; ++i) {
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        const double t = 2.25 + i;
+        kf->timestamp = 200.0 + t;
+        kf->source_local_timestamp = t;
+        kf->pose_cw.t.x() = -(2.0 * t + 0.5 * t * t) / 4.0;
+    }
+    const auto scale = estimateFlightScale(map, camera, metadata, {});
+    ASSERT_TRUE(scale);
+    EXPECT_NEAR(*scale, 4.0, 1e-10);
+    auto& mid = *map.getKeyframe(2);
+    mid.erased = true;
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    mid.erased = false;
+    mid.pose_cw.t.y() = 10.0;
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    mid.pose_cw.t.y() = 0.0;
+    track[3].horizontal_speed_mps = 0.0;
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    track[3].horizontal_speed_mps = 5.0;
+    map.getKeyframe(17)->source_local_timestamp += 3.0;
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+}
+
+TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedScale) {
+    RecordingMetadata metadata;
+    auto& track = metadata.flight_tracks.emplace_back();
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    for (int i = 0; i < 22; ++i) {
+        track.push_back({double(i), {}, {}, 5.0, 0.0});
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        kf->spanning_root = i < 17 ? 1 : 18;
+        kf->source_local_timestamp = i;
+        kf->pose_cw.t.x() = -double(i);
+    }
+    // Two straight windows alone cannot establish the scale after a reset.
+    auto estimate = [&] { return estimateFlightScale(map, camera, metadata, {}); };
+    EXPECT_FALSE(estimate());
+    auto link = [&](uint32_t a, uint32_t b, uint32_t count) {
+        map.getKeyframe(a)->covisibility[b] = count;
+        map.getKeyframe(b)->covisibility[a] = count;
+    };
+    link(18, 17, 24);
+    link(19, 17, 24);
+    link(19, 16, 1);
+    EXPECT_FALSE(estimate()); // One external view and a weak fallback edge.
+    link(19, 16, 24);
+    const auto scale = estimate();
+    ASSERT_TRUE(scale);
+    EXPECT_NEAR(*scale, 5.0, 1e-10);
+    track[20].horizontal_speed_mps = 10.0;
+    EXPECT_FALSE(estimate()); // An inconsistent window vetoes the result.
+    track[20].horizontal_speed_mps = 5.0;
+    track[1].horizontal_speed_mps.reset();
+    EXPECT_FALSE(estimate()); // The short segment cannot supply a missing vote.
+    track[1].horizontal_speed_mps = 5.0;
+    for (int i = 22; i < 27; ++i) {
+        track.push_back({double(i), {}, {}, 5.0, 0.0});
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        kf->spanning_root = 23;
+        kf->source_local_timestamp = i;
+        kf->pose_cw.t.x() = -double(i);
+    }
+    link(23, 21, 24);
+    link(24, 22, 24);
+    EXPECT_FALSE(estimate()); // A chain of short segments is not independent support.
+    link(23, 16, 24);
+    link(24, 17, 24);
+    EXPECT_TRUE(estimate());
+}
+
+TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCameras) {
+    RecordingMetadata metadata;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    SlamEngine engine(camera, EngineConfig{.deterministic_ordered_mapping = true}, {});
+    auto& map = engine.map();
+    for (uint32_t clip = 0; clip < 2; ++clip) {
+        auto& samples = metadata.flight_tracks.emplace_back();
+        for (int i = 0; i <= 12; ++i) {
+            // Same local times, different speeds. The distance from home is constant.
+            const double rate = clip == 0 ? 1.0 : 2.0;
+            samples.push_back({double(i), 50.0, {}, 3.0 * rate, -4.0 * rate});
+            auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+            kf->frame_id = 100 * clip + 2 * i;
+            kf->timestamp = 100.0 * clip + i;
+            kf->clip_id = clip;
+            kf->source_local_timestamp = i;
+            kf->pose_cw.t.x() = -(100.0 * clip + i * rate);
+            kf->map_units_per_meter = 0.2;
+            map.recordTrackedPose(kf->frame_id, kf->timestamp, kf->id, kf->pose_cw, i == 0, clip);
+            if (i < 12) {
+                auto mid = kf->pose_cw;
+                mid.t.x() -= 0.5 * rate;
+                mid.t.y() = 0.125;
+                map.recordTrackedPose(kf->frame_id + 1, kf->timestamp + 0.5, kf->id, mid, false, clip);
+            }
+        }
+    }
+    auto point = map.createLandmark({1, 2, 3}, 1, {});
+    auto before = map.resolveTrajectoryPoses();
+    const auto version = map.geometry_version;
+    auto reject = [&](const RecordingMetadata& invalid) {
+        EXPECT_FALSE(estimateFlightScale(map, camera, invalid, {}));
+        EXPECT_EQ(map.geometry_version, version);
+        EXPECT_DOUBLE_EQ(point->position.z(), 3);
+        EXPECT_DOUBLE_EQ(map.getKeyframe(2)->pose_cw.t.x(), -1);
+    };
+    reject({});
+    auto bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.vertical_speed_mps = 0.0;
+    reject(bad); // Neither clip can impose its scale on the other.
+    bad = metadata;
+    bad.flight_tracks.back().erase(bad.flight_tracks.back().begin() + 2, bad.flight_tracks.back().end() - 2);
+    reject(bad);
+    bad = metadata;
+    bad.flight_tracks.front()[4].time_s = 3.0;
+    reject(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.front())
+        sample.horizontal_speed_mps.reset();
+    reject(bad);
+    std::stop_source stop;
+    stop.request_stop();
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, stop.get_token()));
+    EXPECT_FALSE(estimateFlightScale(map, CameraModel::fromRig({}), metadata, {}));
+    map.getKeyframe(1)->spanning_root = 9;
+    reject(metadata);
+    map.getKeyframe(1)->spanning_root = 1;
+    map.getKeyframe(1)->motion.position_enu = Eigen::Vector3d::Zero();
+    reject(metadata);
+    map.getKeyframe(1)->motion.position_enu.reset();
+
+    metadata.flight_tracks.front()[1].horizontal_speed_mps = 30.0; // Single outlier.
+    const auto scale = estimateFlightScale(map, camera, metadata, {});
+    ASSERT_TRUE(scale);
+    engine.rescaleWorld(*scale);
+    EXPECT_EQ(map.geometry_version, version + 1);
+    EXPECT_TRUE(map.publication_reset);
+    EXPECT_DOUBLE_EQ(point->position.z(), 15);
+    EXPECT_DOUBLE_EQ(map.getKeyframe(2)->map_units_per_meter, 1);
+    const auto after = map.resolveTrajectoryPoses();
+    ASSERT_EQ(before.size(), after.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+        EXPECT_TRUE(after[i].t.isApprox(before[i].t * 5.0));
+        EXPECT_TRUE(after[i].R.isApprox(before[i].R));
+        EXPECT_TRUE(map.resolvePose(map.trajectory[i]).t.isApprox(after[i].t));
+    }
+    EXPECT_FALSE(estimateFlightScale(map, camera, metadata, {}));
+    EXPECT_EQ(map.geometry_version, version + 1);
+}
+
 TEST(EmbeddedGpsMotion, CaptureMotionParsesEnuInterpolatesAndSharesOriginAcrossClips) {
     constexpr double kLat0 = 10.0;
     constexpr double kLon0 = 20.0;
@@ -12679,12 +12841,21 @@ TEST(EmbeddedGpsMotion, SlamEngineRecoversGpsTimeOffsetAndRescalesToMetricMeters
     for (const auto& kf : kfs)
         map.updateCovisibility(kf->id);
 
+    // The tracker publishes the live camera separately from the map.
+    FrameData live;
+    live.frame_id = kfs.back()->frame_id;
+    live.timestamp = kfs.back()->timestamp;
+    live.pose_cw = scaled_poses.back();
+    (void)eng.processFrame(live);
+    ASSERT_TRUE(eng.currentFrame().pose_cw.t.isApprox(scaled_poses.back().t));
     (void)eng.finish();
 
     const auto& gps_rep = eng.lastGpsMetricReport();
     EXPECT_TRUE(gps_rep.valid);
     EXPECT_TRUE(gps_rep.rescaled);
     EXPECT_NEAR(gps_rep.time_offset_s, true_dt_shift, 0.10);
+    EXPECT_TRUE(eng.currentFrame().pose_cw.t.isApprox(scaled_poses.back().t * gps_rep.scale_applied));
+    EXPECT_TRUE(eng.currentFrame().pose_cw.R.isApprox(scaled_poses.back().R));
 
     double gt_chord = 0.0;
     double est_chord = 0.0;

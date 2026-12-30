@@ -355,6 +355,8 @@ namespace lfs::slam::engine {
         // One independent measurement per pair, expressed in current camera units.
         std::map<std::pair<uint32_t, uint32_t>, Sim3> loop_measurements;
         void recordLoop(uint32_t i, uint32_t j, const Sim3& i_from_j);
+        // Uniform change of world units on a finished free-scale map. Caller holds mutex.
+        void rescaleWorld(double scale);
         template <typename CameraScale>
         void rescaleCameraUnits(CameraScale factor) {
             for (auto& [id, kf] : keyframes)

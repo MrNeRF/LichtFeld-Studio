@@ -22,6 +22,9 @@
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/common.h>
+#include <libavutil/intreadwrite.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/spherical.h>
 #include <libavutil/stereo3d.h>
 }
@@ -94,6 +97,86 @@ namespace lfs::slam {
             std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             bool interrupted() const { return stop.stop_requested() || std::chrono::steady_clock::now() >= deadline; }
         };
+
+        // The legacy DJI text track is independent of the GPS fixes used by the mapper.
+        // Use the existing container index at the end of inspection. Never scan video
+        // packets looking for optional subtitles or guess between multiple text tracks.
+        void readDjiFlightTrack(AVFormatContext& input, RecordingMetadata& metadata, const ReadBudget& budget) {
+            auto& report = metadata.report;
+            if (!input.pb || !(input.pb->seekable & AVIO_SEEKABLE_NORMAL) || report.at("video_tracks").size() != 1)
+                return;
+            AVStream* text = nullptr;
+            for (unsigned i = 0; i < input.nb_streams; ++i) {
+                auto* stream = input.streams[i];
+                if (stream->codecpar->codec_id != AV_CODEC_ID_MOV_TEXT)
+                    continue;
+                if (text)
+                    return;
+                text = stream;
+            }
+            if (!text || text->time_base.num <= 0 || text->time_base.den <= 0)
+                return;
+            constexpr int kMaxFlightSamples = 8192;
+            const int count = avformat_index_get_entries_count(text);
+            if (count < 2 || count > kMaxFlightSamples || budget.interrupted())
+                return;
+            const auto* video = input.streams[report.at("video_tracks").front().at("stream_index").get<unsigned>()];
+            if (video->time_base.num <= 0 || video->time_base.den <= 0)
+                return;
+            const int64_t start = video->start_time == AV_NOPTS_VALUE ? 0 : video->start_time;
+            const int64_t end = av_sat_add64(start, std::max<int64_t>(0, video->duration));
+            const auto file_size = avio_size(input.pb);
+            // This is the last read on this private context. Avoid filling a full
+            // read-ahead buffer for each tiny sample interleaved with video data.
+            input.pb->direct = 1;
+            nlohmann::json samples = nlohmann::json::array();
+            std::vector<DjiFlightSample> track;
+            std::array<uint8_t, 1024> packet{};
+            int64_t previous_pts = AV_NOPTS_VALUE;
+            for (int i = 0; i < count; ++i) {
+                if (budget.interrupted() || (i >= 4 && previous_pts == AV_NOPTS_VALUE))
+                    return;
+                const auto* entry = avformat_index_get_entry(text, i);
+                if (!entry || entry->pos < 0 || entry->pos > file_size || entry->size > file_size - entry->pos ||
+                    entry->timestamp == AV_NOPTS_VALUE || (entry->flags & AVINDEX_DISCARD_FRAME) ||
+                    entry->size < 2 || size_t(entry->size) > packet.size())
+                    return;
+                if (avio_seek(input.pb, entry->pos, SEEK_SET) != entry->pos ||
+                    avio_read(input.pb, packet.data(), entry->size) != entry->size)
+                    return;
+                const size_t size = AV_RB16(packet.data());
+                if (size + 2 > size_t(entry->size))
+                    return;
+                const std::string_view body(reinterpret_cast<const char*>(packet.data() + 2), size);
+                auto sample = parseDjiFlightSample(body.substr(0, body.find('\0')));
+                if (!sample)
+                    continue;
+                if (entry->timestamp <= previous_pts)
+                    return;
+                previous_pts = entry->timestamp;
+                // Edited clips may retain cues outside the video presentation interval.
+                if (av_compare_ts(previous_pts, text->time_base, start, video->time_base) < 0)
+                    continue;
+                if (video->duration > 0 && av_compare_ts(previous_pts, text->time_base, end, video->time_base) >= 0)
+                    break;
+                sample->time_s = std::max(0.0, previous_pts * av_q2d(text->time_base) - start * av_q2d(video->time_base));
+                track.push_back(*sample);
+                auto& row = samples.emplace_back(nlohmann::json{{"time_s", sample->time_s}});
+                if (sample->distance_m)
+                    row["distance_m"] = *sample->distance_m;
+                if (sample->relative_height_m)
+                    row["relative_height_m"] = *sample->relative_height_m;
+                if (sample->horizontal_speed_mps)
+                    row["horizontal_speed_mps"] = *sample->horizontal_speed_mps;
+                if (sample->vertical_speed_mps)
+                    row["vertical_speed_mps"] = *sample->vertical_speed_mps;
+            }
+            if (samples.size() >= 2 && !budget.interrupted()) {
+                report["dji_flight_samples"] = std::move(samples);
+                if (!metadata.srt && !metadata.gpmf)
+                    metadata.flight_tracks.push_back(std::move(track));
+            }
+        }
 
         std::optional<double> parseIso8601EpochSeconds(const std::string_view text) {
             if (text.size() < 19)
@@ -648,6 +731,7 @@ namespace lfs::slam {
                     result.srt = std::make_shared<const SrtMetadata>(std::move(*srt));
                 }
             }
+            readDjiFlightTrack(*raw, result, budget);
             populateAutoPinholeCalibration(result);
             annotateClipHealthReport(result);
             appendRecordingLensReport(result);
@@ -1268,11 +1352,22 @@ namespace lfs::slam {
 
         std::vector<RecordingPreviewInfo> clip_previews;
         clip_previews.reserve(per_clip.size());
-        for (const auto& clip : per_clip)
+        for (size_t i = 0; i < per_clip.size(); ++i) {
+            auto& clip = per_clip[i];
             clip_previews.push_back(clip.clip_previews.empty() ? recordingPreviewInfo(clip) : clip.clip_previews.front());
+            // Flight sample timestamps are relative to each clip's first video frame.
+            if (auto it = clip.report.find("dji_flight_samples"); it != clip.report.end()) {
+                clips_json[i]["dji_flight_samples"] = std::move(*it);
+                clip.report.erase(it);
+            }
+        }
         RecordingMetadata result = std::move(per_clip.front());
         result.clip_previews = std::move(clip_previews);
         for (size_t i = 1; i < per_clip.size(); ++i) {
+            if (per_clip[i].flight_tracks.empty())
+                result.flight_tracks.clear();
+            else if (!result.flight_tracks.empty())
+                result.flight_tracks.push_back(std::move(per_clip[i].flight_tracks.front()));
             for (const auto& [key, fmt] : per_clip[i].stream_hdr_formats)
                 result.stream_hdr_formats.insert_or_assign(key, fmt);
         }

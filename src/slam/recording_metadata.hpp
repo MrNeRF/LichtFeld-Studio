@@ -33,6 +33,8 @@ namespace lfs::slam {
         std::shared_ptr<const InsvMetadata> insta360;
         std::shared_ptr<const GpmfMetadata> gpmf;
         std::shared_ptr<const SrtMetadata> srt;
+        // Clip-local clocks. Only populated for recordings without a competing motion source.
+        std::vector<std::vector<DjiFlightSample>> flight_tracks;
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::shared_ptr<const osmo::OsmoTelemetry> dji_osmo_telemetry;

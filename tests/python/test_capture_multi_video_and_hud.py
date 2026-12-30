@@ -7,6 +7,8 @@ from __future__ import annotations
 import errno
 import importlib
 import json
+import shutil
+import subprocess
 import sys
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -2477,6 +2479,42 @@ def test_no_capture_studio_branding_remains_in_locales():
         assert "studio_title" not in cap, f"Stale studio_title key in {path.name}"
         for key in ("panel_title", "pick_files", "add_videos", "videos_count"):
             assert key in cap and str(cap[key]).strip(), f"Missing capture.{key} in {path.name}"
+
+
+def test_embedded_dji_flight_samples_keep_clip_times_without_enabling_gps(lf, tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required to mux the timed text fixture")
+    cues = tmp_path / "input.srt"
+    cues.write_text(
+        "1\n00:00:00,000 --> 00:00:00,100\nGPS (0,0,22), H.S 9m/s\n\n"
+        "2\n00:00:00,300 --> 00:00:00,550\nGPS (0,0,22), D 1m, H 2m, H.S 3m/s, V.S -4m/s\n\n"
+        "3\n00:00:01,100 --> 00:00:01,200\nGPS (0,0,22), D 5m, H 6m, H.S 7m/s, V.S 8m/s\n\n"
+        "4\n00:00:01,400 --> 00:00:01,600\nGPS (0,0,22), H.S 10m/s\n",
+        encoding="utf-8",
+    )
+    video = tmp_path / "flight.mp4"
+    plain = tmp_path / "plain.mp4"
+    ambiguous = tmp_path / "ambiguous.mp4"
+    # Only the two cues inside the video interval [0.2, 1.4) belong to this clip.
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-itsoffset", "0.2", "-f", "lavfi", "-i", "color=size=64x64:rate=10:duration=1.2",
+         "-i", str(cues), "-map", "0:v", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "mov_text",
+         str(video), "-map", "0:v", "-c:v", "mpeg4", str(plain),
+         "-map", "0:v", "-map", "1:s", "-map", "1:s", "-c:v", "mpeg4", "-c:s", "mov_text", str(ambiguous)],
+        check=True, timeout=30,
+    )
+    report = lf.slam.inspect_recording(str(video))
+    assert not report.get("has_gps")
+    samples = report["dji_flight_samples"]
+    assert [s["time_s"] for s in samples] == pytest.approx([0.1, 0.9])
+    assert samples[0]["vertical_speed_mps"] == -4
+    assert samples[1]["relative_height_m"] == 6
+    assert "dji_flight_samples" not in lf.slam.inspect_recording(str(ambiguous))
+    multi = lf.slam.inspect_recording([str(video), str(plain)])
+    assert "dji_flight_samples" not in multi
+    assert multi["clips"][0]["dji_flight_samples"] == samples
+    assert "dji_flight_samples" not in multi["clips"][1]
 
 
 def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):

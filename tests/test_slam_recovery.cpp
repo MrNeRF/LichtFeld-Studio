@@ -734,6 +734,31 @@ TEST(SlamSparseDepthCheck, UnrefinedLearnedCraterBetweenMvsLandmarksIsMaskedWhil
     EXPECT_EQ(mvs_kept, mvs_total);
 }
 
+TEST(SlamSrtMetadata, LegacyFlightReadoutsKeepHeightAndSignedSpeedSeparateFromGps) {
+    const auto sample = parseDjiFlightSample(
+        "F/2.8, SS 30.15, ISO 330, EV 0, DZOOM 1.000, GPS (-81.70, 43.73, 22), "
+        "D 1.47m, H 103.20m, H.S 0.00m/s, V.S -2.50m/s ");
+    ASSERT_TRUE(sample);
+    EXPECT_EQ(sample->distance_m, 1.47);
+    EXPECT_EQ(sample->relative_height_m, 103.2);
+    EXPECT_EQ(sample->horizontal_speed_mps, 0.0);
+    EXPECT_EQ(sample->vertical_speed_mps, -2.5);
+
+    const auto partial = parseDjiFlightSample("GPS (0,0,20), D -1m, H.S 3m/s, V.S nanm/s");
+    ASSERT_TRUE(partial);
+    EXPECT_FALSE(partial->distance_m);
+    EXPECT_FALSE(partial->relative_height_m);
+    EXPECT_EQ(partial->horizontal_speed_mps, 3.0);
+    EXPECT_FALSE(partial->vertical_speed_mps);
+    const auto duplicate = parseDjiFlightSample("GPS (0,0,20), H 3m, H 6m, V.S +2.5m/s");
+    ASSERT_TRUE(duplicate);
+    EXPECT_FALSE(duplicate->relative_height_m);
+    EXPECT_EQ(duplicate->vertical_speed_mps, 2.5);
+    EXPECT_FALSE(parseDjiFlightSample("GPS (0,0,20), H 3m, H.S 4km/h, V.S 5m"));
+    EXPECT_FALSE(parseDjiFlightSample("D 1m, H 2m, H.S 3m/s, V.S 4m/s"));
+    EXPECT_FALSE(parseDjiFlightSample("[latitude: 43.73] [longitude: -81.70] [rel_alt: 2]"));
+}
+
 TEST(SlamSrtMetadata, ParsesPotensicDjiLegacyDeduplicatesAndBuildsSharedEnuTrack) {
     using namespace lfs::slam;
     // Potensic format: GPS:(lon,lat) with repeated 1 Hz fixes across ~0.5s cues + relative H:122m.

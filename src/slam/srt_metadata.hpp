@@ -11,6 +11,17 @@
 
 namespace lfs::slam {
 
+    struct DjiFlightSample {
+        double time_s = 0.0;
+        std::optional<double> distance_m;
+        std::optional<double> relative_height_m;
+        std::optional<double> horizontal_speed_mps;
+        std::optional<double> vertical_speed_mps;
+    };
+
+    // Legacy DJI timed text. D is the reported distance, not accumulated path length.
+    [[nodiscard]] std::optional<DjiFlightSample> parseDjiFlightSample(std::string_view body);
+
     struct SrtGpsSample {
         double time_s = 0.0; // Midpoint timestamp in seconds relative to video frame 0.
         double lat_deg = 0.0;

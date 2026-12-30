@@ -897,6 +897,31 @@ namespace lfs::slam::engine {
         return resolved;
     }
 
+    void SlamMap::rescaleWorld(const double scale) {
+        for (auto& [id, kf] : keyframes) {
+            if (!kf)
+                continue;
+            kf->pose_cw.t *= scale;
+            if (!kf->erased)
+                markKeyframePoseDirty(kf->id);
+        }
+        for (auto& [id, lm] : landmarks) {
+            if (!lm || lm->erased)
+                continue;
+            lm->position *= scale;
+            updateLandmarkGeometry(*lm);
+            dirty_landmarks.insert(lm->id);
+        }
+        rescaleCameraUnits([&](uint32_t) { return scale; });
+        for (auto& rec : trajectory) {
+            rec.rel_pose_from_ref.t *= scale;
+            rec.cached_pose_cw.t *= scale;
+        }
+        advanceWarpEpoch();
+        publication_reset = true;
+        bumpGeometryVersion();
+    }
+
     void SlamMap::advanceWarpEpoch() {
         const uint64_t next_epoch = warp_epoch + 1;
         const auto live_lookup = [this](const uint32_t kf_id, SE3& out_pose, uint32_t& out_clip,
