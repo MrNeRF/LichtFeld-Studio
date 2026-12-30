@@ -127,7 +127,7 @@ namespace {
                          int width,
                          int height,
                          const std::vector<uint8_t>& icc) {
-        FILE* fp = std::fopen(path.c_str(), "wb");
+        FILE* fp = std::fopen(path.string().c_str(), "wb");
         if (!fp)
             return false;
         png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -210,6 +210,19 @@ TEST(ColorProfileTest, SyntheticProPhotoIccMatchesExactAndSrgbIccIsNoOp) {
     const std::array<uint8_t, 16> junk{};
     EXPECT_FALSE(ColorTransform::fromIccProfile(junk).has_value());
     EXPECT_FALSE(ColorTransform::fromIccProfile({}).has_value());
+}
+
+TEST(ColorProfileTest, Aces2065PrimariesWithNegativeBlueYConvertToSrgb) {
+    const auto xform = ColorTransform::fromChromaticities(
+        0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.32168, 0.33767, 1.0, true);
+    ASSERT_TRUE(xform.has_value());
+    // Columns of the OpenColorIO AP0 to linear sRGB matrix, then white.
+    std::array<float, 12> pixels{1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1};
+    xform->convertFloat(pixels.data(), 4, 3);
+    constexpr std::array<float, 12> expected{2.52169f, -0.27648f, -0.01538f, -1.13413f, 1.37272f, -0.15298f,
+                                             -0.38756f, -0.09624f, 1.16835f, 1.0f, 1.0f, 1.0f};
+    for (std::size_t i = 0; i < pixels.size(); ++i)
+        EXPECT_NEAR(pixels[i], expected[i], 0.001f) << i;
 }
 
 TEST(ColorProfileTest, ChromaticitiesLinearExrPreservesHdrValues) {

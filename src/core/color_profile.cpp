@@ -504,7 +504,7 @@ namespace lfs::core::color_profile {
             !std::isfinite(gx) || !std::isfinite(gy) ||
             !std::isfinite(bx) || !std::isfinite(by) ||
             !std::isfinite(wx) || !std::isfinite(wy) ||
-            ry <= 1e-6 || gy <= 1e-6 || by <= 1e-6 || wy <= 1e-6) {
+            std::abs(ry) <= 1e-6 || std::abs(gy) <= 1e-6 || std::abs(by) <= 1e-6 || wy <= 1e-6) {
             return std::nullopt;
         }
 
@@ -525,7 +525,9 @@ namespace lfs::core::color_profile {
 
         const std::array<double, 3> white_xyz{wx / wy, 1.0, (1.0 - wx - wy) / wy};
         const auto scales = matVec3(*inv_primaries, white_xyz);
-        if (!(scales[0] > 0.0) || !(scales[1] > 0.0) || !(scales[2] > 0.0))
+        // Each scale is the luminance of a primary, so it takes the sign of its y. The blue
+        // primary of ACES2065-1 (AP0) is imaginary with y = -0.077.
+        if (!(scales[0] / ry > 0.0) || !(scales[1] / gy > 0.0) || !(scales[2] / by > 0.0))
             return std::nullopt;
 
         const std::array<double, 9> rgb_to_xyz{
