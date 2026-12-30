@@ -7405,7 +7405,7 @@ namespace lfs::slam::engine {
                 if (!lm || lm->erased || lm->observations.size() < 2)
                     continue;
                 const int pidx = int(ba_points.size());
-                ba_points.push_back({lm_id, lm->position, false});
+                const size_t edges_before = ba_edges.size();
                 for (const auto& [okf_id, obs_idx] : lm->observations) {
                     const auto it = kf_to_idx.find(okf_id);
                     if (it == kf_to_idx.end())
@@ -7417,6 +7417,11 @@ namespace lfs::slam::engine {
                     const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
                     ba_edges.push_back({it->second, pidx, obs_idx, obs.sensor, obs.pixel, iv, false});
                 }
+                // Only points supported by the selected component can follow its scale change.
+                if (ba_edges.size() - edges_before >= 2)
+                    ba_points.push_back({lm_id, lm->position, false});
+                else
+                    ba_edges.resize(edges_before);
             }
             for (size_t i = 1; i < ordered_kfs.size(); ++i) {
                 const auto& ka = ordered_kfs[i - 1];
