@@ -335,6 +335,19 @@ TEST(SlamLoopRecovery, LostKeyframesReturnToTheMapOfEarlierLaps) {
     EXPECT_EQ(Access::reanchor(engine, {}), 0u);
 }
 
+TEST(SlamLoopRecovery, PolishBudgetReservesTimeOnlyForAnAppliedLoop) {
+    // Applying a late loop and matching across the seam can consume the time
+    // left by the first solve. Only an already warped map warrants extra time.
+    for (const double remaining : {-0.1, 0.0, 0.4, 0.5}) {
+        EXPECT_DOUBLE_EQ(detail::polishBaBudget(remaining, false), 0.0);
+        EXPECT_DOUBLE_EQ(detail::polishBaBudget(remaining, true), 0.5);
+    }
+    for (const bool applied : {false, true})
+        EXPECT_DOUBLE_EQ(detail::polishBaBudget(0.57, applied), 0.57);
+    EXPECT_DOUBLE_EQ(detail::polishBaBudget(85.0, false), 20.0);
+    EXPECT_DOUBLE_EQ(detail::polishBaBudget(85.0, true), 24.0);
+}
+
 TEST(SlamHighResGuard, RefusesTheRegressionsSeenOnWideLenses) {
     // Frozen cost before and after, with the number of tracked observations, from four real runs.
     struct Run {
