@@ -1592,6 +1592,31 @@ TEST(ArgumentParserTest, ConvertDefaultsIncludeProvenance) {
     EXPECT_TRUE(mode->params.include_provenance);
 }
 
+TEST(ArgumentParserTest, ConvertSimplificationRequiresValidMethodAndRatio) {
+    const auto dir = make_test_path("lfs_convert_simplify");
+    const auto input = std::filesystem::path(dir) / "input.ply";
+    std::ofstream(input).put('\n');
+    const auto path = input.string();
+    const auto parse = [&](const char* method, const char* ratio) {
+        const char* argv[] = {"LichtFeld-Studio", "convert", path.c_str(), "-f", "ply", "--simplify", method, "--keep-ratio", ratio};
+        return lfs::core::args::parse_args(static_cast<int>(std::size(argv)), argv);
+    };
+    const char* incomplete[] = {"LichtFeld-Studio", "convert", path.c_str(), "-f", "ply", "--keep-ratio", "0.1"};
+    EXPECT_FALSE(lfs::core::args::parse_args(static_cast<int>(std::size(incomplete)), incomplete));
+    const char* incompatible[] = {"LichtFeld-Studio", "convert", path.c_str(), "-f", "ply", "--simplify", "voxel", "--keep-ratio", "0.1", "--simplify-cameras", "."};
+    EXPECT_FALSE(lfs::core::args::parse_args(static_cast<int>(std::size(incompatible)), incompatible));
+    EXPECT_FALSE(parse("other", "0.5"));
+    EXPECT_FALSE(parse("sparse", "0"));
+    EXPECT_FALSE(parse("voxel", "1.1"));
+    auto parsed = parse("sparse", "0.2");
+    ASSERT_TRUE(parsed) << parsed.error();
+    const auto* mode = std::get_if<lfs::core::args::ConvertMode>(&*parsed);
+    ASSERT_NE(mode, nullptr);
+    ASSERT_TRUE(mode->params.simplify);
+    EXPECT_EQ(mode->params.simplify->method, lfs::core::SplatSimplifyMethod::Sparse);
+    EXPECT_DOUBLE_EQ(mode->params.simplify->ratio, 0.2);
+}
+
 TEST(ArgumentParserTest, ConvertNoProvenanceDisablesStamp) {
     const auto dir = make_test_path("lfs_convert_arg_parser_no_provenance");
     const auto input = std::filesystem::path(dir) / "input.ply";

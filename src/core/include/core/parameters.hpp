@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/splat_simplify_types.hpp"
 
 #include "core/error.hpp"
 #include "core/export.hpp"
@@ -860,6 +861,8 @@ namespace lfs::core {
 
         // Parameters for the convert command
         struct LFS_CORE_API ConvertParameters {
+            std::optional<SplatSimplifyOptions> simplify;
+            std::filesystem::path simplify_cameras;
             std::optional<double> sequence_fps;
             [[nodiscard]] bool valid_sequence_output() const {
                 return sequence_fps && *sequence_fps >= 1.0 && *sequence_fps <= 240.0 &&

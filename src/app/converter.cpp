@@ -21,6 +21,7 @@
 #include "io/atomic_output.hpp"
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/formats/rad.hpp"
 #include "io/formats/ssog.hpp"
 #include "io/loader.hpp"
@@ -31,6 +32,8 @@
 #include "io/temporal_export.hpp"
 #include "rendering/mesh2splat.hpp"
 #include "training/components/temporal_motion_state.hpp"
+#include "training/splat_simplify.hpp"
+#include "training/training_setup.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -489,7 +492,7 @@ namespace lfs::app {
                 return false;
             }
 
-            if (params.format == param::OutputFormat::RAD && isRadExtension(input)) {
+            if (!params.simplify && params.format == param::OutputFormat::RAD && isRadExtension(input)) {
                 const auto lod_chunk_size = lfs::io::rad_lod_file_chunk_size(input);
                 if (!lod_chunk_size) {
                     LOG_ERROR("RAD probe failed: {}", lod_chunk_size.error());
@@ -504,7 +507,7 @@ namespace lfs::app {
 
             // An explicit non-default builder always takes the bucketed
             // converter; the monolithic in-memory path is bhatt-only.
-            if (params.format == param::OutputFormat::RAD && isPlyExtension(input) &&
+            if (!params.simplify && params.format == param::OutputFormat::RAD && isPlyExtension(input) &&
                 (tiled || params.lod_builder != param::LodBuilder::BHATT ||
                  shouldStreamLodConvert(input))) {
                 return streamLodConvertFile(input, output, params);
@@ -535,7 +538,7 @@ namespace lfs::app {
 
                 splat = std::move(*splat_ptr);
             }
-            if (params.format != param::OutputFormat::RAD && splat->lod_tree && splat->lod_tree->has_tree()) {
+            if ((params.simplify || params.format != param::OutputFormat::RAD) && splat->lod_tree && splat->lod_tree->has_tree()) {
                 auto leaves = lfs::core::extract_lod_leaves(*splat);
                 if (!leaves) {
                     std::println(stderr, "  Error: {}", leaves.error().user_message());
@@ -547,6 +550,31 @@ namespace lfs::app {
                 splat = std::make_shared<SplatData>(std::move(*without_noise));
             std::println("  Loaded {} gaussians, SH degree {}", splat->size(), splat->get_max_sh_degree());
 
+            if (params.simplify) {
+                std::vector<std::shared_ptr<Camera>> views;
+                if (core::simplify_requires_views(static_cast<int>(splat->visible_count()), *params.simplify) && !params.simplify_cameras.empty()) {
+                    auto loaded = io::read_colmap_cameras_only(params.simplify_cameras);
+                    if (!loaded) {
+                        std::println(stderr, "Error: {}", loaded.error().format());
+                        return false;
+                    }
+                    views = std::move(std::get<0>(*loaded));
+                    // Match SPARSE's filename-ordered COLMAP training split.
+                    std::ranges::sort(views, {}, &Camera::image_name);
+                    param::TrainingParameters split;
+                    split.optimization.enable_eval = true;
+                    split.optimization.eval_all = false;
+                    training::assignEvaluationSplit(split, views, 8);
+                    std::erase_if(views, [](const auto& camera) { return camera->split() == CameraSplit::Eval; });
+                }
+                auto reduced = training::simplify_model(*splat, *params.simplify, views);
+                if (!reduced) {
+                    std::println(stderr, "Error: {}", reduced.error().user_message());
+                    return false;
+                }
+                splat = std::move(*reduced);
+                std::println("  Simplified to {} splats", splat->size());
+            }
             if (params.sh_degree >= 0 && params.sh_degree != splat->get_max_sh_degree()) {
                 truncateSHDegree(*splat, params.sh_degree);
                 std::println("  Set SH degree {}", params.sh_degree);
@@ -664,6 +692,15 @@ namespace lfs::app {
     } // namespace
 
     int run_converter(const param::ConvertParameters& params) {
+        if (params.simplify && params.lod_builder != param::LodBuilder::BHATT) {
+            std::println(stderr, "Error: --simplify supports only the bhatt LOD builder");
+            return 1;
+        }
+        if (params.simplify && (params.format == param::OutputFormat::LICHT || params.sequence_fps ||
+                                params.tiles_x > 1 || params.tiles_y > 1 || !core::native_fs::is_regular_file(params.input_path))) {
+            std::println(stderr, "Error: --simplify requires a single model and untiled splat output");
+            return 1;
+        }
         if (params.motion_tolerance &&
             (params.sequence_fps ||
              (params.format != param::OutputFormat::ASOG && params.format != param::OutputFormat::TRIGSBIN &&
@@ -714,6 +751,13 @@ namespace lfs::app {
             const auto output = generate_converter_output_path(input, output_template, params.format, "_converted");
 
             const bool replace_existing = lfs::core::native_fs::exists(output);
+            if (params.simplify && replace_existing) {
+                std::error_code ec;
+                if (core::native_fs::equivalent(input, output, ec) || ec) {
+                    std::println(stderr, "Error: simplification requires an output distinct from the source");
+                    return 1;
+                }
+            }
             if (replace_existing && !overwrite_all && !params.overwrite) {
                 const auto choice = ask_overwrite(output, std::cin, std::cout);
                 if (choice == OverwriteChoice::NO) {
