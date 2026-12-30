@@ -979,7 +979,8 @@ namespace lfs::training {
             [[nodiscard]] ActiveRollingShutter take_rolling_shutter(const uint64_t frame_id,
                                                                     const float* fallback_viewmat) noexcept {
                 for (auto& slot : rolling_shutter_frames) {
-                    if (slot.frame_id == frame_id) {
+                    // Frame zero is valid and also the default ID of an empty slot.
+                    if (slot.viewmat0 != nullptr && slot.frame_id == frame_id) {
                         const ActiveRollingShutter found = slot;
                         slot = {};
                         return found;
