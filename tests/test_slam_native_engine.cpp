@@ -17367,15 +17367,13 @@ TEST(HighResMonocularRefinement, CancellationDuringStage3ELeavesMapUntouched) {
     }
 }
 
-TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupport) {
+static void checkLocalizedHighResFailure(const bool disconnected) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
         GTEST_SKIP() << "CUDA device required";
 
-    // 30-KF arc where 29/30 KFs (~96.7%) agree with the tracking map while 1 KF (~3.3%) has an
-    // off-by-1-frame shifted high-res image (~4.5 px pixel shift). HR BA converges cleanly across
-    // all 30 KFs, global median stays unchanged, global truncated cost remains low, and landmark
-    // survival stays ~100%, YET the localized >=3 px outlier-fraction and per-KF guards must reject.
+    // A shifted view in a fully supported arc must trip the frozen-support guard.
+    // In a weak independent group it should instead keep its tracking alignment.
     Calibration cal;
     cal.model = Calibration::Model::RadialTangential;
     cal.width = 1920;
@@ -17477,6 +17475,9 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     Calibration pre_hr_cal;
     bool cb_invoked = false;
     constexpr size_t kCorruptedKfIdx = 15;
+    constexpr size_t kSupportedKfIdx = 8;
+    const auto island = makeDistinctDescriptors(kNumPts, 443);
+    const auto unmatched = makeDistinctDescriptors(kNumPts, 444);
 
     SlamEngine::HighResExtractFn localized_bad_cb =
         [&](const std::vector<SlamEngine::HighResKeyframeRequest>& requests,
@@ -17490,8 +17491,7 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
             if (lm && !lm->erased)
                 pre_hr_lms[lm_id] = lm->position;
         }
-        // Shift ONLY KF 15 by a small pose offset (~4.5 px projection shift) so Pass 1 & Pass 2 HR BA
-        // accept all 30 KFs with ~0 px HR error while breaking KF 15's frozen tracking support (~3.3%).
+        // The shifted high-res observations are internally consistent but disagree with tracking.
         SE3 shifted_pose = pre_hr_poses[kf_ids[kCorruptedKfIdx]];
         shifted_pose.t.x() += 0.012; // ~4.8 px shift at Z=4m, f=1600 -> within Pass 1 gate, > 3 px frozen error
         const CameraModel pre_cam_model = engine.camera();
@@ -17504,7 +17504,9 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
             dst.kf_id = requests[i].kf_id;
             dst.extract_width = 3200;
             dst.extract_height = 1800;
-            const SE3& pose_use = (k == kCorruptedKfIdx) ? shifted_pose : pre_hr_poses[kf_ids[k]];
+            SE3 pose_use = (k == kCorruptedKfIdx) ? shifted_pose : pre_hr_poses[kf_ids[k]];
+            if (disconnected && k == kSupportedKfIdx)
+                pose_use.t.y() += 0.002;
             for (const auto& [lm_id, lm_pos] : pre_hr_lms) {
                 (void)lm_id;
                 Eigen::Vector2d uv;
@@ -17522,7 +17524,14 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
                 }
                 dst.pixels.push_back(uv);
                 dst.sigmas.push_back(0.6f);
-                dst.descriptors.insert(dst.descriptors.end(), descs[best_p].begin(), descs[best_p].end());
+                // A separate descriptor set disconnects five views in the high-res solve.
+                // One of them shares too few features, although overall coverage is high.
+                if (disconnected && k >= 13 && k <= 17) {
+                    const auto& d = k == 17 && dst.pixels.size() > 19 ? unmatched[best_p] : island[best_p];
+                    dst.descriptors.insert(dst.descriptors.end(), d.begin(), d.end());
+                } else {
+                    dst.descriptors.insert(dst.descriptors.end(), descs[best_p].begin(), descs[best_p].end());
+                }
             }
         }
         return true;
@@ -17532,11 +17541,26 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     EXPECT_TRUE(cb_invoked);
     EXPECT_TRUE(stats.applied);
 
-    // Prove high-res BA actually ran and was specifically rejected by the frozen-support guard
-    // (not skipped or failed earlier in extraction/matching/BA).
+    // Both cases must reach the frozen-support guard after high-res BA.
     const auto diag = engine.lastHighResRefinementDiag();
     EXPECT_TRUE(diag.ran_ba);
     EXPECT_TRUE(diag.frozen_guard_evaluated);
+    if (disconnected) {
+        EXPECT_TRUE(diag.frozen_guard_accepted);
+        ASSERT_TRUE(diag.committed);
+        for (size_t k = 13; k <= 17; ++k) {
+            const auto id = kf_ids[k];
+            const auto kf = map.getKeyframe(id);
+            ASSERT_NE(kf, nullptr);
+            EXPECT_LT((kf->pose_cw.center() - pre_hr_poses.at(id).center()).norm(), 0.003);
+        }
+        // The independent, well-supported part still follows its high-res observations.
+        const auto id = kf_ids[kSupportedKfIdx];
+        const auto kf = map.getKeyframe(id);
+        ASSERT_NE(kf, nullptr);
+        EXPECT_NEAR(kf->pose_cw.t.y() - pre_hr_poses.at(id).t.y(), 0.002, 0.001);
+        return;
+    }
     EXPECT_FALSE(diag.frozen_guard_accepted);
     EXPECT_FALSE(diag.committed);
     EXPECT_GE(diag.degraded_kfs, 1u);
@@ -17550,6 +17574,14 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     ASSERT_NE(kf15, nullptr);
     EXPECT_TRUE(kf15->pose_cw.R.isApprox(pre_hr_poses[kf_ids[kCorruptedKfIdx]].R, 1e-12));
     EXPECT_TRUE(kf15->pose_cw.t.isApprox(pre_hr_poses[kf_ids[kCorruptedKfIdx]].t, 1e-12));
+}
+
+TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupport) {
+    checkLocalizedHighResFailure(false);
+}
+
+TEST(HighResMonocularRefinement, RealignsUndercoveredComponentWithoutDiscardingHighResResult) {
+    checkLocalizedHighResFailure(true);
 }
 
 TEST(HighResMonocularRefinement, CancellationAfterExtractionBeforeCommitLeavesMapUntouched) {
