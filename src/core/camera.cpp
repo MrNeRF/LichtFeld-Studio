@@ -135,7 +135,10 @@ namespace lfs::core {
 #if LFS_HAS_CUDA
     using CameraStreamScope = std::optional<CUDAStreamGuard>;
     static CameraStreamScope enter_camera_stream(cudaStream_t stream) {
-        return default_gpu_backend() == GpuBackend::CUDA ? CameraStreamScope(std::in_place, stream) : CameraStreamScope();
+        // The guard cannot move, and MSVC does not elide it out of a conditional expression.
+        if (default_gpu_backend() == GpuBackend::CUDA)
+            return CameraStreamScope(std::in_place, stream);
+        return CameraStreamScope();
     }
 #else
     struct CameraStreamScope {};
