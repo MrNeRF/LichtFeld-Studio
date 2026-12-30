@@ -19247,6 +19247,7 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
 
     enum class Scenario { BrokenPair,
                           SupportedTurn,
+                          SparseTurn,
                           BentNeighbor,
                           Reset,
                           Gap,
@@ -19256,7 +19257,7 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                           ThreeAnchors,
                           SingleSpike,
                           Unprotected };
-    for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::BentNeighbor,
+    for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::SparseTurn, Scenario::BentNeighbor,
                                 Scenario::Reset, Scenario::Gap, Scenario::WeakNeighbor, Scenario::Partial,
                                 Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::SingleSpike}) {
         SCOPED_TRACE(int(scenario));
@@ -19272,13 +19273,16 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             poses[10].t.y() = -0.52;
         if (scenario == Scenario::ThreeAnchors)
             poses[8].t.y() = 0.1;
-        if (scenario == Scenario::SupportedTurn)
+        if (scenario == Scenario::SupportedTurn || scenario == Scenario::SparseTurn)
             observed = poses;
         auto fixture = buildSyntheticSubmap(0, camera, observed, points, descs, Sim3{}, 0.01, 71);
         SlamEngine engine(camera, EngineConfig{}, std::stop_token{});
         auto& map = engine.map();
         map.moveDataFrom(std::move(*fixture.map));
         const auto order = map.keyframe_order;
+        const auto retained = map.getLandmark(map.getKeyframe(order[9])->landmark_ids.at(1));
+        ASSERT_TRUE(retained);
+        const auto normal = retained->mean_normal;
         for (size_t i = 0; i < poses.size(); ++i) {
             const auto kf = map.getKeyframe(order[i]);
             kf->pose_cw = poses[i];
@@ -19292,25 +19296,52 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             if (scenario == Scenario::Partial && i == 10)
                 std::fill(kf->descriptors.begin(), kf->descriptors.end(), 0);
             if ((scenario == Scenario::WeakNeighbor && i == 8) ||
-                (scenario == Scenario::BrokenPair && (i == 9 || i == 10))) {
+                ((scenario == Scenario::BrokenPair || scenario == Scenario::SparseTurn) && (i == 9 || i == 10))) {
                 for (uint32_t j = scenario == Scenario::WeakNeighbor ? 24 : 4; j < kf->landmark_ids.size(); ++j)
                     map.removeObservation(kf->id, j);
             }
         }
         std::shared_ptr<Landmark> stale;
         if (scenario == Scenario::BrokenPair) {
+            // Two descriptors can refer to the same point across views. Keep an existing
+            // geometrically valid link, and use only one match for a new point.
+            const auto alternatives = makeDistinctDescriptors(2, 182);
+            for (const size_t i : {9u, 10u}) {
+                const auto kf = map.getKeyframe(order[i]);
+                for (const uint32_t j : {2u, 5u}) {
+                    auto obs = kf->observations[j];
+                    obs.pixel.x() += 0.1;
+                    obs.rig_dir = obs.bearing_sensor = camera.unprojectSensor(0, obs.pixel).value();
+                    obs.physical_group = obs.raw_index = static_cast<uint32_t>(kf->observations.size());
+                    kf->observations.push_back(obs);
+                    kf->landmark_ids.push_back(0);
+                    const auto& desc = alternatives[j == 2 ? 0 : 1];
+                    kf->descriptors.insert(kf->descriptors.end(), desc.begin(), desc.end());
+                }
+                const auto existing = kf->landmark_ids[2];
+                map.removeObservation(kf->id, 2);
+                map.addObservation(kf->id, static_cast<uint32_t>(points.size()), existing);
+            }
+            const auto neighbor = map.getKeyframe(order[8]);
+            std::copy(alternatives[1].begin(), alternatives[1].end(), neighbor->descriptors.begin() + 5 * kRootSiftDim);
             // This wrong two-view track loses both links when the first pose is repaired.
             stale = map.createLandmark({2.0, 2.0, 1.0}, order[9], {0.5f, 0.5f, 0.5f});
             map.addObservation(order[9], 0, stale->id);
             map.addObservation(order[10], 0, stale->id);
+            map.updateLandmarkGeometry(*retained);
+            ASSERT_GT((retained->mean_normal - normal).norm(), 1e-6);
         }
         // Stage 3C handles a single spike. The pair still needs the final pass.
         // Other scenarios exercise the input to Stage 4 after the last global BA.
         if (scenario == Scenario::SingleSpike || scenario == Scenario::BrokenPair)
             EXPECT_EQ(Access::repairAfterBa(engine), scenario == Scenario::SingleSpike ? 1u : 0u);
         Access::finalizeDegenerateKeyframes(engine, scenario != Scenario::Disabled);
-        if (stale)
+        if (stale) {
             EXPECT_TRUE(stale->erased);
+            const auto repaired_normal = retained->mean_normal;
+            map.updateLandmarkGeometry(*retained);
+            EXPECT_LT((retained->mean_normal - repaired_normal).norm(), 1e-12);
+        }
         ASSERT_EQ(map.numKeyframes(), poses.size() - (scenario == Scenario::Unprotected ? 2u : 0u));
         EXPECT_EQ(map.numLandmarks(), points.size());
         for (size_t i = 0; i < poses.size(); ++i) {
@@ -19324,10 +19355,12 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                                 (scenario == Scenario::Partial && i == 9);
             const auto& expected = repair ? observed[i] : poses[i];
             if (scenario == Scenario::BrokenPair && (i == 9 || i == 10)) {
-                EXPECT_EQ(kf->landmark_ids, map.getKeyframe(order[8])->landmark_ids);
-                const auto retained = map.getLandmark(kf->landmark_ids.at(1));
-                ASSERT_TRUE(retained);
-                EXPECT_FALSE(retained->descriptor_dirty);
+                auto links = map.getKeyframe(order[8])->landmark_ids;
+                links.push_back(links[2]);
+                links[2] = 0;
+                links.push_back(0);
+                EXPECT_EQ(kf->landmark_ids, links);
+                EXPECT_EQ(kf->covisibility.at(order[8]), points.size());
             }
             const auto& actual = kf->pose_cw;
             EXPECT_LT((actual.center() - expected.center()).norm(), 0.002) << i;

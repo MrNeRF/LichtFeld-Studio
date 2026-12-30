@@ -12045,11 +12045,32 @@ namespace lfs::slam::engine {
 
             bool did_repair = false;
             if (obs_to_best_lm.size() >= 15) {
+                // Different neighbors can match one landmark to different features.
+                // Give it one vote in the monocular retry, even before pose estimation.
+                std::unordered_map<uint32_t, uint32_t> best_obs;
+                if (retry_loops) {
+                    for (const auto& [oi, match] : obs_to_best_lm) {
+                        auto [it, inserted] = best_obs.emplace(match.first, oi);
+                        if (inserted)
+                            continue;
+                        const auto lm = map_.getLandmark(match.first);
+                        const auto score = [&](uint32_t idx) {
+                            return dotUint8x128(lm->descriptor.data(), kf->descRow(idx));
+                        };
+                        const int delta = score(oi) - score(it->second);
+                        if (delta > 0 || (delta == 0 && oi < it->second))
+                            it->second = oi;
+                    }
+                    if (best_obs.size() < 15)
+                        continue;
+                }
                 std::vector<PnpObservation> pnp_obs;
                 std::vector<uint32_t> lm_ids;
                 pnp_obs.reserve(obs_to_best_lm.size());
                 lm_ids.reserve(obs_to_best_lm.size());
                 for (const auto& [obs_idx, lm_pair] : obs_to_best_lm) {
+                    if (retry_loops && best_obs.at(lm_pair.first) != obs_idx)
+                        continue;
                     const auto lm = map_.getLandmark(lm_pair.first);
                     if (!lm)
                         continue;
@@ -12152,11 +12173,15 @@ namespace lfs::slam::engine {
                                 map_.removeObservation(kf->id, oi);
                             }
                             // A retry has no later global pass to refresh the old tracks.
-                            if (retry_loops && lm && !lm->erased)
+                            if (retry_loops && lm && !lm->erased) {
+                                // Keep an existing valid link even if SIFT preferred another slot.
+                                if (kf->landmark_ids[oi] != 0)
+                                    best_obs.erase(lm_id);
                                 map_.updateLandmarkGeometry(*lm);
+                            }
                         }
                         for (size_t k = 0; k < pose_obs.size(); ++k) {
-                            if (pose_obs[k].outlier)
+                            if (pose_obs[k].outlier || (retry_loops && !best_obs.contains(lm_ids[k])))
                                 continue;
                             const uint32_t oi = pnp_obs[k].obs_index;
                             if (kf->landmark_ids[oi] == 0) {
