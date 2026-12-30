@@ -182,6 +182,18 @@ namespace lfs::python {
                          "Merge tree describing how the output was formed");
 
         m.def(
+            "splat_simplify_source_name", [](const std::string& source_name) {
+                return on_simplify_viewer([&]() -> std::string {
+                    auto* scene = get_application_scene();
+                    if (!scene)
+                        return {};
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    return source ? (*source)->name : std::string{};
+                });
+            },
+            nb::arg("source_name"), "Resolve a splat or displayed PLY sequence frame. Return an empty name if unavailable.");
+
+        m.def(
             "sparse_simplify_status",
             [](const std::string& source_name, double ratio, const std::string& method) {
                 const auto mode = core::parse_simplify_method(method);
@@ -190,10 +202,12 @@ namespace lfs::python {
                 return on_simplify_viewer([&]() -> std::pair<std::string, size_t> {
                     auto* scene = get_application_scene();
                     auto* gui = get_gui_manager();
-                    const auto* node = scene ? scene->getNode(source_name) : nullptr;
-                    if (!gui || !node)
+                    if (!gui || !scene)
                         return {LOC("scene.sparse_model"), 0};
-                    auto views = gui->asyncTasks().sparseViews(*scene, *node, {.ratio = ratio, .method = mode});
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    if (!source)
+                        return {std::string(source.error().user_message()), 0};
+                    auto views = gui->asyncTasks().sparseViews(*scene, **source, {.ratio = ratio, .method = mode});
                     if (!views)
                         return {std::string(views.error().user_message()), 0};
                     return {"", views->size()};
@@ -221,16 +235,14 @@ namespace lfs::python {
                     if (!scene)
                         throw std::runtime_error("No scene available");
 
-                    const auto* node = scene->getNode(source_name);
-                    const bool is_sequence = node && node->type == core::NodeType::PLY_SEQUENCE;
-                    const bool has_splat_model = node && node->type == core::NodeType::SPLAT && node->model;
-                    if (!is_sequence && !has_splat_model)
-                        throw std::runtime_error("No splat node named '" + source_name + "'");
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    if (!source)
+                        throw std::runtime_error(std::string(source.error().user_message()));
 
                     if (invoke_splat_simplify_active())
                         throw std::runtime_error("A splat simplification is already running");
 
-                    invoke_splat_simplify_start(source_name, opts);
+                    invoke_splat_simplify_start((*source)->name, opts);
                 });
             },
             nb::arg("source_name"),

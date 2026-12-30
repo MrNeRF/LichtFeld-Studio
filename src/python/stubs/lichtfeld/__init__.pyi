@@ -1515,6 +1515,11 @@ class SplatSimplifyResult:
     def merge_tree(self) -> SplatSimplifyMergeTree:
         """Merge tree describing how the output was formed"""
 
+def splat_simplify_source_name(source_name: str) -> str:
+    """
+    Resolve a splat or displayed PLY sequence frame. Return an empty name if unavailable.
+    """
+
 def sparse_simplify_status(source_name: str, ratio: float, method: str = 'sparse') -> tuple[str, int]:
     """
     Return (localized blocking reason or empty string, number of training cameras SPARSE will use).

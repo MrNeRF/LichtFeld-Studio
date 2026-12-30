@@ -4447,6 +4447,27 @@ namespace lfs::vis {
         EXPECT_TRUE(manager.getSelectedNodeIds().empty());
     }
 
+    TEST_F(ScenePanelRefreshTest, SimplifyResolvesOnlyDisplayedSequenceFrames) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+        const auto group = scene.addPlySequence("Sequence", core::NULL_NODE, 2);
+        const auto hidden = scene.addSplat("Hidden", lfs::test::licht::make_splat(10), group);
+        const auto displayed = scene.addSplat("Displayed", lfs::test::licht::make_splat(20), group);
+        scene.setNodeVisibility(hidden, false);
+        const auto source = tasks.simplifySource(scene, "Sequence");
+        ASSERT_TRUE(source) << source.error().user_message();
+        EXPECT_EQ((*source)->id, displayed);
+        const core::SplatSimplifyOptions options{.ratio = 0.1, .method = core::SplatSimplifyMethod::SparseMerge};
+        EXPECT_TRUE(tasks.sparseViews(scene, **source, options));
+        EXPECT_FALSE(tasks.simplifySource(scene, "Hidden"));
+        scene.setNodeVisibility(group, false);
+        EXPECT_FALSE(tasks.simplifySource(scene, "Sequence"));
+        EXPECT_FALSE(tasks.simplifySource(scene, "Displayed"));
+        tasks.startSplatSimplify("Sequence", options);
+        EXPECT_FALSE(tasks.isSplatSimplifyActive());
+        EXPECT_EQ(tasks.getSplatSimplifyError(), LOC("scene.simplify_sequence_frame_unavailable"));
+    }
+
     TEST_F(ScenePanelRefreshTest, SparseBlocksTrainingOnlyWhileUsingViews) {
         auto& scene = viewer_->getSceneManager()->getScene();
         scene.addSplat("Source", lfs::test::licht::make_splat(20));

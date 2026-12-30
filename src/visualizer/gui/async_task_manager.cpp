@@ -4984,36 +4984,61 @@ namespace lfs::vis::gui {
             replacement();
     }
 
+    namespace {
+        lfs::Error simplifyUnavailable(const std::string_view message) {
+            return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition, .domain = lfs::ErrorDomain::Rendering, .user_message = std::string(message), .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+    } // namespace
+
+    lfs::Result<const core::SceneNode*> AsyncTaskManager::simplifySource(
+        const core::Scene& scene, const std::string& source_name) {
+        const auto* node = scene.getNode(source_name);
+        if (node && node->type == core::NodeType::PLY_SEQUENCE) {
+            const auto sequence_id = node->id;
+            const auto visible = scene.getVisibleNodes();
+            const auto frame = std::ranges::find_if(visible, [sequence_id](const core::SceneNode* candidate) {
+                return candidate->type == core::NodeType::SPLAT && candidate->parent_id == sequence_id;
+            });
+            if (frame == visible.end())
+                return simplifyUnavailable(LOC("scene.simplify_sequence_frame_unavailable"));
+            node = *frame;
+        }
+        if (!node || node->type != core::NodeType::SPLAT || !node->model)
+            return simplifyUnavailable(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
+
+        const auto* parent = scene.getNodeById(node->parent_id);
+        if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
+            return simplifyUnavailable(LOC("scene.simplify_sequence_frame_unavailable"));
+        return node;
+    }
+
     lfs::Result<std::vector<std::shared_ptr<core::Camera>>> AsyncTaskManager::sparseViews(
         const core::Scene& scene, const core::SceneNode& source, const core::SplatSimplifyOptions& options) const {
-        const auto unavailable = [](const std::string_view message) {
-            return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition, .domain = lfs::ErrorDomain::Rendering, .user_message = std::string(message), .detection = LFS_SOURCE_SITE_CURRENT()});
-        };
         if (source.type != core::NodeType::SPLAT || !source.model || source.model->temporal_time_range || source.model->temporal_rows ||
             source.model->playback_timeline || (source.model->lod_tree && source.model->lod_tree->has_tree()))
-            return unavailable(LOC("scene.sparse_model"));
+            return simplifyUnavailable(LOC("scene.sparse_model"));
         std::vector<std::shared_ptr<core::Camera>> views;
         // Preview must not read live tensors while refinement changes the topology.
         const auto count = static_cast<int>(source.id == scene.getTrainingModelNodeId()
                                                 ? scene.getTrainingModelGaussianCount()
                                                 : source.model->visible_count());
         if (!count)
-            return unavailable(LOC("scene.sparse_model"));
+            return simplifyUnavailable(LOC("scene.sparse_model"));
         if (!core::simplify_requires_views(count, options))
             return views;
         const auto* trainer = viewer_->getTrainerManager();
         if (viewer_->isTrainingStartPending() || (trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())))
-            return unavailable(LOC("scene.sparse_training"));
+            return simplifyUnavailable(LOC("scene.sparse_training"));
         const auto frame = scene.getWorldTransform(source.id);
         for (const auto* node : scene.getNodes()) {
             if (node->type != core::NodeType::CAMERA || !node->training_enabled || !node->camera || node->camera->split() == core::CameraSplit::Eval)
                 continue;
             if (scene.getWorldTransform(node->id) != frame || !core::valid_sparse_view(*node->camera))
-                return unavailable(LOC("scene.sparse_incompatible"));
+                return simplifyUnavailable(LOC("scene.sparse_incompatible"));
             views.push_back(node->camera);
         }
         if (views.empty())
-            return unavailable(LOC("scene.sparse_unavailable"));
+            return simplifyUnavailable(LOC("scene.sparse_unavailable"));
         return views;
     }
 
@@ -5042,23 +5067,10 @@ namespace lfs::vis::gui {
                 }
 
                 const auto& scene = scene_manager->getScene();
-                const auto* node = scene.getNode(source_name);
-                if (node && node->type == core::NodeType::PLY_SEQUENCE) {
-                    const auto sequence_id = node->id;
-                    const auto visible = scene.getVisibleNodes();
-                    const auto frame = std::ranges::find_if(visible, [sequence_id](const core::SceneNode* candidate) {
-                        return candidate->type == core::NodeType::SPLAT && candidate->parent_id == sequence_id;
-                    });
-                    if (frame == visible.end())
-                        return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
-                    node = *frame;
-                }
-                if (!node || node->type != core::NodeType::SPLAT || !node->model)
-                    return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
-
-                const auto* parent = scene.getNodeById(node->parent_id);
-                if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
-                    return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                auto source = simplifySource(scene, source_name);
+                if (!source)
+                    return std::unexpected(std::string(source.error().user_message()));
+                const auto* node = *source;
                 // Only the snapshot reads trainer-owned tensors. Release before dispatching the worker.
                 const op::ModelReadGuard read(node->id == scene.getTrainingModelNodeId() ? viewer_->getTrainer() : nullptr);
                 if (node->model->temporal_time_range && !node->model->has_temporal_motion())

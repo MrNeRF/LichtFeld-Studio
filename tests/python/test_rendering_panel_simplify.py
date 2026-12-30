@@ -57,19 +57,6 @@ def _install_lf_stub(monkeypatch):
         def get_node(self, name):
             return state.nodes.get(name)
 
-        def get_node_by_id(self, node_id):
-            return state.nodes.get(node_id)
-
-        def is_node_effectively_visible(self, node_id):
-            node = self.get_node_by_id(node_id)
-            return node is None or (
-                node.visible and self.is_node_effectively_visible(node.parent_id))
-
-        def get_visible_nodes(self):
-            return [node for key, node in state.nodes.items()
-                    if isinstance(key, int) and node.type == node_type.SPLAT
-                    and self.is_node_effectively_visible(key)]
-
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
     lf_stub.ui = SimpleNamespace(
@@ -88,6 +75,7 @@ def _install_lf_stub(monkeypatch):
     lf_stub.get_current_view = lambda: SimpleNamespace(width=1920, height=1080)
     lf_stub.get_scene = lambda: _SceneStub()
     lf_stub.get_selected_node_name = lambda: state.selected_name
+    lf_stub.splat_simplify_source_name = lambda name: name
     lf_stub.simplify_splats = lambda name, **kwargs: state.simplify_calls.append((name, kwargs))
     lf_stub.cancel_splat_simplify = lambda: setattr(state, "cancel_calls", state.cancel_calls + 1)
     lf_stub.is_splat_simplify_active = lambda: state.active
@@ -349,17 +337,8 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     module, state = rendering_panel_module
     from lichtfeld import scene
     state.selected_name = "Sequence"
-    state.nodes["Sequence"] = SimpleNamespace(
-        type=scene.NodeType.PLY_SEQUENCE, visible=True, id=3, parent_id=-1)
-    state.nodes[3] = state.nodes['Sequence']
-    state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
-    state.nodes[1].visible = False
-    state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
-    state.nodes[2].visible = True
-    for frame_id in (1, 2):
-        state.nodes[frame_id].id = frame_id
-        state.nodes[frame_id].parent_id = 3
-        state.nodes[state.nodes[frame_id].name] = state.nodes[frame_id]
+    state.nodes["displayed"] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
+    module.lf.splat_simplify_source_name = lambda name: "displayed" if name == "Sequence" else ""
     panel = module.SplatSimplifyPanel()
     panel._refresh_simplify_source(force=True)
     panel._start_simplify()
@@ -371,7 +350,7 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     assert not panel._can_run_simplify()
 
     state.selected_name = "Sequence"
-    state.nodes[3].visible = False
+    module.lf.splat_simplify_source_name = lambda name: ""
     panel._refresh_simplify_source(force=True)
     assert not panel._can_run_simplify()
 

@@ -299,6 +299,8 @@ namespace lfs::vis {
             }
 
             // Splat simplification
+            [[nodiscard]] static lfs::Result<const core::SceneNode*> simplifySource(
+                const core::Scene& scene, const std::string& source_name);
             [[nodiscard]] lfs::Result<std::vector<std::shared_ptr<core::Camera>>> sparseViews(
                 const core::Scene& scene, const core::SceneNode& source, const core::SplatSimplifyOptions& options) const;
             [[nodiscard]] bool activeSimplificationUsesViews() const {
