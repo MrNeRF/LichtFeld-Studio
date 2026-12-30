@@ -1359,13 +1359,17 @@ TEST_F(GsplatRasterizerTest, ForwardWritesChwAndBackwardIsStable) {
     AdamOptimizer opt(*splat, cfg);
     opt.allocate_gradients(32);
 
-    auto run_once = [&]() {
+    // Start at frame zero even when earlier tests have used the arena. An empty
+    // rolling-shutter cache slot must not shadow the global-shutter view matrix.
+    GlobalArenaManager::instance().reset();
+    auto run_once = [&](uint64_t expected_frame_id) {
         auto r = gsplat_rasterize_forward(
             camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB,
             /*use_gut=*/true);
         EXPECT_TRUE(r.has_value()) << r.error();
         auto output = std::move(r->first);
         auto ctx = std::move(r->second);
+        EXPECT_EQ(ctx.frame_id, expected_frame_id);
         EXPECT_TRUE(output.image.is_valid());
         EXPECT_EQ(output.image.ndim(), 3);
         EXPECT_EQ(output.image.shape()[0], 3u);
@@ -1375,7 +1379,7 @@ TEST_F(GsplatRasterizerTest, ForwardWritesChwAndBackwardIsStable) {
         return output.image.clone();
     };
 
-    auto image0 = run_once();
+    auto image0 = run_once(0);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     auto means_g = opt.get_grad(ParamType::Means).clone().cpu();
     auto scale_g = opt.get_grad(ParamType::Scaling).clone().cpu();
@@ -1396,7 +1400,7 @@ TEST_F(GsplatRasterizerTest, ForwardWritesChwAndBackwardIsStable) {
     EXPECT_GT(max_abs, 0.0f);
 
     opt.zero_grad(1);
-    auto image1 = run_once();
+    auto image1 = run_once(1);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     auto means_g2 = opt.get_grad(ParamType::Means).cpu();
     const auto* a = means_g.ptr<float>();
