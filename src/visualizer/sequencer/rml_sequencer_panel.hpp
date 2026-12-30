@@ -194,7 +194,7 @@ namespace lfs::vis {
         void updateTransportSettings();
         void rebuildKeyframes();
         void rebuildPlySequenceClip();
-        std::string revealClipLabel(const sequencer::RevealClip& clip);
+        LFS_VIS_API std::string revealClipLabel(const sequencer::RevealClip& clip);
         void selectReveal(bool selected);
         LFS_VIS_API void rebuildRuler();
         LFS_VIS_API void rebuildEasingStripe(float timeline_x, float timeline_width);
@@ -292,7 +292,7 @@ namespace lfs::vis {
             bool operator==(const RenderSignature&) const = default;
         };
 
-        [[nodiscard]] RenderSignature makeRenderSignature(
+        [[nodiscard]] LFS_VIS_API RenderSignature makeRenderSignature(
             int width,
             int height,
             std::size_t theme_signature,
@@ -315,6 +315,7 @@ namespace lfs::vis {
         bool reveal_selected_ = false;
         bool syncing_reveal_controls_ = false;
         std::string reveal_shader_options_rml_;
+        const shaders::ShaderService* cached_reveal_shader_service_ = nullptr;
         std::optional<core::Uuid> cached_reveal_shader_id_;
         std::uint64_t cached_reveal_shader_generation_ = 0;
         std::string cached_reveal_shader_name_;

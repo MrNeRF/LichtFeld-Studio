@@ -314,6 +314,10 @@ namespace lfs::vis {
     void RmlSequencerPanel::clearElementCache() {
         timeline_markup_.clear();
         reveal_shader_options_rml_.clear();
+        cached_reveal_shader_service_ = nullptr;
+        cached_reveal_shader_id_.reset();
+        cached_reveal_shader_generation_ = 0;
+        cached_reveal_shader_name_.clear();
         elements_cached_ = false;
         el_panel_ = nullptr;
         el_floating_header_ = nullptr;
@@ -834,8 +838,10 @@ namespace lfs::vis {
         if (!service)
             return label;
         const auto generation = service->generation();
-        if (cached_reveal_shader_id_ != clip.shader_id ||
+        if (cached_reveal_shader_service_ != service ||
+            cached_reveal_shader_id_ != clip.shader_id ||
             cached_reveal_shader_generation_ != generation) {
+            cached_reveal_shader_service_ = service;
             cached_reveal_shader_id_ = clip.shader_id;
             cached_reveal_shader_generation_ = generation;
             cached_reveal_shader_name_.clear();
