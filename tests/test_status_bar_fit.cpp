@@ -666,9 +666,30 @@ namespace {
             EXPECT_TRUE(model.zoom_text.ends_with(zoom_suffix)) << model.zoom_text;
         };
         check(1.0f, 1.44f, ": 1.0", ": 1.4");
-        check(1.2f, 1.048258f, ": 1.2", ": 1.05");
+        check(1.2f, 1.05f, ": 1.2", ": 1.05");
         check(1.44f, 1.0f, ": 1.4", ": 1.0");
         check(10.0f, 100.0f, ": 10", ": 100");
+
+        Viewport viewport;
+        auto& camera = viewport.camera;
+        camera.setWasdSpeed(1.0f);
+        camera.setZoomSpeed(camera.getMaxZoomSpeed());
+        const auto& model = RmlStatusBarTestAccess::model(status_bar_);
+        check(1.0f, 100.0f, ": 1.0", ": 100");
+        for (int step = 0; step < 32; ++step) {
+            const auto wasd = camera.getWasdSpeed();
+            const auto zoom = camera.getZoomSpeed();
+            const auto previous_wasd = model.wasd_text;
+            const auto previous_zoom = model.zoom_text;
+            camera.increaseWasdSpeed();
+            camera.decreaseZoomSpeed();
+            RmlStatusBarTestAccess::showSpeeds(status_bar_, camera.getWasdSpeed(), camera.getZoomSpeed());
+            RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+            EXPECT_EQ(wasd != camera.getWasdSpeed(), previous_wasd != model.wasd_text);
+            EXPECT_EQ(zoom != camera.getZoomSpeed(), previous_zoom != model.zoom_text);
+        }
+        EXPECT_EQ(camera.getWasdSpeed(), camera.getMaxWasdSpeed());
+        EXPECT_EQ(camera.getZoomSpeed(), 1.0f);
     }
 
     TEST_F(StatusBarFitTest, StartupFeedbackSchedulesRevealAndYieldsToStatusError) {

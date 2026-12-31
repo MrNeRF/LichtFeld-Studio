@@ -1635,7 +1635,7 @@ namespace lfs::vis::gui {
         // Speed overlays
         const auto format_speed = [](const std::string& label, const float speed) {
             // Stepping down from 100 reaches ~1.048 before clamping to 1.
-            const int decimals = speed >= 10.0f ? 0 : (speed > 1.0f && speed < 1.05f ? 2 : 1);
+            const int decimals = speed >= 10.0f ? 0 : (speed > 1.0f && speed <= 1.05f ? 2 : 1);
             return std::format("{}: {:.{}f}", stripLabelColon(label), speed, decimals);
         };
         auto [wasd_speed, wasd_alpha] = speed_state_.getWasd();
