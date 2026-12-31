@@ -739,8 +739,11 @@ class PluginManager:
 
         venv_site = self._get_venv_site_packages(plugin)
         corrupted = installer.find_corrupted_distributions(venv_site)
-        in_venv = self._traceback_originates_in_venv(import_err, plugin.venv_path)
-        if not corrupted and not in_venv:
+        # _load_module publishes the module only after import succeeds. During
+        # activation a missing driver can also raise inside a healthy venv.
+        # Only replay on_load when RECORD identifies a broken distribution.
+        if not corrupted and (plugin.module is not None or
+                              not self._traceback_originates_in_venv(import_err, plugin.venv_path)):
             return False
 
         _log.warning(

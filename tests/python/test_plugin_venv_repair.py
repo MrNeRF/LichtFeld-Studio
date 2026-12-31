@@ -486,7 +486,7 @@ def test_locked_venv_removal_raises_instead_of_half_recreating(windows_venv_case
     find_uv.assert_not_called()
 
 
-@pytest.mark.parametrize("phase", ["import", "activation", "still_broken"])
+@pytest.mark.parametrize("phase", ["import", "activation", "still_broken", "intact", "plugin_error"])
 def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypatch, caplog, phase):
     """Missing PIL/_version.py (circular-import ImportError) triggers --reinstall-package and loads."""
     import sys
@@ -540,6 +540,13 @@ def on_unload():
     )
     (venv_path / PluginInstaller.DEPS_STAMP).touch()
 
+    if phase in ("intact", "plugin_error"):
+        (pkg_dir / "_version.py").write_text('__version__ = "12.0.0"\n', encoding="utf-8")
+        # Neither an environmental failure inside the venv nor a user error in
+        # on_load warrants reinstalling every dependency on each startup.
+        failing_module = pkg_dir / "__init__.py" if phase == "intact" else plugin_path / "panel.py"
+        failing_module.write_text('raise ImportError("unavailable driver")\n', encoding="utf-8")
+
     reinstall_calls: list[tuple[bool, list[str] | None]] = []
 
     def fake_ensure_venv(self, on_progress=None, should_cancel=None):
@@ -572,6 +579,14 @@ def on_unload():
         stages = []
         loaded = mgr.load("corrupt_pil_plugin", on_stage=lambda stage, _: stages.append(stage))
         plugin = mgr._plugins["corrupt_pil_plugin"]
+        if phase in ("intact", "plugin_error"):
+            assert not loaded and plugin.state == PluginState.ERROR
+            assert not mgr.load("corrupt_pil_plugin", on_stage=lambda stage, _: stages.append(stage))
+            assert reinstall_calls == [(False, None)] * 2
+            assert stages.count("activation") == 2
+            assert "unavailable driver" in plugin.error
+            assert plugin.module is None and not plugin.sys_paths
+            return
         assert reinstall_calls == [(False, None), (False, ["pillow"])]
         assert stages.count("import") == 2
         assert stages.count("activation") == (1 if phase == "import" else 2)
