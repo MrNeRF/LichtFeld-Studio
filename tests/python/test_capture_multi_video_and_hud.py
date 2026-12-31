@@ -6314,7 +6314,8 @@ def test_unified_camera_ownership_recenter_and_continuous_azimuth(capture_module
     assert 26.0 <= framed_args[0]["elevation"] <= 44.0
 
 
-def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch):
+@pytest.mark.parametrize("native_second_worker", [False, True])
+def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch, native_second_worker):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.capture_path = "/tmp/a.mp4"
     ctrl.slam_phase = "running"
@@ -6348,6 +6349,11 @@ def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, mo
             "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
         },
     ]
+    if native_second_worker:
+        # Worker 0 only has polled samples. Visiting a worker with native
+        # history must not discard those samples when switching back.
+        snaps[1]["followed_submap_kf_marks"] = [(1.0, 1), (2.0, 2)]
+        snaps[1]["followed_submap_fit_trace"] = [(2.0, 2.8, 0.0)]
     it = iter(snaps)
     ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(it, None))
 
@@ -6366,6 +6372,7 @@ def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, mo
     # Switching back to Worker 0 restores Worker 0's history seamlessly and appends t=5.0.
     ctrl._poll_slam()
     assert ctrl.slam_timeline_clock() == (5.0, 20.0)
+    assert ctrl.kf_marks == [(4.0, 5), (5.0, 6)]
     assert [pt[0] for pt in ctrl.fit_trace] == [4.0, 5.0]
     assert ctrl.loop_arcs == [(1.0, 3.5)]
 

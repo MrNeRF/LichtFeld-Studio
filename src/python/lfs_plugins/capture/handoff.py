@@ -35,6 +35,10 @@ PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
 
 
+def _has_worker_timeline(snapshot: dict[str, Any]) -> bool:
+    return "followed_submap_kf_marks" in snapshot and "followed_submap_fit_trace" in snapshot
+
+
 def _is_cancelled_error(exc: BaseException) -> bool:
     if isinstance(exc, CancelledError):
         return True
@@ -619,7 +623,7 @@ class SlamHandoffMixin:
                 )
         self.touch()
 
-    def _switch_worker_history(self, new_key: int | None, *, native_timeline: bool = False) -> None:
+    def _switch_worker_history(self, new_key: int | None) -> None:
         if not hasattr(self, "_worker_histories"):
             self._worker_histories = {}
         if not hasattr(self, "_active_worker_key"):
@@ -629,26 +633,23 @@ class SlamHandoffMixin:
         if new_key is None:
             self._worker_histories.clear()
         elif self._active_worker_key is not None:
-            self._worker_histories[self._active_worker_key] = {
-                "kf_marks": [] if native_timeline else list(self.kf_marks),
-                "loop_marks": list(self.loop_marks),
-                "loop_arcs": list(self.loop_arcs),
-                "fit_trace": [] if native_timeline else list(self.fit_trace),
-                "last_loops": int(self.last_loops),
+            # The outgoing snapshot owns native history. Only keep polled lists
+            # here, transferring them back to the controller on the next visit.
+            history = {
+                "loop_marks": self.loop_marks,
+                "loop_arcs": self.loop_arcs,
+                "last_loops": self.last_loops,
             }
-        saved = self._worker_histories.get(new_key) if new_key is not None else None
-        if saved is not None:
-            self.kf_marks = list(saved["kf_marks"])
-            self.loop_marks = list(saved["loop_marks"])
-            self.loop_arcs = list(saved["loop_arcs"])
-            self.fit_trace = list(saved["fit_trace"])
-            self.last_loops = int(saved["last_loops"])
-        else:
-            self.kf_marks = []
-            self.loop_marks = []
-            self.loop_arcs = []
-            self.fit_trace = []
-            self.last_loops = 0
+            if not _has_worker_timeline(self.snap):
+                history["kf_marks"] = self.kf_marks
+                history["fit_trace"] = self.fit_trace
+            self._worker_histories[self._active_worker_key] = history
+        saved = self._worker_histories.pop(new_key, {}) if new_key is not None else {}
+        self.kf_marks = saved.get("kf_marks", [])
+        self.loop_marks = saved.get("loop_marks", [])
+        self.loop_arcs = saved.get("loop_arcs", [])
+        self.fit_trace = saved.get("fit_trace", [])
+        self.last_loops = saved.get("last_loops", 0)
         self._active_worker_key = new_key
         if hasattr(self, "set_timeline_hover_time"):
             self.set_timeline_hover_time(None)
@@ -674,6 +675,8 @@ class SlamHandoffMixin:
             img_r = state.pop("preview_right", None)
             ref_l = state.pop("preview_ref", None)
             ref_r = state.pop("preview_ref_right", None)
+            worker_idx = int(state.get("followed_submap_index", -1)) if state.get("parallel_submap_active") else -1
+            self._switch_worker_history(worker_idx if worker_idx >= 0 else None)
             self.snap = state
         phase_str = str(self.snap.get("phase", "")).lower()
         terminal = (
@@ -741,16 +744,7 @@ class SlamHandoffMixin:
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
                 self.slam_phase = "running"
-            parallel = bool(state.get("parallel_submap_active", False))
-            worker_idx = int(state.get("followed_submap_index", -1)) if parallel else None
-            worker_key = worker_idx if (parallel and worker_idx is not None and worker_idx >= 0) else None
-            native_timeline = (
-                worker_key is not None
-                and "followed_submap_kf_marks" in state
-                and "followed_submap_fit_trace" in state
-            )
-            self._switch_worker_history(worker_key, native_timeline=native_timeline)
-
+            worker_key = self._active_worker_key
             lens_in = state.get("lens_inliers") or ()
             lens_fe = state.get("lens_features") or ()
             for l_idx in range(2):
@@ -763,7 +757,7 @@ class SlamHandoffMixin:
                 if worker_key is not None
                 else float(state.get("timestamp", 0.0) or 0.0)
             )
-            if native_timeline:
+            if worker_key is not None and _has_worker_timeline(state):
                 # The worker sampled all frames, including intervals without a UI poll.
                 # Empty histories are authoritative too, e.g. before initialization.
                 marks = state["followed_submap_kf_marks"]
