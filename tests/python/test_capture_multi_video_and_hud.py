@@ -2236,6 +2236,36 @@ def test_multi_video_controller_pick_add_remove_and_size(capture_modules, tmp_pa
     assert ctrl.active_clip_index() == 0
 
 
+def test_unreadable_legacy_preferences_never_publish_defaults(tmp_path, monkeypatch):
+    from lfs_plugins.capture import preferences as prefs
+
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path))
+    legacy = tmp_path / "capture_studio.json"
+    current = tmp_path / "capture.json"
+    original = json.dumps({"slam_work_directory": "kept", "use_legacy_windows": True})
+    legacy.write_text(original)
+
+    def denied(*args, **kwargs):
+        raise PermissionError("access denied")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(type(legacy), "read_text", denied)
+        assert not prefs.use_legacy_windows()
+        assert prefs.slam_work_directory() == ""
+        assert not current.exists()
+        for update, value in ((prefs.set_slam_work_directory, "new"),
+                              (prefs.set_use_legacy_windows, False),
+                              (prefs.record_recent_capture, "clip.mp4")):
+            with pytest.raises(OSError):
+                update(value)
+            assert not current.exists()
+
+    assert legacy.read_text() == original
+    assert prefs.use_legacy_windows()
+    assert prefs.slam_work_directory() == "kept"
+    assert json.loads(current.read_text())["slam_work_directory"] == "kept"
+
+
 def test_legacy_preferences_migrate_to_capture_json(tmp_path, monkeypatch):
     from lfs_plugins.capture import preferences as prefs
 

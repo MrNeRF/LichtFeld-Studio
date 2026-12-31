@@ -29,13 +29,20 @@ def _legacy_settings_path() -> Path:
 
 
 def read_preferences() -> dict[str, Any]:
+    return _read_preferences(for_update=False)
+
+
+def _read_preferences(*, for_update: bool) -> dict[str, Any]:
     path = _settings_path()
     migrated = False
     if not path.exists():
         legacy = _legacy_settings_path()
         if legacy.exists():
-            data, _ = load_object(legacy)
-            migrated = True
+            data, damaged = load_object(legacy)
+            # Publishing defaults would permanently shadow the user's old file.
+            if damaged is not False and for_update:
+                raise OSError(f"Cannot migrate capture settings from {legacy}")
+            migrated = damaged is False
         else:
             data = {}
     else:
@@ -51,6 +58,8 @@ def read_preferences() -> dict[str, Any]:
         "recent_captures": recent[:MAX_RECENT_CAPTURES],
     }
     if migrated:
+        _load_slam_work_directory.cache_clear()
+    if migrated and not for_update:
         try:
             write_object(path, result, damaged=False, backup_category="capture")
         except Exception:
@@ -69,7 +78,7 @@ def use_legacy_windows() -> bool:
 
 
 def set_use_legacy_windows(enabled: bool) -> None:
-    prefs = read_preferences()
+    prefs = _read_preferences(for_update=True)
     prefs["use_legacy_windows"] = bool(enabled)
     _save_preferences(prefs)
 
@@ -82,7 +91,7 @@ def record_recent_capture(path: str) -> None:
     norm = os.path.abspath(logical_path(str(path).strip()))
     if not norm:
         return
-    prefs = read_preferences()
+    prefs = _read_preferences(for_update=True)
     items = [p for p in prefs.get("recent_captures", []) if os.path.abspath(logical_path(p)) != norm]
     items.insert(0, norm)
     prefs["recent_captures"] = items[:MAX_RECENT_CAPTURES]
@@ -99,7 +108,7 @@ def slam_work_directory() -> str:
 
 
 def set_slam_work_directory(directory: str) -> None:
-    prefs = read_preferences()
+    prefs = _read_preferences(for_update=True)
     prefs["slam_work_directory"] = directory
     _save_preferences(prefs)
     _load_slam_work_directory.cache_clear()
