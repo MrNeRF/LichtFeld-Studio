@@ -16699,13 +16699,14 @@ TEST(SlamMapRefinement, MonocularFallbackSpikeRequiresVisualSupportWithinOneSegm
         AdjacentFallbacks,
         Rig,
         LostProjection,
+        GainedProjection,
         WeakSupport,
         SameSupport,
     };
     for (double scale : {0.25, 1.0, 4.0, 8.0}) {
         for (auto motion : {Motion::Spike, Motion::FailedFit, Motion::RealTurn, Motion::SegmentBreak,
                             Motion::ShortTrack, Motion::LongGap, Motion::AdjacentFallbacks, Motion::Rig,
-                            Motion::LostProjection, Motion::WeakSupport, Motion::SameSupport}) {
+                            Motion::LostProjection, Motion::GainedProjection, Motion::WeakSupport, Motion::SameSupport}) {
             // The additional controls exercise only the previously unhandled small map units.
             if (scale > 1.0 && motion != Motion::Spike && motion != Motion::FailedFit &&
                 motion != Motion::RealTurn && motion != Motion::SegmentBreak)
@@ -16730,7 +16731,8 @@ TEST(SlamMapRefinement, MonocularFallbackSpikeRequiresVisualSupportWithinOneSegm
                     pose.t.y() -= scale * 0.009;
                     // The initial median stays below the existing 4 px reprojection trigger.
                     // With 28 observations only 16 agree, below the pose fit's 20-inlier minimum.
-                    const int count = motion == Motion::FailedFit ? 28 : 10;
+                    // A point entering the image must not supply the eighth shared inlier.
+                    const int count = motion == Motion::FailedFit ? 28 : (motion == Motion::GainedProjection ? 8 : 10);
                     for (int j = 0; j < count; ++j) {
                         const double z = motion == Motion::SameSupport ? 8.0 : 4.0 + 0.08 * j;
                         Eigen::Vector3d x = scale * Eigen::Vector3d((j % 5 - 2) * 0.34, (j / 5 - 2.5) * 0.26, z);
@@ -16738,6 +16740,11 @@ TEST(SlamMapRefinement, MonocularFallbackSpikeRequiresVisualSupportWithinOneSegm
                             x *= 0.28;
                         if (motion == Motion::LostProjection && j == 0)
                             x.y() = x.z() * (cal.height - cal.cy + 1.0) / cal.fy;
+                        if (motion == Motion::GainedProjection && j == 0) {
+                            x.y() = x.z() * (1.0 - cal.cy) / cal.fy;
+                            Eigen::Vector2d projected;
+                            ASSERT_FALSE(camera.projectRig(0, pose * x, projected, true));
+                        }
                         const auto lm = map.createLandmark(x, ref, {});
                         const bool keep_current = motion == Motion::RealTurn || (motion == Motion::LostProjection && j == 0);
                         const Eigen::Vector3d view = keep_current ? pose * x : Eigen::Vector3d(x - center);
