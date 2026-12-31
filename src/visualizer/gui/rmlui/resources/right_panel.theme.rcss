@@ -94,7 +94,7 @@
     background-color: @{dock.resize_active};
 }
 
-.tab-edge { background-color: @{right_panel.tab_active_border}; }
+.tab-edge { border-right-color: @{primary}; }
 #splitter-grip { background-color: @{border}; }
 #splitter:hover #splitter-grip,
 #splitter.dragging #splitter-grip { background-color: @{text}; }

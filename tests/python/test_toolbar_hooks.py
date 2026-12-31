@@ -2266,7 +2266,8 @@ def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
     assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab:focus-visible")
     assert "background-color: transparent;" in rule_body(panel_tabs_theme, ".tab.active")
     assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab.active")
-    assert "@{dock.tab_separator}" in panel_tabs_theme
+    assert "border-right-color: @{primary};" in rule_body(right_panel_theme, ".tab-edge")
+    assert "background-color: @{primary};" in rule_body(panel_tabs_theme, ".tab-edge")
 
     hover_rule = rule_body(right_panel_theme, ".tab:hover")
     assert "border-color:" not in hover_rule

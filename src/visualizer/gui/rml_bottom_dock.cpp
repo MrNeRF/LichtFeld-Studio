@@ -251,6 +251,11 @@ namespace lfs::vis::gui {
             tab_model_.DirtyVariable("can_scroll_tabs_right");
             dirty = true;
         }
+        if (tab_separator_el_) {
+            const auto active = std::ranges::find(tabs_, active_tab_, &TabSnapshot::id);
+            auto* button = active != tabs_.end() ? document_->GetElementById(active->dom_id) : nullptr;
+            dirty |= syncTabEdges(*tab_separator_el_, *tab_strip_viewport_el_, button, Rml::BoxDirection::Horizontal);
+        }
         return dirty;
     }
 

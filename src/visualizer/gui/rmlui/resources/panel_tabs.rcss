@@ -64,6 +64,13 @@
     pointer-events: none;
 }
 
+.tab-edge {
+    position: absolute;
+    top: 0;
+    height: 100%;
+    pointer-events: none;
+}
+
 .tab {
     display: flex;
     flex: 0 0 auto;

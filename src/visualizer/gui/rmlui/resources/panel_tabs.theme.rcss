@@ -60,6 +60,6 @@
     opacity: 0.55;
 }
 
-#tab-separator {
-    background-color: @{dock.tab_separator};
+.tab-edge {
+    background-color: @{primary};
 }
