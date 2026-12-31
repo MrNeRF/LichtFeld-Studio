@@ -4170,6 +4170,43 @@ namespace lfs::vis {
         EXPECT_TRUE(remove->HasAttribute("disabled"));
     }
 
+    TEST_F(ScenePanelRefreshTest, MixedSelectionTrainingIgnoresOtherNodesAndDeduplicatesGroups) {
+        auto& manager = *viewer_->getSceneManager();
+        auto& scene = manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", core::NULL_NODE, 0);
+        const auto first = addCamera(scene, "First", group, {}, 61);
+        const auto second = addCamera(scene, "Second", group, {}, 62);
+        const auto other = scene.addGroup("Other");
+        gui::NativeScenePanel panel(&this->manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+        manager.selectNodesById({first, other});
+        auto* document = openCameraMenu(panel, ctx, first);
+        ASSERT_NE(document, nullptr);
+        auto* item = document->QuerySelector("[data-ctx-action='scene_panel:disable_all_selected_train']");
+        ASSERT_NE(item, nullptr);
+        item->DispatchEvent("click", {});
+        panel.preload(ctx);
+        EXPECT_FALSE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 2u);
+
+        manager.selectNodesById({first, group, other});
+        controller_->focusViewportKeyboard();
+        const auto toggle = [&] {
+            controller_->handleKey(input::KEY_T, input::ACTION_PRESS, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+            controller_->handleKey(input::KEY_T, input::ACTION_RELEASE, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+        };
+        toggle();
+        EXPECT_TRUE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        toggle();
+        EXPECT_FALSE(scene.getNodeById(first)->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(second)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(other)->visible);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 3u);
+    }
+
     TEST_F(ScenePanelRefreshTest, CameraGroupMenuPreservesChildSelectionAndTrainingTargets) {
         auto& scene_manager = *viewer_->getSceneManager();
         auto& scene = scene_manager.getScene();

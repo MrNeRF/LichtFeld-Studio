@@ -20,6 +20,7 @@
 #include "gui/gui_manager.hpp"
 #include "gui/rotation_gizmo.hpp"
 #include "gui/scale_gizmo.hpp"
+#include "gui/scene_graph_context_actions.hpp"
 #include "gui/string_keys.hpp"
 #include "gui/translation_gizmo.hpp"
 #include "gui/utils/native_file_dialog.hpp"
@@ -2718,17 +2719,26 @@ namespace lfs::vis {
                 return;
 
             case input::Action::SELECT_ALL_SCENE_NODES:
-                if (gui)
+                if (viewport_keyboard_focus) {
+                    if (auto* manager = services().sceneOrNull())
+                        gui::selectAllSceneNodes(*manager);
+                } else if (gui)
                     (void)gui->selectAllSceneNodesIfFocused();
                 return;
 
             case input::Action::TOGGLE_SCENE_SELECTION_VISIBILITY:
-                if (gui)
+                if (viewport_keyboard_focus) {
+                    if (auto* manager = services().sceneOrNull())
+                        gui::setSceneSelectionVisibility(*manager);
+                } else if (gui)
                     (void)gui->toggleSceneSelectionVisibilityIfFocused();
                 return;
 
             case input::Action::TOGGLE_SCENE_SELECTION_TRAINING:
-                if (gui)
+                if (viewport_keyboard_focus) {
+                    if (auto* manager = services().sceneOrNull())
+                        gui::setSceneSelectionTraining(*manager);
+                } else if (gui)
                     (void)gui->toggleSceneSelectionTrainingIfFocused();
                 return;
 
@@ -4793,38 +4803,6 @@ namespace lfs::vis {
         return false;
     }
 
-    void InputController::applyCameraTrainingStateToSelection(
-        const std::vector<std::string>& selected_names, const bool enabled) {
-        if (!tool_context_) {
-            return;
-        }
-
-        auto* const scene_manager = tool_context_->getSceneManager();
-        if (!scene_manager) {
-            return;
-        }
-
-        const auto& scene = scene_manager->getScene();
-        std::vector<core::Scene::CameraTrainingFlag> flags;
-        flags.reserve(selected_names.size());
-        for (const auto& selected_name : selected_names) {
-            const auto* const node = scene.getNode(selected_name);
-            if (node && node->type == core::NodeType::CAMERA)
-                flags.push_back({.camera_id = node->id, .enabled = enabled});
-        }
-        if (flags.empty())
-            return;
-        const auto result = flags.size() == 1
-                                ? scene_manager->setCameraTrainingEnabledWithHistory(
-                                      flags.front().camera_id, enabled)
-                                : scene_manager->setCameraTrainingFlagsWithHistory(flags);
-        if (!result) {
-            if (auto* gui = services().guiOrNull())
-                gui->enqueueToast({.title = LOC("scene.camera_selection"),
-                                   .message = std::string(result.error().user_message())});
-        }
-    }
-
     void InputController::openSelectedCameraContextMenu(const int hovered_camera_uid,
                                                         const float screen_x,
                                                         const float screen_y) {
@@ -4850,19 +4828,13 @@ namespace lfs::vis {
             return;
         }
 
-        const auto selected_names = scene_manager->getSelectedNodeNames();
-        bool hovered_in_selection = false;
-        bool all_selected_cameras = selected_names.size() > 1;
-        for (const auto& selected_name : selected_names) {
-            const auto* const node = scene.getNode(selected_name);
-            if (!node || node->type != core::NodeType::CAMERA) {
-                all_selected_cameras = false;
-                continue;
-            }
-            if (node->camera_uid == hovered_camera_uid)
-                hovered_in_selection = true;
-        }
-        const bool use_multi_menu = all_selected_cameras && hovered_in_selection;
+        const auto selection = scene_manager->getSelectedNodeIds();
+        const auto* group = scene.getNodeById(hovered_node->parent_id);
+        const bool group_selected = group && group->type == core::NodeType::CAMERA_GROUP &&
+                                    !group->isExternalPreview() && std::ranges::contains(selection, group->id);
+        const bool use_multi_menu = !hovered_node->isExternalPreview() &&
+                                    (group_selected || (selection.size() > 1 && std::ranges::contains(selection, hovered_node->id) &&
+                                                        hovered_node->camera && !hovered_node->camera->capture_seconds()));
 
         std::vector<gui::ContextMenuItem> items;
         if (use_multi_menu) {
@@ -4877,12 +4849,13 @@ namespace lfs::vis {
 
             gui->globalContextMenu().request(
                 std::move(items), screen_x, screen_y,
-                [this, selected_names](std::string_view action) {
-                    if (action == "enable_all_train") {
-                        applyCameraTrainingStateToSelection(selected_names, true);
-                    } else if (action == "disable_all_train") {
-                        applyCameraTrainingStateToSelection(selected_names, false);
-                    }
+                [this, generation = scene_manager->selectionState().generation(), camera = hovered_node->uuid](std::string_view action) {
+                    auto* manager = tool_context_ ? tool_context_->getSceneManager() : nullptr;
+                    if (!manager || manager->selectionState().generation() != generation ||
+                        manager->getScene().getNodeIdByUuid(camera) == core::NULL_NODE)
+                        return;
+                    if (action == "enable_all_train" || action == "disable_all_train")
+                        gui::setSceneSelectionTraining(*manager, action == "enable_all_train");
                 });
             return;
         }

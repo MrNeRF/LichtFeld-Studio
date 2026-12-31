@@ -6,7 +6,18 @@
 #include "core/point_cloud.hpp"
 #include "core/scene_merge.hpp"
 
+#include <optional>
+
+namespace lfs::vis {
+    class SceneManager;
+}
+
 namespace lfs::vis::gui {
+
+    // Shortcut actions also run when the scene panel is hidden or has not refreshed yet.
+    bool selectAllSceneNodes(SceneManager& manager);
+    bool setSceneSelectionVisibility(SceneManager& manager, std::optional<bool> visible = std::nullopt);
+    bool setSceneSelectionTraining(SceneManager& manager, std::optional<bool> enabled = std::nullopt);
 
     [[nodiscard]] inline bool isNodeComparableForSplitView(const core::Scene& scene, const core::NodeId id) {
         const auto* node = scene.getNodeById(id);

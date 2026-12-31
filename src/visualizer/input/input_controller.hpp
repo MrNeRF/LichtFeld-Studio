@@ -334,7 +334,6 @@ namespace lfs::vis {
         void beginPanDrag(const PanelInteractionState& interaction, int button, double x, double y);
         [[nodiscard]] bool canOpenSelectedCameraContextMenu(int hovered_camera_uid) const;
         void openSelectedCameraContextMenu(int hovered_camera_uid, float screen_x, float screen_y);
-        void applyCameraTrainingStateToSelection(const std::vector<std::string>& selected_names, bool enabled);
         bool snapViewportToNearestAxis(Viewport& target_viewport, SplitViewPanelId panel);
 
         // Camera motion tracking (flag + idle timeout; does not pause training)
