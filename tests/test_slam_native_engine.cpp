@@ -9321,21 +9321,26 @@ TEST(SubmapMerge, CrossSubmapEnrichmentPrioritizesSameHeadingOverWideAngleZeroCo
         return SE3{R_cw, -(R_cw * Eigen::Vector3d(x, y, z))};
     };
 
-    // Submap 0: 3 forward-facing KFs; KF 2 (x=0.8) sees bank_fg + a few bank_attach points.
+    // Submap 0: 4 forward-facing KFs; KFs 2..3 (x=0.8, 1.0) both observe bank_fg (>= 2 obs so
+    // SlamMap::removeObservation keeps bank_fg alive) plus 2 shared bank_attach landmarks.
     std::vector<SE3> poses_0 = {
         make_pose(0.0, 0.0, 0.0, 0.0),
         make_pose(0.4, 0.0, 0.0, 0.0),
         make_pose(0.8, 0.0, 0.0, 0.0),
+        make_pose(1.0, 0.0, 0.0, 0.0),
     };
     // Submap 1:
     // - local_k 0..1: attach on bank_attach
-    // - local_k 2: same-heading vertical-baseline partner of sub0 KF 2 (y=0.40 m, yaw=0), sees bank_fg + 2 attach pts
-    // - local_k 3..16: 14 closer (dist=0.05..0.18 m) wide-angle (+62 deg) KFs seeing disjoint bank_side (cov=0).
-    //   Under the old cov-then-dist sort, these 14 cov=0 distractors consume all kMaxPerKf=12 slots of sub0 KF 2.
+    // - local_k 2..3: same-heading vertical-baseline partners of sub0 KFs 2..3 (y=0.40 m, yaw=0),
+    //   both observing bank_fg (>= 2 obs so bank_fg stays alive) + 2 bank_attach pts
+    // - local_k 4..17: 14 closer (dist=0.05..0.30 m) wide-angle (+62 deg) KFs seeing disjoint bank_side (cov=0).
+    //   Under the old cov-then-dist sort, these 14 cov=0 distractors consume all kMaxPerKf=12 slots
+    //   of both sub0 KF 2 and sub0 KF 3.
     std::vector<SE3> poses_1 = {
         make_pose(0.0, 0.02, 0.0, 0.0),
         make_pose(0.4, 0.02, 0.0, 0.0),
         make_pose(0.8, 0.40, 0.0, 0.0),
+        make_pose(1.0, 0.40, 0.0, 0.0),
     };
     for (int d = 0; d < 14; ++d) {
         poses_1.push_back(make_pose(0.8 + 0.01 * (d - 7), 0.05 + 0.008 * d, 0.0, side_yaw));
@@ -9344,33 +9349,75 @@ TEST(SubmapMerge, CrossSubmapEnrichmentPrioritizesSameHeadingOverWideAngleZeroCo
     auto sub0 = buildSyntheticSubmap(0, cam, poses_0, all_pts, all_descs, Sim3{}, 0.1, 8101);
     auto sub1 = buildSyntheticSubmap(1, cam, poses_1, all_pts, all_descs, Sim3{}, 0.1, 8102);
 
-    // Strip bank_side from sub0, strip bank_fg from sub0 KFs 0..1 so initial seam attach only fuses bank_attach.
+    // Pick 2 bank_attach landmark IDs visible across sub0/sub1 KFs 2..3 so initial cov(sub0_kf2, sub1_kf2) == 2 > 0
+    // (strictly > 0, while the 14 wide-angle distractors have cov == 0).
+    std::unordered_set<uint32_t> kept_attach_ids;
+    {
+        std::lock_guard lock0(sub0.map->mutex);
+        std::lock_guard lock1(sub1.map->mutex);
+        std::unordered_set<uint32_t> s0_2, s0_3, s1_2, s1_3;
+        auto collect_attach = [](const SlamMap& map, size_t target_local_k, std::unordered_set<uint32_t>& out) {
+            for (const uint32_t kid : map.keyframe_order) {
+                const auto kf = map.getKeyframe(kid);
+                if (!kf || size_t(kf->frame_id & 0xFFFFFFFFULL) != target_local_k)
+                    continue;
+                for (const uint32_t lid : kf->landmark_ids) {
+                    if (lid >= 1 && lid <= 55)
+                        out.insert(lid);
+                }
+            }
+        };
+        collect_attach(*sub0.map, 2, s0_2);
+        collect_attach(*sub0.map, 3, s0_3);
+        collect_attach(*sub1.map, 2, s1_2);
+        collect_attach(*sub1.map, 3, s1_3);
+        for (uint32_t lid = 1; lid <= 55 && kept_attach_ids.size() < 2; ++lid) {
+            if (s0_2.count(lid) && s0_3.count(lid) && s1_2.count(lid) && s1_3.count(lid))
+                kept_attach_ids.insert(lid);
+        }
+    }
+    ASSERT_EQ(kept_attach_ids.size(), 2u);
+
+    // Strip bank_side from sub0, strip bank_fg from sub0 KFs 0..1 so initial seam attach only fuses bank_attach,
+    // and keep bank_fg on both KFs 2..3 so each foreground landmark retains >= 2 observations.
+    std::unordered_set<uint32_t> sub0_kf2_fg_obs;
     {
         std::lock_guard lock(sub0.map->mutex);
         for (const uint32_t kid : sub0.map->keyframe_order) {
             auto kf = sub0.map->getKeyframe(kid);
             ASSERT_NE(kf, nullptr);
             const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
-            size_t kept_attach_on_kf2 = 0;
             for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
                 const uint32_t lid = kf->landmark_ids[oi];
                 if (lid > 100) {
                     sub0.map->removeObservation(kf->id, uint32_t(oi));
                 } else if (local_k < 2 && lid > 55) {
                     sub0.map->removeObservation(kf->id, uint32_t(oi));
-                } else if (local_k == 2 && lid >= 1 && lid <= 55) {
-                    // Keep only 2 bank_attach points on sub0 KF 2 so cov(sub0_kf2, sub1_kf2) starts > 0
-                    // (strictly > 0, while the 14 wide-angle distractors have cov == 0).
-                    if (kept_attach_on_kf2 >= 2)
-                        sub0.map->removeObservation(kf->id, uint32_t(oi));
-                    else
-                        ++kept_attach_on_kf2;
+                } else if ((local_k == 2 || local_k == 3) && lid >= 1 && lid <= 55 &&
+                           !kept_attach_ids.count(lid)) {
+                    sub0.map->removeObservation(kf->id, uint32_t(oi));
+                }
+            }
+        }
+        for (const uint32_t kid : sub0.map->keyframe_order) {
+            const auto kf = sub0.map->getKeyframe(kid);
+            if (!kf || size_t(kf->frame_id & 0xFFFFFFFFULL) != 2)
+                continue;
+            for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                const uint32_t lid = kf->landmark_ids[oi];
+                if (lid >= 56 && lid <= 100) {
+                    const auto lm = sub0.map->getLandmark(lid);
+                    if (lm && !lm->erased)
+                        sub0_kf2_fg_obs.insert(uint32_t(oi));
                 }
             }
         }
     }
+    ASSERT_GE(sub0_kf2_fg_obs.size(), 25u) << "bank_fg landmarks must stay alive on sub0 before merge";
+
     // Strip irrelevant banks on sub1 and clear place_sig on local_k >= 2 so initial PlaceDB attach
-    // does not pre-fuse bank_fg on sub1 KF 2.
+    // does not pre-fuse bank_fg on sub1 KFs 2..3.
+    std::unordered_set<uint32_t> sub1_kf2_fg_obs;
     {
         std::lock_guard lock(sub1.map->mutex);
         for (const uint32_t kid : sub1.map->keyframe_order) {
@@ -9383,14 +9430,29 @@ TEST(SubmapMerge, CrossSubmapEnrichmentPrioritizesSameHeadingOverWideAngleZeroCo
                 const uint32_t lid = kf->landmark_ids[oi];
                 if (local_k < 2 && lid > 55) {
                     sub1.map->removeObservation(kf->id, uint32_t(oi));
-                } else if (local_k == 2 && lid > 100) {
+                } else if ((local_k == 2 || local_k == 3) &&
+                           (lid > 100 || (lid >= 1 && lid <= 55 && !kept_attach_ids.count(lid)))) {
                     sub1.map->removeObservation(kf->id, uint32_t(oi));
-                } else if (local_k >= 3 && lid <= 100) {
+                } else if (local_k >= 4 && lid <= 100) {
                     sub1.map->removeObservation(kf->id, uint32_t(oi));
                 }
             }
         }
+        for (const uint32_t kid : sub1.map->keyframe_order) {
+            const auto kf = sub1.map->getKeyframe(kid);
+            if (!kf || size_t(kf->frame_id & 0xFFFFFFFFULL) != 2)
+                continue;
+            for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                const uint32_t lid = kf->landmark_ids[oi];
+                if (lid >= 56 && lid <= 100) {
+                    const auto lm = sub1.map->getLandmark(lid);
+                    if (lm && !lm->erased)
+                        sub1_kf2_fg_obs.insert(uint32_t(oi));
+                }
+            }
+        }
     }
+    ASSERT_GE(sub1_kf2_fg_obs.size(), 25u) << "bank_fg landmarks must stay alive on sub1 before merge";
 
     std::vector<TrackedSubmap> submaps;
     submaps.push_back(std::move(sub0));
@@ -9421,10 +9483,30 @@ TEST(SubmapMerge, CrossSubmapEnrichmentPrioritizesSameHeadingOverWideAngleZeroCo
     }
     ASSERT_NE(sub0_kf2, nullptr);
     ASSERT_NE(sub1_kf2, nullptr);
+
+    std::unordered_set<uint32_t> sub0_fg_lms;
+    for (const uint32_t oi : sub0_kf2_fg_obs) {
+        ASSERT_LT(oi, sub0_kf2->landmark_ids.size());
+        const uint32_t lid = sub0_kf2->landmark_ids[oi];
+        if (lid != 0) {
+            const auto lm = merged_map.getLandmark(lid);
+            if (lm && !lm->erased)
+                sub0_fg_lms.insert(lid);
+        }
+    }
+    size_t shared_fg_lms = 0;
+    std::unordered_set<uint32_t> counted_shared;
+    for (const uint32_t oi : sub1_kf2_fg_obs) {
+        ASSERT_LT(oi, sub1_kf2->landmark_ids.size());
+        const uint32_t lid = sub1_kf2->landmark_ids[oi];
+        if (lid != 0 && sub0_fg_lms.count(lid) && counted_shared.insert(lid).second)
+            ++shared_fg_lms;
+    }
+    EXPECT_GE(shared_fg_lms, 20u)
+        << "Same-heading partner (yaw=0) was starved by closer wide-angle (62 deg, cov=0) distractors";
     const auto cit = sub0_kf2->covisibility.find(sub1_kf2->id);
     ASSERT_NE(cit, sub0_kf2->covisibility.end());
-    EXPECT_GE(cit->second, 20u)
-        << "Same-heading partner (yaw=0) was starved by closer wide-angle (62 deg, cov=0) distractors";
+    EXPECT_GE(cit->second, 20u);
 }
 
 TEST(NativeSlamOptimizer, CollapsedDepthLandmarkDoesNotStallGlobalBA) {

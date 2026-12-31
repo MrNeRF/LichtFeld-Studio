@@ -1996,63 +1996,132 @@ namespace lfs::slam {
                             }
                         }
 
-                        const bool use_a_to_b = a_to_b.size() >= b_to_a.size();
-                        const auto& chosen_pnp = use_a_to_b ? a_to_b : b_to_a;
-                        if (chosen_pnp.size() >= min_pnp && kfa->pose_cw.finite() && kfb->pose_cw.finite()) {
+                        struct PnpDirectionResult {
+                            bool valid = false;
+                            engine::Sim3 S_ab;
+                            bool poses_tight = false;
+                            double med_err = 1e9;
+                            std::vector<std::pair<uint32_t, uint32_t>> inliers;
+                        };
+
+                        auto try_pnp_direction = [&](const std::vector<PnpCand>& chosen_pnp,
+                                                     const bool use_a_to_b) -> PnpDirectionResult {
+                            PnpDirectionResult res;
+                            if (chosen_pnp.size() < min_pnp)
+                                return res;
                             std::vector<engine::PnpObservation> pnp_obs;
                             pnp_obs.reserve(chosen_pnp.size());
                             for (const auto& pc : chosen_pnp)
                                 pnp_obs.push_back(pc.obs);
                             const uint64_t pnp_seed =
-                                0x454E5249434850ULL ^ (uint64_t(kfa->id) << 32) ^ uint64_t(kfb->id);
+                                (use_a_to_b ? 0x454E5249434850ULL : 0x524556504E5045ULL) ^
+                                (uint64_t(kfa->id) << 32) ^ uint64_t(kfb->id);
                             const auto pnp = engine::solvePnpRansac(
                                 target_camera, pnp_obs, options.reprojection_threshold_px, 250, pnp_seed);
-                            if (pnp.success && pnp.inlier_count >= min_pnp && pnp.pose_cw.finite()) {
-                                const engine::SE3 polished = polishPnpPoseReprojection(
-                                    target_camera, pnp_obs, pnp.pose_cw, options.reprojection_threshold_px);
-                                const double thresh_sq =
-                                    options.reprojection_threshold_px * options.reprojection_threshold_px;
-                                std::vector<std::pair<uint32_t, uint32_t>> pnp_inliers;
-                                std::vector<double> pnp_errs;
-                                pnp_inliers.reserve(chosen_pnp.size());
-                                pnp_errs.reserve(chosen_pnp.size());
-                                for (const auto& pc : chosen_pnp) {
-                                    Eigen::Vector2d uv;
-                                    if (!target_camera.projectRig(pc.obs.sensor, polished * pc.obs.world, uv, true))
+                            if (!pnp.success || pnp.inlier_count < min_pnp || !pnp.pose_cw.finite())
+                                return res;
+                            const engine::SE3 polished = polishPnpPoseReprojection(
+                                target_camera, pnp_obs, pnp.pose_cw, options.reprojection_threshold_px);
+                            if (!polished.finite())
+                                return res;
+                            const engine::SE3 T_ab = use_a_to_b
+                                                         ? (polished.inverse() * kfb->pose_cw)
+                                                         : (kfa->pose_cw.inverse() * polished);
+                            engine::Sim3 S_ab;
+                            S_ab.s = 1.0;
+                            S_ab.R = T_ab.R;
+                            S_ab.t = T_ab.t;
+                            if (!S_ab.finite())
+                                return res;
+                            const double rot_deg = Eigen::AngleAxisd(S_ab.R).angle() * kRadToDeg;
+                            const double disp =
+                                (S_ab * kfb->pose_cw.center() - kfb->pose_cw.center()).norm();
+                            if (!std::isfinite(rot_deg) || rot_deg > kMaxSnapRotDeg ||
+                                !std::isfinite(disp) || disp > kMaxSnapDispFactor * median_depth) {
+                                return res;
+                            }
+
+                            const engine::Sim3 S_ba = S_ab.inverse();
+                            if (!S_ba.finite())
+                                return res;
+                            const double thresh_sq =
+                                options.reprojection_threshold_px * options.reprojection_threshold_px;
+                            std::vector<std::pair<uint32_t, uint32_t>> pnp_inliers;
+                            std::vector<double> pnp_errs;
+                            pnp_inliers.reserve(chosen_pnp.size());
+                            pnp_errs.reserve(chosen_pnp.size());
+                            for (const auto& pc : chosen_pnp) {
+                                Eigen::Vector2d uv_fwd;
+                                if (!target_camera.projectRig(pc.obs.sensor, polished * pc.obs.world, uv_fwd, true))
+                                    continue;
+                                const double e_fwd_sq = (uv_fwd - pc.obs.pixel).squaredNorm();
+                                if (!(e_fwd_sq <= thresh_sq))
+                                    continue;
+
+                                // If the matched counterpart is also mapped to a 3D landmark, verify
+                                // reverse reprojection under S_ab / S_ba so Phase 2 never fuses
+                                // depth-incompatible landmarks; keep one-sided acceptance when unmapped.
+                                const uint32_t other_lm_id =
+                                    use_a_to_b ? kfb->landmark_ids[pc.obs_b] : kfa->landmark_ids[pc.obs_a];
+                                double pair_err = std::sqrt(e_fwd_sq);
+                                if (other_lm_id != 0) {
+                                    const auto other_lm = target_map.getLandmark(other_lm_id);
+                                    if (!other_lm || other_lm->erased || !other_lm->position.allFinite())
                                         continue;
-                                    const double e2 = (uv - pc.obs.pixel).squaredNorm();
-                                    if (e2 <= thresh_sq) {
-                                        pnp_inliers.emplace_back(pc.obs_b, pc.obs_a);
-                                        pnp_errs.push_back(std::sqrt(e2));
-                                    }
+                                    const auto& other_kf = use_a_to_b ? *kfa : *kfb;
+                                    const uint32_t other_obs_idx = use_a_to_b ? pc.obs_a : pc.obs_b;
+                                    const auto& other_obs = other_kf.observations[other_obs_idx];
+                                    const unsigned other_sensor =
+                                        target_camera.isRig() ? unsigned(other_obs.sensor)
+                                                              : unsigned(other_kf.mono_camera_index);
+                                    const Eigen::Vector3d p_other_world =
+                                        use_a_to_b ? (S_ab * other_lm->position) : (S_ba * other_lm->position);
+                                    Eigen::Vector2d uv_rev;
+                                    if (!target_camera.projectRig(other_sensor, other_kf.pose_cw * p_other_world, uv_rev, true))
+                                        continue;
+                                    const double e_rev_sq = (uv_rev - other_obs.pixel).squaredNorm();
+                                    if (!(e_rev_sq <= thresh_sq))
+                                        continue;
+                                    pair_err = 0.5 * (pair_err + std::sqrt(e_rev_sq));
                                 }
-                                if (pnp_inliers.size() >= min_pnp) {
-                                    std::sort(pnp_errs.begin(), pnp_errs.end());
-                                    const double med_err = pnp_errs[pnp_errs.size() / 2];
-                                    if (cand.spatial_candidate || med_err <= kMaxPlaceOnlyMedianErrPx) {
-                                        const engine::SE3 T_ab = use_a_to_b
-                                                                     ? (polished.inverse() * kfb->pose_cw)
-                                                                     : (kfa->pose_cw.inverse() * polished);
-                                        engine::Sim3 S_ab;
-                                        S_ab.s = 1.0;
-                                        S_ab.R = T_ab.R;
-                                        S_ab.t = T_ab.t;
-                                        if (S_ab.finite()) {
-                                            const double rot_deg = Eigen::AngleAxisd(S_ab.R).angle() * kRadToDeg;
-                                            const double disp =
-                                                (S_ab * kfb->pose_cw.center() - kfb->pose_cw.center()).norm();
-                                            if (std::isfinite(rot_deg) && rot_deg <= kMaxSnapRotDeg &&
-                                                std::isfinite(disp) && disp <= kMaxSnapDispFactor * median_depth) {
-                                                pair_verified = true;
-                                                vp.S_ab = S_ab;
-                                                vp.poses_tight = rot_deg <= kTightRotDeg &&
-                                                                 disp <= kTightDispFactor * median_depth;
-                                                vp.inlier_count = pnp_inliers.size();
-                                                vp.matched_obs = std::move(pnp_inliers);
-                                            }
-                                        }
-                                    }
+
+                                pnp_inliers.emplace_back(pc.obs_b, pc.obs_a);
+                                pnp_errs.push_back(pair_err);
+                            }
+                            if (pnp_inliers.size() < min_pnp)
+                                return res;
+                            std::sort(pnp_errs.begin(), pnp_errs.end());
+                            const double med_err = pnp_errs[pnp_errs.size() / 2];
+                            if (!cand.spatial_candidate && !(med_err <= kMaxPlaceOnlyMedianErrPx))
+                                return res;
+
+                            res.valid = true;
+                            res.S_ab = S_ab;
+                            res.poses_tight = rot_deg <= kTightRotDeg &&
+                                              disp <= kTightDispFactor * median_depth;
+                            res.med_err = med_err;
+                            res.inliers = std::move(pnp_inliers);
+                            return res;
+                        };
+
+                        if (kfa->pose_cw.finite() && kfb->pose_cw.finite()) {
+                            PnpDirectionResult best_pnp;
+                            for (const bool dir_a_to_b : {a_to_b.size() >= b_to_a.size(), !(a_to_b.size() >= b_to_a.size())}) {
+                                const auto& cand_vec = dir_a_to_b ? a_to_b : b_to_a;
+                                auto cur = try_pnp_direction(cand_vec, dir_a_to_b);
+                                if (cur.valid &&
+                                    (!best_pnp.valid ||
+                                     cur.inliers.size() > best_pnp.inliers.size() ||
+                                     (cur.inliers.size() == best_pnp.inliers.size() && cur.med_err < best_pnp.med_err))) {
+                                    best_pnp = std::move(cur);
                                 }
+                            }
+                            if (best_pnp.valid) {
+                                pair_verified = true;
+                                vp.S_ab = best_pnp.S_ab;
+                                vp.poses_tight = best_pnp.poses_tight;
+                                vp.inlier_count = best_pnp.inliers.size();
+                                vp.matched_obs = std::move(best_pnp.inliers);
                             }
                         }
                     }
