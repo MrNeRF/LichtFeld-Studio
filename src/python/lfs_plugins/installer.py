@@ -59,7 +59,7 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _localized_progress(key: str, fallback: str, **values: object) -> str:
+def _localized_progress(key: str, fallback: str, *args: object, **values: object) -> str:
     from .localization import safe_format
 
     try:
@@ -67,10 +67,10 @@ def _localized_progress(key: str, fallback: str, **values: object) -> str:
 
         text = lf.ui.tr(key)
         if text and text != key:
-            return safe_format(text, **values)
+            return safe_format(text, *args, **values)
     except Exception:
         pass
-    return safe_format(fallback, **values)
+    return safe_format(fallback, *args, **values)
 
 
 def _install_digest(url: str, sha256: Optional[str]) -> tuple[str, str]:

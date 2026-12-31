@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "El complemento de inicio {} no está disponible: manifiesto no válido",
     "plugin_incompatible_api": "No se puede cargar el complemento de inicio {}: la versión de la API no coincide",
     "plugin_load_failed": "No se pudo cargar el complemento de inicio {}",
+    "plugin_interrupted": "Se omitió {} tras interrumpirse el inicio. Cárgalo manualmente para volver a intentarlo.",
     "gpu_kernels_checking": "Comprobando kernels de GPU",
     "gpu_kernels_waiting": "Esperando a que otra instancia prepare los kernels de GPU",
     "gpu_kernels_progress": "Preparando kernels de GPU...",

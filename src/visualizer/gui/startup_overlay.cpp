@@ -469,6 +469,8 @@ namespace lfs::vis::gui {
                                           ? lichtfeld::Strings::Startup::PLUGIN_INVALID_MANIFEST
                                       : reason == "api"
                                           ? lichtfeld::Strings::Startup::PLUGIN_INCOMPATIBLE_API
+                                      : reason == "interrupted"
+                                          ? lichtfeld::Strings::Startup::PLUGIN_INTERRUPTED
                                           : lichtfeld::Strings::Startup::PLUGIN_LOAD_FAILED;
                     stage->SetInnerRML(formatRuntime(LOC(key), escapeRmlText(name)));
                 }

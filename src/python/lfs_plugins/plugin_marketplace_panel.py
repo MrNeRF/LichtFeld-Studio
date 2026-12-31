@@ -504,6 +504,9 @@ class PluginMarketplacePanel(Panel):
                 state_str = tr("plugin_manager.status_restart_required")
                 status_text = f"{tr('plugin_manager.status')}: {state_str}"
                 status_class = "status-warning"
+            elif plugin_state == PluginState.DISABLED:
+                status_text = safe_format(tr("startup.plugin_interrupted"), plugin_name)
+                status_class = "status-warning"
             else:
                 state_keys = {
                     PluginState.UNLOADED: "plugin_manager.status_not_loaded",
@@ -511,7 +514,6 @@ class PluginMarketplacePanel(Panel):
                     PluginState.LOADING: "plugin_manager.status_loading",
                     PluginState.ACTIVE: "plugin_manager.status_active",
                     PluginState.ERROR: "plugin_manager.status_error",
-                    PluginState.DISABLED: "plugin_manager.status_disabled",
                 }
                 state_str = tr(state_keys.get(plugin_state, "plugin_manager.status_not_loaded"))
                 status_text = f"{tr('plugin_manager.status')}: {state_str}"

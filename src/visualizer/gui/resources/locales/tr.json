@@ -2573,6 +2573,7 @@
     "plugin_invalid_manifest": "{} başlangıç eklentisi kullanılamıyor: geçersiz manifest",
     "plugin_incompatible_api": "{} başlangıç eklentisi yüklenemiyor: eklenti API sürümü uyuşmuyor",
     "plugin_load_failed": "{} başlangıç eklentisi yüklenemedi",
+    "plugin_interrupted": "Başlatma kesildiği için {} atlandı. Yeniden denemek için elle yükleyin.",
     "gpu_kernels_checking": "GPU kernel'leri kontrol ediliyor",
     "gpu_kernels_waiting": "Başka bir örneğin GPU kernel'lerini hazırlaması bekleniyor",
     "gpu_kernels_progress": "GPU kernel'leri hazırlanıyor...",

@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "起動プラグイン {} を利用できません: マニフェストが無効です",
     "plugin_incompatible_api": "起動プラグイン {} を読み込めません: プラグイン API のバージョンが一致しません",
     "plugin_load_failed": "起動プラグイン {} の読み込みに失敗しました",
+    "plugin_interrupted": "起動が中断されたため {} をスキップしました。再試行するには手動で読み込んでください。",
     "gpu_kernels_checking": "GPU カーネルを確認中",
     "gpu_kernels_waiting": "別のインスタンスが GPU カーネルを準備するのを待機中",
     "gpu_kernels_progress": "GPU カーネルを準備中...",

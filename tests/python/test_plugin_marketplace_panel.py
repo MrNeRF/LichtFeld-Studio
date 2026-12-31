@@ -1290,3 +1290,16 @@ def test_build_card_record_uses_status_restart_required_translation(plugin_marke
     assert record["status_text"] == "Status: restart required (translated)"
     assert record["status_class"] == "status-warning"
 
+
+def test_marketplace_explains_interrupted_startup_and_allows_retry(plugin_marketplace_module):
+    module, state = plugin_marketplace_module
+    panel = module.PluginMarketplacePanel()
+    state.translations["startup.plugin_interrupted"] = "Retry {} manually"
+    entry = module.MarketplacePluginEntry(
+        source_url="", github_url="", owner="", repo="", name="sample", description="Desc")
+    manager = SimpleNamespace(is_restart_required=lambda name: False, get_state=lambda name: module.PluginState.DISABLED)
+    record = panel._build_card_record(entry, "sample", manager, {"sample": "sample"}, {}, {"sample"})
+    for markup in (panel._build_list_markup(record), panel._build_card_markup(record)):
+        assert "Retry sample manually" in markup and "status-warning" in markup
+        assert 'data-action="load"' in markup
+

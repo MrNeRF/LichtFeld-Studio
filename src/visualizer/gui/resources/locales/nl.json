@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "Opstartplugin {} is niet beschikbaar: ongeldig manifest",
     "plugin_incompatible_api": "Opstartplugin {} kan niet worden geladen: plugin-API-versie komt niet overeen",
     "plugin_load_failed": "Opstartplugin {} kon niet worden geladen",
+    "plugin_interrupted": "{} overgeslagen na een onderbroken start. Laad de plug-in handmatig om het opnieuw te proberen.",
     "gpu_kernels_checking": "GPU-kernels worden gecontroleerd",
     "gpu_kernels_waiting": "Wachten tot een andere instantie de GPU-kernels voorbereidt",
     "gpu_kernels_progress": "GPU-kernels worden voorbereid...",

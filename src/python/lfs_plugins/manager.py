@@ -14,6 +14,7 @@ import time
 import traceback
 import types
 import uuid
+from contextlib import ExitStack
 from _lfs_path_io import Path
 from typing import Callable, Dict, List, Optional
 
@@ -43,6 +44,7 @@ from .installer import (
     write_plugin_source_metadata,
 )
 from .plugin import PluginInfo, PluginInstance, PluginState, validate_plugin_name
+from .private_directory import locked_sidecar
 from .registry import RegistryClient, RegistryPluginInfo, RegistryVersionInfo
 from .watcher import PluginWatcher
 
@@ -87,6 +89,7 @@ except Exception:
     pass
 
 MODULE_PREFIX = "lfs_plugins"
+_PRELOAD_WARNING_SECONDS = 30
 
 
 class PluginManager:
@@ -428,7 +431,102 @@ class PluginManager:
     ) -> bool:
         """Load a plugin by name."""
         with self._plugin_lifecycle(name):
-            return self._load_locked(name, on_progress, on_stage, should_cancel)
+            loaded = self._load_locked(name, on_progress, on_stage, should_cancel)
+            if loaded:
+                # Only a successful explicit retry lifts a previous quarantine.
+                marker = self._preload_marker(name)
+                try:
+                    if marker.exists():
+                        with locked_sidecar(marker.with_suffix(".lock"), blocking=False):
+                            marker.unlink(missing_ok=True)
+                except OSError as error:
+                    _log.warning("Could not clear startup marker for %s: %s", name, error)
+            return loaded
+
+    def _preload_marker(self, name: str) -> Path:
+        root = Path(os.environ.get("LFS_RESOLVED_DATA_DIR", self._plugins_dir.parent / "data"))
+        return root / "plugin-preload" / f"plugin-{name}.loading"
+
+    def load_startup(
+        self,
+        name: str,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_stage: Optional[Callable[[str, str], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> bool | None:
+        """Load a pre-registered plugin, returning None for an interrupted startup."""
+        with self._plugin_lifecycle(name), ExitStack() as locks:
+            plugin = self._plugins[name]
+            if plugin.state == PluginState.ACTIVE:
+                return True
+            self._raise_if_cancelled(should_cancel)
+            marker = self._preload_marker(name)
+            try:
+                # Never mistake another running instance for a crashed one.
+                locks.enter_context(locked_sidecar(marker.with_suffix(".lock"), blocking=False))
+                if marker.exists():
+                    plugin.state = PluginState.DISABLED
+                    plugin.error = _localized_progress(
+                        "startup.plugin_interrupted",
+                        "{} skipped after an interrupted startup. Load it manually to retry.", name,
+                    )
+                    plugin.error_traceback = None
+                    _log.warning("Skipping startup of %s: %s", name, plugin.error)
+                    return None
+            except OSError as error:
+                _log.warning("Startup recovery unavailable for %s: %s", name, error)
+                marker = None
+
+            armed = False
+            phase = "environment"
+            worker = threading.get_ident()
+
+            def report_stall():
+                frame = sys._current_frames().get(worker)
+                if frame is None:
+                    return
+                # Do not log source lines or locals from third-party plugins.
+                stack = traceback.StackSummary.extract(traceback.walk_stack(frame), limit=20, lookup_lines=False)
+                locations = "\n".join(f"  {item.filename}:{item.lineno} in {item.name}" for item in stack)
+                _log.warning("Plugin %s still loading after %ss (phase=%s)\n%s",
+                             name, _PRELOAD_WARNING_SECONDS, phase, locations)
+
+            def stage(current, detail):
+                nonlocal phase, armed
+                phase = current
+                _log.info("Plugin preload: %s (phase=%s)", name, phase)
+                if on_stage:
+                    on_stage(current, detail)
+                # An interrupted uv sync has its own recovery path. Only mark
+                # stages executing plugin code, including activation callbacks.
+                if marker is not None:
+                    try:
+                        if phase == "import":
+                            marker.touch(exist_ok=False)
+                            armed = True
+                        elif phase == "dependencies" and armed:
+                            marker.unlink(missing_ok=True)
+                            armed = False
+                    except OSError as error:
+                        _log.warning("Could not update startup marker for %s: %s", name, error)
+
+            watchdog = threading.Timer(_PRELOAD_WARNING_SECONDS, report_stall)
+            watchdog.daemon = True
+            try:
+                watchdog.start()
+            except RuntimeError as error:
+                _log.warning("Could not start plugin watchdog for %s: %s", name, error)
+            try:
+                return self._load_locked(name, on_progress, stage, should_cancel)
+            finally:
+                watchdog.cancel()
+                if watchdog.is_alive():
+                    watchdog.join()
+                if armed:
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError as error:
+                        _log.warning("Could not clear startup marker for %s: %s", name, error)
 
     def _load_locked(
         self,
@@ -958,7 +1056,7 @@ class PluginManager:
             prefs = SettingsManager.instance().get(info.name)
             if prefs.get("load_on_startup", False):
                 _log.info("load_all: loading %s (user-enabled)", info.name)
-                success = self.load(info.name)
+                success = bool(self.load_startup(info.name))
                 results[info.name] = success
                 if not success:
                     plugin = self._plugins.get(info.name)

@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "시작 플러그인 {}을(를) 사용할 수 없습니다: 매니페스트가 올바르지 않습니다",
     "plugin_incompatible_api": "시작 플러그인 {}을(를) 불러올 수 없습니다: 플러그인 API 버전이 일치하지 않습니다",
     "plugin_load_failed": "시작 플러그인 {}을(를) 불러오지 못했습니다",
+    "plugin_interrupted": "시작이 중단되어 {} 플러그인을 건너뛰었습니다. 다시 시도하려면 직접 로드하세요.",
     "gpu_kernels_checking": "GPU 커널 확인 중",
     "gpu_kernels_waiting": "다른 인스턴스가 GPU 커널을 준비하기를 기다리는 중",
     "gpu_kernels_progress": "GPU 커널 준비 중...",

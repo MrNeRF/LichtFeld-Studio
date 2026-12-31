@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "启动插件 {} 不可用：清单无效",
     "plugin_incompatible_api": "无法加载启动插件 {}：插件 API 版本不匹配",
     "plugin_load_failed": "无法加载启动插件 {}",
+    "plugin_interrupted": "上次启动中断，已跳过 {}。请手动加载以重试。",
     "gpu_kernels_checking": "正在检查 GPU 内核",
     "gpu_kernels_waiting": "正在等待另一个实例准备 GPU 内核",
     "gpu_kernels_progress": "正在准备 GPU 内核...",

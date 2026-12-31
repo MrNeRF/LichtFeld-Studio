@@ -2573,6 +2573,7 @@
     "plugin_invalid_manifest": "Startup plugin {} is unavailable: invalid manifest",
     "plugin_incompatible_api": "Startup plugin {} cannot load: plugin API version mismatch",
     "plugin_load_failed": "Startup plugin {} failed to load",
+    "plugin_interrupted": "{} skipped after an interrupted startup. Load it manually to retry.",
     "gpu_kernels_checking": "Checking GPU kernels",
     "gpu_kernels_waiting": "Waiting for another instance to prepare GPU kernels",
     "gpu_kernels_progress": "Preparing GPU kernels...",

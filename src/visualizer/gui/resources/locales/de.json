@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "Start-Plugin {} ist nicht verfügbar: ungültiges Manifest",
     "plugin_incompatible_api": "Start-Plugin {} kann nicht geladen werden: Plugin-API-Version passt nicht",
     "plugin_load_failed": "Start-Plugin {} konnte nicht geladen werden",
+    "plugin_interrupted": "{} nach unterbrochenem Start übersprungen. Für einen neuen Versuch manuell laden.",
     "gpu_kernels_checking": "GPU-Kernel werden geprüft",
     "gpu_kernels_waiting": "Warte auf eine andere Instanz, die GPU-Kernel vorbereitet",
     "gpu_kernels_progress": "GPU-Kernel werden vorbereitet...",

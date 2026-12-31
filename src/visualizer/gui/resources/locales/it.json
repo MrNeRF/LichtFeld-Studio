@@ -2575,6 +2575,7 @@
     "plugin_invalid_manifest": "Il plugin di avvio {} non è disponibile: manifesto non valido",
     "plugin_incompatible_api": "Impossibile caricare il plugin di avvio {}: versione API non compatibile",
     "plugin_load_failed": "Impossibile caricare il plugin di avvio {}",
+    "plugin_interrupted": "{} ignorato dopo un avvio interrotto. Caricalo manualmente per riprovare.",
     "gpu_kernels_checking": "Verifica dei kernel GPU",
     "gpu_kernels_waiting": "In attesa che un'altra istanza prepari i kernel GPU",
     "gpu_kernels_progress": "Preparazione dei kernel GPU...",
