@@ -82,8 +82,8 @@ namespace lfs::slam {
         }
 
         // The clip-scoped, gap-bounded entries around `frame`.
-        [[nodiscard]] AutomaticBracket automaticBracket(const CaptureMaskSpec& spec, const size_t lens,
-                                                        const uint64_t frame) noexcept {
+        [[nodiscard]] std::array<const CaptureMaskSpec::AutomaticMask*, 2> automaticSamples(const CaptureMaskSpec& spec, const size_t lens,
+                                                                                            const uint64_t frame) noexcept {
             if (lens >= spec.automatic_masks.size() || spec.automatic_masks[lens].empty())
                 return {};
             const auto& masks = spec.automatic_masks[lens];
@@ -96,19 +96,19 @@ namespace lfs::slam {
                 return {};
             if (upper && upper->frame == frame) {
                 assert(upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
-                return {upper->masked.data(), upper->masked.data()};
+                return {upper, upper};
             }
             if (lower && upper) {
                 assert(lower->masked.size() == CaptureMaskSpec::kAutomaticWords &&
                        upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
                 const uint64_t limit = std::max(lower->max_gap, upper->max_gap);
                 if (limit == 0 || upper->frame - lower->frame <= limit)
-                    return {lower->masked.data(), upper->masked.data()};
+                    return {lower, upper};
                 const uint64_t half = limit / 2;
                 if (frame - lower->frame <= half)
-                    return {lower->masked.data(), lower->masked.data()};
+                    return {lower, lower};
                 if (upper->frame - frame <= half)
-                    return {upper->masked.data(), upper->masked.data()};
+                    return {upper, upper};
                 return {};
             }
             const auto* nearest = lower ? lower : upper;
@@ -116,7 +116,13 @@ namespace lfs::slam {
             const uint64_t dist = lower ? (frame - lower->frame) : (upper->frame - frame);
             if (nearest->max_gap > 0 && dist > nearest->max_gap)
                 return {};
-            return {nearest->masked.data(), nearest->masked.data()};
+            return {nearest, nearest};
+        }
+
+        [[nodiscard]] AutomaticBracket automaticBracket(const CaptureMaskSpec& spec, const size_t lens,
+                                                        const uint64_t frame) noexcept {
+            const auto [a, b] = automaticSamples(spec, lens, frame);
+            return a ? AutomaticBracket{a->masked.data(), b->masked.data()} : AutomaticBracket{};
         }
 
         [[nodiscard]] bool automaticMasked(const AutomaticBracket& bracket, const int x, const int y) noexcept {
@@ -404,6 +410,26 @@ namespace lfs::slam {
 
     bool CaptureMaskSpec::hasAutomaticMasks() const noexcept {
         return std::ranges::any_of(automatic_masks, [](const auto& v) { return !v.empty(); });
+    }
+
+    core::Tensor CaptureMaskSpec::operatorPrompt(const size_t lens, const uint64_t frame) const {
+        auto [a, b] = automaticSamples(*this, automaticLensFor(lens, frame), frame);
+        if (!a || a->frame == frame)
+            return {};
+        if (a != b && b->frame - frame < frame - a->frame)
+            std::swap(a, b);
+        const auto empty = [](const AutomaticMask* m) {
+            return std::ranges::all_of(m->masked, [](uint64_t word) { return !word; });
+        };
+        if (empty(a)) {
+            if (a == b || empty(b))
+                return {};
+            a = b;
+        }
+        auto prompt = core::Tensor::empty_unpinned({kAutomaticSide, kAutomaticSide}, core::DataType::UInt8);
+        std::memset(prompt.ptr<uint8_t>(), 255, prompt.numel());
+        applyAutomaticMask(prompt.ptr<uint8_t>(), kAutomaticSide, kAutomaticSide, {a->masked.data(), a->masked.data()});
+        return prompt;
     }
 
     core::Tensor CaptureMaskSpec::renderAutomaticMask(const size_t lens,
@@ -719,7 +745,7 @@ namespace lfs::slam {
         const uint64_t source_frame_index,
         const int native_w,
         const int native_h,
-        const core::Tensor& base_native_mask) const {
+        const core::Tensor& base_native_mask, const AutomaticMask* refined) const {
         if (native_w <= 0 || native_h <= 0)
             return {};
 
@@ -745,7 +771,10 @@ namespace lfs::slam {
         }
 
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
-        const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
+        if (refined && (refined->frame != source_frame_index || refined->masked.size() != kAutomaticWords))
+            throw std::invalid_argument("Invalid per-frame operator mask");
+        const auto automatic = refined ? AutomaticBracket{refined->masked.data(), refined->masked.data()}
+                                       : automaticBracket(*this, auto_lens, source_frame_index);
         if (!has_ext_static && !has_static && !has_frame_tensor && !frame_path && !clip && !automatic[0])
             return base_native_mask;
 
@@ -763,7 +792,8 @@ namespace lfs::slam {
         // check because their packed words can change in place.
         const bool automatic_only = automatic[0] && !has_ext_static && !has_static && !frame &&
                                     !clip && !active_unmask;
-        const bool cacheable = lens < kMaxMaskLenses && !frame_path && (frozen_ || automatic_only);
+        // Export overrides are ephemeral and must not enter the frozen tracking cache.
+        const bool cacheable = !refined && lens < kMaxMaskLenses && !frame_path && (frozen_ || automatic_only);
         const NativeEntry::Key key{src_lens, native_w, native_h, frozen_ ? automatic : AutomaticBracket{},
                                    frame, clip, clip_unmask};
         const bool has_base = isValidCpuMaskU8(base_native_mask);

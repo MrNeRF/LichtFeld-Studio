@@ -1524,7 +1524,7 @@ namespace lfs::preprocessing {
                                         proposed_area += pixels[pixel] > 0;
                                         covered += pixels[pixel] > 0 && support[pixel] > 0;
                                     }
-                                    if (covered >= 0.8 * area && proposed_area <= 3 * area)
+                                    if (detail::accepts_refinement(covered, proposed_area, area))
                                         tracking_seed = candidate;
                                 }
                             }

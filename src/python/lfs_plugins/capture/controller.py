@@ -475,6 +475,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
         self.dataset_export_undistort = False
+        self.exact_operator_masks = False
         self.input_color = "auto"  # auto, original, hdr_to_sdr, builtin:<id> or a .cube path
         self.clip_input_colors: dict[str, str] = {}  # the same for clips that differ, by path
         self.color_revision: int = 0
@@ -2903,6 +2904,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     EXPORT_FPS_STOPS: tuple[float, ...] = (0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0)
 
+    def can_refine_operator_masks(self) -> bool:
+        return self.operator_mask_supported() and (self.snap or {}).get("operator_mask") in ("masked", "partial")
+
     def frame_selection_dict(self) -> dict[str, Any]:
         enabled = bool(
             self.frame_sel_sharp_only
@@ -2919,6 +2923,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
             "target_max_frames": int(max(0, self.frame_sel_max_frames)),
             "target_export_fps": -1.0 if overlap_only else float(max(0.0, self.frame_sel_export_fps)),
+            "exact_operator_masks": self.exact_operator_masks and self.can_refine_operator_masks(),
         }
 
     def frame_sel_export_fps_index(self) -> int:

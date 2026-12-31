@@ -884,6 +884,7 @@ namespace lfs::slam {
         float default_export_fps = 2.0f;    // Default video extraction rate in fps when target_max_frames == 0 and target_export_fps == 0.
         float target_export_fps = 0.0f;     // Explicit video extraction rate in fps (0 = use default_export_fps; >0 = duration * target_export_fps, no frame cap).
         bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
+        bool exact_operator_masks = false;  // Refine only final dataset frames with an off-grid operator prompt.
     };
 
     struct DatasetFrameProposal {

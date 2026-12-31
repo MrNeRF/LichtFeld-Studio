@@ -204,6 +204,10 @@ namespace lfs::slam {
             int native_h,
             const core::Tensor& base_native_mask) const;
 
+        // A single, nearest tracked silhouette for export refinement. Empty for an
+        // exact sample or a gap. Never use a union as a SAM prompt.
+        [[nodiscard]] core::Tensor operatorPrompt(size_t lens, uint64_t frame) const;
+
         // Renders the clip-scoped, gap-bounded automatic operator mask for (lens, source_frame_index)
         // into a CPU uint8 [height, width] valid-pixel tensor (255 = keep, 0 = masked), or invalid if none.
         [[nodiscard]] core::Tensor renderAutomaticMask(size_t lens,
@@ -239,7 +243,8 @@ namespace lfs::slam {
             uint64_t source_frame_index,
             int native_w,
             int native_h,
-            const core::Tensor& base_native_mask) const;
+            const core::Tensor& base_native_mask,
+            const AutomaticMask* refined = nullptr) const;
 
     private:
         struct NativeEntry;

@@ -409,6 +409,9 @@ class CaptureRailPanel(Panel):
                    lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
         model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
                    lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
+        b("can_refine_operator_masks", lambda: st().can_refine_operator_masks())
+        model.bind("exact_operator_masks", lambda: st().exact_operator_masks,
+                   lambda v: setattr(st(), "exact_operator_masks", bool(v)))
         b("input_color_available", lambda: st().input_color_available())
         b("input_color_locked", lambda: st().input_color_locked())
         b("input_color_status", lambda: st().input_color_status() if st().input_color_available() else "")

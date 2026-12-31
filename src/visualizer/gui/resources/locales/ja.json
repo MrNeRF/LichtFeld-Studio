@@ -4520,6 +4520,8 @@
     "vis_mask_overlay_hint": "ライブSLAMカメラプレビュー上のマスク領域を着色して除外範囲を確認します。"
   },
   "capture": {
+    "exact_operator_masks": "撮影者マスクをフレームごとに調整",
+    "exact_operator_masks_hint": "追跡サンプルの間で選択されたフレームに SAM 2 を適用します。処理時間が長くなります。信頼度が低い場合は追跡時のマスクを保持します。",
     "flight_height_alignment": "DJI の飛行高度から鉛直方向を推定",
     "range_reset_all_intervals": "すべての区間とフレーム密度をリセット",
     "range_reset_clip_intervals": "このクリップの区間をリセット",

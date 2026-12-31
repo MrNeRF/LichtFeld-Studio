@@ -4520,6 +4520,8 @@
     "vis_mask_overlay_hint": "Hariç tutulan alanları doğrulamak için canlı SLAM kamera önizlemelerinde maskeli bölgeleri renklendirir."
   },
   "capture": {
+    "exact_operator_masks": "Çekimi yapan kişinin maskesini kare başına iyileştir",
+    "exact_operator_masks_hint": "İzleme örnekleri arasında seçilen karelerde SAM 2 çalıştırılır. Daha uzun sürer. Sonuç belirsizse izleme maskesi korunur.",
     "flight_height_alignment": "Dikey yön DJI uçuş irtifasından tahmin edildi",
     "range_reset_all_intervals": "Tüm aralıkları ve kare yoğunluğunu sıfırla",
     "range_reset_clip_intervals": "Bu klipteki aralıkları sıfırla",

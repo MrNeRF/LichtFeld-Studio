@@ -4520,6 +4520,8 @@
     "vis_mask_overlay_hint": "Teinter les zones masquées sur les aperçus caméra SLAM en direct pour vérifier les zones exclues."
   },
   "capture": {
+    "exact_operator_masks": "Affiner les masques de l’opérateur par image",
+    "exact_operator_masks_hint": "Exécute SAM 2 sur les images choisies entre les échantillons du suivi. Plus lent. Conserve le masque du suivi en cas de doute.",
     "flight_height_alignment": "Verticale estimée à partir de l’altitude de vol DJI",
     "range_reset_all_intervals": "Réinitialiser tous les intervalles et la densité d’images",
     "range_reset_clip_intervals": "Réinitialiser les intervalles de ce clip",

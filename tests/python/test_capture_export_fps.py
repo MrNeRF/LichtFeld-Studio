@@ -44,6 +44,30 @@ def capture_modules():
         yield SimpleNamespace(controller=ctrl_mod, rail=rail_mod)
 
 
+def test_operator_refinement_requires_a_tracked_rig_even_after_changing_inputs(capture_modules):
+    st = capture_modules.controller.CaptureController()
+    st.source = object()
+    st.source_kind = "video"
+    st.is_fisheye = True
+    st.lens_count = 2
+    st.snap = {"operator_mask": "masked"}
+    assert st.can_refine_operator_masks()
+    assert not st.frame_selection_dict()["exact_operator_masks"]
+    st.exact_operator_masks = True
+    st.frame_sel_export_fps = 10.0
+    for status in ("masked", "partial"):
+        st.snap["operator_mask"] = status
+        selection = st.frame_selection_dict()
+        assert selection["exact_operator_masks"]
+        assert selection["target_export_fps"] == 10.0
+    for status in ("off", "failed", "not_found"):
+        st.snap["operator_mask"] = status
+        assert not st.frame_selection_dict()["exact_operator_masks"]
+    st.snap["operator_mask"] = "masked"
+    st.lens_count = 1
+    assert not st.frame_selection_dict()["exact_operator_masks"]
+
+
 def test_export_fps_stops_and_uncapped_estimation(capture_modules):
     controller_mod = capture_modules.controller
     rail_panel_mod = capture_modules.rail

@@ -47,6 +47,11 @@ namespace lfs::preprocessing::detail {
         }
     };
 
+    // A refinement must retain most of its seed without growing into the background.
+    inline bool accepts_refinement(size_t covered, size_t proposed_area, size_t seed_area) {
+        return seed_area && covered >= 0.8 * seed_area && proposed_area <= 3 * seed_area;
+    }
+
     inline std::optional<std::array<float, 4>> recovery_box(std::span<const float> mask,
                                                             int side, int width, int height) {
         if (side <= 0 || mask.size() != size_t(side) * side)
