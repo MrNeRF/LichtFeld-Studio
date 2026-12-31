@@ -19255,11 +19255,14 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                           Partial,
                           Disabled,
                           ThreeAnchors,
+                          BootstrapTriple,
+                          ReassignTwoView,
                           SingleSpike,
                           Unprotected };
     for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::SparseTurn, Scenario::BentNeighbor,
                                 Scenario::Reset, Scenario::Gap, Scenario::WeakNeighbor, Scenario::Partial,
-                                Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::SingleSpike}) {
+                                Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::BootstrapTriple,
+                                Scenario::ReassignTwoView, Scenario::SingleSpike}) {
         SCOPED_TRACE(int(scenario));
         auto observed = truth;
         if (scenario == Scenario::BentNeighbor) {
@@ -19268,11 +19271,13 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             observed[8].t.y() = 0.16;
         }
         auto poses = observed;
-        poses[9].t.y() = 0.52;
+        const size_t first = scenario == Scenario::BootstrapTriple ? 2 : 9;
+        const bool triple = scenario == Scenario::ThreeAnchors || scenario == Scenario::BootstrapTriple;
+        poses[first].t.y() = 0.52;
         if (scenario != Scenario::SingleSpike)
-            poses[10].t.y() = -0.52;
-        if (scenario == Scenario::ThreeAnchors)
-            poses[8].t.y() = 0.1;
+            poses[first + 1].t.y() = -0.52;
+        if (triple)
+            poses[first - 1].t.y() = 0.1;
         if (scenario == Scenario::SupportedTurn || scenario == Scenario::SparseTurn)
             observed = poses;
         auto fixture = buildSyntheticSubmap(0, camera, observed, points, descs, Sim3{}, 0.01, 71);
@@ -19286,8 +19291,8 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
         for (size_t i = 0; i < poses.size(); ++i) {
             const auto kf = map.getKeyframe(order[i]);
             kf->pose_cw = poses[i];
-            kf->loop_anchor = (i == 9 || i == 10) && scenario != Scenario::Unprotected;
-            if (scenario == Scenario::ThreeAnchors && i == 8)
+            kf->loop_anchor = (i == first || i == first + 1) && scenario != Scenario::Unprotected;
+            if (triple && i == first - 1)
                 kf->loop_anchor = true;
             if (scenario == Scenario::Reset && i >= 10)
                 kf->spanning_root = order[10];
@@ -19299,6 +19304,24 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                 ((scenario == Scenario::BrokenPair || scenario == Scenario::SparseTurn) && (i == 9 || i == 10))) {
                 for (uint32_t j = scenario == Scenario::WeakNeighbor ? 24 : 4; j < kf->landmark_ids.size(); ++j)
                     map.removeObservation(kf->id, j);
+            }
+        }
+        const auto links_before = map.getKeyframe(order[8])->landmark_ids;
+        if (scenario == Scenario::ReassignTwoView) {
+            // Only the left neighbor and the displaced anchor observe these points.
+            // One moves to an empty slot and the other two exchange stale slots.
+            for (const uint32_t j : {0u, 1u, 2u})
+                map.removeObservation(order[9], j);
+            map.addObservation(order[9], 3, links_before[0]);
+            map.addObservation(order[9], 2, links_before[1]);
+            map.addObservation(order[9], 1, links_before[2]);
+            for (const uint32_t j : {0u, 1u, 2u}) {
+                for (const auto id : order)
+                    if (id != order[8] && id != order[9])
+                        map.removeObservation(id, j);
+                const auto lm = map.getLandmark(links_before[j]);
+                ASSERT_TRUE(lm);
+                ASSERT_EQ(lm->observations.size(), 2u);
             }
         }
         std::shared_ptr<Landmark> stale;
@@ -19335,7 +19358,23 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
         // Other scenarios exercise the input to Stage 4 after the last global BA.
         if (scenario == Scenario::SingleSpike || scenario == Scenario::BrokenPair)
             EXPECT_EQ(Access::repairAfterBa(engine), scenario == Scenario::SingleSpike ? 1u : 0u);
+        const auto version = map.geometry_version;
         Access::finalizeDegenerateKeyframes(engine, scenario != Scenario::Disabled);
+        if (scenario == Scenario::BootstrapTriple)
+            EXPECT_EQ(map.geometry_version, version);
+        if (scenario == Scenario::ReassignTwoView) {
+            EXPECT_EQ(map.geometry_version, version + 1);
+            EXPECT_EQ(map.getKeyframe(order[8])->landmark_ids, links_before);
+            EXPECT_EQ(map.getKeyframe(order[9])->landmark_ids, links_before);
+            for (const uint32_t j : {0u, 1u, 2u}) {
+                const auto lm = map.getLandmark(links_before[j]);
+                ASSERT_TRUE(lm);
+                EXPECT_EQ(lm->observations.size(), 3u);
+                EXPECT_EQ(std::ranges::count(lm->observations, std::pair{order[8], j}), 1);
+                EXPECT_EQ(std::ranges::count(lm->observations, std::pair{order[9], j}), 1);
+                EXPECT_EQ(std::ranges::count(lm->observations, std::pair{order[10], j}), 1);
+            }
+        }
         if (stale) {
             EXPECT_TRUE(stale->erased);
             const auto repaired_normal = retained->mean_normal;
@@ -19352,6 +19391,7 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             }
             ASSERT_TRUE(kf);
             const bool repair = scenario == Scenario::BrokenPair || scenario == Scenario::SingleSpike ||
+                                scenario == Scenario::ReassignTwoView ||
                                 (scenario == Scenario::Partial && i == 9);
             const auto& expected = repair ? observed[i] : poses[i];
             if (scenario == Scenario::BrokenPair && (i == 9 || i == 10)) {

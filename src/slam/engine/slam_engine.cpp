@@ -11766,7 +11766,7 @@ namespace lfs::slam::engine {
             std::lock_guard lock(map_.mutex);
             std::vector<uint32_t> to_prune;
             for (const uint32_t id : map_.keyframe_order) {
-                if (id == map_.keyframe_order.front())
+                if (id == map_.keyframe_order.front() && !repair_loop_anchors)
                     continue;
                 const auto kf = map_.getKeyframe(id);
                 if (!kf || kf->erased)
@@ -11788,7 +11788,13 @@ namespace lfs::slam::engine {
                             ++valid;
                     }
                 }
-                if (valid < 12)
+                // Bootstrap poses cannot be pruned or repaired, but a degenerate one
+                // must still veto a retry that would use it as a reference.
+                if (valid >= 12)
+                    continue;
+                if (id == map_.keyframe_order.front())
+                    retained_loops.insert(id);
+                else
                     to_prune.push_back(id);
             }
             if (!to_prune.empty() && map_.numKeyframes() > to_prune.size() + 3) {
@@ -11798,7 +11804,7 @@ namespace lfs::slam::engine {
                     const auto kept = map_.getKeyframe(id);
                     if (!kept)
                         ++removed;
-                    else if (repair_loop_anchors && kept->loop_anchor && id > 2)
+                    else if (repair_loop_anchors && (kept->loop_anchor || id <= 2))
                         retained_loops.insert(id);
                 }
                 if (removed > 0) {
@@ -11955,9 +11961,11 @@ namespace lfs::slam::engine {
         // A pair of displaced loop anchors can also flag both healthy neighbors.
         // Check the latter against the outer chord before using them as references.
         if (retry_loops) {
+            const auto candidate = [&](const KfInfo& info) {
+                return info.id > 2 && info.kf->loop_anchor && retained_loops.contains(info.id) && info.flagged;
+            };
             for (size_t i = 2; i + 3 < kfs.size(); ++i) {
-                if (!retained_loops.contains(kfs[i].id) || !retained_loops.contains(kfs[i + 1].id) ||
-                    !kfs[i].flagged || !kfs[i + 1].flagged || kfs[i - 2].flagged || kfs[i + 3].flagged)
+                if (!candidate(kfs[i]) || !candidate(kfs[i + 1]) || kfs[i - 2].flagged || kfs[i + 3].flagged)
                     continue;
                 bool continuous = true;
                 for (size_t j = i - 2; j < i + 3; ++j) {
@@ -12159,6 +12167,9 @@ namespace lfs::slam::engine {
                         break;
                     if (accept_pose) {
                         kf->pose_cw = opt.pose_cw;
+                        std::vector<uint32_t> retry_links;
+                        if (retry_loops)
+                            retry_links = kf->landmark_ids;
                         for (uint32_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
                             const uint32_t lm_id = kf->landmark_ids[oi];
                             if (lm_id == 0)
@@ -12170,26 +12181,30 @@ namespace lfs::slam::engine {
                                     camera_.effectiveSensor(kf->observations[oi].sensor, kf->mono_camera_index),
                                     kf->pose_cw * lm->position, uv, false) ||
                                 (uv - kf->observations[oi].pixel).squaredNorm() > 144.0) {
-                                map_.removeObservation(kf->id, oi);
-                            }
-                            // A retry has no later global pass to refresh the old tracks.
-                            if (retry_loops && lm && !lm->erased) {
+                                if (retry_loops)
+                                    retry_links[oi] = 0;
+                                else
+                                    map_.removeObservation(kf->id, oi);
+                            } else if (retry_loops) {
                                 // Keep an existing valid link even if SIFT preferred another slot.
-                                if (kf->landmark_ids[oi] != 0)
-                                    best_obs.erase(lm_id);
-                                map_.updateLandmarkGeometry(*lm);
+                                best_obs.erase(lm_id);
                             }
                         }
                         for (size_t k = 0; k < pose_obs.size(); ++k) {
                             if (pose_obs[k].outlier || (retry_loops && !best_obs.contains(lm_ids[k])))
                                 continue;
                             const uint32_t oi = pnp_obs[k].obs_index;
-                            if (kf->landmark_ids[oi] == 0) {
+                            if (retry_loops) {
+                                if (retry_links[oi] == 0)
+                                    retry_links[oi] = lm_ids[k];
+                            } else if (kf->landmark_ids[oi] == 0) {
                                 map_.addObservation(kf->id, oi, lm_ids[k]);
                                 if (auto lm = map_.getLandmark(lm_ids[k]))
                                     map_.updateLandmarkGeometry(*lm);
                             }
                         }
+                        if (retry_loops)
+                            map_.reassignObservations(kf->id, retry_links);
                         map_.updateCovisibility(kf->id);
                         map_.markKeyframePoseDirty(kf->id);
                         did_repair = true;
@@ -12209,8 +12224,10 @@ namespace lfs::slam::engine {
                          kfs[i].id, kfs[i].valid_obs, kfs[i].is_spike);
             }
         }
-        if (repaired > 0 || removed > 0)
+        if (repaired > 0 || removed > 0) {
+            std::lock_guard lock(map_.mutex);
             map_.bumpGeometryVersion();
+        }
         return repaired + removed;
     }
 
