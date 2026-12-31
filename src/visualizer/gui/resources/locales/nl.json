@@ -1524,6 +1524,8 @@
     "scale_distance": "Afstand schalen"
   },
   "toolbar": {
+    "move_speed_hint": "WASD-snelheid. Sleep om aan te passen of klik om een waarde in te voeren.",
+    "walk_speed_hint": "Loopsnelheid in scène-eenheden per seconde. Sleep om aan te passen of klik om een waarde in te voeren.",
     "selection": "Selectie",
     "translate": "Verplaatsen",
     "rotate": "Roteren",

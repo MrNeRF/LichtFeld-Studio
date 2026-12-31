@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .depth_view_controls import DepthViewControlsController
 from .gt_compare_controls import GTCompareControlsController
 from .histogram_support import histogram_mode_available
+from .scrub_fields import ScrubFieldController, ScrubFieldSpec
 from .selection_controls import SelectionControlsController
 from .tools import ToolRegistry
 from .transform_controls import TransformControlsController
@@ -1642,6 +1643,10 @@ class _UtilityToolbarController:
 
 
 class _ViewportToolbarController:
+    _SPEED_FIELDS = ("primary_move_speed", "secondary_move_speed")
+    _MOVE_SPEED = ScrubFieldSpec(1, 100, .1, "%.4g", logarithmic=True)
+    _WALK_SPEED = ScrubFieldSpec(.00001, 1000, 0, "%.4g", logarithmic=True, log_drag_widths=8)
+
     _BOOLEAN_FIELDS = (
         "show_transform_toolbar",
         "show_mirror_toolbar",
@@ -1693,6 +1698,9 @@ class _ViewportToolbarController:
         self._utility = _UtilityToolbarController(lambda: self._viewport_export_controls.visible)
         self._selection_controls = SelectionControlsController()
         self._transform_controls = TransformControlsController()
+        self._speed_fields = ScrubFieldController(
+            dict.fromkeys(self._SPEED_FIELDS, self._MOVE_SPEED),
+            lambda _prop: self._speed_state[0], self._set_speed)
         self.reset()
 
     def reset(self):
@@ -1732,8 +1740,38 @@ class _ViewportToolbarController:
         self._viewport_export_controls.unmount()
         self._selection_controls.unmount()
         self._transform_controls.unmount()
+        self._speed_fields.unmount()
+        self._speed_state = (0.0, False, False)
+
+    def _set_speed(self, prop, value):
+        import lichtfeld as lf
+        lf.ui._set_viewport_movement_speed(value, self._speed_state[1], prop == self._SPEED_FIELDS[1])
+        self._sync_speed()
+
+    def _sync_speed(self):
+        import lichtfeld as lf
+        getter = getattr(lf.ui, "_viewport_movement_speed", None)
+        if not getter:
+            return False
+        state = getter()
+        if state == self._speed_state:
+            return False
+        if state[1:] != self._speed_state[1:]:
+            for prop in self._SPEED_FIELDS:
+                self._speed_fields.prepare_reset(prop)
+                self._speed_fields.set_spec(prop, self._WALK_SPEED if state[1] else self._MOVE_SPEED)
+        self._speed_state = state
+        self._speed_fields.sync_all()
+        for field in ("speed_walk", "speed_secondary", "speed_hint"):
+            self._handle.dirty(field)
+        return True
 
     def bind_model(self, model):
+        model.bind_func("speed_walk", lambda: self._speed_state[1])
+        model.bind_func("speed_secondary", lambda: self._speed_state[2])
+        model.bind_func("speed_hint", lambda: _ui_label("toolbar.walk_speed_hint" if self._speed_state[1] else "toolbar.move_speed_hint"))
+        for prop in self._SPEED_FIELDS:
+            model.bind(prop, lambda: self._speed_state[0], lambda value, p=prop: self._set_speed(p, float(value)))
         for field in self._BOOLEAN_FIELDS:
             model.bind_func(field, lambda name=field: getattr(self, f"_{name}"))
         for field in self._RECORD_FIELDS:
@@ -1838,9 +1876,12 @@ class _ViewportToolbarController:
             self._last_toolbar_signature = None
             self._selection_controls.mount(doc)
             self._transform_controls.mount(doc)
+            self._speed_fields.mount(doc)
             self._mount_scale_distance(doc)
             dirty_sources.append("mount")
 
+        if self._sync_speed():
+            dirty_sources.append("movement_speed")
         if self._sync_toolbar_state(doc):
             dirty_sources.append("records")
         if can_update_tool_overlays:
@@ -1949,6 +1990,7 @@ class _ViewportToolbarController:
             return False
 
         utility_state = self._utility.snapshot()
+        self._handle.dirty("speed_hint")
         gt_compare_active = self._gt_compare_controls._gt_compare_active()
         gizmo_state = self._gizmo.snapshot(
             self._crop_roi_settings_open,

@@ -181,6 +181,11 @@
                     <img data-attr-src="button.icon_src" />
                 </div>
             </div>
+            <div class="viewport-speed" data-class-hidden="speed_secondary" data-attr-title="speed_hint" data-action="CAMERA_SPEED_UP">
+                <span data-if="!speed_walk">@tr:controls.wasd</span>
+                <img data-if="speed_walk" src="../icon/walk.png" />
+                <input type="range" class="setting-slider" data-value="primary_move_speed" />
+            </div>
         </div>
 
         <div class="toolbar-hcenter toolbar-layer-primary" data-class-align-active="show_align_toolbar" data-class-model-align-active="show_model_alignment_toolbar" data-class-scale-distance-active="show_scale_distance_toolbar">
@@ -493,6 +498,11 @@
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
                 </div>
+            </div>
+            <div class="viewport-speed" data-class-hidden="!speed_secondary" data-attr-title="speed_hint" data-action="CAMERA_SPEED_UP">
+                <span data-if="!speed_walk">@tr:controls.wasd</span>
+                <img data-if="speed_walk" src="../icon/walk.png" />
+                <input type="range" class="setting-slider" data-value="secondary_move_speed" />
             </div>
         </div>
 

@@ -1362,8 +1362,10 @@ namespace lfs::vis::gui {
         const float top_clearance = show_secondary_toolbar_ ? split_top_bar_clearance_ : 0.0f;
         const float gizmo_avail_height = std::max(0.0f, vp_size_.y - top_clearance);
         const auto update_gizmo = [&](const char* id, const float width) {
-            if (auto* root = document_->GetElementById(id))
+            if (auto* root = document_->GetElementById(id)) {
                 root->SetClass("gizmo-cramped", !viewportGizmoFits(width, gizmo_avail_height, dp_ratio));
+                root->SetClass("speed-cramped", gizmo_avail_height < 190.0f * dp_ratio);
+            }
         };
         update_gizmo("primary-toolbar-root", primary_toolbar_width_);
         update_gizmo("secondary-toolbar-root", secondary_toolbar_width_);

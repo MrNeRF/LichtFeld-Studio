@@ -3102,6 +3102,40 @@ def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch
     assert model.bound_funcs["scale_distance_can_reset"]() is False
 
 
+def test_movement_scrub_tracks_keyboard_mode_and_panel_without_changing_preferences(toolbar_module, monkeypatch):
+    module, *_ = toolbar_module
+    ui = sys.modules["lichtfeld"].ui
+    state = [1.2, False, False]
+    writes = []
+
+    def set_speed(value, walk, secondary):
+        writes.append((value, walk, secondary))
+        if [walk, secondary] == state[1:]:
+            state[0] = value
+
+    monkeypatch.setattr(ui, "_viewport_movement_speed", lambda: tuple(state), raising=False)
+    monkeypatch.setattr(ui, "_set_viewport_movement_speed", set_speed, raising=False)
+    controller = module._ViewportToolbarController()
+    model = _DataModelStub()
+    controller.bind_model(model)
+    controller.attach_handle(model.handle)
+    assert controller._sync_speed()
+    primary, edit_primary = model.bound_binds["primary_move_speed"]
+    secondary, edit_secondary = model.bound_binds["secondary_move_speed"]
+    assert primary() == 1.2
+    state[0] = 1.44
+    assert controller._sync_speed() and primary() == 1.44
+    state[:] = [0.75, True, True]
+    assert controller._sync_speed()
+    assert model.bound_funcs["speed_walk"]() and model.bound_funcs["speed_secondary"]()
+    edit_primary(9.0)
+    assert secondary() == 0.75
+    edit_secondary(0.35)
+    assert writes[-1] == (0.35, True, True)
+    assert secondary() == 0.35
+    assert not controller._sync_speed()
+
+
 @pytest.mark.parametrize(("applied", "expect_closed"), [(True, True), (False, False)])
 def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, applied, expect_closed):
     module, _hook_calls, _remove_calls = toolbar_module

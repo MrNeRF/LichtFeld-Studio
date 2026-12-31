@@ -1524,6 +1524,8 @@
     "scale_distance": "Escalar distancia"
   },
   "toolbar": {
+    "move_speed_hint": "Velocidad WASD. Arrastra para ajustarla o haz clic para escribir un valor.",
+    "walk_speed_hint": "Velocidad al caminar en unidades de escena por segundo. Arrastra para ajustarla o haz clic para escribir un valor.",
     "selection": "Selección",
     "translate": "Trasladar",
     "rotate": "Rotar",

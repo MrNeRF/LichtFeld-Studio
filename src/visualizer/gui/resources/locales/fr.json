@@ -1524,6 +1524,8 @@
     "scale_distance": "Mettre à l’échelle par distance"
   },
   "toolbar": {
+    "move_speed_hint": "Vitesse WASD. Faites glisser pour régler ou cliquez pour saisir une valeur.",
+    "walk_speed_hint": "Vitesse de marche en unités de scène par seconde. Faites glisser pour régler ou cliquez pour saisir une valeur.",
     "selection": "Sélection",
     "translate": "Translater",
     "rotate": "Rotation",

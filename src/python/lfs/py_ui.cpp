@@ -6435,6 +6435,33 @@ namespace lfs::python {
             []() -> float { return vis::loadNavigationSpeedPreference(); },
             "Get the default WASD navigation speed");
 
+        m.def("_viewport_movement_speed", [] {
+            struct State {
+                float speed;
+                bool walk;
+                bool secondary;
+            };
+            const auto state = invoke_on_viewer([] {
+                const auto* controller = vis::InputController::instance();
+                if (!controller)
+                    return State{};
+                return State{controller->movementSpeed(),
+                             controller->cameraNavigationMode() == vis::InputController::CameraNavigationMode::Walk,
+                             controller->movementUsesSecondaryViewport()};
+            },
+                                                State{});
+            return nb::make_tuple(state.speed, state.walk, state.secondary);
+        });
+        m.def("_set_viewport_movement_speed", [](const float speed, const bool walk, const bool secondary) {
+            invoke_on_viewer([=] {
+                auto* controller = vis::InputController::instance();
+                if (!controller || controller->movementUsesSecondaryViewport() != secondary ||
+                    (controller->cameraNavigationMode() == vis::InputController::CameraNavigationMode::Walk) != walk)
+                    return;
+                controller->setMovementSpeed(speed);
+            });
+        });
+
         const auto gamepad_test_state = [](bool consume_presses) {
             const auto state = invoke_on_viewer([consume_presses] {
                 if (get_visualizer())

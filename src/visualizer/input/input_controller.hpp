@@ -137,6 +137,9 @@ namespace lfs::vis {
         bool setCameraNavigationMode(CameraNavigationMode mode);
         core::WalkSettings walk_settings;
         void setWalkSettings(core::WalkSettings settings);
+        [[nodiscard]] float movementSpeed() const;
+        [[nodiscard]] bool movementUsesSecondaryViewport() const;
+        void setMovementSpeed(float speed);
         std::string walk_error;
         void applyNavigationSpeedPreferences(float zoom_speed, float navigation_speed);
         NavigationUpAxis navigationUpAxis() const { return viewport_.camera.navigationUpAxis(); }

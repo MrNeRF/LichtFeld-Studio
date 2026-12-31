@@ -835,6 +835,12 @@ namespace lfs::vis {
 
     void InputController::setWalkSettings(core::WalkSettings settings) {
         settings.validate();
+        if (settings.height == walk_settings.height && settings.radius == walk_settings.radius &&
+            settings.step == walk_settings.step && settings.speed != walk_settings.speed) {
+            walk_settings.speed = settings.speed;
+            publish_viewport_toolbar_generation();
+            return;
+        }
         if (camera_navigation_mode_ == CameraNavigationMode::Walk) {
             auto& target = walk_viewport_ ? *walk_viewport_ : activeKeyboardViewport();
             ensureWalkViewport(target);
@@ -975,6 +981,7 @@ namespace lfs::vis {
         }
         const float new_wasd_speed = viewport_.camera.getWasdSpeed();
         if (std::abs(new_wasd_speed - prev_wasd_speed) > 1e-6f) {
+            publish_viewport_toolbar_generation();
             ui::SpeedChanged{
                 .current_speed = new_wasd_speed,
                 .max_speed = viewport_.camera.getMaxWasdSpeed()}
@@ -4620,6 +4627,7 @@ namespace lfs::vis {
             }
             rendering->setFocusedSplitPanel(panel);
             if (changed) {
+                publish_viewport_toolbar_generation();
                 if (auto* const viewer = lfs::python::get_visualizer()) {
                     viewer->projectMarkSessionChapterCommitted("VIEW");
                 }
@@ -5007,16 +5015,41 @@ namespace lfs::vis {
         return viewport_;
     }
 
-    void InputController::updateCameraSpeed(const bool increase) {
-        auto& target_viewport = activeKeyboardViewport();
-        increase ? target_viewport.camera.increaseWasdSpeed() : target_viewport.camera.decreaseWasdSpeed();
-        ui::SpeedChanged{
-            .current_speed = target_viewport.camera.getWasdSpeed(),
-            .max_speed = target_viewport.camera.getMaxWasdSpeed()}
-            .emit();
-        if (auto* const viewer = lfs::python::get_visualizer()) {
-            viewer->projectMarkSessionChapterCommitted("VIEW");
+    float InputController::movementSpeed() const {
+        return camera_navigation_mode_ == CameraNavigationMode::Walk
+                   ? walk_settings.speed
+                   : activeKeyboardViewport().camera.getWasdSpeed();
+    }
+
+    bool InputController::movementUsesSecondaryViewport() const {
+        return &activeKeyboardViewport() != &viewport_;
+    }
+
+    void InputController::setMovementSpeed(const float speed) {
+        if (!std::isfinite(speed))
+            return;
+        if (camera_navigation_mode_ == CameraNavigationMode::Walk) {
+            auto settings = walk_settings;
+            settings.speed = std::clamp(speed, 0.00001f, 1000.0f);
+            if (settings.speed != walk_settings.speed)
+                setWalkSettings(settings);
+            return;
         }
+        auto& camera = activeKeyboardViewport().camera;
+        const float previous = camera.getWasdSpeed();
+        camera.setWasdSpeed(speed);
+        if (previous == camera.getWasdSpeed())
+            return;
+        ui::SpeedChanged{.current_speed = camera.getWasdSpeed(), .max_speed = camera.getMaxWasdSpeed()}.emit();
+        publish_viewport_toolbar_generation();
+        if (auto* const viewer = lfs::python::get_visualizer())
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+    }
+
+    void InputController::updateCameraSpeed(const bool increase) {
+        const float speed = movementSpeed();
+        constexpr float step = decltype(viewport_.camera)::kSpeedStepFactor;
+        setMovementSpeed(increase ? speed * step : speed / step);
     }
 
     void InputController::updateZoomSpeed(const bool increase) {
