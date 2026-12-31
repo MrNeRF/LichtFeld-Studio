@@ -346,6 +346,8 @@ namespace lfs::slam::engine {
 
         void addObservation(uint32_t kf_id, uint32_t obs_idx, uint32_t lm_id);
         void removeObservation(uint32_t kf_id, uint32_t obs_idx);
+        // Caller holds mutex. Install replacements before retiring old links, including swaps.
+        void reassignObservations(uint32_t kf_id, const std::vector<uint32_t>& landmark_ids);
         void eraseLandmark(uint32_t lm_id, uint8_t reason = 0);
         void replaceLandmark(uint32_t old_lm_id, uint32_t new_lm_id);
         void eraseKeyframe(uint32_t kf_id, bool invalidate_trajectory = false);
@@ -371,6 +373,7 @@ namespace lfs::slam::engine {
 
     private:
         size_t compaction_cursor_ = 0;
+        void unlinkLandmarkObservation(uint32_t kf_id, uint32_t obs_idx, uint32_t lm_id);
         void eraseKeyframeImpl(uint32_t kf_id, bool invalidate_trajectory);
 
     public:

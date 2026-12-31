@@ -571,7 +571,9 @@ namespace lfs::slam::engine {
         bool selectMonoLensModel(const std::vector<LensObservation>& observations, double budget_seconds);
         // Puts keyframes whose local map collapsed back where earlier passes over the same place see them.
         size_t reanchorLostKeyframes(const std::vector<detail::LoopPoseVote>& votes);
-        size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
+        void finalizeDegenerateKeyframes(bool repair_loop_anchors);
+        size_t repairOutlierKeyframes(bool post_ba_chord_repair = false,
+                                      const std::unordered_set<uint32_t>& retained_loops = {});
         size_t retriangulateAndFilterMap(double reproj_gate_px = 2.0);
         BaStats refineSoftRigPerSensorPoses(double budget_seconds, bool refine_intrinsics = true,
                                             double outlier_chi2 = 5.991);

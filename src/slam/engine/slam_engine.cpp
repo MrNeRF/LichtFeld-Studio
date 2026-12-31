@@ -16,6 +16,7 @@
 #include <map>
 #include <numbers>
 #include <numeric>
+#include <set>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <unordered_map>
@@ -159,6 +160,19 @@ namespace lfs::slam::engine {
             return true;
         }
 
+        std::set<uint64_t> trajectorySegmentStarts(const SlamMap& map) {
+            std::set<uint64_t> starts;
+            for (const auto& rec : map.trajectory)
+                if (rec.starts_segment)
+                    starts.insert(rec.frame_id);
+            return starts;
+        }
+
+        bool sameTrajectorySegment(const std::set<uint64_t>& starts, uint64_t a, uint64_t b) {
+            const auto next = starts.upper_bound(a);
+            return a < b && (next == starts.end() || *next > b);
+        }
+
         // Velocity-eliminated three-center smoothness prior for sustained coherent forward
         // translation when monocular depth failed cross-view consensus and visual scale is weak
         // along the optical axis.
@@ -168,23 +182,16 @@ namespace lfs::slam::engine {
                 return;
             std::vector<Eigen::Vector3d> velocity(poses.size(), Eigen::Vector3d::Zero());
             std::vector<double> dt(poses.size(), 0.0), speeds, changes;
-            std::unordered_set<uint64_t> breaks;
-            for (const auto& rec : map.trajectory) {
-                if (rec.starts_segment)
-                    breaks.insert(rec.frame_id);
-            }
+            const auto breaks = trajectorySegmentStarts(map);
             size_t forward = 0;
             for (size_t i = 1; i < poses.size(); ++i) {
                 const auto a = map.getKeyframe(poses[i - 1].kf_id);
                 const auto b = map.getKeyframe(poses[i].kf_id);
                 if (!a || !b || a->clip_id != b->clip_id || a->spanning_root != b->spanning_root ||
-                    b->frame_id <= a->frame_id || b->frame_id - a->frame_id > 30)
+                    !sameTrajectorySegment(breaks, a->frame_id, b->frame_id) || b->frame_id - a->frame_id > 30)
                     continue;
-                bool continuous = true;
-                for (uint64_t j = a->frame_id; j < b->frame_id; ++j)
-                    continuous &= !breaks.contains(j + 1);
                 const double delta = b->timestamp - a->timestamp;
-                if (!continuous || !(delta > 1e-4 && delta < 1.0))
+                if (!(delta > 1e-4 && delta < 1.0))
                     continue;
                 velocity[i] = (b->pose_cw.center() - a->pose_cw.center()) / delta;
                 const double speed = velocity[i].norm();
@@ -11762,25 +11769,90 @@ namespace lfs::slam::engine {
         return true;
     }
 
-    size_t SlamEngine::repairOutlierKeyframes(const bool post_ba_chord_repair) {
-        // Detect isolated single-keyframe pose glitches (e.g. temporal rotation spikes,
-        // sparsely observed keyframes, or post-BA isolated chord jumps left behind by loop-seam
-        // pruning) and repair them via temporal-neighbor P3P + pose-only BA, or prune
-        // unrecoverable corrupt keyframes before Global BA and export.
+    void SlamEngine::finalizeDegenerateKeyframes(const bool repair_loop_anchors) {
+        std::unordered_set<uint32_t> retained_loops;
+        {
+            std::lock_guard lock(map_.mutex);
+            std::vector<uint32_t> to_prune;
+            for (const uint32_t id : map_.keyframe_order) {
+                if (id == map_.keyframe_order.front() && !repair_loop_anchors)
+                    continue;
+                const auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased)
+                    continue;
+                size_t valid = 0;
+                for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
+                    const uint32_t lm_id = kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (const auto lm = map_.getLandmark(lm_id)) {
+                        const unsigned s =
+                            camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index);
+                        Eigen::Vector2d uv;
+                        const bool projected =
+                            (camera_.isMultiCameraRig() && s < kf->sensor_poses_cw.size())
+                                ? camera_.projectSensor(s, kf->sensor_poses_cw[s] * lm->position, uv, false)
+                                : camera_.projectRig(s, kf->pose_cw * lm->position, uv, false);
+                        if (projected && (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
+                            ++valid;
+                    }
+                }
+                // Bootstrap poses cannot be pruned or repaired, but a degenerate one
+                // must still veto a retry that would use it as a reference.
+                if (valid >= 12)
+                    continue;
+                if (id == map_.keyframe_order.front())
+                    retained_loops.insert(id);
+                else
+                    to_prune.push_back(id);
+            }
+            if (!to_prune.empty() && map_.numKeyframes() > to_prune.size() + 3) {
+                size_t removed = 0;
+                for (const uint32_t id : to_prune) {
+                    map_.eraseKeyframe(id, true);
+                    const auto kept = map_.getKeyframe(id);
+                    if (!kept)
+                        ++removed;
+                    else if (repair_loop_anchors && (kept->loop_anchor || id <= 2))
+                        retained_loops.insert(id);
+                }
+                if (removed > 0) {
+                    map_.bumpGeometryVersion();
+                    LOG_WARN("Pruned {} degenerate keyframe(s) with <12 valid observations after Global BA", removed);
+                }
+            }
+        }
+        if (retained_loops.size() >= 2 && !stop_.stop_requested())
+            (void)repairOutlierKeyframes(true, retained_loops);
+    }
+
+    size_t SlamEngine::repairOutlierKeyframes(const bool post_ba_chord_repair,
+                                              const std::unordered_set<uint32_t>& retained_loops) {
+        // Repair pose glitches via temporal-neighbor P3P + pose-only BA. Only the
+        // pre-BA pass can prune a keyframe when the repair fails.
+        const bool retry_loops = !retained_loops.empty();
         struct KfInfo {
             uint32_t id = 0;
             std::shared_ptr<Keyframe> kf;
             size_t valid_obs = 0;
             bool is_spike = false;
-            bool is_chord_jump = false;
             bool flagged = false;
+            bool retry = false;
         };
         std::vector<KfInfo> kfs;
+        std::set<uint64_t> segment_starts;
         {
             std::lock_guard lock(map_.mutex);
+            if (retry_loops)
+                segment_starts = trajectorySegmentStarts(map_);
             kfs.reserve(map_.keyframe_order.size());
             for (const uint32_t id : map_.keyframe_order) {
                 if (auto kf = map_.getKeyframe(id); kf && !kf->erased) {
+                    if (post_ba_chord_repair) {
+                        // Only the pre-BA rotation and pruning tests use the observation count.
+                        kfs.push_back({id, kf});
+                        continue;
+                    }
                     size_t valid = 0;
                     for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
                         const uint32_t lm_id = kf->landmark_ids[i];
@@ -11795,7 +11867,7 @@ namespace lfs::slam::engine {
                                 ++valid;
                         }
                     }
-                    kfs.push_back({id, kf, valid, false, false, !post_ba_chord_repair && valid < 18});
+                    kfs.push_back({id, kf, valid, false, valid < 18});
                 }
             }
         }
@@ -11835,6 +11907,12 @@ namespace lfs::slam::engine {
                 med_rot_step_deg = medianOf(std::move(consec_rots));
         }
 
+        const auto off_chord = [&](const Keyframe& prev, const Keyframe& curr, const Keyframe& next) {
+            const double alpha = std::clamp((curr.timestamp - prev.timestamp) / (next.timestamp - prev.timestamp), 0.0, 1.0);
+            const Eigen::Vector3d a = prev.pose_cw.center(), b = next.pose_cw.center();
+            const double dev = (curr.pose_cw.center() - ((1.0 - alpha) * a + alpha * b)).norm();
+            return dev > std::max(0.45 * med_step, 0.30 * (b - a).norm());
+        };
         size_t flagged_count = 0;
         for (size_t i = 0; i < kfs.size(); ++i) {
             if (i > 0 && i + 1 < kfs.size() &&
@@ -11849,16 +11927,7 @@ namespace lfs::slam::engine {
                     const double dt_span = next.timestamp - prev.timestamp;
                     if (med_step > 1e-6 && dt_prev > 0.0 && dt_next > 0.0 &&
                         dt_prev <= 2.0 && dt_next <= 2.0 && dt_span > 1e-6) {
-                        const double alpha = std::clamp(dt_prev / dt_span, 0.0, 1.0);
-                        const Eigen::Vector3d c_prev = prev.pose_cw.center();
-                        const Eigen::Vector3d c_next = next.pose_cw.center();
-                        const Eigen::Vector3d c_interp = (1.0 - alpha) * c_prev + alpha * c_next;
-                        const double dev = (curr.pose_cw.center() - c_interp).norm();
-                        const double span = (c_next - c_prev).norm();
-                        if (dev > std::max(0.45 * med_step, 0.30 * span)) {
-                            kfs[i].is_chord_jump = true;
-                            kfs[i].flagged = true;
-                        }
+                        kfs[i].flagged = off_chord(prev, curr, next);
                     }
                 } else {
                     if (next.timestamp - prev.timestamp <= 4.0) {
@@ -11900,6 +11969,40 @@ namespace lfs::slam::engine {
         }
         if (flagged_count == 0 || flagged_count > kfs.size() / 4)
             return 0;
+
+        // A pair of displaced loop anchors can also flag both healthy neighbors.
+        // Check the latter against the outer chord before using them as references.
+        if (retry_loops) {
+            const auto candidate = [&](const KfInfo& info) {
+                return info.id > 2 && info.kf->loop_anchor && retained_loops.contains(info.id) && info.flagged;
+            };
+            for (size_t i = 2; i + 3 < kfs.size(); ++i) {
+                if (!candidate(kfs[i]) || !candidate(kfs[i + 1]) || kfs[i - 2].flagged || kfs[i + 3].flagged)
+                    continue;
+                bool continuous = true;
+                for (size_t j = i - 2; j < i + 3; ++j) {
+                    const auto& a = *kfs[j].kf;
+                    const auto& b = *kfs[j + 1].kf;
+                    const double dt = b.timestamp - a.timestamp;
+                    if (a.clip_id != b.clip_id || a.mono_camera_index != b.mono_camera_index ||
+                        a.spanning_root != b.spanning_root || !(dt > 0.0 && dt <= 2.0) ||
+                        !sameTrajectorySegment(segment_starts, a.frame_id, b.frame_id) ||
+                        !a.pose_cw.center().allFinite() || !b.pose_cw.center().allFinite() ||
+                        (j < i && retained_loops.contains(a.id)) || (j > i && retained_loops.contains(b.id))) {
+                        continuous = false;
+                        break;
+                    }
+                }
+                const auto& left = *kfs[i - 2].kf;
+                const auto& right = *kfs[i + 3].kf;
+                if (continuous && !off_chord(left, *kfs[i - 1].kf, right) && !off_chord(left, *kfs[i + 2].kf, right)) {
+                    kfs[i].retry = kfs[i + 1].retry = true;
+                }
+            }
+            // Only the two anchors are suspect inside each validated +/-2 neighborhood.
+            for (auto& info : kfs)
+                info.flagged = info.retry;
+        }
 
         size_t repaired = 0;
         size_t removed = 0;
@@ -11963,11 +12066,32 @@ namespace lfs::slam::engine {
 
             bool did_repair = false;
             if (obs_to_best_lm.size() >= 15) {
+                // Different neighbors can match one landmark to different features.
+                // Give it one vote in the monocular retry, even before pose estimation.
+                std::unordered_map<uint32_t, uint32_t> best_obs;
+                if (retry_loops) {
+                    for (const auto& [oi, match] : obs_to_best_lm) {
+                        auto [it, inserted] = best_obs.emplace(match.first, oi);
+                        if (inserted)
+                            continue;
+                        const auto lm = map_.getLandmark(match.first);
+                        const auto score = [&](uint32_t idx) {
+                            return dotUint8x128(lm->descriptor.data(), kf->descRow(idx));
+                        };
+                        const int delta = score(oi) - score(it->second);
+                        if (delta > 0 || (delta == 0 && oi < it->second))
+                            it->second = oi;
+                    }
+                    if (best_obs.size() < 15)
+                        continue;
+                }
                 std::vector<PnpObservation> pnp_obs;
                 std::vector<uint32_t> lm_ids;
                 pnp_obs.reserve(obs_to_best_lm.size());
                 lm_ids.reserve(obs_to_best_lm.size());
                 for (const auto& [obs_idx, lm_pair] : obs_to_best_lm) {
+                    if (retry_loops && best_obs.at(lm_pair.first) != obs_idx)
+                        continue;
                     const auto lm = map_.getLandmark(lm_pair.first);
                     if (!lm)
                         continue;
@@ -11998,12 +12122,39 @@ namespace lfs::slam::engine {
                     }
                     const double max_nbr_ang = std::clamp(std::max(25.0, 1.35 * med_rot_step_deg), 25.0, 55.0);
                     bool accept_pose = (opt.inliers >= 15 && min_nbr_ang <= max_nbr_ang);
+                    constexpr size_t kMinChordInliers = 25;
+                    std::optional<size_t> left_ni, right_ni;
+                    std::vector<uint32_t> retry_links;
+                    const auto supported_by_both = [&](const size_t left, const size_t right) {
+                        // Only count inlier matches that survive slot conflicts in the final assignment.
+                        std::vector<uint32_t> inlier_lm(kf->observations.size());
+                        for (size_t k = 0; k < pose_obs.size(); ++k) {
+                            const auto oi = pnp_obs[k].obs_index;
+                            if (!pose_obs[k].outlier && retry_links[oi] == lm_ids[k])
+                                inlier_lm[oi] = lm_ids[k];
+                        }
+                        size_t supported = 0;
+                        for (size_t b = 0; b < batch.size(); ++b) {
+                            const auto ni = nbr_indices[b];
+                            if (ni != left && ni != right)
+                                continue;
+                            std::unordered_set<uint32_t> support;
+                            for (const auto& [ic, in] : batch[b]) {
+                                if (inlier_lm[ic] && inlier_lm[ic] == kfs[ni].kf->landmark_ids[in])
+                                    support.insert(inlier_lm[ic]);
+                                if (support.size() >= kMinChordInliers) {
+                                    ++supported;
+                                    break;
+                                }
+                            }
+                        }
+                        return supported == 2;
+                    };
                     if (accept_pose && post_ba_chord_repair) {
                         // Only accept a post-BA chord repair when temporal P3P has strong support
                         // and moves the keyframe significantly closer to the unflagged chord.
                         accept_pose = false;
-                        if (opt.inliers >= 25) {
-                            std::optional<size_t> left_ni, right_ni;
+                        if (opt.inliers >= kMinChordInliers) {
                             for (const size_t ni : nbr_indices) {
                                 if (ni < i)
                                     left_ni = left_ni ? std::max(*left_ni, ni) : ni;
@@ -12021,15 +12172,18 @@ namespace lfs::slam::engine {
                                         (1.0 - alpha) * lkf->pose_cw.center() + alpha * rkf->pose_cw.center();
                                     const double old_dev = (kf->pose_cw.center() - c_interp).norm();
                                     const double new_dev = (opt.pose_cw.center() - c_interp).norm();
-                                    if (new_dev < 0.65 * old_dev && old_dev > 0.25 * med_step) {
-                                        accept_pose = true;
-                                    }
+                                    accept_pose = new_dev < 0.65 * old_dev && old_dev > 0.25 * med_step;
                                 }
                             }
                         }
                     }
+                    if (retry_loops && stop_.stop_requested())
+                        break;
                     if (accept_pose) {
-                        kf->pose_cw = opt.pose_cw;
+                        if (retry_loops)
+                            retry_links = kf->landmark_ids;
+                        else
+                            kf->pose_cw = opt.pose_cw;
                         for (uint32_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
                             const uint32_t lm_id = kf->landmark_ids[oi];
                             if (lm_id == 0)
@@ -12039,20 +12193,35 @@ namespace lfs::slam::engine {
                             if (!lm ||
                                 !camera_.projectRig(
                                     camera_.effectiveSensor(kf->observations[oi].sensor, kf->mono_camera_index),
-                                    kf->pose_cw * lm->position, uv, false) ||
+                                    opt.pose_cw * lm->position, uv, false) ||
                                 (uv - kf->observations[oi].pixel).squaredNorm() > 144.0) {
-                                map_.removeObservation(kf->id, oi);
+                                if (retry_loops)
+                                    retry_links[oi] = 0;
+                                else
+                                    map_.removeObservation(kf->id, oi);
+                            } else if (retry_loops) {
+                                // Keep an existing valid link even if SIFT preferred another slot.
+                                best_obs.erase(lm_id);
                             }
                         }
                         for (size_t k = 0; k < pose_obs.size(); ++k) {
-                            if (pose_obs[k].outlier)
+                            if (pose_obs[k].outlier || (retry_loops && !best_obs.contains(lm_ids[k])))
                                 continue;
                             const uint32_t oi = pnp_obs[k].obs_index;
-                            if (kf->landmark_ids[oi] == 0) {
+                            if (retry_loops) {
+                                if (retry_links[oi] == 0)
+                                    retry_links[oi] = lm_ids[k];
+                            } else if (kf->landmark_ids[oi] == 0) {
                                 map_.addObservation(kf->id, oi, lm_ids[k]);
                                 if (auto lm = map_.getLandmark(lm_ids[k]))
                                     map_.updateLandmarkGeometry(*lm);
                             }
+                        }
+                        if (retry_loops) {
+                            if (!left_ni || !right_ni || !supported_by_both(*left_ni, *right_ni) || stop_.stop_requested())
+                                continue;
+                            kf->pose_cw = opt.pose_cw;
+                            map_.reassignObservations(kf->id, retry_links);
                         }
                         map_.updateCovisibility(kf->id);
                         map_.markKeyframePoseDirty(kf->id);
@@ -12073,8 +12242,10 @@ namespace lfs::slam::engine {
                          kfs[i].id, kfs[i].valid_obs, kfs[i].is_spike);
             }
         }
-        if (repaired > 0 || removed > 0)
+        if (repaired > 0 || removed > 0) {
+            std::lock_guard lock(map_.mutex);
             map_.bumpGeometryVersion();
+        }
         return repaired + removed;
     }
 
@@ -17463,42 +17634,8 @@ namespace lfs::slam::engine {
         // Stage 4: Prune any remaining unmerged single-clip Atlas orphan submaps and any
         // degenerate keyframes with <12 valid observations.
         prune_single_clip_atlas_orphans();
-        {
-            std::lock_guard lock(map_.mutex);
-            std::vector<uint32_t> to_prune;
-            for (const uint32_t id : map_.keyframe_order) {
-                if (id == map_.keyframe_order.front())
-                    continue;
-                const auto kf = map_.getKeyframe(id);
-                if (!kf || kf->erased)
-                    continue;
-                size_t valid = 0;
-                for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
-                    const uint32_t lm_id = kf->landmark_ids[i];
-                    if (lm_id == 0)
-                        continue;
-                    if (const auto lm = map_.getLandmark(lm_id)) {
-                        const unsigned s =
-                            camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index);
-                        Eigen::Vector2d uv;
-                        const bool projected =
-                            (camera_.isMultiCameraRig() && s < kf->sensor_poses_cw.size())
-                                ? camera_.projectSensor(s, kf->sensor_poses_cw[s] * lm->position, uv, false)
-                                : camera_.projectRig(s, kf->pose_cw * lm->position, uv, false);
-                        if (projected && (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
-                            ++valid;
-                    }
-                }
-                if (valid < 12)
-                    to_prune.push_back(id);
-            }
-            if (!to_prune.empty() && map_.numKeyframes() > to_prune.size() + 3) {
-                for (const uint32_t id : to_prune)
-                    map_.eraseKeyframe(id, true);
-                map_.bumpGeometryVersion();
-                LOG_WARN("Pruned {} degenerate keyframe(s) with <12 valid observations after Global BA", to_prune.size());
-            }
-        }
+        finalizeDegenerateKeyframes(stats.applied && !stop_.stop_requested() &&
+                                    !camera_.isRig() && !vi_state.active && !vi_state.deskewed && !highres_refined);
 
         // Stage 4.5: Pure metric gauge rescaling (1.0 m/unit) for free-scale and concentric
         // maps when global GPS alignment is verified. Rigs with a non-zero calibrated baseline

@@ -198,6 +198,43 @@ namespace lfs::slam::engine {
         kf->landmark_ids[obs_idx] = 0;
         ++kf->landmark_revision;
         dirty_keyframes.insert(kf_id);
+        unlinkLandmarkObservation(kf_id, obs_idx, lm_id);
+    }
+
+    void SlamMap::reassignObservations(const uint32_t kf_id, const std::vector<uint32_t>& landmark_ids) {
+        const auto kf = getKeyframe(kf_id);
+        if (!kf || kf->landmark_ids.size() != landmark_ids.size())
+            return;
+        std::unordered_set<uint32_t> refresh;
+        const auto previous = kf->landmark_ids;
+        for (uint32_t oi = 0; oi < landmark_ids.size(); ++oi) {
+            const auto old = previous[oi];
+            const auto next = landmark_ids[oi];
+            if (old)
+                refresh.insert(old);
+            if (!next || old == next || !getLandmark(next))
+                continue;
+            // Keep the reverse link until all replacements are installed, even for swaps.
+            kf->landmark_ids[oi] = 0;
+            addObservation(kf_id, oi, next);
+            refresh.insert(next);
+        }
+        // A two-view landmark must already have its new observation when the old one is culled.
+        for (uint32_t oi = 0; oi < previous.size(); ++oi) {
+            if (!previous[oi])
+                continue;
+            if (!landmark_ids[oi])
+                removeObservation(kf_id, oi);
+            else if (previous[oi] != kf->landmark_ids[oi])
+                unlinkLandmarkObservation(kf_id, oi, previous[oi]);
+        }
+        // No global pass follows the retry. Refresh retained, moved and surviving old tracks.
+        for (const auto id : refresh)
+            if (auto lm = getLandmark(id))
+                updateLandmarkGeometry(*lm);
+    }
+
+    void SlamMap::unlinkLandmarkObservation(const uint32_t kf_id, const uint32_t obs_idx, const uint32_t lm_id) {
         auto lm = getLandmark(lm_id);
         if (!lm)
             return;
