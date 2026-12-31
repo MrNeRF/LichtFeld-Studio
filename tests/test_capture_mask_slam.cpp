@@ -396,10 +396,17 @@ namespace {
         Snapshot state;
         state.lens_count = 2;
         state.operator_mask_status = OperatorMaskStatus::NotFound;
-        EXPECT_THROW(exportColmapDataset(state, dest, 0, selection), std::invalid_argument);
-        EXPECT_FALSE(lfs::core::native_fs::exists(dest));
-        EXPECT_THROW((void)buildLoadedSceneFromSnapshot(state, dest, {}, selection), std::invalid_argument);
-        EXPECT_FALSE(lfs::core::native_fs::exists(dest));
+        const auto expect_missing_track = [&](auto materialize) {
+            try {
+                materialize();
+                ADD_FAILURE() << "Accepted per-frame masking without an operator track";
+            } catch (const std::invalid_argument& error) {
+                EXPECT_STREQ(error.what(), "Per-frame operator masks require a tracked dual-fisheye operator");
+            }
+            EXPECT_FALSE(lfs::core::native_fs::exists(dest));
+        };
+        expect_missing_track([&] { exportColmapDataset(state, dest, 0, selection); });
+        expect_missing_track([&] { (void)buildLoadedSceneFromSnapshot(state, dest, {}, selection); });
     }
 
     TEST(CaptureMaskSlamTest, ExportPromptsFollowNearestSampleWithinLensAndClip) {
@@ -437,6 +444,13 @@ namespace {
         spec.automatic_masks[0] = {automaticMask(10, 0, side / 2), automaticMask(20, side / 2, side)};
         auto keep = lfs::core::Tensor::full({1, 8}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
         keep.ptr<uint8_t>()[0] = 0;
+        const auto tracked = spec.composeNativeValidMask(0, 15, 8, 1, keep);
+        const auto refined = automaticMask(15, side / 4, side * 3 / 4);
+        const auto exported = spec.composeNativeValidMask(0, 15, 8, 1, keep, &refined);
+        ASSERT_TRUE(tracked.is_valid() && exported.is_valid());
+        EXPECT_EQ(tracked.ptr<uint8_t>()[1], 0);
+        EXPECT_EQ(exported.ptr<uint8_t>()[1], 255);
+        EXPECT_EQ(spec.composeNativeValidMask(0, 15, 8, 1, keep).data_ptr(), tracked.data_ptr());
         auto& edit = spec.frame_valid_masks[0][15];
         edit.unmask = lfs::core::Tensor::zeros({1, 8}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
         edit.unmask.ptr<uint8_t>()[0] = edit.unmask.ptr<uint8_t>()[3] = 255;
@@ -444,7 +458,6 @@ namespace {
         edit.valid.ptr<uint8_t>()[7] = 0;
         const auto frozen = spec.snapshot();
         const auto fast = frozen->composeNativeValidMask(0, 15, 8, 1, keep);
-        auto refined = automaticMask(15, side / 4, side * 3 / 4);
         const auto exact = frozen->composeNativeValidMask(0, 15, 8, 1, keep, &refined);
         const std::vector<uint8_t> expected{0, 255, 0, 255, 0, 0, 255, 0};
         ASSERT_TRUE(exact.is_valid());
