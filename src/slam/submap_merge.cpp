@@ -2075,6 +2075,11 @@ namespace lfs::slam {
         add_tensor(snap.preview_right);
         add_tensor(snap.preview_ref);
         add_tensor(snap.preview_ref_right);
+        if (const auto& timeline = snap.followed_submap_timeline) {
+            bytes += sizeof(SubmapTimeline);
+            bytes += timeline->keyframe_timestamps.capacity() * sizeof(double);
+            bytes += timeline->fit_trace.capacity() * sizeof(std::pair<double, double>);
+        }
         bytes += snap.cameras.size() * sizeof(CameraSample);
         for (const auto& c : snap.cameras)
             add_sample_blobs(c);
@@ -2132,6 +2137,8 @@ namespace lfs::slam {
         }
         if (estimatePreviewSnapshotBytes(snap) > max_bytes)
             snap.preview = {};
+        if (estimatePreviewSnapshotBytes(snap) > max_bytes)
+            snap.followed_submap_timeline.reset();
     }
 
     std::string formatEpochHourMinuteUtc(const double epoch_s) {
@@ -4365,6 +4372,9 @@ namespace lfs::slam {
                     size_t local_rot_priors = 0;
                     bool local_has_attitude = false;
                     uint64_t last_sky_warp_epoch = 0;
+                    SubmapTimeline timeline;
+                    const double chunk_time_origin_s = chunk.global_offset_s + chunk.local_start_s;
+                    double local_time = 0.0;
                     std::vector<double> local_rmse_samples;
                     local_rmse_samples.reserve(256);
                     std::map<double, core::Tensor> local_ref_thumbs;
@@ -4623,7 +4633,11 @@ namespace lfs::slam {
                         }
                         if (tm.imu_prior_used)
                             ++local_rot_priors;
+                        // Sample in capture time, before the preview throttle and follow check.
+                        local_time = std::max(0.0, fts - chunk_time_origin_s);
                         if (tm.pose_valid && std::isfinite(tm.rmse_px) && tm.rmse_px > 0.0) {
+                            if (live_preview_enabled && (timeline.fit_trace.empty() || local_time >= timeline.fit_trace.back().first + 0.20))
+                                timeline.fit_trace.emplace_back(local_time, tm.rmse_px);
                             if (local_rmse_samples.size() < 256)
                                 local_rmse_samples.push_back(tm.rmse_px);
                             else
@@ -4636,6 +4650,12 @@ namespace lfs::slam {
                         }
                         if (tm.inserted_keyframe) {
                             ++local_keyframes;
+                            if (live_preview_enabled) {
+                                // Keep both initialization frames, even if mapping later culls a view.
+                                if (tm.inserted_reference_timestamp)
+                                    timeline.keyframe_timestamps.push_back(std::max(0.0, *tm.inserted_reference_timestamp - chunk_time_origin_s));
+                                timeline.keyframe_timestamps.push_back(local_time);
+                            }
                             if (!options.no_dense && thumb_rgb.is_valid()) {
                                 worker_thumbs[idx][fid] = thumb_rgb.clone();
                             }
@@ -4710,13 +4730,13 @@ namespace lfs::slam {
                                 if (is_followed) {
                                     size_t exact_kfs = local_keyframes;
                                     size_t orphans = 0;
-                                    const auto fmeta = makeLivePreviewFrameMeta(fd, kps.size(), source_frame, true);
                                     auto live_snap = buildWorkerLiveSnapshot(
-                                        eng, chunk, thumb_rgb, fmeta, tm, local_ref_thumbs, options,
+                                        eng, chunk, thumb_rgb, last_preview_meta, tm, local_ref_thumbs, options,
                                         local_frames, counts.tracked,
                                         total_sky_rejected.load(std::memory_order_relaxed),
                                         sky_tracker.lastSkyFraction(), exact_kfs, orphans,
                                         chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
+                                    live_snap.followed_submap_timeline = std::make_shared<const SubmapTimeline>(timeline);
                                     bool still_followed = false;
                                     int req_idx = -1;
                                     std::string disp_label;
@@ -4791,6 +4811,9 @@ namespace lfs::slam {
                             total_sky_rejected.load(std::memory_order_relaxed),
                             sky_tracker.lastSkyFraction(), final_kfs, final_orphans,
                             chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
+                        // The last throttled preview may predate the final samples.
+                        completed_snap->timestamp = local_time;
+                        completed_snap->followed_submap_timeline = std::make_shared<const SubmapTimeline>(std::move(timeline));
                     } else {
                         std::lock_guard lock(eng.map().mutex);
                         final_kfs = eng.map().numKeyframes();
@@ -5131,6 +5154,7 @@ namespace lfs::slam {
         state.followed_submap_state.clear();
         state.followed_submap_loop_closures = 0;
         state.followed_submap_loop_arcs.clear();
+        state.followed_submap_timeline.reset();
         state.followed_submap_timestamp = 0.0;
         state.followed_submap_duration = 0.0;
         state.live_camera_is_ghost = false;

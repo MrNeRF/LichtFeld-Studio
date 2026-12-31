@@ -6370,6 +6370,46 @@ def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, mo
     assert ctrl.loop_arcs == [(1.0, 3.5)]
 
 
+def test_parallel_worker_timeline_includes_unfollowed_frames(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "running"
+    ctrl.duration = 120.0
+    ctrl.publisher = None
+    monkeypatch.setattr(ctrl, "_apply_slam_render_settings", Mock())
+
+    def preview(revision, worker, times):
+        return {
+            "revision": revision, "running": True, "phase": "tracking",
+            "timestamp": 80.0, "keyframes": 99, "reprojection_median_px": 9.0,
+            "parallel_submap_active": True, "followed_submap_index": worker,
+            "followed_submap_timestamp": (times[-1] if times else 0.0) + 0.5, "followed_submap_duration": 20.0,
+            "followed_submap_kf_marks": [(t, i + 1) for i, t in enumerate(times)],
+            "followed_submap_fit_trace": [(t, t + 0.1, 0.0) for t in times],
+        }
+
+    snaps = iter([
+        preview(1, 0, [0.2]),
+        preview(2, 1, [0.3, 0.7, 1.1]),  # First visit after tracking started.
+        preview(3, 0, [0.2, 0.6, 1.0, 1.4]),  # Backfill while looking at worker 1.
+        preview(4, 0, [0.2, 0.6, 1.0, 1.4]),  # Status-only publication.
+        preview(5, 2, []),  # No valid pose yet. Ignore the global metrics.
+        {"revision": 6, "running": True, "phase": "tracking", "timestamp": 2.0,
+         "keyframes": 3, "lidar_rmse_m": 0.02, "processing_ms": 8.0},
+    ])
+    ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(snaps))
+    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4], [0.2, 0.6, 1.0, 1.4], []):
+        ctrl._poll_slam()
+        assert ctrl.kf_marks == [(t, i + 1) for i, t in enumerate(times)]
+        assert ctrl.fit_trace == [(t, t + 0.1, 0.0) for t in times]
+        assert ctrl.fit_unit == "px"
+
+    ctrl._poll_slam()
+    assert ctrl.kf_marks == [(2.0, 3)]
+    assert ctrl.fit_trace == [(2.0, 2.0, 8.0)]
+    assert ctrl.fit_unit == "cm"
+    assert not ctrl._worker_histories
+
+
 def test_quiet_hud_declutter_and_exceptional_warnings(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     hud_cls = capture_modules.hud.CaptureHudOverlay

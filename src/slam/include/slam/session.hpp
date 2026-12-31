@@ -622,6 +622,12 @@ namespace lfs::slam {
         double merge_seconds = 0.0;
     };
 
+    // Worker-local seconds, independent of which submap is being displayed.
+    struct SubmapTimeline {
+        std::vector<double> keyframe_timestamps;
+        std::vector<std::pair<double, double>> fit_trace; // (time, reprojection error in pixels)
+    };
+
     struct Snapshot {
         GravityAlignment gravity_alignment; // All geometry stays raw; consumers apply outputAlignment once.
         bool gravity_leveling = true;       // Output control only. Estimation is identical in both arms.
@@ -762,6 +768,7 @@ namespace lfs::slam {
         std::string followed_submap_state;
         size_t followed_submap_loop_closures = 0;
         std::vector<std::pair<double, double>> followed_submap_loop_arcs;
+        std::shared_ptr<const SubmapTimeline> followed_submap_timeline;
         double followed_submap_timestamp = 0.0;
         double followed_submap_duration = 0.0;
         bool live_camera_is_ghost = false;

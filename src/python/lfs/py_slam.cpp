@@ -888,6 +888,16 @@ namespace lfs::python {
                             followed_arcs.append(nb::make_tuple(t_from, t_to));
                         result["followed_submap_loop_arcs"] = std::move(followed_arcs);
                     }
+                    if (const auto& timeline = s->followed_submap_timeline) {
+                        nb::list marks, trace;
+                        size_t count = 0;
+                        for (double t : timeline->keyframe_timestamps)
+                            marks.append(nb::make_tuple(t, ++count));
+                        for (const auto& [t, error] : timeline->fit_trace)
+                            trace.append(nb::make_tuple(t, error, 0.0));
+                        result["followed_submap_kf_marks"] = std::move(marks);
+                        result["followed_submap_fit_trace"] = std::move(trace);
+                    }
                     result["followed_submap_timestamp"] = s->followed_submap_timestamp;
                     result["followed_submap_duration"] = s->followed_submap_duration;
                     result["live_camera_is_ghost"] = s->live_camera_is_ghost;

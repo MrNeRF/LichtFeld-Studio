@@ -730,8 +730,14 @@ namespace lfs::slam {
             }
             snap.cameras.back().id = UINT32_MAX;
 
+            const auto without_history = estimatePreviewSnapshotBytes(snap);
+            auto history = std::make_shared<SubmapTimeline>();
+            history->keyframe_timestamps.resize(2000);
+            history->fit_trace.resize(9000);
+            snap.followed_submap_timeline = std::move(history);
             const size_t raw_bytes = estimatePreviewSnapshotBytes(snap);
             EXPECT_GT(raw_bytes, 100u * 1024u * 1024u);
+            EXPECT_GE(raw_bytes - without_history, 2000 * sizeof(double) + 9000 * sizeof(std::pair<double, double>));
 
             constexpr size_t kBudget = 16u * 1024u * 1024u;
             compactCompletedPreviewSnapshot(snap, kBudget);
@@ -747,6 +753,12 @@ namespace lfs::slam {
             constexpr size_t kTinyBudget = 512u * 1024u;
             compactCompletedPreviewSnapshot(snap, kTinyBudget);
             EXPECT_LE(estimatePreviewSnapshotBytes(snap), kTinyBudget);
+            ASSERT_TRUE(snap.followed_submap_timeline);
+            EXPECT_EQ(snap.followed_submap_timeline->keyframe_timestamps.size(), 2000u);
+            EXPECT_EQ(snap.followed_submap_timeline->fit_trace.size(), 9000u);
+
+            compactCompletedPreviewSnapshot(snap, sizeof(Snapshot) + 1024);
+            EXPECT_FALSE(snap.followed_submap_timeline);
         }
 
         TEST(SlamSkyMaskTest, CancelledMergeNeverClassifiesUnattemptedSubmapsAsDisconnected) {
