@@ -1280,12 +1280,13 @@ namespace lfs::vis::gui {
                    });
         }
 
-        bool isTrainingTarget(const core::SceneNode& node) {
-            return !node.isExternalPreview() &&
-                   ((node.type == core::NodeType::CAMERA && node.camera && !node.camera->capture_seconds()) ||
-                    node.type == core::NodeType::CAMERA_GROUP);
-        }
     } // namespace
+
+    bool isTrainingTarget(const core::SceneNode& node) {
+        return !node.isExternalPreview() &&
+               ((node.type == core::NodeType::CAMERA && node.camera && !node.camera->capture_seconds()) ||
+                node.type == core::NodeType::CAMERA_GROUP);
+    }
 
     void SceneGraphElement::captureSceneSnapshot(
         const core::Scene& scene,
@@ -2543,12 +2544,20 @@ namespace lfs::vis::gui {
 
     bool SceneGraphElement::toggleSelectedVisibilityIfFocused() {
         auto* manager = services().sceneOrNull();
-        return IsPseudoClassSet("focus") && manager && setSceneSelectionVisibility(*manager);
+        if (!IsPseudoClassSet("focus") || !manager || !setSceneSelectionVisibility(*manager))
+            return false;
+        tree_rebuild_needed_ = true;
+        markStateDirty();
+        return true;
     }
 
     bool SceneGraphElement::toggleSelectedTrainingIfFocused() {
         auto* manager = services().sceneOrNull();
-        return IsPseudoClassSet("focus") && manager && setSceneSelectionTraining(*manager);
+        if (!IsPseudoClassSet("focus") || !manager || !setSceneSelectionTraining(*manager))
+            return false;
+        tree_rebuild_needed_ = true;
+        markStateDirty();
+        return true;
     }
 
     void SceneGraphElement::setSelectionMarkersVisible(const bool visible) {
@@ -3287,6 +3296,7 @@ namespace lfs::vis::gui {
             }
             state.all_delete_enabled = state.all_delete_enabled && node.delete_enabled;
         }
+        state.all_training_enabled &= state.has_training_targets;
         state.all_delete_enabled = state.all_delete_enabled || all_keyframes;
         return state;
     }
@@ -3295,6 +3305,7 @@ namespace lfs::vis::gui {
         const auto& scene = manager.getScene();
         const auto ids = manager.getSelectedNodeIds();
         auto* rendering = services().renderingOrNull();
+        std::unordered_map<core::NodeId, bool> temporal_datasets;
         bool update_frustums = false;
         bool all_visible = true;
         std::vector<core::NodeId> targets;
@@ -3303,7 +3314,14 @@ namespace lfs::vis::gui {
             if (!node || (node->camera && node->camera->capture_seconds()))
                 continue;
             const auto* parent = node->type == core::NodeType::CAMERA_GROUP ? scene.getNodeById(node->parent_id) : nullptr;
-            if (controlsFrustums(scene, *node, parent && isTemporalDataset(scene, *parent))) {
+            bool temporal_group = false;
+            if (parent && parent->type == core::NodeType::DATASET) {
+                const auto [it, inserted] = temporal_datasets.try_emplace(parent->id);
+                if (inserted)
+                    it->second = isTemporalDataset(scene, *parent);
+                temporal_group = it->second;
+            }
+            if (controlsFrustums(scene, *node, temporal_group)) {
                 update_frustums = true;
             } else {
                 all_visible &= static_cast<bool>(node->visible);

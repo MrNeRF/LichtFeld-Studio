@@ -330,6 +330,7 @@ namespace lfs::vis {
         void cancelValueDrag(bool restore_pointer);
         void releaseValueDrag(bool restore_pointer);
         void clearWasdMomentumViewport();
+        friend class WindowInputDispatchTest;
         void clearSelectedCameraContextMenuGesture();
         void beginPanDrag(const PanelInteractionState& interaction, int button, double x, double y);
         [[nodiscard]] bool canOpenSelectedCameraContextMenu(int hovered_camera_uid) const;

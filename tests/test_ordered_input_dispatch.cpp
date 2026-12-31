@@ -45,6 +45,7 @@
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/render_constants.hpp"
 #include "sequencer/sequencer_controller.hpp"
+#include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
 #include "training/trainer.hpp"
 #include "visualizer/app_store.hpp"
@@ -879,6 +880,11 @@ namespace lfs::vis {
         SDL_Window* nativeWindow() { return window_->window_; }
         gui::RmlModalOverlay& modal() { return *gui_->rml_modal_overlay_; }
         gui::GlobalContextMenu& menu() { return *gui_->global_context_menu_; }
+        Rml::ElementDocument* openViewportCameraMenu(const int uid) {
+            controller_->openSelectedCameraContextMenu(uid, 10.f, 10.f);
+            auto* context = manager().getContext("global_context_menu");
+            return context ? context->GetDocument(0) : nullptr;
+        }
         void openStartupLanguage() {
             auto& overlay = gui_->startup_overlay_;
             overlay.init(&manager());
@@ -4170,6 +4176,37 @@ namespace lfs::vis {
         EXPECT_TRUE(remove->HasAttribute("disabled"));
     }
 
+    TEST_F(ScenePanelRefreshTest, ViewportCameraMenuPreservesNavigationAndChecksSelectionOnDispatch) {
+        auto& sm = *viewer_->getSceneManager();
+        auto& scene = sm.getScene();
+        const auto group = scene.addCameraGroup("Cameras", core::NULL_NODE, 0);
+        const auto first = addCamera(scene, "First", group, {}, 61);
+        const auto second = addCamera(scene, "Second", group, {}, 62);
+        const auto other = scene.addGroup("Other");
+        ToolContext tools(nullptr, &sm, &viewport_, nativeWindow());
+        controller_->setToolContext(&tools);
+        sm.selectNodesById({first, other});
+        auto* menu_doc = openViewportCameraMenu(61);
+        ASSERT_NE(menu_doc, nullptr);
+        EXPECT_NE(menu_doc->QuerySelector("[data-ctx-action='go_to_camera']"), nullptr);
+        auto* disable = menu_doc->QuerySelector("[data-ctx-action='disable_all_train']");
+        ASSERT_NE(disable, nullptr);
+        sm.selectNodesById({first, second, other});
+        disable->DispatchEvent("click", {});
+        EXPECT_TRUE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        menu_doc = openViewportCameraMenu(61);
+        ASSERT_NE(menu_doc, nullptr);
+        EXPECT_EQ(menu_doc->QuerySelector("[data-ctx-action='go_to_camera']"), nullptr);
+        disable = menu_doc->QuerySelector("[data-ctx-action='disable_all_train']");
+        ASSERT_NE(disable, nullptr);
+        disable->DispatchEvent("click", {});
+        EXPECT_FALSE(scene.getNodeById(first)->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(second)->training_enabled);
+        EXPECT_EQ(sm.getSelectedNodeIds().size(), 3u);
+        controller_->setToolContext(nullptr);
+    }
+
     TEST_F(ScenePanelRefreshTest, MixedSelectionTrainingIgnoresOtherNodesAndDeduplicatesGroups) {
         auto& manager = *viewer_->getSceneManager();
         auto& scene = manager.getScene();
@@ -4193,11 +4230,14 @@ namespace lfs::vis {
 
         manager.selectNodesById({first, group, other});
         controller_->focusViewportKeyboard();
+        const auto history_size = op::undoHistory().undoCount();
         const auto toggle = [&] {
             controller_->handleKey(input::KEY_T, input::ACTION_PRESS, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+            controller_->handleKey(input::KEY_T, input::ACTION_REPEAT, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
             controller_->handleKey(input::KEY_T, input::ACTION_RELEASE, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
         };
         toggle();
+        EXPECT_EQ(op::undoHistory().undoCount(), history_size + 1);
         EXPECT_TRUE(scene.getNodeById(first)->training_enabled);
         EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
         toggle();
@@ -4205,6 +4245,13 @@ namespace lfs::vis {
         EXPECT_FALSE(scene.getNodeById(second)->training_enabled);
         EXPECT_TRUE(scene.getNodeById(other)->visible);
         EXPECT_EQ(manager.getSelectedNodeIds().size(), 3u);
+        manager.selectNodesById({group});
+        auto* rendering = services().renderingOrNull();
+        ASSERT_NE(rendering, nullptr);
+        const bool before = rendering->getSettings().show_camera_frustums;
+        controller_->handleKey(input::KEY_H, input::ACTION_PRESS, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+        controller_->handleKey(input::KEY_H, input::ACTION_RELEASE, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+        EXPECT_EQ(rendering->getSettings().show_camera_frustums, !before);
     }
 
     TEST_F(ScenePanelRefreshTest, CameraGroupMenuPreservesChildSelectionAndTrainingTargets) {

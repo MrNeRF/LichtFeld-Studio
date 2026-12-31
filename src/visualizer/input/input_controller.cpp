@@ -4832,65 +4832,73 @@ namespace lfs::vis {
         const auto* group = scene.getNodeById(hovered_node->parent_id);
         const bool group_selected = group && group->type == core::NodeType::CAMERA_GROUP &&
                                     !group->isExternalPreview() && std::ranges::contains(selection, group->id);
-        const bool use_multi_menu = !hovered_node->isExternalPreview() &&
-                                    (group_selected || (selection.size() > 1 && std::ranges::contains(selection, hovered_node->id) &&
-                                                        hovered_node->camera && !hovered_node->camera->capture_seconds()));
-
+        const bool selected_camera = gui::isTrainingTarget(*hovered_node) &&
+                                     std::ranges::contains(selection, hovered_node->id);
+        const bool selection_actions = !hovered_node->isExternalPreview() &&
+                                       (group_selected || (selection.size() > 1 && selected_camera));
+        const bool single_actions = !selection_actions || (!group_selected &&
+                                                           std::ranges::none_of(selection, [&](const auto id) {
+                                                               const auto* node = scene.getNodeById(id);
+                                                               return node && node != hovered_node && gui::isTrainingTarget(*node);
+                                                           }));
+        const std::string image_path = hovered_node->image_path;
         std::vector<gui::ContextMenuItem> items;
-        if (use_multi_menu) {
+        if (single_actions) {
+            items.push_back({
+                .label = LOC(string_keys::Scene::GO_TO_CAMERA_VIEW),
+                .action = "go_to_camera",
+            });
+            items.push_back({
+                .label = LOC(string_keys::Scene::GO_TO_IMAGE),
+                .action = "go_to_image",
+            });
+            items.push_back({
+                .label = LOC(string_keys::Scene::OPEN_IN_GT_COMPARE),
+                .action = "open_in_gt_compare",
+            });
+            if (!image_path.empty()) {
+                items.push_back({
+                    .label = LOC(string_keys::Scene::SHOW_IN_FILE_MANAGER),
+                    .action = "show_in_file_manager",
+                });
+            }
+            if (!selection_actions) {
+                items.push_back({
+                    .label = hovered_node->training_enabled
+                                 ? LOC(string_keys::Scene::DISABLE_FOR_TRAINING)
+                                 : LOC(string_keys::Scene::ENABLE_FOR_TRAINING),
+                    .action = hovered_node->training_enabled ? "disable_train" : "enable_train",
+                    .separator_before = true,
+                });
+            }
+        }
+        if (selection_actions) {
             items.push_back({
                 .label = LOC(string_keys::Scene::ENABLE_ALL_TRAINING),
                 .action = "enable_all_train",
+                .separator_before = single_actions,
             });
             items.push_back({
                 .label = LOC(string_keys::Scene::DISABLE_ALL_TRAINING),
                 .action = "disable_all_train",
             });
-
-            gui->globalContextMenu().request(
-                std::move(items), screen_x, screen_y,
-                [this, generation = scene_manager->selectionState().generation(), camera = hovered_node->uuid](std::string_view action) {
-                    auto* manager = tool_context_ ? tool_context_->getSceneManager() : nullptr;
-                    if (!manager || manager->selectionState().generation() != generation ||
-                        manager->getScene().getNodeIdByUuid(camera) == core::NULL_NODE)
-                        return;
-                    if (action == "enable_all_train" || action == "disable_all_train")
-                        gui::setSceneSelectionTraining(*manager, action == "enable_all_train");
-                });
-            return;
         }
 
-        items.push_back({
-            .label = LOC(string_keys::Scene::GO_TO_CAMERA_VIEW),
-            .action = "go_to_camera",
-        });
-        items.push_back({
-            .label = LOC(string_keys::Scene::GO_TO_IMAGE),
-            .action = "go_to_image",
-        });
-        items.push_back({
-            .label = LOC(string_keys::Scene::OPEN_IN_GT_COMPARE),
-            .action = "open_in_gt_compare",
-        });
-        const std::string image_path = hovered_node->image_path;
-        if (!image_path.empty()) {
-            items.push_back({
-                .label = LOC(string_keys::Scene::SHOW_IN_FILE_MANAGER),
-                .action = "show_in_file_manager",
-            });
-        }
-        items.push_back({
-            .label = hovered_node->training_enabled
-                         ? LOC(string_keys::Scene::DISABLE_FOR_TRAINING)
-                         : LOC(string_keys::Scene::ENABLE_FOR_TRAINING),
-            .action = hovered_node->training_enabled ? "disable_train" : "enable_train",
-            .separator_before = true,
-        });
-
-        const std::string camera_name = hovered_node->name;
         gui->globalContextMenu().request(
             std::move(items), screen_x, screen_y,
-            [this, camera_name, hovered_camera_uid, image_path](std::string_view action) {
+            [this, hovered_camera_uid, image_path, generation = scene_manager->selectionState().generation(),
+             camera = hovered_node->uuid](std::string_view action) {
+                auto* manager = tool_context_ ? tool_context_->getSceneManager() : nullptr;
+                if (!manager)
+                    return;
+                const auto camera_id = manager->getScene().getNodeIdByUuid(camera);
+                if (camera_id == core::NULL_NODE)
+                    return;
+                if (action == "enable_all_train" || action == "disable_all_train") {
+                    if (manager->selectionState().generation() == generation)
+                        gui::setSceneSelectionTraining(*manager, action == "enable_all_train");
+                    return;
+                }
                 if (action == "go_to_camera") {
                     cmd::GoToCamView{.cam_id = hovered_camera_uid}.emit();
                     if (auto* const viewer = lfs::python::get_visualizer()) {
@@ -4920,17 +4928,8 @@ namespace lfs::vis {
                     return;
                 }
 
-                if (!tool_context_) {
-                    return;
-                }
-                auto* const scene_manager = tool_context_->getSceneManager();
-                if (!scene_manager) {
-                    return;
-                }
-
-                const auto camera_id = scene_manager->getScene().getNodeIdByName(camera_name);
                 if (action == "enable_train" || action == "disable_train") {
-                    const auto result = scene_manager->setCameraTrainingEnabledWithHistory(
+                    const auto result = manager->setCameraTrainingEnabledWithHistory(
                         camera_id, action == "enable_train");
                     if (!result) {
                         if (auto* gui = services().guiOrNull())
