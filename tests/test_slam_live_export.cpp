@@ -43,6 +43,7 @@ extern "C" {
 #include <io/include/io/video/log_luts.hpp>
 #include <io/include/io/video/video_extensions.hpp>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -480,7 +481,9 @@ TEST(SlamDepthGate, FinalSpacingFollowsClipTimeInsteadOfSubmapMergeOrder) {
         camera.image_rgb = rgb;
     };
     add(0, 1, 0.0);
+    add(0, 10, std::numeric_limits<double>::quiet_NaN());
     add(0, 2, 430.0);
+    add(2, 11, -std::numeric_limits<double>::infinity());
     add(2, 7, 866.0);
     add(2, 8, 900.0);
     add(1, 5, 470.0);
@@ -488,6 +491,7 @@ TEST(SlamDepthGate, FinalSpacingFollowsClipTimeInsteadOfSubmapMergeOrder) {
     add(1, 4, 450.0);
     add(1, 6, 470.0);
     add(3, 9, 1405.0);
+    add(3, 12, std::numeric_limits<double>::infinity());
 
     DepthProcessor processor({});
     DepthStepRequest request;
@@ -504,7 +508,7 @@ TEST(SlamDepthGate, FinalSpacingFollowsClipTimeInsteadOfSubmapMergeOrder) {
         return ids;
     };
     EXPECT_EQ(admitted(), (std::vector<uint32_t>{1, 2, 3, 5, 7, 8, 9}));
-    request.inference_view_ids = std::unordered_set<uint32_t>{2, 4, 5, 7};
+    request.inference_view_ids = std::unordered_set<uint32_t>{2, 4, 5, 7, 10, 11, 12};
     EXPECT_EQ(admitted(), (std::vector<uint32_t>{2, 4, 7}));
     request.views_preselected = true;
     EXPECT_EQ(admitted(), (std::vector<uint32_t>{2, 7, 5, 4}));
