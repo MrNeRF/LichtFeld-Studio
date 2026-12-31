@@ -1662,11 +1662,12 @@ namespace lfs::slam {
         }
 
         struct LivePreviewFrameMeta {
-            uint64_t frame_id = 0;
             double timestamp = 0.0;
             int display_rotation = 0;
             uint64_t source_frame = 0;
             size_t feature_count = 0;
+            std::vector<engine::Observation> observations;
+            std::vector<uint32_t> landmark_ids;
         };
 
         void stripPreviewCameraSample(CameraSample& c) {
@@ -1933,15 +1934,14 @@ namespace lfs::slam {
                     snap.trajectory.push_back(std::move(c));
                 }
 
-                const auto& curr_frame = eng.currentFrame();
-                if (tm.pose_valid && !curr_frame.landmark_ids.empty()) {
+                if (tm.pose_valid && !fmeta.landmark_ids.empty()) {
                     constexpr size_t kMaxActiveTracked = 128;
-                    const size_t n_obs = curr_frame.landmark_ids.size();
+                    const size_t n_obs = fmeta.landmark_ids.size();
                     const size_t obs_stride = std::max<size_t>(1, n_obs / (kMaxActiveTracked * 2));
                     snap.active_tracked_landmarks.reserve(std::min(n_obs, kMaxActiveTracked));
                     for (size_t i = 0; i < n_obs && snap.active_tracked_landmarks.size() < kMaxActiveTracked;
                          i += obs_stride) {
-                        const uint32_t lm_id = curr_frame.landmark_ids[i];
+                        const uint32_t lm_id = fmeta.landmark_ids[i];
                         if (lm_id == 0)
                             continue;
                         const auto lm = map.getLandmark(lm_id);
@@ -1991,17 +1991,13 @@ namespace lfs::slam {
 
             if (options.render_live_preview && thumb_rgb.is_valid() && thumb_rgb.ndim() == 3 &&
                 thumb_rgb.shape()[2] == 3 && thumb_rgb.dtype() == core::DataType::UInt8) {
-                // Materialize the overlay only for published frames. A concurrent map
-                // warp can leave the engine's last accepted frame one frame behind.
-                const auto& frame = eng.currentFrame();
+                // Materialize the overlay only for published frames.
                 std::vector<DisplayPoint> display_points;
-                if (frame.frame_id == fmeta.frame_id) {
-                    display_points.reserve(frame.observations.size());
-                    for (size_t i = 0; i < frame.observations.size(); ++i) {
-                        const auto& pixel = frame.observations[i].pixel;
-                        const bool mapped = i < frame.landmark_ids.size() && frame.landmark_ids[i] != 0;
-                        display_points.push_back({{float(pixel.x()), float(pixel.y())}, mapped});
-                    }
+                display_points.reserve(fmeta.observations.size());
+                for (size_t i = 0; i < fmeta.observations.size(); ++i) {
+                    const auto& pixel = fmeta.observations[i].pixel;
+                    const bool mapped = i < fmeta.landmark_ids.size() && fmeta.landmark_ids[i] != 0;
+                    display_points.push_back({{float(pixel.x()), float(pixel.y())}, mapped});
                 }
                 auto live_matches = eng.liveMatches();
                 if (live_matches.curr_timestamp != fmeta.timestamp)
@@ -4448,6 +4444,13 @@ namespace lfs::slam {
                         fd.source_image_height = vf.source_image_height > 0 ? vf.source_image_height : video.sourceHeight();
                         fd.motion = clip_motion.frame(fd.timestamp, vf.orientation, vf.gps_position_enu,
                                                       vf.attitude_is_gimbal, vf.attitude_is_stabilized);
+                        if (live_preview_enabled) {
+                            // Reuse the previous frame's storage once a new frame is admitted.
+                            fd.observations.swap(last_preview_meta.observations);
+                            fd.landmark_ids.swap(last_preview_meta.landmark_ids);
+                            fd.observations.clear();
+                            fd.landmark_ids.clear();
+                        }
                         fd.observations.reserve(kps.size());
                         fd.descriptors.reserve(kps.size() * kRootSiftDim);
 
@@ -4689,7 +4692,10 @@ namespace lfs::slam {
                             // EOF can follow any frame, including a loss between preview ticks.
                             if (live_preview_enabled) {
                                 last_thumb_rgb = thumb_rgb;
-                                last_preview_meta = {fid, fts, fd.display_rotation, source_frame, kps.size()};
+                                // Keep this frame even if a concurrent map warp prevented the
+                                // engine from adopting it as current. No descriptor or image copy.
+                                last_preview_meta = {fts, fd.display_rotation, source_frame, kps.size(),
+                                                     std::move(fd.observations), std::move(fd.landmark_ids)};
                                 last_tm = tm;
                             }
                             if (due) {

@@ -6114,6 +6114,8 @@ TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
         EXPECT_NEAR(snap.timestamp, last / 30.0 - chunks[i].local_start_s, 1e-5);
         EXPECT_EQ(snap.state, i == 0 ? "Tracking" : "Lost");
         EXPECT_EQ(snap.live_camera_is_ghost, i != 0);
+        EXPECT_EQ(snap.lens_inliers[0], snap.inliers);
+        EXPECT_EQ(snap.lens_features[0] > 0, i == 0);
         if (i != 0) {
             EXPECT_EQ(snap.features, 0u);
             EXPECT_EQ(snap.inliers, 0u);

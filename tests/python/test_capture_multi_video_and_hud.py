@@ -6395,11 +6395,12 @@ def test_parallel_worker_timeline_includes_unfollowed_frames(capture_modules, mo
         }
 
     last_native = preview(4, 0, [0.2, 0.6, 1.0, 1.4])
+    last_native.update(followed_submap_state="Lost", lens_inliers=(0, 0), lens_features=(0, 0))
     polled = {k: v for k, v in last_native.items() if k not in ("followed_submap_kf_marks", "followed_submap_fit_trace")}
     snaps = iter([
         preview(1, 0, [0.2]),
         preview(2, 1, [0.3, 0.7, 1.1]),  # First visit after tracking started.
-        preview(3, 0, [0.2, 0.6, 1.0, 1.4]),  # Backfill while looking at worker 1.
+        dict(preview(3, 0, [0.2, 0.6, 1.0, 1.4]), lens_inliers=(32, 0), lens_features=(80, 0)),
         last_native,
         dict(polled, revision=5),
         preview(6, 2, []),  # No valid pose yet. Ignore the global metrics.
@@ -6407,12 +6408,19 @@ def test_parallel_worker_timeline_includes_unfollowed_frames(capture_modules, mo
          "keyframes": 3, "lidar_rmse_m": 0.02, "processing_ms": 8.0},
     ])
     ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(snaps))
-    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4], [0.2, 0.6, 1.0, 1.4]):
+    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4]):
         ctrl._poll_slam()
         assert list(ctrl.kf_marks) == [(t, i + 1) for i, t in enumerate(times)]
         assert list(ctrl.fit_trace) == [(t, t + 0.1, 0.0) for t in times]
         assert ctrl.fit_unit == "px"
 
+    # A blank final frame must clear the match meter without losing recorded samples.
+    panel = capture_modules.timeline.CaptureTimelinePanel
+    assert panel._lens_counts(ctrl, 0) == (32, 80)
+    ctrl._poll_slam()
+    assert panel._lens_counts(ctrl, 0) == (0, 0)
+    assert ctrl.kf_marks == last_native["followed_submap_kf_marks"]
+    assert ctrl.fit_trace == last_native["followed_submap_fit_trace"]
     ctrl._poll_slam()
     assert ctrl.kf_marks[-1] == (1.9, 99)
     assert ctrl.fit_trace[-1] == (1.9, 9.0, 0.0)

@@ -750,7 +750,8 @@ class SlamHandoffMixin:
             for l_idx in range(2):
                 inl = int(lens_in[l_idx]) if l_idx < len(lens_in) else 0
                 fea = int(lens_fe[l_idx]) if l_idx < len(lens_fe) else 0
-                if inl > 0 or fea > 0:
+                # A followed worker can end on a blank frame. Its zero counts are authoritative.
+                if inl > 0 or fea > 0 or (worker_key is not None and l_idx < len(lens_in) and l_idx < len(lens_fe)):
                     self.match_counts[l_idx] = (inl, fea)
             ts = (
                 float(state.get("followed_submap_timestamp", 0.0) or 0.0)
