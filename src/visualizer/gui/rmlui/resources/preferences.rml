@@ -372,6 +372,10 @@
           <span class="preferences-label">@tr:main_panel.desaturate_cropping</span>
           <input type="checkbox" class="" data-checked="default_desaturate_cropping" />
         </div>
+        <div class="preferences-row" data-tooltip="tooltip.focal_length">
+          <span class="preferences-label" data-reset-prop="focal_length_mm">@tr:sequencer.focal_length_mm</span>
+          <input type="text" class="preferences-select" data-value="default_focal_length_mm" />
+        </div>
         <div class="preferences-row" data-tooltip="tooltip.axes_size">
           <span class="preferences-label" data-reset-prop="axes_size">@tr:main_panel.axes_size</span>
           <input type="text" class="preferences-select" data-value="default_axes_size" />

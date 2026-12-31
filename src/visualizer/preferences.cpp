@@ -593,8 +593,10 @@ namespace lfs::vis {
         }
     } // namespace
 
-    std::string renderingDefaultsFromSettings(const RenderSettings& settings) {
+    std::string renderingDefaultsFromSettings(const RenderSettings& settings, const RenderingDefaultsScope scope) {
         json values = json::object();
+        if (scope == RenderingDefaultsScope::NewProject)
+            values["focal_length_mm"] = settings.focal_length_mm;
         values["show_coord_axes"] = settings.show_coord_axes;
         values["show_pivot"] = settings.show_pivot;
         values["show_grid"] = settings.show_grid;
@@ -619,7 +621,7 @@ namespace lfs::vis {
         return values.dump();
     }
 
-    lfs::Status applyRenderingDefaults(RenderSettings& settings, const std::string_view serialized) {
+    lfs::Status applyRenderingDefaults(RenderSettings& settings, const std::string_view serialized, const RenderingDefaultsScope scope) {
         const auto values = json::parse(serialized, nullptr, false);
         if (!values.is_object())
             return invalidRenderingPreference("Rendering defaults must be an object.");
@@ -627,6 +629,14 @@ namespace lfs::vis {
         const auto invalid = [](const char* field) {
             return invalidRenderingPreference("Invalid rendering default.", field);
         };
+        if (const auto it = values.find("focal_length_mm"); it != values.end() && scope == RenderingDefaultsScope::NewProject) {
+            if (!it->is_number())
+                return invalid("focal_length_mm");
+            const double value = it->get<double>();
+            if (!std::isfinite(value))
+                return invalid("focal_length_mm");
+            candidate.focal_length_mm = static_cast<float>(std::clamp<double>(value, rendering::MIN_FOCAL_LENGTH_MM, rendering::MAX_FOCAL_LENGTH_MM));
+        }
         if (const auto it = values.find("show_coord_axes"); it != values.end()) {
             if (!it->is_boolean())
                 return invalid("show_coord_axes");
@@ -880,10 +890,10 @@ namespace lfs::vis {
 
     lfs::Status UserPreferences::setRenderingDefaults(const std::string_view serialized) {
         RenderSettings validated;
-        if (auto result = applyRenderingDefaults(validated, serialized); !result)
+        if (auto result = applyRenderingDefaults(validated, serialized, RenderingDefaultsScope::NewProject); !result)
             return result;
         const auto update = json::parse(serialized);
-        const auto known = json::parse(renderingDefaultsFromSettings(validated));
+        const auto known = json::parse(renderingDefaultsFromSettings(validated, RenderingDefaultsScope::NewProject));
         std::lock_guard lock(impl_->mutex);
         impl_->loadLocked();
         auto& saved = impl_->values["rendering_defaults"];
@@ -904,10 +914,10 @@ namespace lfs::vis {
         if (stored != impl_->values.end() && stored->is_object()) {
             for (auto it = stored->begin(); it != stored->end(); ++it) {
                 // Validate independently so one damaged value does not erase valid defaults.
-                (void)applyRenderingDefaults(defaults, json{{it.key(), it.value()}}.dump());
+                (void)applyRenderingDefaults(defaults, json{{it.key(), it.value()}}.dump(), RenderingDefaultsScope::NewProject);
             }
         }
-        return renderingDefaultsFromSettings(defaults);
+        return renderingDefaultsFromSettings(defaults, RenderingDefaultsScope::NewProject);
     }
 
     lfs::Status UserPreferences::setViewportVignette(const std::string_view serialized) {

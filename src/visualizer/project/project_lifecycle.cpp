@@ -10231,7 +10231,7 @@ namespace lfs::vis::project {
                     renderSettingsToProjectJson(RenderSettings{}), live)) {
                 settings = std::move(*reset);
             }
-            (void)applyRenderingDefaults(settings, UserPreferences::instance().renderingDefaults());
+            (void)applyRenderingDefaults(settings, UserPreferences::instance().renderingDefaults(), RenderingDefaultsScope::NewProject);
             rendering->updateSettings(settings);
         }
         if (auto* input = viewer_.getInputController())

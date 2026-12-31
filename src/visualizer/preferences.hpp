@@ -16,9 +16,13 @@ namespace lfs::vis {
 
     struct RenderSettings;
 
-    // Snapshot defaults seed new projects; restored VIEW state remains authoritative.
-    [[nodiscard]] LFS_VIS_API std::string renderingDefaultsFromSettings(const RenderSettings& settings);
-    [[nodiscard]] LFS_VIS_API lfs::Status applyRenderingDefaults(RenderSettings& settings, std::string_view serialized);
+    // Saving or applying style in a live project must not capture or replace its camera.
+    enum class RenderingDefaultsScope { Style,
+                                        NewProject };
+    [[nodiscard]] LFS_VIS_API std::string renderingDefaultsFromSettings(
+        const RenderSettings& settings, RenderingDefaultsScope scope = RenderingDefaultsScope::Style);
+    [[nodiscard]] LFS_VIS_API lfs::Status applyRenderingDefaults(
+        RenderSettings& settings, std::string_view serialized, RenderingDefaultsScope scope = RenderingDefaultsScope::Style);
 
     struct McpPreferenceState {
         bool enabled = true;

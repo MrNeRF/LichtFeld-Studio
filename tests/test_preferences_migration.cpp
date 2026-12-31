@@ -691,6 +691,25 @@ TEST(PreferencesMigration, RenderingDefaultsPreserveFutureFieldsAndDoNotChangePr
     EXPECT_FLOAT_EQ(project.focal_length_mm, 85.0f);
 }
 
+TEST(PreferencesMigration, DefaultLensIsClampedAndIndependentOfLiveStyle) {
+    const ScopedLfsHome scoped_home(makeHome("lfs_default_lens"));
+    auto& preferences = lfs::vis::UserPreferences::instance();
+    const auto focal = [&] { return json::parse(preferences.renderingDefaults()).at("focal_length_mm").get<float>(); };
+    EXPECT_FLOAT_EQ(focal(), 35.0f);
+    ASSERT_TRUE(preferences.setRenderingDefaults(R"({"focal_length_mm":1})"));
+    EXPECT_FLOAT_EQ(focal(), 10.0f);
+    ASSERT_TRUE(preferences.setRenderingDefaults(R"({"focal_length_mm":1000})"));
+    EXPECT_FLOAT_EQ(focal(), 200.0f);
+    EXPECT_FALSE(preferences.setRenderingDefaults(R"({"focal_length_mm":"bad","show_grid":false})"));
+    EXPECT_TRUE(json::parse(preferences.renderingDefaults()).at("show_grid").get<bool>());
+    lfs::vis::RenderSettings live;
+    live.focal_length_mm = 85.0f;
+    ASSERT_TRUE(preferences.setRenderingDefaults(lfs::vis::renderingDefaultsFromSettings(live)));
+    EXPECT_FLOAT_EQ(focal(), 200.0f);
+    ASSERT_TRUE(lfs::vis::applyRenderingDefaults(live, preferences.renderingDefaults()));
+    EXPECT_FLOAT_EQ(live.focal_length_mm, 85.0f);
+}
+
 TEST(PreferencesMigration, RenderingDefaultsRejectInvalidPatchesAtomically) {
     lfs::vis::RenderSettings settings;
     const auto before = lfs::vis::renderingDefaultsFromSettings(settings);
@@ -721,14 +740,17 @@ TEST(PreferencesMigration, DamagedRenderingDefaultDoesNotDiscardValidFields) {
 TEST(PreferencesMigration, SavedProjectViewOverridesNewUserDefaults) {
     lfs::vis::RenderSettings original;
     original.grid_opacity = 0.9f;
+    original.focal_length_mm = 73.0f;
     original.selection_color_preview = {0.2f, 0.3f, 0.4f};
     original.lod_page_pool_splats = 123456;
     const auto saved_view = lfs::vis::project::renderSettingsToProjectJson(original);
     lfs::vis::RenderSettings restored;
-    ASSERT_TRUE(lfs::vis::applyRenderingDefaults(restored, R"({"grid_opacity":0.1,"lod_page_pool_splats":999})"));
+    ASSERT_TRUE(lfs::vis::applyRenderingDefaults(restored, R"({"grid_opacity":0.1,"lod_page_pool_splats":999,"focal_length_mm":18})", lfs::vis::RenderingDefaultsScope::NewProject));
+    EXPECT_FLOAT_EQ(restored.focal_length_mm, 18.0f);
     // The existing VIEW restoration remains authoritative over startup defaults.
     const auto decoded = lfs::vis::project::renderSettingsFromProjectJson(saved_view, restored);
     ASSERT_TRUE(decoded);
+    EXPECT_FLOAT_EQ(decoded->focal_length_mm, 73.0f);
     EXPECT_EQ(lfs::vis::renderingDefaultsFromSettings(*decoded),
               lfs::vis::renderingDefaultsFromSettings(original));
 }
