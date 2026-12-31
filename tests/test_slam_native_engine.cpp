@@ -9065,6 +9065,368 @@ TEST(SubmapMerge, CrossSubmapEnrichmentRejectsGrossFalseSnapAndPreservesHealthyL
     }
 }
 
+TEST(SubmapMerge, PixelRefinedPooledSeamResistsNoisyFarFieldBackgroundBias) {
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(20261231);
+    std::uniform_real_distribution<double> fg_x(-1.8, 2.8);
+    std::uniform_real_distribution<double> fg_y(-1.0, 1.2);
+    std::uniform_real_distribution<double> fg_z(3.2, 5.5);
+    std::uniform_real_distribution<double> bg_x(-22.0, 24.0);
+    std::uniform_real_distribution<double> bg_y(-8.0, 10.0);
+    std::uniform_real_distribution<double> bg_z(45.0, 65.0);
+
+    std::vector<Eigen::Vector3d> pts_true;
+    pts_true.reserve(80);
+    for (size_t i = 0; i < 30; ++i)
+        pts_true.emplace_back(fg_x(rng), fg_y(rng), fg_z(rng));
+    for (size_t i = 0; i < 50; ++i)
+        pts_true.emplace_back(bg_x(rng), bg_y(rng), bg_z(rng));
+    const auto descs = makeDistinctDescriptors(pts_true.size(), 918273);
+
+    auto make_pose = [](double x, double y, double z, double yaw) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3{R_cw, -(R_cw * Eigen::Vector3d(x, y, z))};
+    };
+
+    // Vertical dual-camera rig (~0.70 m Y separation) translating along X.
+    std::vector<SE3> poses_0 = {
+        make_pose(0.0, 0.0, 0.0, 0.02),
+        make_pose(0.45, 0.0, 0.05, 0.01),
+        make_pose(0.90, 0.0, 0.02, -0.01),
+        make_pose(1.35, 0.0, 0.0, -0.02),
+    };
+    std::vector<SE3> poses_1 = {
+        make_pose(0.05, 0.70, 0.02, 0.02),
+        make_pose(0.50, 0.70, 0.06, 0.01),
+        make_pose(0.95, 0.70, 0.03, -0.01),
+        make_pose(1.40, 0.70, 0.01, -0.02),
+    };
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.15;
+    S_sub1_from_world.R = expSO3(Eigen::Vector3d(0.03, -0.08, 0.02));
+    S_sub1_from_world.t = Eigen::Vector3d(0.8, -0.4, 0.6);
+
+    auto sub0 = buildSyntheticSubmap(0, cam, poses_0, pts_true, descs, Sim3{}, 0.1, 6101);
+    auto sub1 = buildSyntheticSubmap(1, cam, poses_1, pts_true, descs, S_sub1_from_world, 0.1, 6102);
+
+    // Inject realistic far-field triangulation depth noise into sub1's background landmarks (indices >= 30):
+    // shifting distant points along their viewing rays changes pixel reprojection by < 1 px,
+    // but introduces ~2-3 m of 3D Euclidean error that biases unweighted 3D Umeyama by ~15-25 cm.
+    {
+        std::lock_guard lock(sub1.map->mutex);
+        const Eigen::Vector3d sub1_mid = S_sub1_from_world * Eigen::Vector3d(0.7, 0.7, 0.0);
+        for (auto& [lid, lm] : sub1.map->landmarks) {
+            if (!lm || lm->erased || lid <= 30)
+                continue;
+            const Eigen::Vector3d ray = lm->position - sub1_mid;
+            // Coherent +5% depth overestimation on far trees + lateral ray-orthogonal noise < 0.12 m.
+            lm->position = sub1_mid + 1.05 * ray + Eigen::Vector3d(0.10, 0.0, 0.04);
+        }
+    }
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(std::move(sub0));
+    submaps.push_back(std::move(sub1));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = false; // Verify initial seam alignment itself without relying on BA.
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+
+    std::lock_guard lock(merged_map.mutex);
+    size_t checked = 0;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        if (!kf || kf->clip_id != 1)
+            continue;
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        ASSERT_LT(local_k, poses_1.size());
+        const double pos_err = (kf->pose_cw.center() - poses_1[local_k].center()).norm();
+        EXPECT_LT(pos_err, 0.04) << "Far-field depth bias dragged merged submap 1 pose " << local_k;
+        ++checked;
+    }
+    EXPECT_EQ(checked, poses_1.size());
+}
+
+TEST(SubmapMerge, CrossSubmapEnrichmentPnpRescuesUnmappedForegroundDrift) {
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(20261232);
+    std::uniform_real_distribution<double> ux(-2.2, 3.2);
+    std::uniform_real_distribution<double> uy(-1.4, 1.4);
+    std::uniform_real_distribution<double> uz(3.8, 7.2);
+    std::vector<Eigen::Vector3d> bank0, bank1;
+    bank0.reserve(60);
+    bank1.reserve(60);
+    for (size_t i = 0; i < 60; ++i)
+        bank0.emplace_back(ux(rng), uy(rng), uz(rng));
+    for (size_t i = 0; i < 60; ++i)
+        bank1.emplace_back(ux(rng) + 1.8, uy(rng), uz(rng) + 0.5);
+
+    std::vector<Eigen::Vector3d> all_pts = bank0;
+    all_pts.insert(all_pts.end(), bank1.begin(), bank1.end());
+    const auto all_descs = makeDistinctDescriptors(all_pts.size(), 554433);
+    const std::vector<QuantizedDesc> descs1(all_descs.begin() + 60, all_descs.end());
+
+    auto make_pose = [](double x, double y, double z, double yaw) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3{R_cw, -(R_cw * Eigen::Vector3d(x, y, z))};
+    };
+
+    std::vector<SE3> poses_0 = {
+        make_pose(0.0, 0.0, 0.0, 0.02),
+        make_pose(0.4, 0.04, 0.0, 0.01),
+        make_pose(0.8, 0.0, 0.0, -0.01),
+        make_pose(1.2, -0.04, 0.0, -0.02),
+    };
+    std::vector<SE3> poses_1 = {
+        make_pose(0.8, 0.02, 0.05, -0.01),
+        make_pose(1.2, -0.03, 0.05, -0.02),
+        make_pose(1.7, 0.0, 0.05, -0.04),
+        make_pose(2.2, 0.04, 0.05, -0.05),
+    };
+    std::vector<SE3> poses_2_true = {
+        make_pose(1.7, 0.0, 0.05, -0.04),
+        make_pose(2.2, 0.04, 0.05, -0.05),
+        make_pose(0.8, 0.02, 0.02, -0.01),
+        make_pose(0.4, 0.04, 0.02, 0.01),
+        make_pose(0.0, 0.02, 0.02, 0.02),
+    };
+
+    auto sub0 = buildSyntheticSubmap(0, cam, poses_0, all_pts, all_descs, Sim3{}, 0.1, 7001);
+    auto sub1 = buildSyntheticSubmap(1, cam, poses_1, bank1, descs1, Sim3{}, 0.1, 7002);
+    auto sub2 = buildSyntheticSubmap(2, cam, poses_2_true, all_pts, all_descs, Sim3{}, 0.1, 7003);
+
+    // Inject 20 cm rigid drift on Submap 2 revisit KFs (local_k >= 2) AND unlink their bank0
+    // 3D landmark_ids so revisit KFs observe bank0 ONLY as 2D keypoints (0 mutual 3D-3D matches,
+    // and ~25-40 px foreground error at the drifted pose, failing direct_inliers).
+    const Eigen::Vector3d t_drift(0.18, 0.02, -0.09);
+    Sim3 S_drift;
+    S_drift.s = 1.0;
+    S_drift.R = Eigen::Matrix3d::Identity();
+    S_drift.t = t_drift;
+    {
+        std::lock_guard lock(sub2.map->mutex);
+        for (const uint32_t kid : sub2.map->keyframe_order) {
+            auto kf = sub2.map->getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+            if (local_k < 2) {
+                for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                    if (kf->landmark_ids[oi] >= 1 && kf->landmark_ids[oi] <= 60)
+                        sub2.map->removeObservation(kf->id, uint32_t(oi));
+                }
+            } else {
+                kf->place_sig.fill(0.0f);
+                kf->pose_cw = SE3{kf->pose_cw.R, -(kf->pose_cw.R * (S_drift * kf->pose_cw.center()))};
+                for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                    // Unlink bank0 on sub2 (keeping the 2D observations + descriptors!) and remove bank1.
+                    if (kf->landmark_ids[oi] != 0)
+                        sub2.map->removeObservation(kf->id, uint32_t(oi));
+                }
+            }
+        }
+    }
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(std::move(sub0));
+    submaps.push_back(std::move(sub1));
+    submaps.push_back(std::move(sub2));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 15.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 3u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+    EXPECT_TRUE(report.ba_applied);
+
+    std::unordered_set<uint32_t> sub0_kfs;
+    std::vector<std::shared_ptr<Keyframe>> sub2_revisit_kfs;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        const uint32_t orig_sub = uint32_t(kf->frame_id >> 32);
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        if (orig_sub == 0)
+            sub0_kfs.insert(kf->id);
+        else if (orig_sub == 2 && local_k >= 2)
+            sub2_revisit_kfs.push_back(kf);
+    }
+    ASSERT_EQ(sub2_revisit_kfs.size(), 3u);
+
+    size_t max_cross_cov = 0;
+    for (const auto& kf : sub2_revisit_kfs) {
+        for (const uint32_t s0_id : sub0_kfs) {
+            if (const auto cit = kf->covisibility.find(s0_id); cit != kf->covisibility.end())
+                max_cross_cov = std::max<size_t>(max_cross_cov, cit->second);
+        }
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        const double pos_err = (kf->pose_cw.center() - poses_2_true[local_k].center()).norm();
+        EXPECT_LT(pos_err, 0.04) << "2D-3D PnP enrichment should snap drifted revisit KF " << local_k;
+    }
+    EXPECT_GE(max_cross_cov, 20u);
+}
+
+TEST(SubmapMerge, CrossSubmapEnrichmentPrioritizesSameHeadingOverWideAngleZeroCov) {
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(20261233);
+    std::uniform_real_distribution<double> ux(-1.8, 2.6);
+    std::uniform_real_distribution<double> uy(-1.1, 1.1);
+    std::uniform_real_distribution<double> uz(3.8, 6.8);
+
+    std::vector<Eigen::Vector3d> bank_attach, bank_fg, bank_side;
+    bank_attach.reserve(55);
+    bank_fg.reserve(45);
+    bank_side.reserve(45);
+    for (size_t i = 0; i < 55; ++i)
+        bank_attach.emplace_back(ux(rng), uy(rng), uz(rng));
+    for (size_t i = 0; i < 45; ++i)
+        bank_fg.emplace_back(ux(rng) + 0.4, uy(rng), uz(rng) - 0.5);
+
+    const double side_yaw = 62.0 * std::numbers::pi / 180.0; // cos(62 deg) ~ 0.47: passes 0.30, below 0.70
+    const Eigen::Matrix3d R_side_wc = Eigen::AngleAxisd(side_yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    for (size_t i = 0; i < 45; ++i) {
+        const Eigen::Vector3d local_pt(ux(rng), uy(rng), uz(rng));
+        bank_side.push_back(Eigen::Vector3d(0.8, 0.0, 0.0) + R_side_wc * local_pt);
+    }
+
+    std::vector<Eigen::Vector3d> all_pts = bank_attach;
+    all_pts.insert(all_pts.end(), bank_fg.begin(), bank_fg.end());
+    all_pts.insert(all_pts.end(), bank_side.begin(), bank_side.end());
+    const auto all_descs = makeDistinctDescriptors(all_pts.size(), 776655);
+
+    auto make_pose = [](double x, double y, double z, double yaw) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3{R_cw, -(R_cw * Eigen::Vector3d(x, y, z))};
+    };
+
+    // Submap 0: 3 forward-facing KFs; KF 2 (x=0.8) sees bank_fg + a few bank_attach points.
+    std::vector<SE3> poses_0 = {
+        make_pose(0.0, 0.0, 0.0, 0.0),
+        make_pose(0.4, 0.0, 0.0, 0.0),
+        make_pose(0.8, 0.0, 0.0, 0.0),
+    };
+    // Submap 1:
+    // - local_k 0..1: attach on bank_attach
+    // - local_k 2: same-heading vertical-baseline partner of sub0 KF 2 (y=0.40 m, yaw=0), sees bank_fg + 2 attach pts
+    // - local_k 3..16: 14 closer (dist=0.05..0.18 m) wide-angle (+62 deg) KFs seeing disjoint bank_side (cov=0).
+    //   Under the old cov-then-dist sort, these 14 cov=0 distractors consume all kMaxPerKf=12 slots of sub0 KF 2.
+    std::vector<SE3> poses_1 = {
+        make_pose(0.0, 0.02, 0.0, 0.0),
+        make_pose(0.4, 0.02, 0.0, 0.0),
+        make_pose(0.8, 0.40, 0.0, 0.0),
+    };
+    for (int d = 0; d < 14; ++d) {
+        poses_1.push_back(make_pose(0.8 + 0.01 * (d - 7), 0.05 + 0.008 * d, 0.0, side_yaw));
+    }
+
+    auto sub0 = buildSyntheticSubmap(0, cam, poses_0, all_pts, all_descs, Sim3{}, 0.1, 8101);
+    auto sub1 = buildSyntheticSubmap(1, cam, poses_1, all_pts, all_descs, Sim3{}, 0.1, 8102);
+
+    // Strip bank_side from sub0, strip bank_fg from sub0 KFs 0..1 so initial seam attach only fuses bank_attach.
+    {
+        std::lock_guard lock(sub0.map->mutex);
+        for (const uint32_t kid : sub0.map->keyframe_order) {
+            auto kf = sub0.map->getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+            size_t kept_attach_on_kf2 = 0;
+            for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                const uint32_t lid = kf->landmark_ids[oi];
+                if (lid > 100) {
+                    sub0.map->removeObservation(kf->id, uint32_t(oi));
+                } else if (local_k < 2 && lid > 55) {
+                    sub0.map->removeObservation(kf->id, uint32_t(oi));
+                } else if (local_k == 2 && lid >= 1 && lid <= 55) {
+                    // Keep only 2 bank_attach points on sub0 KF 2 so cov(sub0_kf2, sub1_kf2) starts > 0
+                    // (strictly > 0, while the 14 wide-angle distractors have cov == 0).
+                    if (kept_attach_on_kf2 >= 2)
+                        sub0.map->removeObservation(kf->id, uint32_t(oi));
+                    else
+                        ++kept_attach_on_kf2;
+                }
+            }
+        }
+    }
+    // Strip irrelevant banks on sub1 and clear place_sig on local_k >= 2 so initial PlaceDB attach
+    // does not pre-fuse bank_fg on sub1 KF 2.
+    {
+        std::lock_guard lock(sub1.map->mutex);
+        for (const uint32_t kid : sub1.map->keyframe_order) {
+            auto kf = sub1.map->getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+            if (local_k >= 2)
+                kf->place_sig.fill(0.0f);
+            for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                const uint32_t lid = kf->landmark_ids[oi];
+                if (local_k < 2 && lid > 55) {
+                    sub1.map->removeObservation(kf->id, uint32_t(oi));
+                } else if (local_k == 2 && lid > 100) {
+                    sub1.map->removeObservation(kf->id, uint32_t(oi));
+                } else if (local_k >= 3 && lid <= 100) {
+                    sub1.map->removeObservation(kf->id, uint32_t(oi));
+                }
+            }
+        }
+    }
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(std::move(sub0));
+    submaps.push_back(std::move(sub1));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 10.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+
+    std::shared_ptr<Keyframe> sub0_kf2, sub1_kf2;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        const uint32_t orig_sub = uint32_t(kf->frame_id >> 32);
+        const size_t local_k = size_t(kf->frame_id & 0xFFFFFFFFULL);
+        if (orig_sub == 0 && local_k == 2)
+            sub0_kf2 = kf;
+        else if (orig_sub == 1 && local_k == 2)
+            sub1_kf2 = kf;
+    }
+    ASSERT_NE(sub0_kf2, nullptr);
+    ASSERT_NE(sub1_kf2, nullptr);
+    const auto cit = sub0_kf2->covisibility.find(sub1_kf2->id);
+    ASSERT_NE(cit, sub0_kf2->covisibility.end());
+    EXPECT_GE(cit->second, 20u)
+        << "Same-heading partner (yaw=0) was starved by closer wide-angle (62 deg, cov=0) distractors";
+}
+
 TEST(NativeSlamOptimizer, CollapsedDepthLandmarkDoesNotStallGlobalBA) {
     Calibration cal;
     cal.model = Calibration::Model::Pinhole;
