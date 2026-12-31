@@ -15,7 +15,7 @@ namespace lfs::vis {
 namespace lfs::vis::gui {
 
     // Shortcut actions also run when the scene panel is hidden or has not refreshed yet.
-    [[nodiscard]] bool isTrainingTarget(const core::SceneNode& node);
+    [[nodiscard]] bool isTrainingTarget(const core::Scene& scene, const core::SceneNode& node);
     bool selectAllSceneNodes(SceneManager& manager);
     bool setSceneSelectionVisibility(SceneManager& manager, std::optional<bool> visible = std::nullopt);
     bool setSceneSelectionTraining(SceneManager& manager, std::optional<bool> enabled = std::nullopt);

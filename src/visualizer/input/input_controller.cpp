@@ -4832,15 +4832,15 @@ namespace lfs::vis {
         const auto* group = scene.getNodeById(hovered_node->parent_id);
         const bool group_selected = group && group->type == core::NodeType::CAMERA_GROUP &&
                                     !group->isExternalPreview() && std::ranges::contains(selection, group->id);
-        const bool selected_camera = gui::isTrainingTarget(*hovered_node) &&
+        const bool selected_camera = gui::isTrainingTarget(scene, *hovered_node) &&
                                      std::ranges::contains(selection, hovered_node->id);
         const bool selection_actions = !hovered_node->isExternalPreview() &&
                                        (group_selected || (selection.size() > 1 && selected_camera));
-        const bool single_actions = !selection_actions || (!group_selected &&
-                                                           std::ranges::none_of(selection, [&](const auto id) {
-                                                               const auto* node = scene.getNodeById(id);
-                                                               return node && node != hovered_node && gui::isTrainingTarget(*node);
-                                                           }));
+        // Preserve the camera-specific menu except for a pure multi-camera selection.
+        const bool single_actions = !selection_actions || !std::ranges::all_of(selection, [&](const auto id) {
+            const auto* node = scene.getNodeById(id);
+            return node && node->type == core::NodeType::CAMERA;
+        });
         const std::string image_path = hovered_node->image_path;
         std::vector<gui::ContextMenuItem> items;
         if (single_actions) {
@@ -4862,7 +4862,10 @@ namespace lfs::vis {
                     .action = "show_in_file_manager",
                 });
             }
-            if (!selection_actions) {
+            if (!selection_actions || std::ranges::any_of(selection, [&](const auto id) {
+                    const auto* node = scene.getNodeById(id);
+                    return node && node != hovered_node && gui::isTrainingTarget(scene, *node);
+                })) {
                 items.push_back({
                     .label = hovered_node->training_enabled
                                  ? LOC(string_keys::Scene::DISABLE_FOR_TRAINING)

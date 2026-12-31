@@ -1480,6 +1480,7 @@ namespace lfs::vis {
         std::unique_ptr<VisualizerImpl> viewer_;
         WindowManager* window_ = nullptr;
         gui::GuiManager* gui_ = nullptr;
+        std::optional<ToolContext> tools_;
         std::unique_ptr<InputController> controller_;
         Rml::Context* context_ = nullptr;
         Rml::ElementDocument* document_ = nullptr;
@@ -4183,12 +4184,22 @@ namespace lfs::vis {
         const auto first = addCamera(scene, "First", group, {}, 61);
         const auto second = addCamera(scene, "Second", group, {}, 62);
         const auto other = scene.addGroup("Other");
-        ToolContext tools(nullptr, &sm, &viewport_, nativeWindow());
-        controller_->setToolContext(&tools);
-        sm.selectNodesById({first, other});
+        controller_->setToolContext(&tools_.emplace(nullptr, &sm, &viewport_, nativeWindow()));
+        for (const auto& selection : std::vector<std::vector<core::NodeId>>{{group}, {first, group}, {first, second}}) {
+            sm.selectNodesById(selection);
+            auto* doc = openViewportCameraMenu(61);
+            ASSERT_NE(doc, nullptr);
+            const bool mixed = selection.back() == group;
+            EXPECT_EQ(doc->QuerySelector("[data-ctx-action='go_to_camera']") != nullptr, mixed);
+            EXPECT_EQ(doc->QuerySelector("[data-ctx-action='disable_train']") != nullptr, mixed);
+            EXPECT_NE(doc->QuerySelector("[data-ctx-action='disable_all_train']"), nullptr);
+        }
+        const auto empty = scene.addCameraGroup("Empty", core::NULL_NODE, 0);
+        sm.selectNodesById({first, other, empty});
         auto* menu_doc = openViewportCameraMenu(61);
         ASSERT_NE(menu_doc, nullptr);
         EXPECT_NE(menu_doc->QuerySelector("[data-ctx-action='go_to_camera']"), nullptr);
+        EXPECT_EQ(menu_doc->QuerySelector("[data-ctx-action='disable_train']"), nullptr);
         auto* disable = menu_doc->QuerySelector("[data-ctx-action='disable_all_train']");
         ASSERT_NE(disable, nullptr);
         sm.selectNodesById({first, second, other});
@@ -4197,7 +4208,8 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
         menu_doc = openViewportCameraMenu(61);
         ASSERT_NE(menu_doc, nullptr);
-        EXPECT_EQ(menu_doc->QuerySelector("[data-ctx-action='go_to_camera']"), nullptr);
+        EXPECT_NE(menu_doc->QuerySelector("[data-ctx-action='go_to_camera']"), nullptr);
+        EXPECT_NE(menu_doc->QuerySelector("[data-ctx-action='disable_train']"), nullptr);
         disable = menu_doc->QuerySelector("[data-ctx-action='disable_all_train']");
         ASSERT_NE(disable, nullptr);
         disable->DispatchEvent("click", {});

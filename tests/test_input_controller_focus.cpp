@@ -974,6 +974,7 @@ namespace lfs::vis {
         press(input::KEY_H);
         EXPECT_TRUE(scene.getNodeById(first)->visible);
         EXPECT_TRUE(scene.getNodeById(second)->visible);
+        services().clear();
     }
 
     TEST_F(InputControllerFocusTest, ProgrammaticViewportFocusAllowsViewportHotkeys) {
