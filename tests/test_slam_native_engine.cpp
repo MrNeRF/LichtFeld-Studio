@@ -16681,6 +16681,86 @@ TEST(SlamMapRefinement, MonocularSpikeDecisionSurvivesChangeOfMapUnits) {
     }
 }
 
+TEST(SlamMapRefinement, MonocularFallbackSpikeRequiresVisualSupportWithinOneSegment) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 1920;
+    cal.height = 1080;
+    cal.fx = cal.fy = 1512.0;
+    cal.cx = 960.0;
+    cal.cy = 540.0;
+    enum class Motion {
+        Spike,
+        FailedFit,
+        RealTurn,
+        SegmentBreak,
+        ShortTrack,
+        LongGap,
+        AdjacentFallbacks,
+        Rig,
+        LostProjection,
+        WeakSupport,
+        SameSupport,
+    };
+    for (double scale : {0.25, 1.0, 4.0, 8.0}) {
+        for (auto motion : {Motion::Spike, Motion::FailedFit, Motion::RealTurn, Motion::SegmentBreak,
+                            Motion::ShortTrack, Motion::LongGap, Motion::AdjacentFallbacks, Motion::Rig,
+                            Motion::LostProjection, Motion::WeakSupport, Motion::SameSupport}) {
+            // The additional controls exercise only the previously unhandled small map units.
+            if (scale > 1.0 && motion != Motion::Spike && motion != Motion::FailedFit &&
+                motion != Motion::RealTurn && motion != Motion::SegmentBreak)
+                continue;
+            SCOPED_TRACE(::testing::Message() << scale << " motion " << int(motion));
+            const auto camera = motion == Motion::Rig ? makePoleRigCamera() : CameraModel::fromMono(cal);
+            SlamMap map;
+            uint32_t ref = 0;
+            const int last = motion == Motion::ShortTrack ? 10 : 16;
+            for (int i = 0; i <= last; ++i) {
+                const double t = i / (motion == Motion::LongGap ? 3.0 : 30.0);
+                const Eigen::Vector3d center = scale * Eigen::Vector3d(0.001 * i, 0, 0);
+                SE3 pose(Eigen::Matrix3d::Identity(), -center);
+                std::vector<TrackedPoseAnchor> anchors;
+                if (i != 8 && !(i == 9 && motion == Motion::AdjacentFallbacks)) {
+                    auto kf = std::make_shared<Keyframe>();
+                    kf->frame_id = i;
+                    kf->timestamp = t;
+                    kf->pose_cw = pose;
+                    ref = map.addKeyframe(kf)->id;
+                } else if (i == 8) {
+                    pose.t.y() -= scale * 0.009;
+                    // The initial median stays below the existing 4 px reprojection trigger.
+                    // With 28 observations only 16 agree, below the pose fit's 20-inlier minimum.
+                    const int count = motion == Motion::FailedFit ? 28 : 10;
+                    for (int j = 0; j < count; ++j) {
+                        const double z = motion == Motion::SameSupport ? 8.0 : 4.0 + 0.08 * j;
+                        Eigen::Vector3d x = scale * Eigen::Vector3d((j % 5 - 2) * 0.34, (j / 5 - 2.5) * 0.26, z);
+                        if (motion == Motion::Rig)
+                            x *= 0.28;
+                        if (motion == Motion::LostProjection && j == 0)
+                            x.y() = x.z() * (cal.height - cal.cy + 1.0) / cal.fy;
+                        const auto lm = map.createLandmark(x, ref, {});
+                        const bool keep_current = motion == Motion::RealTurn || (motion == Motion::LostProjection && j == 0);
+                        const Eigen::Vector3d view = keep_current ? pose * x : Eigen::Vector3d(x - center);
+                        Eigen::Vector2d uv;
+                        ASSERT_TRUE(camera.projectRig(0, view, uv, true));
+                        if (j >= 16 || (motion == Motion::WeakSupport && j >= 7))
+                            uv.x() += j % 2 == 0 ? 50.0 : -50.0;
+                        anchors.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+                    }
+                }
+                map.recordTrackedPose(i, t, ref, pose, false, 0, 0, nullptr, std::move(anchors));
+            }
+            map.trajectory[9].starts_segment = motion == Motion::SegmentBreak;
+            const auto stats = map.refineTrajectoryAgainstMap(camera);
+            const bool repair = motion == Motion::Spike || motion == Motion::FailedFit;
+            EXPECT_EQ(stats.refined, 0u);
+            EXPECT_EQ(stats.bridged, repair ? 1u : 0u);
+            EXPECT_EQ(stats.fallback, motion == Motion::AdjacentFallbacks ? 2u : (repair ? 0u : 1u));
+            EXPECT_NEAR(map.trajectory[8].cached_pose_cw.center().y() / scale, repair ? 0.0 : 0.009, 1e-6);
+        }
+    }
+}
+
 TEST(OptimizerLiveBudget, DenseLargeLiveGraphProgressesWithinShortBudget) {
     Calibration cal;
     cal.model = Calibration::Model::Pinhole;
