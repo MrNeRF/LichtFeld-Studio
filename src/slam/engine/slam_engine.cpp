@@ -2040,6 +2040,7 @@ namespace lfs::slam::engine {
             metrics.status = TrackingStatus::Tracking;
             metrics.pose_valid = true;
             metrics.inserted_keyframe = true;
+            metrics.inserted_reference_timestamp = kf1->timestamp;
             metrics.ref_keyframe_id = kf2->id;
             metrics.pose_cw = frame.pose_cw;
             metrics.inliers = init.points.size();
@@ -2795,6 +2796,7 @@ namespace lfs::slam::engine {
                         metrics.status = TrackingStatus::Tracking;
                         metrics.pose_valid = true;
                         metrics.inserted_keyframe = true;
+                        metrics.inserted_reference_timestamp = kf1->timestamp;
                         metrics.relocalized = true;
                         metrics.ref_keyframe_id = new_kf2_id;
                         metrics.pose_cw = frame.pose_cw;

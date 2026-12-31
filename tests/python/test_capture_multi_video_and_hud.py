@@ -6314,7 +6314,8 @@ def test_unified_camera_ownership_recenter_and_continuous_azimuth(capture_module
     assert 26.0 <= framed_args[0]["elevation"] <= 44.0
 
 
-def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch):
+@pytest.mark.parametrize("native_second_worker", [False, True])
+def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch, native_second_worker):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.capture_path = "/tmp/a.mp4"
     ctrl.slam_phase = "running"
@@ -6348,6 +6349,11 @@ def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, mo
             "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
         },
     ]
+    if native_second_worker:
+        # Worker 0 only has polled samples. Visiting a worker with native
+        # history must not discard those samples when switching back.
+        snaps[1]["followed_submap_kf_marks"] = [(1.0, 1), (2.0, 2)]
+        snaps[1]["followed_submap_fit_trace"] = [(2.0, 2.8, 0.0)]
     it = iter(snaps)
     ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(it, None))
 
@@ -6366,8 +6372,66 @@ def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, mo
     # Switching back to Worker 0 restores Worker 0's history seamlessly and appends t=5.0.
     ctrl._poll_slam()
     assert ctrl.slam_timeline_clock() == (5.0, 20.0)
+    assert ctrl.kf_marks == [(4.0, 5), (5.0, 6)]
     assert [pt[0] for pt in ctrl.fit_trace] == [4.0, 5.0]
     assert ctrl.loop_arcs == [(1.0, 3.5)]
+
+
+def test_parallel_worker_timeline_includes_unfollowed_frames(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "running"
+    ctrl.duration = 120.0
+    ctrl.publisher = None
+    monkeypatch.setattr(ctrl, "_apply_slam_render_settings", Mock())
+
+    def preview(revision, worker, times):
+        return {
+            "revision": revision, "running": True, "phase": "tracking",
+            "timestamp": 80.0, "keyframes": 99, "reprojection_median_px": 9.0,
+            "parallel_submap_active": True, "followed_submap_index": worker,
+            "followed_submap_timestamp": (times[-1] if times else 0.0) + 0.5, "followed_submap_duration": 20.0,
+            "followed_submap_kf_marks": tuple((t, i + 1) for i, t in enumerate(times)),
+            "followed_submap_fit_trace": tuple((t, t + 0.1, 0.0) for t in times),
+        }
+
+    last_native = preview(4, 0, [0.2, 0.6, 1.0, 1.4])
+    last_native.update(followed_submap_state="Lost", lens_inliers=(0, 0), lens_features=(0, 0))
+    polled = {k: v for k, v in last_native.items() if k not in ("followed_submap_kf_marks", "followed_submap_fit_trace")}
+    snaps = iter([
+        preview(1, 0, [0.2]),
+        preview(2, 1, [0.3, 0.7, 1.1]),  # First visit after tracking started.
+        dict(preview(3, 0, [0.2, 0.6, 1.0, 1.4]), lens_inliers=(32, 0), lens_features=(80, 0)),
+        last_native,
+        dict(polled, revision=5),
+        preview(6, 2, []),  # No valid pose yet. Ignore the global metrics.
+        {"revision": 7, "running": True, "phase": "tracking", "timestamp": 2.0,
+         "keyframes": 3, "lidar_rmse_m": 0.02, "processing_ms": 8.0},
+    ])
+    ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(snaps))
+    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4]):
+        ctrl._poll_slam()
+        assert list(ctrl.kf_marks) == [(t, i + 1) for i, t in enumerate(times)]
+        assert list(ctrl.fit_trace) == [(t, t + 0.1, 0.0) for t in times]
+        assert ctrl.fit_unit == "px"
+
+    # A blank final frame must clear the match meter without losing recorded samples.
+    panel = capture_modules.timeline.CaptureTimelinePanel
+    assert panel._lens_counts(ctrl, 0) == (32, 80)
+    ctrl._poll_slam()
+    assert panel._lens_counts(ctrl, 0) == (0, 0)
+    assert ctrl.kf_marks == last_native["followed_submap_kf_marks"]
+    assert ctrl.fit_trace == last_native["followed_submap_fit_trace"]
+    ctrl._poll_slam()
+    assert ctrl.kf_marks[-1] == (1.9, 99)
+    assert ctrl.fit_trace[-1] == (1.9, 9.0, 0.0)
+    assert len(last_native["followed_submap_kf_marks"]) == len(last_native["followed_submap_fit_trace"]) == 4
+    ctrl._poll_slam()
+    assert not ctrl.kf_marks and not ctrl.fit_trace
+    ctrl._poll_slam()
+    assert ctrl.kf_marks == [(2.0, 3)]
+    assert ctrl.fit_trace == [(2.0, 2.0, 8.0)]
+    assert ctrl.fit_unit == "cm"
+    assert not ctrl._worker_histories
 
 
 def test_quiet_hud_declutter_and_exceptional_warnings(capture_modules):

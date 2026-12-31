@@ -3195,6 +3195,7 @@ namespace lfs::slam {
                 state.followed_submap_state.clear();
                 state.followed_submap_loop_closures = 0;
                 state.followed_submap_loop_arcs.clear();
+                state.followed_submap_timeline.reset();
                 state.followed_submap_timestamp = 0.0;
                 state.followed_submap_duration = 0.0;
                 state.live_camera_is_ghost = false;
@@ -3619,6 +3620,7 @@ namespace lfs::slam {
                                 state.followed_submap_state = worker_snap.state;
                                 state.followed_submap_loop_closures = worker_snap.loop_closures;
                                 state.followed_submap_loop_arcs = worker_snap.loop_arcs;
+                                state.followed_submap_timeline = worker_snap.followed_submap_timeline;
                                 state.followed_submap_timestamp = worker_snap.timestamp;
                                 state.followed_submap_duration = worker_snap.duration;
                                 state.live_camera_is_ghost = worker_snap.live_camera_is_ghost;

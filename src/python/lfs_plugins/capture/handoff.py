@@ -35,6 +35,10 @@ PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
 
 
+def _has_worker_timeline(snapshot: dict[str, Any]) -> bool:
+    return "followed_submap_kf_marks" in snapshot and "followed_submap_fit_trace" in snapshot
+
+
 def _is_cancelled_error(exc: BaseException) -> bool:
     if isinstance(exc, CancelledError):
         return True
@@ -626,27 +630,26 @@ class SlamHandoffMixin:
             self._active_worker_key = None
         if new_key == self._active_worker_key:
             return
-        if self._active_worker_key is not None:
-            self._worker_histories[self._active_worker_key] = {
-                "kf_marks": list(self.kf_marks),
-                "loop_marks": list(self.loop_marks),
-                "loop_arcs": list(self.loop_arcs),
-                "fit_trace": list(self.fit_trace),
-                "last_loops": int(self.last_loops),
+        if new_key is None:
+            self._worker_histories.clear()
+        elif self._active_worker_key is not None:
+            # The outgoing snapshot owns native history. Only keep polled lists
+            # here, transferring them back to the controller on the next visit.
+            history = {
+                "loop_marks": self.loop_marks,
+                "loop_arcs": self.loop_arcs,
+                "last_loops": self.last_loops,
             }
-        saved = self._worker_histories.get(new_key) if new_key is not None else None
-        if saved is not None:
-            self.kf_marks = list(saved["kf_marks"])
-            self.loop_marks = list(saved["loop_marks"])
-            self.loop_arcs = list(saved["loop_arcs"])
-            self.fit_trace = list(saved["fit_trace"])
-            self.last_loops = int(saved["last_loops"])
-        else:
-            self.kf_marks = []
-            self.loop_marks = []
-            self.loop_arcs = []
-            self.fit_trace = []
-            self.last_loops = 0
+            if not _has_worker_timeline(self.snap):
+                history["kf_marks"] = self.kf_marks
+                history["fit_trace"] = self.fit_trace
+            self._worker_histories[self._active_worker_key] = history
+        saved = self._worker_histories.pop(new_key, {}) if new_key is not None else {}
+        self.kf_marks = saved.get("kf_marks", [])
+        self.loop_marks = saved.get("loop_marks", [])
+        self.loop_arcs = saved.get("loop_arcs", [])
+        self.fit_trace = saved.get("fit_trace", [])
+        self.last_loops = saved.get("last_loops", 0)
         self._active_worker_key = new_key
         if hasattr(self, "set_timeline_hover_time"):
             self.set_timeline_hover_time(None)
@@ -672,6 +675,8 @@ class SlamHandoffMixin:
             img_r = state.pop("preview_right", None)
             ref_l = state.pop("preview_ref", None)
             ref_r = state.pop("preview_ref_right", None)
+            worker_idx = int(state.get("followed_submap_index", -1)) if state.get("parallel_submap_active") else -1
+            self._switch_worker_history(worker_idx if worker_idx >= 0 else None)
             self.snap = state
         phase_str = str(self.snap.get("phase", "")).lower()
         terminal = (
@@ -739,38 +744,50 @@ class SlamHandoffMixin:
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
                 self.slam_phase = "running"
-            parallel = bool(state.get("parallel_submap_active", False))
-            worker_idx = int(state.get("followed_submap_index", -1)) if parallel else None
-            worker_key = worker_idx if (parallel and worker_idx is not None and worker_idx >= 0) else None
-            self._switch_worker_history(worker_key)
-
+            worker_key = self._active_worker_key
             lens_in = state.get("lens_inliers") or ()
             lens_fe = state.get("lens_features") or ()
             for l_idx in range(2):
                 inl = int(lens_in[l_idx]) if l_idx < len(lens_in) else 0
                 fea = int(lens_fe[l_idx]) if l_idx < len(lens_fe) else 0
-                if inl > 0 or fea > 0:
+                # A followed worker can end on a blank frame. Its zero counts are authoritative.
+                if inl > 0 or fea > 0 or (worker_key is not None and l_idx < len(lens_in) and l_idx < len(lens_fe)):
                     self.match_counts[l_idx] = (inl, fea)
             ts = (
                 float(state.get("followed_submap_timestamp", 0.0) or 0.0)
                 if worker_key is not None
                 else float(state.get("timestamp", 0.0) or 0.0)
             )
-            kf = int(state.get("keyframes", 0) or 0)
-            if phase_str == "tracking" and (not self.kf_marks or kf != self.kf_marks[-1][1]):
-                if not self.kf_marks or ts >= self.kf_marks[-1][0] - 1e-3:
-                    self.kf_marks.append((ts, kf))
+            if worker_key is not None and _has_worker_timeline(state):
+                # The worker sampled all frames, including intervals without a UI poll.
+                # Empty histories are authoritative too, e.g. before initialization.
+                marks = state["followed_submap_kf_marks"]
+                if len(marks) != len(self.kf_marks):
                     self.range_rev += 1
-            lidar_m = float(state.get("lidar_rmse_m", 0.0) or 0.0)
-            reproj_px = float(state.get("reprojection_median_px", 0.0) or state.get("rmse", 0.0) or 0.0)
-            proc_ms = float(state.get("processing_ms", 0.0) or 0.0)
-            if phase_str == "tracking" and ts > 0.0 and (not self.fit_trace or ts >= self.fit_trace[-1][0] + 0.20):
-                if lidar_m > 0.0:
-                    self.fit_unit = "cm"
-                    self.fit_trace.append((ts, lidar_m * 100.0, proc_ms))
-                elif reproj_px > 0.0:
-                    self.fit_unit = "px"
-                    self.fit_trace.append((ts, reproj_px, proc_ms))
+                self.kf_marks = marks
+                self.fit_trace = state["followed_submap_fit_trace"]
+                self.fit_unit = "px"
+            elif phase_str == "tracking":
+                # Polling may resume on the same worker after a native preview.
+                if isinstance(self.kf_marks, tuple):
+                    self.kf_marks = list(self.kf_marks)
+                if isinstance(self.fit_trace, tuple):
+                    self.fit_trace = list(self.fit_trace)
+                kf = int(state.get("keyframes", 0) or 0)
+                if not self.kf_marks or kf != self.kf_marks[-1][1]:
+                    if not self.kf_marks or ts >= self.kf_marks[-1][0] - 1e-3:
+                        self.kf_marks.append((ts, kf))
+                        self.range_rev += 1
+                lidar_m = float(state.get("lidar_rmse_m", 0.0) or 0.0)
+                reproj_px = float(state.get("reprojection_median_px", 0.0) or state.get("rmse", 0.0) or 0.0)
+                proc_ms = float(state.get("processing_ms", 0.0) or 0.0)
+                if ts > 0.0 and (not self.fit_trace or ts >= self.fit_trace[-1][0] + 0.20):
+                    if lidar_m > 0.0:
+                        self.fit_unit = "cm"
+                        self.fit_trace.append((ts, lidar_m * 100.0, proc_ms))
+                    elif reproj_px > 0.0:
+                        self.fit_unit = "px"
+                        self.fit_trace.append((ts, reproj_px, proc_ms))
             raw_arcs = state.get("followed_submap_loop_arcs") if worker_key is not None else state.get("loop_arcs")
             if raw_arcs is not None:
                 parsed_arcs = [(float(a), float(b)) for a, b in raw_arcs]

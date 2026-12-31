@@ -86,6 +86,8 @@ namespace lfs::slam::engine {
         uint32_t init_sharp_promotions = 0;
         bool pose_valid = false;
         bool inserted_keyframe = false;
+        // Two-view initialization also promotes the earlier reference frame.
+        std::optional<double> inserted_reference_timestamp;
         bool relocalized = false;
         bool imu_prior_used = false;
         uint32_t ref_keyframe_id = 0;

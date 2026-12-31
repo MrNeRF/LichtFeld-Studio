@@ -413,10 +413,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.match_counts: list[tuple[int, int]] = [(0, 0), (0, 0)]
         self.hold_ref = False
         self.match_rev = 0
-        self.kf_marks: list[tuple[float, int]] = []
+        self.kf_marks: list[tuple[float, int]] | tuple[tuple[float, int], ...] = []
         self.loop_marks: list[float] = []
         self.loop_arcs: list[tuple[float, float]] = []
-        self.fit_trace: list[tuple[float, float, float]] = []
+        self.fit_trace: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...] = []
         self._worker_histories: dict[int, dict[str, Any]] = {}
         self._active_worker_key: int | None = None
         self._chase_coord_frame: tuple[bool, int] | None = None

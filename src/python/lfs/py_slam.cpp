@@ -22,6 +22,7 @@
 #include <io/camera_mask_resolver.hpp>
 #include <io/capture_range.hpp>
 #include <io/video/video_color.hpp>
+#include <memory>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
@@ -34,6 +35,32 @@
 
 namespace lfs::python {
     namespace {
+        // Keep only the last conversion in this binding, under the GIL. Immutable
+        // tuples can be shared by status-only snapshots without exposing mutable lists.
+        struct WorkerTimelineCache {
+            std::weak_ptr<const slam::SubmapTimeline> source;
+            nb::tuple marks, trace;
+
+            void publish(const std::shared_ptr<const slam::SubmapTimeline>& timeline, nb::dict& result) {
+                if (!timeline) {
+                    if (marks.size() || trace.size())
+                        *this = {};
+                    return;
+                }
+                if (source.lock() != timeline) {
+                    nb::list times, errors;
+                    size_t count = 0;
+                    for (double t : timeline->keyframe_timestamps)
+                        times.append(nb::make_tuple(t, ++count));
+                    for (const auto& [t, error] : timeline->fit_trace)
+                        errors.append(nb::make_tuple(t, error, 0.0));
+                    *this = {timeline, nb::tuple(times), nb::tuple(errors)};
+                }
+                result["followed_submap_kf_marks"] = marks;
+                result["followed_submap_fit_trace"] = trace;
+            }
+        };
+
         std::optional<glm::dmat4> datasetOutputTransform(const std::optional<std::array<double, 16>>& value) {
             if (!value)
                 return std::nullopt;
@@ -823,7 +850,7 @@ namespace lfs::python {
                         result.append(row);
                     }
                     return result; }, "Final/current camera-to-world poses in processing-frame order")
-            .def("snapshot", [](const slam::Session& session, uint64_t since) -> nb::object {
+            .def("snapshot", [timeline = std::make_shared<WorkerTimelineCache>()](const slam::Session& session, uint64_t since) -> nb::object {
                     const auto s = session.snapshot();
                     if (s->revision == since)
                         return nb::none();
@@ -888,6 +915,7 @@ namespace lfs::python {
                             followed_arcs.append(nb::make_tuple(t_from, t_to));
                         result["followed_submap_loop_arcs"] = std::move(followed_arcs);
                     }
+                    timeline->publish(s->followed_submap_timeline, result);
                     result["followed_submap_timestamp"] = s->followed_submap_timestamp;
                     result["followed_submap_duration"] = s->followed_submap_duration;
                     result["live_camera_is_ghost"] = s->live_camera_is_ghost;

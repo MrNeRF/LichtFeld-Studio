@@ -5991,6 +5991,7 @@ static void checkTwoClipFrameCount(const size_t limit, const size_t expected, co
         EXPECT_EQ(fallback->fx, 0.0);
         EXPECT_EQ(fallback->features, 0u);
         EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
+        EXPECT_FALSE(fallback->followed_submap_timeline);
         EXPECT_EQ(fallback->source_video_paths, opts.videos);
         EXPECT_GT(fallback->map_version, 0u);
     }
@@ -6037,17 +6038,10 @@ TEST(SubmapMerge, FrameBudgetCountsInteriorEndButStopsAtEof) {
         EXPECT_EQ(VideoChunkPlan{}.estimatedSamples(entry.frame_count, 30), 125u);
 }
 
-TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
-        GTEST_SKIP() << "CUDA is required by SLAM";
-    namespace fs = lfs::core::native_fs;
-    const auto root = fs::temp_directory_path() / ("slam_budget_" + lfs::core::generate_uuid_v4().to_string());
-    TempDirGuard guard{root};
-    const auto input = root / "sequence";
-    fs::create_directories(input);
+static void writeParallaxSequence(const std::filesystem::path& input, const int frames) {
+    lfs::core::native_fs::create_directories(input);
     // Translate textured strips at different depths to give the tracker parallax.
-    constexpr int width = 640, height = 480, frames = 24;
+    constexpr int width = 640, height = 480;
     std::mt19937 rng(42);
     std::vector<uint8_t> texture(width * (height / 3));
     for (auto& pixel : texture)
@@ -6061,6 +6055,114 @@ TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
         }
         lfs::core::save_image_u8(input / std::format("{:03}.jpg", i), image, 95);
     }
+}
+
+TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    const auto root = lfs::core::native_fs::temp_directory_path() / ("slam_timeline_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{root};
+    const auto input = root / "sequence";
+    constexpr int frames = 48;
+    writeParallaxSequence(input, frames);
+    // Outlast the tracker's short coasting window between preview ticks.
+    constexpr int blank_frames = 7;
+    const auto blank = lfs::core::Tensor::zeros({480, 640, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    for (int i = 0; i < blank_frames; ++i)
+        lfs::core::save_image_u8(input / std::format("{:03}.jpg", frames + i), blank, 95);
+    Options opts;
+    opts.video = input;
+    opts.target_fps = 30;
+    opts.no_dense = true;
+    opts.render_live_preview = true;
+    opts.save_camera_images = false;
+    opts.operator_mask = false;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0;
+    const std::vector<VideoChunkPlan> chunks = {
+        {.path = input, .local_end_s = (frames - 1) / 30.0},
+        {.chunk_index = 1, .clip_index = 1, .path = input, .local_start_s = 0.1, .global_offset_s = 100.0}};
+
+    ParallelSubmapLiveCallbacks live;
+    std::function<void(int)> follow;
+    live.get_followed_submap = [] { return 0; };
+    live.set_completed_follow_handler = [&](auto handler) { follow = std::move(handler); };
+    // Visit both cached previews after the workers have joined, without relying on UI timing.
+    bool switched = false;
+    std::array<Snapshot, 2> previews;
+    live.on_status = [&](const auto& statuses, auto&&...) {
+        if (!switched && statuses.at(1).state == SubmapWorkerState::Merging) {
+            switched = true;
+            follow(1);
+            follow(0);
+        }
+    };
+    live.on_live_preview = [&](int idx, int, const std::string&, const Snapshot& snap, uint64_t, uint64_t) {
+        if (switched)
+            previews.at(idx) = snap;
+    };
+    const auto result = runParallelSubmapTracking(chunks, opts, 2, {}, {}, nullptr, &live);
+    ASSERT_TRUE(result.merged_map);
+    EXPECT_FALSE(follow);
+    EXPECT_NE(previews[0].followed_submap_timeline, previews[1].followed_submap_timeline);
+    for (size_t i = 0; i < previews.size(); ++i) {
+        const auto& snap = previews[i];
+        const auto& history = snap.followed_submap_timeline;
+        ASSERT_TRUE(history);
+        const int last = frames - 1 + (i == 0 ? 0 : blank_frames);
+        EXPECT_NEAR(snap.timestamp, last / 30.0 - chunks[i].local_start_s, 1e-5);
+        EXPECT_EQ(snap.state, i == 0 ? "Tracking" : "Lost");
+        EXPECT_EQ(snap.live_camera_is_ghost, i != 0);
+        EXPECT_EQ(snap.lens_inliers[0], snap.inliers);
+        EXPECT_EQ(snap.lens_features[0] > 0, i == 0);
+        if (i != 0) {
+            EXPECT_EQ(snap.features, 0u);
+            EXPECT_EQ(snap.inliers, 0u);
+            EXPECT_TRUE(snap.active_tracked_landmarks.empty());
+        }
+        ASSERT_FALSE(snap.cameras.empty());
+        EXPECT_DOUBLE_EQ(snap.cameras.back().timestamp, snap.timestamp);
+        EXPECT_TRUE(snap.has_preview_source_frame_left);
+        EXPECT_EQ(snap.preview_source_frame_left, last);
+        const auto& marks = history->keyframe_timestamps;
+        ASSERT_GE(marks.size(), 2u);
+        EXPECT_TRUE(std::is_sorted(marks.begin(), marks.end()));
+        EXPECT_GE(marks.front(), 0.0);
+        EXPECT_LE(marks.back(), snap.timestamp);
+        // Includes the initializer's reference, excludes the extra live camera.
+        ASSERT_GE(snap.keyframes, 2u);
+        EXPECT_GE(marks.size(), snap.keyframes);
+        for (const auto& camera : snap.cameras) {
+            if (camera.is_slam_keyframe) {
+                const double t = camera.timestamp - (chunks[i].global_offset_s + chunks[i].local_start_s);
+                EXPECT_TRUE(std::binary_search(marks.begin(), marks.end(), std::max(0.0, t)));
+            }
+        }
+        ASSERT_GE(history->fit_trace.size(), 2u);
+        double previous = -1.0;
+        for (const auto& [t, error] : history->fit_trace) {
+            EXPECT_GE(t, previous + 0.20);
+            EXPECT_LE(t, snap.timestamp);
+            EXPECT_GT(error, 0.0);
+            EXPECT_TRUE(std::isfinite(error));
+            previous = t;
+        }
+    }
+    populateSnapshotFromMergedMap(result, previews[0]);
+    EXPECT_FALSE(previews[0].followed_submap_timeline);
+}
+
+TEST(SubmapMerge, ParallelFrameBudgetCommitsOnlyAcceptedImages) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    namespace fs = lfs::core::native_fs;
+    const auto root = fs::temp_directory_path() / ("slam_budget_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{root};
+    const auto input = root / "sequence";
+    constexpr int frames = 24;
+    writeParallaxSequence(input, frames);
     Options opts;
     opts.video = input;
     opts.target_fps = 30;
