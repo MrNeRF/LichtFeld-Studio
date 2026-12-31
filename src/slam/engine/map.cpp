@@ -1340,6 +1340,7 @@ namespace lfs::slam::engine {
             const double chord = (B.center() - A.center()).norm();
             const double severe_pos_thresh = std::max({0.65 * chord, 0.55 * med_kf_baseline, 0.04});
             const double step_pos_thresh = std::max({0.45 * chord, 4.0 * med_step, 0.03});
+            constexpr size_t kMinFallbackSupport = 8;
             const Eigen::Quaterniond qa(A.R), qb(B.R);
             for (size_t i = a + 1; i < right; ++i) {
                 if (trajectory[i].pruned)
@@ -1359,9 +1360,10 @@ namespace lfs::slam::engine {
                 const SE3& cur = final_poses[i];
                 const bool invalid_cur = !cur.R.allFinite() || !cur.t.allFinite();
                 const bool bad_reproj =
-                    valid_obs_cnt[wi] >= 8 &&
+                    valid_obs_cnt[wi] >= kMinFallbackSupport &&
                     ((err_before_med[wi] > 4.0) || (init_proj_cnt[wi] * 2 < valid_obs_cnt[wi]));
                 bool kinematic_outlier = false;
+                bool relative_fallback_spike = false;
                 if (!invalid_cur) {
                     const double dev_pos = (cur.center() - interp.center()).norm();
                     const double dev_rot =
@@ -1371,17 +1373,21 @@ namespace lfs::slam::engine {
                         dev_pos > severe_pos_thresh || dev_rot > 12.0;
                     const bool step_spike = has_med_step && dev_pos > step_pos_thresh;
                     kinematic_outlier = severe_outlier || step_spike;
+                    // Mono map units can hide an isolated fallback excursion below both
+                    // absolute floors. Leave existing recovery cases on their original path.
+                    relative_fallback_spike = !accepted[wi] && !kinematic_outlier && !bad_reproj && !camera.isRig() &&
+                                              run_len == 1 && dt <= 0.5 && has_med_step && valid_obs_cnt[wi] >= kMinFallbackSupport &&
+                                              dev_pos > std::max(4.0 * med_step, 2.5 * chord);
                 }
-                // A refined monocular pose inside this gap already failed the
-                // relative spike test. Keep its fit unless the bracket improves
-                // reprojection, without applying a second absolute distance gate.
-                const bool refined_spike = accepted[wi] != 0;
-                if (refined_spike || invalid_cur || bad_reproj || kinematic_outlier) {
+                // Refined spikes already failed the relative motion test above.
+                // Neither relative test should require a second absolute distance gate.
+                const bool require_visual_gain = accepted[wi] != 0 || relative_fallback_spike;
+                if (require_visual_gain || invalid_cur || bad_reproj || kinematic_outlier) {
                     // When sufficient visual anchors project under a finite pose, require bracket
                     // interpolation to actually improve median reprojection error before replacing it
                     // (preserves genuine sharp turns with <12 anchors while keeping kinematic fallback
                     // when visual evidence is insufficient).
-                    bool allow_bridge = !refined_spike;
+                    bool allow_bridge = !require_visual_gain;
                     if (!invalid_cur && valid_obs_cnt[wi] >= 6) {
                         size_t cur_inliers = 0, interp_inliers = 0;
                         std::vector<double> cur_errs;
@@ -1397,30 +1403,36 @@ namespace lfs::slam::engine {
                             const Eigen::Vector2d px(double(a.u), double(a.v));
                             const auto measure = [&](const SE3& pose, std::vector<double>& errors, size_t& inliers) {
                                 Eigen::Vector2d uv;
-                                if (!camera.projectRig(sensor, pose * lm->position, uv, refined_spike))
+                                if (!camera.projectRig(sensor, pose * lm->position, uv, require_visual_gain))
                                     return false;
                                 const double e2 = (uv - px).squaredNorm();
                                 if (!std::isfinite(e2))
                                     return false;
                                 errors.push_back(std::sqrt(e2));
-                                if (refined_spike && e2 < PoseOnlyObs::kInlierChi2 * std::max(0.25, double(a.sigma_px) * a.sigma_px))
+                                if (require_visual_gain && e2 < PoseOnlyObs::kInlierChi2 * std::max(0.25, double(a.sigma_px) * a.sigma_px))
                                     ++inliers;
                                 return true;
                             };
-                            if (!measure(cur, cur_errs, cur_inliers) && refined_spike)
+                            if (!measure(cur, cur_errs, cur_inliers) && require_visual_gain)
                                 continue;
                             measure(interp, interp_errs, interp_inliers);
                         }
+                        // A fallback has no accepted pose fit. A marginally lower median
+                        // alone cannot justify moving it below the normal recovery gates.
+                        if (relative_fallback_spike &&
+                            (interp_inliers < kMinFallbackSupport || interp_inliers <= cur_inliers ||
+                             interp_inliers * 2 < valid_obs_cnt[wi]))
+                            continue;
                         if (cur_errs.size() * 2 >= valid_obs_cnt[wi]) {
                             if (interp_errs.size() * 2 < valid_obs_cnt[wi] ||
-                                (refined_spike && (interp_errs.size() != cur_errs.size() || interp_inliers < cur_inliers))) {
+                                (require_visual_gain && (interp_errs.size() != cur_errs.size() || interp_inliers < cur_inliers))) {
                                 allow_bridge = false;
                             } else {
                                 std::nth_element(cur_errs.begin(), cur_errs.begin() + cur_errs.size() / 2, cur_errs.end());
                                 std::nth_element(interp_errs.begin(),
                                                  interp_errs.begin() + interp_errs.size() / 2,
                                                  interp_errs.end());
-                                const double margin = refined_spike ? kMedianErrorTolerancePx : 0.0;
+                                const double margin = require_visual_gain ? kMedianErrorTolerancePx : 0.0;
                                 allow_bridge = interp_errs[interp_errs.size() / 2] + margin < cur_errs[cur_errs.size() / 2];
                             }
                         }
