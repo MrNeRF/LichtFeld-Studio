@@ -467,6 +467,50 @@ TEST(SlamLiveExport, FailedJpegWritesAreCountedAfterDrain) {
     std::filesystem::remove_all(image_dir);
 }
 
+TEST(SlamDepthGate, FinalSpacingFollowsClipTimeInsteadOfSubmapMergeOrder) {
+    using namespace lfs::slam;
+    Snapshot state;
+    state.duration = 1945.1; // About 30 seconds between depth views.
+    const auto rgb = lfs::core::Tensor::zeros({2, 2, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto add = [&](uint32_t clip, uint32_t id, double timestamp) {
+        auto& camera = state.cameras.emplace_back();
+        camera.source_video_index = clip;
+        camera.timestamp = timestamp;
+        camera.id = id;
+        camera.image_rgb = rgb;
+    };
+    add(0, 1, 0.0);
+    add(0, 2, 430.0);
+    add(2, 7, 866.0);
+    add(2, 8, 900.0);
+    add(1, 5, 470.0);
+    add(1, 3, 432.0);
+    add(1, 4, 450.0);
+    add(1, 6, 470.0);
+    add(3, 9, 1405.0);
+
+    DepthProcessor processor({});
+    DepthStepRequest request;
+    // With no inference budget the diagnostics identify exactly the views
+    // admitted by spacing, without requiring weights or running the model.
+    request.max_new_inferences = 0;
+    request.drain = true;
+    const auto admitted = [&] {
+        const auto diag = processor.process(state, request, {}, {});
+        std::vector<uint32_t> ids;
+        for (const auto& view : diag.views)
+            if (view.reason == "step_inference_cap")
+                ids.push_back(view.keyframe_id);
+        return ids;
+    };
+    EXPECT_EQ(admitted(), (std::vector<uint32_t>{1, 2, 3, 5, 7, 8, 9}));
+    request.inference_view_ids = std::unordered_set<uint32_t>{2, 4, 5, 7};
+    EXPECT_EQ(admitted(), (std::vector<uint32_t>{2, 4, 7}));
+    request.views_preselected = true;
+    EXPECT_EQ(admitted(), (std::vector<uint32_t>{2, 7, 5, 4}));
+    EXPECT_FALSE(processor.model_loaded());
+}
+
 TEST(SlamDepthGate, PermissiveAcceptsAccurateLowVarianceViews) {
     lfs::slam::DepthScaleFit fit{true, 1.5f, 0.f, 0.50f, 80};
     EXPECT_TRUE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.08f, 0.25f));
