@@ -13,6 +13,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <compare>
 #include <core/cuda/undistort/undistort.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -5537,7 +5538,7 @@ namespace lfs::slam {
             const auto by_clip_time = [](const CameraSample* a, const CameraSample* b) {
                 if (a->source_video_index != b->source_video_index)
                     return a->source_video_index < b->source_video_index;
-                return a->timestamp < b->timestamp;
+                return std::weak_order(a->timestamp, b->timestamp) < 0;
             };
             if (!std::is_sorted(eligible.begin(), eligible.end(), by_clip_time))
                 std::stable_sort(eligible.begin(), eligible.end(), by_clip_time);
