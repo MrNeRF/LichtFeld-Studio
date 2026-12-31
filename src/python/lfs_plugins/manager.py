@@ -470,26 +470,26 @@ class PluginManager:
             installer.install_dependencies(progress_fn, should_cancel)
             t_deps = time.monotonic()
 
-            self._raise_if_cancelled(should_cancel)
-            plugin.state = PluginState.LOADING
-            self._emit_stage(on_stage, "import", f"Importing {name}")
-            try:
-                self._load_module(plugin)
-            except ImportError as import_err:
-                if not self._attempt_venv_import_repair(
-                    plugin, installer, import_err, progress_fn, should_cancel, on_stage
-                ):
-                    raise
+            # Dependencies may first be imported by on_load. Both stages share
+            # one repair attempt and must restart together after rollback.
+            for attempt in range(2):
                 self._raise_if_cancelled(should_cancel)
                 plugin.state = PluginState.LOADING
                 self._emit_stage(on_stage, "import", f"Importing {name}")
-                self._load_module(plugin)
-            t_module = time.monotonic()
-
-            self._raise_if_cancelled(should_cancel)
-            self._emit_stage(on_stage, "activation", f"Activating {name}")
-            if hasattr(plugin.module, "on_load"):
-                plugin.module.on_load()
+                try:
+                    self._load_module(plugin)
+                    t_module = time.monotonic()
+                    self._raise_if_cancelled(should_cancel)
+                    self._emit_stage(on_stage, "activation", f"Activating {name}")
+                    if hasattr(plugin.module, "on_load"):
+                        plugin.module.on_load()
+                    break
+                except ImportError as import_err:
+                    self._raise_if_cancelled(should_cancel)
+                    if attempt or not self._attempt_venv_import_repair(
+                        plugin, installer, import_err, progress_fn, should_cancel, on_stage
+                    ):
+                        raise
             t_onload = time.monotonic()
 
             self._raise_if_cancelled(should_cancel)
@@ -523,7 +523,7 @@ class PluginManager:
             raise
         except Exception as e:
             error_traceback = traceback.format_exc()
-            self._rollback_failed_load(plugin)
+            self._rollback_failed_load(plugin, e)
             plugin.state = PluginState.ERROR
             plugin.error = str(e)
             plugin.error_traceback = error_traceback
@@ -598,14 +598,17 @@ class PluginManager:
         if total_ms >= self._SLOW_TOTAL_THRESHOLD_MS:
             _log.warning("Plugin '%s' module load took %.0fms", plugin_name, total_ms)
 
-    def _rollback_failed_load(self, plugin: PluginInstance) -> None:
+    def _rollback_failed_load(self, plugin: PluginInstance, cause: Exception | None = None) -> None:
         """Best-effort cleanup after import or activation fails."""
         name = plugin.info.name
         if plugin.module and hasattr(plugin.module, "on_unload"):
             try:
                 plugin.module.on_unload()
-            except Exception:
-                _log.exception("Failed to run on_unload while rolling back '%s'", name)
+            except Exception as error:
+                # Cleanup may repeat the same lazy import that failed on activation.
+                if not (isinstance(cause, ImportError) and isinstance(error, ImportError)
+                        and str(error) == str(cause)):
+                    _log.exception("Failed to run on_unload while rolling back '%s'", name)
 
         try:
             CapabilityRegistry.instance().unregister_all_for_plugin(name)
@@ -747,7 +750,7 @@ class PluginManager:
             import_err,
             corrupted or "unknown",
         )
-        self._rollback_failed_load(plugin)
+        self._rollback_failed_load(plugin, import_err)
         self._evict_venv_modules(plugin)
 
         self._raise_if_cancelled(should_cancel)
