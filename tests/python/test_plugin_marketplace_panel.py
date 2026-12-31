@@ -1284,6 +1284,9 @@ def test_unreadable_settings_warn_in_both_layouts_and_recover(plugin_marketplace
             assert "Read access &lt;denied&gt;" in markup
             assert "status-warning" in markup
             assert 'data-action="startup"' not in markup
+    from lfs_plugins import settings
+    now = settings.monotonic() + 3
+    monkeypatch.setattr(settings, "monotonic", lambda: now)
     record = panel._build_card_record(entry, "sample", mgr, {"sample": "sample"}, {}, {"sample"})
     assert record["show_startup"] and record["startup_checked"]
 

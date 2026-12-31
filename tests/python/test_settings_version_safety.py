@@ -3,6 +3,7 @@
 """Generated settings records from older, newer, and damaged writers."""
 
 import json
+import os
 
 import pytest
 
@@ -50,6 +51,76 @@ def test_settings_invalid_file_defaults_and_backs_up_before_write(tmp_path, cont
     assert backups[0].read_text() == contents
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file permissions")
+def test_settings_replacement_keeps_explicit_permissions(tmp_path):
+    import subprocess
+    from lfs_plugins.persisted_settings import write_object
+
+    path = tmp_path / "settings.json"
+    write_object(path, {"version": 1})
+    inherited = subprocess.check_output(["icacls", path])
+    # Add an explicit ACE for SYSTEM to distinguish replacement from a new
+    # temporary file that only inherits the parent directory's permissions.
+    subprocess.check_output(["icacls", path, "/grant", "*S-1-5-18:R"])
+    original = subprocess.check_output(["icacls", path])
+    assert original != inherited
+    write_object(path, {"version": 2})
+    assert json.loads(path.read_text()) == {"version": 2}
+    assert subprocess.check_output(["icacls", path]) == original
+
+
+def test_denied_reads_are_bounded_and_recover(tmp_path, monkeypatch):
+    from lfs_plugins.settings import PluginSettings
+    from lfs_plugins import settings as module
+
+    settings = PluginSettings("sample", tmp_path)
+    calls = 0
+
+    def denied(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise PermissionError("access denied")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(type(tmp_path), "read_text", denied)
+        for _ in range(60):
+            assert settings.get("key") is None
+            assert "key" not in settings
+            assert settings.all() == {}
+        assert calls == 1
+        assert settings.read_failed
+    path = tmp_path / "sample" / "settings.json"
+    path.parent.mkdir()
+    path.write_text('{"key":42}')
+    now = module.monotonic() + 3
+    monkeypatch.setattr(module, "monotonic", lambda: now)
+    assert settings.get("key") == 42
+    assert not settings.read_failed
+
+
+def test_write_failure_keeps_session_edits_and_retries_merge(tmp_path, monkeypatch):
+    from lfs_plugins.settings import PluginSettings
+    from lfs_plugins import settings as module
+
+    settings = PluginSettings("sample", tmp_path)
+    settings.update({"key": 1, "old": True})
+
+    def locked(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(module, "write_object", locked)
+        settings.set("key", 2)
+        assert settings.get("key") == 2
+        assert settings.delete("old")
+        assert not settings.read_failed
+    other = PluginSettings("sample", tmp_path)
+    assert other.all() == {"key": 1, "old": True}
+    other.set("external", 3)
+    settings.set("new", True)
+    assert PluginSettings("sample", tmp_path).all() == {"key": 2, "external": 3, "new": True}
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_unreadable_plugin_settings_are_not_backed_up_or_replaced(tmp_path, monkeypatch, cached):
     from lfs_plugins.settings import PluginSettings
@@ -82,6 +153,9 @@ def test_unreadable_plugin_settings_are_not_backed_up_or_replaced(tmp_path, monk
         assert not settings.get("load_on_startup", False)
     assert path.read_text() == original
     assert not (tmp_path / "data" / "backups").exists()
+    from lfs_plugins import settings as module
+    now = module.monotonic() + 3
+    monkeypatch.setattr(module, "monotonic", lambda: now)
     assert settings.get("load_on_startup", False)
     settings.set("new", 1)
     assert json.loads(path.read_text()) == dict(json.loads(original), new=1)
