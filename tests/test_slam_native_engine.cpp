@@ -19257,12 +19257,14 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                           ThreeAnchors,
                           BootstrapTriple,
                           ReassignTwoView,
+                          OccupiedSlot,
+                          SegmentBreak,
                           SingleSpike,
                           Unprotected };
     for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::SparseTurn, Scenario::BentNeighbor,
                                 Scenario::Reset, Scenario::Gap, Scenario::WeakNeighbor, Scenario::Partial,
                                 Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::BootstrapTriple,
-                                Scenario::ReassignTwoView, Scenario::SingleSpike}) {
+                                Scenario::ReassignTwoView, Scenario::OccupiedSlot, Scenario::SegmentBreak, Scenario::SingleSpike}) {
         SCOPED_TRACE(int(scenario));
         auto observed = truth;
         if (scenario == Scenario::BentNeighbor) {
@@ -19306,7 +19308,34 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                     map.removeObservation(kf->id, j);
             }
         }
+        if (scenario == Scenario::SegmentBreak) {
+            // Relocalization on a non-keyframe within the same root.
+            for (size_t i = 10; i < order.size(); ++i) {
+                ++map.getKeyframe(order[i])->frame_id;
+                ++map.trajectory[i].frame_id;
+            }
+            auto boundary = map.trajectory[9];
+            ++boundary.frame_id;
+            boundary.timestamp += 0.25;
+            boundary.starts_segment = true;
+            map.trajectory.insert(map.trajectory.begin() + 10, boundary);
+        }
+        std::shared_ptr<Landmark> blocked;
+        if (scenario == Scenario::OccupiedSlot) {
+            // Exactly 25 left matches. The first would move a two-view track
+            // from slot 3 onto a different, valid track retained in slot 0.
+            for (uint32_t j = 25; j < points.size(); ++j)
+                map.removeObservation(order[8], j);
+            for (const auto id : order)
+                if (id != order[0] && id != order[9])
+                    map.removeObservation(id, 0);
+            map.removeObservation(order[9], 3);
+            blocked = map.createLandmark(points[0], order[8], {0.5f, 0.5f, 0.5f});
+            map.addObservation(order[8], 0, blocked->id);
+            map.addObservation(order[9], 3, blocked->id);
+        }
         const auto links_before = map.getKeyframe(order[8])->landmark_ids;
+        const auto anchor_before = map.getKeyframe(order[9])->landmark_ids;
         if (scenario == Scenario::ReassignTwoView) {
             // Only the left neighbor and the displaced anchor observe these points.
             // One moves to an empty slot and the other two exchange stale slots.
@@ -19360,8 +19389,18 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             EXPECT_EQ(Access::repairAfterBa(engine), scenario == Scenario::SingleSpike ? 1u : 0u);
         const auto version = map.geometry_version;
         Access::finalizeDegenerateKeyframes(engine, scenario != Scenario::Disabled);
-        if (scenario == Scenario::BootstrapTriple)
+        if (scenario == Scenario::BootstrapTriple || scenario == Scenario::SegmentBreak)
             EXPECT_EQ(map.geometry_version, version);
+        if (blocked) {
+            // The second anchor has all 25 matches available and can add a third view.
+            EXPECT_EQ(map.geometry_version, version + 1);
+            EXPECT_FALSE(blocked->erased);
+            EXPECT_EQ(blocked->observations.size(), 3u);
+            EXPECT_EQ(std::ranges::count(blocked->observations, std::pair{order[9], 3u}), 1);
+            EXPECT_EQ(map.getKeyframe(order[10])->landmark_ids[0], blocked->id);
+            EXPECT_EQ(map.getKeyframe(order[8])->landmark_ids, links_before);
+            EXPECT_EQ(map.getKeyframe(order[9])->landmark_ids, anchor_before);
+        }
         if (scenario == Scenario::ReassignTwoView) {
             EXPECT_EQ(map.geometry_version, version + 1);
             EXPECT_EQ(map.getKeyframe(order[8])->landmark_ids, links_before);
@@ -19382,7 +19421,7 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             EXPECT_LT((retained->mean_normal - repaired_normal).norm(), 1e-12);
         }
         ASSERT_EQ(map.numKeyframes(), poses.size() - (scenario == Scenario::Unprotected ? 2u : 0u));
-        EXPECT_EQ(map.numLandmarks(), points.size());
+        EXPECT_EQ(map.numLandmarks(), points.size() + (blocked ? 1u : 0u));
         for (size_t i = 0; i < poses.size(); ++i) {
             const auto kf = map.getKeyframe(order[i]);
             if (scenario == Scenario::Unprotected && (i == 9 || i == 10)) {
@@ -19392,7 +19431,8 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             ASSERT_TRUE(kf);
             const bool repair = scenario == Scenario::BrokenPair || scenario == Scenario::SingleSpike ||
                                 scenario == Scenario::ReassignTwoView ||
-                                (scenario == Scenario::Partial && i == 9);
+                                (scenario == Scenario::Partial && i == 9) ||
+                                (scenario == Scenario::OccupiedSlot && i == 10);
             const auto& expected = repair ? observed[i] : poses[i];
             if (scenario == Scenario::BrokenPair && (i == 9 || i == 10)) {
                 auto links = map.getKeyframe(order[8])->landmark_ids;

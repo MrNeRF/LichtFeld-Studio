@@ -16,6 +16,7 @@
 #include <map>
 #include <numbers>
 #include <numeric>
+#include <set>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <unordered_map>
@@ -159,6 +160,19 @@ namespace lfs::slam::engine {
             return true;
         }
 
+        std::set<uint64_t> trajectorySegmentStarts(const SlamMap& map) {
+            std::set<uint64_t> starts;
+            for (const auto& rec : map.trajectory)
+                if (rec.starts_segment)
+                    starts.insert(rec.frame_id);
+            return starts;
+        }
+
+        bool sameTrajectorySegment(const std::set<uint64_t>& starts, uint64_t a, uint64_t b) {
+            const auto next = starts.upper_bound(a);
+            return a < b && (next == starts.end() || *next > b);
+        }
+
         // Velocity-eliminated three-center smoothness prior for sustained coherent forward
         // translation when monocular depth failed cross-view consensus and visual scale is weak
         // along the optical axis.
@@ -168,23 +182,16 @@ namespace lfs::slam::engine {
                 return;
             std::vector<Eigen::Vector3d> velocity(poses.size(), Eigen::Vector3d::Zero());
             std::vector<double> dt(poses.size(), 0.0), speeds, changes;
-            std::unordered_set<uint64_t> breaks;
-            for (const auto& rec : map.trajectory) {
-                if (rec.starts_segment)
-                    breaks.insert(rec.frame_id);
-            }
+            const auto breaks = trajectorySegmentStarts(map);
             size_t forward = 0;
             for (size_t i = 1; i < poses.size(); ++i) {
                 const auto a = map.getKeyframe(poses[i - 1].kf_id);
                 const auto b = map.getKeyframe(poses[i].kf_id);
                 if (!a || !b || a->clip_id != b->clip_id || a->spanning_root != b->spanning_root ||
-                    b->frame_id <= a->frame_id || b->frame_id - a->frame_id > 30)
+                    !sameTrajectorySegment(breaks, a->frame_id, b->frame_id) || b->frame_id - a->frame_id > 30)
                     continue;
-                bool continuous = true;
-                for (uint64_t j = a->frame_id; j < b->frame_id; ++j)
-                    continuous &= !breaks.contains(j + 1);
                 const double delta = b->timestamp - a->timestamp;
-                if (!continuous || !(delta > 1e-4 && delta < 1.0))
+                if (!(delta > 1e-4 && delta < 1.0))
                     continue;
                 velocity[i] = (b->pose_cw.center() - a->pose_cw.center()) / delta;
                 const double speed = velocity[i].norm();
@@ -11831,8 +11838,11 @@ namespace lfs::slam::engine {
             bool retry = false;
         };
         std::vector<KfInfo> kfs;
+        std::set<uint64_t> segment_starts;
         {
             std::lock_guard lock(map_.mutex);
+            if (retry_loops)
+                segment_starts = trajectorySegmentStarts(map_);
             kfs.reserve(map_.keyframe_order.size());
             for (const uint32_t id : map_.keyframe_order) {
                 if (auto kf = map_.getKeyframe(id); kf && !kf->erased) {
@@ -11974,6 +11984,7 @@ namespace lfs::slam::engine {
                     const double dt = b.timestamp - a.timestamp;
                     if (a.clip_id != b.clip_id || a.mono_camera_index != b.mono_camera_index ||
                         a.spanning_root != b.spanning_root || !(dt > 0.0 && dt <= 2.0) ||
+                        !sameTrajectorySegment(segment_starts, a.frame_id, b.frame_id) ||
                         !a.pose_cw.center().allFinite() || !b.pose_cw.center().allFinite() ||
                         (j < i && retained_loops.contains(a.id)) || (j > i && retained_loops.contains(b.id))) {
                         continuous = false;
@@ -12110,13 +12121,16 @@ namespace lfs::slam::engine {
                     const double max_nbr_ang = std::clamp(std::max(25.0, 1.35 * med_rot_step_deg), 25.0, 55.0);
                     bool accept_pose = (opt.inliers >= 15 && min_nbr_ang <= max_nbr_ang);
                     constexpr size_t kMinChordInliers = 25;
+                    std::optional<size_t> left_ni, right_ni;
+                    std::vector<uint32_t> retry_links;
                     const auto supported_by_both = [&](const size_t left, const size_t right) {
-                        // No global BA follows a retry. Require distinct inlier matches from
-                        // each bracketing view, not just landmarks visible in both.
+                        // Only count inlier matches that survive slot conflicts in the final assignment.
                         std::vector<uint32_t> inlier_lm(kf->observations.size());
-                        for (size_t k = 0; k < pose_obs.size(); ++k)
-                            if (!pose_obs[k].outlier)
-                                inlier_lm[pnp_obs[k].obs_index] = lm_ids[k];
+                        for (size_t k = 0; k < pose_obs.size(); ++k) {
+                            const auto oi = pnp_obs[k].obs_index;
+                            if (!pose_obs[k].outlier && retry_links[oi] == lm_ids[k])
+                                inlier_lm[oi] = lm_ids[k];
+                        }
                         size_t supported = 0;
                         for (size_t b = 0; b < batch.size(); ++b) {
                             const auto ni = nbr_indices[b];
@@ -12139,7 +12153,6 @@ namespace lfs::slam::engine {
                         // and moves the keyframe significantly closer to the unflagged chord.
                         accept_pose = false;
                         if (opt.inliers >= kMinChordInliers) {
-                            std::optional<size_t> left_ni, right_ni;
                             for (const size_t ni : nbr_indices) {
                                 if (ni < i)
                                     left_ni = left_ni ? std::max(*left_ni, ni) : ni;
@@ -12157,8 +12170,7 @@ namespace lfs::slam::engine {
                                         (1.0 - alpha) * lkf->pose_cw.center() + alpha * rkf->pose_cw.center();
                                     const double old_dev = (kf->pose_cw.center() - c_interp).norm();
                                     const double new_dev = (opt.pose_cw.center() - c_interp).norm();
-                                    accept_pose = new_dev < 0.65 * old_dev && old_dev > 0.25 * med_step &&
-                                                  (!retry_loops || supported_by_both(*left_ni, *right_ni));
+                                    accept_pose = new_dev < 0.65 * old_dev && old_dev > 0.25 * med_step;
                                 }
                             }
                         }
@@ -12166,10 +12178,10 @@ namespace lfs::slam::engine {
                     if (retry_loops && stop_.stop_requested())
                         break;
                     if (accept_pose) {
-                        kf->pose_cw = opt.pose_cw;
-                        std::vector<uint32_t> retry_links;
                         if (retry_loops)
                             retry_links = kf->landmark_ids;
+                        else
+                            kf->pose_cw = opt.pose_cw;
                         for (uint32_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
                             const uint32_t lm_id = kf->landmark_ids[oi];
                             if (lm_id == 0)
@@ -12179,7 +12191,7 @@ namespace lfs::slam::engine {
                             if (!lm ||
                                 !camera_.projectRig(
                                     camera_.effectiveSensor(kf->observations[oi].sensor, kf->mono_camera_index),
-                                    kf->pose_cw * lm->position, uv, false) ||
+                                    opt.pose_cw * lm->position, uv, false) ||
                                 (uv - kf->observations[oi].pixel).squaredNorm() > 144.0) {
                                 if (retry_loops)
                                     retry_links[oi] = 0;
@@ -12203,8 +12215,12 @@ namespace lfs::slam::engine {
                                     map_.updateLandmarkGeometry(*lm);
                             }
                         }
-                        if (retry_loops)
+                        if (retry_loops) {
+                            if (!left_ni || !right_ni || !supported_by_both(*left_ni, *right_ni) || stop_.stop_requested())
+                                continue;
+                            kf->pose_cw = opt.pose_cw;
                             map_.reassignObservations(kf->id, retry_links);
+                        }
                         map_.updateCovisibility(kf->id);
                         map_.markKeyframePoseDirty(kf->id);
                         did_repair = true;
