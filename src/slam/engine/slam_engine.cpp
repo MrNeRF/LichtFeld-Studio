@@ -11769,41 +11769,40 @@ namespace lfs::slam::engine {
         return true;
     }
 
+    namespace {
+        bool hasPostBaSupport(const SlamMap& map, const CameraModel& camera, const Keyframe& kf) {
+            size_t valid = 0;
+            for (size_t i = 0; i < kf.landmark_ids.size(); ++i) {
+                const uint32_t lm_id = kf.landmark_ids[i];
+                if (lm_id == 0)
+                    continue;
+                const auto lm = map.getLandmark(lm_id);
+                if (!lm)
+                    continue;
+                const auto& obs = kf.observations[i];
+                const unsigned s = camera.effectiveSensor(obs.sensor, kf.mono_camera_index);
+                Eigen::Vector2d uv;
+                const bool projected =
+                    (camera.isMultiCameraRig() && s < kf.sensor_poses_cw.size())
+                        ? camera.projectSensor(s, kf.sensor_poses_cw[s] * lm->position, uv, false)
+                        : camera.projectRig(s, kf.pose_cw * lm->position, uv, false);
+                if (projected && (uv - obs.pixel).squaredNorm() <= 144.0 && ++valid >= 12)
+                    return true;
+            }
+            return false;
+        }
+    } // namespace
+
     void SlamEngine::finalizeDegenerateKeyframes(const bool repair_loop_anchors) {
         std::unordered_set<uint32_t> retained_loops;
         {
             std::lock_guard lock(map_.mutex);
             std::vector<uint32_t> to_prune;
             for (const uint32_t id : map_.keyframe_order) {
-                if (id == map_.keyframe_order.front() && !repair_loop_anchors)
+                if (id == map_.keyframe_order.front())
                     continue;
                 const auto kf = map_.getKeyframe(id);
-                if (!kf || kf->erased)
-                    continue;
-                size_t valid = 0;
-                for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
-                    const uint32_t lm_id = kf->landmark_ids[i];
-                    if (lm_id == 0)
-                        continue;
-                    if (const auto lm = map_.getLandmark(lm_id)) {
-                        const unsigned s =
-                            camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index);
-                        Eigen::Vector2d uv;
-                        const bool projected =
-                            (camera_.isMultiCameraRig() && s < kf->sensor_poses_cw.size())
-                                ? camera_.projectSensor(s, kf->sensor_poses_cw[s] * lm->position, uv, false)
-                                : camera_.projectRig(s, kf->pose_cw * lm->position, uv, false);
-                        if (projected && (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
-                            ++valid;
-                    }
-                }
-                // Bootstrap poses cannot be pruned or repaired, but a degenerate one
-                // must still veto a retry that would use it as a reference.
-                if (valid >= 12)
-                    continue;
-                if (id == map_.keyframe_order.front())
-                    retained_loops.insert(id);
-                else
+                if (kf && !kf->erased && !hasPostBaSupport(map_, camera_, *kf))
                     to_prune.push_back(id);
             }
             if (!to_prune.empty() && map_.numKeyframes() > to_prune.size() + 3) {
@@ -11813,7 +11812,7 @@ namespace lfs::slam::engine {
                     const auto kept = map_.getKeyframe(id);
                     if (!kept)
                         ++removed;
-                    else if (repair_loop_anchors && (kept->loop_anchor || id <= 2))
+                    else if (repair_loop_anchors && id > 2 && kept->loop_anchor)
                         retained_loops.insert(id);
                 }
                 if (removed > 0) {
@@ -11987,15 +11986,20 @@ namespace lfs::slam::engine {
                     if (a.clip_id != b.clip_id || a.mono_camera_index != b.mono_camera_index ||
                         a.spanning_root != b.spanning_root || !(dt > 0.0 && dt <= 2.0) ||
                         !sameTrajectorySegment(segment_starts, a.frame_id, b.frame_id) ||
-                        !a.pose_cw.center().allFinite() || !b.pose_cw.center().allFinite() ||
-                        (j < i && retained_loops.contains(a.id)) || (j > i && retained_loops.contains(b.id))) {
+                        !a.pose_cw.center().allFinite() || !b.pose_cw.center().allFinite()) {
                         continuous = false;
                         break;
                     }
                 }
                 const auto& left = *kfs[i - 2].kf;
                 const auto& right = *kfs[i + 3].kf;
-                if (continuous && !off_chord(left, *kfs[i - 1].kf, right) && !off_chord(left, *kfs[i + 2].kf, right)) {
+                if (!continuous || off_chord(left, *kfs[i - 1].kf, right) || off_chord(left, *kfs[i + 2].kf, right))
+                    continue;
+                // Pruning can also erase two-view tracks from surviving references,
+                // including bootstrap poses. Check only this pair's four references.
+                std::lock_guard lock(map_.mutex);
+                if (hasPostBaSupport(map_, camera_, left) && hasPostBaSupport(map_, camera_, *kfs[i - 1].kf) &&
+                    hasPostBaSupport(map_, camera_, *kfs[i + 2].kf) && hasPostBaSupport(map_, camera_, right)) {
                     kfs[i].retry = kfs[i + 1].retry = true;
                 }
             }

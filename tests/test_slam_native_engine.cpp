@@ -19445,6 +19445,8 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                           Disabled,
                           ThreeAnchors,
                           BootstrapTriple,
+                          PrunedBelowThreshold,
+                          PrunedAtThreshold,
                           ReassignTwoView,
                           OccupiedSlot,
                           SegmentBreak,
@@ -19453,6 +19455,7 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
     for (const auto scenario : {Scenario::BrokenPair, Scenario::SupportedTurn, Scenario::SparseTurn, Scenario::BentNeighbor,
                                 Scenario::Reset, Scenario::Gap, Scenario::WeakNeighbor, Scenario::Partial,
                                 Scenario::Unprotected, Scenario::Disabled, Scenario::ThreeAnchors, Scenario::BootstrapTriple,
+                                Scenario::PrunedBelowThreshold, Scenario::PrunedAtThreshold,
                                 Scenario::ReassignTwoView, Scenario::OccupiedSlot, Scenario::SegmentBreak, Scenario::SingleSpike}) {
         SCOPED_TRACE(int(scenario));
         auto observed = truth;
@@ -19462,7 +19465,8 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             observed[8].t.y() = 0.16;
         }
         auto poses = observed;
-        const size_t first = scenario == Scenario::BootstrapTriple ? 2 : 9;
+        const bool prune = scenario == Scenario::PrunedBelowThreshold || scenario == Scenario::PrunedAtThreshold;
+        const size_t first = scenario == Scenario::BootstrapTriple || prune ? 2 : 9;
         const bool triple = scenario == Scenario::ThreeAnchors || scenario == Scenario::BootstrapTriple;
         poses[first].t.y() = 0.52;
         if (scenario != Scenario::SingleSpike)
@@ -19496,6 +19500,20 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
                 for (uint32_t j = scenario == Scenario::WeakNeighbor ? 24 : 4; j < kf->landmark_ids.size(); ++j)
                     map.removeObservation(kf->id, j);
             }
+        }
+        if (prune) {
+            // KF1 loses a two-view track when the last keyframe is pruned. Keep
+            // one extra link with a bad projection so link count alone won't do.
+            const uint32_t valid = scenario == Scenario::PrunedAtThreshold ? 12 : 11;
+            map.getKeyframe(order.front())->observations[valid].pixel.x() += 30.0;
+            for (uint32_t j = valid + 1; j < points.size(); ++j)
+                map.removeObservation(order.front(), j);
+            for (uint32_t j = 0; j < points.size(); ++j)
+                map.removeObservation(order.back(), j);
+            const auto track = map.createLandmark(points.back(), order.front(), {0.5f, 0.5f, 0.5f});
+            const auto slot = static_cast<uint32_t>(points.size() - 1);
+            map.addObservation(order.front(), slot, track->id);
+            map.addObservation(order.back(), slot, track->id);
         }
         if (scenario == Scenario::SegmentBreak) {
             // Relocalization on a non-keyframe within the same root.
@@ -19580,6 +19598,10 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
         Access::finalizeDegenerateKeyframes(engine, scenario != Scenario::Disabled);
         if (scenario == Scenario::BootstrapTriple || scenario == Scenario::SegmentBreak)
             EXPECT_EQ(map.geometry_version, version);
+        if (prune) {
+            EXPECT_EQ(map.getKeyframe(order.front())->landmark_ids.back(), 0u);
+            EXPECT_EQ(map.geometry_version, version + (scenario == Scenario::PrunedAtThreshold ? 2 : 1));
+        }
         if (blocked) {
             // The second anchor has all 25 matches available and can add a third view.
             EXPECT_EQ(map.geometry_version, version + 1);
@@ -19609,17 +19631,17 @@ TEST(SlamNativeEngine, PostBaRepairRecoversConsecutiveSpikesOnlyWithReliableNeig
             map.updateLandmarkGeometry(*retained);
             EXPECT_LT((retained->mean_normal - repaired_normal).norm(), 1e-12);
         }
-        ASSERT_EQ(map.numKeyframes(), poses.size() - (scenario == Scenario::Unprotected ? 2u : 0u));
+        ASSERT_EQ(map.numKeyframes(), poses.size() - (scenario == Scenario::Unprotected ? 2u : 0u) - prune);
         EXPECT_EQ(map.numLandmarks(), points.size() + (blocked ? 1u : 0u));
         for (size_t i = 0; i < poses.size(); ++i) {
             const auto kf = map.getKeyframe(order[i]);
-            if (scenario == Scenario::Unprotected && (i == 9 || i == 10)) {
+            if ((scenario == Scenario::Unprotected && (i == 9 || i == 10)) || (prune && i + 1 == poses.size())) {
                 EXPECT_FALSE(kf);
                 continue;
             }
             ASSERT_TRUE(kf);
             const bool repair = scenario == Scenario::BrokenPair || scenario == Scenario::SingleSpike ||
-                                scenario == Scenario::ReassignTwoView ||
+                                scenario == Scenario::ReassignTwoView || scenario == Scenario::PrunedAtThreshold ||
                                 (scenario == Scenario::Partial && i == 9) ||
                                 (scenario == Scenario::OccupiedSlot && i == 10);
             const auto& expected = repair ? observed[i] : poses[i];
