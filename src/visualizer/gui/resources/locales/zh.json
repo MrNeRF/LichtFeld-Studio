@@ -1244,6 +1244,7 @@
     "zoom": "缩放"
   },
   "preferences": {
+    "default_focal_length_hint": "新项目的焦距（10–200 mm）。应用默认值时会保留当前焦距。",
     "marketplace": "插件市场",
     "marketplace_layout": "布局",
     "marketplace_git_checkout_description": "通过 Git 克隆而非源码压缩包安装，可在插件文件夹中查看更改并使用 Git 工具。需要安装 Git；否则使用源码压缩包。",

@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Brennweite für neue Projekte (10–200 mm). Beim Anwenden der Vorgaben bleibt die aktuelle Brennweite erhalten.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Ansicht",
     "marketplace_git_checkout_description": "Installiert einen Git-Klon statt eines Quellarchivs. So können Sie Änderungen prüfen und Git-Werkzeuge im Plugin-Ordner nutzen. Erfordert Git; andernfalls wird ein Archiv verwendet.",

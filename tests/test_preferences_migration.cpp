@@ -728,9 +728,10 @@ TEST(PreferencesMigration, DamagedRenderingDefaultDoesNotDiscardValidFields) {
     const auto paths = lfs::core::UserPaths::resolve();
     ASSERT_TRUE(paths);
     ASSERT_TRUE(paths->ensureDirectories());
-    writePreferences(*paths, {{"rendering_defaults", {{"show_grid", false}, {"axes_size", "bad"}, {"selection_color_preview", {0, 2, 0}}, {"lod_pool_vram_fraction", 0.3}}}});
+    writePreferences(*paths, {{"rendering_defaults", {{"show_grid", false}, {"axes_size", "bad"}, {"focal_length_mm", "bad"}, {"selection_color_preview", {0, 2, 0}}, {"lod_pool_vram_fraction", 0.3}}}});
     const auto values = json::parse(lfs::vis::UserPreferences::instance().renderingDefaults());
     EXPECT_EQ(values["show_grid"], false);
+    EXPECT_EQ(values["focal_length_mm"], 35.0);
     EXPECT_EQ(values["axes_size"], lfs::vis::RenderSettings{}.axes_size);
     EXPECT_NEAR(values["lod_pool_vram_fraction"].get<float>(), 0.3f, 0.00001f);
     EXPECT_EQ(values["selection_color_preview"],

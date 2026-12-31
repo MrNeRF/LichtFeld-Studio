@@ -213,7 +213,7 @@ class RenderingDefaultsSection:
                 normalize = normalize_integer_text if isinstance(default, int) else normalize_decimal_text
                 value = float(normalize(value))
                 # The native preferences store clamps focal length to the lens limits.
-                if not math.isfinite(value) or (prop in RANGES and not RANGES[prop][0] <= value <= RANGES[prop][1]):
+                if not math.isfinite(value) or (prop != "focal_length_mm" and not RANGES[prop][0] <= value <= RANGES[prop][1]):
                     raise ValueError("Out of range")
                 if isinstance(default, int):
                     if not value.is_integer():

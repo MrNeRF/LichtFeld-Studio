@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Brandpuntsafstand voor nieuwe projecten (10–200 mm). Bij het toepassen van de standaardinstellingen blijft de huidige brandpuntsafstand behouden.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Indeling",
     "marketplace_git_checkout_description": "Installeert een Git-kloon in plaats van een bronarchief, zodat je wijzigingen kunt bekijken en Git in de pluginmap kunt gebruiken. Vereist Git; anders wordt een archief gebruikt.",
