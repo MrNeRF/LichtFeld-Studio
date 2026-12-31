@@ -1600,6 +1600,18 @@
     "render_modes": "Modos de renderizado"
   },
   "transform": {
+    "bake_done": "Transformación aplicada. Nodos actualizados: {}",
+    "bake_empty": "No se han seleccionado transformaciones de nodos que se puedan aplicar",
+    "bake_training": "No se pueden aplicar transformaciones durante el entrenamiento o su detención. Detén el entrenamiento y espera a que termine.",
+    "bake_missing": "Nodo no encontrado",
+    "bake_cameras": "El conjunto de datos contiene cámaras. Esta operación no transforma sus parámetros extrínsecos.",
+    "bake_children": "No se puede aplicar la transformación al conjunto de datos con nodos hijos bloqueados",
+    "bake_sh": "No se puede aplicar la rotación al nodo de splats con SH de grado superior a 3",
+    "bake_frames": "No se puede aplicar la transformación a una secuencia PLY con fotogramas bloqueados",
+    "bake_motion": "No se puede aplicar una escala no uniforme o reflejada al movimiento temporal",
+    "scale_done": "Escala aplicada: {}×",
+    "scale_locked": "Todos los objetivos están bloqueados.",
+    "scale_failed": "No se han podido escalar los elementos seleccionados.",
     "scale_apriltag": "Escalar escena con AprilTags",
     "node": "Nodo: %s",
     "world": "Mundo",

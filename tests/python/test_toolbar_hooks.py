@@ -3102,8 +3102,11 @@ def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch
     assert model.bound_funcs["scale_distance_can_reset"]() is False
 
 
-@pytest.mark.parametrize(("applied", "expect_closed"), [(True, True), (False, False)])
-def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, applied, expect_closed):
+@pytest.mark.parametrize(("text", "target", "applied"), [
+    ("2.5", 2.5, True), ("2.5", 2.5, False), ("0", 0.0, False),
+    ("bad", 0.0, False), ("-2", -2.0, False),
+])
+def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, text, target, applied):
     module, _hook_calls, _remove_calls = toolbar_module
     lf_stub = sys.modules["lichtfeld"]
     apply_calls = []
@@ -3120,12 +3123,15 @@ def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkey
 
     controller = module._ViewportToolbarController()
     controller._scale_distance_points = 2
-    controller._scale_distance_target_str = "2.5"
+    controller._scale_distance_target_str = text
 
     controller._apply_scale_distance()
 
-    assert apply_calls == [2.5]
-    assert bool(clear_calls) is expect_closed
+    assert apply_calls == [target]
+    assert bool(clear_calls) is applied
+    if not applied:
+        assert controller._scale_distance_target_str == text
+        assert controller._scale_distance_points == 2
 
 
 @pytest.mark.parametrize("render_selector_open", [False, True])

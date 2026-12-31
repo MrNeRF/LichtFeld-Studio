@@ -1611,6 +1611,18 @@
     "render_modes": "Render modları"
   },
   "transform": {
+    "bake_done": "Dönüşüm uygulandı. Güncellenen düğüm sayısı: {}",
+    "bake_empty": "Uygulanabilecek bir düğüm dönüşümü seçilmedi",
+    "bake_training": "Eğitim sürerken veya durdurulurken dönüşüm uygulanamaz. Eğitimi durdurup tamamlanmasını bekleyin.",
+    "bake_missing": "Düğüm bulunamadı",
+    "bake_cameras": "Veri kümesi kameralar içeriyor. Bu işlem kameraların dış parametrelerini dönüştürmez.",
+    "bake_children": "Kilitli alt düğümler içeren veri kümesine dönüşüm uygulanamaz",
+    "bake_sh": "SH derecesi 3’ten büyük olan splat düğümüne döndürme uygulanamaz",
+    "bake_frames": "Kilitli kareler içeren PLY dizisine dönüşüm uygulanamaz",
+    "bake_motion": "Zamansal harekete eşit olmayan veya yansıtılmış ölçek uygulanamaz",
+    "scale_done": "{} kat ölçeklendi",
+    "scale_locked": "Tüm hedefler kilitli.",
+    "scale_failed": "Seçili hedefler ölçeklenemedi.",
     "scale_apriltag": "Sahneyi AprilTag'lerle ölçekle",
     "node": "Node: %s",
     "world": "Dünya",

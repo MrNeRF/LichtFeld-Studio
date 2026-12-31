@@ -370,6 +370,45 @@ namespace lfs::vis::op {
         EXPECT_EQ(targetTransform(), scaled_transform);
     }
 
+    TEST_F(ScaleDistanceOperatorTest, RejectionsKeepPointsAndHistoryAndAllowRetry) {
+        setPickedPoints({{0, 0, 0}, {2, 0, 0}});
+        const auto original = targetTransform();
+        auto& state = services().scaleDistancePointPick();
+        const auto reject = [&](float distance) {
+            state.clearStatusMessage();
+            EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, distance), OperatorResult::RUNNING_MODAL);
+            EXPECT_NE(state.getStatusMessage(), nullptr);
+            EXPECT_EQ(state.getPickedPoints().size(), 2u);
+            EXPECT_EQ(targetTransform(), original);
+            EXPECT_EQ(undoHistory().undoCount(), 0u);
+        };
+        reject(0.0f);
+        manager_->getScene().setNodeLocked("target", true);
+        reject(6.0f);
+        manager_->getScene().setNodeLocked("target", false);
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::FINISHED);
+        EXPECT_EQ(undoHistory().undoCount(), 1u);
+    }
+
+    TEST_F(ScaleDistanceOperatorTest, RejectsInheritedLocksAndSingularParents) {
+        auto& scene = manager_->getScene();
+        const auto parent = scene.addGroup("parent");
+        scene.addGroup("child", parent);
+        manager_->selectNode("child");
+        setPickedPoints({{0, 0, 0}, {2, 0, 0}});
+        auto& state = services().scaleDistancePointPick();
+        scene.setNodeLocked("parent", true);
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::RUNNING_MODAL);
+        EXPECT_NE(state.getStatusMessage(), nullptr);
+        state.clearStatusMessage();
+        scene.setNodeLocked("parent", false);
+        scene.setNodeTransform(parent, glm::mat4(0.0f));
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::RUNNING_MODAL);
+        EXPECT_NE(state.getStatusMessage(), nullptr);
+        EXPECT_EQ(state.getPickedPoints().size(), 2u);
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
     TEST_F(ScaleDistanceOperatorTest, ClearRemovesPickedPoints) {
         setPickedPoints({{0.0f, 0.0f, 0.0f}, {1.0f, 2.0f, 3.0f}});
         EXPECT_EQ(services().scaleDistancePointPick().getPickedPoints().size(), 2u);
