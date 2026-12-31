@@ -1741,6 +1741,8 @@ class _ViewportToolbarController:
         self._selection_controls.unmount()
         self._transform_controls.unmount()
         self._speed_fields.unmount()
+        for prop in self._SPEED_FIELDS:
+            self._speed_fields.set_spec(prop, self._MOVE_SPEED)
         self._speed_state = (0.0, False, False)
 
     def _set_speed(self, prop, value):

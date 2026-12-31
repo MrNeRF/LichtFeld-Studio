@@ -979,9 +979,10 @@ namespace lfs::vis {
                 secondary.camera.setWasdSpeed(navigation_speed);
             }
         }
+        // The secondary viewport may have changed even if the primary already matched.
+        publish_viewport_toolbar_generation();
         const float new_wasd_speed = viewport_.camera.getWasdSpeed();
         if (std::abs(new_wasd_speed - prev_wasd_speed) > 1e-6f) {
-            publish_viewport_toolbar_generation();
             ui::SpeedChanged{
                 .current_speed = new_wasd_speed,
                 .max_speed = viewport_.camera.getMaxWasdSpeed()}
@@ -5038,9 +5039,9 @@ namespace lfs::vis {
         auto& camera = activeKeyboardViewport().camera;
         const float previous = camera.getWasdSpeed();
         camera.setWasdSpeed(speed);
+        ui::SpeedChanged{.current_speed = camera.getWasdSpeed(), .max_speed = camera.getMaxWasdSpeed()}.emit();
         if (previous == camera.getWasdSpeed())
             return;
-        ui::SpeedChanged{.current_speed = camera.getWasdSpeed(), .max_speed = camera.getMaxWasdSpeed()}.emit();
         publish_viewport_toolbar_generation();
         if (auto* const viewer = lfs::python::get_visualizer())
             viewer->projectMarkSessionChapterCommitted("VIEW");

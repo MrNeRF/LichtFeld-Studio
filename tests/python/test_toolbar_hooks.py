@@ -3102,7 +3102,7 @@ def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch
     assert model.bound_funcs["scale_distance_can_reset"]() is False
 
 
-def test_movement_scrub_tracks_keyboard_mode_and_panel_without_changing_preferences(toolbar_module, monkeypatch):
+def test_movement_scrub_follows_mode_rejects_stale_panel_and_resets_range(toolbar_module, monkeypatch):
     module, *_ = toolbar_module
     ui = sys.modules["lichtfeld"].ui
     state = [1.2, False, False]
@@ -3134,6 +3134,12 @@ def test_movement_scrub_tracks_keyboard_mode_and_panel_without_changing_preferen
     assert writes[-1] == (0.35, True, True)
     assert secondary() == 0.35
     assert not controller._sync_speed()
+    fields = controller._speed_fields
+    for prop in controller._SPEED_FIELDS:
+        assert fields._snap_value(fields._specs[prop], 0.6) == 0.6
+    controller.reset()
+    for prop in controller._SPEED_FIELDS:
+        assert fields._specs[prop] == controller._MOVE_SPEED
 
 
 @pytest.mark.parametrize(("applied", "expect_closed"), [(True, True), (False, False)])

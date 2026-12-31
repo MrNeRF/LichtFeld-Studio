@@ -359,6 +359,11 @@ namespace lfs::vis {
         EXPECT_EQ(secondary.camera.t, before);
         controller.setMovementSpeed(std::numeric_limits<float>::quiet_NaN());
         EXPECT_FLOAT_EQ(controller.movementSpeed(), 0.6f);
+        controller.setMovementSpeed(1000.f);
+        controller.handleKey(input::KEY_EQUAL, input::ACTION_PRESS, input::KEYMOD_CTRL);
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 1000.f);
+        EXPECT_EQ(secondary.camera.t, before);
+        controller.setMovementSpeed(0.6f);
         for (auto mode : {Mode::Orbit, Mode::Trackball, Mode::FPV, Mode::Drone}) {
             ASSERT_TRUE(controller.setCameraNavigationMode(mode));
             EXPECT_FLOAT_EQ(controller.movementSpeed(), 12.5f);
