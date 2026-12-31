@@ -208,6 +208,9 @@ def test_concurrent_instance_does_not_consume_live_marker(
         marker.touch()
         assert manager.load_startup(name)
         assert marker.exists()
+        assert manager.unload(name)
+        assert manager.load(name)
+        assert marker.exists()
 
 
 def test_cancel_after_import_rolls_back_module(
