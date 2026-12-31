@@ -114,6 +114,11 @@ namespace lfs::vis::gui {
             (void)indicator.update(past, true, false);
         }
 
+        static void showSpeeds(RmlStatusBar& status_bar, float wasd, float zoom) {
+            const auto now = std::chrono::steady_clock::now();
+            status_bar.speed_state_ = {.wasd_speed = wasd, .zoom_speed = zoom, .wasd_start = now, .zoom_start = now, .wasd_visible = true, .zoom_visible = true};
+        }
+
         static void postError(RmlStatusBar& status_bar) {
             status_bar.status_message_.post("startup error", ErrorNoticeLevel::Error);
         }
@@ -645,6 +650,25 @@ namespace {
         context_->Update();
         EXPECT_FALSE(track->IsVisible(true));
         EXPECT_FALSE(track->IsClassSet("is-active"));
+    }
+
+    TEST_F(StatusBarFitTest, SpeedOverlaysDistinguishLowStepsAndKeepHighSpeedsCompact) {
+        using namespace lfs::vis;
+        using namespace lfs::vis::gui;
+        VisualizerImpl viewer(ViewerOptions{.deferred_startup = ViewerOptions::DeferredStartup{}});
+        const UIContext ui{.viewer = &viewer};
+        const PanelDrawContext ctx{.ui = &ui};
+        const auto check = [&](float wasd, float zoom, std::string_view wasd_suffix, std::string_view zoom_suffix) {
+            RmlStatusBarTestAccess::showSpeeds(status_bar_, wasd, zoom);
+            RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+            const auto& model = RmlStatusBarTestAccess::model(status_bar_);
+            EXPECT_TRUE(model.wasd_text.ends_with(wasd_suffix)) << model.wasd_text;
+            EXPECT_TRUE(model.zoom_text.ends_with(zoom_suffix)) << model.zoom_text;
+        };
+        check(1.0f, 1.44f, ": 1.0", ": 1.4");
+        check(1.2f, 1.048258f, ": 1.2", ": 1.05");
+        check(1.44f, 1.0f, ": 1.4", ": 1.0");
+        check(10.0f, 100.0f, ": 10", ": 100");
     }
 
     TEST_F(StatusBarFitTest, StartupFeedbackSchedulesRevealAndYieldsToStatusError) {
