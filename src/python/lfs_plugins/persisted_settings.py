@@ -16,8 +16,8 @@ _log = logging.getLogger(__name__)
 _backup_sequence = itertools.count()
 
 
-def load_object(path: Path) -> tuple[dict, bool]:
-    """Return an object and whether an existing file needs a backup before writing."""
+def load_object(path: Path) -> tuple[dict, bool | None]:
+    """Return values and the backup requirement. None means unsafe to overwrite."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -25,9 +25,12 @@ def load_object(path: Path) -> tuple[dict, bool]:
         return raw, False
     except FileNotFoundError:
         return {}, False
-    except (OSError, ValueError, UnicodeError) as error:
+    except OSError as error:
+        _log.warning("Could not read settings from %s: %s", path, error)
+        return {}, None
+    except ValueError as error:
         _log.warning("Could not load settings from %s: %s", path, error)
-        return {}, path.exists()
+        return {}, True
 
 
 def _backup_corrupt(path: Path, backup_root: Path, category: str) -> Path:
@@ -50,10 +53,35 @@ def _backup_corrupt(path: Path, backup_root: Path, category: str) -> Path:
     raise OSError(f"No backup name available for {path}")
 
 
-def write_object(path: Path, values: dict, *, damaged: bool = False,
+def _publish(temporary: Path, path: Path) -> None:
+    if os.name != "nt":
+        os.replace(native_path(temporary), native_path(path))
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    # Keep the existing DACL even when saving from an elevated process.
+    # Never ignore ACL merge errors or fall back to replacing the destination.
+    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                        wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+    replace.restype = wintypes.BOOL
+    if not replace(native_path(path), native_path(temporary), None, 0, None, None):
+        error = ctypes.get_last_error()
+        if error != 2:  # ERROR_FILE_NOT_FOUND
+            raise ctypes.WinError(error)
+        # A new file inherits from the same directory. On Windows rename
+        # also fails safely if another writer created the file in the meantime.
+        os.rename(native_path(temporary), native_path(path))
+
+
+def write_object(path: Path, values: dict, *, damaged: bool | None = False,
                  backup_root: Path | None = None,
                  backup_category: str = "corrupt-settings") -> None:
     """Publish atomically; a damaged original must be copied first."""
+    if damaged is None:
+        raise OSError(f"Cannot overwrite unreadable settings at {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     if damaged and path.exists():
         resolved_backup_root = backup_root or Path(os.environ.get(
@@ -68,7 +96,7 @@ def write_object(path: Path, values: dict, *, damaged: bool = False,
             json.dump(values, output, indent=2, ensure_ascii=False)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(native_path(temporary), native_path(path))
+        _publish(temporary, path)
         temporary = None
     finally:
         if temporary is not None:

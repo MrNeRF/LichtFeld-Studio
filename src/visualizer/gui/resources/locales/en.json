@@ -3023,6 +3023,7 @@
     "confirm_uninstall_yes": "Yes",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Load on Startup",
+    "settings_unreadable": "Cannot read settings. Check permissions.",
     "view.grid": "Grid view",
     "view.list": "List view",
     "registry_loaded.one": "Registry loaded: {count} plugin in the marketplace catalog.",

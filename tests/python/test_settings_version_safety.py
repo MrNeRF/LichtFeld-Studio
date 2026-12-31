@@ -33,8 +33,9 @@ def test_gallery_damaged_file_is_backed_up_before_write(tmp_path, monkeypatch, c
 
 
 @pytest.mark.parametrize('contents', ['null', '42', '{"enabled":'])
-def test_settings_invalid_file_defaults_and_backs_up_before_write(tmp_path, contents):
+def test_settings_invalid_file_defaults_and_backs_up_before_write(tmp_path, contents, monkeypatch):
     from lfs_plugins.settings import PluginSettings
+    monkeypatch.setenv('LFS_RESOLVED_DATA_DIR', str(tmp_path / 'data'))
     settings_root = tmp_path / 'plugins'
     path = settings_root / 'settings_plugin' / 'settings.json'
     path.parent.mkdir(parents=True)
@@ -47,6 +48,57 @@ def test_settings_invalid_file_defaults_and_backs_up_before_write(tmp_path, cont
         'reset-corrupt-plugin-settings-*/settings.json'))
     assert len(backups) == 1
     assert backups[0].read_text() == contents
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_unreadable_plugin_settings_are_not_backed_up_or_replaced(tmp_path, monkeypatch, cached):
+    from lfs_plugins.settings import PluginSettings
+    from lfs_plugins import persisted_settings
+
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path / "data"))
+    settings = PluginSettings("sample", tmp_path)
+    path = tmp_path / "sample" / "settings.json"
+    path.parent.mkdir()
+    original = '{"load_on_startup":true,"other":42}'
+    path.write_text(original)
+    if cached:
+        assert settings.get("load_on_startup", False)
+
+    def denied(*args, **kwargs):
+        raise PermissionError("access denied")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(type(path), "read_text", denied)
+        _, damaged = persisted_settings.load_object(path)
+        assert not damaged
+        with pytest.raises(OSError):
+            persisted_settings.write_object(path, {}, damaged=damaged)
+        if cached:
+            assert not settings.delete("other")
+        settings.set("load_on_startup", False)
+        settings.update({"pending": True})
+        assert settings.get("pending") is None
+        settings.clear()
+        assert not settings.get("load_on_startup", False)
+    assert path.read_text() == original
+    assert not (tmp_path / "data" / "backups").exists()
+    assert settings.get("load_on_startup", False)
+    settings.set("new", 1)
+    assert json.loads(path.read_text()) == dict(json.loads(original), new=1)
+
+
+def test_unreadable_gallery_preferences_are_not_overwritten(tmp_path, monkeypatch):
+    from lfs_plugins.gallery_preferences import set_preference
+
+    path = tmp_path / "preferences.json"
+    path.write_text('{"future":42}')
+    with monkeypatch.context() as blocked:
+        def denied(*args, **kwargs):
+            raise PermissionError("access denied")
+        blocked.setattr(type(path), "read_text", denied)
+        with pytest.raises(OSError):
+            set_preference("posterCacheMiB", 128, tmp_path)
+    assert path.read_text() == '{"future":42}'
 
 
 def test_plugin_settings_preserve_future_fields_from_both_writers(tmp_path):

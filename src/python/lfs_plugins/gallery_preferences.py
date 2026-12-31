@@ -72,8 +72,8 @@ def set_preference(key, value, root=None):
             return
         values[key] = value
         raw, damaged = load_object(path)
-        damaged = damaged or ("version" in raw and
-                              (type(raw["version"]) is not int or raw["version"] < 0))
+        if "version" in raw and (type(raw["version"]) is not int or raw["version"] < 0):
+            damaged = True
         if type(raw.get("version")) is int and raw["version"] > VERSION:
             raw[key] = value
         else:

@@ -3025,6 +3025,7 @@
     "confirm_uninstall_yes": "Sì",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Carica all'avvio",
+    "settings_unreadable": "Impostazioni illeggibili. Verifica i permessi.",
     "view.grid": "Vista a griglia",
     "view.list": "Vista a elenco",
     "registry_loaded.one": "Registro caricato: {count} plugin nel catalogo del marketplace.",

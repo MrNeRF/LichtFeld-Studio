@@ -3023,6 +3023,7 @@
     "confirm_uninstall_yes": "Evet",
     "confirm_uninstall_no": "Hayır",
     "load_on_startup": "Başlangıçta yükle",
+    "settings_unreadable": "Ayarlar okunamıyor. İzinleri kontrol edin.",
     "view.grid": "Izgara görünümü",
     "view.list": "Liste görünümü",
     "registry_loaded.one": "Kayıt deposu yüklendi: mağaza kataloğunda {count} eklenti var.",

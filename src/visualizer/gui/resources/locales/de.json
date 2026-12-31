@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "Ja",
     "confirm_uninstall_no": "Nein",
     "load_on_startup": "Beim Start laden",
+    "settings_unreadable": "Einstellungen nicht lesbar. Zugriffsrechte prüfen.",
     "view.grid": "Rasteransicht",
     "view.list": "Listenansicht",
     "registry_loaded.one": "Registry geladen: {count} Plugin im Marketplace-Katalog.",

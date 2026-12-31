@@ -28,9 +28,14 @@ class PluginSettings:
             "LFS_RESOLVED_DATA_DIR", settings_dir.parent / "data")) / "backups"
         self._data: Dict[str, Any] = {}
         self._loaded = False
+        self._read_failed = False
         self._snapshot: Dict[str, Any] = {}
-        self._clear_all = False
         self._lock = threading.Lock()
+
+    @property
+    def read_failed(self) -> bool:
+        """Whether the last attempt to read these settings failed."""
+        return self._read_failed
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -38,33 +43,39 @@ class PluginSettings:
         with self._lock:
             if self._loaded:
                 return
-            self._data, _ = load_object(self._file)
+            self._data, damaged = load_object(self._file)
             self._snapshot = copy.deepcopy(self._data)
-            self._loaded = True
+            self._read_failed = damaged is None
+            self._loaded = not self._read_failed
 
-    def _save(self) -> None:
-        with self._lock:
-            try:
-                latest, damaged = load_object(self._file)
-                if self._clear_all:
-                    merged = {}
-                else:
-                    merged = latest
-                    for key in self._snapshot:
-                        if key not in self._data:
-                            merged.pop(key, None)
-                    for key, value in self._data.items():
-                        if key not in self._snapshot or value != self._snapshot[key]:
-                            merged[key] = value
-                write_object(self._file, merged, damaged=damaged,
-                             backup_root=self._backup_root,
-                             backup_category="corrupt-plugin-settings")
-                self._data = merged
-                self._snapshot = copy.deepcopy(merged)
-                self._clear_all = False
-                _log.debug("Saved settings for %s to %s", self._plugin_name, self._file)
-            except Exception as e:
-                _log.error("Failed to save settings for %s: %s", self._plugin_name, e)
+    def _save_locked(self, edited: dict | None) -> bool:
+        try:
+            merged, damaged = load_object(self._file)
+            self._read_failed = damaged is None
+            if edited is None:
+                merged = {}
+            else:
+                for key in self._snapshot:
+                    if key not in edited:
+                        merged.pop(key, None)
+                for key, value in edited.items():
+                    if key not in self._snapshot or value != self._snapshot[key]:
+                        merged[key] = value
+            write_object(self._file, merged, damaged=damaged,
+                         backup_root=self._backup_root,
+                         backup_category="corrupt-plugin-settings")
+            self._data = merged
+            self._snapshot = copy.deepcopy(merged)
+            self._loaded = True
+            _log.debug("Saved settings for %s to %s", self._plugin_name, self._file)
+            return True
+        except Exception as e:
+            # Re-read on the next access instead of caching an I/O failure.
+            self._loaded = False
+            self._data = {}
+            self._snapshot = {}
+            _log.error("Failed to save settings for %s: %s", self._plugin_name, e)
+            return False
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get a setting value with optional default."""
@@ -83,40 +94,28 @@ class PluginSettings:
 
     def set(self, key: str, value: Any) -> None:
         """Set a setting value (auto-saves)."""
-        self._ensure_loaded()
-        with self._lock:
-            self._data[key] = value
-        self._save()
+        self.update({key: value})
 
     def update(self, values: Dict[str, Any]) -> None:
         """Update multiple settings at once (single save)."""
         self._ensure_loaded()
         with self._lock:
-            self._data.update(values)
-        self._save()
+            self._save_locked({**self._data, **values})
 
     def delete(self, key: str) -> bool:
         """Delete a setting. Returns True if key existed."""
         self._ensure_loaded()
         with self._lock:
-            if key in self._data:
-                del self._data[key]
-                existed = True
-            else:
-                existed = False
-        if existed:
-            self._save()
-            return True
-        return False
+            if key not in self._data:
+                return False
+            edited = self._data.copy()
+            del edited[key]
+            return self._save_locked(edited)
 
     def clear(self) -> None:
         """Clear all settings."""
-        self._ensure_loaded()
         with self._lock:
-            self._data = {}
-            self._loaded = True
-            self._clear_all = True
-        self._save()
+            self._save_locked(None)
 
     def all(self) -> Dict[str, Any]:
         """Get all settings as a dict (copy)."""

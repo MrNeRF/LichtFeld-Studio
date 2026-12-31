@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "예",
     "confirm_uninstall_no": "아니요",
     "load_on_startup": "시작 시 로드",
+    "settings_unreadable": "설정을 읽을 수 없습니다. 권한을 확인하세요.",
     "view.grid": "그리드 보기",
     "view.list": "목록 보기",
     "registry_loaded.one": "레지스트리를 불러왔습니다: 마켓플레이스 카탈로그에 플러그인 {count}개가 있습니다.",

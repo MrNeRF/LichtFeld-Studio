@@ -524,7 +524,12 @@ class PluginMarketplacePanel(Panel):
         show_startup = (not buttons_busy) and is_installed and bool(plugin_name)
         startup_checked = False
         if show_startup:
-            startup_checked = SettingsManager.instance().get(plugin_name).get("load_on_startup", False)
+            prefs = SettingsManager.instance().get(plugin_name)
+            startup_checked = prefs.get("load_on_startup", False)
+            if prefs.read_failed:
+                show_startup = False
+                status_text = f'{tr("plugin_marketplace.settings_unreadable")} {status_text}'
+                status_class = "status-warning"
 
         return {
             "card_id": card_id,
@@ -772,7 +777,7 @@ class PluginMarketplacePanel(Panel):
         status_span = ""
         if record.get("is_installed"):
             status_span = (
-                f'<span class="card-status {esc("status_class")}">{esc("status_text")}</span>'
+                f'<span class="card-status {esc("status_class")}" title="{esc("status_text")}">{esc("status_text")}</span>'
             )
 
         invalid_link = (
@@ -856,7 +861,8 @@ class PluginMarketplacePanel(Panel):
         expanded_class = "" if expanded else " hidden"
 
         summary_status = (
-            f'<span class="plugin-list-summary-status {esc("status_class")}">{esc("summary_status_text")}</span>'
+            f'<span class="plugin-list-summary-status {esc("status_class")}" '
+            f'title="{esc("summary_status_text")}">{esc("summary_status_text")}</span>'
             if record.get("summary_status_text")
             else ""
         )
@@ -1461,6 +1467,10 @@ class PluginMarketplacePanel(Panel):
             return
 
         prefs.set("load_on_startup", checked)
+        if prefs.read_failed or prefs.get("load_on_startup", False) != checked:
+            self._entries_dirty = True
+        else:
+            self._installed_state_dirty = True
         self._request_model_update()
 
     def reload_marketplace_preferences(self):

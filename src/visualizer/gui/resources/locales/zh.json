@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "是",
     "confirm_uninstall_no": "否",
     "load_on_startup": "启动时加载",
+    "settings_unreadable": "无法读取设置，请检查访问权限。",
     "view.grid": "网格视图",
     "view.list": "列表视图",
     "registry_loaded.one": "注册表已加载：市场目录中有 {count} 个插件。",

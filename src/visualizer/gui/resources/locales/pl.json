@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "Tak",
     "confirm_uninstall_no": "Nie",
     "load_on_startup": "Ładuj przy starcie",
+    "settings_unreadable": "Nie można odczytać ustawień. Sprawdź uprawnienia.",
     "view.grid": "Widok siatki",
     "view.list": "Widok listy",
     "registry_loaded.one": "Rejestr załadowany: {count} wtyczka w katalogu marketplace.",
