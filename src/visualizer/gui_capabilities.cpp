@@ -1331,18 +1331,13 @@ namespace lfs::vis::cap {
     std::expected<size_t, std::string> bakeNodeTransforms(SceneManager& scene_manager,
                                                           const std::vector<std::string>& targets,
                                                           const std::string_view undo_label) {
-        // Headless callers can run before the locale bundles have been loaded.
-        const auto rejection = [](const char* key, const char* fallback) {
-            const auto& locale = lfs::event::LocalizationManager::getInstance();
-            return std::string(locale.hasKey(key) ? locale.get(key) : fallback);
-        };
         if (targets.empty())
-            return std::unexpected(rejection("transform.bake_empty", "No transform targets provided"));
+            return std::unexpected("No transform targets provided");
 
         if (const auto* const trainer = scene_manager.getTrainerManager();
             trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
-            return std::unexpected(rejection("transform.bake_training",
-                                             "Cannot bake node transforms while training is active or stopping. Stop training and wait for completion first."));
+            return std::unexpected(
+                "Cannot bake node transforms while training is active or stopping. Stop training and wait for completion first.");
         }
 
         auto& scene = scene_manager.getScene();
@@ -1354,7 +1349,7 @@ namespace lfs::vis::cap {
         for (const auto& name : targets) {
             const auto* const node = scene.getNode(name);
             if (!node)
-                return std::unexpected(rejection("transform.bake_missing", "Node not found") + ": " + name);
+                return std::unexpected("Node not found: " + name);
             if (!isTransformableNodeType(node->type) || scene_manager.getScene().isNodeEffectivelyLocked(node->id))
                 continue;
 
@@ -1387,11 +1382,11 @@ namespace lfs::vis::cap {
                 };
                 const auto [has_camera, has_locked, has_sequence] = inspect_descendants(inspect_descendants, *node);
                 if (has_camera) {
-                    return std::unexpected(rejection("transform.bake_cameras",
-                                                     "Cannot bake a dataset transform while it contains cameras: camera extrinsics are not transformed by this operation"));
+                    return std::unexpected(
+                        "Cannot bake a dataset transform while it contains cameras: camera extrinsics are not transformed by this operation");
                 }
                 if (has_locked)
-                    return std::unexpected(rejection("transform.bake_children", "Cannot bake a dataset transform while it contains locked children"));
+                    return std::unexpected("Cannot bake a dataset transform while it contains locked children");
 
                 std::vector<std::string> child_names;
                 for (const core::NodeId child_id : node->children) {
@@ -1401,7 +1396,7 @@ namespace lfs::vis::cap {
 
                     if (child->model && child->model->get_max_sh_degree() > 3 &&
                         has_significant_rotation(dataset_transform * child->local_transform.get())) {
-                        return std::unexpected(rejection("transform.bake_sh", "Cannot bake rotated SH degree > 3 splat node") + ": " + child->name);
+                        return std::unexpected("Cannot bake rotated SH degree > 3 splat node: " + child->name);
                     }
                     child_names.push_back(child->name);
                 }
@@ -1425,7 +1420,7 @@ namespace lfs::vis::cap {
                     continue;
                 for (const auto child_id : node->children) {
                     if (scene.isNodeEffectivelyLocked(child_id))
-                        return std::unexpected(rejection("transform.bake_frames", "Cannot bake a PLY sequence transform while it contains locked frames"));
+                        return std::unexpected("Cannot bake a PLY sequence transform while it contains locked frames");
                 }
                 if (std::ranges::find(sequence_names, name) == sequence_names.end())
                     sequence_names.push_back(name);
@@ -1440,7 +1435,7 @@ namespace lfs::vis::cap {
                 continue;
 
             if (node->model && node->model->get_max_sh_degree() > 3 && has_significant_rotation(local_transform)) {
-                return std::unexpected(rejection("transform.bake_sh", "Cannot bake rotated SH degree > 3 splat node") + ": " + name);
+                return std::unexpected("Cannot bake rotated SH degree > 3 splat node: " + name);
             }
 
             if (std::ranges::find(bake_names, name) == bake_names.end())
@@ -1478,11 +1473,11 @@ namespace lfs::vis::cap {
                 parent_id = parent->parent_id;
             }
             if (!core::supports_temporal_splat_transform(transform))
-                return std::unexpected(rejection("transform.bake_motion", "Cannot bake non-uniform or reflected scale into temporal motion") + ": " + name);
+                return std::unexpected("Cannot bake non-uniform or reflected scale into temporal motion: " + name);
         }
 
         if (bake_names.empty() && sequence_names.empty() && dataset_transform_names.empty())
-            return std::unexpected(rejection("transform.bake_empty", "No bakeable node transforms selected"));
+            return std::unexpected("No bakeable node transforms selected");
 
         const auto transfer_container_transforms = [&](const std::vector<std::string>& names) {
             auto transform_names = names;

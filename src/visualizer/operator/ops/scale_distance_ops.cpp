@@ -14,6 +14,7 @@
 #include "scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include <cmath>
+#include <format>
 #include <glm/gtc/matrix_transform.hpp>
 #include <utility>
 
@@ -53,7 +54,7 @@ namespace lfs::vis::op {
         bool skipped_locked = false;
         const auto target_ids = resolvePointPickTargets(ctx, false, &skipped_locked);
         if (target_ids.empty()) {
-            setStatus(skipped_locked ? "transform.scale_locked" : lichtfeld::Strings::ScaleDistance::STATUS_NO_TARGET, 2.0);
+            setStatus(skipped_locked ? lichtfeld::Strings::ScaleDistance::STATUS_LOCKED : lichtfeld::Strings::ScaleDistance::STATUS_NO_TARGET, 2.0);
             return false;
         }
 
@@ -70,7 +71,7 @@ namespace lfs::vis::op {
             const auto world = vis::scene_coords::nodeVisualizerWorldTransform(scene, id);
             const auto local = vis::scene_coords::nodeLocalTransformFromVisualizerWorld(scene, id, *transform * world);
             if (!local) {
-                setStatus("transform.scale_failed", 2.0);
+                setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
                 return false;
             }
             scaled.push_back(*local);
@@ -79,13 +80,13 @@ namespace lfs::vis::op {
         }
 
         if (names.empty()) {
-            setStatus("transform.scale_locked", 2.0);
+            setStatus(lichtfeld::Strings::ScaleDistance::STATUS_LOCKED, 2.0);
             return false;
         }
 
         auto entry = std::make_unique<SceneSnapshot>(ctx.scene(), "transform.scale_distance");
         if (!entry->captureTransformsBefore(names, originals)) {
-            setStatus("transform.scale_failed", 2.0);
+            setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
             return false;
         }
 
@@ -93,7 +94,7 @@ namespace lfs::vis::op {
             if (!ctx.scene().setNodeTransform(names[i], scaled[i])) {
                 for (size_t j = 0; j < i; ++j)
                     ctx.scene().setNodeTransform(names[j], originals[j]);
-                setStatus("transform.scale_failed", 2.0);
+                setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
                 return false;
             }
         }
@@ -108,7 +109,7 @@ namespace lfs::vis::op {
         // The point-pick HUD disappears as soon as the modal finishes.
         if (auto* gui = services().guiOrNull()) {
             gui->enqueueToast({.title = LOC("toolbar.scale_distance"),
-                               .message = LOCF("transform.scale_done", (*transform)[0][0]),
+                               .message = LOCF("transform.scale_done", std::format("{:.5g}", (*transform)[0][0])),
                                .level = gui::ErrorNoticeLevel::Info});
         }
         return true;

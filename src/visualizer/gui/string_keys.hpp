@@ -470,6 +470,8 @@ namespace lichtfeld::Strings {
         inline constexpr const char* HINT_PICKING = "scale_distance.hint_picking";
         inline constexpr const char* HINT_REVIEW = "scale_distance.hint_review";
         inline constexpr const char* STATUS_INVALID_DISTANCE = "scale_distance.status_invalid_distance";
+        inline constexpr const char* STATUS_LOCKED = "transform.scale_locked";
+        inline constexpr const char* STATUS_FAILED = "transform.scale_failed";
         inline constexpr const char* STATUS_NO_SURFACE = "scale_distance.status_no_surface";
         inline constexpr const char* STATUS_NO_TARGET = "scale_distance.status_no_target";
     } // namespace ScaleDistance
