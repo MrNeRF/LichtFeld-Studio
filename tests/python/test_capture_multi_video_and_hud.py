@@ -6390,26 +6390,35 @@ def test_parallel_worker_timeline_includes_unfollowed_frames(capture_modules, mo
             "timestamp": 80.0, "keyframes": 99, "reprojection_median_px": 9.0,
             "parallel_submap_active": True, "followed_submap_index": worker,
             "followed_submap_timestamp": (times[-1] if times else 0.0) + 0.5, "followed_submap_duration": 20.0,
-            "followed_submap_kf_marks": [(t, i + 1) for i, t in enumerate(times)],
-            "followed_submap_fit_trace": [(t, t + 0.1, 0.0) for t in times],
+            "followed_submap_kf_marks": tuple((t, i + 1) for i, t in enumerate(times)),
+            "followed_submap_fit_trace": tuple((t, t + 0.1, 0.0) for t in times),
         }
 
+    last_native = preview(4, 0, [0.2, 0.6, 1.0, 1.4])
+    polled = {k: v for k, v in last_native.items() if k not in ("followed_submap_kf_marks", "followed_submap_fit_trace")}
     snaps = iter([
         preview(1, 0, [0.2]),
         preview(2, 1, [0.3, 0.7, 1.1]),  # First visit after tracking started.
         preview(3, 0, [0.2, 0.6, 1.0, 1.4]),  # Backfill while looking at worker 1.
-        preview(4, 0, [0.2, 0.6, 1.0, 1.4]),  # Status-only publication.
-        preview(5, 2, []),  # No valid pose yet. Ignore the global metrics.
-        {"revision": 6, "running": True, "phase": "tracking", "timestamp": 2.0,
+        last_native,
+        dict(polled, revision=5),
+        preview(6, 2, []),  # No valid pose yet. Ignore the global metrics.
+        {"revision": 7, "running": True, "phase": "tracking", "timestamp": 2.0,
          "keyframes": 3, "lidar_rmse_m": 0.02, "processing_ms": 8.0},
     ])
     ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(snaps))
-    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4], [0.2, 0.6, 1.0, 1.4], []):
+    for times in ([0.2], [0.3, 0.7, 1.1], [0.2, 0.6, 1.0, 1.4], [0.2, 0.6, 1.0, 1.4]):
         ctrl._poll_slam()
-        assert ctrl.kf_marks == [(t, i + 1) for i, t in enumerate(times)]
-        assert ctrl.fit_trace == [(t, t + 0.1, 0.0) for t in times]
+        assert list(ctrl.kf_marks) == [(t, i + 1) for i, t in enumerate(times)]
+        assert list(ctrl.fit_trace) == [(t, t + 0.1, 0.0) for t in times]
         assert ctrl.fit_unit == "px"
 
+    ctrl._poll_slam()
+    assert ctrl.kf_marks[-1] == (1.9, 99)
+    assert ctrl.fit_trace[-1] == (1.9, 9.0, 0.0)
+    assert len(last_native["followed_submap_kf_marks"]) == len(last_native["followed_submap_fit_trace"]) == 4
+    ctrl._poll_slam()
+    assert not ctrl.kf_marks and not ctrl.fit_trace
     ctrl._poll_slam()
     assert ctrl.kf_marks == [(2.0, 3)]
     assert ctrl.fit_trace == [(2.0, 2.0, 8.0)]

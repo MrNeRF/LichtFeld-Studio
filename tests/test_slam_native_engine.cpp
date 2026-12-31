@@ -6066,6 +6066,11 @@ TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
     const auto input = root / "sequence";
     constexpr int frames = 48;
     writeParallaxSequence(input, frames);
+    // Outlast the tracker's short coasting window between preview ticks.
+    constexpr int blank_frames = 7;
+    const auto blank = lfs::core::Tensor::zeros({480, 640, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    for (int i = 0; i < blank_frames; ++i)
+        lfs::core::save_image_u8(input / std::format("{:03}.jpg", frames + i), blank, 95);
     Options opts;
     opts.video = input;
     opts.target_fps = 30;
@@ -6076,7 +6081,7 @@ TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
     opts.ignore_sky = false;
     opts.final_sparse_ba_budget_seconds = 0;
     const std::vector<VideoChunkPlan> chunks = {
-        {.path = input},
+        {.path = input, .local_end_s = (frames - 1) / 30.0},
         {.chunk_index = 1, .clip_index = 1, .path = input, .local_start_s = 0.1, .global_offset_s = 100.0}};
 
     ParallelSubmapLiveCallbacks live;
@@ -6105,7 +6110,19 @@ TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
         const auto& snap = previews[i];
         const auto& history = snap.followed_submap_timeline;
         ASSERT_TRUE(history);
-        EXPECT_NEAR(snap.timestamp, (frames - 1) / 30.0 - chunks[i].local_start_s, 1e-5);
+        const int last = frames - 1 + (i == 0 ? 0 : blank_frames);
+        EXPECT_NEAR(snap.timestamp, last / 30.0 - chunks[i].local_start_s, 1e-5);
+        EXPECT_EQ(snap.state, i == 0 ? "Tracking" : "Lost");
+        EXPECT_EQ(snap.live_camera_is_ghost, i != 0);
+        if (i != 0) {
+            EXPECT_EQ(snap.features, 0u);
+            EXPECT_EQ(snap.inliers, 0u);
+            EXPECT_TRUE(snap.active_tracked_landmarks.empty());
+        }
+        ASSERT_FALSE(snap.cameras.empty());
+        EXPECT_DOUBLE_EQ(snap.cameras.back().timestamp, snap.timestamp);
+        EXPECT_TRUE(snap.has_preview_source_frame_left);
+        EXPECT_EQ(snap.preview_source_frame_left, last);
         const auto& marks = history->keyframe_timestamps;
         ASSERT_GE(marks.size(), 2u);
         EXPECT_TRUE(std::is_sorted(marks.begin(), marks.end()));

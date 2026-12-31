@@ -1662,32 +1662,12 @@ namespace lfs::slam {
         }
 
         struct LivePreviewFrameMeta {
+            uint64_t frame_id = 0;
             double timestamp = 0.0;
             int display_rotation = 0;
             uint64_t source_frame = 0;
-            bool has_source_frame = false;
             size_t feature_count = 0;
-            std::vector<DisplayPoint> display_points;
         };
-
-        LivePreviewFrameMeta makeLivePreviewFrameMeta(const engine::FrameData& fd,
-                                                      const size_t feature_count,
-                                                      const uint64_t source_frame,
-                                                      const bool has_source_frame) {
-            LivePreviewFrameMeta meta;
-            meta.timestamp = fd.timestamp;
-            meta.display_rotation = fd.display_rotation;
-            meta.source_frame = source_frame;
-            meta.has_source_frame = has_source_frame;
-            meta.feature_count = feature_count;
-            meta.display_points.reserve(fd.observations.size());
-            for (size_t i = 0; i < fd.observations.size(); ++i) {
-                const bool mapped = i < fd.landmark_ids.size() && fd.landmark_ids[i] != 0;
-                meta.display_points.push_back(
-                    {{float(fd.observations[i].pixel.x()), float(fd.observations[i].pixel.y())}, mapped});
-            }
-            return meta;
-        }
 
         void stripPreviewCameraSample(CameraSample& c) {
             c.source_video_path.clear();
@@ -2011,7 +1991,21 @@ namespace lfs::slam {
 
             if (options.render_live_preview && thumb_rgb.is_valid() && thumb_rgb.ndim() == 3 &&
                 thumb_rgb.shape()[2] == 3 && thumb_rgb.dtype() == core::DataType::UInt8) {
-                const auto live_matches = eng.liveMatches();
+                // Materialize the overlay only for published frames. A concurrent map
+                // warp can leave the engine's last accepted frame one frame behind.
+                const auto& frame = eng.currentFrame();
+                std::vector<DisplayPoint> display_points;
+                if (frame.frame_id == fmeta.frame_id) {
+                    display_points.reserve(frame.observations.size());
+                    for (size_t i = 0; i < frame.observations.size(); ++i) {
+                        const auto& pixel = frame.observations[i].pixel;
+                        const bool mapped = i < frame.landmark_ids.size() && frame.landmark_ids[i] != 0;
+                        display_points.push_back({{float(pixel.x()), float(pixel.y())}, mapped});
+                    }
+                }
+                auto live_matches = eng.liveMatches();
+                if (live_matches.curr_timestamp != fmeta.timestamp)
+                    live_matches = {};
                 MatchPreviewInput mi;
                 mi.ref_keyframe_id = live_matches.ref_keyframe_id;
                 mi.ref_width = cal0.width;
@@ -2024,14 +2018,14 @@ namespace lfs::slam {
                 for (const auto& mp : live_matches.pairs) {
                     mi.matches.push_back({{mp.ref_x, mp.ref_y}, {mp.curr_x, mp.curr_y}, 0, mp.inlier, mp.depth});
                 }
-                snap.preview = renderLiveFlowPreview(thumb_rgb, fmeta.display_points, mi, snap);
+                snap.preview = renderLiveFlowPreview(thumb_rgb, display_points, mi, snap);
                 snap.preview_ref = mi.ref_rgb.is_valid()
                                        ? renderRefPreview(mi.ref_rgb, snap)
                                        : renderRefPreview(thumb_rgb, snap);
                 snap.preview_source_frame_left = fmeta.source_frame;
-                snap.has_preview_source_frame_left = fmeta.has_source_frame;
+                snap.has_preview_source_frame_left = true;
                 snap.preview_source_lens_left = 0;
-                snap.lens_features = {fmeta.display_points.size(), 0};
+                snap.lens_features = {display_points.size(), 0};
                 snap.lens_inliers = {tm.inliers, 0};
             }
             return snap;
@@ -4374,7 +4368,6 @@ namespace lfs::slam {
                     uint64_t last_sky_warp_epoch = 0;
                     SubmapTimeline timeline;
                     const double chunk_time_origin_s = chunk.global_offset_s + chunk.local_start_s;
-                    double local_time = 0.0;
                     std::vector<double> local_rmse_samples;
                     local_rmse_samples.reserve(256);
                     std::map<double, core::Tensor> local_ref_thumbs;
@@ -4407,6 +4400,9 @@ namespace lfs::slam {
                     }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
+                        const double fts = chunk.global_offset_s + vf.timestamp;
+                        if (!std::isfinite(fts))
+                            continue;
                         if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
                             break;
                         // Metadata can underestimate the length. Never merge a race-dependent prefix.
@@ -4440,7 +4436,7 @@ namespace lfs::slam {
                         fd.frame_id = (uint64_t(chunk.chunk_index) << 32) | uint64_t(local_frames);
                         fd.clip_id = static_cast<uint32_t>(chunk.clip_index);
                         fd.mono_camera_index = 0;
-                        fd.timestamp = chunk.global_offset_s + vf.timestamp;
+                        fd.timestamp = fts;
                         fd.source_local_timestamp = vf.timestamp;
                         fd.source_pts = vf.source_pts;
                         fd.source_video_path = chunk.path;
@@ -4591,7 +4587,6 @@ namespace lfs::slam {
                         }
                         fd.grids[0].build(fd.observations, 0, cur_cal.width, cur_cal.height);
                         const uint64_t fid = fd.frame_id;
-                        const double fts = fd.timestamp;
                         const uint32_t fclip = fd.clip_id;
                         const auto tm = eng.processFrame(fd);
                         if (sky_tracker.enabled()) {
@@ -4634,7 +4629,7 @@ namespace lfs::slam {
                         if (tm.imu_prior_used)
                             ++local_rot_priors;
                         // Sample in capture time, before the preview throttle and follow check.
-                        local_time = std::max(0.0, fts - chunk_time_origin_s);
+                        const double local_time = std::max(0.0, fts - chunk_time_origin_s);
                         if (tm.pose_valid && std::isfinite(tm.rmse_px) && tm.rmse_px > 0.0) {
                             if (live_preview_enabled && (timeline.fit_trace.empty() || local_time >= timeline.fit_trace.back().first + 0.20))
                                 timeline.fit_trace.emplace_back(local_time, tm.rmse_px);
@@ -4652,7 +4647,7 @@ namespace lfs::slam {
                             ++local_keyframes;
                             if (live_preview_enabled) {
                                 // Keep both initialization frames, even if mapping later culls a view.
-                                if (tm.inserted_reference_timestamp)
+                                if (tm.inserted_reference_timestamp && std::isfinite(*tm.inserted_reference_timestamp))
                                     timeline.keyframe_timestamps.push_back(std::max(0.0, *tm.inserted_reference_timestamp - chunk_time_origin_s));
                                 timeline.keyframe_timestamps.push_back(local_time);
                             }
@@ -4691,9 +4686,10 @@ namespace lfs::slam {
                                     : std::chrono::duration<double>(now - last_live_pub).count();
                             const bool due = follow_switched || since_pub >= 0.50 ||
                                              (tm.inserted_keyframe && since_pub >= 0.25);
-                            if (live_preview_enabled && (due || tm.inserted_keyframe)) {
+                            // EOF can follow any frame, including a loss between preview ticks.
+                            if (live_preview_enabled) {
                                 last_thumb_rgb = thumb_rgb;
-                                last_preview_meta = makeLivePreviewFrameMeta(fd, kps.size(), source_frame, true);
+                                last_preview_meta = {fid, fts, fd.display_rotation, source_frame, kps.size()};
                                 last_tm = tm;
                             }
                             if (due) {
@@ -4811,8 +4807,6 @@ namespace lfs::slam {
                             total_sky_rejected.load(std::memory_order_relaxed),
                             sky_tracker.lastSkyFraction(), final_kfs, final_orphans,
                             chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
-                        // The last throttled preview may predate the final samples.
-                        completed_snap->timestamp = local_time;
                         completed_snap->followed_submap_timeline = std::make_shared<const SubmapTimeline>(std::move(timeline));
                     } else {
                         std::lock_guard lock(eng.map().mutex);

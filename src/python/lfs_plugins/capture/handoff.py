@@ -767,6 +767,11 @@ class SlamHandoffMixin:
                 self.fit_trace = state["followed_submap_fit_trace"]
                 self.fit_unit = "px"
             elif phase_str == "tracking":
+                # Polling may resume on the same worker after a native preview.
+                if isinstance(self.kf_marks, tuple):
+                    self.kf_marks = list(self.kf_marks)
+                if isinstance(self.fit_trace, tuple):
+                    self.fit_trace = list(self.fit_trace)
                 kf = int(state.get("keyframes", 0) or 0)
                 if not self.kf_marks or kf != self.kf_marks[-1][1]:
                     if not self.kf_marks or ts >= self.kf_marks[-1][0] - 1e-3:
