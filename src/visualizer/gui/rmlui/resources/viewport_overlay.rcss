@@ -301,7 +301,7 @@ body {
 
 .viewport-speed > img { width: 18dp; height: 18dp; margin-left: 9dp; }
 .viewport-speed > .scrub-field { width: 78dp; min-width: 78dp; height: 22dp; }
-.viewport-speed.hidden, .speed-cramped .viewport-speed { display: none; }
+.viewport-speed.hidden, .gizmo-cramped .viewport-speed, .speed-cramped .viewport-speed { display: none; }
 
 .viewport-gizmo-control-row {
     display: flex;
