@@ -2042,6 +2042,14 @@ namespace lfs::io {
     // Main function - returns SplatData
     [[nodiscard]] lfs::Result<LoadOutcome<SplatData>>
     load_ply(const std::filesystem::path& filepath, const LoadOptions& options, project::TemporalSplatPlayback* playback) {
+        return detail::load_ply_with_staging_budget(filepath, options, playback,
+                                                    ply_constants::PLY_STAGING_MEMORY_CHECK_THRESHOLD, get_available_physical_memory);
+    }
+
+    lfs::Result<LoadOutcome<SplatData>>
+    detail::load_ply_with_staging_budget(const std::filesystem::path& filepath, const LoadOptions& options,
+                                         project::TemporalSplatPlayback* playback, std::size_t check_threshold,
+                                         const std::function<std::size_t()>& available_host_bytes) {
         try {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
@@ -2169,8 +2177,8 @@ namespace lfs::io {
                                     "PLY staging buffer size overflow");
                 }
                 // Keep the previous behavior up to 12 GiB. Above it, check available host RAM before allocation.
-                if (total_bytes > ply_constants::PLY_STAGING_MEMORY_CHECK_THRESHOLD) {
-                    const auto available = get_available_physical_memory();
+                if (total_bytes > check_threshold) {
+                    const auto available = available_host_bytes();
                     if (total_bytes > available) {
                         throw_ply_error(
                             lfs::ErrorCode::ResourceExhausted,
