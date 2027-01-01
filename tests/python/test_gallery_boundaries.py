@@ -4,6 +4,7 @@
 import base64
 import ctypes
 import json
+import os
 from pathlib import Path
 import stat
 import threading
@@ -392,6 +393,9 @@ def test_dpapi_uses_user_scope_and_frees_os_buffers(tmp_path, monkeypatch):
     def load(name, **kw):
         loads.append((name, kw))
         return {'crypt32': crypt, 'kernel32': kernel}[name]
+    # The fixture directory already exists. Keep its Windows ACL setup out
+    # of the simulated DPAPI and LocalFree calls below.
+    monkeypatch.setattr(credential_storage, 'mkdir_private', lambda path, **kw: path.mkdir(**kw))
     monkeypatch.setattr(ctypes, 'WinDLL', load, raising=False)
     path = tmp_path/'credentials.dpapi'
     backend = credential_storage.DPAPIBackend(path)
@@ -425,7 +429,9 @@ def test_keychain_exact_subprocess_contract_and_file_write_mode(tmp_path, monkey
         (['/usr/bin/security', 'delete-generic-password', '-s', backend.service, '-a', backend.account], dict(common, input=None))]
     file = credential_storage.FileBackend(path)
     file.write(secret)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # before read can chmod it
+    assert path.read_bytes() == secret
+    if os.name == 'posix':
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600  # before read can chmod it
     monkeypatch.setattr(credential_storage.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1))
     with pytest.raises(OSError):
         backend.write(secret)
