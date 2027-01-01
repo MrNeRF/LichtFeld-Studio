@@ -789,6 +789,8 @@ class NewProjectPanel(_ImportDialogPanel):
                 delta = int(args[0])
             except (TypeError, ValueError, IndexError):
                 delta = 0
+        if delta and _ev is not None and _ev.type() == "numericstep":
+            _ev.stop_propagation()
         self._set_min_track_length(self._min_track_length + delta)
 
     def _set_apply_auto_crop(self, value):

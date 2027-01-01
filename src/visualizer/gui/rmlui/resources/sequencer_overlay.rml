@@ -28,7 +28,7 @@
     <div id="time-edit-popup" class="edit-popup">
         <span class="popup-title"></span>
         <div class="popup-sep"></div>
-        <input id="time-edit-input" type="text" />
+        <input id="time-edit-input" type="text" step="0.1" min="0.01" data-wheel-draft="true" />
         <div class="popup-buttons">
             <div class="btn btn--primary" id="time-edit-ok"></div>
             <div class="btn btn--secondary" id="time-edit-cancel"></div>
@@ -38,7 +38,7 @@
     <div id="focal-edit-popup" class="edit-popup">
         <span class="popup-title"></span>
         <div class="popup-sep"></div>
-        <input id="focal-edit-input" type="text" />
+        <input id="focal-edit-input" type="text" step="1" min="0.1" data-wheel-draft="true" />
         <div class="popup-buttons">
             <div class="btn btn--primary" id="focal-edit-ok"></div>
             <div class="btn btn--secondary" id="focal-edit-cancel"></div>

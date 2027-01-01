@@ -63,13 +63,13 @@
         <button id="ply-source-last" class="transport-btn" data-tooltip="sequencer.source_last"><img class="transport-icon" src="../icon/sequencer/skip-forward.png" /></button>
         <input id="ply-source-frame" type="range" min="0" max="1" step="1" value="0" />
         <div class="ply-transport-field">
-            <input id="ply-source-frame-number" type="text" data-tooltip="sequencer.source_frame_number" />
+            <input id="ply-source-frame-number" step="1" min="1" type="text" data-tooltip="sequencer.source_frame_number" />
             <span id="ply-source-frame-total" />
         </div>
         <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/sequencer/rotate-ccw.png" /></button>
         <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
         <div class="ply-transport-field">
-            <input id="ply-source-fps" type="text" data-tooltip="sequencer.source_sampling_fps" />
+            <input id="ply-source-fps" step="1" min="1" type="text" data-tooltip="sequencer.source_sampling_fps" />
             <span>@tr:status.fps</span>
         </div>
     </div>
@@ -238,7 +238,7 @@
                 <span class="scale-distance-value">{{scale_distance_measured_str}}</span>
                 <div class="toolbar-separator"></div>
                 <span class="scale-distance-label">@tr:toolbar.scale_distance_set</span>
-                <input type="text" class="number-input scale-distance-input" id="primary-scale-distance-target" data-value="scale_distance_target_str" />
+                <input type="text" class="number-input scale-distance-input" id="primary-scale-distance-target" step="0.01" min="0" data-value="scale_distance_target_str" />
                 <div class="icon-btn"
                      id="primary-scale-distance-confirm"
                      title="@tr:toolbar.scale_distance_apply"
@@ -551,7 +551,7 @@
                 <span class="scale-distance-value">{{scale_distance_measured_str}}</span>
                 <div class="toolbar-separator"></div>
                 <span class="scale-distance-label">@tr:toolbar.scale_distance_set</span>
-                <input type="text" class="number-input scale-distance-input" id="secondary-scale-distance-target" data-value="scale_distance_target_str" />
+                <input type="text" class="number-input scale-distance-input" id="secondary-scale-distance-target" step="0.01" min="0" data-value="scale_distance_target_str" />
                 <div class="icon-btn"
                      id="secondary-scale-distance-confirm"
                      title="@tr:toolbar.scale_distance_apply"
@@ -877,7 +877,7 @@
                            data-attrif-disabled="!selection_has_scene" />
                     <input type="text"
                            class="number-input viewport-selection-depth-input"
-                           id="selection-depth-near"
+                           id="selection-depth-near" data-attr-step="selection_depth_near_slider_step" step="1"
                            data-value="selection_depth_near_str"
                            data-attrif-disabled="!selection_has_scene" />
                 </div>
@@ -896,7 +896,7 @@
                            data-attrif-disabled="!selection_has_scene" />
                     <input type="text"
                            class="number-input viewport-selection-depth-input"
-                           id="selection-depth-far"
+                           id="selection-depth-far" data-attr-step="selection_depth_far_slider_step" step="1"
                            data-value="selection_depth_far_str"
                            data-attrif-disabled="!selection_has_scene" />
                 </div>
@@ -1070,13 +1070,13 @@
                          data-class-hidden="!viewport_export_show_custom_size">
                         <input type="text"
                                class="number-input viewport-export-size-input"
-                               id="viewport-export-width"
+                               id="viewport-export-width" step="1" min="1"
                                data-value="viewport_export_custom_width_str"
                                data-attrif-disabled="!viewport_export_has_scene" />
                         <span class="viewport-export-size-separator">x</span>
                         <input type="text"
                                class="number-input viewport-export-size-input"
-                               id="viewport-export-height"
+                               id="viewport-export-height" step="1" min="1"
                                data-value="viewport_export_custom_height_str"
                                data-attrif-disabled="!viewport_export_has_scene" />
                     </div>
@@ -1201,7 +1201,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">X</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-x" data-value="transform_pos_x_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-x" data-value="transform_pos_x_str" data-event-numericstep="transform_wheel_step('pos_x', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-pos-x-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_x', -1)">-</button>
@@ -1210,7 +1210,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">Y</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-y" data-value="transform_pos_y_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-y" data-value="transform_pos_y_str" data-event-numericstep="transform_wheel_step('pos_y', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-pos-y-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_y', -1)">-</button>
@@ -1219,7 +1219,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">Z</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-z" data-value="transform_pos_z_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-z" data-value="transform_pos_z_str" data-event-numericstep="transform_wheel_step('pos_z', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-pos-z-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_z', -1)">-</button>
@@ -1231,7 +1231,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">X</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-x" data-value="transform_rot_x_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-x" data-value="transform_rot_x_str" data-event-numericstep="transform_wheel_step('rot_x', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-rot-x-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_x', -1)">-</button>
@@ -1240,7 +1240,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">Y</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-y" data-value="transform_rot_y_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-y" data-value="transform_rot_y_str" data-event-numericstep="transform_wheel_step('rot_y', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-rot-y-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_y', -1)">-</button>
@@ -1249,7 +1249,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">Z</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-z" data-value="transform_rot_z_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-z" data-value="transform_rot_z_str" data-event-numericstep="transform_wheel_step('rot_z', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-rot-z-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_z', -1)">-</button>
@@ -1261,7 +1261,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_uniform">
                             <span class="viewport-transform-axis-label">U</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-u" data-value="transform_scale_u_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-u" data-value="transform_scale_u_str" data-event-numericstep="transform_wheel_step('scale_u', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-scale-u-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_u', -1)">-</button>
@@ -1270,7 +1270,7 @@
                         <div class="viewport-transform-axis viewport-transform-axis--split" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">X</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-x" data-value="transform_scale_x_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-x" data-value="transform_scale_x_str" data-event-numericstep="transform_wheel_step('scale_x', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-scale-x-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_x', -1)">-</button>
@@ -1279,7 +1279,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">Y</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-y" data-value="transform_scale_y_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-y" data-value="transform_scale_y_str" data-event-numericstep="transform_wheel_step('scale_y', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-scale-y-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_y', -1)">-</button>
@@ -1288,7 +1288,7 @@
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">Z</span>
                             <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-z" data-value="transform_scale_z_str" />
+                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-z" data-value="transform_scale_z_str" data-event-numericstep="transform_wheel_step('scale_z', ev.direction)" />
                                 <div class="transform-drag-handle" id="transform-scale-z-drag" data-class-hidden="!transform_editable"></div>
                             </div>
                             <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_z', -1)">-</button>

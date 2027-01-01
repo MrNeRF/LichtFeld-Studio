@@ -11,6 +11,7 @@
 #include <RmlUi/Core/RenderInterface.h>
 
 #include "gui/rmlui/rml_input_utils.hpp"
+#include "gui/rmlui/rmlui_manager.hpp"
 
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -140,6 +141,95 @@ namespace {
         Rml::ElementDocument* document_ = nullptr;
         Rml::ElementFormControlInput* input_ = nullptr;
     };
+
+    TEST_F(RmlTextInputNativeKeysTest, WheelStepsNumericControlsAndPreservesFocusedText) {
+        lfs::vis::gui::RmlUIManager manager;
+        context_->SetDimensions({480, 80});
+        int bound_steps = 0;
+        auto model = context_->CreateDataModel("wheel_test");
+        model.BindEventCallback("step", [&bound_steps](Rml::DataModelHandle, Rml::Event& event,
+                                                       const Rml::VariantList& args) {
+            if (!args.empty())
+                bound_steps += args.front().Get<int>();
+            event.StopPropagation();
+        });
+        document_->Close();
+        document_ = context_->LoadDocumentFromMemory(R"RML(
+<rml><head><style>input { width:80px; height:20px; font-family: Inter; font-size:12px; }</style></head>
+<body data-model="wheel_test">
+    <input id="range" type="range" value="4" min="0" max="6" step="2"/>
+    <input id="number" type="text" value="4" min="0" max="6" step="2"/>
+    <input id="disabled" type="text" value="4" min="0" max="6" step="2" disabled/>
+    <input id="bound" type="text" data-event-numericstep="step(ev.direction)"/>
+</body></rml>)RML");
+        ASSERT_NE(document_, nullptr);
+        document_->Show();
+        context_->Update();
+        auto* range = document_->GetElementById("range");
+        auto* number = document_->GetElementById("number");
+        auto* disabled = document_->GetElementById("disabled");
+        auto* bound = document_->GetElementById("bound");
+        ASSERT_NE(range, nullptr);
+        ASSERT_NE(number, nullptr);
+        ASSERT_NE(disabled, nullptr);
+        ASSERT_NE(bound, nullptr);
+
+        const auto hover = [this](Rml::Element* element) {
+            const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
+            context_->ProcessMouseMove(static_cast<int>(offset.x + 2), static_cast<int>(offset.y + 2), 0);
+        };
+        const auto value = [](const Rml::Element* element) {
+            return element->GetAttribute<float>("value", -1.0f);
+        };
+        auto* root = context_->GetRootElement();
+        root->AddEventListener(Rml::EventId::Mousescroll, &manager);
+        for (auto* control : {range, number}) {
+            ChangeListener changes;
+            control->AddEventListener(Rml::EventId::Change, &changes);
+            hover(control);
+            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+            EXPECT_FLOAT_EQ(value(control), 6.0f);
+            EXPECT_EQ(changes.count, 1);
+            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+            EXPECT_FLOAT_EQ(value(control), 6.0f);
+            if (control == number)
+                EXPECT_EQ(changes.count, 1);
+            EXPECT_FALSE(context_->ProcessMouseWheel(1.0f, 0));
+            EXPECT_FLOAT_EQ(value(control), 4.0f);
+            const int vertical_changes = changes.count;
+            context_->ProcessMouseWheel({1.0f, 0.0f}, 0);
+            EXPECT_FLOAT_EQ(value(control), 4.0f);
+            EXPECT_EQ(changes.count, vertical_changes);
+            EXPECT_FLOAT_EQ(Rml::Variant(changes.value).Get<float>(-1.0f), 4.0f);
+            control->RemoveEventListener(Rml::EventId::Change, &changes);
+        }
+
+        hover(number);
+        number->Focus();
+        number->SetAttribute("value", Rml::String("3"));
+        context_->ProcessMouseWheel(-1.0f, 0);
+        EXPECT_FLOAT_EQ(value(number), 3.0f);
+
+        ChangeListener draft_changes;
+        number->AddEventListener(Rml::EventId::Change, &draft_changes);
+        number->SetAttribute("data-wheel-draft", true);
+        EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+        EXPECT_FLOAT_EQ(value(number), 5.0f);
+        EXPECT_EQ(draft_changes.count, 0);
+        number->RemoveEventListener(Rml::EventId::Change, &draft_changes);
+
+        hover(disabled);
+        context_->ProcessMouseWheel(-1.0f, 0);
+        EXPECT_FLOAT_EQ(value(disabled), 4.0f);
+
+        hover(bound);
+        EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+        EXPECT_EQ(bound_steps, 1);
+        EXPECT_FALSE(context_->ProcessMouseWheel(1.0f, 0));
+        EXPECT_EQ(bound_steps, 0);
+
+        root->RemoveEventListener(Rml::EventId::Mousescroll, &manager);
+    }
 
     TEST_F(RmlTextInputNativeKeysTest, EnterInsertsNewlinesOnlyInMultilineControls) {
         using namespace lfs::vis;

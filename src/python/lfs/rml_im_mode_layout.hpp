@@ -73,6 +73,7 @@ namespace lfs::python {
         size_t items_count = 0;
         bool items_initialized = false;
         std::string string_value;
+        double wheel_step_delta = 0.0;
         bool open = true;
         bool active = true;
     };

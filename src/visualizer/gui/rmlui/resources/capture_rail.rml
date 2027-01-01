@@ -166,9 +166,9 @@
           <span class="cs-card-subline" data-attr-title="range_clip_name">{{range_clip_name}}</span>
           <div class="cs-range-edges">
             <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_in" data-attr-title="range_in_label">@tr:capture.range_in</button>
-            <input id="cs-range-from" data-attr-aria-label="range_from_label" class="control" type="text" data-value="range_from" data-attr-title="range_from_label"/>
+            <input id="cs-range-from" step="1" min="1" data-attr-aria-label="range_from_label" class="control" type="text" data-value="range_from" data-attr-title="range_from_label"/>
             <span>–</span>
-            <input id="cs-range-to" data-attr-aria-label="range_to_label" class="control" type="text" data-value="range_to" data-attr-title="range_to_label"/>
+            <input id="cs-range-to" step="1" min="1" data-attr-aria-label="range_to_label" class="control" type="text" data-value="range_to" data-attr-title="range_to_label"/>
             <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_out" data-attr-title="range_out_label">@tr:capture.range_out</button>
           </div>
           <div class="cs-chips" data-if="range_has_draft">

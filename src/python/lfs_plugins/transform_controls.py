@@ -267,6 +267,7 @@ class TransformControlsController:
         )
 
         model.bind_event("transform_num_step", self._on_num_step)
+        model.bind_event("transform_wheel_step", self._on_wheel_step)
         model.bind_event("transform_action", self._on_action)
 
         self._handle = model.get_handle()
@@ -850,6 +851,13 @@ class TransformControlsController:
             "1" if self._can_reset_transform() else "0.22",
             "1" if self._can_bake_transform() else "0.22",
         )
+
+    def _on_wheel_step(self, _handle, event, args):
+        if self._state.editing_active or self._state.multi_editing_active or not self._can_edit_selection():
+            return
+        event.stop_propagation()
+        self._apply_step(str(args[0]), int(args[1]))
+        self._commit_active_edit()
 
     def _on_num_step(self, handle, event, args):
         del handle, event

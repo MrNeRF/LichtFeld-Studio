@@ -115,15 +115,15 @@
 
             <div class="setting-row setting-row--aligned" data-if="show_temporal_motion">
               <span class="setting-row__label-col">@tr:export_dialog.motion_tolerance</span>
-              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="motion_tolerance" /></div>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="motion_tolerance" step="0.001" min="0" /></div>
             </div>
             <div class="setting-row setting-row--aligned" data-if="show_temporal_fps">
               <span class="setting-row__label-col">@tr:export_dialog.output_fps</span>
-              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="output_fps" /></div>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="output_fps" step="1" min="1" /></div>
             </div>
             <div class="setting-row setting-row--aligned" data-if="show_temporal_opacity">
               <span class="setting-row__label-col">@tr:export_dialog.opacity_tolerance</span>
-              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="opacity_tolerance" /></div>
+              <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="opacity_tolerance" step="0.001" min="0" max="1" /></div>
             </div>
 
             <!-- SSOG settings -->
@@ -138,27 +138,27 @@
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="lod_levels">@tr:export_dialog.lod_levels</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="lod_levels" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="lod_levels" step="1" /></div>
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="lod_ratio">@tr:export_dialog.lod_ratio</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="lod_ratio" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="lod_ratio" step="0.01" /></div>
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="chunk_count_k">@tr:export_dialog.chunk_count_k</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_count_k" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_count_k" step="1" /></div>
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="chunk_extent">@tr:export_dialog.chunk_extent</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_extent" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_extent" step="0.1" /></div>
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="chunk_min_k">@tr:export_dialog.chunk_min_k</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_min_k" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="chunk_min_k" step="1" /></div>
               </div>
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col" data-reset-prop="kmeans_iterations">@tr:export_dialog.kmeans_iterations</span>
-                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="kmeans_iterations" /></div>
+                <div class="setting-row__control-col setting-row__control-col--fill"><input type="text" data-value="kmeans_iterations" step="1" /></div>
               </div>
             </div>
 

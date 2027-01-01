@@ -290,7 +290,15 @@ namespace lfs::python {
         if (!state || !state->active)
             return;
         const auto type = event.GetId();
-        if (type == Rml::EventId::Click) {
+        if (event.GetType() == "numericstep") {
+            auto* element = event.GetCurrentElement();
+            const auto step = element->GetAttribute<double>("step", 0.0);
+            if (!std::isfinite(step) || step <= 0.0f)
+                return;
+            state->wheel_step_delta += step * event.GetParameter("direction", 0);
+            event.StopPropagation();
+            request_immediate_input_frame(element);
+        } else if (type == Rml::EventId::Click) {
             auto* el = event.GetCurrentElement();
             request_immediate_input_frame(el);
             if (el && el->GetTagName() == "input") {
@@ -1376,7 +1384,7 @@ namespace lfs::python {
     }
 
     std::tuple<bool, float> RmlImModeLayout::input_float(const std::string& label, float value,
-                                                         float /*step*/, float /*step_fast*/,
+                                                         float step, float /*step_fast*/,
                                                          const std::string& /*format*/) {
         if (!doc_)
             return {false, value};
@@ -1405,6 +1413,8 @@ namespace lfs::python {
             slot.events->float_value = value;
             slot.events->string_value = value_text;
             input->AddEventListener(Rml::EventId::Change, new SlotEventListener(slot.events));
+            input->SetAttribute("data-wheel-step", true);
+            input->AddEventListener("numericstep", new SlotEventListener(slot.events));
 
             wrapper->AppendChild(std::move(input));
             slot.element = line->AppendChild(std::move(wrapper));
@@ -1420,20 +1430,33 @@ namespace lfs::python {
             }
         }
 
+        if (auto* input = find_direct_input(slot.element))
+            set_slot_numeric_attribute_if_changed(slot, 0, input, "step",
+                                                  step == 0.0f ? 0.001f : step, step_to_string);
+
         last_element_ = slot.element;
         last_clicked_ = false;
+        bool typed = false;
         if (slot.events->changed) {
             slot.events->changed = false;
             if (const auto parsed = lfs::core::parse_decimal_text(
                     slot.events->string_value,
-                    lfs::event::LocalizationManager::getInstance().getCurrentLanguage()))
-                return {true, *parsed};
+                    lfs::event::LocalizationManager::getInstance().getCurrentLanguage())) {
+                value = *parsed;
+                typed = true;
+            }
         }
-        return {false, value};
+        if (const auto delta = std::exchange(slot.events->wheel_step_delta, 0.0); delta != 0.0) {
+            const auto next = static_cast<float>(std::clamp(value + delta,
+                                                            -static_cast<double>(std::numeric_limits<float>::max()),
+                                                            static_cast<double>(std::numeric_limits<float>::max())));
+            return {typed || next != value, next};
+        }
+        return {typed, value};
     }
 
     std::tuple<bool, int> RmlImModeLayout::input_int(const std::string& label, int value,
-                                                     int /*step*/, int /*step_fast*/) {
+                                                     int step, int /*step_fast*/) {
         if (!doc_)
             return {false, value};
         auto* line = ensure_line_container();
@@ -1460,6 +1483,8 @@ namespace lfs::python {
 
             slot.events->string_value = value_text;
             input->AddEventListener(Rml::EventId::Change, new SlotEventListener(slot.events));
+            input->SetAttribute("data-wheel-step", true);
+            input->AddEventListener("numericstep", new SlotEventListener(slot.events));
 
             wrapper->AppendChild(std::move(input));
             slot.element = line->AppendChild(std::move(wrapper));
@@ -1474,20 +1499,30 @@ namespace lfs::python {
             }
         }
 
+        if (auto* input = find_direct_input(slot.element))
+            set_slot_numeric_attribute_if_changed(slot, 0, input, "step", step,
+                                                  [](int amount) { return std::to_string(amount); });
+
         last_element_ = slot.element;
         last_clicked_ = false;
+        bool typed = false;
         if (slot.events->changed) {
             slot.events->changed = false;
             try {
-                int parsed = std::stoi(slot.events->string_value);
-                return {true, parsed};
+                value = std::stoi(slot.events->string_value);
+                typed = true;
             } catch (const std::exception&) {
                 // LFS-CENSUS-OK(empty-catch): pure C++ std::stoi parse of widget text (no
                 // Python boundary); an unparseable entry keeps the prior value.
-                return {false, value};
             }
         }
-        return {false, value};
+        if (const auto delta = std::exchange(slot.events->wheel_step_delta, 0.0); delta != 0.0) {
+            const auto next = static_cast<int>(std::clamp(value + delta,
+                                                          static_cast<double>(std::numeric_limits<int>::min()),
+                                                          static_cast<double>(std::numeric_limits<int>::max())));
+            return {typed || next != value, next};
+        }
+        return {typed, value};
     }
 
     std::tuple<bool, int> RmlImModeLayout::input_int_formatted(const std::string& label, int value,
@@ -1496,8 +1531,8 @@ namespace lfs::python {
     }
 
     std::tuple<bool, float> RmlImModeLayout::stepper_float(const std::string& label, float value,
-                                                           const std::vector<float>& /*steps*/) {
-        return input_float(label, value);
+                                                           const std::vector<float>& steps) {
+        return input_float(label, value, steps.empty() ? 0.0f : steps.front());
     }
 
     std::tuple<bool, std::string> RmlImModeLayout::path_input(const std::string& label,

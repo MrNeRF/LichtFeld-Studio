@@ -33,7 +33,7 @@
             </select>
         </div>
         <div class="log-field log-number-field"><span class="log-field-label text-muted">@tr:logging.retain</span>
-            <input id="log-limit" class="log-limit-input" type="text" data-value="limit" title="@tr:logging.limit_hint" />
+            <input id="log-limit" step="10" min="1" class="log-limit-input" type="text" data-value="limit" title="@tr:logging.limit_hint" />
         </div>
         <div class="log-field log-number-field"><span class="log-field-label text-muted">@tr:logging.page_size</span>
             <select data-value="page_size"><option value="100">100</option><option value="250">250</option>

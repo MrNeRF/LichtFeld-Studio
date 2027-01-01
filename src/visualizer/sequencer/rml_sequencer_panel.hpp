@@ -256,6 +256,7 @@ namespace lfs::vis {
         void syncSequenceFpsDisplay();
         void enterSequenceFpsEdit();
         void exitSequenceFpsEdit(bool commit);
+        void applySequenceFps(float fps);
 
         struct RenderSignature {
             int width = 0;
@@ -485,6 +486,7 @@ namespace lfs::vis {
 
         bool hovered_ = false;
         bool wants_keyboard_ = false;
+        bool wheel_consumed_by_control_ = false;
         bool last_hovered_ = false;
         float last_render_mouse_x_ = 0.0f;
         float last_render_mouse_y_ = 0.0f;

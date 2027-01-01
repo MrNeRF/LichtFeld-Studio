@@ -811,16 +811,16 @@
       <color-picker id="color-picker-el" data-attr-red="picker_r" data-attr-green="picker_g" data-attr-blue="picker_b" data-event-change="picker_change" />
       <div class="color-popup-fields" data-if="editing_background_color">
         <div class="color-rgb-row">
-          <input type="text" class="color-channel" data-value="background_color_r" />
-          <input type="text" class="color-channel" data-value="background_color_g" />
-          <input type="text" class="color-channel" data-value="background_color_b" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="background_color_r" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="background_color_g" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="background_color_b" />
         </div>
       </div>
       <div class="color-popup-fields" data-if="editing_haze_color">
         <div class="color-rgb-row">
-          <input type="text" class="color-channel" data-value="haze_color_r" />
-          <input type="text" class="color-channel" data-value="haze_color_g" />
-          <input type="text" class="color-channel" data-value="haze_color_b" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="haze_color_r" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="haze_color_g" />
+          <input type="text" class="color-channel" step="1" min="0" max="255" data-value="haze_color_b" />
         </div>
       </div>
     </div>
