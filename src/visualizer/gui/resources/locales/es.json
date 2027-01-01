@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "Sí",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Cargar al Iniciar",
+    "settings_unreadable": "No se pueden leer los ajustes. Revisa los permisos.",
     "view.grid": "Vista de cuadrícula",
     "view.list": "Vista de lista",
     "registry_loaded.one": "Registro cargado: {count} plugin en el catálogo del marketplace.",

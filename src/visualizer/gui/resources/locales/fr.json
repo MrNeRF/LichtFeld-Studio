@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "Oui",
     "confirm_uninstall_no": "Non",
     "load_on_startup": "Charger au démarrage",
+    "settings_unreadable": "Réglages illisibles. Vérifiez les permissions.",
     "view.grid": "Vue en grille",
     "view.list": "Vue en liste",
     "registry_loaded.one": "Registre chargé : {count} plugin dans le catalogue du marketplace.",

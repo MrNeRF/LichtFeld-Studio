@@ -3012,6 +3012,7 @@
     "confirm_uninstall_yes": "はい",
     "confirm_uninstall_no": "いいえ",
     "load_on_startup": "起動時に読み込む",
+    "settings_unreadable": "設定を読み込めません。アクセス権を確認してください。",
     "view.grid": "グリッド表示",
     "view.list": "リスト表示",
     "registry_loaded.one": "レジストリを読み込みました: マーケットプレイスカタログに {count} 件のプラグインがあります。",

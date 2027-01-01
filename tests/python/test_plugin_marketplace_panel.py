@@ -1259,6 +1259,38 @@ def test_local_card_display_name_preserves_plugin_id(plugin_marketplace_module, 
     assert record["plugin_name"] == "spacemouse"
 
 
+def test_unreadable_settings_warn_in_both_layouts_and_recover(plugin_marketplace_module, tmp_path, monkeypatch):
+    from lfs_plugins.settings import SettingsManager
+
+    monkeypatch.setenv("LFS_RESOLVED_PLUGIN_DIR", str(tmp_path))
+    monkeypatch.setattr(SettingsManager, "_instance", None)
+    module, state = plugin_marketplace_module
+    panel = module.PluginMarketplacePanel()
+    state.translations["plugin_marketplace.settings_unreadable"] = "Read access <denied>"
+    entry = module.MarketplacePluginEntry(
+        source_url="", github_url="", owner="", repo="", name="sample", description="Desc")
+    mgr = SimpleNamespace(is_restart_required=lambda name: False, get_state=lambda name: module.PluginState.UNLOADED)
+    path = tmp_path / "sample" / "settings.json"
+    path.parent.mkdir()
+    path.write_text('{"load_on_startup":true}')
+
+    def denied(*args, **kwargs):
+        raise PermissionError("access denied")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(Path, "read_text", denied)
+        record = panel._build_card_record(entry, "sample", mgr, {"sample": "sample"}, {}, {"sample"})
+        for markup in (panel._build_list_markup(record), panel._build_card_markup(record)):
+            assert "Read access &lt;denied&gt;" in markup
+            assert "status-warning" in markup
+            assert 'data-action="startup"' not in markup
+    from lfs_plugins import settings
+    now = settings.monotonic() + 3
+    monkeypatch.setattr(settings, "monotonic", lambda: now)
+    record = panel._build_card_record(entry, "sample", mgr, {"sample": "sample"}, {}, {"sample"})
+    assert record["show_startup"] and record["startup_checked"]
+
+
 def test_build_card_record_uses_status_restart_required_translation(plugin_marketplace_module):
     module, state = plugin_marketplace_module
     panel = module.PluginMarketplacePanel()
