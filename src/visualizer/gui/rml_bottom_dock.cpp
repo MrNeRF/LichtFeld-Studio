@@ -15,6 +15,7 @@
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/ElementUtilities.h>
 #include <algorithm>
 #include <cassert>
 #include <format>
@@ -223,7 +224,7 @@ namespace lfs::vis::gui {
         input_dirty_ = true;
     }
 
-    bool RmlBottomDock::syncTabScrollState() {
+    bool RmlBottomDock::syncTabScrollState(Rml::Element* active) {
         if (!tab_bar_el_ || !tab_strip_viewport_el_)
             return false;
         bool dirty = false;
@@ -251,11 +252,13 @@ namespace lfs::vis::gui {
             tab_model_.DirtyVariable("can_scroll_tabs_right");
             dirty = true;
         }
+        if (tab_separator_el_)
+            dirty |= syncTabEdges(*tab_separator_el_, *tab_strip_viewport_el_, active, Rml::BoxDirection::Horizontal);
         return dirty;
     }
 
-    void RmlBottomDock::syncTabNavigation() {
-        if (!document_ || tabs_.empty())
+    void RmlBottomDock::syncTabLayout(Rml::Element* active) {
+        if (!tab_strip_viewport_el_)
             return;
         for (size_t i = 0; i < tabs_.size(); ++i) {
             if (tabs_[i].dom_id.empty())
@@ -263,6 +266,13 @@ namespace lfs::vis::gui {
             auto* button = document_->GetElementById(tabs_[i].dom_id);
             if (!button)
                 continue;
+            // Reserve both font weights so selecting a tab never shifts its neighbours.
+            if (auto* label = button->GetChild(0); label && active) {
+                const auto& text = tabs_[i].label;
+                const int width = std::max(Rml::ElementUtilities::GetStringWidth(tab_strip_viewport_el_, text),
+                                           Rml::ElementUtilities::GetStringWidth(active, text));
+                label->SetProperty(Rml::PropertyId::MinWidth, Rml::Property(static_cast<float>(width), Rml::Unit::PX));
+            }
             const size_t count = tabs_.size();
             button->SetProperty("nav-left", "#" + tabs_[(i + count - 1) % count].dom_id);
             button->SetProperty("nav-right", "#" + tabs_[(i + 1) % count].dom_id);
@@ -378,12 +388,15 @@ namespace lfs::vis::gui {
                 tab_separator_el_->SetProperty("height", std::format("{:.0f}px", layout.separator_h));
             }
             rml_context_->SetDimensions(Rml::Vector2i(w, h));
-            for (int pass = 0; pass < 3; ++pass) {
+            rml_context_->Update();
+            const auto selected = std::ranges::find(tabs_, active_tab_, &TabSnapshot::id);
+            auto* active = selected != tabs_.end() ? document_->GetElementById(selected->dom_id) : nullptr;
+            if (tabs_changed || theme_changed || dims_changed) {
+                syncTabLayout(active);
                 rml_context_->Update();
-                syncTabNavigation();
-                if (!syncTabScrollState())
-                    break;
             }
+            for (int pass = 0; pass < 2 && syncTabScrollState(active); ++pass)
+                rml_context_->Update();
             last_fbo_w_ = w;
             last_fbo_h_ = h;
             render_needed_ = false;

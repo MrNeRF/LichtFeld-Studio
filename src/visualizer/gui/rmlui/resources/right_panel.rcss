@@ -161,8 +161,10 @@ body {
 
 .tab-edge {
     position: absolute;
+    z-index: 1;
     right: 0;
     top: 0;
-    width: 1dp;
+    width: 0;
+    border-right-width: 1dp;
     pointer-events: none;
 }

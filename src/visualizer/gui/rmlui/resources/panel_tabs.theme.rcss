@@ -5,8 +5,7 @@
 }
 
 .tab {
-    border-top-left-radius: 4dp;
-    border-top-right-radius: 4dp;
+    border-radius: 6dp 6dp 0 0;
     background-color: @{dock.tab_idle_background};
     color: @{text_dim};
     border-color: @{border};
@@ -60,6 +59,6 @@
     opacity: 0.55;
 }
 
-#tab-separator {
-    background-color: @{dock.tab_separator};
+.tab-edge {
+    background-color: @{primary};
 }

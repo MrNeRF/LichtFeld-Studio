@@ -239,6 +239,28 @@ namespace {
         EXPECT_FLOAT_EQ(before->GetBox().GetSize().y, 0);
     }
 
+    TEST_P(RightPanelTabsTest, RailOpeningStaysInsideTheVisibleStripWhenScrolled) {
+        const auto data = tabs(40);
+        RmlRightPanelTestAccess::sync(panel, data, data.back().id);
+        auto* strip = doc->GetElementById("tab-strip-viewport");
+        auto* before = doc->GetElementById("tab-edge-before");
+        auto* after = doc->GetElementById("tab-edge-after");
+        const float end = strip->GetAbsoluteTop() + strip->GetClientHeight();
+        RmlRightPanelTestAccess::scroll(panel, -10);
+        RmlRightPanelTestAccess::settle(panel);
+        EXPECT_NEAR(after->GetAbsoluteTop(), end, 0.5f);
+        RmlRightPanelTestAccess::scroll(panel, -10000);
+        RmlRightPanelTestAccess::settle(panel);
+        EXPECT_NEAR(before->GetAbsoluteTop() + before->GetClientHeight(), after->GetAbsoluteTop(), 0.5f);
+        EXPECT_NEAR(after->GetAbsoluteTop(), end, 0.5f);
+
+        RmlRightPanelTestAccess::sync(panel, data, data.front().id);
+        RmlRightPanelTestAccess::scroll(panel, 10000);
+        RmlRightPanelTestAccess::settle(panel);
+        EXPECT_FLOAT_EQ(before->GetClientHeight(), 0.0f);
+        EXPECT_NEAR(after->GetAbsoluteTop(), strip->GetAbsoluteTop(), 0.5f);
+    }
+
     TEST_P(RightPanelTabsTest, WheelScrollsOverflowWithoutChangingTheActiveTab) {
         auto data = tabs(40);
         RmlRightPanelTestAccess::sync(panel, data, data[0].id);

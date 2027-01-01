@@ -37,6 +37,36 @@ namespace lfs::vis::gui {
         }
     } // namespace
 
+    bool syncTabEdges(Rml::Element& rail, Rml::Element& strip, Rml::Element* active, const Rml::BoxDirection direction) {
+        const bool vertical = direction == Rml::BoxDirection::Vertical;
+        const auto axis = [vertical](Rml::Vector2f v) { return vertical ? v.y : v.x; };
+        const auto origin = axis(rail.GetAbsoluteOffset(Rml::BoxArea::Border));
+        const float length = vertical ? rail.GetClientHeight() : rail.GetClientWidth();
+        const float visible_start = std::clamp(axis(strip.GetAbsoluteOffset(Rml::BoxArea::Border)) - origin, 0.0f, length);
+        const float visible_end = std::clamp(visible_start + (vertical ? strip.GetClientHeight() : strip.GetClientWidth()),
+                                             visible_start, length);
+        // Only the visible part of a scrolled tab can open the edge.
+        const float from = vertical ? visible_start : 0.0f;
+        // The side rail overlays the tab. The bottom separator sits below it and must fill both corners.
+        const auto area = vertical ? Rml::BoxArea::Border : Rml::BoxArea::Padding;
+        const float tab_start = active ? axis(active->GetAbsoluteOffset(area)) - origin : length;
+        const float tab_end = active ? tab_start + axis(active->GetBox().GetSize(area)) : length;
+        const float gap_start = std::clamp(tab_start, visible_start, visible_end);
+        const float gap_end = std::clamp(tab_end, visible_start, visible_end);
+        const auto offset = vertical ? Rml::PropertyId::Top : Rml::PropertyId::Left;
+        const auto size = vertical ? Rml::PropertyId::Height : Rml::PropertyId::Width;
+        bool changed = false;
+        if (auto* before = rail.GetElementById("tab-edge-before")) {
+            changed |= setPixelProperty(before, offset, from);
+            changed |= setPixelProperty(before, size, gap_start - from);
+        }
+        if (auto* after = rail.GetElementById("tab-edge-after")) {
+            changed |= setPixelProperty(after, offset, gap_end);
+            changed |= setPixelProperty(after, size, length - gap_end);
+        }
+        return changed;
+    }
+
     void RmlRightPanel::init(RmlUIManager* mgr) {
         assert(mgr);
         rml_manager_ = mgr;
@@ -416,25 +446,8 @@ namespace lfs::vis::gui {
         };
         set_flag(can_scroll_tabs_up_, next_scroll > 0.5f, "can_scroll_tabs_up");
         set_flag(can_scroll_tabs_down_, next_scroll < max_scroll - 0.5f, "can_scroll_tabs_down");
-        const float viewport_top = tab_bar_el_
-                                       ? tab_strip_viewport_el_->GetAbsoluteOffset(Rml::BoxArea::Border).y -
-                                             tab_bar_el_->GetAbsoluteOffset(Rml::BoxArea::Border).y
-                                       : 0.0f;
-        float open_top = rail_height;
-        float open_bottom = rail_height;
-        if (button) {
-            open_top = std::clamp(viewport_top + active_top - next_scroll, 0.0f, rail_height);
-            open_bottom = std::clamp(viewport_top + active_top + active_height - next_scroll, 0.0f, rail_height);
-        }
-        if (auto* edge = document_->GetElementById("tab-edge-before")) {
-            changed |= setPixelProperty(edge, Rml::PropertyId::Top, viewport_top);
-            changed |= setPixelProperty(edge, Rml::PropertyId::Height, std::max(0.0f, open_top - viewport_top));
-        }
-        if (auto* edge = document_->GetElementById("tab-edge-after")) {
-            const float edge_top = std::max(viewport_top, open_bottom);
-            changed |= setPixelProperty(edge, Rml::PropertyId::Top, edge_top);
-            changed |= setPixelProperty(edge, Rml::PropertyId::Height, std::max(0.0f, rail_height - edge_top));
-        }
+        if (tab_bar_el_)
+            changed |= syncTabEdges(*tab_bar_el_, *tab_strip_viewport_el_, button, Rml::BoxDirection::Vertical);
         return changed;
     }
 

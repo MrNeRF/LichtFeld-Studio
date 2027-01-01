@@ -8737,12 +8737,19 @@ namespace lfs::vis::gui {
             bottom_dock_pointer_activity ||
             hasKeyboardActivity(sdl_input);
         const auto make_bottom_dock_chrome = [&](const float height) {
+            // Snap input and drawing together, anchored at the panel's content edge.
+            const float top = screen.work_pos.y + screen.work_size.y - height;
+            const float tab_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_;
+            const float content_y = std::round(top + bottom_dock_grip_h + tab_h + current_ui_scale_);
+            const float grip_h = std::round(bottom_dock_grip_h);
+            const float bar_h = std::round(tab_h);
+            const float separator_h = std::round(current_ui_scale_);
             return BottomDockLayout{
-                .pos = {bottom_dock_x, screen.work_pos.y + screen.work_size.y - height},
+                .pos = {std::round(bottom_dock_x), content_y - grip_h - bar_h - separator_h},
                 .size = {bottom_dock_w, height},
-                .grip_h = bottom_dock_grip_h,
-                .tab_bar_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_,
-                .separator_h = current_ui_scale_,
+                .grip_h = grip_h,
+                .tab_bar_h = bar_h,
+                .separator_h = separator_h,
             };
         };
         const auto bottom_dock_active_before_input = panel_layout_.getBottomDockActiveTab();

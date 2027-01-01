@@ -16,6 +16,7 @@
     display: flex;
     flex-direction: row;
     align-items: stretch;
+    gap: 3dp;
     overflow: hidden;
 }
 
@@ -64,24 +65,32 @@
     pointer-events: none;
 }
 
+.tab-edge {
+    position: absolute;
+    top: 0;
+    height: 100%;
+    pointer-events: none;
+}
+
 .tab {
     display: flex;
     flex: 0 0 auto;
     align-items: center;
     justify-content: center;
     gap: 6dp;
+    margin-top: 3dp;
     padding: 0 14dp;
     white-space: nowrap;
     cursor: pointer;
     tab-index: auto;
     nav: auto;
-    min-height: 28dp;
-
     border-width: 1dp;
 }
 
 .tab.active {
+    margin-top: 0;
     border-bottom-width: 0;
+    font-weight: 600;
 }
 
 .tab.closeable {
@@ -90,7 +99,8 @@
 
 .tab-label {
     display: block;
-    line-height: 28dp;
+    line-height: 20dp;
+    text-align: center;
     pointer-events: none;
 }
 

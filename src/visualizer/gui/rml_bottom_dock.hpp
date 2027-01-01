@@ -55,8 +55,8 @@ namespace lfs::vis::gui {
     private:
         bool updateTheme();
         bool syncTabData(const std::vector<TabSnapshot>& tabs, const std::string& active_tab);
-        bool syncTabScrollState();
-        void syncTabNavigation();
+        bool syncTabScrollState(Rml::Element* active);
+        void syncTabLayout(Rml::Element* active);
         void scrollTabs(float delta);
 
         RmlUIManager* rml_manager_ = nullptr;

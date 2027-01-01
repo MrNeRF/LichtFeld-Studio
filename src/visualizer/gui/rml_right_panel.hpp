@@ -19,6 +19,7 @@ namespace Rml {
     class Context;
     class ElementDocument;
     class Element;
+    enum class BoxDirection;
 } // namespace Rml
 
 namespace lfs::vis {
@@ -36,6 +37,8 @@ namespace lfs::vis::gui {
         bool closeable = false;
         bool operator==(const TabSnapshot&) const = default;
     };
+
+    bool syncTabEdges(Rml::Element& rail, Rml::Element& strip, Rml::Element* active, Rml::BoxDirection direction);
 
     enum class CursorRequest : uint8_t;
     struct PanelInputState;
