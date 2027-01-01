@@ -15638,6 +15638,157 @@ namespace {
     }
 } // namespace
 
+TEST(MultiBodyDualFisheye, LegacyInsvTrailerDecodesChainedRecordsFloatImuEmptyRecordsAndHybridDirectory) {
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insv_v3_variants_test_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    auto push_u16 = [](std::vector<uint8_t>& out, const uint16_t v) {
+        out.push_back(uint8_t(v & 0xffu));
+        out.push_back(uint8_t((v >> 8) & 0xffu));
+    };
+    auto push_u32 = [](std::vector<uint8_t>& out, const uint32_t v) {
+        for (unsigned s = 0; s < 32; s += 8)
+            out.push_back(uint8_t((v >> s) & 0xffu));
+    };
+    auto push_u64 = [](std::vector<uint8_t>& out, const uint64_t v) {
+        for (unsigned s = 0; s < 64; s += 8)
+            out.push_back(uint8_t((v >> s) & 0xffu));
+    };
+    auto push_f64 = [&](std::vector<uint8_t>& out, const double v) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        push_u64(out, bits);
+    };
+    auto write_footer = [&](std::vector<uint8_t>& out, const uint8_t fmt, const uint8_t type,
+                            const uint32_t last_size) {
+        const uint32_t trailer_len = static_cast<uint32_t>(out.size()) + 78u;
+        std::array<uint8_t, 78> footer{};
+        footer[0] = fmt;
+        footer[1] = type;
+        auto put_u32 = [&](const size_t off, const uint32_t v) {
+            for (unsigned i = 0; i < 4; ++i)
+                footer[off + i] = uint8_t((v >> (8 * i)) & 0xffu);
+        };
+        put_u32(2, last_size);
+        put_u32(38, trailer_len);
+        put_u32(42, 3u);
+        constexpr std::string_view magic = "8db42d694ccc418790edff439fe026bf";
+        std::copy(magic.begin(), magic.end(), footer.begin() + 46);
+        out.insert(out.end(), footer.begin(), footer.end());
+    };
+    auto write_file = [](const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+        std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(out);
+    };
+
+    // 1) Chained v3 trailer (e.g. Insta360 ONE RS): untagged leading bytes,
+    //    56-byte float64 gyro ([fmt=0, type=3]), exposure ([fmt=0, type=4]),
+    //    empty GPS record ([fmt=0, type=7], size=0), and maker ([fmt=1, type=1]).
+    std::vector<uint8_t> maker_rs;
+    appendProtoString(maker_rs, 2, "Insta360 ONE RS");
+    std::vector<uint8_t> gyro_f64;
+    for (int i = 0; i < 5; ++i) { // 5 * 56 = 280 bytes (divisible by both 56 and 20)
+        push_u64(gyro_f64, uint64_t(1000 + i * 10));
+        push_f64(gyro_f64, 0.1 * i);
+        push_f64(gyro_f64, -0.2);
+        push_f64(gyro_f64, 0.98);
+        push_f64(gyro_f64, 0.5);
+        push_f64(gyro_f64, -0.25);
+        push_f64(gyro_f64, 0.0);
+    }
+    std::vector<uint8_t> exposure_ms;
+    push_u64(exposure_ms, 1500u);
+    push_f64(exposure_ms, 0.004);
+    {
+        std::vector<uint8_t> buf(32, 0xAB); // untagged raw leading block inside trailer
+        buf.insert(buf.end(), gyro_f64.begin(), gyro_f64.end());
+        buf.push_back(0u); // format
+        buf.push_back(3u); // type = Gyro
+        push_u32(buf, static_cast<uint32_t>(gyro_f64.size()));
+        buf.insert(buf.end(), exposure_ms.begin(), exposure_ms.end());
+        buf.push_back(0u); // format
+        buf.push_back(4u); // type = Exposure
+        push_u32(buf, static_cast<uint32_t>(exposure_ms.size()));
+        // Empty GPS record (size == 0)
+        buf.push_back(0u); // format
+        buf.push_back(7u); // type = GPS
+        push_u32(buf, 0u);
+        buf.insert(buf.end(), maker_rs.begin(), maker_rs.end());
+        write_footer(buf, 1u, 1u, static_cast<uint32_t>(maker_rs.size()));
+
+        const auto p = dir / "one_rs_chained.insv";
+        write_file(p, buf);
+        const auto parsed = readInsvMetadata(p);
+        ASSERT_TRUE(parsed.maker);
+        EXPECT_EQ(parsed.maker->camera_type, "Insta360 ONE RS");
+        EXPECT_TRUE(parsed.has_imu_record);
+        ASSERT_EQ(parsed.imu.samples.size(), 5u);
+        EXPECT_NEAR(parsed.imu.samples.front().timestamp_seconds, 1.0, 1e-9);
+        EXPECT_NEAR(parsed.imu.samples.front().accelerometer_g[2], 0.98, 1e-9);
+        EXPECT_NEAR(parsed.imu.samples.front().gyroscope_deg_per_second[0], 0.5 * 180.0 / 3.14159265358979323846, 1e-6);
+        EXPECT_TRUE(parsed.has_exposure_record);
+        ASSERT_EQ(parsed.exposure.samples.size(), 1u);
+        EXPECT_NEAR(parsed.exposure.samples.front().timestamp_seconds, 1.5, 1e-9);
+        EXPECT_NEAR(parsed.exposure.samples.front().value, 0.004, 1e-9);
+        EXPECT_FALSE(parsed.has_gps_record);
+    }
+
+    // 2) Hybrid chained trailer: final record is 0x101 maker preceded by a 0x000
+    //    OffsetsDirectory indexing earlier sensor records.
+    {
+        std::vector<uint8_t> buf;
+        const uint32_t exp_off = 0u;
+        buf.insert(buf.end(), exposure_ms.begin(), exposure_ms.end());
+        std::vector<uint8_t> dir_tbl;
+        push_u16(dir_tbl, 0x0004u); // canonical Exposure [type=4, fmt=0]
+        push_u32(dir_tbl, static_cast<uint32_t>(exposure_ms.size()));
+        push_u32(dir_tbl, exp_off);
+        buf.insert(buf.end(), dir_tbl.begin(), dir_tbl.end());
+        buf.push_back(0u); // format = 0
+        buf.push_back(0u); // type = 0 (OffsetsDirectory)
+        push_u32(buf, static_cast<uint32_t>(dir_tbl.size()));
+        buf.insert(buf.end(), maker_rs.begin(), maker_rs.end());
+        write_footer(buf, 1u, 1u, static_cast<uint32_t>(maker_rs.size()));
+
+        const auto p = dir / "hybrid_dir_then_maker.insv";
+        write_file(p, buf);
+        const auto parsed = readInsvMetadata(p);
+        ASSERT_TRUE(parsed.maker);
+        EXPECT_EQ(parsed.maker->camera_type, "Insta360 ONE RS");
+        EXPECT_TRUE(parsed.has_exposure_record);
+        ASSERT_EQ(parsed.exposure.samples.size(), 1u);
+        EXPECT_EQ(parsed.directory_length, dir_tbl.size());
+    }
+
+    // 3) Chained v3 trailer ending with a non-0x101 record (Gyro last, Maker earlier).
+    {
+        std::vector<uint8_t> buf;
+        buf.insert(buf.end(), maker_rs.begin(), maker_rs.end());
+        buf.push_back(1u);
+        buf.push_back(1u);
+        push_u32(buf, static_cast<uint32_t>(maker_rs.size()));
+        buf.insert(buf.end(), gyro_f64.begin(), gyro_f64.end());
+        write_footer(buf, 0u, 3u, static_cast<uint32_t>(gyro_f64.size()));
+
+        const auto p = dir / "gyro_last_chained.insv";
+        write_file(p, buf);
+        const auto parsed = readInsvMetadata(p);
+        ASSERT_TRUE(parsed.maker);
+        EXPECT_EQ(parsed.maker->camera_type, "Insta360 ONE RS");
+        EXPECT_TRUE(parsed.has_imu_record);
+        EXPECT_EQ(parsed.imu.samples.size(), 5u);
+    }
+}
+
 TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     const auto dir = lfs::core::native_fs::temp_directory_path() /
                      ("lfs_insv_legacy_test_" + lfs::core::generate_uuid_v4().to_string());

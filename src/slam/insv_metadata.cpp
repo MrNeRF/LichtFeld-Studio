@@ -405,37 +405,86 @@ namespace lfs::slam {
             return id == 0x003 || id == 0x004 || id == 0x007 || id == 0x009 || id == 0x101;
         }
 
+        constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+
+        uint16_t canonical_chained_id(const uint8_t format, const uint8_t type) {
+            // Chained v3 descriptors store [format, type, size], whereas
+            // directory entries store [type, format, size, offset]. Normalize
+            // both to the canonical little-endian u16 form (format << 8 | type).
+            return static_cast<uint16_t>((static_cast<uint16_t>(format) << 8) | static_cast<uint16_t>(type));
+        }
+
         void parse_imu(const std::span<const uint8_t> payload, InsvImuData& result,
-                       const std::optional<double> accel_range, const std::optional<double> gyro_range) {
-            if (payload.empty() || payload.size() % 20)
-                fail("gyro record size is not a positive multiple of 20 bytes");
-            result.samples.reserve(payload.size() / 20);
-            result.accelerometer_range_g = accel_range;
-            result.gyroscope_range_deg_per_second = gyro_range;
-            for (size_t pos = 0, index = 0; pos < payload.size(); pos += 20, ++index) {
+                       const std::optional<double> accel_range, const std::optional<double> gyro_range,
+                       const std::optional<bool> is_raw_gyro) {
+            if (payload.empty())
+                return;
+            bool raw_layout = is_raw_gyro.value_or(false);
+            if (!is_raw_gyro.has_value() && payload.size() % 56 != 0 && payload.size() % 20 == 0) {
+                raw_layout = true;
+            }
+            if (raw_layout) {
+                if (payload.size() % 20)
+                    fail("gyro record size is not a positive multiple of 20 bytes");
+                result.samples.reserve(result.samples.size() + payload.size() / 20);
+                result.accelerometer_range_g = accel_range;
+                result.gyroscope_range_deg_per_second = gyro_range;
+                for (size_t pos = 0; pos < payload.size(); pos += 20) {
+                    InsvImuSample sample;
+                    sample.timestamp_raw = read_u64(payload, pos);
+                    sample.timestamp_seconds = double(sample.timestamp_raw) / 1e6;
+                    for (size_t c = 0; c < 3; ++c)
+                        sample.accelerometer_raw[c] = read_u16(payload, pos + 8 + c * 2);
+                    for (size_t c = 0; c < 3; ++c)
+                        sample.gyroscope_raw[c] = read_u16(payload, pos + 14 + c * 2);
+                    for (size_t c = 0; c < 3; ++c) {
+                        sample.accelerometer_g[c] =
+                            accel_range ? (double(sample.accelerometer_raw[c]) - 32768.0) / 32768.0 * *accel_range : 0.0;
+                        sample.gyroscope_deg_per_second[c] =
+                            gyro_range ? (double(sample.gyroscope_raw[c]) - 32768.0) / 32768.0 * *gyro_range : 0.0;
+                    }
+                    result.samples.push_back(sample);
+                }
+                return;
+            }
+
+            if (payload.size() % 56)
+                fail("calibrated gyro record size is not a positive multiple of 56 bytes");
+            result.samples.reserve(result.samples.size() + payload.size() / 56);
+            result.timestamp_units = "milliseconds (parser-derived)";
+            result.accelerometer_units = "g (float64)";
+            result.gyroscope_units = "degrees/second (converted from float64 rad/s)";
+            for (size_t pos = 0; pos < payload.size(); pos += 56) {
                 InsvImuSample sample;
                 sample.timestamp_raw = read_u64(payload, pos);
-                sample.timestamp_seconds = double(sample.timestamp_raw) / 1e6;
-                for (size_t c = 0; c < 3; ++c)
-                    sample.accelerometer_raw[c] = read_u16(payload, pos + 8 + c * 2);
-                for (size_t c = 0; c < 3; ++c)
-                    sample.gyroscope_raw[c] = read_u16(payload, pos + 14 + c * 2);
+                sample.timestamp_seconds = double(sample.timestamp_raw) / 1e3;
                 for (size_t c = 0; c < 3; ++c) {
-                    sample.accelerometer_g[c] = accel_range ? (double(sample.accelerometer_raw[c]) - 32768.0) / 32768.0 * *accel_range : 0.0;
-                    sample.gyroscope_deg_per_second[c] = gyro_range ? (double(sample.gyroscope_raw[c]) - 32768.0) / 32768.0 * *gyro_range : 0.0;
+                    const double accel = read_double(payload, pos + 8 + c * 8);
+                    const double gyro_rad = read_double(payload, pos + 32 + c * 8);
+                    if (!std::isfinite(accel) || !std::isfinite(gyro_rad))
+                        fail("calibrated gyro record contains a non-finite value");
+                    sample.accelerometer_g[c] = accel;
+                    sample.gyroscope_deg_per_second[c] = gyro_rad * kRadToDeg;
                 }
                 result.samples.push_back(sample);
             }
         }
 
-        void parse_exposure(const std::span<const uint8_t> payload, InsvExposureData& result) {
-            if (payload.empty() || payload.size() % 16)
+        void parse_exposure(const std::span<const uint8_t> payload, InsvExposureData& result,
+                            const std::optional<bool> is_raw_gyro) {
+            if (payload.empty())
+                return;
+            if (payload.size() % 16)
                 fail("exposure record size is not a positive multiple of 16 bytes");
-            result.samples.reserve(payload.size() / 16);
+            const bool millisecond_clock = !is_raw_gyro.value_or(false);
+            const double timestamp_scale = millisecond_clock ? 1e3 : 1e6;
+            if (millisecond_clock)
+                result.timestamp_units = "milliseconds (parser-derived)";
+            result.samples.reserve(result.samples.size() + payload.size() / 16);
             for (size_t pos = 0; pos < payload.size(); pos += 16) {
                 InsvExposureSample sample;
                 sample.timestamp_raw = read_u64(payload, pos);
-                sample.timestamp_seconds = double(sample.timestamp_raw) / 1e6;
+                sample.timestamp_seconds = double(sample.timestamp_raw) / timestamp_scale;
                 sample.value = read_double(payload, pos + 8);
                 if (!std::isfinite(sample.value))
                     fail("exposure record contains a non-finite value");
@@ -444,15 +493,19 @@ namespace lfs::slam {
         }
 
         void parse_gps(const std::span<const uint8_t> payload, InsvGpsData& result) {
-            if (payload.empty() || payload.size() % 53)
+            if (payload.empty())
+                return;
+            if (payload.size() % 53)
                 fail("GPS record size is not a positive multiple of 53 bytes");
-            result.samples.reserve(payload.size() / 53);
+            result.samples.reserve(result.samples.size() + payload.size() / 53);
             for (size_t pos = 0; pos < payload.size(); pos += 53) {
                 InsvGpsSample sample;
                 const auto seconds = read_u64(payload, pos);
                 const auto millis = read_u16(payload, pos + 8);
                 sample.unix_timestamp = double(seconds) + double(millis) / 1000.0;
                 sample.fix = static_cast<char>(payload[pos + 10]);
+                if (sample.unix_timestamp <= 0.0 && sample.fix == '\0')
+                    continue;
                 sample.latitude_degrees = read_double(payload, pos + 11);
                 const char lat_dir = static_cast<char>(payload[pos + 19]);
                 sample.longitude_degrees = read_double(payload, pos + 20);
@@ -565,13 +618,16 @@ namespace lfs::slam {
                                              trailer_magic.size());
         if (magic_bytes != trailer_magic)
             fail("terminal trailer magic is missing or invalid");
-        const uint16_t footer_id = read_u16(footer, 0);
+        const uint8_t footer_format = footer[0];
+        const uint8_t footer_type = footer[1];
+        const uint16_t footer_id = canonical_chained_id(footer_format, footer_type);
         const uint32_t directory_length = read_u32(footer, 2);
         const uint32_t trailer_length = read_u32(footer, 38);
         const uint32_t trailer_version = read_u32(footer, 42);
-        const bool legacy_records = trailer_version == 3 && footer_id == 0x101;
-        if (footer_id != 0 && !legacy_records)
-            fail(std::format("unexpected footer id {}", footer_id));
+        const bool has_root_directory = footer_id == 0;
+        const bool legacy_records = trailer_version == 3 && !has_root_directory && footer_type != 0;
+        if (!has_root_directory && !legacy_records)
+            fail(std::format("unexpected footer id 0x{:x} for trailer version {}", footer_id, trailer_version));
         if (trailer_length < footer_size || trailer_length > options.max_trailer_bytes || trailer_length > file_size)
             fail(std::format("invalid trailer length {}", trailer_length));
         const uint64_t trailer_start = file_size - trailer_length;
@@ -591,36 +647,12 @@ namespace lfs::slam {
             uint32_t offset;
         };
         std::vector<Entry> entries;
-        if (legacy_records) {
-            // Version 3 places a six-byte record descriptor after each payload.
-            // The final descriptor occupies the first six bytes of the footer.
-            constexpr uint32_t descriptor_size = 6;
-            uint32_t end = uint32_t(payload_limit);
-            uint16_t id = footer_id;
-            uint32_t size = directory_length;
-            while (true) {
-                check_stop(options.stop);
-                if (!id || !size || size > end || size > options.max_record_bytes)
-                    fail("legacy record exceeds bounded trailer payload");
-                if (entries.size() >= options.max_directory_bytes / descriptor_size)
-                    fail("legacy record descriptors exceed configured bound");
-                const uint32_t start = end - size;
-                entries.push_back({id, size, start});
-                if (start == 0)
-                    break;
-                if (start < descriptor_size)
-                    fail("legacy record descriptor is truncated");
-                end = start - descriptor_size;
-                const auto descriptor = read_at(input, trailer_start + end, descriptor_size, options, file_size, descriptor_size);
-                id = read_u16(descriptor, 0);
-                size = read_u32(descriptor, 2);
-            }
-        } else {
-            if (!directory_length || directory_length > options.max_directory_bytes || directory_length > payload_limit ||
-                directory_length % 10)
-                fail(std::format("invalid directory length {}", directory_length));
-            const uint64_t record_limit = payload_limit - directory_length;
-            const auto directory = read_at(input, trailer_start + record_limit, directory_length, options, file_size,
+        auto parse_directory_table = [&](const uint64_t dir_offset, const uint32_t dir_length,
+                                         const uint64_t record_limit) {
+            if (!dir_length || dir_length > options.max_directory_bytes || dir_offset + dir_length > payload_limit ||
+                dir_length % 10)
+                fail(std::format("invalid directory length {}", dir_length));
+            const auto directory = read_at(input, trailer_start + dir_offset, dir_length, options, file_size,
                                            options.max_directory_bytes);
             uint64_t total_record_bytes = 0;
             for (size_t pos = 0; pos < directory.size(); pos += 10) {
@@ -633,11 +665,79 @@ namespace lfs::slam {
                 if (entry.size > options.max_record_bytes)
                     fail(std::format("record 0x{:x} size {} exceeds configured bound {}", entry.id, entry.size,
                                      options.max_record_bytes));
+                const bool exact_duplicate = std::any_of(entries.begin(), entries.end(), [&](const Entry& existing) {
+                    return existing.id == entry.id && existing.offset == entry.offset && existing.size == entry.size;
+                });
+                if (exact_duplicate)
+                    continue;
                 if (entry.size > record_limit - total_record_bytes)
                     fail("record directory total exceeds bounded trailer payload");
                 total_record_bytes += entry.size;
                 entries.push_back(entry);
             }
+        };
+        if (legacy_records) {
+            // Version 3 chained trailers place a six-byte [format, type, size]
+            // descriptor after each payload; the final descriptor occupies the
+            // first six bytes of the 78-byte footer.
+            constexpr uint32_t descriptor_size = 6;
+            uint32_t end = uint32_t(payload_limit);
+            uint8_t format = footer_format;
+            uint8_t type = footer_type;
+            uint32_t size = directory_length;
+            bool saw_maker = false;
+            while (true) {
+                check_stop(options.stop);
+                const uint16_t id = canonical_chained_id(format, type);
+                if (id == 0) {
+                    if (size > 0 && size <= end && size <= options.max_directory_bytes && (size % 10) == 0) {
+                        const uint32_t dir_offset = end - size;
+                        result.directory_length = size;
+                        parse_directory_table(dir_offset, size, dir_offset);
+                        break;
+                    }
+                    if (size == 0 && !entries.empty()) {
+                        // Tolerate zero-filled padding prefix after valid records.
+                        const auto prefix = read_at(input, trailer_start, end, options, file_size,
+                                                    options.max_trailer_bytes);
+                        if (std::all_of(prefix.begin(), prefix.end(), [](const uint8_t b) { return b == 0; }))
+                            break;
+                    }
+                    fail(std::format("legacy record 0x{:x} size {} exceeds bounded trailer payload (remaining {})",
+                                     id, size, end));
+                }
+                if (type == 0 || size > end || size > options.max_record_bytes) {
+                    // Some v3 recordings retain an untagged raw block at the
+                    // start of the trailer before the earliest framed record.
+                    // Always fail closed if the terminal footer record itself is
+                    // invalid or if no maker metadata has been recovered yet.
+                    if (!entries.empty() && saw_maker)
+                        break;
+                    fail(std::format("legacy record 0x{:x} size {} exceeds bounded trailer payload (remaining {}, max {})",
+                                     id, size, end, options.max_record_bytes));
+                }
+                if (entries.size() >= options.max_directory_bytes / descriptor_size)
+                    fail("legacy record descriptors exceed configured bound");
+                const uint32_t start = end - size;
+                entries.push_back({id, size, start});
+                if (id == 0x101)
+                    saw_maker = true;
+                if (start == 0)
+                    break;
+                if (start < descriptor_size)
+                    fail("legacy record descriptor is truncated");
+                end = start - descriptor_size;
+                const auto descriptor = read_at(input, trailer_start + end, descriptor_size, options, file_size, descriptor_size);
+                format = descriptor[0];
+                type = descriptor[1];
+                size = read_u32(descriptor, 2);
+            }
+        } else {
+            if (!directory_length || directory_length > options.max_directory_bytes || directory_length > payload_limit ||
+                directory_length % 10)
+                fail(std::format("invalid directory length {}", directory_length));
+            const uint64_t record_limit = payload_limit - directory_length;
+            parse_directory_table(record_limit, directory_length, record_limit);
         }
         auto ordered_entries = entries;
         std::sort(ordered_entries.begin(), ordered_entries.end(),
@@ -645,14 +745,15 @@ namespace lfs::slam {
         for (size_t i = 1; i < ordered_entries.size(); ++i) {
             const auto& previous = ordered_entries[i - 1];
             const auto& current = ordered_entries[i];
-            if (uint64_t(previous.offset) + previous.size > current.offset)
+            if (previous.size > 0 && current.size > 0 &&
+                uint64_t(previous.offset) + previous.size > current.offset)
                 fail(std::format("records 0x{:x} and 0x{:x} overlap", previous.id, current.id));
         }
         // Parse maker metadata before sensor records.  Directory order is a
         // file detail; scaling must not depend on the maker record preceding
         // record 0x003.
-        for (const auto entry : entries) {
-            if (entry.id != 0x101)
+        for (const auto entry : ordered_entries) {
+            if (entry.id != 0x101 || entry.size == 0)
                 continue;
             if (result.maker)
                 fail("duplicate maker metadata records are ambiguous");
@@ -662,7 +763,8 @@ namespace lfs::slam {
         }
         if (options.maker_only)
             return result;
-        for (const auto entry : entries) {
+        const std::optional<bool> is_raw_gyro = result.maker ? result.maker->is_raw_gyro : std::nullopt;
+        for (const auto entry : ordered_entries) {
             check_stop(options.stop);
             InsvRecordDescriptor descriptor;
             descriptor.id = entry.id;
@@ -671,34 +773,46 @@ namespace lfs::slam {
             descriptor.trailer_offset = entry.offset;
             descriptor.known_layout = known_layout(entry.id);
             if (entry.id == 0x101 || entry.id == 0x003 || entry.id == 0x004 || entry.id == 0x007 || entry.id == 0x009) {
-                const auto payload = read_at(input, trailer_start + entry.offset, entry.size, options, file_size,
-                                             options.max_record_bytes);
+                const auto payload = entry.size > 0
+                                         ? read_at(input, trailer_start + entry.offset, entry.size, options, file_size,
+                                                   options.max_record_bytes)
+                                         : std::vector<uint8_t>{};
                 descriptor.decoded = true;
                 descriptor.payload_retained = false;
                 if (entry.id == 0x101) {
                     // Parsed in the first pass so sensor scaling is
                     // independent of directory ordering.
                 } else if (entry.id == 0x003) {
-                    result.has_imu_record = true;
-                    std::optional<double> accel_range, gyro_range;
-                    if (result.maker) {
-                        if (const auto it = result.maker->gyro_config.find(1); it != result.maker->gyro_config.end() && !it->second.empty())
-                            accel_range = double(it->second.front());
-                        if (const auto it = result.maker->gyro_config.find(2); it != result.maker->gyro_config.end() && !it->second.empty())
-                            gyro_range = double(it->second.front());
+                    if (!payload.empty()) {
+                        result.has_imu_record = true;
+                        std::optional<double> accel_range, gyro_range;
+                        if (result.maker) {
+                            if (const auto it = result.maker->gyro_config.find(1);
+                                it != result.maker->gyro_config.end() && !it->second.empty())
+                                accel_range = double(it->second.front());
+                            if (const auto it = result.maker->gyro_config.find(2);
+                                it != result.maker->gyro_config.end() && !it->second.empty())
+                                gyro_range = double(it->second.front());
+                        }
+                        parse_imu(payload, result.imu, accel_range, gyro_range, is_raw_gyro);
                     }
-                    parse_imu(payload, result.imu, accel_range, gyro_range);
                 } else if (entry.id == 0x004) {
-                    result.has_exposure_record = true;
-                    parse_exposure(payload, result.exposure);
+                    if (!payload.empty()) {
+                        result.has_exposure_record = true;
+                        parse_exposure(payload, result.exposure, is_raw_gyro);
+                    }
                 } else if (entry.id == 0x007) {
-                    result.has_gps_record = true;
-                    parse_gps(payload, result.gps);
+                    if (!payload.empty()) {
+                        result.has_gps_record = true;
+                        parse_gps(payload, result.gps);
+                    }
                 }
             } else {
-                const auto opaque = read_at(input, trailer_start + entry.offset, entry.size, options, file_size,
-                                            options.max_record_bytes);
-                descriptor.payload_retained = true;
+                const auto opaque = entry.size > 0
+                                        ? read_at(input, trailer_start + entry.offset, entry.size, options, file_size,
+                                                  options.max_record_bytes)
+                                        : std::vector<uint8_t>{};
+                descriptor.payload_retained = !opaque.empty();
                 descriptor.opaque_payload = opaque;
                 const auto prefix_size = std::min<uint32_t>(entry.size, 64);
                 const auto prefix = std::span<const uint8_t>(opaque).first(prefix_size);
