@@ -538,7 +538,7 @@ namespace lfs::vis::gui {
         changed |= setCachedAttribute(selection_visibility_icon_el_, "src",
                                       state.all_visible ? visible_icon_source_ : hidden_icon_source_);
         changed |= setCachedClass(selection_visibility_icon_el_, "selection-hidden", !state.all_visible);
-        changed |= setCachedClass(selection_training_el_, "disabled", !state.all_training_compatible);
+        changed |= setCachedClass(selection_training_el_, "disabled", !state.has_training_targets);
         changed |= setCachedAttribute(selection_training_el_, "data-tooltip",
                                       state.all_training_enabled ? "scene.disable_for_training"
                                                                  : "scene.enable_for_training");
@@ -624,7 +624,7 @@ namespace lfs::vis::gui {
         if (id == "selection-training" || id == "selection-training-icon" ||
             current_id == "selection-training") {
             const auto state = tree_el_->selectionActionState();
-            if (state.all_training_compatible)
+            if (state.has_training_targets)
                 tree_el_->setSelectedTrainingEnabled(!state.all_training_enabled);
             event.StopPropagation();
             return true;

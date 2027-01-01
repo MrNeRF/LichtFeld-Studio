@@ -990,7 +990,7 @@ def test_scene_tree_multi_selection_actions_are_fixed_below_the_scroll_view():
     assert "padding: 0;" in button_rule
     assert "scene-graph scrollbarvertical" not in scene_rcss
     assert "state.count > 0" in scene_panel
-    assert "!state.all_training_compatible" in scene_panel
+    assert "!state.has_training_targets" in scene_panel
     assert "!state.all_delete_enabled" in scene_panel
     assert "requestDeleteSelection()" in scene_panel
     assert "training_mixed" in scene_graph

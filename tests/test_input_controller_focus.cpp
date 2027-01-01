@@ -940,6 +940,43 @@ namespace lfs::vis {
         EXPECT_FALSE(router.isViewportKeyboardFocused());
     }
 
+    TEST_F(InputControllerFocusTest, SceneShortcutsUseLiveViewportSelectionAndRespectTextFocus) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        input::InputRouter router;
+        router.setInputController(&controller);
+        controller.setInputRouter(&router);
+        SceneManager manager;
+        services().set(&manager);
+        auto& scene = manager.getScene();
+        const auto first = scene.addGroup("First");
+        const auto second = scene.addGroup("Second");
+        manager.selectNodesById({first});
+        const auto press = [&](int key) {
+            controller.handleKey(key, input::ACTION_PRESS, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+            controller.handleKey(key, input::ACTION_RELEASE, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+        };
+        press(input::KEY_H);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        router.focusViewportKeyboard();
+        gui::guiFocusState().want_text_input = true;
+        press(input::KEY_A);
+        press(input::KEY_H);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 1u);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        gui::guiFocusState().want_text_input = false;
+        router.focusViewportKeyboard();
+        press(input::KEY_H);
+        EXPECT_FALSE(scene.getNodeById(first)->visible);
+        EXPECT_TRUE(scene.getNodeById(second)->visible);
+        press(input::KEY_A);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 2u);
+        press(input::KEY_H);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        EXPECT_TRUE(scene.getNodeById(second)->visible);
+        services().clear();
+    }
+
     TEST_F(InputControllerFocusTest, ProgrammaticViewportFocusAllowsViewportHotkeys) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);

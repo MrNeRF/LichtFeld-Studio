@@ -44,7 +44,7 @@ namespace lfs::vis::gui {
             size_t count = 0;
             bool all_visible = false;
             bool any_visible = false;
-            bool all_training_compatible = false;
+            bool has_training_targets = false;
             bool all_training_enabled = false;
             bool any_training_enabled = false;
             bool all_delete_enabled = false;
