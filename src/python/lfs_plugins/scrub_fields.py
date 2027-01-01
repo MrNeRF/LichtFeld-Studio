@@ -554,7 +554,11 @@ class ScrubFieldController:
     def _format_value(spec: ScrubFieldSpec, value: float) -> str:
         if spec.data_type is int:
             return spec.fmt % int(round(value))
-        return spec.fmt % float(value)
+        text = spec.fmt % float(value)
+        # A step back to zero can leave a small negative floating-point residue.
+        if math.copysign(1.0, value) < 0 and text == spec.fmt % -0.0:
+            return spec.fmt % 0.0
+        return text
 
     @staticmethod
     def _snap_value(spec: ScrubFieldSpec, value: float) -> float:

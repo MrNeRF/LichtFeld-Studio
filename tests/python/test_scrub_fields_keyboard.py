@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Keyboard editing through the shared scrub controller's mounted listeners."""
 
+import struct
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -246,3 +247,33 @@ def test_wheel_steps_commit_at_bounds_and_preserve_an_active_text_edit(mounted_s
     wheel(-1).assert_not_called()
     assert values[prop] == 127
     assert field.input_el.attrs["value"] == "23"
+
+
+@pytest.mark.parametrize("step, steps_to_zero, fmt, zero", [
+    (0.01, 9, "%.2f", "0.00"),
+    (0.1, 1, "%.1f", "0.0"),
+])
+def test_wheel_return_to_zero_hides_negative_rounding_residue(mounted_scrubs, step, steps_to_zero, fmt, zero):
+    from lfs_plugins.scrub_fields import ScrubFieldSpec
+
+    controller, values, _, _ = mounted_scrubs
+    prop = "histogram_bin_count"
+    state = controller._fields[prop]
+    values[prop] = struct.unpack("f", struct.pack("f", -steps_to_zero * step))[0]
+    controller.set_spec(prop, ScrubFieldSpec(-6.0, 6.0, step, fmt))
+
+    def set_float32(key, value):
+        values[key] = struct.unpack("f", struct.pack("f", value))[0]
+
+    controller._set_value = set_float32
+    listener = state.field.listeners["numericstep"]
+
+    def wheel(direction):
+        listener(SimpleNamespace(get_parameter=lambda name, default="": direction,
+                                 stop_propagation=MagicMock()))
+
+    state.display.set_text.assert_called_with(fmt % (-steps_to_zero * step))
+    for _ in range(steps_to_zero):
+        wheel(1)
+    assert values[prop] < 0
+    state.display.set_text.assert_called_with(zero)
