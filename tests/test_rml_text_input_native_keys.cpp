@@ -142,6 +142,40 @@ namespace {
         Rml::ElementFormControlInput* input_ = nullptr;
     };
 
+    TEST_F(RmlTextInputNativeKeysTest, SlamSiftWheelStepsRespectStartupBounds) {
+        lfs::vis::gui::RmlUIManager manager;
+        const auto resource = std::filesystem::path(PROJECT_ROOT_PATH) /
+                              "src/visualizer/gui/rmlui/resources/slam_panel.rml";
+        document_->Close();
+        document_ = context_->LoadDocument(resource.generic_string());
+        ASSERT_NE(document_, nullptr);
+
+        auto* root = context_->GetRootElement();
+        root->AddEventListener(Rml::EventId::Mousescroll, &manager);
+        const auto check_bounds = [&](const char* id, const char* min, const char* max, const char* next_from_min) {
+            SCOPED_TRACE(id);
+            auto* control = document_->GetElementById(id);
+            ASSERT_NE(control, nullptr);
+            control->SetAttribute("value", Rml::String(min));
+            const auto wheel = [&](float delta) {
+                Rml::Dictionary parameters;
+                parameters["ctrl_key"] = true;
+                parameters["wheel_delta_y"] = delta;
+                EXPECT_FALSE(control->DispatchEvent(Rml::EventId::Mousescroll, parameters));
+            };
+            wheel(1.0f);
+            EXPECT_EQ(control->GetAttribute<Rml::String>("value", ""), min);
+            wheel(-1.0f);
+            EXPECT_EQ(control->GetAttribute<Rml::String>("value", ""), next_from_min);
+            control->SetAttribute("value", Rml::String(max));
+            wheel(-1.0f);
+            EXPECT_EQ(control->GetAttribute<Rml::String>("value", ""), max);
+        };
+        check_bounds("slam-sift-octaves", "1", "6", "2");
+        check_bounds("slam-sift-filter-max-extrema", "500", "10000", "600");
+        root->RemoveEventListener(Rml::EventId::Mousescroll, &manager);
+    }
+
     TEST_F(RmlTextInputNativeKeysTest, WheelStepsNumericControlsAndPreservesFocusedText) {
         lfs::vis::gui::RmlUIManager manager;
         context_->SetDimensions({480, 200});
