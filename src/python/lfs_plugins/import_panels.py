@@ -142,6 +142,8 @@ class _ImportDialogPanel(Panel):
         event.stop_propagation()
 
     def _on_form_change(self, event):
+        if event.get_bool_parameter("numeric_step", False):
+            return
         target = event.target()
         if target is None or not event.get_bool_parameter("linebreak", False):
             return

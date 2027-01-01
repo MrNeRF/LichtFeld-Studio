@@ -13,7 +13,7 @@ LichtFeld Studio's Vulkan viewport pairs interactive editing and inspection tool
 
 ## Editing & Inspection Tools
 
-Hold **Ctrl** and move the wheel over a numeric control to adjust it in steps. Use the wheel on its own to scroll the panel. Finish any active text edit before stepping the field. In keyframe dialogs, you can step the draft while editing and use **OK** to apply it.
+Hold **Ctrl** and move the wheel over a numeric control to adjust it in steps. Use the wheel on its own to scroll the panel. Finish any active text edit before stepping the field, except in keyframe dialogs where you can step the draft while editing. For actions that require confirmation, such as applying Scale Distance or creating a project, the wheel updates the field and the action waits for confirmation.
 
 ### Precision Selection & Symlog Depth Box
 
