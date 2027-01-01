@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -322,6 +323,19 @@ namespace {
 
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), lfs::ErrorCode::ResourceExhausted);
+    }
+
+    TEST_F(PlyErrorTaxonomyTest, LargeSh3ModelLoadsBeyondTwelveGiB) {
+        const char* const input = std::getenv("LFS_TEST_LARGE_SH3_PLY");
+        if (!input || !*input)
+            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH3_PLY to a valid SH3 PLY with at least 52M splats";
+
+        // CPU tensors avoid requiring a GPU large enough to hold the entire model.
+        const auto result = lfs::io::load_ply(lfs::core::utf8_to_path(input), cpu_splat_load_options());
+        ASSERT_TRUE(result.has_value()) << lfs::format_for_developer(result.error());
+        EXPECT_EQ(result->value.get_max_sh_degree(), 3);
+        EXPECT_GE(result->value.size(), 52'000'000u);
+        EXPECT_TRUE(result->warnings.empty());
     }
 
     TEST_F(PlyErrorTaxonomyTest, TruncatedBodyReturnsDataLossWithByteCounts) {
