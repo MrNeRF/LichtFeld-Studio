@@ -1525,6 +1525,8 @@
     "scale_distance": "Abstand skalieren"
   },
   "toolbar": {
+    "move_speed_hint": "WASD-Geschwindigkeit. Zum Ändern ziehen oder zur Eingabe klicken.",
+    "walk_speed_hint": "Gehgeschwindigkeit in Szeneneinheiten pro Sekunde. Zum Ändern ziehen oder zur Eingabe klicken.",
     "selection": "Auswahl",
     "translate": "Verschieben",
     "rotate": "Drehen",

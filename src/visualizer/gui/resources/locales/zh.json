@@ -1525,6 +1525,8 @@
     "scale_distance": "按距离缩放"
   },
   "toolbar": {
+    "move_speed_hint": "WASD 移动速度。拖动调整或单击输入数值。",
+    "walk_speed_hint": "步行速度（场景单位/秒）。拖动调整或单击输入数值。",
     "selection": "选择",
     "translate": "移动",
     "rotate": "旋转",

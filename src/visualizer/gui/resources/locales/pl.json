@@ -1525,6 +1525,8 @@
     "scale_distance": "Skaluj według odległości"
   },
   "toolbar": {
+    "move_speed_hint": "Prędkość ruchu WASD. Przeciągnij, aby dostosować, lub kliknij, aby wpisać wartość.",
+    "walk_speed_hint": "Prędkość chodu w jednostkach sceny na sekundę. Przeciągnij, aby dostosować, lub kliknij, aby wpisać wartość.",
     "selection": "Zaznaczenie",
     "translate": "Przesunięcie",
     "rotate": "Obrót",

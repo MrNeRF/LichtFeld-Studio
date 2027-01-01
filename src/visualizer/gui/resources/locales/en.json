@@ -1536,6 +1536,8 @@
     "scale_distance": "Scale Distance"
   },
   "toolbar": {
+    "move_speed_hint": "WASD speed. Drag to adjust or click to type.",
+    "walk_speed_hint": "Walk speed in scene units per second. Drag to adjust or click to type.",
     "selection": "Selection",
     "translate": "Translate",
     "rotate": "Rotate",

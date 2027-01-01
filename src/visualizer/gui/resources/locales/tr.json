@@ -1536,6 +1536,8 @@
     "scale_distance": "Mesafeyle ölçekle"
   },
   "toolbar": {
+    "move_speed_hint": "WASD hızı. Ayarlamak için sürükleyin veya değer girmek için tıklayın.",
+    "walk_speed_hint": "Saniye başına sahne birimi cinsinden yürüme hızı. Ayarlamak için sürükleyin veya değer girmek için tıklayın.",
     "selection": "Seçim",
     "translate": "Taşı",
     "rotate": "Döndür",

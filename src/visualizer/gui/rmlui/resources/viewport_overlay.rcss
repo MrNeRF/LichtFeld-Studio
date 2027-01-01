@@ -289,6 +289,20 @@ body {
     display: none;
 }
 
+.viewport-speed {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 117dp;
+    height: 24dp;
+    pointer-events: auto;
+    font-size: 11dp;
+}
+
+.viewport-speed > img { width: 18dp; height: 18dp; margin-left: 9dp; }
+.viewport-speed > .scrub-field { width: 78dp; min-width: 78dp; height: 22dp; }
+.viewport-speed.hidden, .gizmo-cramped .viewport-speed, .speed-cramped .viewport-speed { display: none; }
+
 .viewport-gizmo-control-row {
     display: flex;
     flex-direction: row;

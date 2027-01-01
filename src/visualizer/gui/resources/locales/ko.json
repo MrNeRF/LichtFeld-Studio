@@ -1525,6 +1525,8 @@
     "scale_distance": "거리 기준 크기 조절"
   },
   "toolbar": {
+    "move_speed_hint": "WASD 이동 속도입니다. 드래그하여 조절하거나 클릭하여 값을 입력하세요.",
+    "walk_speed_hint": "걷기 속도(장면 단위/초)입니다. 드래그하여 조절하거나 클릭하여 값을 입력하세요.",
     "selection": "선택",
     "translate": "이동",
     "rotate": "회전",

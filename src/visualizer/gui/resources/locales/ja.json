@@ -1525,6 +1525,8 @@
     "scale_distance": "距離で拡大縮小"
   },
   "toolbar": {
+    "move_speed_hint": "WASD の移動速度。ドラッグで調整、クリックで数値を入力できます。",
+    "walk_speed_hint": "歩行速度（シーン単位/秒）。ドラッグで調整、クリックで数値を入力できます。",
     "selection": "選択",
     "translate": "移動",
     "rotate": "回転",
