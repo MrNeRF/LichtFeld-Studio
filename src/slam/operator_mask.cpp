@@ -8,10 +8,12 @@
 #include "core/nn/models/semantic_mask.hpp"
 #include "core/nn/ops.hpp"
 #include "core/pinned_memory_allocator.hpp"
+#include "core/progress.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "cuda/video_preprocess.cuh"
 #include "preprocessing/preprocess.hpp"
+#include "preprocessing/video_mask_recovery.hpp"
 #include "preprocessing/video_masking.hpp"
 
 #include <algorithm>
@@ -260,6 +262,29 @@ namespace lfs::slam {
 
         [[nodiscard]] int64_t rigTimestampNs(const double seconds) noexcept {
             return static_cast<int64_t>(std::llround(seconds * 1e9));
+        }
+
+        template <typename T>
+        T take(lfs::Result<T> result) {
+            if (!result)
+                throw lfs::Exception(std::move(result.error()));
+            return std::move(*result);
+        }
+
+        Tensor segmentOperatorView(models::Sam2& model, const Tensor& rendered,
+                                   const pre::OperatorView& view, const models::SemanticDetections& boxes,
+                                   const cudaStream_t stream, const std::stop_token stop) {
+            if (auto encoded = model.set_image(rendered); !encoded)
+                throw lfs::Exception(std::move(encoded.error()));
+            if (stop.stop_requested())
+                return {};
+            const auto prediction = take(models::segment_semantic_boxes(
+                model, boxes, view.size, view.size, stream));
+            if (stop.stop_requested() || !prediction || !(prediction->quality >= models::kSam2MinIou))
+                return {};
+            return pre::restore_operator_mask(prediction->mask.unsqueeze(0).sub(0.5f), view)
+                .gt(0)
+                .to(DataType::Float32);
         }
 
         class Finder {
@@ -529,13 +554,6 @@ namespace lfs::slam {
         private:
             using SteadyClock = std::chrono::steady_clock;
 
-            template <typename T>
-            static T take(lfs::Result<T> result) {
-                if (!result)
-                    throw lfs::Exception(std::move(result.error()));
-                return std::move(*result);
-            }
-
             bool sameSegment(const double previous, const double next) const {
                 if (next <= previous || next - previous > kMaxTrackingGap)
                     return false;
@@ -663,19 +681,11 @@ namespace lfs::slam {
                             accepted.boxes.push_back(detection.box);
                     if (accepted.boxes.empty() || stop_.stop_requested())
                         continue;
-                    if (auto encoded = model.set_image(rendered); !encoded)
-                        throw lfs::Exception(std::move(encoded.error()));
+                    const auto restored = segmentOperatorView(model, rendered, view, accepted, stream_.value, stop_);
                     if (stop_.stop_requested())
                         return {};
-                    const auto prediction = take(models::segment_semantic_boxes(
-                        model, accepted, view.size, view.size, stream_.value));
-                    if (stop_.stop_requested())
-                        return {};
-                    if (!prediction || prediction->quality < models::kSam2MinIou)
+                    if (!restored.is_valid())
                         continue;
-                    const auto restored = pre::restore_operator_mask(prediction->mask.unsqueeze(0).sub(0.5f), view)
-                                              .gt(0)
-                                              .to(DataType::Float32);
                     mask = mask.is_valid() ? mask.maximum(restored) : restored;
                 }
                 return mask;
@@ -914,6 +924,82 @@ namespace lfs::slam {
             std::array<std::vector<Mask>, 2> masks_;
         };
     } // namespace
+
+    struct OperatorMaskRefiner::State {
+        core::nn::WeightFile weights;
+        std::optional<Stream> stream;
+        std::optional<models::Sam2> model;
+    };
+
+    OperatorMaskRefiner::OperatorMaskRefiner(const std::stop_token stop) : state_(std::make_unique<State>()) {
+        auto weights = pre::ensure_sam2_weights(false, [&] { return stop.stop_requested(); });
+        if (stop.stop_requested())
+            throw core::OperationCancelled();
+        state_->weights = take(std::move(weights));
+    }
+
+    OperatorMaskRefiner::~OperatorMaskRefiner() = default;
+
+    std::optional<Mask> OperatorMaskRefiner::refine(const uint64_t frame, const Tensor& prompt,
+                                                    const Tensor& rgb, const std::stop_token stop) {
+        const std::lock_guard lock(mutex_);
+        if (stop.stop_requested())
+            return {};
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        const int width = int(rgb.size(1)), height = int(rgb.size(0));
+        if (!state_->stream)
+            state_->stream.emplace();
+        const auto stream = state_->stream->value;
+        const core::CUDAStreamGuard guard(stream);
+        if (!state_->model)
+            state_->model.emplace(take(models::Sam2::load(state_->weights, Device::CUDA, DataType::Float16)));
+        // The tracking prompt is already padded. Use its extent in a recentered
+        // view, not its pixels as the answer or as an additional occluder.
+        const auto support = prompt.eq(0).as_dtype(DataType::Float32).unsqueeze(0).unsqueeze(0);
+        const auto bounds = pre::detail::recovery_box(support.to_vector(), side, width, height);
+        if (!bounds)
+            return {};
+        const auto& [x0, y0, x1, y1] = *bounds;
+        pre::OperatorView view;
+        try {
+            view = pre::make_operator_view(width, height, (x0 + x1 - 1) / 2, (y0 + y1 - 1) / 2,
+                                           imageCircle(width, height), kFisheyeFov);
+        } catch (const std::invalid_argument&) {
+            // Conservative packing can push a boundary prompt outside the lens.
+            return {};
+        }
+        auto grid = view;
+        grid.width = grid.height = grid.size = side;
+        const auto projected = pre::render_operator_view(support.as_device(Device::CUDA, stream), grid).as_device(Device::CPU).to_vector();
+        const auto box = pre::detail::recovery_box(projected, side, view.size, view.size);
+        if (!box || stop.stop_requested())
+            return {};
+        models::SemanticDetections boxes;
+        boxes.boxes.push_back(*box);
+        const auto rendered = pre::render_operator_view(planarRgb(rgb, stream).unsqueeze(0), view);
+        // Restore directly into the same lattice as the original tracking masks.
+        grid.size = view.size;
+        const auto mask = segmentOperatorView(*state_->model, rendered, grid, boxes, stream, stop);
+        if (!mask.is_valid())
+            return {};
+        // Match the tracking pass's lens-space margin on the packed grid.
+        constexpr int padding = kDilation * side / kFrameWidth;
+        const auto keep = core::nn::offset_binary_disk(mask, padding).eq(0).as_dtype(DataType::UInt8).as_device(Device::CPU).contiguous();
+        const auto* pixels = keep.ptr<uint8_t>();
+        const auto* prior = prompt.ptr<uint8_t>();
+        auto result = packAutomaticMask(frame, {pixels, keep.numel()}, side, side);
+        size_t overlap = 0, predicted = 0, tracked = 0;
+        for (size_t i = 0; i < keep.numel(); ++i) {
+            const bool hit = (result.masked[i / 64] >> (i % 64)) & 1u;
+            predicted += hit;
+            tracked += !prior[i];
+            overlap += hit && !prior[i];
+        }
+        // A low-confidence, unrelated or grossly enlarged silhouette must never replace a tracked mask.
+        if (!pre::detail::accepts_refinement(overlap, predicted, tracked))
+            return {};
+        return result;
+    }
 
     OperatorZone::OperatorZone(const std::span<const OperatorDetection> detections, const size_t probes) {
         if (probes < 3)

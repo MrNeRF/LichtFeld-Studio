@@ -4527,6 +4527,8 @@
     "vis_mask_overlay_hint": "Maskierte Bereiche in der Live-SLAM-Kameravorschau einfärben, um ausgeschlossene Bereiche zu prüfen."
   },
   "capture": {
+    "exact_operator_masks": "Bedienermasken pro Bild verfeinern",
+    "exact_operator_masks_hint": "SAM 2 auf ausgewählte Bilder zwischen den Tracking-Stützstellen anwenden. Dauert länger. Bei Unsicherheit bleibt die bisherige Maske erhalten.",
     "flight_height_alignment": "Vertikale aus der DJI-Flughöhe geschätzt",
     "range_reset_all_intervals": "Alle Bereiche und die Bilddichte zurücksetzen",
     "range_reset_clip_intervals": "Intervalle dieses Clips zurücksetzen",

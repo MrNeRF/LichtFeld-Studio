@@ -4527,6 +4527,8 @@
     "vis_mask_overlay_hint": "Kleur gemaskeerde gebieden in de live SLAM-cameravoorbeelden om uitgesloten zones te controleren."
   },
   "capture": {
+    "exact_operator_masks": "Maskers van de filmer per beeld verfijnen",
+    "exact_operator_masks_hint": "Voert SAM 2 uit op geselecteerde beelden tussen de volgmetingen. Dit duurt langer. Bij twijfel blijft het oorspronkelijke masker behouden.",
     "flight_height_alignment": "Verticale richting geschat op basis van de DJI-vlieghoogte",
     "range_reset_all_intervals": "Alle bereiken en de framedichtheid herstellen",
     "range_reset_clip_intervals": "Intervallen van deze clip herstellen",

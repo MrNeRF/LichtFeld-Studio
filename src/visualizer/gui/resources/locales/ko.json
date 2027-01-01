@@ -4527,6 +4527,8 @@
     "vis_mask_overlay_hint": "실시간 SLAM 카메라 미리보기에 마스크 영역을 표시하여 제외된 부분을 확인합니다."
   },
   "capture": {
+    "exact_operator_masks": "프레임별 촬영자 마스크 정밀 조정",
+    "exact_operator_masks_hint": "추적 샘플 사이에서 선택한 프레임에 SAM 2를 적용합니다. 시간이 더 걸리며 확실하지 않으면 추적 마스크를 유지합니다.",
     "flight_height_alignment": "DJI 비행 고도로 수직 방향 추정",
     "range_reset_all_intervals": "모든 구간 및 프레임 밀도 초기화",
     "range_reset_clip_intervals": "이 클립의 구간 초기화",

@@ -11,6 +11,9 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -243,6 +246,20 @@ namespace lfs::slam {
         uint64_t frame, std::span<const uint8_t> keep, int width, int height,
         uint64_t clip_first = 0, uint64_t clip_stop = std::numeric_limits<uint64_t>::max(),
         uint64_t max_gap = 0);
+
+    // One lazily loaded SAM per export. Different decoder threads may supply lenses concurrently.
+    class OperatorMaskRefiner {
+    public:
+        explicit OperatorMaskRefiner(std::stop_token stop);
+        ~OperatorMaskRefiner();
+        [[nodiscard]] std::optional<CaptureMaskSpec::AutomaticMask> refine(
+            uint64_t frame, const core::Tensor& prompt, const core::Tensor& rgb, std::stop_token stop);
+
+    private:
+        struct State;
+        std::mutex mutex_;
+        std::unique_ptr<State> state_;
+    };
 
     // Finds the person carrying a dual-fisheye rig across the kept local segments of one clip and
     // tracks them through it. Never downloads weights and reports missing operator/weights/cancel as status.

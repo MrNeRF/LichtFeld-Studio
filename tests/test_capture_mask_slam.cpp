@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "colmap_export.hpp"
 #include "licht_test_support.hpp"
 #include "operator_mask.hpp"
 #include "preview.hpp"
@@ -386,6 +387,85 @@ namespace {
             EXPECT_EQ(spec.isPixelValid(1, frame, 0.75, 0.5), expected[1] != 0) << frame;
         }
         EXPECT_FALSE(spec.composeNativeValidMask(0, 15, 2, 1, {}).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, RefinementRejectsMissingTrackBeforeMaterializingEitherDataset) {
+        const lfs::test::licht::TemporaryDirectory output("lfs-operator-export");
+        const auto dest = output.path / "dataset";
+        const DatasetFrameSelectionOptions selection{.exact_operator_masks = true};
+        Snapshot state;
+        state.lens_count = 2;
+        state.operator_mask_status = OperatorMaskStatus::NotFound;
+        const auto expect_missing_track = [&](auto materialize) {
+            try {
+                materialize();
+                ADD_FAILURE() << "Accepted per-frame masking without an operator track";
+            } catch (const std::invalid_argument& error) {
+                EXPECT_STREQ(error.what(), "Per-frame operator masks require a tracked dual-fisheye operator");
+            }
+            EXPECT_FALSE(lfs::core::native_fs::exists(dest));
+        };
+        expect_missing_track([&] { exportColmapDataset(state, dest, 0, selection); });
+        expect_missing_track([&] { (void)buildLoadedSceneFromSnapshot(state, dest, {}, selection); });
+    }
+
+    TEST(CaptureMaskSlamTest, ExportPromptsFollowNearestSampleWithinLensAndClip) {
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        CaptureMaskSpec spec;
+        auto& samples = spec.automatic_masks[1];
+        samples = {automaticMask(10, 0, side / 2), automaticMask(20, side / 2, side)};
+        for (auto& sample : samples) {
+            sample.clip_first = 8;
+            sample.clip_stop = 22;
+            sample.max_gap = 10;
+        }
+        spec.swapped_dual_lens_spans.push_back({8, 22});
+        EXPECT_FALSE(spec.operatorPrompt(0, 10).is_valid());
+        EXPECT_FALSE(spec.operatorPrompt(1, 13).is_valid());
+        EXPECT_FALSE(spec.operatorPrompt(1, 22).is_valid());
+        const auto early = spec.operatorPrompt(0, 13);
+        const auto late = spec.operatorPrompt(0, 17);
+        ASSERT_TRUE(early.is_valid() && late.is_valid());
+        EXPECT_EQ(early.ptr<uint8_t>()[0], 0);
+        EXPECT_EQ(early.ptr<uint8_t>()[side - 1], 255);
+        EXPECT_EQ(late.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(late.ptr<uint8_t>()[side - 1], 0);
+        spec.automatic_masks_in_calibrated_order = true;
+        EXPECT_FALSE(spec.operatorPrompt(0, 13).is_valid());
+        EXPECT_TRUE(spec.operatorPrompt(1, 13).is_valid());
+        samples[0].max_gap = samples[1].max_gap = 4;
+        EXPECT_FALSE(spec.operatorPrompt(1, 15).is_valid());
+        EXPECT_TRUE(spec.operatorPrompt(1, 12).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, RefinedMaskReplacesOnlyTheAutomaticLayerWithoutChangingTracking) {
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        CaptureMaskSpec spec;
+        spec.automatic_masks[0] = {automaticMask(10, 0, side / 2), automaticMask(20, side / 2, side)};
+        auto keep = lfs::core::Tensor::full({1, 8}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        keep.ptr<uint8_t>()[0] = 0;
+        const auto tracked = spec.composeNativeValidMask(0, 15, 8, 1, keep);
+        const auto refined = automaticMask(15, side / 4, side * 3 / 4);
+        const auto exported = spec.composeNativeValidMask(0, 15, 8, 1, keep, &refined);
+        ASSERT_TRUE(tracked.is_valid() && exported.is_valid());
+        EXPECT_EQ(tracked.ptr<uint8_t>()[1], 0);
+        EXPECT_EQ(exported.ptr<uint8_t>()[1], 255);
+        EXPECT_EQ(spec.composeNativeValidMask(0, 15, 8, 1, keep).data_ptr(), tracked.data_ptr());
+        auto& edit = spec.frame_valid_masks[0][15];
+        edit.unmask = lfs::core::Tensor::zeros({1, 8}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        edit.unmask.ptr<uint8_t>()[0] = edit.unmask.ptr<uint8_t>()[3] = 255;
+        edit.valid = keep.clone();
+        edit.valid.ptr<uint8_t>()[7] = 0;
+        const auto frozen = spec.snapshot();
+        const auto fast = frozen->composeNativeValidMask(0, 15, 8, 1, keep);
+        const auto exact = frozen->composeNativeValidMask(0, 15, 8, 1, keep, &refined);
+        const std::vector<uint8_t> expected{0, 255, 0, 255, 0, 0, 255, 0};
+        ASSERT_TRUE(exact.is_valid());
+        EXPECT_EQ(std::vector<uint8_t>(exact.ptr<uint8_t>(), exact.ptr<uint8_t>() + 8), expected);
+        const auto after = frozen->composeNativeValidMask(0, 15, 8, 1, keep);
+        EXPECT_EQ(after.data_ptr(), fast.data_ptr());
+        EXPECT_EQ(after.ptr<uint8_t>()[1], 0);
+        EXPECT_THROW((void)frozen->composeNativeValidMask(0, 16, 8, 1, keep, &refined), std::invalid_argument);
     }
 
     TEST(CaptureMaskSlamTest, AutomaticMaskRespectsClipBoundsAndMaxGap) {

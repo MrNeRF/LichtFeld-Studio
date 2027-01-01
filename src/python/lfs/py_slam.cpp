@@ -212,6 +212,8 @@ namespace lfs::python {
                 opts.target_export_fps = nb::cast<float>(d["target_export_fps"]);
             if (d.contains("use_tracked_trajectory"))
                 opts.use_tracked_trajectory = nb::cast<bool>(d["use_tracked_trajectory"]);
+            if (d.contains("exact_operator_masks"))
+                opts.exact_operator_masks = nb::cast<bool>(d["exact_operator_masks"]);
             return opts;
         }
     } // namespace

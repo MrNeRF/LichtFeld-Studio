@@ -6,6 +6,7 @@
 #include "cuda/video_preprocess.cuh"
 #include "depth.hpp"
 #include "io/sharpness_score.hpp"
+#include "operator_mask.hpp"
 #include "osmo_metadata.hpp"
 #include "rig_video.hpp"
 #include "video.hpp"
@@ -173,6 +174,7 @@ namespace lfs::slam {
             core::Tensor secondary_valid_mask;
             // Per-frame layers over valid_mask, rendered only while the mask file is written.
             std::shared_ptr<const CaptureMaskSpec> capture_masks;
+            std::optional<CaptureMaskSpec::AutomaticMask> refined_operator;
             uint64_t source_frame_index = 0;
             int source_width = 0;
             int source_height = 0;
@@ -226,7 +228,8 @@ namespace lfs::slam {
             core::Tensor base =
                 img.capture_masks
                     ? img.capture_masks->composeNativeValidMask(img.lens_index, img.source_frame_index,
-                                                                img.source_width, img.source_height, img.valid_mask)
+                                                                img.source_width, img.source_height, img.valid_mask,
+                                                                img.refined_operator ? &*img.refined_operator : nullptr)
                     : img.valid_mask;
             if (img.secondary_valid_mask.is_valid()) {
                 if (!base.is_valid()) {
@@ -2251,19 +2254,64 @@ namespace lfs::slam {
             return dst;
         }
 
+        core::Tensor loadExportRgb(const std::filesystem::path& source) {
+            auto [data, w, h, c] = core::load_image(source);
+            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(data, core::free_image);
+            if (!data || w <= 0 || h <= 0 || c != 3) {
+                throw std::runtime_error("Cannot load RGB image: " + core::path_to_utf8(source));
+            }
+            auto tensor = core::Tensor::empty({size_t(h), size_t(w), size_t{3}}, core::Device::CPU, core::DataType::UInt8);
+            std::copy_n(data, size_t(w) * size_t(h) * size_t{3}, tensor.ptr<uint8_t>());
+            return tensor;
+        }
+
+        // Both dataset paths receive the chosen native lens before rotation or undistortion.
+        // Consume decoder output immediately; only staged inputs need a file read.
+        class ExportOperatorMasks {
+        public:
+            ExportOperatorMasks(const Snapshot& state, const DatasetFrameSelectionOptions& selection, std::stop_token stop)
+                : stop_(stop) {
+                if (!selection.exact_operator_masks)
+                    return;
+                if (state.lens_count != 2 || (state.operator_mask_status != OperatorMaskStatus::Masked &&
+                                              state.operator_mask_status != OperatorMaskStatus::Partial))
+                    throw std::invalid_argument("Per-frame operator masks require a tracked dual-fisheye operator");
+                refiner_.emplace(stop_);
+            }
+
+            void apply(ColmapImage& image, const core::Tensor& rgb, const std::filesystem::path& path = {}) {
+                if (!refiner_ || !image.capture_masks)
+                    return;
+                throwIfExportCancelled(stop_);
+                const auto prompt = image.capture_masks->operatorPrompt(image.lens_index, image.source_frame_index);
+                if (!prompt.is_valid())
+                    return;
+                image.refined_operator = refiner_->refine(image.source_frame_index, prompt,
+                                                          rgb.is_valid() ? rgb : loadExportRgb(path), stop_);
+                throwIfExportCancelled(stop_);
+                ++attempts_;
+                if (!image.refined_operator)
+                    ++fallbacks_;
+            }
+
+            void finish() {
+                refiner_.reset();
+                if (attempts_)
+                    LOG_INFO("Operator masks: refined {} of {} off-grid images, retained {} tracked masks",
+                             attempts_.load() - fallbacks_.load(), attempts_.load(), fallbacks_.load());
+            }
+
+        private:
+            std::stop_token stop_;
+            std::optional<OperatorMaskRefiner> refiner_;
+            std::atomic<size_t> attempts_{0}, fallbacks_{0};
+        };
+
         void rotateImageFileClockwise(const std::filesystem::path& source,
                                       const std::filesystem::path& destination,
                                       const int cw_turns,
                                       const int quality = 95) {
-            auto [data, w, h, c] = core::load_image(source);
-            if (!data || w <= 0 || h <= 0 || c != 3) {
-                if (data)
-                    core::free_image(data);
-                throw std::runtime_error("Cannot load image for display rotation: " + core::path_to_utf8(source));
-            }
-            auto tensor = core::Tensor::empty({size_t(h), size_t(w), size_t{3}}, core::Device::CPU, core::DataType::UInt8);
-            std::copy_n(data, size_t(w) * size_t(h) * size_t{3}, tensor.ptr<uint8_t>());
-            core::free_image(data);
+            const auto tensor = loadExportRgb(source);
             core::save_image_u8(destination, rotateImageU8Clockwise(tensor, cw_turns), quality);
         }
 
@@ -4036,6 +4084,7 @@ namespace lfs::slam {
                              std::vector<core::param::CameraMaskSpec>* out_camera_masks) {
         const std::stop_token& stop = options.stop;
         throwIfExportCancelled(stop);
+        ExportOperatorMasks operator_masks(state, frame_selection, stop);
         const DatasetPlacement placement(options.output_transform);
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
             if (options.progress && !stop.stop_requested())
@@ -4464,6 +4513,7 @@ namespace lfs::slam {
             const auto& img = images[idx];
             const auto dest = images_dir / core::utf8_to_path(img.name);
             if (materialization_plan[idx] == ExportImageAction::CopySourceImage) {
+                operator_masks.apply(images[idx], {}, img.source_image_path);
                 if (img.rotate_cw_turns)
                     rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
                 else
@@ -4471,6 +4521,7 @@ namespace lfs::slam {
                 image_materialized[idx] = 1;
                 report(DatasetExportPhase::Images, ++materialized, images.size());
             } else if (materialization_plan[idx] == ExportImageAction::CopyStagedImage) {
+                operator_masks.apply(images[idx], {}, img.staged_path);
                 if (img.rotate_cw_turns)
                     rotateImageFileClockwise(img.staged_path, dest, img.rotate_cw_turns);
                 else
@@ -4517,12 +4568,13 @@ namespace lfs::slam {
                     const size_t idx = size_t(user_id);
                     if (idx >= images.size() || !rgb_frame.is_valid())
                         return;
-                    image_materialized[idx] = 1;
                     const auto lens_rgb = nativeLensView(rgb_frame, state, images[idx].lens_index);
+                    operator_masks.apply(images[idx], lens_rgb);
                     const auto oriented = images[idx].rotate_cw_turns
                                               ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
                                               : lens_rgb;
                     writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented, std::move(exif.app1[idx]));
+                    image_materialized[idx] = 1;
                     std::lock_guard lock(progress_mutex);
                     ++materialized;
                     report(DatasetExportPhase::Images, materialized, images.size());
@@ -4538,6 +4590,7 @@ namespace lfs::slam {
                                          .count();
             LOG_INFO("COLMAP export: materialized {} native image(s) in {:.2f}s", materialized, extract_s);
         }
+        operator_masks.finish();
 
         // Filter out any unmaterialized frames (e.g., corrupted EOF video packet) and renumber ids cleanly.
         {
@@ -5417,6 +5470,7 @@ namespace lfs::slam {
         const std::optional<glm::dmat4>& output_transform,
         const std::stop_token stop) {
         throwIfExportCancelled(stop);
+        ExportOperatorMasks operator_masks(state, frame_selection, stop);
         const DatasetPlacement placement(output_transform);
         if (persist_dataset) {
             std::error_code ec;
@@ -5765,6 +5819,7 @@ namespace lfs::slam {
 
             if (file_exists(img.source_image_path)) {
                 throwIfExportCancelled(stop);
+                operator_masks.apply(images[i], {}, img.source_image_path);
                 if (img.rotate_cw_turns == 0) {
                     resolved_image_paths[i] = img.source_image_path;
                 } else {
@@ -5808,6 +5863,7 @@ namespace lfs::slam {
 
             if (staged_is_native) {
                 throwIfExportCancelled(stop);
+                operator_masks.apply(images[i], {}, img.staged_path);
                 if (img.rotate_cw_turns == 0) {
                     resolved_image_paths[i] = img.staged_path;
                     resolved_widths[i] = staged_w;
@@ -5870,6 +5926,7 @@ namespace lfs::slam {
                     if (idx >= images.size() || !rgb_frame.is_valid())
                         return;
                     const auto lens_rgb = nativeLensView(rgb_frame, state, images[idx].lens_index);
+                    operator_masks.apply(images[idx], lens_rgb);
                     const auto oriented = images[idx].rotate_cw_turns
                                               ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
                                               : lens_rgb;
@@ -5893,6 +5950,7 @@ namespace lfs::slam {
                                          .count();
             LOG_INFO("In-memory handoff: materialized {} native image(s) in {:.2f}s", materialized, extract_s);
         }
+        operator_masks.finish();
 
         injectOsmoExifForExportedImages(exif, stop);
 
