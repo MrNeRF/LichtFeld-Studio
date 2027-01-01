@@ -906,15 +906,16 @@ namespace {
     }
 
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {
-        EXPECT_EQ(slamPhaseName(SlamPhase::Idle), "idle");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Initializing), "initializing");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Tracking), "tracking");
-        EXPECT_EQ(slamPhaseName(SlamPhase::LoopClosure), "loop_closure");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Refining), "refining");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Colorizing), "colorizing");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Finished), "finished");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Stopped), "stopped");
-        EXPECT_EQ(slamPhaseName(SlamPhase::Error), "error");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Idle), "idle");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Opening), "opening");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Initializing), "initializing");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Tracking), "tracking");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::LoopClosure), "loop_closure");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Refining), "refining");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Colorizing), "colorizing");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Finished), "finished");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Stopped), "stopped");
+        EXPECT_STREQ(slamPhaseName(SlamPhase::Error), "error");
 
         Snapshot snap;
         EXPECT_EQ(snap.phase, SlamPhase::Idle);
