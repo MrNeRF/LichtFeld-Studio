@@ -1612,6 +1612,10 @@
     "render_modes": "Render modları"
   },
   "transform": {
+    "bake_done": "Dönüşüm uygulandı. Güncellenen düğüm sayısı: {}",
+    "scale_done": "{} kat ölçeklendi",
+    "scale_locked": "Tüm hedefler kilitli.",
+    "scale_failed": "Seçili hedefler ölçeklenemedi.",
     "scale_apriltag": "Sahneyi AprilTag'lerle ölçekle",
     "node": "Node: %s",
     "world": "Dünya",

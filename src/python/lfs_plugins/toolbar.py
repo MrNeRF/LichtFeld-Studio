@@ -2053,18 +2053,18 @@ class _ViewportToolbarController:
                 target_val = float(self._scale_distance_target_str)
             except (ValueError, TypeError):
                 target_val = 0.0
-            if target_val > 0.0:
-                if apply_fn(target_val):
-                    self._scale_distance_measured = 0.0
-                    self._scale_distance_points = 0
-                    self._scale_distance_target_str = ""
-                    self._scale_distance_target_manually_edited = False
-                    if self._handle:
-                        self._handle.dirty("scale_distance_target_str")
-                        self._handle.dirty("scale_distance_measured_str")
-                    # The scale is done: leave the tool so later viewport
-                    # clicks don't silently start picking new points.
-                    self._gizmo.clear_active_horizontal_tool()
+            # The modal operator owns validation and shows the reason for rejection.
+            if apply_fn(target_val):
+                self._scale_distance_measured = 0.0
+                self._scale_distance_points = 0
+                self._scale_distance_target_str = ""
+                self._scale_distance_target_manually_edited = False
+                if self._handle:
+                    self._handle.dirty("scale_distance_target_str")
+                    self._handle.dirty("scale_distance_measured_str")
+                # The scale is done: leave the tool so later viewport
+                # clicks don't silently start picking new points.
+                self._gizmo.clear_active_horizontal_tool()
 
     def _reset_scale_distance(self):
         import lichtfeld as lf

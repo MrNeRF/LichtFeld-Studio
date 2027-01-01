@@ -1614,6 +1614,10 @@
     "render_modes": "Modalità di rendering"
   },
   "transform": {
+    "bake_done": "Trasformazione applicata. Nodi aggiornati: {}",
+    "scale_done": "Scala applicata: {}×",
+    "scale_locked": "Tutti gli elementi da scalare sono bloccati.",
+    "scale_failed": "Impossibile applicare la scala agli elementi selezionati.",
     "scale_apriltag": "Ridimensiona la scena con AprilTags",
     "node": "Nodo: %s",
     "world": "Mondo",

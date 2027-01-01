@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "scale_distance_ops.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/services.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/string_keys.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
@@ -12,6 +14,7 @@
 #include "scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include <cmath>
+#include <format>
 #include <glm/gtc/matrix_transform.hpp>
 #include <utility>
 
@@ -48,44 +51,51 @@ namespace lfs::vis::op {
             return false;
         }
 
-        const auto target_ids = resolvePointPickTargets(ctx, false);
+        bool skipped_locked = false;
+        const auto target_ids = resolvePointPickTargets(ctx, false, &skipped_locked);
         if (target_ids.empty()) {
-            setStatus(lichtfeld::Strings::ScaleDistance::STATUS_NO_TARGET, 2.0);
+            setStatus(skipped_locked ? lichtfeld::Strings::ScaleDistance::STATUS_LOCKED : lichtfeld::Strings::ScaleDistance::STATUS_NO_TARGET, 2.0);
             return false;
         }
 
         auto& scene = ctx.scene().getScene();
         std::vector<glm::mat4> originals;
+        std::vector<glm::mat4> scaled;
         std::vector<std::string> names;
 
         for (const auto id : target_ids) {
             const auto* node = scene.getNodeById(id);
-            if (!node || node->locked) {
+            if (!node || scene.isNodeEffectivelyLocked(id)) {
                 continue;
             }
+            const auto world = vis::scene_coords::nodeVisualizerWorldTransform(scene, id);
+            const auto local = vis::scene_coords::nodeLocalTransformFromVisualizerWorld(scene, id, *transform * world);
+            if (!local) {
+                setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
+                return false;
+            }
+            scaled.push_back(*local);
             names.push_back(node->name);
             originals.push_back(node->transform());
         }
 
         if (names.empty()) {
+            setStatus(lichtfeld::Strings::ScaleDistance::STATUS_LOCKED, 2.0);
             return false;
         }
 
         auto entry = std::make_unique<SceneSnapshot>(ctx.scene(), "transform.scale_distance");
         if (!entry->captureTransformsBefore(names, originals)) {
+            setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
             return false;
         }
 
-        for (const auto id : target_ids) {
-            const auto* node = scene.getNodeById(id);
-            if (!node || node->locked) {
-                continue;
-            }
-            const glm::mat4 world_orig = vis::scene_coords::nodeVisualizerWorldTransform(scene, id);
-            const glm::mat4 world_new = *transform * world_orig;
-            const auto local = vis::scene_coords::nodeLocalTransformFromVisualizerWorld(scene, id, world_new);
-            if (local) {
-                ctx.scene().setNodeTransform(node->name, *local);
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (!ctx.scene().setNodeTransform(names[i], scaled[i])) {
+                for (size_t j = 0; j < i; ++j)
+                    ctx.scene().setNodeTransform(names[j], originals[j]);
+                setStatus(lichtfeld::Strings::ScaleDistance::STATUS_FAILED, 2.0);
+                return false;
             }
         }
 
@@ -96,6 +106,12 @@ namespace lfs::vis::op {
             rm->markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
         }
 
+        // The point-pick HUD disappears as soon as the modal finishes.
+        if (auto* gui = services().guiOrNull()) {
+            gui->enqueueToast({.title = LOC("toolbar.scale_distance"),
+                               .message = LOCF("transform.scale_done", std::format("{:.5g}", (*transform)[0][0])),
+                               .level = gui::ErrorNoticeLevel::Info});
+        }
         return true;
     }
 

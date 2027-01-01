@@ -84,8 +84,8 @@ namespace lfs::vis::op {
     };
 
     [[nodiscard]] core::NodeId resolvePointPickTargetId(const core::Scene& scene, const core::SceneNode& node,
-                                                        bool include_crop_polygon);
-    [[nodiscard]] std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, bool include_crop_polygon);
+                                                        bool include_crop_polygon, bool* skipped_locked = nullptr);
+    [[nodiscard]] std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, bool include_crop_polygon, bool* skipped_locked = nullptr);
 
     inline constexpr float kPointPickMarkerWorldRadius = 0.05f;
     [[nodiscard]] float pointPickMarkerScreenRadius(const glm::vec3& world_pos,

@@ -27,7 +27,7 @@ namespace lfs::vis::op {
     } // namespace
 
     [[nodiscard]] core::NodeId resolvePointPickTargetId(const core::Scene& scene,
-                                                        const core::SceneNode& node, const bool include_crop_polygon) {
+                                                        const core::SceneNode& node, const bool include_crop_polygon, bool* skipped_locked) {
         core::NodeId target_id = core::NULL_NODE;
         if ((node.type == core::NodeType::CROPBOX ||
              node.type == core::NodeType::ELLIPSOID ||
@@ -45,7 +45,11 @@ namespace lfs::vis::op {
             return core::NULL_NODE;
         }
         const auto* const target = scene.getNodeById(target_id);
-        if (!target || static_cast<bool>(target->locked)) {
+        if (!target)
+            return core::NULL_NODE;
+        if (target->locked) {
+            if (skipped_locked)
+                *skipped_locked = true;
             return core::NULL_NODE;
         }
         return target_id;
@@ -67,7 +71,7 @@ namespace lfs::vis::op {
 
     } // namespace
 
-    std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, const bool include_crop_polygon) {
+    std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, const bool include_crop_polygon, bool* skipped_locked) {
         const auto& scene = ctx.scene().getScene();
         const auto selected_names = ctx.selectedNodes();
 
@@ -78,7 +82,7 @@ namespace lfs::vis::op {
             const auto* node = scene.getNode(name);
             if (!node)
                 continue;
-            const auto target_id = resolvePointPickTargetId(scene, *node, include_crop_polygon);
+            const auto target_id = resolvePointPickTargetId(scene, *node, include_crop_polygon, skipped_locked);
             if (target_id != core::NULL_NODE && seen.insert(target_id).second)
                 target_ids.push_back(target_id);
         }

@@ -1601,6 +1601,10 @@
     "render_modes": "Rendermodi"
   },
   "transform": {
+    "bake_done": "Transformation angewendet. Aktualisierte Knoten: {}",
+    "scale_done": "Um den Faktor {} skaliert",
+    "scale_locked": "Alle Ziele sind gesperrt.",
+    "scale_failed": "Die ausgewählten Ziele konnten nicht skaliert werden.",
     "scale_apriltag": "Szene mit AprilTags skalieren",
     "node": "Knoten: %s",
     "world": "Welt",

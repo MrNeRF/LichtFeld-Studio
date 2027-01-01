@@ -1601,6 +1601,10 @@
     "render_modes": "Tryby renderowania"
   },
   "transform": {
+    "bake_done": "Zastosowano przekształcenie. Liczba zmienionych węzłów: {}",
+    "scale_done": "Zastosowano skalę {}×",
+    "scale_locked": "Wszystkie obiekty docelowe są zablokowane.",
+    "scale_failed": "Nie udało się przeskalować wybranych obiektów.",
     "scale_apriltag": "Skaluj scenę za pomocą AprilTags",
     "node": "Węzeł: %s",
     "world": "Światowa",

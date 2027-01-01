@@ -1612,6 +1612,10 @@
     "render_modes": "Render modes"
   },
   "transform": {
+    "bake_done": "Transform applied. Nodes updated: {}",
+    "scale_done": "Scaled by {}×",
+    "scale_locked": "All targets are locked.",
+    "scale_failed": "Could not apply the scale to the selected targets.",
     "scale_apriltag": "Scale scene with AprilTags",
     "node": "Node: %s",
     "world": "World",

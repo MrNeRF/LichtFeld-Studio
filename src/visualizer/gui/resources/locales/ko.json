@@ -1601,6 +1601,10 @@
     "render_modes": "렌더링 모드"
   },
   "transform": {
+    "bake_done": "변환을 적용했습니다. 업데이트된 노드 수: {}",
+    "scale_done": "{}배로 크기를 조정했습니다",
+    "scale_locked": "모든 대상이 잠겨 있습니다.",
+    "scale_failed": "선택한 대상의 크기를 조정할 수 없습니다.",
     "scale_apriltag": "AprilTag로 장면 크기 조정",
     "node": "노드: %s",
     "world": "월드",

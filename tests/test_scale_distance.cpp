@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/services.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/ops/scale_distance_ops.hpp"
@@ -368,6 +369,52 @@ namespace lfs::vis::op {
         // Redo reapplies the scale
         EXPECT_TRUE(undoHistory().redo().success);
         EXPECT_EQ(targetTransform(), scaled_transform);
+    }
+
+    TEST_F(ScaleDistanceOperatorTest, RejectionsKeepPointsAndHistoryAndAllowRetry) {
+        setPickedPoints({{0, 0, 0}, {2, 0, 0}});
+        const auto original = targetTransform();
+        auto& state = services().scaleDistancePointPick();
+        const auto reject = [&](float distance, const char* status) {
+            state.clearStatusMessage();
+            EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, distance), OperatorResult::RUNNING_MODAL);
+            ASSERT_NE(state.getStatusMessage(), nullptr);
+            EXPECT_EQ(*state.getStatusMessage(), LOC(status));
+            EXPECT_EQ(state.getPickedPoints().size(), 2u);
+            EXPECT_EQ(targetTransform(), original);
+            EXPECT_EQ(undoHistory().undoCount(), 0u);
+        };
+        reject(0.0f, "scale_distance.status_invalid_distance");
+        manager_->getScene().setNodeLocked("target", true);
+        reject(6.0f, "transform.scale_locked");
+        manager_->getScene().setNodeLocked("target", false);
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::FINISHED);
+        EXPECT_EQ(undoHistory().undoCount(), 1u);
+    }
+
+    TEST_F(ScaleDistanceOperatorTest, RejectsInheritedLocksAndSingularParents) {
+        auto& scene = manager_->getScene();
+        const auto parent = scene.addGroup("parent");
+        const auto child = scene.addGroup("child", parent);
+        const auto original = scene.getNodeById(child)->transform();
+        manager_->selectNode("child");
+        setPickedPoints({{0, 0, 0}, {2, 0, 0}});
+        auto& state = services().scaleDistancePointPick();
+        scene.setNodeLocked("parent", true);
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::RUNNING_MODAL);
+        ASSERT_NE(state.getStatusMessage(), nullptr);
+        EXPECT_EQ(*state.getStatusMessage(), LOC("transform.scale_locked"));
+        EXPECT_EQ(scene.getNodeById(child)->transform(), original);
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+        state.clearStatusMessage();
+        scene.setNodeLocked("parent", false);
+        scene.setNodeTransform(parent, glm::mat4(0.0f));
+        EXPECT_EQ(requestAction(PointPickState::UiAction::Apply, 6.0f), OperatorResult::RUNNING_MODAL);
+        ASSERT_NE(state.getStatusMessage(), nullptr);
+        EXPECT_EQ(*state.getStatusMessage(), LOC("transform.scale_failed"));
+        EXPECT_EQ(scene.getNodeById(child)->transform(), original);
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+        EXPECT_EQ(state.getPickedPoints().size(), 2u);
     }
 
     TEST_F(ScaleDistanceOperatorTest, ClearRemovesPickedPoints) {

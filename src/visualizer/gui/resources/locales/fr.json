@@ -1601,6 +1601,10 @@
     "render_modes": "Modes de rendu"
   },
   "transform": {
+    "bake_done": "Transformation appliquée. Nœuds mis à jour : {}",
+    "scale_done": "Facteur d’échelle appliqué : {}×",
+    "scale_locked": "Toutes les cibles sont verrouillées.",
+    "scale_failed": "Impossible de mettre à l’échelle les éléments sélectionnés.",
     "scale_apriltag": "Mettre la scène à l’échelle avec AprilTags",
     "node": "Nœud : %s",
     "world": "Monde",

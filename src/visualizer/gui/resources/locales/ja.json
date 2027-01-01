@@ -1601,6 +1601,10 @@
     "render_modes": "レンダリングモード"
   },
   "transform": {
+    "bake_done": "変換を適用しました。更新したノード数：{}",
+    "scale_done": "{} 倍に拡大縮小しました",
+    "scale_locked": "すべての対象がロックされています。",
+    "scale_failed": "選択した対象を拡大縮小できませんでした。",
     "scale_apriltag": "AprilTagでシーンのスケールを調整",
     "node": "ノード: %s",
     "world": "ワールド",

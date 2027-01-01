@@ -1601,6 +1601,10 @@
     "render_modes": "Rendermodi"
   },
   "transform": {
+    "bake_done": "Transformatie toegepast. Bijgewerkte knooppunten: {}",
+    "scale_done": "Geschaald met factor {}",
+    "scale_locked": "Alle doelen zijn vergrendeld.",
+    "scale_failed": "De geselecteerde doelen konden niet worden geschaald.",
     "scale_apriltag": "Scène schalen met AprilTags",
     "node": "Node: %s",
     "world": "Wereld",

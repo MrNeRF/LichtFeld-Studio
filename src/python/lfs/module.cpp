@@ -3320,11 +3320,13 @@ NB_MODULE(lichtfeld, m) {
             if (!sm)
                 return 0;
 
-            const auto names = sm->getSelectedNodeNames();
-            if (names.empty())
-                return 0;
-
-            auto result = lfs::vis::cap::bakeNodeTransforms(*sm, names, "transform.bake");
+            auto result = lfs::vis::cap::bakeNodeTransforms(*sm, sm->getSelectedNodeNames(), "transform.bake");
+            if (auto* gui = lfs::python::get_gui_manager()) {
+                using lfs::vis::gui::ErrorNoticeLevel;
+                gui->enqueueToast({.title = LOC("transform.bake_transform"),
+                                   .message = result ? LOCF("transform.bake_done", *result) : result.error(),
+                                   .level = result ? ErrorNoticeLevel::Info : ErrorNoticeLevel::Warning});
+            }
             if (!result) {
                 LOG_WARN("bake_selected_node_transforms failed: {}", result.error());
                 return 0;
