@@ -114,6 +114,11 @@ namespace lfs::vis::gui {
             (void)indicator.update(past, true, false);
         }
 
+        static void showSpeeds(RmlStatusBar& status_bar, float wasd, float zoom) {
+            const auto now = std::chrono::steady_clock::now();
+            status_bar.speed_state_ = {.wasd_speed = wasd, .zoom_speed = zoom, .wasd_start = now, .zoom_start = now, .wasd_visible = true, .zoom_visible = true};
+        }
+
         static void postError(RmlStatusBar& status_bar) {
             status_bar.status_message_.post("startup error", ErrorNoticeLevel::Error);
         }
@@ -645,6 +650,89 @@ namespace {
         context_->Update();
         EXPECT_FALSE(track->IsVisible(true));
         EXPECT_FALSE(track->IsClassSet("is-active"));
+    }
+
+    TEST_F(StatusBarFitTest, SpeedOverlaysDistinguishLowStepsAndKeepHighSpeedsCompact) {
+        using namespace lfs::vis;
+        using namespace lfs::vis::gui;
+        VisualizerImpl viewer(ViewerOptions{.deferred_startup = ViewerOptions::DeferredStartup{}});
+        const UIContext ui{.viewer = &viewer};
+        const PanelDrawContext ctx{.ui = &ui};
+        const auto check = [&](float wasd, float zoom, std::string_view wasd_suffix, std::string_view zoom_suffix) {
+            RmlStatusBarTestAccess::showSpeeds(status_bar_, wasd, zoom);
+            RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+            const auto& model = RmlStatusBarTestAccess::model(status_bar_);
+            EXPECT_TRUE(model.wasd_text.ends_with(wasd_suffix)) << model.wasd_text;
+            EXPECT_TRUE(model.zoom_text.ends_with(zoom_suffix)) << model.zoom_text;
+        };
+        check(1.0f, 1.44f, ": 1.0", ": 1.4");
+        check(1.2f, 1.05f, ": 1.2", ": 1.05");
+        check(1.44f, 1.0f, ": 1.4", ": 1.0");
+        check(10.0f, 100.0f, ": 10", ": 100");
+
+        Viewport viewport;
+        auto& camera = viewport.camera;
+        camera.setWasdSpeed(1.0f);
+        camera.setZoomSpeed(camera.getMaxZoomSpeed());
+        const auto& model = RmlStatusBarTestAccess::model(status_bar_);
+        check(1.0f, 100.0f, ": 1.0", ": 100");
+        for (int step = 0; step < 32; ++step) {
+            const auto wasd = camera.getWasdSpeed();
+            const auto zoom = camera.getZoomSpeed();
+            const auto previous_wasd = model.wasd_text;
+            const auto previous_zoom = model.zoom_text;
+            camera.increaseWasdSpeed();
+            camera.decreaseZoomSpeed();
+            RmlStatusBarTestAccess::showSpeeds(status_bar_, camera.getWasdSpeed(), camera.getZoomSpeed());
+            RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+            EXPECT_EQ(wasd != camera.getWasdSpeed(), previous_wasd != model.wasd_text);
+            EXPECT_EQ(zoom != camera.getZoomSpeed(), previous_zoom != model.zoom_text);
+        }
+        EXPECT_EQ(camera.getWasdSpeed(), camera.getMaxWasdSpeed());
+        EXPECT_EQ(camera.getZoomSpeed(), 1.0f);
+    }
+
+    TEST_F(StatusBarFitTest, FractionalSpeedsFitAndReturnAfterNarrowing) {
+        using namespace lfs::vis;
+        using namespace lfs::vis::gui;
+        VisualizerImpl viewer(ViewerOptions{.deferred_startup = ViewerOptions::DeferredStartup{}});
+        const UIContext ui{.viewer = &viewer};
+        const PanelDrawContext ctx{.ui = &ui};
+        RmlStatusBarTestAccess::showSpeeds(status_bar_, 1.05f, 1.05f);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        const auto& speeds = RmlStatusBarTestAccess::model(status_bar_);
+        model_.show_progress = false;
+        model_.mode_text = speeds.mode_text;
+        model_.show_wasd = speeds.show_wasd;
+        model_.show_zoom = speeds.show_zoom;
+        model_.wasd_text = speeds.wasd_text;
+        model_.zoom_text = speeds.zoom_text;
+        model_handle_.DirtyAllVariables();
+
+        auto* body = document_->GetElementById("body");
+        ASSERT_NE(body, nullptr);
+        for (const int width : {1600, 1200, 900, 700, 500, 320, 1600}) {
+            SCOPED_TRACE(width);
+            context_->SetDimensions({width, 22});
+            context_->Update();
+            const int level = RmlStatusBarTestAccess::fit(status_bar_, true);
+            EXPECT_LE(body->GetScrollWidth(), body->GetClientWidth() + 0.5f);
+            assertNoVerticalOverflow(document_);
+            assertFlexSiblingsDoNotOverlap(document_);
+            for (const auto* id : {"wasd-text", "zoom-text"}) {
+                auto* text = document_->GetElementById(id);
+                ASSERT_NE(text, nullptr);
+                EXPECT_EQ(text->IsVisible(true), level < 4);
+                EXPECT_NE(text->GetInnerRML().find("1.05"), std::string::npos);
+                if (width >= 1200)
+                    EXPECT_TRUE(text->IsVisible(true));
+                if (!text->IsVisible(true))
+                    continue;
+                EXPECT_GT(text->GetOffsetWidth(), 0.0f);
+                EXPECT_GE(text->GetAbsoluteOffset().x, 0.0f);
+                EXPECT_LE(text->GetAbsoluteOffset().x + text->GetOffsetWidth(), width + 0.5f);
+            }
+        }
     }
 
     TEST_F(StatusBarFitTest, StartupFeedbackSchedulesRevealAndYieldsToStatusError) {

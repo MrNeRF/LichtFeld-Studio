@@ -1633,13 +1633,16 @@ namespace lfs::vis::gui {
         }
 
         // Speed overlays
+        const auto format_speed = [](const std::string& label, const float speed) {
+            // Stepping down from 100 reaches ~1.048 before clamping to 1.
+            const int decimals = speed >= 10.0f ? 0 : (speed > 1.0f && speed <= 1.05f ? 2 : 1);
+            return std::format("{}: {:.{}f}", stripLabelColon(label), speed, decimals);
+        };
         auto [wasd_speed, wasd_alpha] = speed_state_.getWasd();
         bool wasd_visible = wasd_alpha > 0.0f;
 
         if (wasd_visible) {
-            auto wasd_rml = std::format("{}: {:.0f}",
-                                        stripLabelColon(LOC(lichtfeld::Strings::Controls::WASD)),
-                                        wasd_speed);
+            auto wasd_rml = format_speed(LOC(lichtfeld::Strings::Controls::WASD), wasd_speed);
             setModelBool("show_wasd", model_.show_wasd, true);
             setModelString("wasd_text", model_.wasd_text, std::move(wasd_rml));
             setModelString("wasd_color", model_.wasd_color, colorToRmlAlpha(p.info, wasd_alpha));
@@ -1653,9 +1656,7 @@ namespace lfs::vis::gui {
         bool zoom_visible = zoom_alpha > 0.0f;
 
         if (zoom_visible) {
-            auto zoom_rml = std::format("{}: {:.0f}",
-                                        stripLabelColon(LOC(lichtfeld::Strings::Controls::ZOOM)),
-                                        zoom_speed);
+            auto zoom_rml = format_speed(LOC(lichtfeld::Strings::Controls::ZOOM), zoom_speed);
             setModelBool("show_zoom", model_.show_zoom, true);
             setModelString("zoom_text", model_.zoom_text, std::move(zoom_rml));
             setModelString("zoom_color", model_.zoom_color, colorToRmlAlpha(p.info, zoom_alpha));
