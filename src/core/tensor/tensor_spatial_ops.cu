@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <limits>
 #include <math_constants.h>
+#include <thrust/iterator/counting_iterator.h>
 
 namespace lfs::core::tensor_ops {
 
@@ -741,7 +742,7 @@ namespace lfs::core::tensor_ops {
             }
             return;
         }
-        cub::CountingInputIterator<int32_t> counting(0);
+        thrust::counting_iterator<int32_t> counting(0);
         run_cub_operation("tensor.spatial.flagged_indices", stream,
                           [&](void* temp, size_t& temp_bytes) {
                               return cub::DeviceSelect::Flagged(
