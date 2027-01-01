@@ -791,7 +791,7 @@ namespace {
                           body);
 
         const auto start = std::chrono::steady_clock::now();
-        expect_point_cloud_failure(input, "truncated");
+        expect_point_cloud_failure(input, "exceeds maximum supported limit");
         EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
     }
 
