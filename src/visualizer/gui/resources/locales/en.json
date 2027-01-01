@@ -1253,6 +1253,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Focal length for new projects (10–200 mm). Applying defaults leaves the current focal length unchanged.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Layout",
     "marketplace_git_checkout_description": "Installs a Git clone instead of a source archive, so you can inspect changes and use Git tools in the plugin folder. Requires Git; otherwise an archive is used.",

@@ -1253,6 +1253,7 @@
     "zoom": "Yakınlaştır"
   },
   "preferences": {
+    "default_focal_length_hint": "Yeni projeler için odak uzaklığı (10–200 mm). Varsayılanlar uygulandığında mevcut odak uzaklığı korunur.",
     "marketplace": "Mağaza",
     "marketplace_layout": "Düzen",
     "marketplace_git_checkout_description": "Kaynak arşivi yerine bir Git klonu kurar; böylece eklenti klasöründe değişiklikleri inceleyebilir ve Git araçlarını kullanabilirsiniz. Git gerektirir; yoksa arşiv kullanılır.",

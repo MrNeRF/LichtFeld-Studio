@@ -5440,7 +5440,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             std::string json;
             ~Restore() { (void)UserPreferences::instance().setRenderingDefaults(json); }
         } restore{preferences.renderingDefaults()};
-        ASSERT_TRUE(preferences.setRenderingDefaults(R"({"show_grid":false,"axes_size":4.5,"selection_outline":true,"hide_outside_depth_box":true})"));
+        ASSERT_TRUE(preferences.setRenderingDefaults(R"({"show_grid":false,"axes_size":4.5,"selection_outline":true,"hide_outside_depth_box":true,"focal_length_mm":18.5})"));
         VisualizerImpl viewer(projectOptions());
         auto* const rendering = viewer.getRenderingManager();
         ASSERT_NE(rendering, nullptr);
@@ -5449,6 +5449,9 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(settings.hide_outside_depth_box);
         EXPECT_FALSE(settings.show_grid);
         EXPECT_FLOAT_EQ(settings.axes_size, 4.5f);
+        EXPECT_FLOAT_EQ(settings.focal_length_mm, 18.5f);
+        ASSERT_TRUE(preferences.setRenderingDefaults(R"({"focal_length_mm":24})"));
+        EXPECT_FLOAT_EQ(rendering->getFocalLengthMm(), 18.5f);
 
         settings.show_grid = true;
         settings.axes_size = 2.0f;
@@ -5461,7 +5464,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             rendering->updateSettings(settings);
             core::events::cmd::NewProject{.discard_changes = true}.emit();
             const auto created = rendering->getSettings();
-            EXPECT_FLOAT_EQ(created.focal_length_mm, lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
+            EXPECT_FLOAT_EQ(created.focal_length_mm, 24.0f);
             EXPECT_FLOAT_EQ(created.render_scale, 1.0f);
             EXPECT_EQ(created.background_color, (glm::vec3{0.0f, 0.0f, 0.0f}));
             EXPECT_FALSE(created.show_grid);

@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Ogniskowa dla nowych projektów (10–200 mm). Zastosowanie ustawień domyślnych zachowuje bieżącą ogniskową.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Układ",
     "marketplace_git_checkout_description": "Instaluje klon Git zamiast archiwum źródeł, umożliwiając przeglądanie zmian i używanie Git w folderze wtyczki. Wymaga Git; w przeciwnym razie używane jest archiwum.",

@@ -10,6 +10,7 @@ from .default_reset import LabelDefaultReset
 from .localization import normalize_decimal_text, normalize_integer_text
 
 DEFAULTS = {
+    "focal_length_mm": 35.0,
     "show_coord_axes": False, "show_pivot": False, "show_grid": True,
     "show_camera_frustums": False, "hide_disabled_camera_frustums": False, "desaturate_unselected": False, "selection_outline": False,
     "selection_outline_color": [0.0, 0.604, 0.733],
@@ -211,8 +212,8 @@ class RenderingDefaultsSection:
             else:
                 normalize = normalize_integer_text if isinstance(default, int) else normalize_decimal_text
                 value = float(normalize(value))
-                low, high = RANGES[prop]
-                if not math.isfinite(value) or not low <= value <= high:
+                # The native preferences store clamps focal length to the lens limits.
+                if not math.isfinite(value) or (prop != "focal_length_mm" and not RANGES[prop][0] <= value <= RANGES[prop][1]):
                     raise ValueError("Out of range")
                 if isinstance(default, int):
                     if not value.is_integer():

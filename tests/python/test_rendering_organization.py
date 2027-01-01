@@ -90,7 +90,7 @@ def test_default_change_preserves_current_project_and_other_defaults(preferences
     assert state.render_settings.grid_opacity == 0.9
 
 
-@pytest.mark.parametrize("prop,value", [("axes_size", "nan"), ("grid_opacity", "2"),
+@pytest.mark.parametrize("prop,value", [("axes_size", "nan"), ("grid_opacity", "2"), ("focal_length_mm", "nan"),
                                         ("lod_page_pool_splats", "1.5"),
                                         ("selection_color_preview", "not-a-color")])
 def test_invalid_defaults_leave_saved_values_unchanged(preferences_panel_module, prop, value):
@@ -188,7 +188,7 @@ def test_vignette_scrub_previews_without_repeated_disk_writes(preferences_panel_
     assert calls == [False, False, False, True]
 
 
-@pytest.mark.parametrize("prop,value", [("axes_size", "4.5"), ("camera_frustum_scale", "0.125")])
+@pytest.mark.parametrize("prop,value", [("axes_size", "4.5"), ("camera_frustum_scale", "0.125"), ("focal_length_mm", "18.5")])
 def test_preferences_apply_defaults_commits_focused_field_then_requires_confirmation(
         preferences_panel_module, prop, value):
     module, state = preferences_panel_module
