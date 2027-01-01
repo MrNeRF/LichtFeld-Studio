@@ -2168,7 +2168,7 @@ namespace lfs::io {
                     throw_ply_error(lfs::ErrorCode::ResourceExhausted,
                                     "PLY staging buffer size overflow");
                 }
-                // Preserve the existing fast path. Larger models must fit in available host RAM.
+                // Keep the previous behavior up to 12 GiB. Above it, check available host RAM before allocation.
                 if (total_bytes > ply_constants::PLY_STAGING_MEMORY_CHECK_THRESHOLD) {
                     const auto available = get_available_physical_memory();
                     if (total_bytes > available) {
@@ -2179,7 +2179,7 @@ namespace lfs::io {
                             lfs::SmallFields{}
                                 .add("gaussian_count", static_cast<std::int64_t>(gaussian_count))
                                 .add("requested_bytes", static_cast<std::int64_t>(total_bytes))
-                                .add("available_bytes", static_cast<std::int64_t>(available)));
+                                .add("available_host_bytes", static_cast<std::int64_t>(available)));
                     }
                 }
 

@@ -328,7 +328,8 @@ namespace {
     TEST_F(PlyErrorTaxonomyTest, LargeSh3ModelLoadsBeyondTwelveGiB) {
         const char* const input = std::getenv("LFS_TEST_LARGE_SH3_PLY");
         if (!input || !*input)
-            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH3_PLY to a valid SH3 PLY with at least 52M splats";
+            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH3_PLY to a valid SH3 PLY with at least 52M splats. "
+                            "Allow roughly twice the staging size in RAM for staging and CPU tensors.";
 
         // CPU tensors avoid requiring a GPU large enough to hold the entire model.
         const auto result = lfs::io::load_ply(lfs::core::utf8_to_path(input), cpu_splat_load_options());
