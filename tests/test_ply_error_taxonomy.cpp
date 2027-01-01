@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -322,6 +323,59 @@ namespace {
 
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), lfs::ErrorCode::ResourceExhausted);
+    }
+
+    TEST_F(PlyErrorTaxonomyTest, ChecksHostMemoryBeforeInitialAndCompactedStaging) {
+        const auto input = path("staging.ply");
+        std::string body;
+        append_gaussian_row(body, 1.f, -2.f, 0.25f, 1.f);
+        append_gaussian_row(body, std::numeric_limits<float>::quiet_NaN(), -2.f, 0.25f, 1.f);
+        write_binary_file(input, make_binary_header(2, gaussian_properties_with_dc()), body);
+
+        constexpr std::size_t row_bytes = 14 * sizeof(float);
+        const auto expect_rejection = [&](const int fail_on_query, const std::size_t rows) {
+            SCOPED_TRACE(fail_on_query);
+            int queries = 0;
+            const auto requested = rows * row_bytes;
+            const auto result = lfs::io::detail::load_ply_with_staging_budget(
+                input, cpu_splat_load_options(), nullptr, 0, [&] {
+                    return ++queries == fail_on_query ? requested - 1 : 2 * row_bytes;
+                });
+
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(queries, fail_on_query);
+            EXPECT_EQ(result.error().code(), lfs::ErrorCode::ResourceExhausted);
+            EXPECT_EQ(find_error_field<std::int64_t>(result.error(), "gaussian_count"), rows);
+            EXPECT_EQ(find_error_field<std::int64_t>(result.error(), "requested_bytes"), requested);
+            EXPECT_EQ(find_error_field<std::int64_t>(result.error(), "available_host_bytes"), requested - 1);
+        };
+        expect_rejection(1, 2);
+        expect_rejection(2, 1);
+
+        // The initial allocation fits exactly. Compaction lands on the threshold.
+        int queries = 0;
+        const auto result = lfs::io::detail::load_ply_with_staging_budget(
+            input, cpu_splat_load_options(), nullptr, row_bytes, [&] {
+                ++queries;
+                return 2 * row_bytes;
+            });
+        ASSERT_TRUE(result.has_value()) << lfs::format_for_developer(result.error());
+        EXPECT_EQ(queries, 1);
+        EXPECT_EQ(result->value.size(), 1u);
+    }
+
+    TEST_F(PlyErrorTaxonomyTest, LargeSh3ModelLoadsBeyondTwelveGiB) {
+        const char* const input = std::getenv("LFS_TEST_LARGE_SH3_PLY");
+        if (!input || !*input)
+            GTEST_SKIP() << "Set LFS_TEST_LARGE_SH3_PLY to a valid SH3 PLY with at least 52M splats. "
+                            "Allow roughly twice the staging size in RAM for staging and CPU tensors.";
+
+        // CPU tensors avoid requiring a GPU large enough to hold the entire model.
+        const auto result = lfs::io::load_ply(lfs::core::utf8_to_path(input), cpu_splat_load_options());
+        ASSERT_TRUE(result.has_value()) << lfs::format_for_developer(result.error());
+        EXPECT_EQ(result->value.get_max_sh_degree(), 3);
+        EXPECT_GE(result->value.size(), 52'000'000u);
+        EXPECT_TRUE(result->warnings.empty());
     }
 
     TEST_F(PlyErrorTaxonomyTest, TruncatedBodyReturnsDataLossWithByteCounts) {

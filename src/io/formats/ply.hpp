@@ -9,6 +9,7 @@
 #include "core/point_cloud.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include <functional>
 
 namespace lfs::io::project {
     struct TemporalSplatPlayback;
@@ -33,6 +34,13 @@ namespace lfs::io {
     // surface at the loader boundary.
     lfs::Result<LoadOutcome<SplatData>> load_ply(const std::filesystem::path& filepath,
                                                  const LoadOptions& options = {}, project::TemporalSplatPlayback* playback = nullptr);
+
+    namespace detail {
+        lfs::Result<LoadOutcome<SplatData>>
+        load_ply_with_staging_budget(const std::filesystem::path& filepath, const LoadOptions& options,
+                                     project::TemporalSplatPlayback* playback, std::size_t check_threshold,
+                                     const std::function<std::size_t()>& available_host_bytes);
+    } // namespace detail
 
     // Override the streamed q16 encode band (primitives). Must be a multiple of
     // 256, or 0 to restore the default (1 << 20). Tests only.

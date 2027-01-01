@@ -17,6 +17,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/atomic_output_path.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/error.hpp"
 #include "io/ply_export_internal.hpp"
 #include "io/temporal_ply.hpp"
@@ -103,7 +104,7 @@ namespace lfs::io {
         constexpr size_t VALIDATION_CANCEL_INTERVAL = 65536;
         constexpr size_t MAX_HEADER_BYTES = 1024 * 1024;
         constexpr size_t MAX_PLY_VERTICES = 200'000'000;
-        constexpr size_t MAX_PLY_STAGING_BYTES = size_t{12} << 30;
+        constexpr size_t PLY_STAGING_MEMORY_CHECK_THRESHOLD = size_t{12} << 30;
         constexpr float MIN_ROTATION_NORM_SQUARED = 1.0e-12f;
         constexpr float OPACITY_LOGIT_CLAMP = 20.0f;
         constexpr float LINEAR_OPACITY_EPS = 1.0e-5f;
@@ -2041,6 +2042,14 @@ namespace lfs::io {
     // Main function - returns SplatData
     [[nodiscard]] lfs::Result<LoadOutcome<SplatData>>
     load_ply(const std::filesystem::path& filepath, const LoadOptions& options, project::TemporalSplatPlayback* playback) {
+        return detail::load_ply_with_staging_budget(filepath, options, playback,
+                                                    ply_constants::PLY_STAGING_MEMORY_CHECK_THRESHOLD, get_available_physical_memory);
+    }
+
+    lfs::Result<LoadOutcome<SplatData>>
+    detail::load_ply_with_staging_budget(const std::filesystem::path& filepath, const LoadOptions& options,
+                                         project::TemporalSplatPlayback* playback, std::size_t check_threshold,
+                                         const std::function<std::size_t()>& available_host_bytes) {
         try {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
@@ -2163,15 +2172,23 @@ namespace lfs::io {
                     total_floats += part;
                 }
                 size_t total_bytes = 0;
-                if (!checked_mul_size(total_floats, sizeof(float), total_bytes) ||
-                    total_bytes > ply_constants::MAX_PLY_STAGING_BYTES) {
-                    throw_ply_error(
-                        lfs::ErrorCode::ResourceExhausted,
-                        std::format("PLY staging buffer ({} bytes) exceeds maximum supported limit ({} bytes)",
-                                    total_bytes, ply_constants::MAX_PLY_STAGING_BYTES),
-                        lfs::SmallFields{}
-                            .add("gaussian_count", static_cast<std::int64_t>(gaussian_count))
-                            .add("requested_bytes", static_cast<std::int64_t>(total_bytes)));
+                if (!checked_mul_size(total_floats, sizeof(float), total_bytes)) {
+                    throw_ply_error(lfs::ErrorCode::ResourceExhausted,
+                                    "PLY staging buffer size overflow");
+                }
+                // Keep the previous behavior up to 12 GiB. Above it, check available host RAM before allocation.
+                if (total_bytes > check_threshold) {
+                    const auto available = available_host_bytes();
+                    if (total_bytes > available) {
+                        throw_ply_error(
+                            lfs::ErrorCode::ResourceExhausted,
+                            std::format("PLY staging buffer ({} bytes) exceeds available host memory ({} bytes)",
+                                        total_bytes, available),
+                            lfs::SmallFields{}
+                                .add("gaussian_count", static_cast<std::int64_t>(gaussian_count))
+                                .add("requested_bytes", static_cast<std::int64_t>(total_bytes))
+                                .add("available_host_bytes", static_cast<std::int64_t>(available)));
+                    }
                 }
 
                 return PlyHostStaging{
