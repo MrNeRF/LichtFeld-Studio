@@ -486,11 +486,12 @@ def test_locked_venv_removal_raises_instead_of_half_recreating(windows_venv_case
     find_uv.assert_not_called()
 
 
-def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["import", "activation", "still_broken", "intact", "plugin_error"])
+def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypatch, caplog, phase):
     """Missing PIL/_version.py (circular-import ImportError) triggers --reinstall-package and loads."""
     import sys
-    import lfs_plugins.manager as manager_module
     from lfs_plugins.manager import PluginManager
+    from lfs_plugins.plugin import PluginState
 
     plugins_dir = tmp_path / "plugins"
     plugin_path = plugins_dir / "corrupt_pil_plugin"
@@ -503,10 +504,21 @@ def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypa
         'plugin_api = ">=1,<2"\nlichtfeld_version = ">=0.1.0"\nrequired_features = []\n',
         encoding="utf-8",
     )
-    (plugin_path / "__init__.py").write_text(
-        "import fake_corrupt_pil\nLOADED_VERSION = fake_corrupt_pil.__version__\n",
-        encoding="utf-8",
-    )
+    source = "import fake_corrupt_pil\nLOADED_VERSION = fake_corrupt_pil.__version__\n"
+    if phase != "import":
+        source = """
+def on_load():
+    global LOADED_VERSION
+    from . import panel
+    LOADED_VERSION = panel.version
+
+def on_unload():
+    from . import panel
+"""
+        (plugin_path / "panel.py").write_text(
+            "import fake_corrupt_pil\nversion = fake_corrupt_pil.__version__\n", encoding="utf-8"
+        )
+    (plugin_path / "__init__.py").write_text(source, encoding="utf-8")
 
     venv_path = plugin_path / ".venv"
     site_packages = venv_path / "Lib" / "site-packages"
@@ -528,6 +540,13 @@ def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypa
     )
     (venv_path / PluginInstaller.DEPS_STAMP).touch()
 
+    if phase in ("intact", "plugin_error"):
+        (pkg_dir / "_version.py").write_text('__version__ = "12.0.0"\n', encoding="utf-8")
+        # Neither an environmental failure inside the venv nor a user error in
+        # on_load warrants reinstalling every dependency on each startup.
+        failing_module = pkg_dir / "__init__.py" if phase == "intact" else plugin_path / "panel.py"
+        failing_module.write_text('raise ImportError("unavailable driver")\n', encoding="utf-8")
+
     reinstall_calls: list[tuple[bool, list[str] | None]] = []
 
     def fake_ensure_venv(self, on_progress=None, should_cancel=None):
@@ -543,7 +562,7 @@ def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypa
         reinstall_packages=None,
     ):
         reinstall_calls.append((force_reinstall, list(reinstall_packages) if reinstall_packages else None))
-        if force_reinstall or reinstall_packages:
+        if (force_reinstall or reinstall_packages) and phase != "still_broken":
             (pkg_dir / "_version.py").write_text('__version__ = "12.0.0"\n', encoding="utf-8")
         return True
 
@@ -557,11 +576,31 @@ def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypa
     monkeypatch.setattr(mgr, "_on_plugin_unloaded", [])
 
     try:
-        assert mgr.load("corrupt_pil_plugin") is True
+        stages = []
+        loaded = mgr.load("corrupt_pil_plugin", on_stage=lambda stage, _: stages.append(stage))
         plugin = mgr._plugins["corrupt_pil_plugin"]
+        if phase in ("intact", "plugin_error"):
+            assert not loaded and plugin.state == PluginState.ERROR
+            assert not mgr.load("corrupt_pil_plugin", on_stage=lambda stage, _: stages.append(stage))
+            assert reinstall_calls == [(False, None)] * 2
+            assert stages.count("activation") == 2
+            assert "unavailable driver" in plugin.error
+            assert plugin.module is None and not plugin.sys_paths
+            return
+        assert reinstall_calls == [(False, None), (False, ["pillow"])]
+        assert stages.count("import") == 2
+        assert stages.count("activation") == (1 if phase == "import" else 2)
+        assert "Failed to run on_unload" not in caplog.text
+        if phase == "still_broken":
+            assert not loaded and plugin.state == PluginState.ERROR
+            assert "_version" in plugin.error
+            assert plugin.module is None and not plugin.sys_paths
+            assert "lfs_plugins.corrupt_pil_plugin" not in sys.modules
+            assert "lfs_plugins.corrupt_pil_plugin.panel" not in sys.modules
+            return
+        assert loaded and plugin.state == PluginState.ACTIVE
         assert plugin.module is not None
         assert plugin.module.LOADED_VERSION == "12.0.0"
-        assert reinstall_calls == [(False, None), (False, ["pillow"])]
     finally:
         for mod_name in [m for m in list(sys.modules) if m == "fake_corrupt_pil" or m.startswith("fake_corrupt_pil.") or m.startswith("lfs_plugins.corrupt_pil_plugin")]:
             sys.modules.pop(mod_name, None)
