@@ -692,6 +692,49 @@ namespace {
         EXPECT_EQ(camera.getZoomSpeed(), 1.0f);
     }
 
+    TEST_F(StatusBarFitTest, FractionalSpeedsFitAndReturnAfterNarrowing) {
+        using namespace lfs::vis;
+        using namespace lfs::vis::gui;
+        VisualizerImpl viewer(ViewerOptions{.deferred_startup = ViewerOptions::DeferredStartup{}});
+        const UIContext ui{.viewer = &viewer};
+        const PanelDrawContext ctx{.ui = &ui};
+        RmlStatusBarTestAccess::showSpeeds(status_bar_, 1.05f, 1.05f);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        const auto& speeds = RmlStatusBarTestAccess::model(status_bar_);
+        model_.show_progress = false;
+        model_.mode_text = speeds.mode_text;
+        model_.show_wasd = speeds.show_wasd;
+        model_.show_zoom = speeds.show_zoom;
+        model_.wasd_text = speeds.wasd_text;
+        model_.zoom_text = speeds.zoom_text;
+        model_handle_.DirtyAllVariables();
+
+        auto* body = document_->GetElementById("body");
+        ASSERT_NE(body, nullptr);
+        for (const int width : {1600, 1200, 900, 700, 500, 320, 1600}) {
+            SCOPED_TRACE(width);
+            context_->SetDimensions({width, 22});
+            context_->Update();
+            const int level = RmlStatusBarTestAccess::fit(status_bar_, true);
+            EXPECT_LE(body->GetScrollWidth(), body->GetClientWidth() + 0.5f);
+            assertNoVerticalOverflow(document_);
+            assertFlexSiblingsDoNotOverlap(document_);
+            for (const auto* id : {"wasd-text", "zoom-text"}) {
+                auto* text = document_->GetElementById(id);
+                ASSERT_NE(text, nullptr);
+                EXPECT_EQ(text->IsVisible(true), level < 4);
+                EXPECT_NE(text->GetInnerRML().find("1.05"), std::string::npos);
+                if (width >= 1200)
+                    EXPECT_TRUE(text->IsVisible(true));
+                if (!text->IsVisible(true))
+                    continue;
+                EXPECT_GT(text->GetOffsetWidth(), 0.0f);
+                EXPECT_GE(text->GetAbsoluteOffset().x, 0.0f);
+                EXPECT_LE(text->GetAbsoluteOffset().x + text->GetOffsetWidth(), width + 0.5f);
+            }
+        }
+    }
+
     TEST_F(StatusBarFitTest, StartupFeedbackSchedulesRevealAndYieldsToStatusError) {
         using namespace lfs::vis;
         using namespace lfs::vis::gui;
