@@ -129,11 +129,11 @@
           </div>
           <div class="setting-row" data-tooltip="slam.sift_octaves_tooltip">
             <label class="prop-label" for="slam-sift-octaves">@tr:slam.sift_octaves</label>
-            <input id="slam-sift-octaves" type="text" class="number-input" data-value="sift_octaves" data-attrif-disabled="running"/>
+            <input id="slam-sift-octaves" step="1" min="1" max="6" type="text" class="number-input" data-value="sift_octaves" data-attrif-disabled="running"/>
           </div>
           <div class="setting-row" data-tooltip="slam.extrema_budget_tooltip">
             <label class="prop-label" for="slam-sift-filter-max-extrema">@tr:slam.extrema_budget</label>
-            <input id="slam-sift-filter-max-extrema" type="text" class="number-input" data-value="sift_filter_max_extrema" data-attrif-disabled="running"/>
+            <input id="slam-sift-filter-max-extrema" step="100" min="500" max="10000" type="text" class="number-input" data-value="sift_filter_max_extrema" data-attrif-disabled="running"/>
           </div>
           <div class="setting-row">
             <label class="prop-label" for="slam-sift-pipeline-overlap">@tr:slam.pipeline_overlap</label>

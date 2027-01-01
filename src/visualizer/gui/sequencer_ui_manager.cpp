@@ -848,6 +848,9 @@ namespace lfs::vis::gui {
         overlay_input.key_shift = (sdl_buf.key_mods & SDL_KMOD_SHIFT) != 0;
         overlay_input.key_alt = (sdl_buf.key_mods & SDL_KMOD_ALT) != 0;
         overlay_input.key_super = (sdl_buf.key_mods & SDL_KMOD_GUI) != 0;
+        const auto* const modal = gui->modalOverlay();
+        if (!modal || (!modal->isOpen() && !modal->hasPendingRequest()))
+            overlay_input.mouse_wheel = sdl_buf.mouse_wheel;
         overlay_input.input_events = sdl_buf.input_events;
         for (auto sc : sdl_buf.keys_pressed)
             overlay_input.keys_pressed.push_back(static_cast<int>(sc));
@@ -1697,7 +1700,7 @@ namespace lfs::vis::gui {
         request.title = LOC("sequencer.camera_aspect");
         request.width_dp = 400;
         request.body_rml = std::format(
-            R"(<div class="project-form"><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="width" value="{}" /></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="height" value="{}" /></label><div class="modal-note dim-text">{}</div></div>)",
+            R"(<div class="project-form"><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="width" step="1" min="1" max="8192" value="{}" /></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="height" step="1" min="1" max="8192" value="{}" /></label><div class="modal-note dim-text">{}</div></div>)",
             Rml::StringUtilities::EncodeRml(LOC("sequencer.camera_width")), std::clamp(ui_state_.camera_width, 1, 8192),
             Rml::StringUtilities::EncodeRml(LOC("sequencer.camera_height")), std::clamp(ui_state_.camera_height, 1, 8192),
             Rml::StringUtilities::EncodeRml(LOC("sequencer.camera_aspect_hint")));
@@ -1757,7 +1760,7 @@ namespace lfs::vis::gui {
             const auto escape = [](const std::string& text) { return Rml::StringUtilities::EncodeRml(text); };
             const auto field = [&](const char* name, const char* label, const std::string& value) {
                 return std::format(
-                    R"(<label class="modal-field"><span class="modal-field-label" data-tooltip="sequencer.export_resolution_hint">{}</span><input data-tooltip="sequencer.export_resolution_hint" type="text" name="{}" value="{}" /></label>)",
+                    R"(<label class="modal-field"><span class="modal-field-label" data-tooltip="sequencer.export_resolution_hint">{}</span><input data-tooltip="sequencer.export_resolution_hint" type="text" name="{}" step="1" min="1" value="{}" /></label>)",
                     escape(LOC(label)), name, escape(value));
             };
             std::string html = R"(<div class="project-form sequencer-export-form">)";
@@ -1809,8 +1812,8 @@ namespace lfs::vis::gui {
                 html += std::format(R"(<option value="{}"{}>{}</option>)", fps.label,
                                     draft->frameratePreset() == fps.label ? " selected=\"selected\"" : "", fps.label);
             html += "</select>";
-            html += std::format(R"(<input id="framerate" type="text" name="framerate" value="{}" aria-labelledby="export-framerate-label" data-tooltip="sequencer.export_fps_hint" /></div></div>)", escape(draft->framerate));
-            html += std::format(R"(<div class="modal-field"><label id="export-quality-label" class="modal-field-label" for="quality" data-tooltip="sequencer.export_quality_hint">{}</label><div class="export-field-controls"><div class="export-quality-scale"><input type="range" name="quality_slider" aria-labelledby="export-quality-label" data-tooltip="sequencer.export_quality_hint" class="export-quality-slider" min="0" max="51" step="1" value="{}" /></div><div class="export-quality-value"><input id="quality" type="text" name="quality" class="export-quality-number" data-tooltip="sequencer.export_quality_hint" value="{}" /><span class="export-crf-label">CRF</span></div></div></div>)",
+            html += std::format(R"(<input id="framerate" type="text" name="framerate" step="1" min="1" value="{}" aria-labelledby="export-framerate-label" data-tooltip="sequencer.export_fps_hint" /></div></div>)", escape(draft->framerate));
+            html += std::format(R"(<div class="modal-field"><label id="export-quality-label" class="modal-field-label" for="quality" data-tooltip="sequencer.export_quality_hint">{}</label><div class="export-field-controls"><div class="export-quality-scale"><input type="range" name="quality_slider" aria-labelledby="export-quality-label" data-tooltip="sequencer.export_quality_hint" class="export-quality-slider" min="0" max="51" step="1" value="{}" /></div><div class="export-quality-value"><input id="quality" type="text" name="quality" step="1" min="0" max="51" class="export-quality-number" data-tooltip="sequencer.export_quality_hint" value="{}" /><span class="export-crf-label">CRF</span></div></div></div>)",
                                 escape(LOC("sequencer.export_quality")), draft->qualitySliderValue().value_or(33), escape(draft->quality));
             html += "</div>";
             return html;

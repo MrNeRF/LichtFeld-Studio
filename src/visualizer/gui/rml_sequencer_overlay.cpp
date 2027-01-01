@@ -616,6 +616,9 @@ namespace lfs::vis::gui {
         rml_context_->ProcessMouseMove(static_cast<int>(mx), static_cast<int>(my), mods);
 
         auto* hover = rml_context_->GetHoverElement();
+        if (input.key_ctrl && input.mouse_wheel != 0.0f && (time_edit_active_ || focal_edit_active_))
+            rml_context_->ProcessMouseWheel(Rml::Vector2f(0.0f, -input.mouse_wheel), mods);
+
         const auto hover_id = hover ? hover->GetId() : Rml::String{};
         const bool over_backdrop =
             hover_id == "menu-backdrop" || hover_id == "popup-backdrop";

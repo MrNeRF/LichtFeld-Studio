@@ -156,11 +156,11 @@
           <div class="sam-tool-row sam-range-row">
             <div class="sam-range-field">
               <label for="sam-track-first" id="sam-track-first-label"></label>
-              <input type="text" maxlength="10" id="sam-track-first"/>
+              <input type="text" maxlength="10" id="sam-track-first" step="1" min="1"/>
             </div>
             <div class="sam-range-field">
               <label for="sam-track-last" id="sam-track-last-label"></label>
-              <input type="text" maxlength="10" id="sam-track-last"/>
+              <input type="text" maxlength="10" id="sam-track-last" step="1" min="1"/>
             </div>
           </div>
           <label for="sam-track-direction" id="sam-track-direction-label"></label>

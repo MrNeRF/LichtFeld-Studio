@@ -192,6 +192,8 @@ namespace lfs::vis::gui {
         };
         LFS_VIS_API InputDispatchResult dispatchInputEvent(const SDL_Event& event);
         LFS_VIS_API void syncTextInput();
+        // Returns true when the hovered control handled a vertical RmlUi wheel delta.
+        bool stepNumericControl(Rml::Element* element, float delta, bool control_modifier);
         LFS_VIS_API void ProcessEvent(Rml::Event& event) override;
 
         void queueVulkanContext(Rml::Context* context,
@@ -384,6 +386,9 @@ namespace lfs::vis::gui {
         bool input_dispatch_active_ = false;
         bool accepts_text_activation_ = true;
         std::vector<Rml::ObserverPtr<Rml::Element>> rejected_focus_;
+        Rml::ObserverPtr<Rml::Element> wheel_step_target_;
+        double wheel_step_remainder_ = 0.0;
+        std::chrono::steady_clock::time_point last_wheel_step_input_;
 
         std::unique_ptr<RmlSystemInterface> system_interface_;
         std::unique_ptr<Rml::FileInterface> file_interface_;

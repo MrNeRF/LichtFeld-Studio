@@ -73,6 +73,25 @@ def test_import_panel_registration_keeps_only_new_project_and_resume():
     assert "lfs.new_project" in source
 
 
+def test_new_project_numeric_wheel_keeps_form_open(import_dialog_module, monkeypatch):
+    module, _, _, _ = import_dialog_module
+    panel = module.NewProjectPanel()
+    submissions = []
+    panel._form = SimpleNamespace(submit=lambda: submissions.append(True))
+    monkeypatch.setattr(panel, "_can_create", lambda: True)
+    parameters = {"linebreak": True, "numeric_step": True}
+    field = SimpleNamespace(tag_name="input", get_attribute=lambda _name, default: default)
+    event = SimpleNamespace(target=lambda: field, get_bool_parameter=parameters.get,
+                            stop_propagation=lambda: None)
+
+    panel._on_form_change(event)
+    assert submissions == []
+
+    parameters.pop("numeric_step")
+    panel._on_form_change(event)
+    assert submissions == [True]
+
+
 def test_new_project_typed_source_path_validates(import_dialog_module, monkeypatch):
     module, _state, _checkpoint, dataset = import_dialog_module
     panel = module.NewProjectPanel()

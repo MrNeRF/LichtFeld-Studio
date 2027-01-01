@@ -1041,9 +1041,11 @@ class PreferencesPanel(Panel):
         self._cancel_camera_repeat_rate()
         return valid
 
-    def _step_camera_repeat_rate(self, _handle, _event, args):
+    def _step_camera_repeat_rate(self, _handle, event, args):
         if not args:
             return
+        if event is not None and event.type() == "numericstep":
+            event.stop_propagation()
         self._commit_camera_repeat_rate()
         rate = lf.ui.get_camera_browse_repeat_rate() + int(args[0])
         lf.ui.set_camera_browse_repeat_rate(max(1, min(20, rate)))

@@ -837,9 +837,12 @@ namespace {
                 const auto& parameter = status->parameters[index];
                 parameters += std::format("<div class=\"shader-parameter\"><span>{} [{}, {}]</span>",
                                           Rml::StringUtilities::EncodeRml(parameter.name), parameter.minimum, parameter.maximum);
+                const double step = (static_cast<double>(parameter.maximum) - parameter.minimum) / 100.0;
                 for (std::uint32_t component = 0; component < parameter.components; ++component)
-                    parameters += std::format("<input id=\"shader-param-{}-{}\" type=\"text\" data-action=\"shader-param\" data-index=\"{}\" value=\"{}\"/>",
-                                              index, component, index, status->values[index][component]);
+                    parameters += std::format(
+                        R"(<input id="shader-param-{}-{}" type="text" data-action="shader-param" data-index="{}" value="{}" min="{}" max="{}" step="{}"/>)",
+                        index, component, index, status->values[index][component],
+                        parameter.minimum, parameter.maximum, step);
                 parameters += "</div>";
             }
         }

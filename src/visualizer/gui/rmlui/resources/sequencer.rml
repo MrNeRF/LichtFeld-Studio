@@ -39,9 +39,9 @@
                     </div>
                     <div id="time-display">
                         <span id="current-time">0:00.00</span>
-                        <div id="duration-field" data-tooltip="tooltip.seq_clip_duration">
+                        <div id="duration-field" data-wheel-step="true" data-tooltip="tooltip.seq_clip_duration">
                             <span id="duration" />
-                            <input id="duration-input" type="text" />
+                            <input id="duration-input" step="0.1" min="0" type="text" />
                         </div>
                     </div>
                     <div id="btn-speed" class="transport-btn text speed-group" data-tooltip="tooltip.seq_speed">
@@ -94,10 +94,10 @@
                         <span class="transport-label">PLY</span>
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
-                    <div id="sequence-fps-field" class="sequence-fps-field hidden" data-tooltip="tooltip.seq_sequence_fps">
+                    <div id="sequence-fps-field" data-wheel-step="true" class="sequence-fps-field hidden" data-tooltip="tooltip.seq_sequence_fps">
                         <span class="transport-label">@tr:sequencer.ply_fps</span>
                         <span id="sequence-fps-display">24</span>
-                        <input id="sequence-fps-input" type="text" />
+                        <input id="sequence-fps-input" step="1" min="1" type="text" />
                     </div>
                 </div>
                 <div id="output-controls" class="toolbar-group">
@@ -145,9 +145,9 @@
                 </div>
             </div>
             <div id="reveal-settings" class="hidden">
-                <span>@tr:sequencer.reveal_start</span><input id="reveal-start" type="text" />
-                <span>@tr:sequencer.reveal_end</span><input id="reveal-end" type="text" />
-                <span data-tooltip="sequencer.reveal_softness_hint">@tr:sequencer.reveal_softness</span><input id="reveal-softness" type="text" data-tooltip="sequencer.reveal_softness_hint" />
+                <span>@tr:sequencer.reveal_start</span><input id="reveal-start" step="0.1" type="text" />
+                <span>@tr:sequencer.reveal_end</span><input id="reveal-end" step="0.1" type="text" />
+                <span data-tooltip="sequencer.reveal_softness_hint">@tr:sequencer.reveal_softness</span><input id="reveal-softness" step="0.01" type="text" data-tooltip="sequencer.reveal_softness_hint" />
                 <select id="reveal-shader" class="hidden" data-tooltip="shader.open_asset" />
                 <div id="btn-remove-reveal" class="transport-btn text"><span class="transport-label">@tr:common.remove</span></div>
             </div>

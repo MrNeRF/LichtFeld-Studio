@@ -929,7 +929,8 @@ namespace lfs::vis::gui {
         if (event == Rml::EventId::Change && event.GetCurrentElement() == overlay->el_form_) {
             overlay->render_needed_ = true;
             const auto alive = target->GetObserverPtr();
-            const bool submit = event.GetParameter<bool>("linebreak", false) && rml_input::isTextEditableElement(target);
+            const bool submit = event.GetParameter<bool>("linebreak", false) &&
+                                !event.GetParameter<bool>("numeric_step", false) && rml_input::isTextEditableElement(target);
             if (submit)
                 event.StopPropagation();
             if (!overlay->setting_form_values_ && overlay->active_ && overlay->active_->on_change) {

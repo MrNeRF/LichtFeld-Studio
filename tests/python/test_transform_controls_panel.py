@@ -1099,6 +1099,31 @@ def test_numeric_step_gestures_have_separate_history_entries(history_panel):
         assert history[-1] == ({"target": before}, {"target": final})
 
 
+def test_wheel_transform_steps_commit_without_starting_button_repeat(
+    history_panel, transform_controls_module, monkeypatch
+):
+    panel, state, history = history_panel
+    module, _ = transform_controls_module
+    panel._selected = ["target"]
+    panel._active_tool = "builtin.translate"
+    state.local_transforms["target"] = _translation_matrix(.1, 0, 0)
+    state.visualizer_world_transforms["target"] = _translation_matrix(.1, 0, 0)
+    panel._update_single_node()
+    consumed = []
+    event = SimpleNamespace(stop_propagation=lambda: consumed.append(True))
+    monkeypatch.setattr(module.lf.ui, "is_ctrl_down", lambda: True)
+
+    before = list(state.local_transforms["target"])
+    panel._on_wheel_step(None, event, ["pos_x", 3])
+    final = list(state.local_transforms["target"])
+    expected_x = .1 + 3 * module.TRANSLATE_STEP
+    assert final == pytest.approx(_translation_matrix(expected_x, 0, 0))
+    assert consumed == [True]
+    assert history == [({"target": before}, {"target": final})]
+    assert panel._step_repeat_prop is None
+    assert not panel._state.editing_active
+
+
 def test_numeric_enter_commits_and_starts_a_new_edit(history_panel):
     panel, state, history = history_panel
     panel._selected = ["target"]

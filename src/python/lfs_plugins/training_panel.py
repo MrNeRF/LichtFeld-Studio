@@ -1632,6 +1632,7 @@ class TrainingPanel(Panel):
         model.bind_event("remove_step", self._on_remove_step_event)
         model.bind_event("num_step", self._on_num_step)
         model.bind_event("pv_step", self._on_num_step)
+        model.bind_event("num_wheel_step", self._on_num_wheel_step)
         model.bind_event("pv_focus", self._on_pv_number_input_focus)
         model.bind_event("pv_change", self._on_pv_number_input_change)
         model.bind_event("pv_blur", self._on_pv_number_input_blur)
@@ -2900,6 +2901,14 @@ class TrainingPanel(Panel):
         return self._set_training_bg_color(color)
 
     # ── Event handlers ─────────────────────────────────────
+
+    def _on_num_wheel_step(self, _handle, event, args):
+        if len(args) < 2:
+            return
+        prop, direction = str(args[0]), int(args[1])
+        if self._step_repeat_prop is None:
+            event.stop_propagation()
+            self._apply_num_step(prop, direction)
 
     def _on_num_step(self, handle, event, args):
         if len(args) < 2:

@@ -59,10 +59,10 @@
 
         <div id="trim-row">
           <span class="row-label">@tr:video_extractor.trim_range</span>
-          <input id="trim-start-input" class="time-input time-input--start" type="text" value="0.0" />
+          <input id="trim-start-input" step="0.1" min="0" class="time-input time-input--start" type="text" value="0.0" />
           <button id="btn-trim-start-set" class="btn btn--secondary mini-btn" type="button" title="@tr:video_extractor.set_start">@tr:video_extractor.set</button>
           <span class="trim-separator">-</span>
-          <input id="trim-end-input" class="time-input time-input--end" type="text" value="0.0" />
+          <input id="trim-end-input" step="0.1" min="0" class="time-input time-input--end" type="text" value="0.0" />
           <button id="btn-trim-end-set" class="btn btn--secondary mini-btn" type="button" title="@tr:video_extractor.set_end">@tr:video_extractor.set</button>
           <button id="btn-trim-reset" class="btn btn--secondary mini-btn" type="button">@tr:video_extractor.reset</button>
           <span id="estimated-frames" class="inline-note"></span>
@@ -117,12 +117,12 @@
             </select>
             <div id="fps-row" class="inline-control">
               <input id="fps-slider" class="value-slider" type="range" min="0.1" max="30.0" step="0.1" value="1.0" />
-              <input id="fps-value" class="fps-input" type="text" value="1.0" />
+              <input id="fps-value" step="0.1" min="0.1" class="fps-input" type="text" value="1.0" />
               <span class="interval-unit">@tr:video_extractor.fps_label</span>
             </div>
             <div id="interval-row" class="inline-control interval-control">
               <span class="interval-label">@tr:video_extractor.every_label</span>
-              <input id="interval-input" class="interval-input" type="text" value="1" />
+              <input id="interval-input" step="1" min="1" max="100" class="interval-input" type="text" value="1" />
               <span id="interval-value" class="interval-unit">@tr:video_extractor.frames_unit</span>
             </div>
           </div>
@@ -232,9 +232,9 @@
               </select>
             </div>
             <div id="custom-resolution-row" class="inline-control">
-              <input id="custom-width-input" class="dimension-input" type="text" value="1920" />
+              <input id="custom-width-input" step="1" min="16" class="dimension-input" type="text" value="1920" />
               <span class="dimension-separator">x</span>
-              <input id="custom-height-input" class="dimension-input" type="text" value="1080" />
+              <input id="custom-height-input" step="1" min="16" class="dimension-input" type="text" value="1080" />
             </div>
             <span id="output-resolution" class="inline-note"></span>
           </div>
@@ -260,13 +260,13 @@
             </div>
             <div class="settings-row">
               <span class="field-label">@tr:video_extractor.masking_fov</span>
-              <input id="mask-fov" class="dimension-input" type="text" value="200" />
+              <input id="mask-fov" step="1" class="dimension-input" type="text" value="200" />
               <span class="field-label">@tr:video_extractor.masking_view_fov</span>
-              <input id="mask-view-fov" class="dimension-input" type="text" value="160" />
+              <input id="mask-view-fov" step="1" class="dimension-input" type="text" value="160" />
             </div>
             <div class="settings-row">
               <span class="field-label">@tr:video_extractor.masking_dilation</span>
-              <input id="mask-dilation" class="dimension-input" type="text" value="12" />
+              <input id="mask-dilation" step="1" min="0" class="dimension-input" type="text" value="12" />
               <label class="toggle-label"><input id="mask-require-operator" type="checkbox" /><span>@tr:video_extractor.masking_require_operator</span></label>
             </div>
             <div class="settings-row">
@@ -282,10 +282,10 @@
             </div>
             <div id="mask-seed-options" class="settings-row" style="display:none">
               <span class="field-label">@tr:video_extractor.masking_seed_position</span>
-              <input id="mask-seed-x" class="dimension-input" type="text" value="0.5" />
-              <input id="mask-seed-y" class="dimension-input" type="text" value="0.8" />
+              <input id="mask-seed-x" step="0.01" min="0" max="1" class="dimension-input" type="text" value="0.5" />
+              <input id="mask-seed-y" step="0.01" min="0" max="1" class="dimension-input" type="text" value="0.8" />
               <span class="field-label">@tr:video_extractor.masking_seed_frame</span>
-              <input id="mask-seed-frame" class="dimension-input" type="text" value="0" />
+              <input id="mask-seed-frame" step="1" min="0" class="dimension-input" type="text" value="0" />
             </div>
           </div>
         </div>
@@ -312,7 +312,7 @@
           </div>
           <div class="settings-row">
             <span class="field-label">@tr:video_extractor.first_source_frame_number</span>
-            <input id="first-source-frame-number-input" class="interval-input" type="text" value="1" />
+            <input id="first-source-frame-number-input" step="1" min="0" class="interval-input" type="text" value="1" />
             <span class="inline-note">@tr:video_extractor.first_source_frame_number_help</span>
           </div>
           <div id="naming-help" class="naming-note">@tr:video_extractor.naming_help</div>

@@ -169,6 +169,7 @@ class ScrubFieldController:
         field.set_class_names("scrub-field")
         field.set_id(f"scrub-{prop.replace('_', '-')}")
         field.set_attribute("data-prop", prop)
+        field.set_attribute("data-wheel-step", "true")
 
         fill = field.append_child("div")
         fill.set_class_names("scrub-field-fill")
@@ -198,6 +199,7 @@ class ScrubFieldController:
 
         field.add_event_listener("keydown", lambda ev, p=prop: self._on_field_keydown(p, ev))
         field.add_event_listener("mousedown", lambda ev, p=prop: self._on_field_mousedown(p, ev))
+        field.add_event_listener("numericstep", lambda ev, p=prop: self._on_field_wheel(p, ev))
         input_el.add_event_listener("change", lambda ev, p=prop: self._on_input_change(p, ev))
         input_el.add_event_listener("blur", lambda ev, p=prop: self._on_input_blur(p, ev))
         input_el.add_event_listener("escapecancel", lambda ev, p=prop: self._on_input_escape(p, ev))
@@ -216,6 +218,22 @@ class ScrubFieldController:
         self._finish_active_drag(False)
         self._enter_edit(state)
         event.stop_propagation()
+
+    def _on_field_wheel(self, prop: str, event) -> None:
+        state = self._fields.get(prop)
+        if state is None or state.editing or self._active_prop is not None:
+            return
+
+        direction = int(event.get_parameter("direction", "0"))
+        step = state.spec.step
+        if direction == 0 or step <= 0:
+            return
+
+        event.stop_propagation()
+        state.edit_value_before = self._safe_value(prop)
+        value = state.edit_value_before + step * direction
+        self._apply_value(state, value)
+        self._commit_if_changed(state)
 
     def _on_field_mousedown(self, prop: str, event) -> None:
         state = self._fields.get(prop)
@@ -536,7 +554,11 @@ class ScrubFieldController:
     def _format_value(spec: ScrubFieldSpec, value: float) -> str:
         if spec.data_type is int:
             return spec.fmt % int(round(value))
-        return spec.fmt % float(value)
+        text = spec.fmt % float(value)
+        # A step back to zero can leave a small negative floating-point residue.
+        if math.copysign(1.0, value) < 0 and text == spec.fmt % -0.0:
+            return spec.fmt % 0.0
+        return text
 
     @staticmethod
     def _snap_value(spec: ScrubFieldSpec, value: float) -> float:

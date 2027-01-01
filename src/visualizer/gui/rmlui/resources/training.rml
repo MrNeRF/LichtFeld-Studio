@@ -171,7 +171,7 @@
                data-event-focus="pv_focus(row.id)"
                data-event-change="pv_change(row.id, ev.value)"
                data-event-blur="pv_blur(row.id, row.text)"
-               data-event-escapecancel="pv_escape(row.id)" />
+               data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
         <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                data-event-click="pv_value_change(row.id, !row.checked)" />
         <select data-if="row.kind == 'select'" data-value="row.value"
@@ -234,7 +234,7 @@
                  data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                  data-event-change="pv_change(row.id, ev.value)"
                  data-event-blur="pv_blur(row.id, row.text)"
-                 data-event-escapecancel="pv_escape(row.id)" />
+                 data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
           <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
           <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
         </div>
@@ -253,7 +253,7 @@
                    data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -301,7 +301,7 @@
                data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                data-event-change="pv_change(row.id, ev.value)"
                data-event-blur="pv_blur(row.id, row.text)"
-               data-event-escapecancel="pv_escape(row.id)" />
+               data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
       </div>
@@ -324,7 +324,7 @@
                data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                data-event-change="pv_change(row.id, ev.value)"
                data-event-blur="pv_blur(row.id, row.text)"
-               data-event-escapecancel="pv_escape(row.id)" />
+               data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
       </div>
@@ -356,7 +356,7 @@
                  data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                  data-event-change="pv_change(row.id, ev.value)"
                  data-event-blur="pv_blur(row.id, row.text)"
-                 data-event-escapecancel="pv_escape(row.id)" />
+                 data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
           <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
           <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
         </div>
@@ -420,7 +420,7 @@
                data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                data-event-change="pv_change(row.id, ev.value)"
                data-event-blur="pv_blur(row.id, row.text)"
-               data-event-escapecancel="pv_escape(row.id)" />
+               data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
         <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
       </div>
@@ -462,13 +462,13 @@
           </div>
           <div class="setting-row" data-tooltip="training.tooltip.max_width" data-if="!pv_search_active">
             <span class="prop-label">{{label_max_width}}</span>
-            <input type="text" class="number-input" data-value="max_width_str" />
+            <input type="text" class="number-input" data-value="max_width_str" data-event-numericstep="num_wheel_step('max_width', ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', 1)">+</button>
           </div>
           <div class="setting-row" data-tooltip="training.tooltip.dataloader_seed" data-if="!pv_search_active">
             <span class="prop-label">{{label_dataloader_seed}}</span>
-            <input type="text" class="number-input" data-value="dataloader_seed_str" />
+            <input type="text" class="number-input" data-value="dataloader_seed_str" data-event-numericstep="num_wheel_step('dataloader_seed', ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', 1)">+</button>
           </div>
@@ -537,7 +537,7 @@
                      data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                      data-event-change="pv_change(row.id, ev.value)"
                      data-event-blur="pv_blur(row.id, row.text)"
-                     data-event-escapecancel="pv_escape(row.id)" />
+                     data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
             </div>
@@ -549,7 +549,7 @@
                      data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                      data-event-change="pv_change(row.id, ev.value)"
                      data-event-blur="pv_blur(row.id, row.text)"
-                     data-event-escapecancel="pv_escape(row.id)" />
+                     data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
             </div>
@@ -587,7 +587,7 @@
             <div data-if="dep_ppisp_controller">
               <div class="setting-row" data-tooltip="training.tooltip.ppisp_activation_step" data-if="!pv_search_active">
                 <span class="prop-label" data-reset-prop="ppisp_controller_activation_step">{{label_ppisp_activation_step}}</span>
-                <input type="text" class="number-input" data-value="ppisp_activation_step_str" />
+                <input type="text" class="number-input" data-value="ppisp_activation_step_str" data-event-numericstep="num_wheel_step('ppisp_activation_step', ev.direction)" />
                 <button class="num-step-btn" data-event-mousedown="num_step('ppisp_activation_step', -1)">-</button>
                 <button class="num-step-btn" data-event-mousedown="num_step('ppisp_activation_step', 1)">+</button>
               </div>
@@ -599,7 +599,7 @@
                        data-event-focus="pv_focus(row.id)"
                        data-event-change="pv_change(row.id, ev.value)"
                        data-event-blur="pv_blur(row.id, row.text)"
-                       data-event-escapecancel="pv_escape(row.id)" />
+                       data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
                 <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                        data-event-click="pv_value_change(row.id, !row.checked)" />
                 <button class="num-step-btn" data-if="row.kind == 'number'" data-event-mousedown="pv_step(row.id, -1)">-</button>
@@ -618,7 +618,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <select data-if="row.kind == 'select'" data-value="row.value"
@@ -666,7 +666,7 @@
                    data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -677,7 +677,7 @@
                    data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -688,7 +688,7 @@
                    data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -700,7 +700,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <button class="num-step-btn" data-if="row.kind == 'number'" data-event-mousedown="pv_step(row.id, -1)">-</button>
@@ -714,7 +714,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <select data-if="row.kind == 'select'" data-value="row.value"
@@ -745,7 +745,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -757,7 +757,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <select data-if="row.kind == 'select'" data-value="row.value"
@@ -792,7 +792,7 @@
                    data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
@@ -804,7 +804,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <select data-if="row.kind == 'select'" data-value="row.value"
@@ -840,7 +840,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <button class="num-step-btn" data-if="row.kind == 'number'" data-event-mousedown="pv_step(row.id, -1)">-</button>
@@ -854,7 +854,7 @@
                      data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                      data-event-change="pv_change(row.id, ev.value)"
                      data-event-blur="pv_blur(row.id, row.text)"
-                     data-event-escapecancel="pv_escape(row.id)" />
+                     data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
             </div>
@@ -867,7 +867,7 @@
                      data-attr-data-pv-id="row.id" data-event-focus="pv_focus(row.id)"
                      data-event-change="pv_change(row.id, ev.value)"
                      data-event-blur="pv_blur(row.id, row.text)"
-                     data-event-escapecancel="pv_escape(row.id)" />
+                     data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
               <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
             </div>
@@ -983,13 +983,13 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="pv_step(row.id, 1)">+</button>
           </div>
           <div class="setting-row" data-if="dep_eval_holdout &amp;&amp; !pv_search_active" data-tooltip="training.tooltip.test_every">
             <span class="prop-label">{{label_test_every}}</span>
-            <input type="text" class="number-input" data-value="test_every_str" />
+            <input type="text" class="number-input" data-value="test_every_str" data-event-numericstep="num_wheel_step('test_every', ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="num_step('test_every', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('test_every', 1)">+</button>
           </div>
@@ -1012,7 +1012,7 @@
         </div>
         <div data-if="save_edit_mode">
           <div class="setting-row">
-            <input data-tooltip="training.tooltip.save_step_input" type="text" id="num-new_step" class="number-input" data-value="new_step_str" />
+            <input data-tooltip="training.tooltip.save_step_input" type="text" id="num-new_step" class="number-input" data-value="new_step_str" data-event-numericstep="num_wheel_step('new_step', ev.direction)" />
             <button class="num-step-btn" data-event-mousedown="num_step('new_step', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('new_step', 1)">+</button>
             <button class="btn btn--secondary" data-tooltip="training.tooltip.save_step_add" data-event-click="action('add_step')">{{label_add}}</button>
@@ -1049,7 +1049,7 @@
                    data-event-focus="pv_focus(row.id)"
                    data-event-change="pv_change(row.id, ev.value)"
                    data-event-blur="pv_blur(row.id, row.text)"
-                   data-event-escapecancel="pv_escape(row.id)" />
+                   data-event-escapecancel="pv_escape(row.id)" data-event-numericstep="num_wheel_step(row.id, ev.direction)" />
             <input type="checkbox" data-if="row.kind == 'checkbox'" data-checked="row.checked"
                    data-event-click="pv_value_change(row.id, !row.checked)" />
             <select data-if="row.kind == 'select'" data-value="row.value"
@@ -1073,9 +1073,9 @@
       data-event-change="picker_change" />
     <div class="color-popup-fields">
       <div class="color-rgb-row">
-        <input type="text" class="color-channel" data-value="bg_color_r" />
-        <input type="text" class="color-channel" data-value="bg_color_g" />
-        <input type="text" class="color-channel" data-value="bg_color_b" />
+        <input type="text" class="color-channel" step="1" min="0" max="255" data-value="bg_color_r" />
+        <input type="text" class="color-channel" step="1" min="0" max="255" data-value="bg_color_g" />
+        <input type="text" class="color-channel" step="1" min="0" max="255" data-value="bg_color_b" />
       </div>
     </div>
   </div>

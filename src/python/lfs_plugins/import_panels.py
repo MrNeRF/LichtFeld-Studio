@@ -142,6 +142,8 @@ class _ImportDialogPanel(Panel):
         event.stop_propagation()
 
     def _on_form_change(self, event):
+        if event.get_bool_parameter("numeric_step", False):
+            return
         target = event.target()
         if target is None or not event.get_bool_parameter("linebreak", False):
             return
@@ -789,6 +791,8 @@ class NewProjectPanel(_ImportDialogPanel):
                 delta = int(args[0])
             except (TypeError, ValueError, IndexError):
                 delta = 0
+        if delta and _ev is not None and _ev.type() == "numericstep":
+            _ev.stop_propagation()
         self._set_min_track_length(self._min_track_length + delta)
 
     def _set_apply_auto_crop(self, value):

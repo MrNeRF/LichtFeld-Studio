@@ -653,15 +653,19 @@ namespace lfs::vis {
             }
         }
 
-        if (el_duration_field_)
+        if (el_duration_field_) {
             el_duration_field_->AddEventListener(Rml::EventId::Click, &duration_listener_);
+            el_duration_field_->AddEventListener("numericstep", &duration_listener_);
+        }
         if (el_duration_input_) {
             el_duration_input_->AddEventListener(Rml::EventId::Change, &duration_listener_);
             el_duration_input_->AddEventListener(Rml::EventId::Blur, &duration_listener_);
         }
 
-        if (el_sequence_fps_field_)
+        if (el_sequence_fps_field_) {
             el_sequence_fps_field_->AddEventListener(Rml::EventId::Click, &sequence_fps_listener_);
+            el_sequence_fps_field_->AddEventListener("numericstep", &sequence_fps_listener_);
+        }
         if (el_sequence_fps_input_) {
             el_sequence_fps_input_->AddEventListener(Rml::EventId::Change, &sequence_fps_listener_);
             el_sequence_fps_input_->AddEventListener(Rml::EventId::Blur, &sequence_fps_listener_);
@@ -1174,6 +1178,7 @@ namespace lfs::vis {
         updateTransportSettings();
         rml_context_->SetDimensions(Rml::Vector2i(w, h));
         rml_context_->Update();
+        wheel_consumed_by_control_ = false;
         forwardInput(input);
 
         const auto timeline_offset = el_timeline_->GetAbsoluteOffset(Rml::BoxArea::Border);
@@ -1323,7 +1328,16 @@ namespace lfs::vis {
         if (!el)
             return;
 
-        if (event_id == Rml::EventId::Click && el->GetId() == "duration-field") {
+        if (event.GetType() == "numericstep" && !panel->duration_editing_) {
+            const float current = panel->controller_.clipDuration();
+            const auto time = std::clamp(current + 0.1f * event.GetParameter("direction", 0),
+                                         0.0f, sequencer::MAX_SEQUENCER_TIME_SECONDS);
+            if (time != current) {
+                panel->controller_.editClipDuration(time);
+                panel->syncDurationDisplay();
+            }
+            event.StopPropagation();
+        } else if (event_id == Rml::EventId::Click && el->GetId() == "duration-field") {
             if (event.GetParameter<int>("button", 0) != 0)
                 return;
             panel->enterDurationEdit();
@@ -1380,7 +1394,11 @@ namespace lfs::vis {
         if (!el)
             return;
 
-        if (event_id == Rml::EventId::Click && el->GetId() == "sequence-fps-field") {
+        if (event.GetType() == "numericstep" && !panel->sequence_fps_editing_) {
+            panel->applySequenceFps(panel->ui_state_.sequence_fps + event.GetParameter("direction", 0));
+            panel->syncSequenceFpsDisplay();
+            event.StopPropagation();
+        } else if (event_id == Rml::EventId::Click && el->GetId() == "sequence-fps-field") {
             if (event.GetParameter<int>("button", 0) != 0)
                 return;
             panel->enterSequenceFpsEdit();
@@ -1409,16 +1427,19 @@ namespace lfs::vis {
         el_sequence_fps_input_->Focus();
     }
 
+    void RmlSequencerPanel::applySequenceFps(const float fps) {
+        ui_state_.sequence_fps = std::clamp(fps, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
+        controller_.setPlySequenceFps(ui_state_.sequence_fps);
+    }
+
     void RmlSequencerPanel::exitSequenceFpsEdit(const bool commit) {
         if (!sequence_fps_editing_)
             return;
 
         if (commit && el_sequence_fps_input_) {
             const auto text = el_sequence_fps_input_->GetAttribute<Rml::String>("value", "");
-            if (const auto parsed = parsePlySequenceFps(text)) {
-                ui_state_.sequence_fps = std::clamp(*parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
-                controller_.setPlySequenceFps(ui_state_.sequence_fps);
-            }
+            if (const auto parsed = parsePlySequenceFps(text))
+                applySequenceFps(*parsed);
         }
 
         sequence_fps_editing_ = false;

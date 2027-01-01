@@ -3195,3 +3195,29 @@ def test_gt_comparison_keeps_the_selection_bar(toolbar_module, monkeypatch, rend
     assert ("hidden" in doc.elements["selection-block"].classes) is render_selector_open
     # Hiding the bar in the middle of a drag ends the drag.
     assert (controller._selection_controls._slider_drag is None) is render_selector_open
+
+
+@pytest.mark.parametrize("layout", ["primary", "secondary"])
+def test_scale_distance_wheel_requires_explicit_apply(toolbar_module, monkeypatch, layout):
+    module, _, _ = toolbar_module
+    apply_calls = []
+    monkeypatch.setattr(
+        sys.modules["lichtfeld"].ui, "apply_scale_distance", apply_calls.append, raising=False
+    )
+    controller = module._ViewportToolbarController()
+    doc = _DocumentStub()
+    field_id = f"{layout}-scale-distance-target"
+    doc.elements[field_id] = field = _ElementStub(field_id)
+    controller._mount_scale_distance(doc)
+    (on_change,) = field.listeners["change"]
+
+    controller._set_scale_distance_target("2.51")
+    parameters = {"linebreak": True, "numeric_step": True}
+    event = SimpleNamespace(type=lambda: "change", get_bool_parameter=parameters.get,
+                            stop_propagation=lambda: None)
+    on_change(event)
+    assert apply_calls == []
+
+    parameters.pop("numeric_step")
+    on_change(event)
+    assert apply_calls == [2.51]

@@ -277,6 +277,11 @@ namespace lfs::vis {
             rml_context_->ProcessMouseButtonUp(0, 0);
 
         auto* hover = rml_context_->GetHoverElement();
+        if (!input.want_capture_mouse && rml_manager_ &&
+            rml_manager_->stepNumericControl(hover, -input.mouse_wheel, input.key_ctrl)) {
+            wheel_consumed_by_control_ = true;
+            hover = rml_context_->GetHoverElement();
+        }
         if (hover) {
             tooltip_.setHover(gui::resolveRmlTooltip(hover), hover);
 
@@ -380,7 +385,7 @@ namespace lfs::vis {
         }
         const bool mouse_in_wheel_zone = mouse_in_panel_y && mouse_in_x && my >= ruler_top && my <= wheel_y_bottom;
 
-        if (mouse_in_wheel_zone && !input.want_capture_mouse) {
+        if (mouse_in_wheel_zone && !input.want_capture_mouse && !wheel_consumed_by_control_) {
             const float wheel = input.mouse_wheel;
             if (std::abs(wheel) > 0.01f) {
                 if (input.key_ctrl || input.key_super) {

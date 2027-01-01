@@ -161,7 +161,7 @@
         <div class="section-content" data-if="gallery_expanded">
           <div class="preferences-row"><span class="preferences-label">@tr:preferences.gallery.format</span>
             <select class="preferences-select" data-value="gallery_uploadFormat"><option value="auto">@tr:projects.gallery.format.auto</option><option value="studio">@tr:projects.gallery.format.studio</option><option value="sog">@tr:projects.gallery.format.sog</option><option value="ssog">@tr:projects.gallery.format.ssog</option><option value="spz">@tr:projects.gallery.format.spz</option></select></div>
-          <div class="preferences-row"><span class="preferences-label">@tr:preferences.gallery.cache</span><input class="preferences-select" type="text" data-value="gallery_posterCacheMiB" /></div>
+          <div class="preferences-row"><span class="preferences-label">@tr:preferences.gallery.cache</span><input class="preferences-select" type="text" data-value="gallery_posterCacheMiB" step="16" /></div>
           <span class="preferences-description">{{gallery_preferences_error}}</span>
         </div>
         <div data-if="thumbnails_supported">
@@ -333,15 +333,15 @@
           </div>
           <div class="preferences-row" data-tooltip="tooltip.selection_outline_opacity">
             <span class="preferences-label">@tr:main_panel.selection_outline_opacity</span>
-            <input type="text" class="preferences-select" data-value="default_selection_outline_opacity" />
+            <input type="text" class="preferences-select" data-value="default_selection_outline_opacity" step="0.01" />
           </div>
           <div class="preferences-row" data-tooltip="tooltip.selection_outline_width">
             <span class="preferences-label">@tr:main_panel.selection_outline_width</span>
-            <input type="text" class="preferences-select" data-value="default_selection_outline_width" />
+            <input type="text" class="preferences-select" data-value="default_selection_outline_width" step="1" />
           </div>
           <div class="preferences-row" data-tooltip="tooltip.selection_outline_threshold">
             <span class="preferences-label">@tr:main_panel.selection_outline_threshold</span>
-            <input type="text" class="preferences-select" data-value="default_selection_outline_threshold" />
+            <input type="text" class="preferences-select" data-value="default_selection_outline_threshold" step="0.01" />
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.selection_outline_holes">
             <span class="preferences-label">@tr:main_panel.selection_outline_holes</span>
@@ -378,15 +378,15 @@
         </div>
         <div class="preferences-row" data-tooltip="tooltip.axes_size">
           <span class="preferences-label" data-reset-prop="axes_size">@tr:main_panel.axes_size</span>
-          <input type="text" class="preferences-select" data-value="default_axes_size" />
+          <input type="text" class="preferences-select" data-value="default_axes_size" step="0.1" />
         </div>
         <div class="preferences-row" data-tooltip="tooltip.grid_opacity">
           <span class="preferences-label" data-reset-prop="grid_opacity">@tr:main_panel.grid_opacity</span>
-          <input type="text" class="preferences-select" data-value="default_grid_opacity" />
+          <input type="text" class="preferences-select" data-value="default_grid_opacity" step="0.01" />
         </div>
         <div class="preferences-row" data-tooltip="tooltip.camera_frustum_scale">
           <span class="preferences-label" data-reset-prop="camera_frustum_scale">@tr:main_panel.camera_frustum_scale</span>
-          <input type="text" class="preferences-select" data-value="default_camera_frustum_scale" />
+          <input type="text" class="preferences-select" data-value="default_camera_frustum_scale" step="0.05" />
         </div>
         <div class="preferences-row" data-tooltip="tooltip.selection_color_preview">
           <span class="preferences-label" data-reset-prop="selection_color_preview">@tr:main_panel.preview</span>
@@ -411,11 +411,11 @@
         <div class="section-header text-accent">@tr:preferences.viewport_performance_defaults</div>
         <div class="preferences-row" data-tooltip="tooltip.lod_page_pool_splats">
           <span class="preferences-label" data-reset-prop="lod_page_pool_splats">@tr:rendering_panel.lod_page_pool_splats</span>
-          <input type="text" class="preferences-select" data-value="default_lod_page_pool_splats" />
+          <input type="text" class="preferences-select" data-value="default_lod_page_pool_splats" step="100000" />
         </div>
         <div class="preferences-row" data-tooltip="tooltip.lod_pool_vram_fraction">
           <span class="preferences-label" data-reset-prop="lod_pool_vram_fraction">@tr:rendering_panel.lod_pool_vram_fraction</span>
-          <input type="text" class="preferences-select" data-value="default_lod_pool_vram_fraction" />
+          <input type="text" class="preferences-select" data-value="default_lod_pool_vram_fraction" step="0.01" />
         </div>
       </div>
 
@@ -742,7 +742,7 @@
             <div class="setting-row__control-col preferences-repeat-rate">
               <input type="text" class="number-input" data-value="camera_browse_repeat_rate" maxlength="2"
                      data-event-change="camera_repeat_rate_change(ev.value)"
-                     data-event-blur="commit_camera_repeat_rate" data-event-escapecancel="cancel_camera_repeat_rate" />
+                     data-event-blur="commit_camera_repeat_rate" data-event-escapecancel="cancel_camera_repeat_rate" data-event-numericstep="step_camera_repeat_rate(ev.direction)" />
               <button class="num-step-btn" data-event-click="step_camera_repeat_rate(-1)">-</button>
               <button class="num-step-btn" data-event-click="step_camera_repeat_rate(1)">+</button>
             </div>

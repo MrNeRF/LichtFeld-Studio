@@ -2080,6 +2080,8 @@ class _ViewportToolbarController:
                 el.add_event_listener("submit", self._on_scale_distance_input_change)
 
     def _on_scale_distance_input_change(self, event):
+        if event.get_bool_parameter("numeric_step", False):
+            return
         if event.type() == "submit" or event.get_bool_parameter("linebreak", False):
             self._apply_scale_distance()
             event.stop_propagation()

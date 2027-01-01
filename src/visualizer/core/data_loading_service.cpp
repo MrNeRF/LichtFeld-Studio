@@ -188,7 +188,7 @@ namespace lfs::vis {
                                 gui::escapeRmlText(label));
         }
         body += std::format(
-            R"(</select></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="fps" value="{}" /></label></div>)",
+            R"(</select></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="fps" step="1" min="1" value="{}" /></label></div>)",
             gui::escapeRmlText(LOC("sequencer.ply_fps")), initial_fps);
 
         const auto generation = sequence_choice_generation_;
