@@ -20,6 +20,7 @@
 #include "tensor_sift.hpp"
 #include "video.hpp"
 
+#include <Eigen/Cholesky>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -139,6 +140,371 @@ namespace lfs::slam {
             std::vector<std::pair<uint32_t, uint32_t>> matched_obs; // (sub_obs_idx, target_obs_idx)
         };
 
+        struct SeamReprojObs {
+            Eigen::Vector3d p_sub;
+            Eigen::Vector3d p_target;
+            Eigen::Vector2d uv_sub;
+            Eigen::Vector2d uv_target;
+            const engine::SE3* pose_sub = nullptr;
+            const engine::SE3* pose_target = nullptr;
+            unsigned sensor_sub = 0;
+            unsigned sensor_target = 0;
+        };
+
+        struct SeamReprojScore {
+            size_t inliers = 0;
+            double err_sum = std::numeric_limits<double>::infinity();
+        };
+
+        SeamReprojScore evaluateSeamSim3Reproj(const engine::CameraModel& target_cam,
+                                               const engine::CameraModel& sub_cam,
+                                               const std::span<const SeamReprojObs> obs,
+                                               const engine::Sim3& S,
+                                               const double thresh_sq) {
+            SeamReprojScore score;
+            if (!S.finite())
+                return score;
+            const engine::Sim3 inv_S = S.inverse();
+            score.err_sum = 0.0;
+            for (const auto& o : obs) {
+                if (!o.pose_sub || !o.pose_target)
+                    continue;
+                Eigen::Vector2d uv_t, uv_s;
+                if (!target_cam.projectRig(o.sensor_target, (*o.pose_target) * (S * o.p_sub), uv_t, true) ||
+                    !sub_cam.projectRig(o.sensor_sub, (*o.pose_sub) * (inv_S * o.p_target), uv_s, true))
+                    continue;
+                const double e1 = (uv_t - o.uv_target).squaredNorm();
+                const double e2 = (uv_s - o.uv_sub).squaredNorm();
+                if (e1 <= thresh_sq && e2 <= thresh_sq) {
+                    ++score.inliers;
+                    score.err_sum += 0.5 * (e1 + e2);
+                }
+            }
+            return score;
+        }
+
+        // Refine a Sim(3)/SE(3) seam transform directly on Huber-weighted bidirectional 2D pixel
+        // reprojection error so noisy far-field 3D triangulation depth errors cannot hijack translation
+        // away from crisp foreground correspondences. Strictly non-regressing on strict inlier score.
+        engine::Sim3 refineSeamSim3Reprojection(const engine::CameraModel& target_cam,
+                                                const engine::CameraModel& sub_cam,
+                                                const std::span<const SeamReprojObs> obs,
+                                                const engine::Sim3& initial_S,
+                                                const bool fix_scale,
+                                                const double reproj_thresh_px,
+                                                const double max_scale_ratio = 20.0,
+                                                const int max_iters = 10) {
+            const auto valid_scale = [max_scale_ratio](const double s) {
+                return std::isfinite(s) && s >= 1.0 / max_scale_ratio && s <= max_scale_ratio;
+            };
+            if (obs.size() < 4 || !initial_S.finite() ||
+                !(reproj_thresh_px > 0.0) || !std::isfinite(reproj_thresh_px) ||
+                !(max_scale_ratio >= 1.0) || !std::isfinite(max_scale_ratio) ||
+                !valid_scale(initial_S.s))
+                return initial_S;
+
+            const double thresh_sq = reproj_thresh_px * reproj_thresh_px;
+            const double soft_thresh_sq = 4.0 * thresh_sq;
+            const double huber_delta = std::max(1.5, 0.5 * reproj_thresh_px);
+            const double huber_sq = huber_delta * huber_delta;
+            const auto huber_loss = [huber_delta, huber_sq](const double e2) {
+                return (e2 <= huber_sq) ? e2 : (2.0 * huber_delta * std::sqrt(e2) - huber_sq);
+            };
+            const double outlier_cap = huber_loss(soft_thresh_sq);
+            const int dim = fix_scale ? 6 : 7;
+
+            auto apply_delta = [dim](const engine::Sim3& base, const Eigen::Matrix<double, 7, 1>& step) -> engine::Sim3 {
+                Eigen::Matrix<double, 7, 1> xi = Eigen::Matrix<double, 7, 1>::Zero();
+                xi.head(dim) = step.head(dim);
+                engine::Sim3 out = (engine::expSim3(xi) * base).normalized();
+                if (dim == 6)
+                    out.s = base.s;
+                return out;
+            };
+
+            auto eval_robust_cost = [&](const engine::Sim3& S) -> double {
+                const engine::Sim3 inv_S = S.inverse();
+                double cost = 0.0;
+                for (const auto& o : obs) {
+                    if (!o.pose_sub || !o.pose_target)
+                        continue;
+                    Eigen::Vector2d uv_t, uv_s;
+                    const bool ok_t = target_cam.projectRig(o.sensor_target, (*o.pose_target) * (S * o.p_sub), uv_t, true);
+                    const bool ok_s = sub_cam.projectRig(o.sensor_sub, (*o.pose_sub) * (inv_S * o.p_target), uv_s, true);
+                    if (ok_t) {
+                        const double e1 = (uv_t - o.uv_target).squaredNorm();
+                        cost += (e1 <= soft_thresh_sq) ? huber_loss(e1) : outlier_cap;
+                    } else {
+                        cost += outlier_cap;
+                    }
+                    if (ok_s) {
+                        const double e2 = (uv_s - o.uv_sub).squaredNorm();
+                        cost += (e2 <= soft_thresh_sq) ? huber_loss(e2) : outlier_cap;
+                    } else {
+                        cost += outlier_cap;
+                    }
+                }
+                return cost;
+            };
+
+            const SeamReprojScore base_score = evaluateSeamSim3Reproj(target_cam, sub_cam, obs, initial_S, thresh_sq);
+            engine::Sim3 cur_S = initial_S;
+            double cur_cost = eval_robust_cost(cur_S);
+            double lambda = 1e-3;
+            constexpr double kEps = 1e-6;
+
+            std::array<engine::Sim3, 7> S_plus, S_minus, inv_plus, inv_minus;
+            for (int iter = 0; iter < max_iters; ++iter) {
+                const engine::Sim3 cur_inv = cur_S.inverse();
+                for (int d = 0; d < dim; ++d) {
+                    Eigen::Matrix<double, 7, 1> dp = Eigen::Matrix<double, 7, 1>::Zero();
+                    dp[d] = kEps;
+                    S_plus[size_t(d)] = apply_delta(cur_S, dp);
+                    inv_plus[size_t(d)] = S_plus[size_t(d)].inverse();
+                    dp[d] = -kEps;
+                    S_minus[size_t(d)] = apply_delta(cur_S, dp);
+                    inv_minus[size_t(d)] = S_minus[size_t(d)].inverse();
+                }
+
+                Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> H =
+                    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic>::Zero(dim, dim);
+                Eigen::Matrix<double, Eigen::Dynamic, 1> g =
+                    Eigen::Matrix<double, Eigen::Dynamic, 1>::Zero(dim);
+                size_t active_residuals = 0;
+
+                for (const auto& o : obs) {
+                    if (!o.pose_sub || !o.pose_target)
+                        continue;
+                    Eigen::Vector2d uv_t, uv_s;
+                    const bool ok_t = target_cam.projectRig(o.sensor_target, (*o.pose_target) * (cur_S * o.p_sub), uv_t, true);
+                    const bool ok_s = sub_cam.projectRig(o.sensor_sub, (*o.pose_sub) * (cur_inv * o.p_target), uv_s, true);
+                    if (ok_t) {
+                        const Eigen::Vector2d r = uv_t - o.uv_target;
+                        const double e2 = r.squaredNorm();
+                        if (e2 <= soft_thresh_sq) {
+                            const double w = (e2 <= huber_sq) ? 1.0 : (huber_delta / std::sqrt(e2));
+                            Eigen::Matrix<double, 2, Eigen::Dynamic> J(2, dim);
+                            bool j_ok = true;
+                            for (int d = 0; d < dim; ++d) {
+                                Eigen::Vector2d up, um;
+                                if (!target_cam.projectRig(o.sensor_target, (*o.pose_target) * (S_plus[size_t(d)] * o.p_sub), up, true) ||
+                                    !target_cam.projectRig(o.sensor_target, (*o.pose_target) * (S_minus[size_t(d)] * o.p_sub), um, true)) {
+                                    j_ok = false;
+                                    break;
+                                }
+                                J.col(d) = (up - um) * (0.5 / kEps);
+                            }
+                            if (j_ok && J.allFinite()) {
+                                H.noalias() += w * (J.transpose() * J);
+                                g.noalias() += w * (J.transpose() * r);
+                                ++active_residuals;
+                            }
+                        }
+                    }
+                    if (ok_s) {
+                        const Eigen::Vector2d r = uv_s - o.uv_sub;
+                        const double e2 = r.squaredNorm();
+                        if (e2 <= soft_thresh_sq) {
+                            const double w = (e2 <= huber_sq) ? 1.0 : (huber_delta / std::sqrt(e2));
+                            Eigen::Matrix<double, 2, Eigen::Dynamic> J(2, dim);
+                            bool j_ok = true;
+                            for (int d = 0; d < dim; ++d) {
+                                Eigen::Vector2d up, um;
+                                if (!sub_cam.projectRig(o.sensor_sub, (*o.pose_sub) * (inv_plus[size_t(d)] * o.p_target), up, true) ||
+                                    !sub_cam.projectRig(o.sensor_sub, (*o.pose_sub) * (inv_minus[size_t(d)] * o.p_target), um, true)) {
+                                    j_ok = false;
+                                    break;
+                                }
+                                J.col(d) = (up - um) * (0.5 / kEps);
+                            }
+                            if (j_ok && J.allFinite()) {
+                                H.noalias() += w * (J.transpose() * J);
+                                g.noalias() += w * (J.transpose() * r);
+                                ++active_residuals;
+                            }
+                        }
+                    }
+                }
+
+                if (active_residuals < 6 || g.squaredNorm() < 1e-18)
+                    break;
+
+                bool accepted = false;
+                for (int trial = 0; trial < 5; ++trial) {
+                    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> A = H;
+                    for (int d = 0; d < dim; ++d)
+                        A(d, d) += lambda * std::max(1.0, H(d, d)) + 1e-9;
+                    const Eigen::Matrix<double, Eigen::Dynamic, 1> dx = A.ldlt().solve(-g);
+                    if (!dx.allFinite()) {
+                        lambda = std::min(1e6, lambda * 10.0);
+                        continue;
+                    }
+                    Eigen::Matrix<double, 7, 1> step = Eigen::Matrix<double, 7, 1>::Zero();
+                    step.head(dim) = dx;
+                    const engine::Sim3 cand_S = apply_delta(cur_S, step);
+                    if (!cand_S.finite() || !valid_scale(cand_S.s)) {
+                        lambda = std::min(1e6, lambda * 10.0);
+                        continue;
+                    }
+                    const double cand_cost = eval_robust_cost(cand_S);
+                    if (cand_cost + 1e-9 < cur_cost) {
+                        cur_S = cand_S;
+                        cur_cost = cand_cost;
+                        lambda = std::max(1e-7, lambda * 0.35);
+                        accepted = true;
+                        if (dx.norm() < 1e-7)
+                            iter = max_iters; // Converged
+                        break;
+                    }
+                    lambda = std::min(1e6, lambda * 5.0);
+                }
+                if (!accepted)
+                    break;
+            }
+
+            const SeamReprojScore ref_score = evaluateSeamSim3Reproj(target_cam, sub_cam, obs, cur_S, thresh_sq);
+            if (ref_score.inliers > base_score.inliers ||
+                (ref_score.inliers == base_score.inliers && ref_score.err_sum < base_score.err_sum)) {
+                return cur_S;
+            }
+            return initial_S;
+        }
+
+        // 6-DoF Huber-LM polish for raw P3P RANSAC camera poses. Strictly non-regressing on inlier score.
+        engine::SE3 polishPnpPoseReprojection(const engine::CameraModel& camera,
+                                              const std::span<const engine::PnpObservation> observations,
+                                              const engine::SE3& initial_pose,
+                                              const double reproj_thresh_px,
+                                              const int max_iters = 8) {
+            if (observations.size() < 4 || !initial_pose.finite() ||
+                !(reproj_thresh_px > 0.0) || !std::isfinite(reproj_thresh_px))
+                return initial_pose;
+
+            const double thresh_sq = reproj_thresh_px * reproj_thresh_px;
+            const double soft_thresh_sq = 4.0 * thresh_sq;
+            const double huber_delta = std::max(1.5, 0.5 * reproj_thresh_px);
+            const double huber_sq = huber_delta * huber_delta;
+            const auto huber_loss = [huber_delta, huber_sq](const double e2) {
+                return (e2 <= huber_sq) ? e2 : (2.0 * huber_delta * std::sqrt(e2) - huber_sq);
+            };
+            const double outlier_cap = huber_loss(soft_thresh_sq);
+
+            auto eval_score = [&](const engine::SE3& pose) -> SeamReprojScore {
+                SeamReprojScore sc;
+                sc.err_sum = 0.0;
+                for (const auto& o : observations) {
+                    Eigen::Vector2d uv;
+                    if (!camera.projectRig(o.sensor, pose * o.world, uv, true))
+                        continue;
+                    const double e2 = (uv - o.pixel).squaredNorm();
+                    if (e2 <= thresh_sq) {
+                        ++sc.inliers;
+                        sc.err_sum += e2;
+                    }
+                }
+                return sc;
+            };
+            auto eval_cost = [&](const engine::SE3& pose) -> double {
+                double cost = 0.0;
+                for (const auto& o : observations) {
+                    Eigen::Vector2d uv;
+                    if (camera.projectRig(o.sensor, pose * o.world, uv, true)) {
+                        const double e2 = (uv - o.pixel).squaredNorm();
+                        cost += (e2 <= soft_thresh_sq) ? huber_loss(e2) : outlier_cap;
+                    } else {
+                        cost += outlier_cap;
+                    }
+                }
+                return cost;
+            };
+
+            const SeamReprojScore base_sc = eval_score(initial_pose);
+            engine::SE3 cur = initial_pose;
+            double cur_cost = eval_cost(cur);
+            double lambda = 1e-3;
+            constexpr double kEps = 1e-6;
+            std::array<engine::SE3, 6> p_plus, p_minus;
+
+            for (int iter = 0; iter < max_iters; ++iter) {
+                for (int d = 0; d < 6; ++d) {
+                    Eigen::Matrix<double, 6, 1> dp = Eigen::Matrix<double, 6, 1>::Zero();
+                    dp[d] = kEps;
+                    p_plus[size_t(d)] = (engine::expSE3(dp) * cur).normalized();
+                    dp[d] = -kEps;
+                    p_minus[size_t(d)] = (engine::expSE3(dp) * cur).normalized();
+                }
+
+                Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+                size_t active = 0;
+                for (const auto& o : observations) {
+                    Eigen::Vector2d uv;
+                    if (!camera.projectRig(o.sensor, cur * o.world, uv, true))
+                        continue;
+                    const Eigen::Vector2d r = uv - o.pixel;
+                    const double e2 = r.squaredNorm();
+                    if (e2 > soft_thresh_sq)
+                        continue;
+                    const double w = (e2 <= huber_sq) ? 1.0 : (huber_delta / std::sqrt(e2));
+                    Eigen::Matrix<double, 2, 6> J;
+                    bool j_ok = true;
+                    for (int d = 0; d < 6; ++d) {
+                        Eigen::Vector2d up, um;
+                        if (!camera.projectRig(o.sensor, p_plus[size_t(d)] * o.world, up, true) ||
+                            !camera.projectRig(o.sensor, p_minus[size_t(d)] * o.world, um, true)) {
+                            j_ok = false;
+                            break;
+                        }
+                        J.col(d) = (up - um) * (0.5 / kEps);
+                    }
+                    if (j_ok && J.allFinite()) {
+                        H.noalias() += w * (J.transpose() * J);
+                        g.noalias() += w * (J.transpose() * r);
+                        ++active;
+                    }
+                }
+                if (active < 4 || g.squaredNorm() < 1e-18)
+                    break;
+
+                bool accepted = false;
+                for (int trial = 0; trial < 5; ++trial) {
+                    Eigen::Matrix<double, 6, 6> A = H;
+                    for (int d = 0; d < 6; ++d)
+                        A(d, d) += lambda * std::max(1.0, H(d, d)) + 1e-9;
+                    const Eigen::Matrix<double, 6, 1> dx = A.ldlt().solve(-g);
+                    if (!dx.allFinite()) {
+                        lambda = std::min(1e6, lambda * 10.0);
+                        continue;
+                    }
+                    const engine::SE3 cand = (engine::expSE3(dx) * cur).normalized();
+                    if (!cand.finite()) {
+                        lambda = std::min(1e6, lambda * 10.0);
+                        continue;
+                    }
+                    const double cand_cost = eval_cost(cand);
+                    if (cand_cost + 1e-9 < cur_cost) {
+                        cur = cand;
+                        cur_cost = cand_cost;
+                        lambda = std::max(1e-7, lambda * 0.35);
+                        accepted = true;
+                        if (dx.norm() < 1e-7)
+                            iter = max_iters;
+                        break;
+                    }
+                    lambda = std::min(1e6, lambda * 5.0);
+                }
+                if (!accepted)
+                    break;
+            }
+
+            const SeamReprojScore ref_sc = eval_score(cur);
+            if (ref_sc.inliers > base_sc.inliers ||
+                (ref_sc.inliers == base_sc.inliers && ref_sc.err_sum < base_sc.err_sum)) {
+                return cur;
+            }
+            return initial_pose;
+        }
+
         SeamAlignment verifySeamPair(const engine::CameraModel& target_cam,
                                      const engine::CameraModel& sub_cam,
                                      const engine::Keyframe& target_kf,
@@ -242,12 +608,25 @@ namespace lfs::slam {
             if (best_inliers < opts.min_inliers)
                 return out;
 
-            // Refit Umeyama over all consensus inliers and re-score.
+            // Refit Umeyama over all consensus inliers (only accept if it does not degrade pixel score),
+            // then refine directly on Huber-weighted bidirectional 2D pixel reprojection error.
+            std::vector<SeamReprojObs> reproj_obs;
+            reproj_obs.reserve(corrs.size());
             std::vector<Eigen::Vector3d> inl_src;
             std::vector<Eigen::Vector3d> inl_dst;
             inl_src.reserve(best_inliers);
             inl_dst.reserve(best_inliers);
             for (size_t k = 0; k < corrs.size(); ++k) {
+                reproj_obs.push_back({
+                    corrs[k].p_sub,
+                    corrs[k].p_target,
+                    corrs[k].uv_sub,
+                    corrs[k].uv_target,
+                    &sub_kf.pose_cw,
+                    &target_kf.pose_cw,
+                    corrs[k].sensor_sub,
+                    corrs[k].sensor_target,
+                });
                 if (best_mask[k]) {
                     inl_src.push_back(corrs[k].p_sub);
                     inl_dst.push_back(corrs[k].p_target);
@@ -255,8 +634,15 @@ namespace lfs::slam {
             }
             if (const auto refined = engine::solveUmeyamaSim3(inl_src, inl_dst, opts.fix_scale);
                 refined && std::isfinite(refined->s) && refined->s >= 0.05 && refined->s <= 20.0) {
-                best_S = *refined;
+                const auto cur_sc = evaluateSeamSim3Reproj(target_cam, sub_cam, reproj_obs, best_S, thresh_sq);
+                const auto ref_sc = evaluateSeamSim3Reproj(target_cam, sub_cam, reproj_obs, *refined, thresh_sq);
+                if (ref_sc.inliers > cur_sc.inliers ||
+                    (ref_sc.inliers == cur_sc.inliers && ref_sc.err_sum < cur_sc.err_sum)) {
+                    best_S = *refined;
+                }
             }
+            best_S = refineSeamSim3Reprojection(
+                target_cam, sub_cam, reproj_obs, best_S, opts.fix_scale, opts.reprojection_threshold_px, 20.0);
             const engine::Sim3 inv_best = best_S.inverse();
             std::vector<double> final_errs;
             final_errs.reserve(corrs.size());
@@ -305,7 +691,8 @@ namespace lfs::slam {
                                                     const std::vector<PooledSeamPairInput>& pairs,
                                                     const SubmapMergeOptions& opts,
                                                     const double reproj_thresh_px,
-                                                    const double max_scale_ratio = 20.0) {
+                                                    const double max_scale_ratio = 20.0,
+                                                    const engine::Sim3* initial_hint = nullptr) {
             const auto valid_scale = [max_scale_ratio](const double scale) {
                 return scale >= 1.0 / max_scale_ratio && scale <= max_scale_ratio;
             };
@@ -391,15 +778,97 @@ namespace lfs::slam {
             std::uniform_int_distribution<size_t> pick_pair(
                 0, intra_pair_pool.empty() ? 0 : (intra_pair_pool.size() - 1));
 
-            engine::Sim3 best_S;
-            size_t best_inliers = 0;
-            double best_err_sum = std::numeric_limits<double>::infinity();
-            std::vector<uint8_t> best_mask(corrs.size(), 0);
-            std::vector<uint8_t> cur_mask(corrs.size(), 0);
+            struct PooledScore {
+                size_t unique_landmarks = 0;
+                size_t obs_inliers = 0;
+                size_t distinct_sub_kfs = 0;
+                size_t distinct_tgt_kfs = 0;
+                double robust_loss = std::numeric_limits<double>::infinity();
+            };
+
             std::unordered_set<uint32_t> distinct_sub;
             std::unordered_set<uint32_t> distinct_tgt;
+            std::unordered_set<uint64_t> unique_lms;
             distinct_sub.reserve(32);
             distinct_tgt.reserve(32);
+            unique_lms.reserve(corrs.size() * 2);
+
+            auto score_pooled_sim3 = [&](const engine::Sim3& cand,
+                                         std::vector<uint8_t>* out_mask) -> PooledScore {
+                PooledScore sc;
+                if (!cand.finite() || !valid_scale(cand.s))
+                    return sc;
+                const engine::Sim3 inv_cand = cand.inverse();
+                if (!inv_cand.finite())
+                    return sc;
+                if (out_mask)
+                    out_mask->assign(corrs.size(), uint8_t(0));
+                distinct_sub.clear();
+                distinct_tgt.clear();
+                unique_lms.clear();
+                double loss = 0.0;
+                for (size_t k = 0; k < corrs.size(); ++k) {
+                    const auto& c = corrs[k];
+                    const auto& p = pairs[c.pair_idx];
+                    const Eigen::Vector3d p_in_tgt = cand * c.p_sub;
+                    const Eigen::Vector3d p_in_sub = inv_cand * c.p_target;
+                    Eigen::Vector2d uv_t, uv_s;
+                    if (!target_cam.projectRig(c.sensor_target, p.target_kf->pose_cw * p_in_tgt, uv_t, true) ||
+                        !sub_cam.projectRig(c.sensor_sub, p.sub_kf->pose_cw * p_in_sub, uv_s, true)) {
+                        loss += thresh_sq;
+                        continue;
+                    }
+                    const double e1 = (uv_t - c.uv_target).squaredNorm();
+                    const double e2 = (uv_s - c.uv_sub).squaredNorm();
+                    if (e1 <= thresh_sq && e2 <= thresh_sq) {
+                        if (out_mask)
+                            (*out_mask)[k] = 1;
+                        ++sc.obs_inliers;
+                        loss += 0.5 * (e1 + e2);
+                        distinct_sub.insert(p.sub_kf->id);
+                        distinct_tgt.insert(p.target_kf->id);
+                        unique_lms.insert((uint64_t(c.sub_lm_id) << 32) | uint64_t(c.tgt_lm_id));
+                    } else {
+                        loss += thresh_sq;
+                    }
+                }
+                sc.unique_landmarks = unique_lms.size();
+                sc.distinct_sub_kfs = distinct_sub.size();
+                sc.distinct_tgt_kfs = distinct_tgt.size();
+                sc.robust_loss = loss;
+                return sc;
+            };
+
+            auto better_pooled_score = [](const PooledScore& a, const PooledScore& b) -> bool {
+                if (a.unique_landmarks != b.unique_landmarks)
+                    return a.unique_landmarks > b.unique_landmarks;
+                if (a.robust_loss != b.robust_loss)
+                    return a.robust_loss < b.robust_loss;
+                return a.obs_inliers > b.obs_inliers;
+            };
+
+            engine::Sim3 best_S;
+            PooledScore best_score;
+            std::vector<uint8_t> best_mask(corrs.size(), 0);
+            std::vector<uint8_t> cur_mask(corrs.size(), 0);
+
+            auto evaluate_pooled_candidate = [&](const engine::Sim3& cand) {
+                const PooledScore sc = score_pooled_sim3(cand, &cur_mask);
+                if (sc.distinct_sub_kfs >= 2 && sc.distinct_tgt_kfs >= 2 &&
+                    better_pooled_score(sc, best_score)) {
+                    best_score = sc;
+                    best_S = cand;
+                    best_mask = cur_mask;
+                }
+            };
+
+            PooledScore hint_score;
+            bool have_hint_score = false;
+            if (initial_hint && initial_hint->finite() && valid_scale(initial_hint->s)) {
+                hint_score = score_pooled_sim3(*initial_hint, nullptr);
+                have_hint_score = std::isfinite(hint_score.robust_loss);
+                evaluate_pooled_candidate(*initial_hint);
+            }
 
             constexpr int kMaxPooledIters = 800;
             for (int iter = 0; iter < kMaxPooledIters; ++iter) {
@@ -428,64 +897,126 @@ namespace lfs::slam {
                 const auto cand = engine::solveUmeyamaSim3(src, dst, opts.fix_scale);
                 if (!cand || !valid_scale(cand->s))
                     continue;
-                const engine::Sim3 inv_cand = cand->inverse();
-
-                size_t inlier_cnt = 0;
-                double err_sum = 0.0;
-                std::fill(cur_mask.begin(), cur_mask.end(), uint8_t(0));
-                distinct_sub.clear();
-                distinct_tgt.clear();
-                for (size_t k = 0; k < corrs.size(); ++k) {
-                    const auto& c = corrs[k];
-                    const auto& p = pairs[c.pair_idx];
-                    const Eigen::Vector3d p_in_tgt = (*cand) * c.p_sub;
-                    const Eigen::Vector3d p_in_sub = inv_cand * c.p_target;
-                    Eigen::Vector2d uv_t, uv_s;
-                    if (!target_cam.projectRig(c.sensor_target, p.target_kf->pose_cw * p_in_tgt, uv_t, true) ||
-                        !sub_cam.projectRig(c.sensor_sub, p.sub_kf->pose_cw * p_in_sub, uv_s, true))
-                        continue;
-                    const double e1 = (uv_t - c.uv_target).squaredNorm();
-                    const double e2 = (uv_s - c.uv_sub).squaredNorm();
-                    if (e1 <= thresh_sq && e2 <= thresh_sq) {
-                        cur_mask[k] = 1;
-                        ++inlier_cnt;
-                        err_sum += 0.5 * (e1 + e2);
-                        distinct_sub.insert(p.sub_kf->id);
-                        distinct_tgt.insert(p.target_kf->id);
-                    }
-                }
-                if (distinct_sub.size() >= 2 && distinct_tgt.size() >= 2 &&
-                    (inlier_cnt > best_inliers || (inlier_cnt == best_inliers && err_sum < best_err_sum))) {
-                    best_inliers = inlier_cnt;
-                    best_err_sum = err_sum;
-                    best_S = *cand;
-                    best_mask = cur_mask;
-                }
+                evaluate_pooled_candidate(*cand);
             }
 
-            if (best_inliers < min_total_inliers)
+            if (best_score.obs_inliers < min_total_inliers ||
+                best_score.unique_landmarks < std::max<size_t>(opts.min_inliers, 12)) {
                 return {};
+            }
 
-            // Refit Umeyama over deduplicated (sub_lm, tgt_lm) landmark pairs from the consensus set.
+            // Refit Umeyama over deduplicated (sub_lm, tgt_lm) landmark pairs (only accepting if
+            // deduplicated landmark support / robust pixel loss does not degrade), then refine
+            // directly in 2D pixel space.
+            std::vector<SeamReprojObs> reproj_obs;
+            reproj_obs.reserve(corrs.size());
             std::vector<Eigen::Vector3d> inl_src;
             std::vector<Eigen::Vector3d> inl_dst;
             std::unordered_set<uint64_t> seen_lm_pairs;
-            inl_src.reserve(best_inliers);
-            inl_dst.reserve(best_inliers);
-            seen_lm_pairs.reserve(best_inliers * 2);
+            inl_src.reserve(best_score.unique_landmarks);
+            inl_dst.reserve(best_score.unique_landmarks);
+            seen_lm_pairs.reserve(best_score.unique_landmarks * 2);
             for (size_t k = 0; k < corrs.size(); ++k) {
+                const auto& c = corrs[k];
+                const auto& p = pairs[c.pair_idx];
+                reproj_obs.push_back({
+                    c.p_sub,
+                    c.p_target,
+                    c.uv_sub,
+                    c.uv_target,
+                    &p.sub_kf->pose_cw,
+                    &p.target_kf->pose_cw,
+                    c.sensor_sub,
+                    c.sensor_target,
+                });
                 if (!best_mask[k])
                     continue;
-                const uint64_t lm_key = (uint64_t(corrs[k].sub_lm_id) << 32) | uint64_t(corrs[k].tgt_lm_id);
+                const uint64_t lm_key = (uint64_t(c.sub_lm_id) << 32) | uint64_t(c.tgt_lm_id);
                 if (!seen_lm_pairs.insert(lm_key).second)
                     continue;
-                inl_src.push_back(corrs[k].p_sub);
-                inl_dst.push_back(corrs[k].p_target);
+                inl_src.push_back(c.p_sub);
+                inl_dst.push_back(c.p_target);
             }
             if (inl_src.size() >= 3) {
                 if (const auto refined = engine::solveUmeyamaSim3(inl_src, inl_dst, opts.fix_scale);
                     refined && valid_scale(refined->s)) {
-                    best_S = *refined;
+                    const PooledScore ref_sc = score_pooled_sim3(*refined, nullptr);
+                    if (ref_sc.distinct_sub_kfs >= 2 && ref_sc.distinct_tgt_kfs >= 2 &&
+                        better_pooled_score(ref_sc, best_score)) {
+                        best_S = *refined;
+                        best_score = ref_sc;
+                    }
+                }
+            }
+            const engine::Sim3 lm_refined = refineSeamSim3Reprojection(
+                target_cam, sub_cam, reproj_obs, best_S, opts.fix_scale, reproj_thresh_px, max_scale_ratio, 8);
+            const PooledScore lm_score = score_pooled_sim3(lm_refined, nullptr);
+            if (lm_score.distinct_sub_kfs >= 2 && lm_score.distinct_tgt_kfs >= 2 &&
+                lm_score.unique_landmarks >= best_score.unique_landmarks &&
+                lm_score.robust_loss <= best_score.robust_loss + 1e-6) {
+                best_S = lm_refined;
+                best_score = lm_score;
+            }
+
+            // When refining a valid single seam, compare best_S and *initial_hint on the exact
+            // same pooled correspondence set using deduplicated landmark support and robust loss.
+            // Require strong independent support before replacing a valid single seam with a
+            // materially different transform so a repetitive subset cannot outvote a stronger seam.
+            if (have_hint_score) {
+                constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+                const double d_rot_deg =
+                    Eigen::AngleAxisd(best_S.R * initial_hint->R.transpose()).angle() * kRadToDeg;
+                const double s_ratio = best_S.s / std::max(1e-6, initial_hint->s);
+                std::vector<double> kf_disps;
+                std::unordered_set<uint32_t> seen_sub_kfs;
+                kf_disps.reserve(pairs.size());
+                for (const auto& p : pairs) {
+                    if (!p.sub_kf || !seen_sub_kfs.insert(p.sub_kf->id).second)
+                        continue;
+                    const Eigen::Vector3d c_sub = p.sub_kf->pose_cw.center();
+                    const double disp = (best_S * c_sub - (*initial_hint) * c_sub).norm();
+                    if (std::isfinite(disp))
+                        kf_disps.push_back(disp);
+                }
+                double med_kf_disp = 0.0;
+                if (!kf_disps.empty()) {
+                    const size_t mid = kf_disps.size() / 2;
+                    std::nth_element(kf_disps.begin(), kf_disps.begin() + mid, kf_disps.end());
+                    med_kf_disp = kf_disps[mid];
+                }
+                std::vector<double> tgt_depths;
+                tgt_depths.reserve(std::min<size_t>(corrs.size(), 512));
+                const size_t dstep = std::max<size_t>(1, corrs.size() / 512);
+                for (size_t k = 0; k < corrs.size(); k += dstep) {
+                    const auto& c = corrs[k];
+                    const double d = (pairs[c.pair_idx].target_kf->pose_cw * c.p_target).norm();
+                    if (std::isfinite(d) && d > 1e-3)
+                        tgt_depths.push_back(d);
+                }
+                double med_depth = 3.0;
+                if (!tgt_depths.empty()) {
+                    const size_t mid = tgt_depths.size() / 2;
+                    std::nth_element(tgt_depths.begin(), tgt_depths.begin() + mid, tgt_depths.end());
+                    med_depth = std::max(0.25, tgt_depths[mid]);
+                }
+                const bool materially_different =
+                    !(d_rot_deg <= 5.0) ||
+                    !(s_ratio >= 0.92 && s_ratio <= 1.08) ||
+                    !(med_kf_disp <= 0.15 * med_depth);
+                if (materially_different) {
+                    const size_t req_unique = std::max<size_t>(
+                        {std::max<size_t>(opts.min_inliers, 18),
+                         hint_score.unique_landmarks + 6,
+                         (hint_score.unique_landmarks * 5 + 3) / 4});
+                    if (best_score.unique_landmarks < req_unique ||
+                        !(best_score.robust_loss < hint_score.robust_loss)) {
+                        return {};
+                    }
+                } else {
+                    if (best_score.unique_landmarks < hint_score.unique_landmarks ||
+                        !(best_score.robust_loss <= hint_score.robust_loss + 1e-6)) {
+                        return {};
+                    }
                 }
             }
 
@@ -551,10 +1082,13 @@ namespace lfs::slam {
             std::sort(result.begin(), result.end(), [](const SeamAlignment& a, const SeamAlignment& b) {
                 if (a.inliers != b.inliers)
                     return a.inliers > b.inliers;
-                return a.median_err_px < b.median_err_px;
+                if (a.median_err_px != b.median_err_px)
+                    return a.median_err_px < b.median_err_px;
+                return std::tie(a.sub_kf_id, a.target_kf_id) < std::tie(b.sub_kf_id, b.target_kf_id);
             });
-            LOG_INFO("Merged multi-video pooled seam rescue: {} inliers ({} unique landmarks) across {} pairs "
+            LOG_INFO("Merged multi-video pooled seam {}: {} inliers ({} unique landmarks) across {} pairs "
                      "({} sub KFs, {} tgt KFs), med={:.2f}px, scale={:.3f}",
+                     initial_hint ? "refinement" : "rescue",
                      all_errs.size(), unique_landmarks.size(), result.size(),
                      final_sub_kfs.size(), final_tgt_kfs.size(), global_med_err, best_S.s);
             return result;
@@ -1281,10 +1815,12 @@ namespace lfs::slam {
                 size_t b = 0;
                 size_t cov = 0;
                 double dist = 0.0;
+                double view_cos = 1.0;
+                float place_score = 0.0f;
                 bool spatial_candidate = false;
             };
             std::vector<CandPair> raw_cands;
-            std::unordered_set<uint64_t> seen_pairs;
+            std::unordered_map<uint64_t, size_t> seen_pairs;
             const double max_dist =
                 (target_camera.isRig() ? kRigMaxDistFactor : kMonoMaxDistFactor) * median_depth;
             {
@@ -1298,7 +1834,9 @@ namespace lfs::slam {
                         const double d = (ka.center - kb.center).norm();
                         if (!(d <= max_dist))
                             continue;
-                        if (!target_camera.isRig() && ka.z_dir.dot(kb.z_dir) < kMonoMinViewCos)
+                        const double view_cos =
+                            target_camera.isRig() ? 1.0 : std::clamp(ka.z_dir.dot(kb.z_dir), -1.0, 1.0);
+                        if (!target_camera.isRig() && view_cos < kMonoMinViewCos)
                             continue;
                         size_t cov = 0;
                         if (const auto cit = ka.kf->covisibility.find(kb.id); cit != ka.kf->covisibility.end())
@@ -1306,8 +1844,8 @@ namespace lfs::slam {
                         if (cov >= kMaxSpatialCov)
                             continue;
                         const uint64_t key = (uint64_t(i) << 32) | uint64_t(j);
-                        if (seen_pairs.insert(key).second)
-                            raw_cands.push_back({i, j, cov, d, true});
+                        if (seen_pairs.emplace(key, raw_cands.size()).second)
+                            raw_cands.push_back({i, j, cov, d, view_cos, 0.0f, true});
                     }
                     // Pose-independent PlaceDB candidates catch drifted overlaps beyond max_dist
                     // and are verified under stricter inlier and reprojection thresholds below.
@@ -1327,23 +1865,52 @@ namespace lfs::slam {
                         if (cov >= kMaxPlaceCov)
                             continue;
                         const uint64_t key = (uint64_t(a) << 32) | uint64_t(b);
-                        if (seen_pairs.insert(key).second)
-                            raw_cands.push_back({a, b, cov, (kfs[a].center - kfs[b].center).norm(), false});
+                        const float safe_score = std::isfinite(h.score) ? std::max(0.0f, h.score) : 0.0f;
+                        if (const auto sit = seen_pairs.find(key); sit != seen_pairs.end()) {
+                            raw_cands[sit->second].place_score =
+                                std::max(raw_cands[sit->second].place_score, safe_score);
+                        } else {
+                            const double dist = (kfs[a].center - kfs[b].center).norm();
+                            if (!std::isfinite(dist))
+                                continue;
+                            const double raw_cos = kfs[a].z_dir.dot(kfs[b].z_dir);
+                            const double view_cos =
+                                target_camera.isRig() ? 1.0
+                                                      : (std::isfinite(raw_cos) ? std::clamp(raw_cos, -1.0, 1.0) : -1.0);
+                            seen_pairs.emplace(key, raw_cands.size());
+                            raw_cands.push_back({a, b, cov, dist, view_cos, safe_score, false});
+                        }
                     }
                 }
             }
             if (raw_cands.empty() || stop.stop_requested())
                 return stats;
 
-            std::sort(raw_cands.begin(), raw_cands.end(), [](const CandPair& x, const CandPair& y) {
+            // Prioritize visually confirmed PlaceDB pairs and tight same-heading overlaps (~<= 45 deg)
+            // ahead of wide-angle (45-72.5 deg) zero-covisibility spatial pairs so non-overlapping
+            // wide-angle pairs on 360-degree orbits cannot starve out real cross-clip overlaps.
+            constexpr double kHighOverlapMinCos = 0.70;
+            const bool is_rig = target_camera.isRig();
+            const double inv_depth = 1.0 / std::max(0.25, median_depth);
+            auto pair_priority_score = [is_rig, inv_depth](const CandPair& c) -> double {
+                return (c.dist * inv_depth) +
+                       (is_rig ? 0.0 : 2.5 * (1.0 - c.view_cos)) +
+                       0.02 * double(c.cov) -
+                       1.0 * double(c.place_score);
+            };
+            std::sort(raw_cands.begin(), raw_cands.end(), [&](const CandPair& x, const CandPair& y) {
+                const bool x_high = (x.place_score > 0.0f) || is_rig || (x.view_cos >= kHighOverlapMinCos);
+                const bool y_high = (y.place_score > 0.0f) || is_rig || (y.view_cos >= kHighOverlapMinCos);
+                if (x_high != y_high)
+                    return x_high > y_high;
                 const bool x_low = x.cov < 10;
                 const bool y_low = y.cov < 10;
                 if (x_low != y_low)
                     return x_low > y_low;
-                if (x.cov != y.cov)
-                    return x.cov < y.cov;
-                if (x.dist != y.dist)
-                    return x.dist < y.dist;
+                const double sx = pair_priority_score(x);
+                const double sy = pair_priority_score(y);
+                if (sx != sy)
+                    return sx < sy;
                 return std::tie(x.a, x.b) < std::tie(y.a, y.b);
             });
             std::vector<CandPair> chosen;
@@ -1391,6 +1958,12 @@ namespace lfs::slam {
                 return stats;
 
             std::lock_guard lock(target_map.mutex);
+            struct VerifiedCorr {
+                uint32_t obs_b = 0;
+                uint32_t obs_a = 0;
+                uint32_t lm_b = 0; // Landmark ID on kfb verified in Phase 1 (0 = unmapped)
+                uint32_t lm_a = 0; // Landmark ID on kfa verified in Phase 1 (0 = unmapped)
+            };
             struct VerifiedPair {
                 size_t ci = 0;
                 uint32_t submap_a = 0;
@@ -1400,13 +1973,58 @@ namespace lfs::slam {
                 engine::Sim3 S_ab;
                 bool poses_tight = false;
                 size_t inlier_count = 0;
-                std::vector<std::pair<uint32_t, uint32_t>> matched_obs; // (obs_b, obs_a)
+                std::vector<VerifiedCorr> matched_obs;
             };
             std::vector<VerifiedPair> verified_pairs;
             verified_pairs.reserve(chosen.size());
 
+            // Verify transformed 3D and relative-depth consistency for mapped-to-mapped landmark
+            // correspondences so near-pure-rotation / small-baseline pairs cannot fuse landmarks
+            // whose independent depths disagree (even when 2D reprojection error is near zero).
+            auto mapped_landmarks_depth_consistent =
+                [&](const Eigen::Vector3d& p_ref,
+                    const Eigen::Vector3d& p_other_in_ref,
+                    const Eigen::Vector3d& cam_ref_center,
+                    const Eigen::Vector3d& cam_est_center,
+                    const Eigen::Vector3d& p_est_ref,
+                    const Eigen::Vector3d& p_est_other) -> bool {
+                const Eigen::Vector3d v_ref = p_ref - cam_ref_center;
+                const Eigen::Vector3d v_other = p_other_in_ref - cam_ref_center;
+                const double d_ref_in_ref = v_ref.norm();
+                const double d_other_in_ref = v_other.norm();
+                const double d_ref_in_est = p_est_ref.norm();
+                const double d_other_in_est = p_est_other.norm();
+                if (!std::isfinite(d_ref_in_ref) || !std::isfinite(d_other_in_ref) ||
+                    !std::isfinite(d_ref_in_est) || !std::isfinite(d_other_in_est) ||
+                    d_ref_in_ref <= 1e-3 || d_other_in_ref <= 1e-3 ||
+                    d_ref_in_est <= 1e-3 || d_other_in_est <= 1e-3) {
+                    return false;
+                }
+                const Eigen::Vector3d v_est = p_ref - cam_est_center;
+                const double d_est_vec = v_est.norm();
+                if (!std::isfinite(d_est_vec) || d_est_vec <= 1e-3)
+                    return false;
+                const double cos_par = std::clamp((v_ref / d_ref_in_ref).dot(v_est / d_est_vec), -1.0, 1.0);
+                // < 3 deg parallax => near-pure-rotation / tiny baseline where 2D error is depth-blind.
+                const bool low_parallax = cos_par > 0.9986295;
+                const double min_ratio = low_parallax ? 0.87 : kMinSnapScale;
+                const double max_ratio = low_parallax ? 1.15 : kMaxSnapScale;
+                const double max_rel_3d = low_parallax ? 0.15 : 0.25;
+                const double ratio_ref = d_other_in_ref / d_ref_in_ref;
+                const double ratio_est = d_other_in_est / d_ref_in_est;
+                if (!(ratio_ref >= min_ratio && ratio_ref <= max_ratio) ||
+                    !(ratio_est >= min_ratio && ratio_est <= max_ratio)) {
+                    return false;
+                }
+                const double dist_3d = (p_ref - p_other_in_ref).norm();
+                const double mean_d = 0.5 * (d_ref_in_ref + d_other_in_ref);
+                return std::isfinite(dist_3d) && (dist_3d <= max_rel_3d * mean_d);
+            };
+
             // Phase 1: Geometrically verify every candidate before mutating any landmarks.
             for (size_t ci = 0; ci < chosen.size() && ci < matches.size(); ++ci) {
+                if (stop.stop_requested())
+                    return stats;
                 const auto& raw = matches[ci];
                 if (raw.size() < kMinDirectInliers)
                     continue;
@@ -1448,14 +2066,22 @@ namespace lfs::slam {
                                              std::abs(std::log(s_val)) <= std::log(kTightScaleRatio) &&
                                              disp <= kTightDispFactor * median_depth;
                             vp.inlier_count = seam.inliers;
-                            vp.matched_obs = std::move(seam.matched_obs);
+                            vp.matched_obs.reserve(seam.matched_obs.size());
+                            for (const auto& [obs_b, obs_a] : seam.matched_obs) {
+                                if (obs_a < kfa->landmark_ids.size() && obs_b < kfb->landmark_ids.size()) {
+                                    vp.matched_obs.push_back(
+                                        {obs_b, obs_a, kfb->landmark_ids[obs_b], kfa->landmark_ids[obs_a]});
+                                }
+                            }
                         }
                     }
                 }
 
                 if (!pair_verified) {
                     const size_t min_dir = cand.spatial_candidate ? kMinDirectInliers : kMinPlaceOnlyInliers;
-                    std::vector<std::pair<uint32_t, uint32_t>> direct_inliers;
+                    std::vector<VerifiedCorr> direct_inliers;
+                    const Eigen::Vector3d ca = kfa->pose_cw.center();
+                    const Eigen::Vector3d cb = kfb->pose_cw.center();
                     for (const auto& [ib, ia] : raw) {
                         if (ia < 0 || ib < 0 ||
                             size_t(ia) >= kfa->landmark_ids.size() ||
@@ -1472,22 +2098,28 @@ namespace lfs::slam {
                         const unsigned sa = target_camera.isRig() ? unsigned(oa.sensor) : unsigned(kfa->mono_camera_index);
                         const unsigned sb = target_camera.isRig() ? unsigned(ob.sensor) : unsigned(kfb->mono_camera_index);
                         bool ok = true;
+                        std::shared_ptr<engine::Landmark> ptr_a, ptr_b;
                         if (lm_a != 0) {
-                            const auto lm = target_map.getLandmark(lm_a);
+                            ptr_a = target_map.getLandmark(lm_a);
                             Eigen::Vector2d uv_b;
-                            ok = ok && lm && !lm->erased &&
-                                 target_camera.projectRig(sb, kfb->pose_cw * lm->position, uv_b, true) &&
+                            ok = ok && ptr_a && !ptr_a->erased && ptr_a->position.allFinite() &&
+                                 target_camera.projectRig(sb, kfb->pose_cw * ptr_a->position, uv_b, true) &&
                                  (uv_b - ob.pixel).squaredNorm() <= kMaxDirectReprojSq;
                         }
                         if (ok && lm_b != 0) {
-                            const auto lm = target_map.getLandmark(lm_b);
+                            ptr_b = target_map.getLandmark(lm_b);
                             Eigen::Vector2d uv_a;
-                            ok = ok && lm && !lm->erased &&
-                                 target_camera.projectRig(sa, kfa->pose_cw * lm->position, uv_a, true) &&
+                            ok = ok && ptr_b && !ptr_b->erased && ptr_b->position.allFinite() &&
+                                 target_camera.projectRig(sa, kfa->pose_cw * ptr_b->position, uv_a, true) &&
                                  (uv_a - oa.pixel).squaredNorm() <= kMaxDirectReprojSq;
                         }
+                        if (ok && ptr_a && ptr_b) {
+                            ok = mapped_landmarks_depth_consistent(
+                                ptr_a->position, ptr_b->position, ca, cb,
+                                kfb->pose_cw * ptr_a->position, kfb->pose_cw * ptr_b->position);
+                        }
                         if (ok)
-                            direct_inliers.emplace_back(uint32_t(ib), uint32_t(ia));
+                            direct_inliers.push_back({uint32_t(ib), uint32_t(ia), lm_b, lm_a});
                     }
                     if (direct_inliers.size() >= min_dir) {
                         pair_verified = true;
@@ -1495,6 +2127,201 @@ namespace lfs::slam {
                         vp.poses_tight = true;
                         vp.inlier_count = direct_inliers.size();
                         vp.matched_obs = std::move(direct_inliers);
+                    }
+                }
+
+                // 2D-3D PnP fallback: rescues wide-baseline or translated cross-clip pairs where
+                // one submap has 3D foreground landmarks that the other observes in 2D, even if
+                // fewer than min_inliers mutual 3D-3D matches exist or foreground error exceeds 4.5px.
+                if (!pair_verified) {
+                    const size_t min_pnp = cand.spatial_candidate
+                                               ? std::max<size_t>(14, options.min_inliers)
+                                               : std::max<size_t>(kMinPlaceOnlyInliers, options.min_inliers);
+                    if (raw.size() >= min_pnp) {
+                        struct PnpCand {
+                            engine::PnpObservation obs;
+                            uint32_t obs_b = 0;
+                            uint32_t obs_a = 0;
+                            uint32_t lm_b = 0;
+                            uint32_t lm_a = 0;
+                        };
+                        std::vector<PnpCand> a_to_b, b_to_a;
+                        std::unordered_set<uint32_t> seen_a, seen_b;
+                        a_to_b.reserve(raw.size());
+                        b_to_a.reserve(raw.size());
+                        for (const auto& [ib, ia] : raw) {
+                            if (ia < 0 || ib < 0 ||
+                                size_t(ia) >= kfa->landmark_ids.size() ||
+                                size_t(ib) >= kfb->landmark_ids.size() ||
+                                size_t(ia) >= kfa->observations.size() ||
+                                size_t(ib) >= kfb->observations.size())
+                                continue;
+                            const uint32_t lm_a = kfa->landmark_ids[size_t(ia)];
+                            const uint32_t lm_b = kfb->landmark_ids[size_t(ib)];
+                            if (lm_a == lm_b)
+                                continue;
+                            const auto& oa = kfa->observations[size_t(ia)];
+                            const auto& ob = kfb->observations[size_t(ib)];
+                            const unsigned sa = target_camera.isRig() ? unsigned(oa.sensor) : unsigned(kfa->mono_camera_index);
+                            const unsigned sb = target_camera.isRig() ? unsigned(ob.sensor) : unsigned(kfb->mono_camera_index);
+                            if (lm_a != 0 && ob.rig_dir.allFinite() && seen_a.insert(lm_a).second) {
+                                if (const auto lm = target_map.getLandmark(lm_a);
+                                    lm && !lm->erased && lm->position.allFinite()) {
+                                    a_to_b.push_back(
+                                        {{lm->position, ob.rig_dir, ob.pixel, sb, ib}, uint32_t(ib), uint32_t(ia), lm_b, lm_a});
+                                }
+                            }
+                            if (lm_b != 0 && oa.rig_dir.allFinite() && seen_b.insert(lm_b).second) {
+                                if (const auto lm = target_map.getLandmark(lm_b);
+                                    lm && !lm->erased && lm->position.allFinite()) {
+                                    b_to_a.push_back(
+                                        {{lm->position, oa.rig_dir, oa.pixel, sa, ia}, uint32_t(ib), uint32_t(ia), lm_b, lm_a});
+                                }
+                            }
+                        }
+
+                        struct PnpDirectionResult {
+                            bool valid = false;
+                            engine::Sim3 S_ab;
+                            bool poses_tight = false;
+                            double med_err = 1e9;
+                            std::vector<VerifiedCorr> inliers;
+                        };
+
+                        auto try_pnp_direction = [&](const std::vector<PnpCand>& chosen_pnp,
+                                                     const bool use_a_to_b) -> PnpDirectionResult {
+                            PnpDirectionResult res;
+                            if (chosen_pnp.size() < min_pnp)
+                                return res;
+                            std::vector<engine::PnpObservation> pnp_obs;
+                            pnp_obs.reserve(chosen_pnp.size());
+                            for (const auto& pc : chosen_pnp)
+                                pnp_obs.push_back(pc.obs);
+                            const uint64_t pnp_seed =
+                                (use_a_to_b ? 0x454E5249434850ULL : 0x524556504E5045ULL) ^
+                                (uint64_t(kfa->id) << 32) ^ uint64_t(kfb->id);
+                            const auto pnp = engine::solvePnpRansac(
+                                target_camera, pnp_obs, options.reprojection_threshold_px, 250, pnp_seed);
+                            if (!pnp.success || pnp.inlier_count < min_pnp || !pnp.pose_cw.finite())
+                                return res;
+                            const engine::SE3 polished = polishPnpPoseReprojection(
+                                target_camera, pnp_obs, pnp.pose_cw, options.reprojection_threshold_px);
+                            if (!polished.finite())
+                                return res;
+                            const engine::SE3 T_ab = use_a_to_b
+                                                         ? (polished.inverse() * kfb->pose_cw)
+                                                         : (kfa->pose_cw.inverse() * polished);
+                            engine::Sim3 S_ab;
+                            S_ab.s = 1.0;
+                            S_ab.R = T_ab.R;
+                            S_ab.t = T_ab.t;
+                            if (!S_ab.finite())
+                                return res;
+                            const double rot_deg = Eigen::AngleAxisd(S_ab.R).angle() * kRadToDeg;
+                            const auto& estimated_kf = use_a_to_b ? *kfb : *kfa;
+                            const double disp = (polished.center() - estimated_kf.pose_cw.center()).norm();
+                            if (!std::isfinite(rot_deg) || rot_deg > kMaxSnapRotDeg ||
+                                !std::isfinite(disp) || disp > kMaxSnapDispFactor * median_depth) {
+                                return res;
+                            }
+
+                            const engine::Sim3 S_ba = S_ab.inverse();
+                            if (!S_ba.finite())
+                                return res;
+                            const auto& other_kf = use_a_to_b ? *kfa : *kfb;
+                            const Eigen::Vector3d cam_ref_center = other_kf.pose_cw.center();
+                            const Eigen::Vector3d cam_est_center = polished.center();
+                            const double thresh_sq =
+                                options.reprojection_threshold_px * options.reprojection_threshold_px;
+                            std::vector<VerifiedCorr> pnp_inliers;
+                            std::vector<double> pnp_errs;
+                            pnp_inliers.reserve(chosen_pnp.size());
+                            pnp_errs.reserve(chosen_pnp.size());
+                            size_t mapped_depth_accepted = 0;
+                            size_t mapped_depth_rejected = 0;
+                            for (const auto& pc : chosen_pnp) {
+                                const Eigen::Vector3d p_est_ref = polished * pc.obs.world;
+                                Eigen::Vector2d uv_fwd;
+                                if (!target_camera.projectRig(pc.obs.sensor, p_est_ref, uv_fwd, true))
+                                    continue;
+                                const double e_fwd_sq = (uv_fwd - pc.obs.pixel).squaredNorm();
+                                if (!(e_fwd_sq <= thresh_sq))
+                                    continue;
+
+                                // If the matched counterpart is also mapped to a 3D landmark, verify
+                                // BOTH reverse reprojection AND transformed 3D / relative-depth
+                                // consistency under S_ab / S_ba so Phase 2 never fuses scale- or
+                                // depth-incompatible landmarks; keep one-sided rescue when unmapped.
+                                const uint32_t other_lm_id = use_a_to_b ? pc.lm_b : pc.lm_a;
+                                double pair_err = std::sqrt(e_fwd_sq);
+                                if (other_lm_id != 0) {
+                                    const auto other_lm = target_map.getLandmark(other_lm_id);
+                                    if (!other_lm || other_lm->erased || !other_lm->position.allFinite())
+                                        continue;
+                                    const uint32_t other_obs_idx = use_a_to_b ? pc.obs_a : pc.obs_b;
+                                    const auto& other_obs = other_kf.observations[other_obs_idx];
+                                    const unsigned other_sensor =
+                                        target_camera.isRig() ? unsigned(other_obs.sensor)
+                                                              : unsigned(other_kf.mono_camera_index);
+                                    const Eigen::Vector3d p_other_world =
+                                        use_a_to_b ? (S_ab * other_lm->position) : (S_ba * other_lm->position);
+                                    Eigen::Vector2d uv_rev;
+                                    if (!target_camera.projectRig(other_sensor, other_kf.pose_cw * p_other_world, uv_rev, true))
+                                        continue;
+                                    const double e_rev_sq = (uv_rev - other_obs.pixel).squaredNorm();
+                                    if (!(e_rev_sq <= thresh_sq))
+                                        continue;
+                                    if (!mapped_landmarks_depth_consistent(
+                                            pc.obs.world, p_other_world, cam_ref_center, cam_est_center,
+                                            p_est_ref, estimated_kf.pose_cw * other_lm->position)) {
+                                        ++mapped_depth_rejected;
+                                        continue;
+                                    }
+                                    ++mapped_depth_accepted;
+                                    pair_err = 0.5 * (pair_err + std::sqrt(e_rev_sq));
+                                }
+
+                                pnp_inliers.push_back({pc.obs_b, pc.obs_a, pc.lm_b, pc.lm_a});
+                                pnp_errs.push_back(pair_err);
+                            }
+                            if (mapped_depth_rejected >= 6 && mapped_depth_rejected > mapped_depth_accepted)
+                                return res;
+                            if (pnp_inliers.size() < min_pnp)
+                                return res;
+                            std::sort(pnp_errs.begin(), pnp_errs.end());
+                            const double med_err = pnp_errs[pnp_errs.size() / 2];
+                            if (!cand.spatial_candidate && !(med_err <= kMaxPlaceOnlyMedianErrPx))
+                                return res;
+
+                            res.valid = true;
+                            res.S_ab = S_ab;
+                            res.poses_tight = rot_deg <= kTightRotDeg &&
+                                              disp <= kTightDispFactor * median_depth;
+                            res.med_err = med_err;
+                            res.inliers = std::move(pnp_inliers);
+                            return res;
+                        };
+
+                        if (kfa->pose_cw.finite() && kfb->pose_cw.finite()) {
+                            PnpDirectionResult best_pnp;
+                            for (const bool dir_a_to_b : {a_to_b.size() >= b_to_a.size(), !(a_to_b.size() >= b_to_a.size())}) {
+                                const auto& cand_vec = dir_a_to_b ? a_to_b : b_to_a;
+                                auto cur = try_pnp_direction(cand_vec, dir_a_to_b);
+                                if (cur.valid &&
+                                    (!best_pnp.valid ||
+                                     cur.inliers.size() > best_pnp.inliers.size() ||
+                                     (cur.inliers.size() == best_pnp.inliers.size() && cur.med_err < best_pnp.med_err))) {
+                                    best_pnp = std::move(cur);
+                                }
+                            }
+                            if (best_pnp.valid) {
+                                pair_verified = true;
+                                vp.S_ab = best_pnp.S_ab;
+                                vp.poses_tight = best_pnp.poses_tight;
+                                vp.inlier_count = best_pnp.inliers.size();
+                                vp.matched_obs = std::move(best_pnp.inliers);
+                            }
+                        }
                     }
                 }
 
@@ -1509,23 +2336,30 @@ namespace lfs::slam {
 
             auto fuse_pair_obs = [&](const std::shared_ptr<engine::Keyframe>& kfa,
                                      const std::shared_ptr<engine::Keyframe>& kfb,
-                                     const uint32_t obs_a, const uint32_t obs_b) {
-                if (obs_a >= kfa->landmark_ids.size() || obs_b >= kfb->landmark_ids.size())
+                                     const VerifiedCorr& corr) {
+                if (corr.obs_a >= kfa->landmark_ids.size() || corr.obs_b >= kfb->landmark_ids.size())
                     return;
-                const uint32_t lm_a = kfa->landmark_ids[obs_a];
-                const uint32_t lm_b = kfb->landmark_ids[obs_b];
-                if (lm_a != 0 && lm_b != 0 && lm_a != lm_b) {
+                const uint32_t lm_a = kfa->landmark_ids[corr.obs_a];
+                const uint32_t lm_b = kfb->landmark_ids[corr.obs_b];
+                if (lm_a == lm_b)
+                    return;
+                // Skip if landmark ownership changed since Phase 1 verification so an earlier
+                // Phase 2 attachment cannot silently upgrade a one-sided unmapped observation
+                // into an unverified replaceLandmark() merge.
+                if (lm_a != corr.lm_a || lm_b != corr.lm_b)
+                    return;
+                if (lm_a != 0 && lm_b != 0) {
                     if (target_map.getLandmark(lm_a) && target_map.getLandmark(lm_b)) {
                         target_map.replaceLandmark(lm_b, lm_a);
                         ++stats.landmarks_fused;
                     }
                 } else if (lm_a != 0 && lm_b == 0) {
-                    if (addObservationIfNotDuplicate(target_map, target_camera, *kfb, obs_b, lm_a)) {
+                    if (addObservationIfNotDuplicate(target_map, target_camera, *kfb, corr.obs_b, lm_a)) {
                         modified_lms.insert(lm_a);
                         ++stats.landmarks_fused;
                     }
                 } else if (lm_b != 0 && lm_a == 0) {
-                    if (addObservationIfNotDuplicate(target_map, target_camera, *kfa, obs_a, lm_b)) {
+                    if (addObservationIfNotDuplicate(target_map, target_camera, *kfa, corr.obs_a, lm_b)) {
                         modified_lms.insert(lm_b);
                         ++stats.landmarks_fused;
                     }
@@ -1557,8 +2391,13 @@ namespace lfs::slam {
                             Eigen::AngleAxisd(vp.S_ab.R * S_other_ab.R.transpose()).angle() * kRadToDeg;
                         const double s_ratio =
                             vp.S_ab.s / std::max(1e-6, S_other_ab.s);
-                        const double d_center =
+                        const double d_center_b =
                             (vp.S_ab * vp.kfb->pose_cw.center() - S_other_ab * vp.kfb->pose_cw.center()).norm();
+                        const double d_center_a =
+                            (vp.S_ab.inverse() * vp.kfa->pose_cw.center() -
+                             S_other_ab.inverse() * vp.kfa->pose_cw.center())
+                                .norm();
+                        const double d_center = std::max(d_center_a, d_center_b);
                         if (std::isfinite(d_rot) && d_rot <= kConsistencyRotDeg &&
                             std::isfinite(s_ratio) &&
                             std::abs(std::log(s_ratio)) <= std::log(kConsistencyScaleRatio) &&
@@ -1573,8 +2412,8 @@ namespace lfs::slam {
 
                 const auto& kfa = vp.kfa;
                 const auto& kfb = vp.kfb;
-                for (const auto& [obs_b, obs_a] : vp.matched_obs)
-                    fuse_pair_obs(kfa, kfb, obs_a, obs_b);
+                for (const auto& corr : vp.matched_obs)
+                    fuse_pair_obs(kfa, kfb, corr);
 
                 ++stats.pairs_verified;
                 kfa->loop_edges.insert(kfb->id);
@@ -2922,8 +3761,7 @@ namespace lfs::slam {
                             // 3. Geometric Sim(3)/SE(3) verification over candidate pairs.
                             std::scoped_lock lock(target_map.mutex, sub_map.mutex);
                             std::vector<PooledSeamPairInput> pooled_inputs;
-                            if (relaxed_retrieval)
-                                pooled_inputs.reserve(candidates.size());
+                            pooled_inputs.reserve(candidates.size());
                             size_t pair_cursor = 0;
                             for (const auto& c : candidates) {
                                 const auto skf = sub_map.getKeyframe(c.sub_kf);
@@ -2935,7 +3773,7 @@ namespace lfs::slam {
                                 if (pair_cursor >= matches.size())
                                     break;
                                 const auto& raw = matches[pair_cursor++];
-                                if (relaxed_retrieval && raw.size() >= 3)
+                                if (raw.size() >= 3)
                                     pooled_inputs.push_back({tkf.get(), skf.get(), &raw});
                                 if (raw.size() < options.min_inliers)
                                     continue;
@@ -2966,6 +3804,20 @@ namespace lfs::slam {
                                         target_camera, sub.camera, target_map, sub_map,
                                         pooled_inputs, options, options.reprojection_threshold_px, 50.0);
                                 }
+                                if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
+                                    best_seam = pooled_seams.front();
+                                    all_seams = std::move(pooled_seams);
+                                }
+                            } else if (best_seam.valid && pooled_inputs.size() >= 2) {
+                                // Pool correspondences across all candidate pairs around the orbit and refine
+                                // S_ts in bidirectional 2D pixel space so a single background-dominated seam
+                                // cannot lock in a rigid foreground translation bias. verifyPooledSeam compares
+                                // the pooled candidate against best_seam.S_target_from_sub on the same pooled
+                                // correspondence set using deduplicated landmark support + robust pixel loss.
+                                auto pooled_seams = verifyPooledSeam(
+                                    target_camera, sub.camera, target_map, sub_map,
+                                    pooled_inputs, options, options.reprojection_threshold_px,
+                                    20.0, &best_seam.S_target_from_sub);
                                 if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
                                     best_seam = pooled_seams.front();
                                     all_seams = std::move(pooled_seams);
@@ -3602,7 +4454,10 @@ namespace lfs::slam {
                             target_map, target_camera, options, kf_to_submap,
                             /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
                         report.landmarks_fused += enr1.landmarks_fused;
-                        if (enr1.pairs_verified > 0) {
+                        if (enr1.pairs_matched >= 32 && enr1.pairs_verified * 20 < enr1.pairs_matched) {
+                            LOG_WARN("Merged multi-video cross-clip enrichment pass 1 had low verification: {}/{} verified pairs, +{} fused landmarks",
+                                     enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
+                        } else if (enr1.pairs_verified > 0) {
                             LOG_INFO("Merged multi-video cross-clip enrichment pass 1: {}/{} verified pairs, +{} fused landmarks",
                                      enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
                         }
