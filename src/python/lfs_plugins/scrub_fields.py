@@ -226,7 +226,7 @@ class ScrubFieldController:
 
         direction = int(event.get_parameter("direction", "0"))
         step = state.spec.step
-        if direction not in (-1, 1) or step <= 0:
+        if direction == 0 or step <= 0:
             return
 
         event.stop_propagation()

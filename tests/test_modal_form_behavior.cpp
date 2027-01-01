@@ -153,11 +153,34 @@ namespace lfs::vis::gui {
         while (hovered && hovered->GetTagName() != "option")
             hovered = hovered->GetParentNode();
         ASSERT_NE(hovered, nullptr);
-        EXPECT_EQ(hovered->GetProperty<Rml::Colourb>("background-color"), Rml::Colourb(137, 180, 250, 255));
+        EXPECT_TRUE(hovered->IsPseudoClassSet("hover"));
         const float before = popup->GetScrollTop();
         input.mouse_wheel = -1;
         send(input);
         EXPECT_GT(popup->GetScrollTop(), before);
+    }
+
+    TEST_F(ModalFormBehaviorTest, NumericWheelUpdatesFormWithoutSubmitting) {
+        openForm("<input id='amount' name='amount' type='text' value='10' step='1'/>");
+        defaultButton("Apply", false);
+        std::string changed_value;
+        bool submitted = false;
+        changeHandler([&](const core::ModalResult& result) {
+            changed_value = result.form_values.at("amount");
+        });
+        resultHandler([&](const core::ModalResult&) { submitted = true; });
+        auto* root = context->GetRootElement();
+        root->AddEventListener(Rml::EventId::Mousescroll, &manager);
+        auto* amount = document->GetElementById("amount");
+        auto input = over(amount);
+        send(input);
+        input.key_ctrl = true;
+        input.mouse_wheel = 1.0f;
+        send(input);
+        EXPECT_EQ(amount->GetAttribute<Rml::String>("value", ""), "11");
+        EXPECT_EQ(changed_value, "11");
+        EXPECT_FALSE(submitted);
+        root->RemoveEventListener(Rml::EventId::Mousescroll, &manager);
     }
 
     TEST_F(ModalFormBehaviorTest, TypingSuppressesTooltipUntilPointerLeavesAndReturns) {

@@ -853,10 +853,12 @@ class TransformControlsController:
         )
 
     def _on_wheel_step(self, _handle, event, args):
+        if len(args) < 2:
+            return
         if self._state.editing_active or self._state.multi_editing_active or not self._can_edit_selection():
             return
         event.stop_propagation()
-        self._apply_step(str(args[0]), int(args[1]))
+        self._apply_step(str(args[0]), int(args[1]), allow_acceleration=False)
         self._commit_active_edit()
 
     def _on_num_step(self, handle, event, args):
@@ -900,7 +902,7 @@ class TransformControlsController:
             return True
         return False
 
-    def _apply_step(self, prop, direction):
+    def _apply_step(self, prop, direction, *, allow_acceleration=True):
         if not self._can_edit_selection():
             return
         cfg = _STEP_CONFIG.get(prop)
@@ -908,7 +910,7 @@ class TransformControlsController:
             return
 
         step, step_fast = cfg
-        step_val = step_fast if _accelerated() else step
+        step_val = step_fast if allow_acceleration and _accelerated() else step
 
         if not self._state.editing_active and not self._state.multi_editing_active:
             self._begin_edit()

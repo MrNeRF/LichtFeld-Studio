@@ -13,6 +13,8 @@ LichtFeld Studio's Vulkan viewport pairs interactive editing and inspection tool
 
 ## Editing & Inspection Tools
 
+Hold **Ctrl** and move the wheel over a numeric control to adjust it in steps. Use the wheel on its own to scroll the panel. Finish any active text edit before stepping the field. In keyframe dialogs, you can step the draft while editing and use **OK** to apply it.
+
 ### Precision Selection & Symlog Depth Box
 
 Activate **Select** (`1`) to isolate Gaussians with eight selection modes:

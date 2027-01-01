@@ -386,6 +386,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_rml_drag_payload.cpp
         test_sdl_rml_key_mapping.cpp
         test_rml_form_control_layout.cpp
+        test_modal_form_behavior.cpp
         test_histogram_layout.cpp
         test_python_console_toolbar_layout.cpp
         test_image_preview_layout.cpp

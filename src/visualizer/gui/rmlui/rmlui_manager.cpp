@@ -109,6 +109,7 @@ namespace lfs::vis::gui {
                     Rml::Dictionary parameters;
                     parameters["value"] = text;
                     parameters["linebreak"] = true;
+                    parameters["numeric_step"] = true;
                     input.DispatchEvent(Rml::EventId::Change, parameters);
                 }
             }
@@ -1533,7 +1534,14 @@ namespace lfs::vis::gui {
         flushing_input_lifecycle_ = false;
     }
 
-    bool RmlUIManager::stepNumericControl(Rml::Element* element, const float delta) {
+    bool RmlUIManager::stepNumericControl(Rml::Element* element, const float delta, const bool control_modifier) {
+        const auto reset = [this] {
+            wheel_step_target_ = {};
+            wheel_step_remainder_ = 0.0;
+            return false;
+        };
+        if (!control_modifier)
+            return reset();
         if (!std::isfinite(delta) || delta == 0.0f)
             return false;
 
@@ -1542,7 +1550,7 @@ namespace lfs::vis::gui {
             if (current->HasAttribute("disabled") || current->HasAttribute("readonly") ||
                 current->GetAttribute<Rml::String>("aria-disabled", "") == "true" ||
                 current->IsClassSet("disabled") || current->IsClassSet("disabled-overlay"))
-                return false;
+                return reset();
             if (!control) {
                 const auto type = current->GetTagName() == "input"
                                       ? current->GetAttribute<Rml::String>("type", "")
@@ -1554,18 +1562,38 @@ namespace lfs::vis::gui {
             }
         }
         if (!control)
-            return false;
+            return reset();
 
-        const int direction = delta < 0.0f ? 1 : -1;
-        if (control->HasAttribute("data-event-numericstep") || control->HasAttribute("data-wheel-step")) {
-            if (control->GetTagName() == "input" && control->IsPseudoClassSet("focus"))
-                return false;
+        const bool custom = control->HasAttribute("data-event-numericstep") || control->HasAttribute("data-wheel-step");
+        const bool range = control->GetAttribute<Rml::String>("type", "") == "range";
+        const bool draft = control->HasAttribute("data-wheel-draft");
+        if (!range && !draft && control->GetTagName() == "input" && control->IsPseudoClassSet("focus"))
+            return reset();
+
+        // SDL wheel deltas are in notches, including fractions from touchpads.
+        const auto now = std::chrono::steady_clock::now();
+        if (wheel_step_target_.get() != control || now - last_wheel_step_input_ > std::chrono::milliseconds(400)) {
+            wheel_step_remainder_ = 0.0;
+            wheel_step_target_ = control->GetObserverPtr();
+        }
+        last_wheel_step_input_ = now;
+        auto total = wheel_step_remainder_ - delta;
+        const auto rounded = std::round(total);
+        if (std::abs(total - rounded) < 1e-6)
+            total = rounded;
+        const auto whole = std::trunc(total);
+        wheel_step_remainder_ = total - whole;
+        // Bound synchronous callbacks if a synthetic event has an enormous delta.
+        const int direction = static_cast<int>(std::clamp(whole, -32.0, 32.0));
+        if (direction == 0)
+            return true;
+
+        if (custom) {
             Rml::Dictionary parameters;
             parameters["direction"] = direction;
             return !control->DispatchEvent("numericstep", parameters);
-        } else if (control->GetAttribute<Rml::String>("type", "") != "range") {
-            const bool draft = control->HasAttribute("data-wheel-draft");
-            return (draft || !control->IsPseudoClassSet("focus")) && stepNumberInput(*control, direction, draft);
+        } else if (!range) {
+            return stepNumberInput(*control, direction, draft);
         } else {
             const bool vertical = control->GetAttribute<Rml::String>("orientation", "") == "vertical";
             const auto key = vertical ? (direction > 0 ? Rml::Input::KI_DOWN : Rml::Input::KI_UP)
@@ -1573,14 +1601,19 @@ namespace lfs::vis::gui {
             // The range widget already applies its configured step and publishes change.
             Rml::Dictionary parameters;
             parameters["key_identifier"] = static_cast<int>(key);
-            return !control->DispatchEvent(Rml::EventId::Keydown, parameters);
+            const auto target = control->GetObserverPtr();
+            for (int step = 0; step < std::abs(direction) && target; ++step) {
+                if (control->DispatchEvent(Rml::EventId::Keydown, parameters))
+                    return false;
+            }
+            return true;
         }
     }
 
     void RmlUIManager::ProcessEvent(Rml::Event& event) {
         auto* element = event.GetTargetElement();
         if (event.GetId() == Rml::EventId::Mousescroll) {
-            if (stepNumericControl(element, event.GetParameter("wheel_delta_y", 0.0f)))
+            if (stepNumericControl(element, event.GetParameter("wheel_delta_y", 0.0f), event.GetParameter("ctrl_key", false)))
                 event.StopPropagation();
             return;
         }

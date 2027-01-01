@@ -144,7 +144,7 @@ namespace {
 
     TEST_F(RmlTextInputNativeKeysTest, WheelStepsNumericControlsAndPreservesFocusedText) {
         lfs::vis::gui::RmlUIManager manager;
-        context_->SetDimensions({480, 80});
+        context_->SetDimensions({480, 200});
         int bound_steps = 0;
         auto model = context_->CreateDataModel("wheel_test");
         model.BindEventCallback("step", [&bound_steps](Rml::DataModelHandle, Rml::Event& event,
@@ -155,16 +155,21 @@ namespace {
         });
         document_->Close();
         document_ = context_->LoadDocumentFromMemory(R"RML(
-<rml><head><style>input { width:80px; height:20px; font-family: Inter; font-size:12px; }</style></head>
-<body data-model="wheel_test">
-    <input id="range" type="range" value="4" min="0" max="6" step="2"/>
-    <input id="number" type="text" value="4" min="0" max="6" step="2"/>
-    <input id="disabled" type="text" value="4" min="0" max="6" step="2" disabled/>
-    <input id="bound" type="text" data-event-numericstep="step(ev.direction)"/>
-</body></rml>)RML");
+<rml><head><style>
+input { position:absolute; top:10px; width:80px; height:20px; font-family:Inter; font-size:12px; }
+</style></head>
+<body data-model="wheel_test"><div id="scroll" style="display:block; position:relative; overflow-y:scroll; width:440px; height:100px;">
+    <input id="range" style="left:10px;" type="range" value="4" min="0" max="6" step="2"/>
+    <input id="number" style="left:110px;" type="text" value="4" min="0" max="6" step="2"/>
+    <input id="disabled" style="left:210px;" type="text" value="4" min="0" max="6" step="2" disabled/>
+    <input id="bound" style="left:310px;" type="text" data-event-numericstep="step(ev.direction)"/>
+<div style="display:block; height:600px;"></div></div></body></rml>)RML");
         ASSERT_NE(document_, nullptr);
         document_->Show();
         context_->Update();
+        auto* scroll = document_->GetElementById("scroll");
+        ASSERT_NE(scroll, nullptr);
+        ASSERT_GT(scroll->GetScrollHeight(), scroll->GetClientHeight());
         auto* range = document_->GetElementById("range");
         auto* number = document_->GetElementById("number");
         auto* disabled = document_->GetElementById("disabled");
@@ -175,58 +180,86 @@ namespace {
         ASSERT_NE(bound, nullptr);
 
         const auto hover = [this](Rml::Element* element) {
-            const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
-            context_->ProcessMouseMove(static_cast<int>(offset.x + 2), static_cast<int>(offset.y + 2), 0);
+            const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            context_->ProcessMouseMove(static_cast<int>(offset.x + element->GetOffsetWidth() / 2),
+                                       static_cast<int>(offset.y + element->GetOffsetHeight() / 2), 0);
+            auto* target = context_->GetHoverElement();
+            while (target && target != element)
+                target = target->GetParentNode();
+            EXPECT_EQ(target, element) << element->GetId();
         };
         const auto value = [](const Rml::Element* element) {
             return element->GetAttribute<float>("value", -1.0f);
         };
+        context_->SetDefaultScrollBehavior(Rml::ScrollBehavior::Instant, 1.0f);
         auto* root = context_->GetRootElement();
         root->AddEventListener(Rml::EventId::Mousescroll, &manager);
         for (auto* control : {range, number}) {
             ChangeListener changes;
             control->AddEventListener(Rml::EventId::Change, &changes);
             hover(control);
-            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, Rml::Input::KM_CTRL));
             EXPECT_FLOAT_EQ(value(control), 6.0f);
             EXPECT_EQ(changes.count, 1);
-            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+            EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, Rml::Input::KM_CTRL));
             EXPECT_FLOAT_EQ(value(control), 6.0f);
             if (control == number)
                 EXPECT_EQ(changes.count, 1);
-            EXPECT_FALSE(context_->ProcessMouseWheel(1.0f, 0));
+            EXPECT_FALSE(context_->ProcessMouseWheel(1.0f, Rml::Input::KM_CTRL));
             EXPECT_FLOAT_EQ(value(control), 4.0f);
             const int vertical_changes = changes.count;
-            context_->ProcessMouseWheel({1.0f, 0.0f}, 0);
+            context_->ProcessMouseWheel({1.0f, 0.0f}, Rml::Input::KM_CTRL);
             EXPECT_FLOAT_EQ(value(control), 4.0f);
             EXPECT_EQ(changes.count, vertical_changes);
             EXPECT_FLOAT_EQ(Rml::Variant(changes.value).Get<float>(-1.0f), 4.0f);
             control->RemoveEventListener(Rml::EventId::Change, &changes);
         }
 
+        EXPECT_FLOAT_EQ(scroll->GetScrollTop(), 0.0f);
+        hover(number);
+        context_->ProcessMouseWheel(1.0f, 0);
+        context_->Update();
+        EXPECT_FLOAT_EQ(value(number), 4.0f);
+        EXPECT_GT(scroll->GetScrollTop(), 0.0f);
+        scroll->SetScrollTop(0);
+        context_->Update();
+
         hover(number);
         number->Focus();
         number->SetAttribute("value", Rml::String("3"));
-        context_->ProcessMouseWheel(-1.0f, 0);
+        context_->ProcessMouseWheel(1.0f, Rml::Input::KM_CTRL);
+        context_->Update();
         EXPECT_FLOAT_EQ(value(number), 3.0f);
+        EXPECT_GT(scroll->GetScrollTop(), 0.0f);
+        scroll->SetScrollTop(0);
+        context_->Update();
+        hover(number);
 
         ChangeListener draft_changes;
         number->AddEventListener(Rml::EventId::Change, &draft_changes);
         number->SetAttribute("data-wheel-draft", true);
-        EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
+        EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, Rml::Input::KM_CTRL));
         EXPECT_FLOAT_EQ(value(number), 5.0f);
         EXPECT_EQ(draft_changes.count, 0);
         number->RemoveEventListener(Rml::EventId::Change, &draft_changes);
 
         hover(disabled);
-        context_->ProcessMouseWheel(-1.0f, 0);
+        context_->ProcessMouseWheel(1.0f, Rml::Input::KM_CTRL);
+        context_->Update();
         EXPECT_FLOAT_EQ(value(disabled), 4.0f);
+        EXPECT_GT(scroll->GetScrollTop(), 0.0f);
+        scroll->SetScrollTop(0);
+        context_->Update();
 
         hover(bound);
-        EXPECT_FALSE(context_->ProcessMouseWheel(-1.0f, 0));
-        EXPECT_EQ(bound_steps, 1);
-        EXPECT_FALSE(context_->ProcessMouseWheel(1.0f, 0));
+        for (int i = 0; i < 9; ++i)
+            EXPECT_FALSE(context_->ProcessMouseWheel(-0.1f, Rml::Input::KM_CTRL));
         EXPECT_EQ(bound_steps, 0);
+        EXPECT_FALSE(context_->ProcessMouseWheel(-0.1f, Rml::Input::KM_CTRL));
+        EXPECT_EQ(bound_steps, 1);
+        EXPECT_FALSE(context_->ProcessMouseWheel(2.0f, Rml::Input::KM_CTRL));
+        EXPECT_EQ(bound_steps, -1);
+        EXPECT_FLOAT_EQ(scroll->GetScrollTop(), 0.0f);
 
         root->RemoveEventListener(Rml::EventId::Mousescroll, &manager);
     }

@@ -2903,6 +2903,8 @@ class TrainingPanel(Panel):
     # ── Event handlers ─────────────────────────────────────
 
     def _on_num_wheel_step(self, _handle, event, args):
+        if len(args) < 2:
+            return
         prop, direction = str(args[0]), int(args[1])
         if self._step_repeat_prop is None:
             event.stop_propagation()

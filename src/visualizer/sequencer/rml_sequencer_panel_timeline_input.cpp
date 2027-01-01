@@ -278,7 +278,7 @@ namespace lfs::vis {
 
         auto* hover = rml_context_->GetHoverElement();
         if (!input.want_capture_mouse && rml_manager_ &&
-            rml_manager_->stepNumericControl(hover, -input.mouse_wheel)) {
+            rml_manager_->stepNumericControl(hover, -input.mouse_wheel, input.key_ctrl)) {
             wheel_consumed_by_control_ = true;
             hover = rml_context_->GetHoverElement();
         }
