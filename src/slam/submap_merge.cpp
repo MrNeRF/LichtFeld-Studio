@@ -1999,20 +1999,19 @@ namespace lfs::slam {
                     const bool mapped = i < fmeta.landmark_ids.size() && fmeta.landmark_ids[i] != 0;
                     display_points.push_back({{float(pixel.x()), float(pixel.y())}, mapped});
                 }
-                auto live_matches = eng.liveMatches();
-                if (live_matches.curr_timestamp != fmeta.timestamp)
-                    live_matches = {};
+                const auto live_matches = eng.liveMatches();
                 MatchPreviewInput mi;
-                mi.ref_keyframe_id = live_matches.ref_keyframe_id;
                 mi.ref_width = cal0.width;
                 mi.ref_height = cal0.height;
-                if (const auto it = local_ref_thumbs.find(live_matches.ref_timestamp);
-                    it != local_ref_thumbs.end()) {
-                    mi.ref_rgb = it->second;
-                }
-                mi.matches.reserve(live_matches.pairs.size());
-                for (const auto& mp : live_matches.pairs) {
-                    mi.matches.push_back({{mp.ref_x, mp.ref_y}, {mp.curr_x, mp.curr_y}, 0, mp.inlier, mp.depth});
+                // Zero is a valid reference timestamp, even when the current frame isn't the first.
+                if (live_matches.curr_timestamp == fmeta.timestamp) {
+                    mi.ref_keyframe_id = live_matches.ref_keyframe_id;
+                    if (const auto it = local_ref_thumbs.find(live_matches.ref_timestamp); it != local_ref_thumbs.end())
+                        mi.ref_rgb = it->second;
+                    mi.matches.reserve(live_matches.pairs.size());
+                    for (const auto& mp : live_matches.pairs) {
+                        mi.matches.push_back({{mp.ref_x, mp.ref_y}, {mp.curr_x, mp.curr_y}, 0, mp.inlier, mp.depth});
+                    }
                 }
                 snap.preview = renderLiveFlowPreview(thumb_rgb, display_points, mi, snap);
                 snap.preview_ref = mi.ref_rgb.is_valid()

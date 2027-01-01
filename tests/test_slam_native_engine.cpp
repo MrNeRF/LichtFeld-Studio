@@ -6057,6 +6057,59 @@ static void writeParallaxSequence(const std::filesystem::path& input, const int 
     }
 }
 
+TEST(SubmapMerge, ShortWorkerUsesOnlyCurrentReferenceMatches) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    const auto input = lfs::core::native_fs::temp_directory_path() / ("slam_ref_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{input};
+    constexpr int frames = 14;
+    writeParallaxSequence(input, frames);
+    Options opts;
+    opts.video = input;
+    opts.target_fps = 30;
+    opts.no_dense = true;
+    opts.render_live_preview = true;
+    opts.save_camera_images = false;
+    opts.operator_mask = false;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0;
+
+    // The first thumbnail (timestamp zero) is still cached at EOF. A final
+    // blank frame coasts without producing a new set of live matches.
+    const auto blank = lfs::core::Tensor::zeros({480, 640, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    lfs::core::save_image_u8(input / std::format("{:03}.jpg", frames), blank, 95);
+    Snapshot first, last;
+    ParallelSubmapLiveCallbacks live;
+    live.get_followed_submap = [] { return 0; };
+    live.on_live_preview = [&](int, int, const std::string&, const Snapshot& snap, uint64_t, uint64_t) {
+        if (snap.preview_source_frame_left == 0)
+            first = snap;
+        last = snap;
+    };
+    (void)runParallelSubmapTracking({{.path = input}}, opts, 1, {}, {}, nullptr, &live);
+    ASSERT_TRUE(last.has_preview_source_frame_left);
+    ASSERT_EQ(last.preview_source_frame_left, frames);
+    EXPECT_TRUE(last.live_camera_is_ghost);
+    EXPECT_EQ(last.features, 0u);
+    ASSERT_TRUE(last.preview_ref.is_valid());
+    const auto* rgb = last.preview_ref.ptr<uint8_t>();
+    EXPECT_EQ(*std::max_element(rgb, rgb + last.preview_ref.bytes()), 0);
+
+    // At initialization the current frame really does match the first one.
+    ASSERT_TRUE(last.followed_submap_timeline);
+    const auto& marks = last.followed_submap_timeline->keyframe_timestamps;
+    ASSERT_GE(marks.size(), 2u);
+    ASSERT_EQ(marks.front(), 0.0);
+    const double initialized = marks[1];
+    (void)runParallelSubmapTracking({{.path = input, .local_end_s = initialized}}, opts, 1, {}, {}, nullptr, &live);
+    ASSERT_NEAR(last.timestamp, initialized, 1e-5);
+    ASSERT_TRUE(first.preview_ref.is_valid());
+    ASSERT_TRUE(last.preview_ref.is_valid());
+    ASSERT_EQ(first.preview_ref.bytes(), last.preview_ref.bytes());
+    EXPECT_EQ(std::memcmp(first.preview_ref.ptr<uint8_t>(), last.preview_ref.ptr<uint8_t>(), last.preview_ref.bytes()), 0);
+}
+
 TEST(SubmapMerge, CompletedWorkerRetainsTimelineAcrossFollowChanges) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
