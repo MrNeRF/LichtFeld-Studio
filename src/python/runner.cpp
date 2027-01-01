@@ -853,6 +853,7 @@ _add_dll_dirs()
         enum class PluginLoadOutcome : std::uint8_t {
             Success,
             Failure,
+            Interrupted,
             Cancelled,
         };
 
@@ -871,7 +872,7 @@ _add_dll_dirs()
                                     ? PyObject_CallMethod(manager_class, "instance", nullptr)
                                     : nullptr;
             PyObject* load_method = manager
-                                        ? PyObject_GetAttrString(manager, "load")
+                                        ? PyObject_GetAttrString(manager, "load_startup")
                                         : nullptr;
             PyObject* py_name = PyUnicode_FromString(name.c_str());
             PyObject* progress = PyCFunction_New(&g_plugin_preload_progress_method, nullptr);
@@ -892,6 +893,9 @@ _add_dll_dirs()
                 } else {
                     attempt.error = consume_python_error_detailed();
                 }
+            } else if (result == Py_None) {
+                attempt.outcome = PluginLoadOutcome::Interrupted;
+                attempt.error = "Skipped after an interrupted startup";
             } else {
                 const int truth = PyObject_IsTrue(result);
                 if (truth > 0) {
@@ -1047,7 +1051,9 @@ _add_dll_dirs()
                                   attempt.error.empty() ? "unknown error" : attempt.error);
                         if (failed_plugin.empty()) {
                             failed_plugin = name;
-                            failed_reason = attempt.error.find("plugin API") != std::string::npos
+                            failed_reason = attempt.outcome == PluginLoadOutcome::Interrupted
+                                                ? "interrupted"
+                                            : attempt.error.find("plugin API") != std::string::npos
                                                 ? "api"
                                                 : "load";
                         }
@@ -1524,12 +1530,14 @@ _add_dll_dirs()
                        plugin_preload_terminal(state);
             });
             if (!stopped) {
+                const auto plugin = g_plugin_preload.current_plugin;
+                const auto phase = g_plugin_preload.phase;
                 lock.unlock();
                 // The bounded panic path deliberately skips GPU
                 // teardown because an in-flight worker could make device sync hang.
                 LOG_CRITICAL(
-                    "Plugin preload did not stop within {} seconds; exiting without Python or GPU teardown",
-                    SHUTDOWN_TIMEOUT.count());
+                    "Plugin preload did not stop within {} seconds (plugin='{}', phase='{}'); exiting without Python or GPU teardown",
+                    SHUTDOWN_TIMEOUT.count(), plugin, phase);
                 lfs::core::flush_and_exit(EXIT_FAILURE);
             }
 

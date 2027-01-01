@@ -1429,6 +1429,13 @@ States are `UNLOADED`, `INSTALLING`, `LOADING`, `ACTIVE`, `ERROR`, and
 `DISABLED`. Inspect state and the captured traceback with `lf.plugins.get_state`,
 `get_error`, and `get_traceback`; see [management APIs](plugin-reference.md#pluginmanager).
 
+If the process exits during a plugin's startup import or activation, the next
+startup skips that plugin and reports it as `DISABLED`. This can also happen
+when closing the app during a slow import forces an emergency exit. The startup
+preference stays enabled. After checking the log, load the plugin manually in
+the Marketplace or call `lf.plugins.load("my_plugin")` in Python. A successful
+load restores automatic startup.
+
 Declare dependencies in `[project].dependencies`. Dependencies are isolated
 in each plugin's `.venv` using bundled Python and `uv`. The CLI scaffold creates
 the environment immediately; the Python scaffold writes source files only and

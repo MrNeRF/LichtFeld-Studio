@@ -92,6 +92,127 @@ def test_load_reports_structured_stages(async_plugin_manager, bypass_plugin_inst
     assert all(name in detail for _, detail in stages)
 
 
+def test_interrupted_startup_skips_only_that_plugin_until_a_successful_retry(
+    async_plugin_manager, bypass_plugin_installer, tmp_path, monkeypatch
+):
+    from lfs_plugins import PluginState
+    from lfs_plugins.settings import SettingsManager
+
+    manager, plugins_dir = async_plugin_manager
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LFS_RESOLVED_PLUGIN_DIR", str(plugins_dir))
+    monkeypatch.setattr(SettingsManager, "_instance", None)
+    name = "async_test_interrupted"
+    other = "async_test_healthy"
+    for plugin in (name, other):
+        _write_plugin(plugins_dir / plugin, plugin, "VALUE = 1")
+        SettingsManager.instance().get(plugin).set("load_on_startup", True)
+
+    marker = manager._preload_marker(name)
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    assert manager.load_all() == {name: False, other: True}
+    assert manager.get_state(name) == PluginState.DISABLED
+    assert name in manager.get_error(name)
+    assert SettingsManager.instance().get(name).get("load_on_startup")
+    assert f"lfs_plugins.{name}" not in sys.modules
+    with patch.object(manager, "_load_module", side_effect=RuntimeError("broken")):
+        assert not manager.load(name)
+    assert manager.load_all()[name] is False
+    assert manager.load(name)
+    assert manager.unload(name)
+    assert manager.load_all() == {name: True, other: True}
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_preload_marker_covers_only_plugin_code_and_clears_on_return(
+    async_plugin_manager, bypass_plugin_installer, tmp_path, monkeypatch, outcome
+):
+    from lfs_plugins import PluginLoadCancelled
+
+    manager, plugins_dir = async_plugin_manager
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path / "data"))
+    name = "async_test_marker"
+    marker = manager._preload_marker(name)
+    code = f"""
+from pathlib import Path
+marker = Path({str(marker)!r})
+assert marker.exists()
+def on_load():
+    assert marker.exists()
+    if {outcome == 'failure'}:
+        raise RuntimeError("activation failed")
+"""
+    _write_plugin(plugins_dir / name, name, code)
+    manager.pre_register(manager.discover())
+    stages = {}
+
+    def stage(phase, detail):
+        stages[phase] = marker.exists()
+
+    if outcome == "cancel":
+        with pytest.raises(PluginLoadCancelled):
+            manager.load_startup(name, on_stage=stage, should_cancel=lambda: "import" in stages)
+    else:
+        assert manager.load_startup(name, on_stage=stage) is (outcome == "success")
+        assert stages["activation"]
+        if outcome == "failure":
+            assert manager.get_error(name) == "activation failed"
+    assert not stages["dependencies"]
+    assert not marker.exists()
+
+
+def test_preload_diagnostics_do_not_interrupt_slow_activation(
+    async_plugin_manager, bypass_plugin_installer, tmp_path, monkeypatch, caplog
+):
+    manager, plugins_dir = async_plugin_manager
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path / "data"))
+    name = "async_test_stall"
+    entered, resume = threading.Event(), threading.Event()
+    monkeypatch.setattr(builtins, "ASYNC_TEST_ENTERED", entered, raising=False)
+    monkeypatch.setattr(builtins, "ASYNC_TEST_RESUME", resume, raising=False)
+    _write_plugin(plugins_dir / name, name, """
+def on_load():
+    ASYNC_TEST_ENTERED.set()
+    assert ASYNC_TEST_RESUME.wait(5)
+""")
+    manager.pre_register(manager.discover())
+    with patch("threading.Timer") as timer, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(manager.load_startup, name)
+        try:
+            assert entered.wait(3)
+            timer.call_args.args[1]()  # Fire only once the real plugin is stalled.
+            assert f"Plugin {name} still loading" in caplog.text
+            assert "(phase=activation)" in caplog.text and "in on_load" in caplog.text
+            assert "ASYNC_TEST_RESUME" not in caplog.text
+        finally:
+            resume.set()
+        assert result.result(timeout=3)
+        timer.return_value.cancel.assert_called_once()
+    assert not manager._preload_marker(name).exists()
+
+
+def test_concurrent_instance_does_not_consume_live_marker(
+    async_plugin_manager, bypass_plugin_installer, tmp_path, monkeypatch
+):
+    from lfs_plugins.private_directory import locked_sidecar
+
+    manager, plugins_dir = async_plugin_manager
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path / "data"))
+    name = "async_test_other_instance"
+    _write_plugin(plugins_dir / name, name, "VALUE = 1")
+    manager.pre_register(manager.discover())
+    marker = manager._preload_marker(name)
+    with locked_sidecar(marker.with_suffix(".lock")):
+        marker.touch()
+        assert manager.load_startup(name)
+        assert marker.exists()
+        assert manager.unload(name)
+        assert manager.load(name)
+        assert marker.exists()
+
+
 def test_cancel_after_import_rolls_back_module(
     async_plugin_manager, bypass_plugin_installer
 ):

@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "Le plugin de démarrage {} est indisponible : manifeste invalide",
     "plugin_incompatible_api": "Le plugin de démarrage {} ne peut pas être chargé : version de l’API incompatible",
     "plugin_load_failed": "Échec du chargement du plugin de démarrage {}",
+    "plugin_interrupted": "{} ignoré après un démarrage interrompu. Chargez-le manuellement pour réessayer.",
     "gpu_kernels_checking": "Vérification des noyaux GPU",
     "gpu_kernels_waiting": "En attente d'une autre instance qui prépare les noyaux GPU",
     "gpu_kernels_progress": "Préparation des noyaux GPU...",

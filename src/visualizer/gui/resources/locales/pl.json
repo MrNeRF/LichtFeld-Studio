@@ -2562,6 +2562,7 @@
     "plugin_invalid_manifest": "Wtyczka startowa {} jest niedostępna: nieprawidłowy manifest",
     "plugin_incompatible_api": "Nie można wczytać wtyczki startowej {}: niezgodna wersja API wtyczek",
     "plugin_load_failed": "Nie udało się wczytać wtyczki startowej {}",
+    "plugin_interrupted": "Pominięto {} po przerwanym uruchomieniu. Wczytaj ręcznie, aby spróbować ponownie.",
     "gpu_kernels_checking": "Sprawdzanie jąder GPU",
     "gpu_kernels_waiting": "Oczekiwanie, aż inna instancja przygotuje jądra GPU",
     "gpu_kernels_progress": "Przygotowywanie jąder GPU...",

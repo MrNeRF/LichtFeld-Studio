@@ -10,12 +10,11 @@ import os
 import platform as platform_module
 import threading
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from _lfs_path_io import Path
-from typing import Callable, Iterator, Mapping, Optional
+from typing import Callable, Mapping, Optional
 
-from .private_directory import mkdir_private
+from .private_directory import locked_sidecar as _locked_sidecar
 from .http import urlopen
 from .credential_storage import CredentialStorage
 from .portal_security import redact, remember_secrets
@@ -237,39 +236,6 @@ def _error_response(raw: bytes) -> tuple[str, Optional[dict[str, object]]]:
 
 def _retry_after_seconds(headers: object) -> Optional[float]:
     return retry_after(headers)
-
-
-@contextmanager
-def _locked_sidecar(path: Path, *, blocking: bool = True) -> Iterator[None]:
-    mkdir_private(path.parent, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
 
 
 class PortalAccountService:
