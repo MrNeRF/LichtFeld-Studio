@@ -4589,7 +4589,7 @@
     "dataset_export_binary": "İkili (.bin)",
     "dataset_export_text": "Metin (.txt)",
     "training_seed_budget": "Eğitim için başlangıç noktaları",
-    "training_seed_hint": "Elle belirlenen sınırlara seyrek noktalar dahildir. Geometrik filtreleme toplam sayıyı azaltabilir.",
+    "training_seed_hint": "Otomatik modda bellekte en fazla 360.000 yoğun ve 60.000 seyrek nokta, diskte ise 4 milyon nokta kullanılır. Elle seçilen sınırlar her iki türü kapsar. Filtreleme toplamı azaltabilir.",
     "dataset_export_undistort": "Görüntülerin bozulmasını düzelt",
     "pick_folder": "Klasör aç…",
     "pick_file": "Dosya aç…",

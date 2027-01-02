@@ -4589,7 +4589,7 @@
     "dataset_export_binary": "二进制 (.bin)",
     "dataset_export_text": "文本 (.txt)",
     "training_seed_budget": "训练初始点数",
-    "training_seed_hint": "手动设置的上限包含稀疏点。几何过滤可能会减少最终点数。",
+    "training_seed_hint": "自动模式下，内存中最多使用 36 万个稠密点和 6 万个稀疏点，磁盘上最多使用 400 万个点。手动上限包含稀疏点。过滤可能减少总点数。",
     "dataset_export_undistort": "校正图像畸变",
     "pick_folder": "打开文件夹…",
     "pick_file": "Open file…",

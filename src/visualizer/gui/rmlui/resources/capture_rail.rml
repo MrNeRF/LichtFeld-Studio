@@ -382,6 +382,9 @@
           <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train"/> <span>@tr:capture.exact_operator_masks</span></label>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
+        <span class="cs-note" data-if="handed_off &amp;&amp; has_visual_depth_seed &amp;&amp; training_seed_count != ''">
+          <span>@tr:capture.training_seed_budget</span> · {{training_seed_count}}
+        </span>
         <div class="cs-visuals" data-if="has_visual_depth_seed &amp;&amp; can_train">
           <label for="cs-training-seed" class="cs-section-label">@tr:capture.training_seed_budget</label>
           <select id="cs-training-seed" class="control cs-full" data-value="training_seed_budget">

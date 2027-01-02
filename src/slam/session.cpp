@@ -5340,7 +5340,8 @@ namespace lfs::slam {
         const DatasetExportProgress& progress,
         const bool persist_dataset,
         const std::optional<glm::dmat4>& output_transform,
-        const std::stop_token stop) const {
+        const std::stop_token stop,
+        const bool visual_seed_only) const {
         if (stop.stop_requested())
             throw core::OperationCancelled();
         const auto state = snapshot();
@@ -5348,6 +5349,7 @@ namespace lfs::slam {
             throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
         PointCloudPruneOptions prune_opts;
         prune_opts.target_max_points = max_points;
+        prune_opts.visual_seed_only = visual_seed_only;
         std::unordered_map<uint32_t, float> cache_copy;
         if (frame_selection.enabled) {
             if (progress && !stop.stop_requested())

@@ -424,7 +424,7 @@ class CaptureRailPanel(Panel):
                    lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
         b("has_visual_depth_seed", lambda: bool((st().snap or {}).get("has_visual_depth_seed")))
         model.bind("training_seed_budget", lambda: st().training_seed_budget,
-                   lambda v: setattr(st(), "training_seed_budget", str(v)))
+                   lambda v: setattr(st(), "training_seed_budget", str(v) if str(v).isdecimal() else "0"))
         b("can_refine_operator_masks", lambda: st().can_refine_operator_masks())
         model.bind("exact_operator_masks", lambda: st().exact_operator_masks,
                    lambda v: setattr(st(), "exact_operator_masks", bool(v)))
@@ -440,6 +440,7 @@ class CaptureRailPanel(Panel):
         b("color_override_style", lambda: self._capture_color_badge(1)[0])
         model.bind_record_list("log_profiles")
         b("handoff_text", self._handoff_text)
+        b("training_seed_count", lambda: f"{st().handoff_counts['points']:,}" if st().handoff_counts.get("points") else "")
         b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)
         b("handed_off", lambda: st().handoff_phase == "handed_off")
@@ -2151,10 +2152,7 @@ class CaptureRailPanel(Panel):
         if s.handoff_phase == "handed_off":
             cams = int(s.handoff_counts.get("cameras", 0))
             masks = int(s.handoff_counts.get("masks", 0))
-            text = f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
-            if points := s.handoff_counts.get("points"):
-                text += f" · {lf.ui.tr('capture.training_seed_budget')}: {points:,}"
-            return text
+            return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
         return ""
 
     @staticmethod

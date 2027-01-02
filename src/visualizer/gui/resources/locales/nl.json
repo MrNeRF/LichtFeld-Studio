@@ -4589,7 +4589,7 @@
     "dataset_export_binary": "Binair (.bin)",
     "dataset_export_text": "Tekst (.txt)",
     "training_seed_budget": "Startpunten voor training",
-    "training_seed_hint": "Handmatige limieten tellen ook de punten van de ijle puntenwolk mee. Geometrische filtering kan het totaal verlagen.",
+    "training_seed_hint": "Automatisch zijn maximaal 360.000 dichte en 60.000 verspreide punten in het geheugen mogelijk, of 4 miljoen op schijf. Handmatige limieten tellen beide mee. Filtering kan het totaal verlagen.",
     "dataset_export_undistort": "Beeldvervorming corrigeren",
     "pick_folder": "Map openen…",
     "pick_file": "Open file…",

@@ -651,7 +651,7 @@ namespace lfs::python {
             .def("_export_colmap_with_masks", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress, const std::optional<std::array<double, 16>>& output_transform, std::stop_source* const cancel) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
-                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
+                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort, .visual_seed_only = true};
                     options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     options.output_transform = datasetOutputTransform(output_transform);
                     options.stop = cancel ? cancel->get_token() : std::stop_token{};
@@ -785,10 +785,10 @@ namespace lfs::python {
                                 if (!core::native_fs::create_directory(cache))
                                     throw std::runtime_error("Could not reserve the SLAM handoff cache");
                                 prepared->owned_cache = std::move(cache);
-                                prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, max_points, selection, progress_cb, false, datasetOutputTransform(output_transform), stop));
+                                prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, max_points, selection, progress_cb, false, datasetOutputTransform(output_transform), stop, true));
                             } else {
                                 prepared->dataset.emplace(session.buildInMemoryDataset(
-                                    validateSlamWorkDirectory(staging_dir), max_points, selection, progress_cb, true, datasetOutputTransform(output_transform), stop));
+                                    validateSlamWorkDirectory(staging_dir), max_points, selection, progress_cb, true, datasetOutputTransform(output_transform), stop, true));
                             }
                             if (stop.stop_requested()) {
                                 prepared->dispose();

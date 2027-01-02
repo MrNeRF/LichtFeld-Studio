@@ -4589,7 +4589,7 @@
     "dataset_export_binary": "Binarny (.bin)",
     "dataset_export_text": "Tekstowy (.txt)",
     "training_seed_budget": "Punkty początkowe treningu",
-    "training_seed_hint": "Limity ręczne obejmują punkty rzadkiej chmury. Filtrowanie geometryczne może zmniejszyć ich łączną liczbę.",
+    "training_seed_hint": "Tryb automatyczny pozwala na maks. 360 000 punktów gęstych i 60 000 rzadkich w pamięci lub 4 miliony na dysku. Limity ręczne obejmują oba typy. Filtrowanie może zmniejszyć liczbę punktów.",
     "dataset_export_undistort": "Skoryguj zniekształcenia obrazów",
     "pick_folder": "Otwórz folder…",
     "pick_file": "Open file…",

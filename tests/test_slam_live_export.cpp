@@ -1980,27 +1980,45 @@ TEST(SlamColmapExport, ExplicitVisualSeedBudgetCanExceedAutomaticLimit) {
         xyz[3 * i + 2] = 2.f + 0.02f * float(i / 10000);
     }
     EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / "auto").point_count, 360'000u);
-    EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / "manual", {.target_max_points = 750'000}).point_count, count);
+    const auto manual = buildLoadedSceneFromSnapshot(state, root / "manual",
+                                                     {.target_max_points = 750'000, .visual_seed_only = true});
+    EXPECT_EQ(manual.point_count, count);
     std::filesystem::remove_all(root);
 }
 
 TEST(SlamColmapExport, VisualSeedBudgetRequiresAnExportableNonLidarDepthCloud) {
     using namespace lfs::slam;
-    Snapshot state;
-    EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
-    state.depth_points = lfs::core::Tensor::zeros({1000, 3}, lfs::core::Device::CPU);
+    const auto root = std::filesystem::temp_directory_path() / "lfs_test_visual_seed_source";
+    auto state = makeSparseSupplementSnapshot(root, true);
+    const auto check_ignored = [&](const char* name) {
+        const auto original = buildLoadedSceneFromSnapshot(state, root / name);
+        ASSERT_GT(original.point_count, 100u);
+        EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / name, {.target_max_points = 100, .visual_seed_only = true}).point_count,
+                  original.point_count);
+        EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / name, {.target_max_points = 100}).point_count, 100u);
+        const auto disk = root / name / "export";
+        exportColmapDataset(state, disk, 100, {}, nullptr, {.visual_seed_only = true});
+        const auto cloud = lfs::io::load_ply_point_cloud(disk / "sparse" / "0" / "points3D.ply");
+        ASSERT_TRUE(cloud.has_value());
+        EXPECT_EQ(cloud->means.shape()[0], original.point_count);
+    };
     EXPECT_EQ(exportPointSource(state), ExportPointSource::VisualDepth);
     state.depth_surface_stale = true;
     EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
+    state.points = state.depth_points;
+    state.colors = state.depth_colors;
+    check_ignored("sparse");
     state.depth_surface_stale = false;
     ++state.map_warp_epoch;
     EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
     state.depth_warp_epoch = state.map_warp_epoch;
     state.lidar_rmse_m = 0.01;
     EXPECT_EQ(exportPointSource(state), ExportPointSource::Lidar);
+    check_ignored("lidar");
     state.lidar_rmse_m = 0;
     state.visual_points = state.depth_points;
     EXPECT_EQ(exportPointSource(state), ExportPointSource::Lidar);
+    std::filesystem::remove_all(root);
 }
 
 TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryParityUnderMatchedAndBindingBudgets) {
@@ -2010,7 +2028,7 @@ TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryParityUnderMatchedAndBindi
                                    const size_t budget, const size_t total, const size_t sparse) {
         const auto disk = exportSparseSupplement(state, lms, root / (tag + "_d"), budget);
         ASSERT_TRUE(disk.has_value());
-        const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(state, root / (tag + "_m"), {.target_max_points = budget});
+        const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(state, root / (tag + "_m"), {.target_max_points = budget, .visual_seed_only = true});
         ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
         const auto& mem = std::get<lfs::io::LoadedScene>(handoff.load_result.data).point_cloud;
         ASSERT_NE(mem, nullptr);
@@ -2038,6 +2056,7 @@ TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryParityUnderMatchedAndBindi
         for (int c = 0; c < 70; ++c)
             wall.push_back({{-1.05f + 0.03f * static_cast<float>(c), 0.03f * static_cast<float>(r), 4.5f}, {0.20f, 0.70f, 0.20f}});
     expect_parity("binding", wall, 1100, 1100u, 550u);
+    expect_parity("hybrid", wall, 750'000, kSparseSupplementDensePoints + wall.size(), wall.size());
     std::filesystem::remove_all(root);
 }
 

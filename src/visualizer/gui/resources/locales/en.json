@@ -4589,7 +4589,7 @@
     "dataset_export_binary": "Binary (.bin)",
     "dataset_export_text": "Text (.txt)",
     "training_seed_budget": "Training seed points",
-    "training_seed_hint": "Manual limits include sparse points. Geometry filtering can reduce the final count.",
+    "training_seed_hint": "Auto allows up to 360,000 dense plus 60,000 sparse points in memory, or 4 million on disk. Manual limits include sparse points. Filtering may reduce the total.",
     "dataset_export_undistort": "Undistort images",
     "pick_folder": "Open folder…",
     "pick_file": "Open file…",

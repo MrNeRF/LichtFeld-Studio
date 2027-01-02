@@ -1766,11 +1766,29 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
         studio.pool.shutdown(wait=True)
 
     assert studio.handoff_phase == "loading"
+    assert studio._handoff_max_points == 0
     assert studio.exported_dataset_dir == ""
     assert Path(studio.dataset_dir) == existing.with_name(existing.name + "_2")
     assert module.lf.load_file.call_args.args == (studio.dataset_dir,)
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
     publisher.assert_called_once_with()
+
+
+def test_capture_disk_seed_count_uses_loaded_cloud_only_at_handoff(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.snap["has_visual_depth_seed"] = True
+    ctrl.handoff_counts["in_memory"] = False
+    ctrl.handoff_phase = "settling"
+    means = SimpleNamespace(shape=(712345, 3))
+    node = SimpleNamespace(type="POINTCLOUD", point_cloud=lambda: SimpleNamespace(means=means))
+    monkeypatch.setattr(capture_modules.lf, "get_scene", lambda: SimpleNamespace(get_nodes=lambda: [node]), raising=False)
+    monkeypatch.setattr(capture_modules.lf.capture, "point_cloud_bounds", lambda *_: None, raising=False)
+    ctrl.loaded_bounds()
+    assert ctrl.handoff_counts["points"] == 712345
+    ctrl.handoff_phase = "handed_off"
+    means.shape = (800000, 3)
+    ctrl.loaded_bounds()
+    assert ctrl.handoff_counts["points"] == 712345
 
 
 def test_invalid_dataset_placement_does_not_retry_disk_export(capture_modules, monkeypatch, tmp_path):

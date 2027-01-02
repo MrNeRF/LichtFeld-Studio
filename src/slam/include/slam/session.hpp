@@ -895,6 +895,7 @@ namespace lfs::slam {
         // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
         std::optional<glm::dmat4> output_transform;
         std::stop_token stop;
+        bool visual_seed_only = false;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -963,7 +964,7 @@ namespace lfs::slam {
             std::vector<core::param::CameraMaskSpec> camera_masks;
         };
         // Zero-copy in-memory SLAM -> 3DGS handoff payload bypassing disk COLMAP .bin/.ply round-trip.
-        // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.
+        // Zero uses the source-specific training defaults. Capture overrides apply only to visual depth.
         [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
             const std::filesystem::path& image_cache_dir = {},
             size_t max_points = 0,
@@ -971,7 +972,8 @@ namespace lfs::slam {
             const DatasetExportProgress& progress = {},
             bool persist_dataset = false,
             const std::optional<glm::dmat4>& output_transform = std::nullopt,
-            std::stop_token stop = {}) const;
+            std::stop_token stop = {},
+            bool visual_seed_only = false) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;
