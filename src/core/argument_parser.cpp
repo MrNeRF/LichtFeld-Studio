@@ -1512,8 +1512,9 @@ namespace {
                 params.dataset.camera_masks = parsed_camera_masks;
                 return std::make_tuple(
                     ParseResult::Success,
-                    std::function<void()>([&params, parsed_camera_masks]() {
+                    std::function<void()>([&params, parsed_camera_masks, undistort_export = bool(undistort)]() {
                         params.optimization.headless = true;
+                        params.optimization.undistort = undistort_export;
                         params.dataset.camera_masks = parsed_camera_masks;
                     }));
             }
