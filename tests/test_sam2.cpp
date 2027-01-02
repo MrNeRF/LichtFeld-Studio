@@ -240,7 +240,12 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
     ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
     const auto original = fp16_model->seed_video(seed_mask, 0, kFrames, false);
     ASSERT_TRUE(original);
-    EXPECT_FALSE(fp16_model->predict_video_recovery(Tensor{}, box, prompt));
+    const auto wrong_channels = frames[0].slice(1, 0, 1);
+    EXPECT_FALSE(fp16_model->predict_video_recovery(wrong_channels, box, prompt));
+    const auto after_failure = fp16_model->seed_video(seed_mask, 0, kFrames, false);
+    ASSERT_TRUE(after_failure);
+    EXPECT_EQ(after_failure->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector(),
+              original->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector());
     const auto recovered = fp16_model->predict_video_recovery(frames[0], box, prompt);
     ASSERT_TRUE(recovered);
     EXPECT_EQ(recovered->masks.to(Device::CPU).to_vector(), standalone->masks.to(Device::CPU).to_vector());

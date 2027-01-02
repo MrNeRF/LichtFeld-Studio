@@ -100,7 +100,7 @@ namespace lfs::core::nn::models {
     lfs::Result<Sam2Prediction> Sam2::predict_video_recovery(const Tensor& image, const std::array<float, 4>& box,
                                                              const Tensor& mask_logits) {
         if (!video_image_ || !image_set_ || !image.is_valid() || image.ndim() != 4 ||
-            image.size(2) != orig_h_ || image.size(3) != orig_w_ || image.stream() != image_stream_)
+            image.size(2) != size_t(orig_h_) || image.size(3) != size_t(orig_w_) || image.stream() != image_stream_)
             return video_error("Recovery requires the current video frame on its original stream");
 
         // Image and video preprocessing use different resamplers. Preserve the video
