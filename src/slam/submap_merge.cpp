@@ -5632,11 +5632,6 @@ namespace lfs::slam {
                             }
                         }
                     }
-                    {
-                        std::lock_guard lock(diag_mutex);
-                        out.addChunkCounts(local_frames, counts);
-                    }
-
                     // Polish each submap (loop closure, bounded Global BA, GPS metric alignment)
                     // before moving map data out into multi-video submap merge.
                     if (!stop.stop_requested()) {
@@ -5649,6 +5644,11 @@ namespace lfs::slam {
                         (void)eng.finish();
                     }
                     eng.stopWorkers();
+
+                    {
+                        std::lock_guard lock(diag_mutex);
+                        out.addChunkCounts(local_frames, counts, eng.loopClosures());
+                    }
 
                     size_t final_kfs = local_keyframes;
                     size_t final_orphans = 0;
@@ -6024,6 +6024,7 @@ namespace lfs::slam {
         state.trajectory_history.reset();
         state.frames = result.total_frames_processed;
         state.lost_frames = result.total_lost_frames;
+        state.loop_closures = result.total_loop_closures;
         state.sky_masked_keypoints = result.total_sky_masked_keypoints;
         state.submap_merge_summary.valid = true;
         state.submap_merge_summary.submaps_total = result.merge_report.submaps_total;
