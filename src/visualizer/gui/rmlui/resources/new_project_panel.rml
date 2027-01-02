@@ -140,7 +140,7 @@
 
     <div class="impdlg-buttons">
       <button type="button" class="btn btn--secondary impdlg-action-btn" data-event-click="do_cancel">@tr:common.cancel</button>
-      <button type="button" class="btn btn--primary impdlg-action-btn" data-attrif-disabled="!can_create" data-event-click="do_create">@tr:new_project.create</button>
+      <button type="button" class="btn btn--primary btn--prominent impdlg-action-btn" data-attrif-disabled="!can_create" data-event-click="do_create">@tr:new_project.create</button>
     </div>
     <input class="submit-proxy" type="submit" />
   </form>

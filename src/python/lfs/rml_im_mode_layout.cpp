@@ -950,6 +950,8 @@ namespace lfs::python {
 
             auto input = doc_->CreateElement("input");
             input->SetAttribute("type", "checkbox");
+            input->SetClass("setting-switch", true);
+            input->AppendChild(doc_->CreateElement("span"));
             if (value)
                 input->SetAttribute("checked", "");
 

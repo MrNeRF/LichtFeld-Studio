@@ -51,6 +51,7 @@ class CaptureHudOverlay(lf.ui.Panel):
         if not s.capture_path or s.handoff_phase in ("loading", "settling", "handed_off"):
             return
         pal = s.palette()
+        surface = pal.get("surface", (0.055, 0.063, 0.078))
         x0, y0 = ui.get_viewport_pos()
         vw, vh = ui.get_viewport_size()
         line1, line2 = self._lines(s)
@@ -84,7 +85,7 @@ class CaptureHudOverlay(lf.ui.Panel):
             if rows:
                 box_w = max(ui.calc_text_size(content)[0] for content, _ in rows) + 2.0 * pad
                 box_h = len(rows) * stride - 4.0 + 2.0 * pad
-                ui.draw_rect_rounded_filled(X, Y, X + box_w, Y + box_h, (0.055, 0.063, 0.078, 0.90), 6.0)
+                ui.draw_rect_rounded_filled(X, Y, X + box_w, Y + box_h, _rgba(surface, 0.90), 6.0)
                 ui.draw_rect_rounded(X, Y, X + box_w, Y + box_h, _rgba(pal["border"], 0.55), 6.0, 1.0)
                 for i, (content, color) in enumerate(rows):
                     ui.draw_text(X + pad, Y + pad + i * stride, content, color)
@@ -101,7 +102,7 @@ class CaptureHudOverlay(lf.ui.Panel):
             cx = x0 + vw * 0.5
             py = y0 + vh - th - 26.0
             ui.draw_rect_rounded_filled(cx - tw * 0.5 - 14.0, py - 6.0, cx + tw * 0.5 + 14.0, py + th + 6.0,
-                                        (0.055, 0.063, 0.078, 0.84), 12.0)
+                                        _rgba(surface, 0.90), 12.0)
             ui.draw_rect_rounded(cx - tw * 0.5 - 14.0, py - 6.0, cx + tw * 0.5 + 14.0, py + th + 6.0,
                                  _rgba(pal["primary"], 0.72), 12.0, 1.0)
             ui.draw_text(cx - tw * 0.5, py, text, _rgba(pal["text"], 0.95))

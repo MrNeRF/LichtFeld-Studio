@@ -38,7 +38,7 @@
           </div>
         </div>
         <label class="histogram-toolbar-item histogram-log-control">
-          <input id="histogram-log-scale" type="checkbox" data-checked="log_scale_enabled" />
+          <input id="histogram-log-scale" type="checkbox" data-checked="log_scale_enabled" class="setting-switch"><span/></input>
           <span class="control-label">{{ log_scale_label }}</span>
         </label>
         <button id="histogram-dock-toggle" class="btn btn--secondary histogram-dock-toggle"

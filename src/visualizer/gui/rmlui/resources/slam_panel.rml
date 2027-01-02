@@ -17,12 +17,12 @@
       </div>
 
       <div class="slam-row">
-        <button class="btn btn--primary" data-event-click="start" data-attrif-disabled="!can_start" data-attr-title="tracking_availability">{{start_button_label}}</button>
+        <button class="btn btn--primary btn--prominent" data-event-click="start" data-attrif-disabled="!can_start" data-attr-title="tracking_availability">{{start_button_label}}</button>
         <button class="btn" data-event-click="preview" data-attrif-disabled="!can_preview">@tr:slam.preview_streams</button>
         <button class="btn" data-event-click="preview_pause" data-if="preview_mode">{{preview_pause_label}}</button>
         <button class="btn" data-event-click="pause" data-if="!preview_mode" data-attrif-disabled="!running">{{pause_label}}</button>
         <button class="btn" data-event-click="stop" data-attrif-disabled="!running && !preview_mode">@tr:slam.stop</button>
-        <button class="btn btn--primary" data-event-click="reconstruct_3dgs" data-if="can_reconstruct" data-attrif-disabled="exporting_3dgs"><span>{{reconstruct_label}}</span></button>
+        <button class="btn btn--primary btn--prominent" data-event-click="reconstruct_3dgs" data-if="can_reconstruct" data-attrif-disabled="exporting_3dgs"><span>{{reconstruct_label}}</span></button>
       </div>
 
       <div class="slam-row" data-if="can_reconstruct">

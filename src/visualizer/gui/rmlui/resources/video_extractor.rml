@@ -255,8 +255,8 @@
           <div id="masking-options" style="display:none">
             <div class="settings-row"><span class="inline-note">@tr:video_extractor.masking_layout</span></div>
             <div class="settings-row">
-              <label class="toggle-label"><input id="mask-circle" type="checkbox" /><span>@tr:video_extractor.masking_circle</span></label>
-              <label class="toggle-label"><input id="mask-recenter" type="checkbox" /><span>@tr:video_extractor.masking_recenter</span></label>
+              <label class="toggle-label"><input id="mask-circle" type="checkbox" class="setting-switch"><span/></input><span>@tr:video_extractor.masking_circle</span></label>
+              <label class="toggle-label"><input id="mask-recenter" type="checkbox" class="setting-switch"><span/></input><span>@tr:video_extractor.masking_recenter</span></label>
             </div>
             <div class="settings-row">
               <span class="field-label">@tr:video_extractor.masking_fov</span>
@@ -267,7 +267,7 @@
             <div class="settings-row">
               <span class="field-label">@tr:video_extractor.masking_dilation</span>
               <input id="mask-dilation" step="1" min="0" class="dimension-input" type="text" value="12" />
-              <label class="toggle-label"><input id="mask-require-operator" type="checkbox" /><span>@tr:video_extractor.masking_require_operator</span></label>
+              <label class="toggle-label"><input id="mask-require-operator" type="checkbox" class="setting-switch"><span/></input><span>@tr:video_extractor.masking_require_operator</span></label>
             </div>
             <div class="settings-row">
               <span class="field-label">@tr:video_extractor.masking_model</span>
@@ -277,7 +277,7 @@
               <span class="inline-note">@tr:video_extractor.masking_model_hint</span>
             </div>
             <div class="settings-row">
-              <label class="toggle-label"><input id="mask-manual-seed" type="checkbox" /><span>@tr:video_extractor.masking_manual_seed</span></label>
+              <label class="toggle-label"><input id="mask-manual-seed" type="checkbox" class="setting-switch"><span/></input><span>@tr:video_extractor.masking_manual_seed</span></label>
               <span class="inline-note">@tr:video_extractor.masking_auto_hint</span>
             </div>
             <div id="mask-seed-options" class="settings-row" style="display:none">
@@ -326,7 +326,7 @@
 
     <div id="action-footer">
       <div class="action-row">
-        <button id="btn-start" class="btn btn--primary action-btn" type="button">@tr:video_extractor.start</button>
+        <button id="btn-start" class="btn btn--primary btn--prominent action-btn" type="button">@tr:video_extractor.start</button>
         <button id="btn-stop" class="btn btn--secondary action-btn" type="button">@tr:video_extractor.stop</button>
         <button id="btn-cancel" class="btn btn--secondary action-btn" type="button">@tr:video_extractor.cancel</button>
         <button id="btn-review-frames" class="btn btn--secondary action-btn" type="button">@tr:image_preview.sam_review_frames</button>
@@ -360,7 +360,7 @@
         <div class="confirm-buttons">
           <button id="overwrite-cancel" class="btn btn--secondary" type="button">@tr:video_extractor.overwrite_cancel</button>
           <button id="overwrite-delete" class="btn btn--error" type="button">@tr:video_extractor.overwrite_delete</button>
-          <button id="overwrite-proceed" class="btn btn--primary" type="button">@tr:video_extractor.overwrite_proceed</button>
+          <button id="overwrite-proceed" class="btn btn--primary btn--prominent" type="button">@tr:video_extractor.overwrite_proceed</button>
         </div>
       </div>
     </div>

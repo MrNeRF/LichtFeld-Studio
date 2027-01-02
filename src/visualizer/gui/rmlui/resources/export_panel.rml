@@ -192,7 +192,7 @@
       <span id="export-error" class="ep-error hidden" data-class-hidden="hide_export_error">{{ export_error_text }}</span>
       <div class="ep-buttons">
         <button type="button" class="btn btn--secondary ep-action-btn" data-event-click="do_cancel">@tr:export.cancel</button>
-        <input id="btn-export" class="btn ep-action-btn"
+        <input id="btn-export" class="btn btn--prominent ep-action-btn"
                type="submit"
                data-class-btn--primary="can_export"
                data-class-btn--secondary="!can_export"

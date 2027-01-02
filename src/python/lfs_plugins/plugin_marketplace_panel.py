@@ -1030,7 +1030,7 @@ class PluginMarketplacePanel(Panel):
         return (
             f'<div class="{row_class}"><label>'
             f'<input type="checkbox"{checked} data-action="startup" '
-            f'data-card-id="{esc("card_id")}" data-plugin="{esc("plugin_name")}" />'
+            f'data-card-id="{esc("card_id")}" data-plugin="{esc("plugin_name")}" class="setting-switch"><span/></input>'
             f'<span class="{label_class}">{escape(tr("plugin_marketplace.load_on_startup"))}</span>'
             '</label></div>'
         )

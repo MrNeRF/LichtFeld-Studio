@@ -166,7 +166,7 @@
           <label for="sam-track-direction" id="sam-track-direction-label"></label>
           <select id="sam-track-direction"></select>
           <div class="sidebar-check-row">
-            <input type="checkbox" id="sam-approve"/>
+            <input type="checkbox" id="sam-approve" class="setting-switch"><span/></input>
             <label for="sam-approve" id="sam-approve-label"></label>
           </div>
           <div class="sam-tool-row">
@@ -233,7 +233,7 @@
         <span class="section-label-ip" id="sidebar-mask-label"></span>
         <span id="sidebar-mask-name"></span>
         <div class="sidebar-check-row" id="mask-check-row">
-          <input type="checkbox" id="cb-mask"/>
+          <input type="checkbox" id="cb-mask" class="setting-switch"><span/></input>
           <label for="cb-mask" id="cb-mask-label"></label>
         </div>
       </div>

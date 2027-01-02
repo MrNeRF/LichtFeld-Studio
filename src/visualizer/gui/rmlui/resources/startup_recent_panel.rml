@@ -34,7 +34,7 @@
   <div class="startup-recent-actions">
     <button id="startup-recent-open-other" type="button" class="btn btn--secondary"
             data-event-click="open_other">{{ open_other_label }}</button>
-    <button id="startup-recent-start-blank" type="button" class="btn btn--primary"
+    <button id="startup-recent-start-blank" type="button" class="btn btn--primary btn--prominent"
             data-event-click="start_blank">{{ start_blank_label }}</button>
   </div>
 

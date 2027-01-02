@@ -138,6 +138,10 @@ body.floating-panel {
     color: @{text_dim};
 }
 
+#close-btn:active {
+    box-shadow: inset 0 2dp 3dp @{alpha(black,0.32)};
+}
+
 #close-btn:hover {
     color: @{error};
     background-color: @{alpha(text,0.07)};
@@ -494,7 +498,7 @@ button:active:not([disabled]):not(:disabled):not(.disabled):not(.is-disabled),
 .context-menu-item:active:not(.disabled),
 .section-header:active,
 .select-chip:active:not(.disabled),
-.interactive-row:active:not(.disabled) {
+.interactive-row:active:not(.disabled):not([disabled]) {
     box-shadow: inset 0 2dp 3dp @{alpha(black,0.32)};
 }
 
@@ -530,6 +534,39 @@ button:active:not([disabled]):not(:disabled):not(.disabled):not(.is-disabled),
 .btn--primary:active {
     background-color: @{blend(surface,primary,button.tint_active)};
     border-color: @{primary};
+}
+
+/* Main actions use a solid accent. Compact selection controls stay tinted. */
+.modal-button-row .btn--primary,
+.training-action.btn--primary,
+.btn--prominent.btn--primary {
+    background-color: @{controls.accent};
+    border-color: transparent;
+    color: @{background};
+    font-weight: 600;
+}
+
+.training-action.btn--primary > img,
+.btn--prominent.btn--primary > img {
+    image-color: @{background};
+}
+
+.modal-button-row .btn--primary:hover:not([disabled]),
+.training-action.btn--primary:hover:not([disabled]),
+.btn--prominent.btn--primary:hover:not([disabled]) {
+    background-color: @{blend(primary,text,0.3)};
+}
+
+.modal-button-row .btn--primary:active:not([disabled]),
+.training-action.btn--primary:active:not([disabled]),
+.btn--prominent.btn--primary:active:not([disabled]) {
+    background-color: @{blend(primary,surface,0.18)};
+}
+
+.btn--prominent.btn--primary:focus-visible,
+.training-action.btn--primary:focus-visible,
+.btn--primary:focus-visible {
+    box-shadow: 0 0 0 1dp @{surface}, 0 0 0 2dp @{controls.accent};
 }
 
 .btn--success {

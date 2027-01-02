@@ -7,7 +7,7 @@
 
   <span class="section-label">@tr:scripts_panel.actions</span>
   <div class="sp-actions">
-    <button class="btn btn--primary"
+    <button class="btn btn--primary btn--prominent"
             data-event-click="reload_all"
             data-attrif-disabled="!has_scripts">@tr:scripts_panel.reload_all</button>
     <button class="btn btn--secondary"
@@ -35,7 +35,7 @@
           <label class="setting-label">
             <input type="checkbox"
                    data-attr-data-script-index="script.index"
-                   data-attrif-checked="script.enabled" />
+                   data-attrif-checked="script.enabled" class="setting-switch"><span/></input>
             <span class="sp-filename">{{ script.filename }}</span>
           </label>
           <button class="btn btn--secondary sp-reload-btn"

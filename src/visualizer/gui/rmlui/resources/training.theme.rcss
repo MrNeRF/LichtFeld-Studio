@@ -165,10 +165,6 @@
 .state-label, .psnr-reading { color: @{success}; }
 .state-dot.paused + .state-label { color: @{warning}; }
 .state-dot.error + .state-label { color: @{error}; }
-.training-action.btn--primary { background-color: @{controls.accent}; color: @{background}; border-color: transparent; font-weight: 600; }
-.training-action.btn--primary img { image-color: @{background}; }
-.training-action.btn--primary:hover { background-color: @{blend(primary,text,0.3)}; }
-.training-action.btn--primary:active { background-color: @{blend(primary,surface,0.18)}; }
 .training-view img { image-color: @{text_dim}; }
 .training-view .selected img { image-color: @{controls.accent}; }
 .window-picks, .chart-caption { background-color: @{background}; }

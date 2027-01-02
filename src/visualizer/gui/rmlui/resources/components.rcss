@@ -859,6 +859,19 @@ progress {
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
 }
 
+/* Dialog footers share the trainer's action height. Keep toolbars compact. */
+.rendering-simplify-actions > .btn,
+.ep-buttons > .btn,
+.impdlg-buttons > .btn,
+.m2s-buttons > .btn,
+.sp-actions > .btn,
+.confirm-buttons > .btn,
+.bugreport-submit {
+    box-sizing: border-box;
+    min-height: 27dp;
+    padding: 4dp 8dp;
+}
+
 /* <button> is no form control in RmlUi: its disabled attribute sets no :disabled. */
 .btn:disabled,
 .btn[disabled],
@@ -880,6 +893,11 @@ select:disabled,
     background-color: transparent;
 }
 
+.window-control,
+#close-btn,
+.interactive-row,
+.select-chip,
+.tab-close,
 .tab,
 .tab-nav,
 .menu-item,
@@ -898,6 +916,8 @@ button:active,
     transition: background-color 0.035s quadratic-out, border-color 0.035s quadratic-out;
 }
 
+button.window-control > img,
+#close-btn > img,
 .training-action > img,
 .icon-btn > img,
 .transport-btn > img,
@@ -906,6 +926,8 @@ button:active,
     transition: transform 0.115s cubic-out;
 }
 
+button.window-control:active:not([disabled]) > img,
+#close-btn:active > img,
 .training-action:active:not([disabled]) > img,
 .icon-btn:active:not(.disabled):not(.is-disabled):not([disabled]):not(:disabled) > img,
 .transport-btn:active:not(.disabled) > img,

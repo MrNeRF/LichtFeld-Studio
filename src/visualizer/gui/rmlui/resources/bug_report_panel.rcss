@@ -182,7 +182,7 @@
     margin: 1dp 5dp 0 0;
 }
 
-.bugreport-checkbox span {
+.bugreport-checkbox > span {
     flex: 1;
 }
 

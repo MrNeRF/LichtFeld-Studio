@@ -88,7 +88,7 @@
   <span class="m2s-error status-error" data-if="show_error">{{error_text}}</span>
 
   <div class="m2s-buttons">
-    <button class="btn btn--primary m2s-action-btn"
+    <button class="btn btn--primary btn--prominent m2s-action-btn"
             data-event-click="do_convert"
             data-attrif-disabled="!can_convert">@tr:mesh2splat.convert</button>
   </div>
