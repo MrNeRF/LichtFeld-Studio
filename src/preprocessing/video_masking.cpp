@@ -1567,7 +1567,9 @@ namespace lfs::preprocessing {
                                 };
                                 current_quality = quality_of(*prediction, raw_mask);
                                 const auto reason = recovery.observe(current_quality, kSam2MinIou, max_area, 3);
-                                if (current_quality.rejection(kSam2MinIou, max_area).empty())
+                                if (current_quality.absent())
+                                    last_good_mask = {};
+                                else if (current_quality.rejection(kSam2MinIou, max_area).empty())
                                     last_good_mask = prediction->low_res_logits.gt(0).to(DataType::Float32).reshape({1, 1, 256, 256});
                                 if (!reason.empty()) {
                                     detail::RecoveryQuality candidate_quality;

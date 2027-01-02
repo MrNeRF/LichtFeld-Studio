@@ -15,6 +15,8 @@ namespace lfs::preprocessing::detail {
         float iou = 0, object_score = 0, area = 0;
         bool empty = true;
 
+        bool absent() const { return object_score <= 0; }
+
         std::string_view rejection(float min_iou, float max_area) const {
             if (!(object_score > 0))
                 return "object_absent";
@@ -38,7 +40,7 @@ namespace lfs::preprocessing::detail {
                                  float min_iou, float max_area, int patience) {
             // An absent object is a valid tracking result. Reapplying its last
             // mask as a still prompt can lock onto the background instead.
-            if (quality.object_score <= 0 || quality.rejection(min_iou, max_area).empty()) {
+            if (quality.absent() || quality.rejection(min_iou, max_area).empty()) {
                 accept();
                 return "";
             }

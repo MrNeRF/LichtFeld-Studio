@@ -449,7 +449,7 @@ TEST(VideoMaskingPipeline, DirectFrameLoaderMatchesFileBackedMasking) {
     for (auto& f : mem_frames)
         f.image_path.clear();
 
-    auto run = [&](std::span<const VideoMaskFrame> seq, bool use_loader) {
+    auto run = [&](std::span<const VideoMaskFrame> seq, bool use_loader, bool blackout = false) {
         VideoMaskOptions opts;
         opts.profile = VideoMaskProfile::Subject;
         opts.direction = VideoMaskDirection::Forward;
@@ -463,19 +463,21 @@ TEST(VideoMaskingPipeline, DirectFrameLoaderMatchesFileBackedMasking) {
                 seed[y * 64 + x] = 1.0f;
         opts.prompt->mask = core::Tensor::from_vector(seed, {1, 1, 64, 64}, core::Device::CPU);
         if (use_loader) {
-            opts.load_frame = [&](size_t, cudaStream_t s) {
+            opts.load_frame = [&](size_t index, cudaStream_t s) {
                 auto gpu = cpu_hwc.to(core::Device::CUDA, s)
                                .to(core::DataType::Float32)
                                .div(255.0f)
                                .permute({2, 0, 1})
                                .contiguous();
                 gpu.set_stream(s);
-                return gpu;
+                return blackout && index == 1 ? gpu.mul(0) : gpu;
             };
         }
         std::mutex mu;
         std::map<size_t, std::vector<uint8_t>> masks;
-        opts.mask_ready = [&](size_t idx, const core::Tensor& mask, float, bool) {
+        opts.mask_ready = [&](size_t idx, const core::Tensor& mask, float, bool reliable) {
+            if (blackout && idx == 1)
+                EXPECT_FALSE(reliable);
             std::lock_guard lock(mu);
             const auto* p = mask.ptr<uint8_t>();
             masks[idx].assign(p, p + mask.numel());
@@ -488,6 +490,11 @@ TEST(VideoMaskingPipeline, DirectFrameLoaderMatchesFileBackedMasking) {
 
     const auto disk_masks = run(disk_frames, false);
     const auto mem_masks = run(mem_frames, true);
+    // A blank frame must not be re-seeded with the last foreground prompt.
+    const auto interrupted = run(mem_frames, true, true);
+    ASSERT_EQ(interrupted.size(), 3u);
+    EXPECT_TRUE(std::ranges::all_of(interrupted.at(1), [](uint8_t v) { return v == 0; }));
+    EXPECT_TRUE(std::ranges::any_of(interrupted.at(2), [](uint8_t v) { return v != 0; }));
     ASSERT_EQ(disk_masks.size(), 3u);
     ASSERT_EQ(mem_masks.size(), 3u);
     for (size_t i = 0; i < 3; ++i) {
