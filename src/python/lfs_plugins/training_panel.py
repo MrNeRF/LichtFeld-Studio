@@ -1560,8 +1560,9 @@ class TrainingPanel(Panel):
             speed = _rate_tracker.get_rate()
             return f"{speed:.1f} {tr('workspace.speed')}" if speed > 0 else ""
 
-        def _splat_count(count):
-            return f"{count:,} {tr('workspace.splats')}"
+        def _splat_count(count, *, additional=False):
+            value = f"{count:,}"
+            return tr("workspace.splats").format(count="+" + value if additional else value)
 
         def _limits():
             params = p()
@@ -1583,7 +1584,7 @@ class TrainingPanel(Panel):
 
         model.bind_func("room_percent", _room_percent)
         model.bind_func("room_capacity", lambda: f"{self._densify_vram['capacity']:,}" if self._densify_vram else "")
-        model.bind_func("room_splats", lambda: "+" + _splat_count(_densify_vram()[1]))
+        model.bind_func("room_splats", lambda: _splat_count(_densify_vram()[1], additional=True))
         model.bind_func("room_gib", lambda: (
             f"{_densify_vram()[1] * self._densify_vram['bytes_per_gaussian'] / 2**30:.2f} GiB {tr('workspace.left')}"
             if self._densify_vram else ""))

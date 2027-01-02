@@ -83,7 +83,7 @@
   "workspace.refine": "At last refinement",
   "workspace.capacity": "Capacity",
   "workspace.left": "left",
-  "workspace.splats": "splats",
+  "workspace.splats": "{count} splats",
   "workspace.setup": "Training setup",
   "workspace.images": "Images & masks",
   "workspace.geometry": "Geometry",
