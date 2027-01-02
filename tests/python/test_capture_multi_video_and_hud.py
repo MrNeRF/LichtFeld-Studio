@@ -2874,18 +2874,19 @@ def test_unreadable_legacy_preferences_never_publish_defaults(tmp_path, monkeypa
 
     with monkeypatch.context() as blocked:
         blocked.setattr(type(legacy), "read_text", denied)
-        assert not prefs.use_legacy_windows()
+        assert prefs.read_preferences()["recent_captures"] == []
         assert prefs.slam_work_directory() == ""
         assert not current.exists()
         for update, value in ((prefs.set_slam_work_directory, "new"),
-                              (prefs.set_use_legacy_windows, False),
                               (prefs.record_recent_capture, "clip.mp4")):
             with pytest.raises(OSError):
                 update(value)
             assert not current.exists()
 
     assert legacy.read_text() == original
-    assert prefs.use_legacy_windows()
+    recovered = prefs.read_preferences()
+    assert "use_legacy_windows" not in recovered
+    assert recovered["slam_work_directory"] == "kept"
     assert prefs.slam_work_directory() == "kept"
     assert json.loads(current.read_text())["slam_work_directory"] == "kept"
 
