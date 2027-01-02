@@ -371,6 +371,7 @@ add_library(lfs_io STATIC
         mesh/openmesh_bridge.cpp
         mesh/texture_loader.hpp
         mesh/texture_loader.cpp
+        host_memory.cpp
         cache_image_loader.cpp
         nvcodec_image_loader.hpp
         nvcodec_image_loader.cpp
