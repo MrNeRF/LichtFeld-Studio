@@ -44,7 +44,7 @@ namespace fast_lfs::rasterization {
             const uint n_visible,
             const uint width,
             const uint height,
-            const uint grid_width) {
+            const uint grid_width, const bool visibility_only) {
             auto block = cg::this_thread_block();
             const uint tile_idx = block.group_index().x;
             const uint thread_rank = block.thread_rank();
@@ -203,6 +203,8 @@ namespace fast_lfs::rasterization {
                             const float alpha = kernels::clamped_alpha(unclamped);
                             contributed = true;
                             T *= kernels::rcp_approx(1.0f - alpha);
+                            if (visibility_only)
+                                return T * alpha;
                             const float3 delta = (T * alpha) * (color - behind);
                             behind = alpha * color + (1.0f - alpha) * behind;
                             return dot(delta, delta);
@@ -226,7 +228,7 @@ namespace fast_lfs::rasterization {
 
     void accumulate_pop_scores(const ForwardContext& ctx, int width, int height,
                                const float* background, const float* background_image,
-                               double* scores, size_t n_primitives, cudaStream_t stream) {
+                               double* scores, size_t n_primitives, cudaStream_t stream, bool visibility_only) {
         stream = lfs::resolve_stream(stream);
         if (ctx.n_instances == 0)
             return;
@@ -245,7 +247,7 @@ namespace fast_lfs::rasterization {
             primitive.projected_geometry, primitive.projected_attrs,
             tile.n_contributions, tile.final_transmittance,
             background, background_image, scores, static_cast<uint>(ctx.n_instances), static_cast<uint>(n_primitives),
-            static_cast<uint>(ctx.n_visible), static_cast<uint>(width), static_cast<uint>(height), grid_width);
+            static_cast<uint>(ctx.n_visible), static_cast<uint>(width), static_cast<uint>(height), grid_width, visibility_only);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.pop_scores");
     }
 } // namespace fast_lfs::rasterization

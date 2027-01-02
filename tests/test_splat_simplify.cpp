@@ -750,6 +750,71 @@ TEST(SplatSimplify, AllowsOpacityPruneToFinishBelowTarget) {
     ASSERT_EQ((*result)->size(), 2u);
 }
 
+TEST(SplatSimplify, SparsePreservesTargetAndUsesViewWeights) {
+    RefInput input;
+    input.app_dim = 3;
+    for (int i = 0; i < 10; ++i) {
+        input.means.insert(input.means.end(), {double(i), 0, 0});
+        input.rotation_raw.insert(input.rotation_raw.end(), {1, 0, 0, 0});
+        input.scaling_raw.insert(input.scaling_raw.end(), {0, 0, 0});
+        input.opacity_raw.push_back(i < 5 ? -6.0 : 0.0);
+        input.appearance.insert(input.appearance.end(), {double(i), 0, 0});
+    }
+    auto source = make_test_splat(input, 0);
+    using namespace lfs::core;
+    SplatSimplifyOptions opts{.ratio = 0.75, .method = SplatSimplifyMethod::Sparse};
+    auto reduced = simplify_splats(*source, opts);
+    ASSERT_TRUE(reduced) << reduced.error();
+    EXPECT_EQ((*reduced)->size(), 8u);
+    EXPECT_EQ(mean_from_output_row(**reduced, 0)[0], 0);
+    EXPECT_EQ(mean_from_output_row(**reduced, 3)[0], 5);
+    opts.ratio = 0.1;
+    EXPECT_FALSE(simplify_splats(*source, opts));
+    auto merge_only = opts;
+    merge_only.method = SplatSimplifyMethod::SparseMerge;
+    auto isolated = simplify_splats(*source, merge_only);
+    ASSERT_TRUE(isolated) << isolated.error();
+    ASSERT_EQ((*isolated)->size(), 1u);
+    EXPECT_FALSE(simplify_requires_views(10, merge_only));
+    auto history = simplify_splats_with_history(*source, merge_only);
+    ASSERT_TRUE(history) << history.error();
+    EXPECT_EQ(history->merge_tree.leaf_count(), 10);
+    EXPECT_EQ(history->merge_tree.final_roots.size(), 1u);
+    EXPECT_EQ(history->merge_tree.merge_count() + history->merge_tree.pruned_leaf_ids.size(), 9u);
+    EXPECT_EQ(history->splat->means_raw().to_vector(), (*isolated)->means_raw().to_vector());
+    std::array<double, 10> weights{};
+    auto invisible = simplify_splats(*source, opts, {}, weights);
+    ASSERT_FALSE(invisible);
+    EXPECT_EQ(invisible.error(), "No visible splats in the supplied views");
+    weights[7] = weights[8] = weights[9] = 1;
+    auto right = simplify_splats(*source, opts, {}, weights);
+    ASSERT_TRUE(right) << right.error();
+    ASSERT_EQ((*right)->size(), 1u);
+    EXPECT_GT(mean_from_output_row(**right, 0)[0], 7);
+    EXPECT_LT(mean_from_output_row(**right, 0)[0], 9);
+    EXPECT_EQ(source->size(), 10u);
+    EXPECT_FALSE(simplify_splats(*source, opts, [](float, const std::string&) { return false; }, weights));
+}
+
+TEST(SplatSimplify, SparseMergesDisjointNearestPairsInOrder) {
+    const RefInput input{.means = {0, 0, 0, 10, 0, 0, 10.5, 0, 0, 1, 0, 0},
+                         .scaling_raw = std::vector<double>(12, -2),
+                         .rotation_raw = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+                         .opacity_raw = std::vector<double>(4, 0),
+                         .appearance = {1, 0, 0, 2, 0, 0, 4, 0, 0, 7, 0, 0},
+                         .app_dim = 3};
+    auto source = make_test_splat(input, 0);
+    SplatSimplifyOptions opts{.ratio = 0.5, .method = lfs::core::SplatSimplifyMethod::Sparse};
+    auto result = lfs::core::simplify_splats(*source, opts);
+    ASSERT_TRUE(result) << result.error();
+    ASSERT_EQ((*result)->size(), 2u);
+    EXPECT_NEAR(mean_from_output_row(**result, 0)[0], 10.25, 1.e-5);
+    EXPECT_NEAR(mean_from_output_row(**result, 1)[0], 0.5, 1.e-5);
+    EXPECT_NEAR(appearance_row(**result, 0)[0], 3, 1.e-5);
+    EXPECT_NEAR(opacity_from_output_row(**result, 1), 0.75, 1.e-5);
+    expect_mat3_near(covariance_from_output_row(**result, 0), reference_moment_match(input, 1, 2).sigma, 8e-4);
+}
+
 TEST(SplatSimplify, HistoryTracksMultiPassVoxelMergeTree) {
     RefInput input{
         .means = {

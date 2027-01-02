@@ -78,7 +78,8 @@ namespace lfs::app {
                         {"live_holders", std::move(holders)}};
         }
 
-        constexpr std::array<std::string_view, 11> kRuntimeJobIds = {
+        constexpr std::array<std::string_view, 12> kRuntimeJobIds = {
+            "splat.simplify",
             "collision.main",
             "editor.python",
             "shader.compile",
@@ -121,6 +122,8 @@ namespace lfs::app {
                 return LOC("runtime.apriltag_scan");
             if (job_id == "camera.selection")
                 return LOC("scene.camera_selection");
+            if (job_id == "splat.simplify")
+                return LOC("rendering_panel.section_simplify");
             if (job_id == "collision.main")
                 return "Collision";
             if (job_id == "editor.python") {
@@ -813,16 +816,16 @@ namespace lfs::app {
                                  "conversion",
                                  "GUI manager is not initialized"));
             }
-            if (job_id == "collision.main") {
+            if (job_id == "collision.main" || job_id == "splat.simplify") {
                 if (!gui)
-                    return unavailable_job_json("collision.main", "Collision", "conversion", "GUI manager is not initialized");
-                const auto state = gui->asyncTasks().collisionJob();
+                    return unavailable_job_json(job_id, runtime_job_label(job_id), "conversion", "GUI manager is not initialized");
+                const auto state = job_id == "collision.main" ? gui->asyncTasks().collisionJob() : gui->asyncTasks().splatSimplifyJob();
                 const bool active = state && state->running();
                 const std::string status = !state ? "idle" : active                                  ? "running"
                                                          : state->status == vis::JobStatus::Failed   ? "failed"
                                                          : state->status == vis::JobStatus::Canceled ? "cancelled"
                                                                                                      : "finished";
-                return json{{"id", "collision.main"}, {"label", "Collision"}, {"kind", "conversion"}, {"active", active}, {"status", status}, {"outcome", status}, {"progress", state ? state->progress : 0.f}, {"stage", state ? state->stage : ""}, {"error", state ? state->error : ""}, {"cancel_supported", active}, {"actions", {{"cancel", active}, {"start", false}, {"pause", false}, {"resume", false}, {"dismiss", false}}}};
+                return json{{"id", job_id}, {"label", runtime_job_label(job_id)}, {"kind", "conversion"}, {"active", active}, {"status", status}, {"outcome", status}, {"progress", state ? state->progress : 0.f}, {"stage", state ? state->stage : ""}, {"error", state ? state->error : ""}, {"cancel_supported", active}, {"actions", {{"cancel", active}, {"start", false}, {"pause", false}, {"resume", false}, {"dismiss", false}}}};
             }
             if (job_id == "operator.modal") {
                 return operator_modal_job_json();
@@ -1184,6 +1187,12 @@ namespace lfs::app {
                 return {};
             }
 
+            if (job_id == "splat.simplify") {
+                if (action != "cancel" || !gui || !gui->asyncTasks().isSplatSimplifyActive())
+                    return std::unexpected("No active simplification to cancel");
+                gui->asyncTasks().cancelSplatSimplify();
+                return {};
+            }
             if (job_id == "collision.main") {
                 if (action != "cancel" || !gui)
                     return std::unexpected("Collision supports cancel only while the GUI is active");

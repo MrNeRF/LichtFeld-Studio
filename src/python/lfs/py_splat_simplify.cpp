@@ -4,6 +4,7 @@
 
 #include "py_splat_simplify.hpp"
 
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/scene.hpp"
 #include "core/splat_simplify.hpp"
@@ -11,7 +12,10 @@
 #include "py_splat_data.hpp"
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
+#include "visualizer/gui/gui_manager.hpp"
+#include "visualizer/post_work_utils.hpp"
 
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -113,6 +117,18 @@ namespace lfs::python {
 
     } // namespace
 
+    // Resolve the source and submit the job in the same viewer turn as the training check.
+    template <class F>
+    static auto on_simplify_viewer(F&& fn) {
+        nb::gil_scoped_release release;
+        auto* viewer = get_visualizer();
+        if (!viewer || viewer->isOnViewerThread())
+            return fn();
+        return vis::post_work_and_wait(
+            [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+            std::forward<F>(fn), []() -> std::invoke_result_t<F> { throw std::runtime_error("Viewer is shutting down"); });
+    }
+
     void register_splat_simplify(nb::module_& m) {
         nb::class_<PySplatSimplifyMergeTree>(m, "SplatSimplifyMergeTree")
             .def_prop_ro("source_means", &PySplatSimplifyMergeTree::source_means,
@@ -166,39 +182,75 @@ namespace lfs::python {
                          "Merge tree describing how the output was formed");
 
         m.def(
+            "splat_simplify_source_name", [](const std::string& source_name) {
+                return on_simplify_viewer([&]() -> std::string {
+                    auto* scene = get_application_scene();
+                    if (!scene)
+                        return {};
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    return source ? (*source)->name : std::string{};
+                });
+            },
+            nb::arg("source_name"), "Resolve a splat or displayed PLY sequence frame. Return an empty name if unavailable.");
+
+        m.def(
+            "sparse_simplify_status",
+            [](const std::string& source_name, double ratio, const std::string& method) {
+                const auto mode = core::parse_simplify_method(method);
+                if (mode == core::SplatSimplifyMethod::Voxel || !(ratio > 0 && ratio <= 1))
+                    throw std::invalid_argument("Expected a SPARSE method and a ratio in (0, 1]");
+                return on_simplify_viewer([&]() -> std::pair<std::string, size_t> {
+                    auto* scene = get_application_scene();
+                    auto* gui = get_gui_manager();
+                    if (!gui || !scene)
+                        return {LOC("scene.sparse_model"), 0};
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    if (!source)
+                        return {std::string(source.error().user_message()), 0};
+                    auto views = gui->asyncTasks().sparseViews(*scene, **source, {.ratio = ratio, .method = mode});
+                    if (!views)
+                        return {std::string(views.error().user_message()), 0};
+                    return {"", views->size()};
+                });
+            },
+            nb::arg("source_name"), nb::arg("ratio"), nb::arg("method") = "sparse",
+            "Return (localized blocking reason or empty string, number of training cameras SPARSE will use).");
+
+        m.def(
             "simplify_splats",
             [](const std::string& source_name,
                double ratio,
                float lod_base,
-               float opacity_prune_threshold) {
+               float opacity_prune_threshold, const std::string& method) {
                 validate_simplify_ratio(ratio);
-                auto* scene = get_application_scene();
-                if (!scene)
-                    throw std::runtime_error("No scene available");
-
-                const auto* node = scene->getNode(source_name);
-                const bool is_sequence = node && node->type == core::NodeType::PLY_SEQUENCE;
-                const bool has_splat_model = node && node->type == core::NodeType::SPLAT && node->model;
-                if (!is_sequence && !has_splat_model)
-                    throw std::runtime_error("No splat node named '" + source_name + "'");
-
-                if (invoke_splat_simplify_active())
-                    throw std::runtime_error("A splat simplification is already running");
-
                 core::SplatSimplifyOptions opts;
+                opts.method = core::parse_simplify_method(method);
+                if (opts.method != core::SplatSimplifyMethod::Voxel && !(ratio > 0 && ratio <= 1 && opacity_prune_threshold >= 0 && opacity_prune_threshold <= 1))
+                    throw std::invalid_argument("Invalid retention ratio or opacity threshold");
                 opts.ratio = ratio;
                 opts.lod_base = lod_base;
                 opts.opacity_prune_threshold = opacity_prune_threshold;
-                {
-                    nb::gil_scoped_release release;
-                    invoke_splat_simplify_start(source_name, opts);
-                }
+                on_simplify_viewer([&] {
+                    auto* scene = get_application_scene();
+                    if (!scene)
+                        throw std::runtime_error("No scene available");
+
+                    auto source = vis::gui::AsyncTaskManager::simplifySource(*scene, source_name);
+                    if (!source)
+                        throw std::runtime_error(std::string(source.error().user_message()));
+
+                    if (invoke_splat_simplify_active())
+                        throw std::runtime_error("A splat simplification is already running");
+
+                    invoke_splat_simplify_start((*source)->name, opts);
+                });
             },
             nb::arg("source_name"),
             nb::arg("ratio") = 0.1,
             nb::arg("lod_base") = 2.0f,
             nb::arg("opacity_prune_threshold") = 0.1f,
-            "Simplify a splat node asynchronously and create a new output node.");
+            nb::arg("method") = "voxel",
+            "Create a simplified node asynchronously using voxel, sparse (view-aware) or sparse-merge (without cameras).");
 
         m.def(
             "simplify_splat_data_with_history",

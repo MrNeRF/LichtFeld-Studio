@@ -4543,6 +4543,60 @@ namespace lfs::vis {
         EXPECT_TRUE(manager.getSelectedNodeIds().empty());
     }
 
+    TEST_F(ScenePanelRefreshTest, SimplifyResolvesOnlyDisplayedSequenceFrames) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+        const auto group = scene.addPlySequence("Sequence", core::NULL_NODE, 2);
+        const auto hidden = scene.addSplat("Hidden", lfs::test::licht::make_splat(10), group);
+        const auto displayed = scene.addSplat("Displayed", lfs::test::licht::make_splat(20), group);
+        scene.setNodeVisibility(hidden, false);
+        const auto source = tasks.simplifySource(scene, "Sequence");
+        ASSERT_TRUE(source) << source.error().user_message();
+        EXPECT_EQ((*source)->id, displayed);
+        const core::SplatSimplifyOptions options{.ratio = 0.1, .method = core::SplatSimplifyMethod::SparseMerge};
+        EXPECT_TRUE(tasks.sparseViews(scene, **source, options));
+        EXPECT_FALSE(tasks.simplifySource(scene, "Hidden"));
+        scene.setNodeVisibility(group, false);
+        EXPECT_FALSE(tasks.simplifySource(scene, "Sequence"));
+        EXPECT_FALSE(tasks.simplifySource(scene, "Displayed"));
+        tasks.startSplatSimplify("Sequence", options);
+        EXPECT_FALSE(tasks.isSplatSimplifyActive());
+        EXPECT_EQ(tasks.getSplatSimplifyError(), LOC("scene.simplify_sequence_frame_unavailable"));
+    }
+
+    TEST_F(ScenePanelRefreshTest, SparseBlocksTrainingOnlyWhileUsingViews) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        scene.addSplat("Source", lfs::test::licht::make_splat(20));
+        addCamera(scene, "Train", core::NULL_NODE, {}, 101);
+        auto* const trainer = viewer_->getTrainerManager();
+        trainer->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+        for (const double ratio : {0.1, 0.5}) {
+            tasks.startSplatSimplify("Source", {.ratio = ratio, .method = core::SplatSimplifyMethod::Sparse});
+            ASSERT_TRUE(tasks.isSplatSimplifyActive()) << tasks.getSplatSimplifyError();
+            if (ratio == 0.1) {
+                ASSERT_FALSE(trainer->canPerform(TrainingAction::Start));
+                const auto started = viewer_->startTraining();
+                ASSERT_FALSE(started);
+                EXPECT_EQ(started.error(), LOC("scene.sparse_training"));
+                EXPECT_EQ(trainer->getActionBlockedReason(TrainingAction::Resume), LOC("scene.sparse_training"));
+                EXPECT_FALSE(viewer_->isTrainingStartPending());
+                EXPECT_EQ(trainer->getState(), TrainingState::Ready);
+            } else {
+                EXPECT_TRUE(trainer->getResourceBlockedReason(TrainingAction::Start).empty());
+            }
+            tasks.cancelSplatSimplify();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (tasks.isSplatSimplifyActive() && std::chrono::steady_clock::now() < deadline) {
+                tasks.pollSplatSimplifyCompletion();
+                std::this_thread::yield();
+            }
+            ASSERT_FALSE(tasks.isSplatSimplifyActive());
+            EXPECT_TRUE(trainer->getResourceBlockedReason(TrainingAction::Start).empty());
+            EXPECT_TRUE(trainer->getResourceBlockedReason(TrainingAction::Resume).empty());
+        }
+    }
+
     TEST_F(ScenePanelRefreshTest, EveryNUsesImageCandidatesAndIgnoresUnrelatedRenderChanges) {
         auto& scene = viewer_->getSceneManager()->getScene();
         const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 6);

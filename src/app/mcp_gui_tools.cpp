@@ -31,6 +31,7 @@
 #include "core/scene.hpp"
 #include "core/scene_export_path.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/splat_simplify.hpp"
 #include "core/tensor.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/colmap.hpp"
@@ -3004,6 +3005,24 @@ namespace lfs::app {
             settings.validate();
             return settings;
         };
+        registry.register_tool(
+            McpTool{.name = "scene.simplify_splats",
+                    .description = "Simplify one named splat into a new node. Use sparse for view-aware pruning or sparse-merge to merge without cameras. Observe splat.simplify.",
+                    .input_schema = {.type = "object", .properties = json{{"source_name", {{"type", "string"}}}, {"method", {{"type", "string"}, {"enum", {"voxel", "sparse", "sparse-merge"}}}}, {"ratio", {{"type", "number"}, {"exclusiveMinimum", 0}, {"maximum", 1}}}}, .required = {"source_name", "ratio"}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl](const json& args) -> json {
+                const auto ratio = args.at("ratio").get<double>();
+                if (!(ratio > 0 && ratio <= 1))
+                    throw std::invalid_argument("Invalid retention ratio");
+                const auto method = core::parse_simplify_method(args.value("method", "voxel"));
+                return post_and_wait(viewer, [viewer_impl, source = args.at("source_name").get<std::string>(), ratio, method]() -> json {
+                    auto* gui = viewer_impl->getGuiManager();
+                    if (!gui || gui->asyncTasks().isSplatSimplifyActive())
+                        throw std::runtime_error("Splat simplification unavailable");
+                    gui->asyncTasks().startSplatSimplify(source, {.ratio = ratio, .method = method});
+                    return json{{"job_id", "splat.simplify"}};
+                });
+            });
         registry.register_tool(
             McpTool{.name = "scene.export_collision",
                     .description = "Export a collision node UUID to a .voxel.json/.voxel.bin pair or an .obj mesh, chosen by the path suffix; low_poly simplifies the .obj mesh. Caller approves replacing existing files",

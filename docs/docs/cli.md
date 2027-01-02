@@ -39,6 +39,23 @@ LichtFeld-Studio convert scene.licht scene.spz --sh-degree 2
 Referenced RAD data is loaded at full detail; unrelated checkpoints and Undo history are excluded.
 `LichtFeld-Studio convert --capabilities` prints `visible-project-splats-v1` when this export is supported.
 
+## Simplify a splat model
+
+Right-click a splat in the scene tree and open **Splat Simplify** to create a new node. The original keeps its visibility. Hide one of the nodes to compare them. The CLI requires one input file and a distinct, untiled splat output. RAD output uses the Bhatt builder. Simplification processes the full model in memory. Voxel merging remains the default. Both [SPARSE](https://ldenninger.github.io/sparse-gs/) modes work on static splats without retraining.
+
+```sh
+LichtFeld-Studio convert model.ply small.ply --simplify sparse-merge --keep-ratio 0.1
+LichtFeld-Studio convert model.ply visible.ply --simplify sparse --keep-ratio 0.1 --simplify-cameras dataset/sparse/0
+```
+
+- `sparse-merge` applies opacity cleanup and repeated nearest-pair merging without cameras. It can reduce a standalone model to any positive target. It does not account for occlusion.
+- `sparse` first estimates visibility with FastGS. It skips this step if the minimum survivor count already covers the model (normally at least one third retained). Otherwise the CLI reads COLMAP camera and pose metadata, orders images by name and holds out every eighth view starting with the first. Supply a model in the same coordinate system as the cameras. The GUI uses enabled training cameras in the model frame. Both paths support global-shutter pinhole cameras, including radial distortion supported by FastGS. No photographs are required. The camera path is not opened when the visibility pass is skipped. Training and view-aware simplification cannot run concurrently in the GUI.
+- `voxel` uses spatial grouping. The target is approximate.
+
+The ratio is the fraction **kept**. For SPARSE, 0.1 keeps 10% rounded to the nearest whole splat, with a minimum of one. Merge-only results can differ from view-aware results at the same target.
+
+Python `lichtfeld.simplify_splats("Model", ratio=0.1, method="sparse-merge")` and the GUI MCP tool `scene_simplify_splats` accept the same method names. Pass `source_name`, `method` and `ratio` to MCP and monitor or cancel the returned `splat.simplify` job. Check its outcome even if the request returned a job ID. A missing model or incompatible cameras produce a failed job without creating a node.
+
 ## Train a synchronized multiview capture
 
 ```sh

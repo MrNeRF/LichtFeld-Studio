@@ -1515,8 +1515,20 @@ class SplatSimplifyResult:
     def merge_tree(self) -> SplatSimplifyMergeTree:
         """Merge tree describing how the output was formed"""
 
-def simplify_splats(source_name: str, ratio: float = 0.1, lod_base: float = 2.0, opacity_prune_threshold: float = 0.10000000149011612) -> None:
-    """Simplify a splat node asynchronously and create a new output node."""
+def splat_simplify_source_name(source_name: str) -> str:
+    """
+    Resolve a splat or displayed PLY sequence frame. Return an empty name if unavailable.
+    """
+
+def sparse_simplify_status(source_name: str, ratio: float, method: str = 'sparse') -> tuple[str, int]:
+    """
+    Return (localized blocking reason or empty string, number of training cameras SPARSE will use).
+    """
+
+def simplify_splats(source_name: str, ratio: float = 0.1, lod_base: float = 2.0, opacity_prune_threshold: float = 0.10000000149011612, method: str = 'voxel') -> None:
+    """
+    Create a simplified node asynchronously using voxel, sparse (view-aware) or sparse-merge (without cameras).
+    """
 
 def simplify_splat_data_with_history(source: scene.SplatData, ratio: float = 0.1, lod_base: float = 2.0, opacity_prune_threshold: float = 0.10000000149011612, progress: object | None = None) -> SplatSimplifyResult:
     """

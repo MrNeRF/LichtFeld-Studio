@@ -57,19 +57,6 @@ def _install_lf_stub(monkeypatch):
         def get_node(self, name):
             return state.nodes.get(name)
 
-        def get_node_by_id(self, node_id):
-            return state.nodes.get(node_id)
-
-        def is_node_effectively_visible(self, node_id):
-            node = self.get_node_by_id(node_id)
-            return node is None or (
-                node.visible and self.is_node_effectively_visible(node.parent_id))
-
-        def get_visible_nodes(self):
-            return [node for key, node in state.nodes.items()
-                    if isinstance(key, int) and node.type == node_type.SPLAT
-                    and self.is_node_effectively_visible(key)]
-
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
     lf_stub.ui = SimpleNamespace(
@@ -88,6 +75,7 @@ def _install_lf_stub(monkeypatch):
     lf_stub.get_current_view = lambda: SimpleNamespace(width=1920, height=1080)
     lf_stub.get_scene = lambda: _SceneStub()
     lf_stub.get_selected_node_name = lambda: state.selected_name
+    lf_stub.splat_simplify_source_name = lambda name: name
     lf_stub.simplify_splats = lambda name, **kwargs: state.simplify_calls.append((name, kwargs))
     lf_stub.cancel_splat_simplify = lambda: setattr(state, "cancel_calls", state.cancel_calls + 1)
     lf_stub.is_splat_simplify_active = lambda: state.active
@@ -112,6 +100,51 @@ def rendering_panel_module(monkeypatch):
     state = _install_lf_stub(monkeypatch)
     module = import_module("lfs_plugins.splat_simplify_panel")
     return module, state
+
+
+def test_sparse_localizes_invisible_model(rendering_panel_module):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+    state.error = "No visible splats in the supplied views"
+    panel._sync_simplify_task_state(force=True)
+    assert panel._simplify_error_text == "scene.sparse_invisible"
+
+
+def test_sparse_checks_native_availability_before_start(rendering_panel_module, monkeypatch):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+    state.selected_name = "Patio"
+    state.nodes["Patio"] = _make_splat_node(module.lf.scene.NodeType.SPLAT, "Patio", 100)
+    def status(name, ratio, method):
+        if method == "sparse-merge" or ratio == 0.5:
+            return "", 0
+        return ("", cameras) if cameras else ("No cameras", 0)
+
+    cameras = 0
+    monkeypatch.setattr(module.lf, "sparse_simplify_status", status, raising=False)
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: "Cameras: {count}" if key == "scene.sparse_views" else key)
+    panel._refresh_simplify_source(force=True)
+    panel._set_method("sparse")
+    assert panel._sparse_hint == "scene.sparse_skip_views"
+    panel._set_simplify_target_count(10)
+    assert panel._sparse_issue == "No cameras" and not panel._sparse_hint
+    panel._start_simplify()
+    assert not state.simplify_calls
+    cameras = 71
+    panel._refresh_sparse_status()
+    assert panel._sparse_hint == "Cameras: 71" and panel._can_run_simplify()
+    panel._set_simplify_target_count(50)
+    assert panel._sparse_hint == "scene.sparse_skip_views"
+    panel._start_simplify()
+    assert state.simplify_calls[0][1]["method"] == "sparse"
+    panel._set_method("sparse-merge")
+    assert panel._sparse_hint == "scene.sparse_merge_hint"
+    panel._set_simplify_target_count(10)
+    panel._start_simplify()
+    assert state.simplify_calls[1][1]["method"] == "sparse-merge"
+    assert state.simplify_calls[1][1]["ratio"] == pytest.approx(0.1)
 
 
 def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_panel_module):
@@ -150,6 +183,7 @@ def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_pa
             {
                 "ratio": pytest.approx(100_000 / 608_640),
                 "lod_base": pytest.approx(3.5),
+                "method": "voxel",
                 "opacity_prune_threshold": pytest.approx(0.35),
             },
         )
@@ -303,17 +337,8 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     module, state = rendering_panel_module
     from lichtfeld import scene
     state.selected_name = "Sequence"
-    state.nodes["Sequence"] = SimpleNamespace(
-        type=scene.NodeType.PLY_SEQUENCE, visible=True, id=3, parent_id=-1)
-    state.nodes[3] = state.nodes['Sequence']
-    state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
-    state.nodes[1].visible = False
-    state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
-    state.nodes[2].visible = True
-    for frame_id in (1, 2):
-        state.nodes[frame_id].id = frame_id
-        state.nodes[frame_id].parent_id = 3
-        state.nodes[state.nodes[frame_id].name] = state.nodes[frame_id]
+    state.nodes["displayed"] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
+    module.lf.splat_simplify_source_name = lambda name: "displayed" if name == "Sequence" else ""
     panel = module.SplatSimplifyPanel()
     panel._refresh_simplify_source(force=True)
     panel._start_simplify()
@@ -325,7 +350,7 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     assert not panel._can_run_simplify()
 
     state.selected_name = "Sequence"
-    state.nodes[3].visible = False
+    module.lf.splat_simplify_source_name = lambda name: ""
     panel._refresh_simplify_source(force=True)
     assert not panel._can_run_simplify()
 

@@ -14,6 +14,7 @@
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "core/slam_capture_path.hpp"
+#include "core/splat_simplify.hpp"
 #include "core/user_paths.hpp"
 #include "io/exporter.hpp"
 #include "io/project_path.hpp"
@@ -2912,6 +2913,9 @@ namespace {
         namespace param = lfs::core::param;
 
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
+        ::args::ValueFlag<std::string> simplify(parser, "method", "Simplify one model using voxel, sparse (view-aware) or sparse-merge (no views)", {"simplify"});
+        ::args::ValueFlag<double> retention(parser, "ratio", "Fraction of splats to keep (0,1]", {"keep-ratio"});
+        ::args::ValueFlag<std::string> cameras(parser, "directory", "Aligned COLMAP sparse directory containing cameras and images metadata", {"simplify-cameras"});
         ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
         ::args::ValueFlag<double> output_fps(parser, "fps", "Frame rate of an animated delivery file", {"output-fps"});
         ::args::ValueFlag<double> motion_tolerance(parser, "units", "Maximum sampled position error for temporal motion conversion", {"motion-tolerance"});
@@ -2967,6 +2971,18 @@ namespace {
             return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
         };
         param::ConvertParameters params;
+        if (simplify || retention || cameras) {
+            if (!simplify || !retention || !(::args::get(retention) > 0 && ::args::get(retention) <= 1))
+                return std::unexpected("Specify --simplify voxel|sparse|sparse-merge and --keep-ratio in (0,1]");
+            try {
+                params.simplify = lfs::core::SplatSimplifyOptions{.ratio = ::args::get(retention), .method = lfs::core::parse_simplify_method(::args::get(simplify))};
+            } catch (const std::invalid_argument& e) { return std::unexpected(e.what()); }
+            if (cameras) {
+                if (params.simplify->method != lfs::core::SplatSimplifyMethod::Sparse)
+                    return std::unexpected("--simplify-cameras requires sparse");
+                params.simplify_cameras = lfs::core::utf8_to_path(::args::get(cameras));
+            }
+        }
         params.input_path = lfs::core::utf8_to_path(::args::get(input));
         params.sh_degree = sh_degree ? ::args::get(sh_degree) : -1;
         params.spz_version = spz_version ? ::args::get(spz_version) : 4;

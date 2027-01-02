@@ -1782,6 +1782,10 @@ namespace lfs::vis {
         if ((action == TrainingAction::Start || action == TrainingAction::Resume) &&
             viewer_ && viewer_->jobs().anyRunning(JobType::AssistedMask))
             return LOC("image_preview.sam_training_blocked");
+        if ((action == TrainingAction::Start || action == TrainingAction::Resume) && viewer_) {
+            if (const auto* gui = viewer_->getGuiManager(); gui && gui->asyncTasks().activeSimplificationUsesViews())
+                return LOC("scene.sparse_training");
+        }
         if (action == TrainingAction::Start && trainer_ && !trainer_->isInitialized() && viewer_) {
             if (const auto* const gui = viewer_->getGuiManager();
                 gui && gui->asyncTasks().activeCameraSelectionMutatesTrainingMask()) {

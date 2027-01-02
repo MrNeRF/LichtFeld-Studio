@@ -123,6 +123,7 @@ set(TRAINING_NEW_SOURCES
     rasterization/fast_rasterizer.cpp
     rasterization/gsplat_rasterizer.cpp
     rasterization/pop_scores.cpp
+    splat_simplify.cpp
     components/config_serialization.cpp
     components/bilateral_grid.cpp
     components/ppisp.cpp

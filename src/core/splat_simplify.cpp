@@ -1,18 +1,24 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-FileCopyrightText: 2026 The SPARSE Authors
  *
- * SPDX-License-Identifier: GPL-3.0-or-later */
+ * SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0 */
 
 #include "core/splat_simplify.hpp"
 #include "core/splat_simplify_history.hpp"
 
+#include "core/camera.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
+#include "core/native_lens.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/temporal_playback.hpp"
 
+#include "core/camera_selection_algorithms.hpp"
+#include <numeric>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_sort.h>
 
 #include <algorithm>
 #include <array>
@@ -432,21 +438,135 @@ namespace lfs::core {
             return 0.5f * (*std::max_element(values.begin(), upper) + *upper);
         }
 
+        // SPARSE (Denninger et al., arXiv:2612.45159), adapted to native LFS
+        // tensors, FastGS visibility and nanoflann from LDenninger/sparse-gs
+        // 0bbd5b22 (Apache-2.0, see external/sparse-gs/LICENSE).
+        // Coverage uses raw weights. Only the survivor ranking includes volume.
+        int survivor_floor(int n, double ratio) {
+            return static_cast<int>(std::nearbyint(std::min(double(n), 3.0 * ratio * n)));
+        }
+
+        std::optional<std::vector<int>> sparse_survivors(const NativeRows& rows, std::span<const double> weights, int floor) {
+            const int n = rows.count;
+            if (floor >= n)
+                return std::vector<int>{};
+            std::vector<int> ids(n);
+            std::iota(ids.begin(), ids.end(), 0);
+            if (weights.size() != ids.size() || std::ranges::any_of(weights, [](double w) { return !std::isfinite(w) || w < 0; }))
+                throw std::invalid_argument("SPARSE requires one finite non-negative visibility weight per visible splat");
+            tbb::parallel_sort(ids.begin(), ids.end(), [&](int a, int b) { return weights[a] > weights[b]; });
+            double sum = 0;
+            for (int i : ids)
+                sum += weights[i];
+            if (!(sum > 0) || !std::isfinite(sum))
+                return std::nullopt;
+            double cumulative = 0;
+            int k = 0;
+            while (k < n && cumulative < 0.95 * sum)
+                cumulative += weights[ids[k++]];
+            k = std::max(k, floor);
+            // Dividing all volumes by the same reference does not affect rank.
+            std::vector<double> scores(n);
+            for (int i = 0; i < n; ++i) {
+                const auto* s = rows.scales.data() + size_t(i) * 3;
+                scores[i] = weights[i] * std::pow(double(s[0]) * s[1] * s[2], 0.1);
+            }
+            if (k < n)
+                std::nth_element(ids.begin(), ids.begin() + k, ids.end(), [&](int a, int b) {
+                    return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+                });
+            ids.resize(k);
+            tbb::parallel_sort(ids.begin(), ids.end());
+            return ids;
+        }
+
+        // Sorted undirected edges give the reference greedy matching, including
+        // lexicographic tie breaks. Reverse duplicates are skipped by the used mask.
+        using SparseGroup = std::array<int, 2>;
+        std::vector<SparseGroup> sparse_groups(const NativeRows& rows, int target,
+                                               const SplatSimplifyProgressCallback& progress, float fraction) {
+            const int n = rows.count;
+            const int k = std::min(n - 1, 16);
+            struct Edge {
+                float cost;
+                int a, b;
+            };
+            std::vector<Edge> edges(size_t(n) * k);
+            const camera_selection::CameraSelectionPointCloud points{rows.means.data(), size_t(n)};
+            const camera_selection::CameraSelectionKDTree tree(3, points);
+            constexpr int batch = 65536;
+            for (int start = 0; start < n; start += batch) {
+                if (!report_progress(progress, fraction, "Finding nearest splats"))
+                    return {};
+                tbb::parallel_for(start, std::min(start + batch, n), [&](int i) {
+                    std::array<camera_selection::CameraSelectionKDTree::IndexType, 17> ids;
+                    std::array<float, 17> d;
+                    const auto found = tree.knnSearch(rows.means.data() + size_t(i) * 3, k + 1, ids.data(), d.data());
+                    int count = 0;
+                    for (size_t j = 0; j < found && count < k; ++j) {
+                        const int other = static_cast<int>(ids[j]);
+                        if (other != i)
+                            edges[size_t(i) * k + count++] = {d[j], std::min(i, other), std::max(i, other)};
+                    }
+                    if (count != k)
+                        throw std::runtime_error("Incomplete SPARSE neighbor search");
+                });
+            }
+            tbb::parallel_sort(edges.begin(), edges.end(), [](const Edge& x, const Edge& y) {
+                return std::tie(x.cost, x.a, x.b) < std::tie(y.cost, y.a, y.b);
+            });
+            if (!report_progress(progress, fraction, "Matching splats"))
+                return {};
+            std::vector<uint8_t> used(n);
+            std::vector<SparseGroup> groups;
+            groups.reserve(n);
+            for (const auto& edge : edges) {
+                if (used[edge.a] || used[edge.b] || !std::isfinite(edge.cost))
+                    continue;
+                used[edge.a] = used[edge.b] = 1;
+                groups.push_back({edge.a, edge.b});
+                if (groups.size() == size_t(n - target))
+                    break;
+            }
+            if (groups.empty())
+                throw std::runtime_error("No finite SPARSE pair remains");
+            const auto pairs = groups.size();
+            for (int i = 0; i < n; ++i)
+                if (!used[i])
+                    groups.push_back({i, -1});
+            std::rotate(groups.begin(), groups.begin() + pairs, groups.end());
+            return groups;
+        }
+
         [[nodiscard]] NativeRows prune_by_opacity(const NativeRows& input,
                                                   const float requested_threshold,
-                                                  std::vector<int>* keep_idx_out = nullptr) {
+                                                  std::vector<int>* keep_idx_out, int minimum, std::vector<int> candidates) {
             if (input.count == 0)
                 return input;
 
-            auto opacities = input.opacity;
+            if (candidates.empty()) {
+                candidates.resize(input.count);
+                std::iota(candidates.begin(), candidates.end(), 0);
+            }
+            std::vector<float> opacities;
+            opacities.reserve(candidates.size());
+            for (int i : candidates)
+                opacities.push_back(input.opacity[i]);
             const float median_alpha = median_in_place(opacities);
             const float threshold = std::min(requested_threshold, median_alpha);
 
             std::vector<int> keep_idx;
             keep_idx.reserve(static_cast<size_t>(input.count));
-            for (int i = 0; i < input.count; ++i) {
-                if (input.opacity[static_cast<size_t>(i)] >= threshold)
+            for (int i : candidates)
+                if (input.opacity[i] >= threshold)
                     keep_idx.push_back(i);
+            if (keep_idx.size() < size_t(minimum)) {
+                if (candidates.size() > size_t(minimum)) {
+                    std::nth_element(candidates.begin(), candidates.begin() + minimum, candidates.end(), [&](int a, int b) { return input.opacity[a] == input.opacity[b] ? a < b : input.opacity[a] > input.opacity[b]; });
+                    candidates.resize(minimum);
+                    std::sort(candidates.begin(), candidates.end());
+                }
+                keep_idx = std::move(candidates);
             }
             if (keep_idx_out)
                 *keep_idx_out = keep_idx;
@@ -886,26 +1006,14 @@ namespace lfs::core {
             return adjusted_groups;
         }
 
-        [[nodiscard]] NativeRows merge_voxel_groups(
+        template <class Group>
+        [[nodiscard]] NativeRows merge_groups(
             const NativeRows& input,
-            const std::vector<std::vector<int>>& groups,
-            std::vector<int>& keep_idx,
+            const std::vector<Group>& groups,
             SimplifyHistoryState* history,
             int pass_index) {
-            keep_idx.clear();
-            keep_idx.reserve(static_cast<size_t>(input.count));
-
-            // Count output rows
-            int out_count = 0;
-            for (const auto& group : groups) {
-                if (group.size() == 1) {
-                    keep_idx.push_back(group[0]);
-                    ++out_count;
-                } else if (group.size() > 1) {
-                    ++out_count;
-                }
-            }
-
+            constexpr bool sparse = std::is_same_v<Group, SparseGroup>;
+            const int out_count = static_cast<int>(groups.size());
             NativeRows out;
             out.count = out_count;
             out.app_dim = input.app_dim;
@@ -919,23 +1027,30 @@ namespace lfs::core {
             if (history)
                 next_node_ids.reserve(static_cast<size_t>(out_count));
 
-            int out_row = 0;
-            for (const auto& group : groups) {
+            auto merge_row = [&](int out_row) {
+                std::span<const int> group = groups[out_row];
+                if constexpr (sparse) {
+                    if (group[1] < 0)
+                        group = group.first(1);
+                }
                 if (group.empty())
-                    continue;
-
+                    throw std::logic_error("Empty splat merge group");
                 if (group.size() == 1) {
                     copy_row(input, group[0], out, out_row);
-                    if (history) {
+                    if (history)
                         next_node_ids.push_back(history->current_node_ids[static_cast<size_t>(group[0])]);
-                    }
-                    ++out_row;
-                    continue;
+                    return;
                 }
 
-                // Compute weights and total weight (volume-based, not area-based)
-                std::vector<float> weights;
-                weights.reserve(group.size());
+                // Pairs require no heap allocation.
+                std::array<float, 2> pair_weights;
+                std::vector<float> large_weights;
+                std::span<float> weights = pair_weights;
+                if (group.size() > 2) {
+                    large_weights.resize(group.size());
+                    weights = large_weights;
+                }
+                size_t weight_index = 0;
                 float total_weight = 0.0f;
                 for (int idx : group) {
                     const size_t idx3 = static_cast<size_t>(idx) * 3;
@@ -944,8 +1059,8 @@ namespace lfs::core {
                     const float sz = std::max(input.scales[idx3 + 2], kMinScale);
                     const float alpha = input.opacity[static_cast<size_t>(idx)];
                     const float volume = sx * sy * sz;
-                    const float w = volume * alpha;
-                    weights.push_back(w);
+                    const float w = sparse ? kTwoPiPow1p5 * alpha * volume + 1e-12f : volume * alpha;
+                    weights[weight_index++] = w;
                     total_weight += w;
                 }
                 if (total_weight < 1e-30f)
@@ -1059,9 +1174,13 @@ namespace lfs::core {
                     }
                     next_node_ids.push_back(current_node);
                 }
-
-                ++out_row;
-            }
+            };
+            // History IDs are appended in output order.
+            if (sparse && !history)
+                tbb::parallel_for(0, out_count, merge_row);
+            else
+                for (int row = 0; row < out_count; ++row)
+                    merge_row(row);
 
             if (history)
                 history->current_node_ids = std::move(next_node_ids);
@@ -1222,14 +1341,30 @@ namespace lfs::core {
             const SplatSimplifyWorkset& input,
             const SplatSimplifyOptions& options,
             SplatSimplifyProgressCallback progress,
-            SimplifyHistoryState* history = nullptr) {
+            SimplifyHistoryState* history = nullptr, std::span<const double> visibility = {}) {
             try {
                 NativeRows current = rows_from_workset(input);
                 if (current.count == 0)
                     return std::unexpected("Splat simplify: input splat is empty");
 
                 const int input_count = current.count;
-                const int target_count = target_count_for(input_count, options.ratio);
+                const int target_count = simplify_target_count(input_count, options);
+                const bool sparse = options.method != SplatSimplifyMethod::Voxel;
+                if (sparse && target_count == input_count && !history)
+                    return input;
+                std::vector<int> candidates;
+                if (sparse) {
+                    const auto invalid = [](float v) { return !std::isfinite(v); };
+                    if (std::ranges::any_of(current.means, invalid) || std::ranges::any_of(current.scales, invalid) ||
+                        std::ranges::any_of(current.rotation, invalid) || std::ranges::any_of(current.opacity, invalid) || std::ranges::any_of(current.appearance, invalid))
+                        return std::unexpected("SPARSE requires finite input");
+                    if (options.method == SplatSimplifyMethod::Sparse) {
+                        auto selected = sparse_survivors(current, visibility, survivor_floor(input_count, options.ratio));
+                        if (!selected)
+                            return std::unexpected("No visible splats in the supplied views");
+                        candidates = std::move(*selected);
+                    }
+                }
                 std::vector<int> keep_idx;
                 if (history)
                     *history = make_history_state(input, options, target_count);
@@ -1239,7 +1374,7 @@ namespace lfs::core {
                 current = prune_by_opacity(
                     current,
                     options.opacity_prune_threshold,
-                    history ? &keep_idx : nullptr);
+                    history ? &keep_idx : nullptr, sparse ? target_count : 0, std::move(candidates));
 
                 if (current.count == 0)
                     return std::unexpected("Splat simplify: input has no visible gaussians");
@@ -1279,6 +1414,13 @@ namespace lfs::core {
                     const float pass_progress = progress_for_count(input_count, target_count, current.count);
                     const std::string pass_prefix = "Pass " + std::to_string(pass + 1) + ": ";
 
+                    if (sparse) {
+                        auto groups = sparse_groups(current, target_count, progress, pass_progress);
+                        if (groups.empty())
+                            return std::unexpected("Cancelled");
+                        current = merge_groups(current, groups, history, pass++);
+                        continue;
+                    }
                     if (!report_progress(progress, pass_progress, pass_prefix + "building voxel grid"))
                         return std::unexpected("Cancelled");
 
@@ -1318,7 +1460,7 @@ namespace lfs::core {
                                              pass_prefix + "merging " + std::to_string(merge_count) + " voxels"))
                             return std::unexpected("Cancelled");
 
-                        current = merge_voxel_groups(current, groups, keep_idx, history, pass);
+                        current = merge_groups(current, groups, history, pass);
                         reduced = true;
                     }
 
@@ -1342,15 +1484,44 @@ namespace lfs::core {
 
     } // namespace
 
+    bool valid_sparse_view(const Camera& camera) {
+        return camera.camera_model_type() == CameraModelType::PINHOLE && !camera.has_rolling_shutter() && fastgs_projects_natively(camera);
+    }
+
+    SplatSimplifyMethod parse_simplify_method(std::string_view method) {
+        if (method == "voxel")
+            return SplatSimplifyMethod::Voxel;
+        if (method == "sparse")
+            return SplatSimplifyMethod::Sparse;
+        if (method == "sparse-merge")
+            return SplatSimplifyMethod::SparseMerge;
+        throw std::invalid_argument("Expected voxel, sparse or sparse-merge");
+    }
+
+    int simplify_target_count(int count, const SplatSimplifyOptions& options) {
+        if (options.method != SplatSimplifyMethod::Voxel) {
+            if (count <= 0 || !(options.ratio > 0 && options.ratio <= 1) || !(options.opacity_prune_threshold >= 0 && options.opacity_prune_threshold <= 1))
+                throw std::invalid_argument("Invalid SPARSE count, ratio or opacity threshold");
+            return std::max(1, static_cast<int>(std::nearbyint(count * options.ratio)));
+        }
+        return target_count_for(count, options.ratio);
+    }
+
+    bool simplify_requires_views(int count, const SplatSimplifyOptions& options) {
+        return options.method == SplatSimplifyMethod::Sparse && simplify_target_count(count, options) < count && survivor_floor(count, options.ratio) < count;
+    }
+
     std::expected<std::unique_ptr<SplatData>, std::string> simplify_splats(
         const SplatData& input,
         const SplatSimplifyOptions& options,
-        SplatSimplifyProgressCallback progress) {
+        SplatSimplifyProgressCallback progress, std::span<const double> visibility) {
         try {
             if (!input.means_raw().is_valid() || input.size() == 0)
                 return std::unexpected("Splat simplify: input splat is empty");
 
             if (input.temporal_time_range || input.temporal_rows || input.playback_timeline) {
+                if (options.method != SplatSimplifyMethod::Voxel)
+                    return std::unexpected("SPARSE requires a static model");
                 auto result = simplify_temporal(input, options, progress);
                 if (!result)
                     return std::unexpected("Cancelled");
@@ -1358,7 +1529,7 @@ namespace lfs::core {
             }
 
             auto workset = make_workset_from_input(input, Device::CPU);
-            auto result = simplify_workset(workset, options, std::move(progress));
+            auto result = simplify_workset(workset, options, std::move(progress), nullptr, visibility);
             if (!result)
                 return std::unexpected(result.error());
             return make_splat_from_workset(*result, Device::CUDA);
@@ -1377,6 +1548,8 @@ namespace lfs::core {
                 return std::unexpected("Splat simplify: input splat is empty");
 
             if (input.temporal_time_range || input.temporal_rows || input.playback_timeline) {
+                if (options.method != SplatSimplifyMethod::Voxel)
+                    return std::unexpected("SPARSE requires a static model");
                 SplatSimplifyResult out;
                 out.splat = simplify_temporal(input, options, progress, &out.merge_tree);
                 if (!out.splat)
