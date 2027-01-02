@@ -57,7 +57,6 @@ namespace lfs::vis::gui {
     LFS_VIS_API std::filesystem::path OpenSlamCaptureFileDialog(const std::filesystem::path& defaultPath = {});
     LFS_VIS_API std::vector<std::filesystem::path> OpenSlamCaptureFilesDialog(const std::filesystem::path& defaultPath = {});
     LFS_VIS_API std::filesystem::path OpenNewProjectFileDialog(const std::filesystem::path& defaultPath = {});
-    LFS_VIS_API std::vector<std::filesystem::path> OpenVideoFilesDialog(const std::filesystem::path& defaultPath = {});
 
     LFS_VIS_API std::filesystem::path SaveLasFileDialog(const std::string& defaultName,
                                                         const std::filesystem::path& defaultPath = {});

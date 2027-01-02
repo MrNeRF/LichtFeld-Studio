@@ -133,11 +133,9 @@ palette, opacity, text sizes, and stroke through
 menu implementation; presentation belongs to the shared resolver.
 
 The shared `.text-body` class uses `palette.text`, `fonts.base_size`, and weight
-400. Use this for ordinary text such as the video extractor's rotation and time
-values. Its base stylesheet contains layout, while preview, timeline, HDR and
-status presentation use semantic theme roles. Disabled buttons and inputs use
-the shared control rule; custom controls such as its timeline opt in with the
-`.control` class.
+400. Use this for ordinary text. The Capture and Frame Extractor timeline
+shares its layout and semantic theme roles. Disabled buttons and inputs use
+the shared control rule.
 
 Sequencer keyframes expose `alternate`, `loop-point`, and `selected` classes.
 Their theme stylesheet assigns primary, secondary, and info fills, with the

@@ -3,9 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "runner.hpp"
-#include "core/events.hpp"
 #include "core/native_fs.hpp"
-#include "core/slam_capture_path.hpp"
 #include "package_manager.hpp"
 #include "python_buffer_analysis.hpp"
 
@@ -2511,50 +2509,6 @@ def _lfs_format_code(code, comment_preamble):
             }
             Py_XDECREF(res);
         }
-        auto* module = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.slam_panel");
-        if (!module)
-            return;
-        auto* result = PyObject_CallMethod(module, "reset_project", nullptr);
-        if (!result) {
-            PyErr_Print();
-            LOG_ERROR("Failed to reset Camera Tracking for the new project");
-        }
-        Py_XDECREF(result);
-    }
-
-    namespace {
-        // The GIL must be held.
-        bool query_legacy_capture_windows(PyObject* const capture_module) {
-            PyObject* const preference = PyObject_GetAttrString(capture_module, "use_legacy_windows");
-            if (!preference) {
-                PyErr_Clear();
-                return false;
-            }
-            bool legacy = false;
-            if (PyCallable_Check(preference)) {
-                if (PyObject* const result = PyObject_CallNoArgs(preference)) {
-                    legacy = PyObject_IsTrue(result) == 1;
-                    Py_DECREF(result);
-                }
-                PyErr_Clear();
-            }
-            Py_DECREF(preference);
-            return legacy;
-        }
-    } // namespace
-
-    bool uses_legacy_capture_windows() {
-        if (!can_acquire_gil())
-            return false;
-        const GilAcquire gil;
-        PyObject* const capture_module = PyImport_ImportModule("lfs_plugins.capture");
-        if (!capture_module) {
-            PyErr_Clear();
-            return false;
-        }
-        const bool legacy = query_legacy_capture_windows(capture_module);
-        Py_DECREF(capture_module);
-        return legacy;
     }
 
     bool open_slam_capture(const std::filesystem::path& path,
@@ -2599,99 +2553,57 @@ def _lfs_format_code(code, comment_preamble):
         const std::string calib_utf8 =
             calibration_path.empty() ? std::string{} : lfs::core::path_to_utf8(calibration_path);
 
-        const bool rig_extraction = extraction && std::ranges::any_of(paths, [](const auto& path) {
-                                        return core::is_rig_video_file_extension(core::path_to_utf8(path.extension()));
-                                    });
-        bool use_legacy = false;
         if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
-            use_legacy = query_legacy_capture_windows(cap_mod);
-            if (!use_legacy || rig_extraction) {
-                PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
-                Py_DECREF(cap_mod);
-                if (open_fn && PyCallable_Check(open_fn)) {
-                    PyObject* py_args = PyTuple_New(3);
-                    PyTuple_SET_ITEM(py_args, 0, make_path_arg());
-                    PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
-                    PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
-                    PyObject* py_kwargs = PyDict_New();
-                    if (extraction)
-                        PyDict_SetItemString(py_kwargs, "extraction", Py_True);
-                    if (append_videos)
-                        PyDict_SetItemString(py_kwargs, "append_videos", Py_True);
-                    if (!calib_utf8.empty()) {
-                        PyObject* py_cal = PyUnicode_FromStringAndSize(calib_utf8.data(), static_cast<Py_ssize_t>(calib_utf8.size()));
-                        PyDict_SetItemString(py_kwargs, "calibration_path", py_cal);
-                        Py_DECREF(py_cal);
-                    }
-                    if (!mask_paths.empty()) {
-                        PyObject* py_masks = PyList_New(static_cast<Py_ssize_t>(mask_paths.size()));
-                        for (size_t i = 0; i < mask_paths.size(); ++i) {
-                            const std::string m_utf8 = lfs::core::path_to_utf8(mask_paths[i]);
-                            PyList_SET_ITEM(py_masks, static_cast<Py_ssize_t>(i),
-                                            PyUnicode_FromStringAndSize(m_utf8.data(), static_cast<Py_ssize_t>(m_utf8.size())));
-                        }
-                        PyDict_SetItemString(py_kwargs, "mask_paths", py_masks);
-                        Py_DECREF(py_masks);
-                    }
-                    PyObject* py_res = PyObject_Call(open_fn, py_args, py_kwargs);
-                    Py_DECREF(py_kwargs);
-                    Py_DECREF(py_args);
-                    Py_DECREF(open_fn);
-                    if (!py_res) {
-                        PyErr_Print();
-                        LOG_ERROR("Failed to open capture '{}' in Capture", label_utf8);
-                        return false;
-                    }
-                    const bool accepted = PyObject_IsTrue(py_res) == 1;
-                    Py_DECREF(py_res);
-                    return accepted;
+            PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
+            Py_DECREF(cap_mod);
+            if (open_fn && PyCallable_Check(open_fn)) {
+                PyObject* py_args = PyTuple_New(3);
+                PyTuple_SET_ITEM(py_args, 0, make_path_arg());
+                PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
+                PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
+                PyObject* py_kwargs = PyDict_New();
+                if (extraction)
+                    PyDict_SetItemString(py_kwargs, "extraction", Py_True);
+                if (append_videos)
+                    PyDict_SetItemString(py_kwargs, "append_videos", Py_True);
+                if (!calib_utf8.empty()) {
+                    PyObject* py_cal = PyUnicode_FromStringAndSize(calib_utf8.data(), static_cast<Py_ssize_t>(calib_utf8.size()));
+                    PyDict_SetItemString(py_kwargs, "calibration_path", py_cal);
+                    Py_DECREF(py_cal);
                 }
-                Py_XDECREF(open_fn);
-                PyErr_Clear();
-            } else {
-                Py_DECREF(cap_mod);
+                if (!mask_paths.empty()) {
+                    PyObject* py_masks = PyList_New(static_cast<Py_ssize_t>(mask_paths.size()));
+                    for (size_t i = 0; i < mask_paths.size(); ++i) {
+                        const std::string m_utf8 = lfs::core::path_to_utf8(mask_paths[i]);
+                        PyList_SET_ITEM(py_masks, static_cast<Py_ssize_t>(i),
+                                        PyUnicode_FromStringAndSize(m_utf8.data(), static_cast<Py_ssize_t>(m_utf8.size())));
+                    }
+                    PyDict_SetItemString(py_kwargs, "mask_paths", py_masks);
+                    Py_DECREF(py_masks);
+                }
+                PyObject* py_res = PyObject_Call(open_fn, py_args, py_kwargs);
+                Py_DECREF(py_kwargs);
+                Py_DECREF(py_args);
+                Py_DECREF(open_fn);
+                if (!py_res) {
+                    PyErr_Print();
+                    LOG_ERROR("Failed to open capture '{}' in Capture", label_utf8);
+                    return false;
+                }
+                const bool accepted = PyObject_IsTrue(py_res) == 1;
+                Py_DECREF(py_res);
+                return accepted;
             }
-        } else {
-            PyErr_Clear();
-        }
-
-        if (extraction) {
-            if (!use_legacy || rig_extraction || paths.empty())
-                return false;
-            core::events::cmd::ShowVideoExtractor{.video_path = paths.front(), .video_paths = paths}.emit();
-            return true;
-        }
-
-        PyObject* slam_mod = PyImport_ImportModule("lfs_plugins.slam_panel");
-        if (!slam_mod) {
-            PyErr_Print();
-            LOG_ERROR("Failed to import lfs_plugins.slam_panel");
-            return false;
-        }
-        PyObject* open_fn = PyObject_GetAttrString(slam_mod, "open_video");
-        Py_DECREF(slam_mod);
-        if (!open_fn || !PyCallable_Check(open_fn)) {
             Py_XDECREF(open_fn);
-            PyErr_Clear();
-            LOG_ERROR("lfs_plugins.slam_panel.open_video is unavailable");
-            return false;
-        }
-
-        PyObject* py_args = PyTuple_New(3);
-        PyTuple_SET_ITEM(py_args, 0, make_path_arg());
-        PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
-        PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
-
-        PyObject* py_res = PyObject_CallObject(open_fn, py_args);
-        Py_DECREF(py_args);
-        Py_DECREF(open_fn);
-        if (!py_res) {
+            if (PyErr_Occurred())
+                PyErr_Print();
+            else
+                LOG_ERROR("Capture open_capture is not callable");
+        } else {
             PyErr_Print();
-            LOG_ERROR("Failed to open SLAM capture '{}' in Camera Tracking panel", label_utf8);
-            return false;
         }
-        Py_DECREF(py_res);
-        return true;
+        LOG_ERROR("Capture workflow is unavailable for '{}'", label_utf8);
+        return false;
     }
 
 } // namespace lfs::python

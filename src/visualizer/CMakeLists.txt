@@ -98,6 +98,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         gui/rotation_gizmo.cpp
         gui/scale_gizmo.cpp
         gui/translation_gizmo.cpp
+        gui/video_encoder_factory.cpp
         gui/video_export_utils.cpp
         gui/startup_overlay.cpp
         gui/rml_menu_bar.cpp
@@ -139,8 +140,6 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         # Terminal emulator
         gui/terminal/pty_process.cpp
         gui/terminal/terminal_widget.cpp
-        gui/windows/video_extractor_dialog.cpp
-        gui/video_widget_factory.cpp
 
         # Scene management
         scene/apriltag_calibration.cpp
