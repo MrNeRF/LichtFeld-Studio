@@ -500,6 +500,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_sel_max_overlap_pct: float = 70.0
         self.frame_sel_max_frames: int = 0
         self.frame_sel_export_fps: float = 2.0
+        self._keyframes_by_clip: list[int] | None = None
         self.frame_proposal: dict[str, Any] | None = None
         self._proposal_future = None
         self._proposal_seq: int = 0
@@ -3381,6 +3382,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 "spatial_rejected": 0,
                 "median_sharpness": 0.0,
             }
+            if counts := self._keyframes_by_clip:
+                self.frame_proposal["proposed_by_clip"] = counts
             self._proposal_future = None
             self._apply_proposed_cameras_to_viewport(None)
             return

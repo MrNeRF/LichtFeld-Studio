@@ -3756,11 +3756,13 @@ namespace lfs::slam {
                             }
                         }
                         populateSnapshotFromMergedMap(par, state);
+                        const bool depth_requested = !options.no_dense && !options.depth_weights.empty();
+                        state.submap_merge_summary.diagnostics.depth_requested = depth_requested;
                         parallel_merged_finalized = parallel_has_map;
                         publish(state);
 
                         const bool needs_upright = !state.gravity_alignment.available && !par.merged_camera.isRig();
-                        if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                        if (!stop.stop_requested() && depth_requested) {
                             state.phase = SlamPhase::Colorizing;
                             state.state = "Adding depth";
                             publish(state);

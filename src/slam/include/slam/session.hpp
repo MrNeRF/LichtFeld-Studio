@@ -604,7 +604,30 @@ namespace lfs::slam {
         float parallax_deg = 0.0f;
     };
 
+    struct MergeDiagnostics {
+        struct Clip {
+            size_t non_kf = 0, fallback = 0;
+            bool rejected_intrinsics = false;
+        };
+        struct Verification {
+            size_t verified = 0, matched = 0;
+            bool low() const { return matched >= 32 && verified * 20 < matched; }
+        };
+        std::array<Verification, 2> verification{};
+        std::vector<std::pair<uint32_t, Clip>> clips;
+        bool depth_requested = false;
+        std::vector<double> seam_errors, scales;
+        size_t pruned = 0;
+        std::vector<uint32_t> disconnected_ids;
+        size_t non_kf = 0, refined = 0, bridged = 0, fallback = 0;
+        double median_error = 0;
+        size_t ba_runs = 0, ba_applied = 0, rejected_cameras = 0;
+        double solver_seconds = 0, budget_seconds = 0;
+        std::vector<double> focal_lengths;
+    };
+
     struct SubmapMergeSummary {
+        MergeDiagnostics diagnostics;
         bool valid = false;
         size_t submaps_total = 0;
         size_t submaps_merged = 0;
@@ -888,6 +911,7 @@ namespace lfs::slam {
     };
 
     struct DatasetFrameProposal {
+        std::vector<size_t> proposed_by_clip;
         std::vector<uint32_t> selected_camera_ids; // Chronologically ordered selected CameraSample::id values.
         size_t total_keyframes = 0;                // Total candidate frames (or rig pairs for multi-lens rigs).
         size_t proposed_keyframes = 0;             // Surviving proposed frames (or rig pairs).

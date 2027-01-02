@@ -372,6 +372,7 @@ class SlamHandoffMixin:
         self.slam_phase = "starting"
         self.snap = {}
         self.frame_proposal = None
+        self._keyframes_by_clip = None
         self._proposal_future = None
         self.slam_t0 = time.monotonic()
         self.slam_revision = -1
@@ -923,17 +924,21 @@ class SlamHandoffMixin:
             except Exception:
                 self.samples = []
             paths = state.get("source_video_paths") or ()
-            if (len(paths) > 1 and self.samples and self.source_kind == "video"
-                    and not self.calibration_info.get("cameras") and not self._excluded_clips
-                    and self.capture_range.is_default(self.duration)):
-                # Auto-ordering can change the indices relative to the original clip list.
-                raw_indices = [sample.get("source_video_index") for sample in self.samples]
-                if all(isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(paths)
-                       for idx in raw_indices):
-                    covered = set(raw_indices)
-                    state["clips_without_keyframes"] = [
-                        path for i, path in enumerate(paths) if i not in covered
-                    ]
+            if paths and self.samples and self.source_kind == "video" and not self.calibration_info.get("cameras"):
+                # Auto-ordering defines the indices for both coverage and the unfiltered proposal.
+                counts = [0] * len(paths)
+                for sample in self.samples:
+                    idx = sample.get("source_video_index")
+                    if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(paths):
+                        break
+                    counts[idx] += 1
+                else:
+                    if (state.get("submap_merge_summary") or {}).get("valid") and len(self.samples) == state.get("keyframes"):
+                        self._keyframes_by_clip = counts
+                    if len(paths) > 1 and not self._excluded_clips and self.capture_range.is_default(self.duration):
+                        state["clips_without_keyframes"] = [
+                            path for i, path in enumerate(paths) if not counts[i]
+                        ]
             self.refresh_frame_proposal()
         elif phase_str == "stopped" or startup_failed:
             self.slam_phase = "stopped"

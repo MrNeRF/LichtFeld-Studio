@@ -411,6 +411,9 @@ namespace lfs::slam::engine {
         // Rebases every trajectory record's cached_pose_cw & rel_pose_from_ref into the post-warp
         // coordinate frame before advancing warp_epoch so resolveTrajectoryPoses never mixes frames.
         void advanceWarpEpoch();
+        struct ClipPoseCounts {
+            size_t total = 0, fallback = 0;
+        };
         struct TrajectoryRefineStats {
             size_t total_non_kf = 0;
             size_t refined = 0;
@@ -419,7 +422,8 @@ namespace lfs::slam::engine {
             double median_err_before_px = 0.0;
             double median_err_after_px = 0.0;
         };
-        TrajectoryRefineStats refineTrajectoryAgainstMap(const CameraModel& camera);
+        TrajectoryRefineStats refineTrajectoryAgainstMap(
+            const CameraModel& camera, std::unordered_map<uint32_t, ClipPoseCounts>* by_clip = nullptr);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
         [[nodiscard]] std::vector<SE3> resolveTrajectoryPoses() const;
         // Resolves trajectory poses for all indices >= start_idx (bit-identical to

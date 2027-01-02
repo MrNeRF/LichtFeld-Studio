@@ -17,7 +17,7 @@ from ..panels import panel_class
 from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
 from . import controller as controller_mod, masks as mk, open_capture
-from .telemetry import MaskTiming, summary_for
+from .telemetry import MaskTiming, merge_details, summary_for
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -64,6 +64,8 @@ class CaptureRailPanel(Panel):
         self._clip_render_order: list[int] = []
         self._clip_focus_path = None
         self._clip_color_focus_path = None
+        self._details_open = self._clips_open = self._flagged_only = False
+        self._diag_input = self._diag = None
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
@@ -374,6 +376,17 @@ class CaptureRailPanel(Panel):
         b("result_range", self._result_range)
         b("has_merge_summary", lambda: bool(((st().snap or {}).get("submap_merge_summary") or {}).get("valid")))
         b("merge_summary_line", self._merge_summary_line)
+        b("details_open", lambda: self._details_open)
+        b("diag_clips_open", lambda: self._clips_open)
+        b("diag_flagged_only", lambda: self._flagged_only)
+        b("diag_status", lambda: self._diagnostics().status)
+        b("diag_warnings", lambda: self._diagnostics().warnings)
+        b("diag_metrics", lambda: self._diagnostics().metrics)
+        b("diag_distribution", lambda: self._diagnostics().distribution)
+        b("diag_rows", lambda: self._diagnostics().flagged if self._flagged_only else self._diagnostics().rows)
+        b("diag_large", lambda: self._diagnostics().large)
+        b("diag_warning", lambda: self._diagnostics().warning)
+        b("diag_has_flags", lambda: bool(self._diagnostics().flagged))
         b("merge_disconnected_text", self._merge_disconnected_text)
         b("merge_ba_budget_warning", self._merge_ba_budget_warning)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
@@ -496,6 +509,11 @@ class CaptureRailPanel(Panel):
             "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
             "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
             "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
+            "toggle_details": lambda: self._toggle_diagnostics("details"),
+            "toggle_diag_clips": lambda: self._toggle_diagnostics("clips"),
+            "diag_all": lambda: self._toggle_diagnostics("all"),
+            "diag_flags": lambda: self._toggle_diagnostics("flagged"),
+            "copy_diagnostics": self._copy_diagnostics,
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "toggle_fs_overlap_only": lambda: st().toggle_frame_sel_overlap_only(),
@@ -581,6 +599,9 @@ class CaptureRailPanel(Panel):
 
     def on_update(self, doc):
         s = controller_mod.get()
+        if not ((s.snap or {}).get("submap_merge_summary") or {}).get("valid"):
+            self._details_open = self._clips_open = self._flagged_only = False
+            self._diag_input = self._diag = None
         if self._recent_rows is not None:
             if s.stage != 1 or s.loading:
                 self._recent_rows = None
@@ -1150,6 +1171,39 @@ class CaptureRailPanel(Panel):
         return _tr("capture.sky_filter_audit", "Sky filter: {count} sky keypoints ignored ({pct}% sky)").format(
             count=f"{rej:,}", pct=int(round(max(0.0, min(1.0, frac)) * 100.0)),
         )
+
+    def _diagnostics(self):
+        s = controller_mod.get()
+        snap = s.snap or {}
+        proposal = s.frame_proposal if s._proposal_future is None else None
+        # The controller replaces snapshots and proposals when publishing new results.
+        key = (snap.get("submap_merge_summary"), (proposal or {}).get("proposed_by_clip"),
+               snap.get("source_video_paths"), s.slam_phase, snap.get("depth_error"),
+               snap.get("lost_frames"), snap.get("depth_accepted"), snap.get("depth_points"),
+               snap.get("depth_seconds"), snap.get("depth_total"), snap.get("depth_views"),
+               lf.ui.get_current_language())
+        if self._diag_input != key:
+            self._diag = merge_details(snap, proposal, s.slam_phase == "done")
+            self._diag_input = key
+            if not self._diag.flagged:
+                self._flagged_only = False
+        return self._diag
+
+    def _toggle_diagnostics(self, action):
+        if action == "details":
+            self._details_open = not self._details_open
+        elif action == "clips":
+            self._clips_open = not self._clips_open
+        else:
+            self._flagged_only = action == "flagged"
+        controller_mod.get().touch(timeline=False)
+
+    def _copy_diagnostics(self):
+        d = self._diagnostics()
+        lines = [self._result_line(), self._result_line2(), self._merge_summary_line(), d.status,
+                 self._merge_disconnected_text(), self._merge_ba_budget_warning(), d.warnings,
+                 d.metrics, d.distribution, d.rows]
+        lf.ui.set_clipboard_text("\n".join(f"- {line}" for text in lines for line in text.splitlines() if line))
 
     @staticmethod
     def _merge_summary_line() -> str:
@@ -1876,12 +1930,17 @@ class CaptureRailPanel(Panel):
         cloud = f"{pts / 1e6:.2f} M points" if pts >= 1e6 else f"{pts:,} points"
         kf = int(snap.get("keyframes", 0) or 0)
         loops = int(snap.get("loop_closures", 0) or 0)
+        if (snap.get("submap_merge_summary") or {}).get("valid") and snap.get("depth_points"):
+            cloud = f"{pts:,} {lf.ui.tr('capture.diag_sparse')} + {snap['depth_points']:,} {lf.ui.tr('capture.diag_dense')}"
         return f"{kf} keyframes · {loops} loops · {cloud}"
 
     @staticmethod
     def _result_line2() -> str:
         s = controller_mod.get()
         label, val = s.fit_chip()
+        ms = s.snap.get("submap_merge_summary") or {}
+        if ms.get("valid") and ms.get("median_error", 0) > 0 and s.snap.get("reprojection_median_px", 0) > 0:
+            val += f" (KF) · {lf.ui.tr('capture.diag_anchor')} {ms['median_error']:.2f} px (non-KF)"
         rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
         if rej > 0:
             return f"{label} {val} · {rej:,} masked keypoints rejected"

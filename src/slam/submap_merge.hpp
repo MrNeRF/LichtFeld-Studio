@@ -141,6 +141,7 @@ namespace lfs::slam {
     };
 
     struct SubmapMergeReport {
+        MergeDiagnostics diagnostics;
         size_t submaps_total = 0;
         size_t submaps_merged = 0;
         size_t submaps_disconnected = 0;

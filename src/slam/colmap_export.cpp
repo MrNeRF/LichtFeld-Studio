@@ -2963,6 +2963,12 @@ namespace lfs::slam {
         }
 
         proposal.total_keyframes = units.size();
+        // Synced rig lenses share one exposure and therefore one count.
+        proposal.proposed_by_clip.resize(std::max(size_t{1}, state.source_video_paths.size()));
+        const auto count_clip = [&](const ExposureUnit& unit) {
+            if (unit.clip_index < proposal.proposed_by_clip.size())
+                ++proposal.proposed_by_clip[unit.clip_index];
+        };
         proposal.total_tracked_frames = units.size();
 
         // Estimate active video duration across clips to compute lsfm-comparable default image count (~2 fps).
@@ -3009,6 +3015,7 @@ namespace lfs::slam {
             proposal.proposed_keyframes = units.size();
             proposal.selected_camera_ids.reserve(candidates.size());
             for (const auto& u : units) {
+                count_clip(u);
                 for (const auto* s : u.samples)
                     proposal.selected_camera_ids.push_back(s->id);
             }
@@ -3834,6 +3841,7 @@ namespace lfs::slam {
         proposal.proposed_keyframes = selected_unit_indices.size();
         proposal.selected_camera_ids.reserve(selected_unit_indices.size() * (group_rig_pairs ? 2 : 1));
         for (const size_t ui : selected_unit_indices) {
+            count_clip(units[ui]);
             for (const auto* s : units[ui].samples)
                 proposal.selected_camera_ids.push_back(s->id);
         }

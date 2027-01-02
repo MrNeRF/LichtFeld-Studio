@@ -4058,6 +4058,8 @@ namespace lfs::slam {
                             }
                         }
 
+                        if (best_seam.valid)
+                            report.diagnostics.scales.push_back(S_ts.s);
                         for (const auto& seam : all_seams) {
                             const auto skf_it = kf_id_remap.find(seam.sub_kf_id);
                             if (skf_it == kf_id_remap.end())
@@ -4152,6 +4154,7 @@ namespace lfs::slam {
                                     break;
                                 }
                             }
+                            report.diagnostics.seam_errors.push_back(seam.median_err_px);
                             ++report.seam_matches;
                         }
 
@@ -4297,6 +4300,10 @@ namespace lfs::slam {
                             /*allow_cluster_rescue=*/false, /*start_relaxed=*/true, &kf_to_submap, &bridged_flags,
                             /*release_merged_submaps=*/true);
                         report.seam_matches += bridge_rep.seam_matches;
+                        auto& diag = report.diagnostics;
+                        const auto& bridge = bridge_rep.diagnostics;
+                        diag.seam_errors.insert(diag.seam_errors.end(), bridge.seam_errors.begin(), bridge.seam_errors.end());
+                        diag.scales.insert(diag.scales.end(), bridge.scales.begin(), bridge.scales.end());
                         report.landmarks_fused += bridge_rep.landmarks_fused;
                         for (size_t ci = 0; ci < secondary_clusters.size(); ++ci) {
                             if (ci < bridged_flags.size() && bridged_flags[ci]) {
@@ -4338,6 +4345,7 @@ namespace lfs::slam {
                     total_merged_kfs, options.global_ba_budget_seconds);
                 // Track strictly BA solver wall-clock time so cross-clip SIFT/PnP enrichment never
                 // steals time from Global BA passes 2 and 3.
+                auto& diagnostics = report.diagnostics;
                 double ba_solver_elapsed_s = 0.0;
                 auto remaining_budget = [&] {
                     return std::max(0.0, total_budget - ba_solver_elapsed_s);
@@ -4454,7 +4462,8 @@ namespace lfs::slam {
                             target_map, target_camera, options, kf_to_submap,
                             /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
                         report.landmarks_fused += enr1.landmarks_fused;
-                        if (enr1.pairs_matched >= 32 && enr1.pairs_verified * 20 < enr1.pairs_matched) {
+                        diagnostics.verification[0] = {enr1.pairs_verified, enr1.pairs_matched};
+                        if (diagnostics.verification[0].low()) {
                             LOG_WARN("Merged multi-video cross-clip enrichment pass 1 had low verification: {}/{} verified pairs, +{} fused landmarks",
                                      enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
                         } else if (enr1.pairs_verified > 0) {
@@ -4496,6 +4505,7 @@ namespace lfs::slam {
                         const auto enr2 = enrichCrossClipCovisibility(
                             target_map, target_camera, options, kf_to_submap,
                             /*max_pairs=*/400, /*allow_triangulate=*/true, stop);
+                        diagnostics.verification[1] = {enr2.pairs_verified, enr2.pairs_matched};
                         report.landmarks_fused += enr2.landmarks_fused;
                         if (enr2.landmarks_fused > 0 || enr2.landmarks_created > 0) {
                             LOG_INFO("Merged multi-video cross-clip enrichment pass 2: {}/{} verified pairs, +{} fused, +{} triangulated",
@@ -4518,13 +4528,41 @@ namespace lfs::slam {
                     }
                 }
 
+                diagnostics.solver_seconds = ba_solver_elapsed_s;
+                diagnostics.budget_seconds = total_budget;
+                diagnostics.rejected_cameras = rejected_intr_cams.size();
+                for (const auto* pass : std::array<const BaFallbackResult*, 3>{&pass1, &pass2, &pass3}) {
+                    diagnostics.ba_runs += pass->outcome.ran;
+                    diagnostics.ba_applied += pass->outcome.ran && pass->stats.applied;
+                }
                 report.ba_budget_exhausted = summarizeMergedBaBudgetExhausted(
                     pass1.outcome, pass2.outcome, pass3.outcome,
                     enrichment_skipped_for_budget, stop.stop_requested());
 
                 if (!stop.stop_requested()) {
                     std::lock_guard lock(target_map.mutex);
-                    const auto rstats = target_map.refineTrajectoryAgainstMap(target_camera);
+                    std::unordered_map<uint32_t, engine::SlamMap::ClipPoseCounts> by_clip;
+                    const auto rstats = target_map.refineTrajectoryAgainstMap(target_camera, &by_clip);
+                    diagnostics.non_kf = rstats.total_non_kf;
+                    diagnostics.refined = rstats.refined;
+                    diagnostics.bridged = rstats.bridged;
+                    diagnostics.fallback = rstats.fallback;
+                    diagnostics.median_error = rstats.median_err_after_px;
+                    std::map<uint32_t, MergeDiagnostics::Clip> clips;
+                    for (const auto& [id, counts] : by_clip)
+                        clips[id] = {counts.total, counts.fallback};
+                    if (!target_camera.isRig()) {
+                        for (size_t i = 0; i < target_camera.monoCameraCount(); ++i)
+                            diagnostics.focal_lengths.push_back(target_camera.monoCalibration(i).fx);
+                        if (!rejected_intr_cams.empty()) {
+                            for (const auto id : target_map.keyframe_order) {
+                                const auto kf = target_map.getKeyframe(id);
+                                if (kf && !kf->erased && rejected_intr_cams.contains(kf->mono_camera_index))
+                                    clips[kf->clip_id].rejected_intrinsics = true;
+                            }
+                        }
+                    }
+                    diagnostics.clips.assign(clips.begin(), clips.end());
                     if (rstats.total_non_kf > 0) {
                         LOG_INFO("Merged multi-video non-KF refinement: refined {}/{} (fallback {}), median anchor error {:.2f}px -> {:.2f}px",
                                  rstats.refined, rstats.total_non_kf, rstats.fallback,
@@ -6026,6 +6064,8 @@ namespace lfs::slam {
         state.lost_frames = result.total_lost_frames;
         state.sky_masked_keypoints = result.total_sky_masked_keypoints;
         state.submap_merge_summary.valid = true;
+        state.submap_merge_summary.diagnostics = result.merge_report.diagnostics;
+        state.submap_merge_summary.diagnostics.disconnected_ids = result.merge_report.disconnected_clip_ids;
         state.submap_merge_summary.submaps_total = result.merge_report.submaps_total;
         state.submap_merge_summary.submaps_merged = result.merge_report.submaps_merged;
         state.submap_merge_summary.submaps_disconnected = result.merge_report.submaps_disconnected;
@@ -6247,6 +6287,7 @@ namespace lfs::slam {
         for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
             const auto& rec = map.trajectory[ti];
             if (rec.pruned) {
+                ++state.submap_merge_summary.diagnostics.pruned;
                 pending_segment_break = pending_segment_break || rec.starts_segment;
                 continue;
             }

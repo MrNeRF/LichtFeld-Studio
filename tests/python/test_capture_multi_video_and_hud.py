@@ -6115,6 +6115,76 @@ def test_slam_execution_mode_and_ignore_sky_toggle(capture_modules, monkeypatch)
     assert fake_session.start.call_args.kwargs["ignore_sky"] is False
 
 
+def test_merge_diagnostics_flag_and_copy_full_distribution(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.clips = [{} for _ in range(88)]
+    ctrl.snap = {"source_video_paths": [f"{i}.mp4" for i in range(88)], "depth_accepted": 3, "depth_points": 42, "submap_merge_summary": {
+        "valid": True, "submaps_total": 88, "submaps_merged": 87, "submaps_disconnected": 1,
+        "verification": [(4, 768, True), (241, 400, False)],
+        "non_kf": 100, "fallback": 3, "refined": 96, "bridged": 1,
+        "clip_diagnostics": {77: (20, 3, False), 44: (1, 0, True)},
+        "disconnected_ids": [86], "focal_lengths": [420, 480], "rejected_cameras": 1,
+    }}
+    ctrl.frame_proposal = {"proposed_by_clip": [0 if i == 86 else 42 for i in range(88)]}
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(ctrl, "touch", Mock())
+    copied = Mock()
+    monkeypatch.setattr(capture_modules.rail.lf.ui, "get_current_language", lambda: "en", raising=False)
+    monkeypatch.setattr(capture_modules.rail.lf.ui, "set_clipboard_text", copied, raising=False)
+    panel = capture_modules.rail.CaptureRailPanel()
+    assert not panel._details_open
+    panel._toggle_diagnostics("details")
+    assert panel._details_open
+    d = panel._diagnostics()
+    assert "4/768" in d.warnings and "3/100" in d.warnings and "241/400" in d.metrics
+    assert len(d.rows.splitlines()) == 88 and len(d.flagged.splitlines()) == 3
+    assert d.rows.startswith(d.flagged) and "77.mp4" in d.flagged
+    monkeypatch.setattr(capture_modules.rail.lf.ui, "get_current_language", lambda: "de")
+    assert panel._diagnostics() is not d
+    panel._toggle_diagnostics("flagged")
+    panel._copy_diagnostics()
+    text = copied.call_args.args[0]
+    assert "C88  42" in text and "C87  0" in text and "4/768" in text
+    ctrl._proposal_future = Mock()
+    assert not panel._diagnostics().distribution
+    assert len(panel._diagnostics().flagged.splitlines()) == 3
+
+
+def test_merge_counts_use_snapshot_order_without_frame_filter(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.session = Mock()
+    ctrl.clips = [{"path": "b"}, {"path": "excluded"}, {"path": "a"}]
+    ctrl.source_kind = "video"
+    ctrl._excluded_clips = {1}
+    ctrl.session.keyframe_samples.return_value = [{"source_video_index": i} for i in [1, 0, 0]]
+    ctrl.snap = {"source_video_paths": ["a", "b"], "keyframes": 3, "submap_merge_summary": {"valid": True}}
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: {"enabled": False})
+    monkeypatch.setattr(ctrl, "_apply_proposed_cameras_to_viewport", Mock())
+    ctrl.snap["phase"] = "finished"
+    ctrl._on_slam_terminal(ctrl.snap)
+    ctrl.snap = dict(ctrl.snap, revision=2)
+    ctrl.frame_proposal = None
+    ctrl._submit_frame_proposal()
+    assert ctrl.frame_proposal["proposed_by_clip"] == [2, 1]
+    ctrl.session.propose_keyframes.assert_not_called()
+
+
+def test_merge_diagnostics_boundary_and_disabled_depth(capture_modules):
+    summary = {"valid": True, "depth_requested": True, "non_kf": 100, "fallback": 2, "refined": 98, "bridged": 0}
+    snap = {"source_video_paths": ["b", "a"], "submap_merge_summary": summary, "depth_accepted": 0, "depth_total": 5}
+    proposal = {"proposed_by_clip": [10, 0]}
+    details = capture_modules.rail.merge_details
+    assert not details({}, None, False).status
+    d = details(snap, proposal, False)
+    assert not d.warnings and "C1  10" in d.distribution and "C2  0" in d.distribution and not d.warning
+    assert details(snap, proposal, True).warnings
+    summary["depth_requested"] = False
+    assert not details(snap, proposal, True).warning
+    summary["clip_diagnostics"] = {1: (1, 1, False)}
+    assert details(snap, None, True).warning
+
+
 def test_parallel_submap_live_workers_follow_and_merge_summary(capture_modules, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.stage = 4

@@ -6473,6 +6473,11 @@ TEST(SubmapMerge, MergeSubmapsRecoversSim3AndFusesLandmarksWithGlobalBA) {
     EXPECT_EQ(report.submaps_merged, 2u);
     EXPECT_EQ(report.submaps_disconnected, 0u);
     EXPECT_GE(report.seam_matches, 1u);
+    EXPECT_EQ(report.diagnostics.seam_errors.size(), report.seam_matches);
+    ASSERT_EQ(report.diagnostics.scales.size(), 1u);
+    EXPECT_NEAR(report.diagnostics.scales.front(), 1.0 / S_sub1_from_world.s, 0.02);
+    EXPECT_GT(report.diagnostics.ba_applied, 0u);
+    EXPECT_GE(report.diagnostics.ba_runs, report.diagnostics.ba_applied);
     EXPECT_GE(report.landmarks_fused, 40u);
     EXPECT_TRUE(report.ba_applied);
 
@@ -6514,7 +6519,14 @@ TEST(SubmapMerge, MergeSubmapsRecoversSim3AndFusesLandmarksWithGlobalBA) {
     populateSnapshotFromMergedMap(par, snap);
     ASSERT_FALSE(snap.cameras.empty());
     EXPECT_EQ(snap.cameras.front().image_path, "retained.jpg");
+    EXPECT_EQ(snap.submap_merge_summary.diagnostics.scales, report.diagnostics.scales);
     EXPECT_EQ(snap.keyframes, poses_a.size() + poses_b.size());
+    const auto input = lfs::core::native_fs::temp_directory_path() / ("slam_proposal_" + lfs::core::generate_uuid_v4().to_string());
+    TempDirGuard guard{input};
+    writeParallaxSequence(input, 2);
+    snap.source_video_paths = {input / "000.jpg", input / "001.jpg"};
+    const auto proposal = proposeDatasetKeyframes(snap, {});
+    EXPECT_EQ(proposal.proposed_by_clip, (std::vector<size_t>{poses_a.size(), poses_b.size()}));
     EXPECT_GE(snap.map_points, 60u);
     EXPECT_TRUE(snap.points.is_valid());
     EXPECT_TRUE(snap.point_normals.is_valid());
@@ -8465,7 +8477,11 @@ TEST(SlamTrajectoryRefine, RecoversPoseAfterFocalChangeFollowsReplacementsReject
     map.recordTrackedPose(5, 0.20, k2->id, k2->pose_cw, false);
 
     const auto smoothed_before = map.resolveTrajectoryPoses();
-    const auto stats = map.refineTrajectoryAgainstMap(cam);
+    std::unordered_map<uint32_t, SlamMap::ClipPoseCounts> by_clip;
+    const auto stats = map.refineTrajectoryAgainstMap(cam, &by_clip);
+    ASSERT_EQ(by_clip.size(), 1u);
+    EXPECT_EQ(by_clip.at(0).total, 3u);
+    EXPECT_EQ(by_clip.at(0).fallback, 1u);
     EXPECT_EQ(stats.total_non_kf, 3u);
     EXPECT_EQ(stats.refined, 2u);
     EXPECT_EQ(stats.fallback, 1u);

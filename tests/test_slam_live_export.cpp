@@ -3820,6 +3820,8 @@ TEST(SlamQualityPolish, ProposeDatasetKeyframesPreservesDarkCorridorAcrossLighti
 
     const auto prop = proposeDatasetKeyframes(snap, opts);
     EXPECT_EQ(prop.total_keyframes, kPairs);
+    ASSERT_EQ(prop.proposed_by_clip.size(), 1u);
+    EXPECT_EQ(prop.proposed_by_clip.front(), prop.proposed_keyframes);
     EXPECT_EQ(prop.blurry_rejected, blur_pairs.size());
 
     std::vector<size_t> kept_pairs;
