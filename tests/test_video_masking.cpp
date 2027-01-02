@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <format>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
 #include <set>
 
@@ -193,6 +194,7 @@ TEST(VideoMaskingRecovery, PatienceAndRealMaskBounds) {
     EXPECT_TRUE(reverse.observe(weak, 0.5f, 0.4f, 3).empty());
     EXPECT_EQ(reverse.observe(weak, 0.5f, 0.4f, 3), "no_reliable_frame");
     EXPECT_EQ(reverse.observe({0.9f, 1, 0, true}, 0.5f, 0.4f, 3), "empty_prediction");
+    EXPECT_EQ(reverse.observe({0.9f, std::numeric_limits<float>::quiet_NaN(), 0, true}, 0.5f, 0.4f, 3), "empty_prediction");
     EXPECT_TRUE(forward.observe({0.9f, 1, 0.1f, false}, 0.5f, 0.4f, 3).empty());
     EXPECT_EQ(forward.unreliable_frames, 0);
     auto [pixels, width, height, channels] = core::load_image(photo);
