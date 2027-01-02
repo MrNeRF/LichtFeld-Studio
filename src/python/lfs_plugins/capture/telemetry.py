@@ -127,6 +127,7 @@ class MergeDetails(NamedTuple):
     flagged: str = ""
     large: bool = False
     warning: bool = False
+    clips: tuple[tuple[str, str, str], ...] = ()
 
 
 def merge_details(snap, proposal, dense_ready):
@@ -197,21 +198,27 @@ def merge_details(snap, proposal, dense_ready):
             if rejected:
                 problems.append(tr("capture.diag_rejected"))
             value = counts[i] if counts is not None else "—"
-            rows.append((bool(problems), " · ".join([f"C{i+1}  {value}", PurePath(path).name, *problems])))
-        rows.sort(key=lambda row: not row[0])
+            name = " ".join(PurePath(path).name.splitlines())
+            rows.append((f"C{i+1} · {name}", str(value), " · ".join(problems)))
+        rows.sort(key=lambda row: not row[2])
         if counts is not None:
             if not large:
                 distribution = " · ".join(f"C{i+1}  {size}" for i, size in enumerate(counts))
             else:
-                distribution = f"{min(counts)}–{max(counts)} · P50 {median(counts):g} · {tr('capture.diag_flagged')} {sum(f for f, _ in rows)}"
+                distribution = f"{min(counts)}–{max(counts)} · P50 {median(counts):g}"
             distribution = f"{tr('capture.diag_proposed')}  {distribution}"
 
-    warning = alerts or any(flag for flag, _ in rows) or any(ms.get(key) for key in (
+    flagged = sum(bool(issue) for _, _, issue in rows)
+    warning = alerts or flagged or any(ms.get(key) for key in (
         "global_ba_budget_exhausted", "submaps_disconnected", "submaps_empty", "submaps_failed", "submaps_cancelled"))
-    status = tr("capture.diag_check") if warning else tr("capture.diag_healthy")
+    if flagged:
+        status = "{} {}/{}".format(tr("capture.diag_flagged"), flagged, len(paths))
+    else:
+        status = tr("capture.diag_check") if warning else tr("capture.diag_healthy")
+    display = [f"▲ {clip} · {value} · {issue}" if issue else f"{clip} · {value}"
+               for clip, value, issue in rows]
     return MergeDetails(("▲ " if warning else "● ") + status, "\n".join(alerts), "\n".join(lines), distribution,
-                        "\n".join(("▲ " if flag else "") + text for flag, text in rows),
-                        "\n".join("▲ " + text for flag, text in rows if flag), large, bool(warning))
+                        "\n".join(display), "\n".join(display[:flagged]), large, bool(warning), tuple(rows))
 
 
 class MaskTiming:

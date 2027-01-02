@@ -6125,6 +6125,7 @@ def test_merge_diagnostics_flag_and_copy_full_distribution(capture_modules, monk
         "clip_diagnostics": {77: (20, 3, False), 44: (1, 0, True)},
         "disconnected_ids": [86], "focal_lengths": [420, 480], "rejected_cameras": 1,
     }}
+    ctrl.snap["source_video_paths"][87] = "private/clip|[88].mp4"
     ctrl.frame_proposal = {"proposed_by_clip": [0 if i == 86 else 42 for i in range(88)]}
     monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
     monkeypatch.setattr(ctrl, "touch", Mock())
@@ -6144,7 +6145,10 @@ def test_merge_diagnostics_flag_and_copy_full_distribution(capture_modules, monk
     panel._toggle_diagnostics("flagged")
     panel._copy_diagnostics()
     text = copied.call_args.args[0]
-    assert "C88  42" in text and "C87  0" in text and "4/768" in text
+    assert "3/88" in d.status and "4/768" in text
+    assert "| --- | ---: | --- |" in text and text.count("\n| C") == 88
+    assert r"| C88 · clip\|\[88\].mp4 | 42 |" in text and "private/" not in text
+    assert "| C87 · 86.mp4 | 0 |" in text
     ctrl._proposal_future = Mock()
     assert not panel._diagnostics().distribution
     assert len(panel._diagnostics().flagged.splitlines()) == 3

@@ -1202,8 +1202,18 @@ class CaptureRailPanel(Panel):
         d = self._diagnostics()
         lines = [self._result_line(), self._result_line2(), self._merge_summary_line(), d.status,
                  self._merge_disconnected_text(), self._merge_ba_budget_warning(), d.warnings,
-                 d.metrics, d.distribution, d.rows]
-        lf.ui.set_clipboard_text("\n".join(f"- {line}" for text in lines for line in text.splitlines() if line))
+                 d.metrics, d.distribution]
+
+        def escape(text):
+            return re.sub(r"([\\|`*_\[\]~])", r"\\\1", html_lib.escape(text, quote=False))
+
+        report = [f"- {escape(line)}" for text in lines for line in text.splitlines() if line]
+        if d.clips:
+            tr = lf.ui.tr
+            report.extend(["", f"| {tr('capture.diag_clips')} | {tr('capture.diag_proposed')} | {tr('capture.diag_details')} |",
+                           "| --- | ---: | --- |"])
+            report.extend(f"| {escape(clip)} | {value} | {escape(issue)} |" for clip, value, issue in d.clips)
+        lf.ui.set_clipboard_text("\n".join(report))
 
     @staticmethod
     def _merge_summary_line() -> str:
