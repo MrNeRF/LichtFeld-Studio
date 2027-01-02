@@ -1644,7 +1644,7 @@ class _UtilityToolbarController:
 
 class _ViewportToolbarController:
     _SPEED_FIELDS = ("primary_move_speed", "secondary_move_speed")
-    _MOVE_SPEED = ScrubFieldSpec(1, 100, .1, "%.4g", logarithmic=True)
+    _MOVE_SPEED = ScrubFieldSpec(1, 100, .1, "%.4g", logarithmic=True, follow_pointer=True)
     _WALK_SPEED = ScrubFieldSpec(.00001, 1000, 0, "%.4g", logarithmic=True, log_drag_widths=8)
 
     _BOOLEAN_FIELDS = (
@@ -1700,7 +1700,7 @@ class _ViewportToolbarController:
         self._transform_controls = TransformControlsController()
         self._speed_fields = ScrubFieldController(
             dict.fromkeys(self._SPEED_FIELDS, self._MOVE_SPEED),
-            lambda _prop: self._speed_state[0], self._set_speed)
+            lambda _prop: self._speed_state[0], self._set_speed, capture_drag=True)
         self.reset()
 
     def reset(self):
