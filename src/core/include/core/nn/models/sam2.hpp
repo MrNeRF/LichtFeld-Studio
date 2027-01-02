@@ -111,9 +111,8 @@ namespace lfs::core::nn::models {
         Tensor ensure_workspace(std::size_t bytes, const Tensor& like);
 
         struct VideoMemory {
-            Tensor features; // [1, 4096, 64] sequence layout
+            Tensor features; // [1, 4096, 64], empty for pointer-only frames
             Tensor pointer;
-            bool reliable = true;
         };
         std::vector<int> reliable_memories(int frame_index) const;
         int choose_video_candidate(const float* areas, const float* iou, int num_candidates);

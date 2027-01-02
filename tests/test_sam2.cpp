@@ -269,6 +269,23 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
         EXPECT_GE(mask_iou, 0.995);
     }
 
+    // A tiny area cap forces pointer-only history. Exercise reverse tracking past
+    // both history windows, then verify that re-seeding starts a fresh sequence.
+    constexpr int kReverseFrames = 19;
+    ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
+    ASSERT_TRUE(fp16_model->seed_video(seed_mask, kReverseFrames - 1, kReverseFrames, true, 1e-8f));
+    for (int f = kReverseFrames - 2; f >= 0; --f) {
+        ASSERT_TRUE(fp16_model->set_video_image(frames[size_t(f) % frames.size()]));
+        const auto tracked = fp16_model->track_video(f);
+        ASSERT_TRUE(tracked);
+        EXPECT_TRUE(tracked->object_pointer.is_valid());
+        EXPECT_TRUE(std::isfinite(tracked->iou_value.value()));
+    }
+    ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
+    ASSERT_TRUE(fp16_model->seed_video(seed_mask, 0, kFrames, false));
+    ASSERT_TRUE(fp16_model->set_video_image(frames[1]));
+    ASSERT_TRUE(fp16_model->track_video(1));
+
     constexpr size_t kMaxCompactArenaBytes = size_t(300) << 20;
     EXPECT_LE(fp16_model->arena_bytes(), kMaxCompactArenaBytes);
     EXPECT_LE(ref_model->arena_bytes(), kMaxCompactArenaBytes);
