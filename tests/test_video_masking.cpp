@@ -185,6 +185,13 @@ TEST(VideoMaskingRecovery, PatienceAndRealMaskBounds) {
     EXPECT_TRUE(forward.observe(weak, 0.5f, 0.4f, 3).empty());
     EXPECT_EQ(forward.observe(weak, 0.5f, 0.4f, 3), "no_reliable_frame");
     EXPECT_EQ(reverse.unreliable_frames, 0);
+    EXPECT_TRUE(reverse.observe(weak, 0.5f, 0.4f, 3).empty());
+    for (int i = 0; i < 20; ++i)
+        EXPECT_TRUE(reverse.observe({0.9f, -1, 0, true}, 0.5f, 0.4f, 3).empty());
+    EXPECT_TRUE(reverse.observe({0.9f, 0, 0, true}, 0.5f, 0.4f, 3).empty());
+    EXPECT_TRUE(reverse.observe(weak, 0.5f, 0.4f, 3).empty());
+    EXPECT_TRUE(reverse.observe(weak, 0.5f, 0.4f, 3).empty());
+    EXPECT_EQ(reverse.observe(weak, 0.5f, 0.4f, 3), "no_reliable_frame");
     EXPECT_EQ(reverse.observe({0.9f, 1, 0, true}, 0.5f, 0.4f, 3), "empty_prediction");
     EXPECT_TRUE(forward.observe({0.9f, 1, 0.1f, false}, 0.5f, 0.4f, 3).empty());
     EXPECT_EQ(forward.unreliable_frames, 0);

@@ -36,6 +36,12 @@ namespace lfs::preprocessing::detail {
 
         std::string_view observe(const RecoveryQuality& quality,
                                  float min_iou, float max_area, int patience) {
+            // An absent object is a valid tracking result. Reapplying its last
+            // mask as a still prompt can lock onto the background instead.
+            if (quality.object_score <= 0) {
+                unreliable_frames = 0;
+                return "";
+            }
             if (quality.rejection(min_iou, max_area).empty()) {
                 accept();
                 return "";
