@@ -601,6 +601,7 @@ namespace lfs::python {
                     nb::dict out;
                     out["total_keyframes"] = proposal.total_keyframes;
                     out["proposed_keyframes"] = proposal.proposed_keyframes;
+                    out["proposed_by_clip"] = proposal.proposed_by_clip;
                     out["blurry_rejected"] = proposal.blurry_rejected;
                     out["spatial_rejected"] = proposal.spatial_rejected;
                     out["median_sharpness"] = proposal.median_sharpness;
@@ -969,6 +970,34 @@ namespace lfs::python {
                         ms["global_ba_applied"] = sum.global_ba_applied;
                         ms["global_ba_budget_exhausted"] = sum.global_ba_budget_exhausted;
                         ms["merge_seconds"] = sum.merge_seconds;
+                        if (sum.valid) {
+                            const auto& d = sum.diagnostics;
+                            nb::list passes;
+                            for (const auto& pass : d.verification)
+                                passes.append(nb::make_tuple(pass.verified, pass.matched, pass.low()));
+                            ms["verification"] = std::move(passes);
+                            ms["seam_errors"] = d.seam_errors;
+                            ms["scales"] = d.scales;
+                            ms["focal_lengths"] = d.focal_lengths;
+                            ms["depth_requested"] = d.depth_requested;
+                            ms["pruned"] = d.pruned;
+                            ms["disconnected_ids"] = d.disconnected_ids;
+                            ms["empty_ids"] = d.empty_ids;
+                            ms["non_kf"] = d.non_kf;
+                            ms["refined"] = d.refined;
+                            ms["bridged"] = d.bridged;
+                            ms["fallback"] = d.fallback;
+                            ms["median_error"] = d.median_error;
+                            ms["ba_runs"] = d.ba_runs;
+                            ms["ba_applied"] = d.ba_applied;
+                            ms["solver_seconds"] = d.solver_seconds;
+                            ms["budget_seconds"] = d.budget_seconds;
+                            ms["rejected_cameras"] = d.rejected_cameras;
+                            nb::dict clips;
+                            for (const auto& [id, clip] : d.clips)
+                                clips[nb::int_(id)] = nb::make_tuple(clip.non_kf, clip.fallback, clip.rejected_intrinsics);
+                            ms["clip_diagnostics"] = std::move(clips);
+                        }
                         nb::list disc;
                         for (const auto& name : sum.disconnected_clip_names)
                             disc.append(name);

@@ -2963,6 +2963,18 @@ namespace lfs::slam {
         }
 
         proposal.total_keyframes = units.size();
+        // A synchronized exposure can span several videos, or several lenses in one video.
+        proposal.proposed_by_clip.resize(std::max(size_t{1}, state.source_video_paths.size()));
+        std::vector<size_t> last_exposure(proposal.proposed_by_clip.size(), units.size());
+        const auto count_clip = [&](const ExposureUnit& unit) {
+            for (const auto* sample : unit.samples) {
+                const auto clip = sample->source_video_index;
+                if (clip < last_exposure.size() && last_exposure[clip] != unit.chrono_index) {
+                    ++proposal.proposed_by_clip[clip];
+                    last_exposure[clip] = unit.chrono_index;
+                }
+            }
+        };
         proposal.total_tracked_frames = units.size();
 
         // Estimate active video duration across clips to compute lsfm-comparable default image count (~2 fps).
@@ -3009,6 +3021,7 @@ namespace lfs::slam {
             proposal.proposed_keyframes = units.size();
             proposal.selected_camera_ids.reserve(candidates.size());
             for (const auto& u : units) {
+                count_clip(u);
                 for (const auto* s : u.samples)
                     proposal.selected_camera_ids.push_back(s->id);
             }
@@ -3834,6 +3847,7 @@ namespace lfs::slam {
         proposal.proposed_keyframes = selected_unit_indices.size();
         proposal.selected_camera_ids.reserve(selected_unit_indices.size() * (group_rig_pairs ? 2 : 1));
         for (const size_t ui : selected_unit_indices) {
+            count_clip(units[ui]);
             for (const auto* s : units[ui].samples)
                 proposal.selected_camera_ids.push_back(s->id);
         }

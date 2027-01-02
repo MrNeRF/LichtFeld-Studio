@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from pathlib import PurePath
+from statistics import median
 from typing import NamedTuple
 
 import lichtfeld as lf
@@ -114,6 +116,116 @@ def summary_for(ctrl) -> TelemetrySummary:
     if callable(summary):
         return summary()
     return format_telemetry(getattr(ctrl, "snap", None), getattr(ctrl, "slam_phase", ""))
+
+
+class MergeDetails(NamedTuple):
+    status: str = ""
+    warnings: str = ""
+    metrics: str = ""
+    distribution: str = ""
+    rows: str = ""
+    flagged: str = ""
+    large: bool = False
+    warning: bool = False
+    clips: tuple[tuple[str, str, str], ...] = ()
+
+
+def merge_details(snap, proposal, dense_ready):
+    ms = snap.get("submap_merge_summary") or {}
+    if not ms.get("valid"):
+        return MergeDetails()
+
+    tr = lf.ui.tr
+    alerts, lines = [], []
+
+    def metric(label, value, warn=False):
+        text = f"{label}  {value}"
+        (alerts if warn else lines).append(text)
+
+    def span(values, digits=2):
+        values = [v for v in values if math.isfinite(v)]
+        if not values:
+            return "—"
+        lo, hi = min(values), max(values)
+        return f"{lo:.{digits}f}" if lo == hi else f"{lo:.{digits}f}–{hi:.{digits}f}"
+
+    if ms.get("seam_matches"):
+        metric(tr("capture.diag_seams"), f"{ms['seam_matches']} · {span(ms.get('seam_errors', []))} px")
+    scales = ms.get("scales", [])
+    if scales:
+        metric(tr("capture.diag_scale"), span(scales, 3) if len(scales) > 3 else " · ".join(f"{v:.3f}" for v in scales))
+    for i, (verified, matched, low) in enumerate(ms.get("verification", []), 1):
+        if matched:
+            metric(f"{tr('capture.diag_verify')} {i}", f"{verified}/{matched} ({verified / matched:.1%})", low)
+    total = ms.get("non_kf", 0)
+    if total:
+        metric(f"non-KF · {tr('capture.diag_refined')}", f"{ms['refined']}/{total} · {tr('capture.diag_bridged')} {ms['bridged']}")
+        n = ms["fallback"]
+        metric(tr("capture.diag_fallback"), f"{n}/{total} ({n / total:.1%})", n * 50 > total)
+    metric(tr("capture.diag_lost"), snap.get("lost_frames", 0))
+    if ms.get("pruned"):
+        metric(tr("capture.diag_pruned"), ms["pruned"])
+    if dense_ready and ms.get("depth_requested"):
+        views = snap.get("depth_accepted", 0)
+        metric(tr("capture.diag_dense"),
+               f"{snap.get('depth_points', 0):,} · {views} {tr('capture.diag_views')} · {snap.get('depth_seconds', 0):.1f} s",
+               bool(snap.get("depth_error")) or views == 0)
+    if ms.get("budget_seconds"):
+        metric(f"BA · {tr('capture.diag_applied')}",
+               f"{ms['ba_applied']}/{ms['ba_runs']} · {ms['solver_seconds']:.1f}/{ms['budget_seconds']:.1f} s")
+    focal = ms.get("focal_lengths", [])
+    if focal:
+        rejected = ms["rejected_cameras"]
+        metric(tr("capture.diag_rejected"), f"{rejected}/{len(focal)} · fx {span(focal, 1)} px", rejected > 0)
+
+    counts = (proposal or {}).get("proposed_by_clip")
+    clips = ms.get("clip_diagnostics", {})
+    rows = []
+    distribution = ""
+    paths = snap.get("source_video_paths") or ()
+    large = len(paths) > 4
+    if paths:
+        if counts is not None and len(counts) != len(paths):
+            counts = None
+        # A split recording reports segment failures by name above the clip list.
+        disconnected = set(ms.get("disconnected_ids", ())) if len(paths) > 1 else set()
+        empty = set(ms.get("empty_ids", ())) if len(paths) > 1 else set()
+        for i, path in enumerate(paths):
+            poses, fallback, rejected = clips.get(i, (0, 0, False))
+            problems = []
+            if i in disconnected:
+                problems.append(tr("capture.diag_disconnected"))
+            if i in empty:
+                problems.append(tr("capture.submap_warn_empty"))
+            if poses and fallback * 50 > poses:
+                problems.append(f"{tr('capture.diag_fallback')} {fallback}/{poses} ({fallback / poses:.1%})")
+            if rejected:
+                problems.append(tr("capture.diag_rejected"))
+            value = counts[i] if counts is not None else "—"
+            name = " ".join(PurePath(path).name.splitlines())
+            rows.append((f"C{i+1} · {name}", str(value), " · ".join(problems)))
+        rows.sort(key=lambda row: not row[2])
+        if counts is not None:
+            if not large:
+                distribution = " · ".join(f"C{i+1}  {size}" for i, size in enumerate(counts))
+            else:
+                distribution = f"{min(counts)}–{max(counts)} · P50 {median(counts):g}"
+            distribution = f"{tr('capture.diag_proposed')}  {distribution}"
+
+    flagged = sum(bool(issue) for _, _, issue in rows)
+    global_warning = bool(alerts or ms.get("global_ba_budget_exhausted"))
+    warning = global_warning or flagged or any(ms.get(key) for key in (
+        "submaps_disconnected", "submaps_empty", "submaps_failed", "submaps_cancelled"))
+    if flagged:
+        status = "{} {}/{}".format(tr("capture.diag_flagged"), flagged, len(paths))
+        if global_warning:
+            status = tr("capture.diag_check") + " · " + status
+    else:
+        status = tr("capture.diag_check") if warning else tr("capture.diag_healthy")
+    display = [f"▲ {clip} · {value} · {issue}" if issue else f"{clip} · {value}"
+               for clip, value, issue in rows]
+    return MergeDetails(("▲ " if warning else "● ") + status, "\n".join(alerts), "\n".join(lines), distribution,
+                        "\n".join(display), "\n".join(display[:flagged]), large, bool(warning), tuple(rows))
 
 
 class MaskTiming:

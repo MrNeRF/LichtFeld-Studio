@@ -975,7 +975,10 @@ namespace lfs::slam::engine {
         warp_epoch = next_epoch;
     }
 
-    SlamMap::TrajectoryRefineStats SlamMap::refineTrajectoryAgainstMap(const CameraModel& camera) {
+    SlamMap::TrajectoryRefineStats SlamMap::refineTrajectoryAgainstMap(
+        const CameraModel& camera, std::unordered_map<uint32_t, ClipPoseCounts>* by_clip) {
+        if (by_clip)
+            by_clip->clear();
         TrajectoryRefineStats stats;
         const size_t n = trajectory.size();
         if (n == 0)
@@ -1488,6 +1491,9 @@ namespace lfs::slam::engine {
         all_before.reserve(work_indices.size());
         all_after.reserve(work_indices.size());
         for (size_t wi = 0; wi < work_indices.size(); ++wi) {
+            auto* clip = by_clip ? &(*by_clip)[trajectory[work_indices[wi]].clip_id] : nullptr;
+            if (clip)
+                ++clip->total;
             if (accepted[wi]) {
                 ++stats.refined;
                 if (err_before_med[wi] >= 0.0)
@@ -1496,6 +1502,8 @@ namespace lfs::slam::engine {
                     all_after.push_back(err_after_med[wi]);
             } else if (!bridged_flag[wi]) {
                 ++stats.fallback;
+                if (clip)
+                    ++clip->fallback;
             }
         }
         if (!all_before.empty()) {
