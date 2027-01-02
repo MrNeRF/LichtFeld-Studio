@@ -113,16 +113,30 @@ namespace lfs::training::mrnf_strategy {
         if (!(d_out2 > 0.0f)) {
             // Unsupported interior NaN cell inside the landmark footprint: flag geometry
             // plunging clearly below the global lowest floor of the scene.
-            return drop > fmaxf(1.0f, 1.5f * cell);
+            return drop > 1.5f * cell;
         }
         const float d_out = sqrtf(d_out2);
         return drop > fmaxf(2.0f * cell, 0.40f * d_out);
     }
 
+    LFS_SUPPORT_ENVELOPE_HD float lookup_h_cut_or_floor(
+        const SupportEnvelopeParams& env,
+        const float u,
+        const float v) {
+        const float h_cut = lookup_h_cut(env, u, v);
+        if (support_envelope_is_finite(h_cut))
+            return h_cut;
+        const float u1 = env.u0 + static_cast<float>(env.nx) / env.inv_cell;
+        const float v1 = env.v0 + static_cast<float>(env.ny) / env.inv_cell;
+        if (u >= env.u0 && u <= u1 && v >= env.v0 && v <= v1)
+            return env.floor_h - env.floor_margin;
+        return h_cut;
+    }
+
     // Computes standard deviation of a 3D Gaussian along the support-envelope up normal n_hat
-    // and returns true if a surface-level Gaussian (center >= h_cut) protrudes > 0.5m below the
-    // verified local ground cutoff. Used to flatten/shrink underground-protruding volumes without
-    // penalizing their surface opacity.
+    // and returns true if a surface-level Gaussian (center >= h_cut) protrudes > 0.5 * cell
+    // below the verified local ground cutoff. Used to flatten/shrink underground-protruding
+    // volumes without penalizing their surface opacity.
     LFS_SUPPORT_ENVELOPE_HD bool protrudes_below_support_envelope(
         const SupportEnvelopeParams& env,
         const float x,
@@ -138,8 +152,10 @@ namespace lfs::training::mrnf_strategy {
         const float h = env.n_x * x + env.n_y * y + env.n_z * z;
         if (!support_envelope_is_finite(h))
             return false;
-        const float h_cut = lookup_h_cut(env, u, v);
-        if (!support_envelope_is_finite(h_cut) || h < h_cut)
+        const float h_cut = lookup_h_cut_or_floor(env, u, v);
+        if (!support_envelope_is_finite(h_cut))
+            return false;
+        if (h < h_cut)
             return false;
         const float ls0 = log_scales[0], ls1 = log_scales[1], ls2 = log_scales[2];
         if (!support_envelope_is_finite(ls0) || !support_envelope_is_finite(ls1) || !support_envelope_is_finite(ls2))
@@ -170,7 +186,8 @@ namespace lfs::training::mrnf_strategy {
                 sigma_n = sqrtf(fmaxf(0.0f, (n0 * s0) * (n0 * s0) + (n1 * s1) * (n1 * s1) + (n2 * s2) * (n2 * s2)));
             }
         }
-        return (h - 2.0f * sigma_n) < (h_cut - 0.5f);
+        const float cell = 1.0f / env.inv_cell;
+        return (h - 2.0f * sigma_n) < (h_cut - 0.5f * cell);
     }
 
     // Returns true when world point (x, y, z) lies strictly below the local supported ground cutoff

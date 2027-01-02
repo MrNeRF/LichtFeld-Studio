@@ -44,18 +44,24 @@ namespace lfs::core::cuda {
         float flat_ratio,
         float tangent_scale_mult = 1.0f,
         float min_scale = 1e-4f,
-        bool geometry_adaptive = false);
+        bool geometry_adaptive = false,
+        bool prefer_planar_over_rod = false);
 
     /// Enforce disk-like flatness in-place on log-scales [N, 3]: clamps each non-frozen Gaussian's
     /// smallest log-scale axis s_min <= max(s_mid + log(max_flatness_ratio), min_log_scale),
     /// where s_mid is the median of the three log-scale axes. When `active_mask` is valid/non-empty,
-    /// only rows with `i < active_mask.numel() && active_mask[i]` are clamped. No-op if max_flatness_ratio <= 0 or >= 1.
+    /// only rows with `i < active_mask.numel() && active_mask[i]` are clamped. When
+    /// `skip_rods_and_isotropic` is true, 1D rods (s_max / s_mid >= 2.5) and near-isotropic
+    /// volumetric blobs (s_mid / s_min < 1.25 and s_max / s_mid < 1.25) are spared so twigs,
+    /// wires, foliage, and unoriented blobs are never pinched into arbitrary-axis blades.
+    /// No-op if max_flatness_ratio <= 0 or >= 1.
     LFS_CUDA_API void enforce_flat_scales(
         Tensor& scaling,
         const Tensor& frozen_mask,
         float max_flatness_ratio,
         float min_log_scale = -11.512925f,
-        const Tensor& active_mask = Tensor());
+        const Tensor& active_mask = Tensor(),
+        bool skip_rods_and_isotropic = false);
 
     /// Normalize or repair degenerate/overflowed quaternions on non-deleted, non-frozen rows only.
     /// Soft-deleted rows (`deleted_mask[i] == true`) are never modified so MRNF's zero-quaternion

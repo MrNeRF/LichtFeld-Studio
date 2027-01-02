@@ -509,34 +509,68 @@ namespace lfs::training {
         _floor_h = static_cast<float>(h_p01);
         _floor_margin = static_cast<float>(std::max(floor_margin, 1e-4));
 
-        // Retain up to kMaxObserverAnchors spatially distinct training camera positions in
-        // envelope (u, v, h) coordinates (greedy minimum-separation deduplication so colocated
-        // views never stack duplicate votes) for multi-observer terrain-crossing verification.
+        // Retain up to kMaxObserverAnchors spatially well-distributed training camera positions in
+        // envelope (u, v, h) coordinates via deterministic farthest-point sampling (seeded at the
+        // camera closest to the horizontal centroid) so no portion of the trajectory is undersampled.
         _observer_uvh.clear();
         const size_t n_cams = cam_u.size();
         const size_t max_obs = static_cast<size_t>(mrnf_strategy::SupportEnvelopeParams::kMaxObserverAnchors);
         if (n_cams > 0) {
-            const double min_sep = std::max(2.0 * cell, 0.04 * span);
-            const double min_sep2 = min_sep * min_sep;
-            _observer_uvh.reserve(std::min(n_cams, max_obs));
-            const size_t stride = std::max<size_t>(1u, n_cams / (max_obs * 4u));
-            for (size_t i = 0; i < n_cams && _observer_uvh.size() < max_obs; i += stride) {
-                const float ou = static_cast<float>(cam_u[i]);
-                const float ov = static_cast<float>(cam_v[i]);
-                const float oh = static_cast<float>(cam_h[i]);
-                if (!std::isfinite(ou) || !std::isfinite(ov) || !std::isfinite(oh))
-                    continue;
-                bool distinct = true;
-                for (const auto& prev : _observer_uvh) {
-                    const double du = static_cast<double>(ou) - static_cast<double>(prev[0]);
-                    const double dv = static_cast<double>(ov) - static_cast<double>(prev[1]);
-                    if (du * du + dv * dv < min_sep2) {
-                        distinct = false;
-                        break;
+            std::vector<size_t> valid_cams;
+            valid_cams.reserve(n_cams);
+            double u_sum = 0.0, v_sum = 0.0;
+            for (size_t i = 0; i < n_cams; ++i) {
+                if (std::isfinite(cam_u[i]) && std::isfinite(cam_v[i]) && std::isfinite(cam_h[i])) {
+                    valid_cams.push_back(i);
+                    u_sum += cam_u[i];
+                    v_sum += cam_v[i];
+                }
+            }
+            if (!valid_cams.empty()) {
+                const double u_c = u_sum / static_cast<double>(valid_cams.size());
+                const double v_c = v_sum / static_cast<double>(valid_cams.size());
+                const double min_sep = std::max(2.0 * cell, 0.04 * span);
+                const double min_sep2 = min_sep * min_sep;
+                _observer_uvh.reserve(std::min(valid_cams.size(), max_obs));
+
+                size_t first_idx = valid_cams[0];
+                double best_c2 = std::numeric_limits<double>::infinity();
+                for (const size_t i : valid_cams) {
+                    const double du = cam_u[i] - u_c;
+                    const double dv = cam_v[i] - v_c;
+                    const double d2 = du * du + dv * dv;
+                    if (d2 < best_c2) {
+                        best_c2 = d2;
+                        first_idx = i;
                     }
                 }
-                if (distinct) {
-                    _observer_uvh.push_back({ou, ov, oh});
+                _observer_uvh.push_back({static_cast<float>(cam_u[first_idx]),
+                                         static_cast<float>(cam_v[first_idx]),
+                                         static_cast<float>(cam_h[first_idx])});
+
+                std::vector<double> min_dist2(valid_cams.size(), std::numeric_limits<double>::infinity());
+                while (_observer_uvh.size() < max_obs) {
+                    const auto& last = _observer_uvh.back();
+                    size_t far_pos = 0;
+                    double far_d2 = -1.0;
+                    for (size_t k = 0; k < valid_cams.size(); ++k) {
+                        const size_t ci = valid_cams[k];
+                        const double du = cam_u[ci] - static_cast<double>(last[0]);
+                        const double dv = cam_v[ci] - static_cast<double>(last[1]);
+                        const double d2 = du * du + dv * dv;
+                        if (d2 < min_dist2[k])
+                            min_dist2[k] = d2;
+                        if (min_dist2[k] > far_d2) {
+                            far_d2 = min_dist2[k];
+                            far_pos = k;
+                        }
+                    }
+                    if (!(far_d2 >= min_sep2))
+                        break;
+                    const size_t pick = valid_cams[far_pos];
+                    _observer_uvh.push_back({static_cast<float>(cam_u[pick]),
+                                             static_cast<float>(cam_v[pick]),
+                                             static_cast<float>(cam_h[pick])});
                 }
             }
         }

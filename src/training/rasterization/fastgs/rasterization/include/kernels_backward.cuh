@@ -1642,11 +1642,17 @@ namespace fast_lfs::rasterization::kernels::backward {
                     fused_adam.means.crop_damping_mask_size, fused_adam.means.cropbox_lr_scale);
                 const float3 camera = center;
                 const float camera_xyz[3] = {camera.x, camera.y, camera.z};
+                const bool rd_near_skip =
+                    fused_adam.ray_depth_symmetric &&
+                    fused_adam.mean_step_far_mask != nullptr &&
+                    primitive_idx < static_cast<uint>(fused_adam.mean_step_far_mask_n) &&
+                    !fused_adam.mean_step_far_mask[primitive_idx];
+                const float rd_lr = rd_near_skip ? 0.0f : (fused_adam.ray_depth_lr * lr_scale);
                 ray_depth = lfs::training::ray_depth::propose(
                     fused_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
                     fused_adam.means.param + b3, fused_adam.scaling.param + b3,
                     fused_adam.rotation.param + primitive_idx * 4u, camera_xyz, proj_mean_grads,
-                    fused_adam.ray_depth_lr * lr_scale,
+                    rd_lr,
                     lfs::training::ray_depth::kSidewaysSteps * fused_adam.ray_depth_mean_lr * lr_scale *
                         mean_step_ratio,
                     fused_adam.ray_depth_symmetric);
@@ -3146,12 +3152,17 @@ namespace fast_lfs::rasterization::kernels::backward {
                 geom_adam.rotation.param != nullptr &&
                 primitive_idx < static_cast<uint>(geom_adam.ray_depth_n);
             if (__builtin_expect(ray_depth_row, 0)) {
+                const bool rd_near_skip =
+                    geom_adam.ray_depth_symmetric &&
+                    geom_adam.mean_step_far_mask != nullptr &&
+                    primitive_idx < static_cast<uint>(geom_adam.mean_step_far_mask_n) &&
+                    !geom_adam.mean_step_far_mask[primitive_idx];
                 const auto rd_out = ray_depth_propose_noinline(
                     geom_adam.ray_depth_state,
                     geom_adam.means.param, geom_adam.scaling.param, geom_adam.rotation.param,
                     geom_adam.means.frozen_mask, geom_adam.means.frozen_mask_size, geom_adam.means.frozen_lr_scale,
                     geom_adam.means.crop_damping_mask, geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale,
-                    geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
+                    rd_near_skip ? 0.0f : geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
                     center, make_float3(proj_mean_grads[0], proj_mean_grads[1], proj_mean_grads[2]),
                     mean_step_ratio, geom_adam.ray_depth_symmetric, primitive_idx);
                 ray_depth = rd_out.prop;

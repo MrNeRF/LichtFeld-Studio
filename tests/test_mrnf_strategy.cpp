@@ -4751,7 +4751,8 @@ TEST(MRNFStrategyTest, SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries)
     }
 
     // 5) Fail-open cases: bilateral cameras, incoherent camera-up, pitched straight-line pass,
-    //    and disabled modes (LiDAR, flat_init, random, GUT, stop_refine == 0).
+    //    and disabled modes (use_lidar_priors, --profile lidar, random, GUT, stop_refine == 0).
+    //    Photographic SfM with flat_init=true must KEEP the ground support envelope active!
     {
         auto sd = make_dense_ground_cloud(5);
         MRNF mrnf(sd);
@@ -4791,7 +4792,7 @@ TEST(MRNFStrategyTest, SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries)
         if (mode == 0)
             params.use_lidar_priors = true;
         else if (mode == 1)
-            params.flat_init = true;
+            params.apply_training_profile(param::kTrainingProfileLidar);
         else if (mode == 2)
             params.random = true;
         else if (mode == 3)
@@ -4801,6 +4802,19 @@ TEST(MRNFStrategyTest, SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries)
         mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
         mrnf.initialize(params);
         EXPECT_FALSE(mrnf.subsurface_guard_active()) << "mode=" << mode;
+    }
+    {
+        // Photographic SfM with flat_init=true (e.g., surface_seeds / TSDF gap-fill) MUST build
+        // and activate the ground support envelope so smooth roads never sink underground.
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        params.training_profile = std::string(param::kTrainingProfileSfm);
+        params.flat_init = true;
+        params.max_flatness_ratio = 0.18f;
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        EXPECT_TRUE(mrnf.subsurface_guard_active());
     }
 }
 
@@ -6461,4 +6475,214 @@ TEST(MRNFStrategyTest, FootprintOcclusionNonMipSheetMultiObserverBurialAndRibbon
         EXPECT_GT(std::abs(p0[1]), 0.003f) << "Children separate along middle axis";
         EXPECT_NEAR(p0[0], 0.0f, 1e-6f);
     }
+}
+
+TEST(MRNFStrategyTest, ExteriorEwaLinearizationBoundContractsOnlyOversizedExterior) {
+    using namespace lfs::core;
+    constexpr size_t n = 4;
+    // Row 0: exterior (r=100 > 1.1*50=55), window_share=0.20 > ewa=0.05 (4x excess) -> contracts major/mid only
+    // Row 1: interior (r=30 <= 55), window_share=0.20 > ewa=0.05 -> untouched (slab_reserve owns interior)
+    // Row 2: exterior (r=100 > 55), window_share=0.04 <= ewa=0.05 -> untouched (within EWA 1-px bound)
+    // Row 3: exterior (r=100 > 55), window_share=0.20, planar_wall=true (LiDAR) -> untouched
+    auto means = Tensor::from_vector(
+        {100.0f, 0.0f, 0.0f,
+         30.0f, 0.0f, 0.0f,
+         100.0f, 0.0f, 0.0f,
+         100.0f, 0.0f, 0.0f},
+        {n, 3}, Device::CUDA);
+    const std::vector<float> init_scales = {
+        std::log(8.0f), std::log(4.0f), std::log(0.02f),
+        std::log(8.0f), std::log(4.0f), std::log(0.02f),
+        std::log(2.0f), std::log(1.5f), std::log(0.02f),
+        std::log(8.0f), std::log(4.0f), std::log(0.02f)};
+    auto log_scales = Tensor::from_vector(init_scales, {n, 3}, Device::CUDA);
+    const std::vector<float> init_op = {6.0f, 6.0f, 6.0f, 6.0f};
+    auto raw_op = Tensor::from_vector(init_op, {n}, Device::CUDA);
+    auto reach = Tensor::zeros({n}, Device::CUDA); // keep_covered (reach=0)
+    auto rend_cnt = Tensor::ones({n}, Device::CUDA);
+    auto planar = Tensor::from_vector({false, false, false, true}, {n}, Device::CUDA);
+    auto pss = Tensor::from_vector({0.20f, 0.20f, 0.04f, 0.20f}, {n}, Device::CUDA);
+
+    mrnf_strategy::OccludedCloudFilterParams cf{};
+    cf.orbit_radius = 50.0f;
+
+    mrnf_strategy::launch_mrnf_decay(
+        raw_op.ptr<float>(), log_scales.ptr<float>(), nullptr, 0,
+        /*opacity_decay=*/0.0f, /*scale_decay=*/0.0f, /*train_t=*/0.5f, n, nullptr,
+        rend_cnt.ptr<float>(), reach.ptr<float>(), /*opaque_preserving=*/true,
+        /*scale_decay_rendered_only=*/false, /*max_elongation_ratio=*/0.0f,
+        planar.ptr<bool>(), n, -1.0f, means.ptr<float>(), nullptr, nullptr, nullptr,
+        nullptr, std::numeric_limits<float>::infinity(), &cf, false, pss.ptr<float>(),
+        /*exterior_ewa_limit=*/0.05f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto s_out = log_scales.cpu().to_vector();
+    const auto op_out = raw_op.cpu().to_vector();
+    const auto pss_out = pss.cpu().to_vector();
+    // Row 0: exact opacity-adjusted screen-share inverse q = 2s / (1 + s^2):
+    //   q_cur = 0.40 / 1.04, q_lim_eff = q_lim * sqrt(log(255 * sigmoid(6)) / log(255)),
+    //   50% contraction in log(q): q_new = sqrt(q_cur * q_lim_eff).
+    const float op0 = 1.0f / (1.0f + std::exp(-init_op[0]));
+    const float q_cur = (2.0f * 0.20f) / (1.0f + 0.20f * 0.20f);
+    const float q_lim = (2.0f * 0.05f) / (1.0f + 0.05f * 0.05f);
+    const float q_lim_eff = q_lim * std::sqrt(std::log(255.0f * op0) / std::log(255.0f));
+    const float target_major = 8.0f * (q_lim_eff / q_cur);
+    const float q_new = std::sqrt(q_cur * q_lim_eff);
+    const float expected_s_new = q_new / (1.0f + std::sqrt(1.0f - q_new * q_new));
+    EXPECT_NEAR(std::exp(s_out[0]), std::sqrt(8.0f * target_major), 1e-4f);
+    EXPECT_NEAR(std::exp(s_out[1]), std::sqrt(4.0f * target_major), 1e-4f);
+    EXPECT_NEAR(std::exp(s_out[2]), 0.02f, 1e-5f);
+    EXPECT_NEAR(op_out[0], init_op[0], 1e-6f);
+    EXPECT_NEAR(pss_out[0], expected_s_new, 1e-6f);
+    // Rows 1, 2, 3 untouched bit-for-bit.
+    EXPECT_FLOAT_EQ(pss_out[1], 0.20f);
+    EXPECT_FLOAT_EQ(pss_out[2], 0.04f);
+    EXPECT_FLOAT_EQ(pss_out[3], 0.20f);
+    for (size_t row : {size_t{1}, size_t{2}, size_t{3}}) {
+        for (int d = 0; d < 3; ++d)
+            EXPECT_FLOAT_EQ(s_out[row * 3 + d], init_scales[row * 3 + d]) << "row=" << row << " d=" << d;
+    }
+
+    // Combined scale_decay + exterior EWA contraction: persistent_screen_share must track the
+    // ACTUAL post-decay + post-EWA major-axis change (ls_max_after - ls_max_before), not ignore decay.
+    auto log_scales2 = Tensor::from_vector(init_scales, {n, 3}, Device::CUDA);
+    auto raw_op2 = Tensor::from_vector(init_op, {n}, Device::CUDA);
+    auto pss2 = Tensor::from_vector({0.20f, 0.20f, 0.04f, 0.20f}, {n}, Device::CUDA);
+    mrnf_strategy::launch_mrnf_decay(
+        raw_op2.ptr<float>(), log_scales2.ptr<float>(), nullptr, 0,
+        /*opacity_decay=*/0.0f, /*scale_decay=*/0.20f, /*train_t=*/0.0f, n, nullptr,
+        rend_cnt.ptr<float>(), reach.ptr<float>(), /*opaque_preserving=*/true,
+        /*scale_decay_rendered_only=*/false, /*max_elongation_ratio=*/0.0f,
+        planar.ptr<bool>(), n, -1.0f, means.ptr<float>(), nullptr, nullptr, nullptr,
+        nullptr, std::numeric_limits<float>::infinity(), &cf, false, pss2.ptr<float>(),
+        /*exterior_ewa_limit=*/0.05f);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto s_out2 = log_scales2.cpu().to_vector();
+    const auto pss_out2 = pss2.cpu().to_vector();
+    const float ls_max_after = std::max({s_out2[0], s_out2[1], s_out2[2]});
+    const float q_new_combined = std::clamp(q_cur * std::exp(ls_max_after - init_scales[0]), 0.0f, 1.0f);
+    const float expected_s_combined = q_new_combined / (1.0f + std::sqrt(1.0f - q_new_combined * q_new_combined));
+    EXPECT_LT(s_out2[0], s_out[0]);
+    EXPECT_LT(pss_out2[0], pss_out[0]);
+    EXPECT_NEAR(pss_out2[0], expected_s_combined, 1e-6f);
+
+    // Opacity-exact EWA bound (f = 1000 px, op = 0.01, sigma/d = 0.05 -> 2.5 px perspective error):
+    // Even though raw angular share s_c = 0.03425 < s_l(op=1) = 0.05278, the opacity-exact bound
+    // MUST activate and contract major/mid axes by sqrt(1 / sqrt(2.5)) = 2.5^(-1/4) while
+    // ScaleRenderedOnly + rendered_count==0 MUST protect unrendered LiDAR surfels bit-for-bit.
+    constexpr float kF = 1000.0f;
+    const float r_lim = std::sqrt(2.0f * std::log(255.0f) / kF);
+    const float ewa_lim_f1000 = r_lim / (1.0f + std::sqrt(1.0f - r_lim * r_lim));
+    const float op_low = 0.01f;
+    const float op_low_logit = std::log(op_low / (1.0f - op_low));
+    const float q_low = 0.05f * std::sqrt(2.0f * std::log(255.0f * op_low));
+    const float s_low = q_low / (1.0f + std::sqrt(1.0f - q_low * q_low));
+    ASSERT_LT(s_low, ewa_lim_f1000);
+
+    auto means_t = Tensor::from_vector({100.0f, 0.0f, 0.0f, 100.0f, 0.0f, 0.0f}, {2, 3}, Device::CUDA);
+    const std::vector<float> init_s_t = {
+        std::log(5.0f), std::log(5.0f), std::log(0.02f),
+        std::log(5.0f), std::log(5.0f), std::log(0.02f)};
+    auto ls_t = Tensor::from_vector(init_s_t, {2, 3}, Device::CUDA);
+    auto op_t = Tensor::from_vector({op_low_logit, op_low_logit}, {2}, Device::CUDA);
+    auto reach_t = Tensor::zeros({2}, Device::CUDA);
+    auto rend_t = Tensor::from_vector({1.0f, 0.0f}, {2}, Device::CUDA); // row 0 rendered, row 1 unrendered
+    auto pss_t = Tensor::from_vector({s_low, s_low}, {2}, Device::CUDA);
+
+    mrnf_strategy::launch_mrnf_decay(
+        op_t.ptr<float>(), ls_t.ptr<float>(), nullptr, 0,
+        /*opacity_decay=*/0.0f, /*scale_decay=*/0.0f, /*train_t=*/0.5f, 2, nullptr,
+        rend_t.ptr<float>(), reach_t.ptr<float>(), /*opaque_preserving=*/true,
+        /*scale_decay_rendered_only=*/true, /*max_elongation_ratio=*/0.0f,
+        nullptr, 0, -1.0f, means_t.ptr<float>(), nullptr, nullptr, nullptr,
+        nullptr, std::numeric_limits<float>::infinity(), &cf, false, pss_t.ptr<float>(),
+        ewa_lim_f1000);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto s_t_out = ls_t.cpu().to_vector();
+    const auto pss_t_out = pss_t.cpu().to_vector();
+    // Row 0 (rendered, op=0.01): excess ratio = sqrt(2.5), 50% log contraction -> factor 2.5^(-0.25).
+    const float expected_s0 = 5.0f * std::pow(2.5f, -0.25f);
+    EXPECT_NEAR(std::exp(s_t_out[0]), expected_s0, 1e-4f);
+    EXPECT_NEAR(std::exp(s_t_out[1]), expected_s0, 1e-4f);
+    EXPECT_NEAR(std::exp(s_t_out[2]), 0.02f, 1e-5f);
+    EXPECT_LT(pss_t_out[0], s_low);
+    // Row 1 (unrendered under ScaleRenderedOnly): untouched bit-for-bit.
+    EXPECT_FLOAT_EQ(s_t_out[3], init_s_t[3]);
+    EXPECT_FLOAT_EQ(s_t_out[4], init_s_t[4]);
+    EXPECT_FLOAT_EQ(s_t_out[5], init_s_t[5]);
+    EXPECT_FLOAT_EQ(pss_t_out[1], s_low);
+}
+
+TEST(MRNFStrategyTest, FinalAuditBuriedGiantPrunesUnsupportedAtLeastAsReadilyAsSupported) {
+    using namespace lfs::core;
+    // Ground envelope at h = 0 (up normal = (0, -1, 0), so y = 0 is ground and y > 0 is underground).
+    // Grid covers u,v in [-10, 10] with h_cut = -0.5 (y_cut = +0.5), except an unsupported NaN
+    // interior courtyard cell at the origin (u=0, v=0). A giant buried blob at (0, +5.0, 0) triggers
+    // BOTH is_steeply_below_global_floor AND is_multi_observer_buried_below_support_envelope_dev.
+    constexpr int kGrid = 10;
+    std::vector<float> grid_host(kGrid * kGrid, -0.5f);
+    grid_host[5 * kGrid + 5] = std::numeric_limits<float>::quiet_NaN();
+    auto grid = Tensor::from_vector(grid_host, {kGrid, kGrid}, Device::CUDA);
+    // 4 spatially separated observers above ground at y = -2.0 (h = +2.0) surrounding the origin,
+    // each ray crossing supported cells before reaching (0, +5.0, 0).
+    auto observers = Tensor::from_vector(
+        {-8.0f,  0.0f, 2.0f,
+          8.0f,  0.0f, 2.0f,
+          0.0f, -8.0f, 2.0f,
+          0.0f,  8.0f, 2.0f},
+        {4, 3}, Device::CUDA);
+    mrnf_strategy::SupportEnvelopeParams env{};
+    env.grid = grid.ptr<float>();
+    env.nx = kGrid;
+    env.ny = kGrid;
+    env.n_x = 0.0f;
+    env.n_y = -1.0f;
+    env.n_z = 0.0f;
+    env.e1_x = 1.0f;
+    env.e2_z = 1.0f;
+    env.u0 = -10.0f;
+    env.v0 = -10.0f;
+    env.inv_cell = 0.5f; // 2m cells covering [-10, 10]; cell (5,5) is [0,2)x[0,2)
+    env.floor_h = 0.0f;
+    env.floor_margin = 0.5f;
+    env.observer_uvh = observers.ptr<float>();
+    env.num_observers = 4;
+
+    // Two identical giant buried splats at (1.0, +5.0, 1.0) inside unsupported cell (5,5):
+    // Row 0: NO positive support (signed_evidence = 0)
+    // Row 1: strong positive support (signed_evidence positive across observers)
+    // Both have peak = 0.25 (above peak_cap = 0.08), so final_audit must prune BOTH via buried_giant_candidate.
+    constexpr size_t n = 2;
+    auto means = Tensor::from_vector({1.0f, 5.0f, 1.0f, 1.0f, 5.0f, 1.0f}, {n, 3}, Device::CUDA);
+    auto log_scales = Tensor::from_vector(
+        {std::log(6.0f), std::log(6.0f), std::log(1.0f),
+         std::log(6.0f), std::log(6.0f), std::log(1.0f)},
+        {n, 3}, Device::CUDA);
+    auto raw_op = Tensor::from_vector({4.0f, 4.0f}, {n}, Device::CUDA);
+    auto peak = Tensor::from_vector({0.25f, 0.25f}, {n}, Device::CUDA);
+    auto renders = Tensor::from_vector({20.0f, 20.0f}, {n}, Device::CUDA);
+    auto proj = Tensor::from_vector({20.0f, 20.0f}, {n}, Device::CUDA);
+    auto win_err = Tensor::from_vector({0.0f, 0.0f}, {n}, Device::CUDA);
+    std::vector<float> se_vec(n * static_cast<size_t>(signed_evidence::kStateStride), 0.0f);
+    // Give row 1 strong positive multiview support across 3 observer buckets.
+    const size_t r1 = static_cast<size_t>(signed_evidence::kStateStride);
+    se_vec[r1 + 0] = 10.0f; // pos sum
+    se_vec[r1 + 1] = 0.0f;  // neg sum
+    se_vec[r1 + 2] = 10.0f; // abs sum
+    se_vec[r1 + 3] = 25.0f; // w_sq -> n_eff = 100/25 = 4
+    se_vec[r1 + 4] = 7.0f;  // bitmask of 3 observers
+    auto se = Tensor::from_vector(se_vec, {n, static_cast<size_t>(signed_evidence::kStateStride)}, Device::CUDA);
+    auto out_mask = Tensor::zeros_bool({n}, Device::CUDA);
+
+    mrnf_strategy::launch_compute_mrnf_unsupported_cloud_mask(
+        means.ptr<float>(), log_scales.ptr<float>(), raw_op.ptr<float>(),
+        peak.ptr<float>(), renders.ptr<float>(), proj.ptr<float>(), win_err.ptr<float>(),
+        se.ptr<float>(), nullptr, 0, &env, nullptr,
+        /*covered_log_size_floor=*/std::log(1.0f), /*final_audit=*/true, n, out_mask.ptr<bool>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto mask_cpu = out_mask.cpu();
+    const bool* mp = mask_cpu.ptr<bool>();
+    EXPECT_TRUE(mp[0]) << "unsupported buried giant must be pruned in final_audit";
+    EXPECT_TRUE(mp[1]) << "supported buried giant must be pruned in final_audit";
 }

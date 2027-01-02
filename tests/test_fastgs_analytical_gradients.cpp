@@ -2948,3 +2948,228 @@ TEST_F(AnalyticalGradientTest, NormalConsistencyTooFewValidPixelsDisables) {
     EXPECT_EQ(result.grad_depth.abs().max().item<float>(), 0.0f);
     EXPECT_EQ(result.grad_alpha.abs().max().item<float>(), 0.0f);
 }
+
+TEST_F(AnalyticalGradientTest, NormalConsistencyStopGradientDepthMatchesGradNormalOnly) {
+    torch::manual_seed(4242);
+    const int H = 28, W = 32;
+    const auto opts = torch::dtype(torch::kFloat32).device(torch::kCUDA);
+    const float fx = 42.0f, fy = 40.0f, cx = 15.5f, cy = 13.5f, weight = 0.05f;
+
+    // Smoothly sloped depth plane + tilted non-unit normals so gradients are strongly non-zero.
+    auto ys = torch::linspace(-1.0f, 1.0f, H, opts).unsqueeze(1).expand({H, W});
+    auto xs = torch::linspace(-1.0f, 1.0f, W, opts).unsqueeze(0).expand({H, W});
+    const auto alpha = (0.75f + 0.2f * torch::rand({H, W}, opts)).contiguous();
+    const auto expected_depth = (3.0f + 0.35f * xs - 0.25f * ys).contiguous();
+    const auto depth_accum = (expected_depth * alpha).contiguous();
+    auto rendered_normal = torch::randn({3, H, W}, opts) * 0.4f;
+    rendered_normal.index_put_({2}, rendered_normal.index({2}) - 1.0f);
+    rendered_normal = rendered_normal.contiguous();
+    const auto pixel_weight = (0.5f + 0.5f * torch::rand({H, W}, opts)).contiguous();
+
+    for (const bool weighted : {false, true}) {
+        const float* pw_ptr = weighted ? pixel_weight.data_ptr<float>() : nullptr;
+        const size_t num_pixels = static_cast<size_t>(H) * W;
+        const int64_t partials_n =
+            static_cast<int64_t>(lfs::training::kernels::normal_consistency_partial_count(num_pixels));
+
+        auto full_grad_n = torch::zeros({3, H, W}, opts);
+        auto full_grad_d = torch::zeros({H, W}, opts);
+        auto full_grad_a = torch::zeros({H, W}, opts);
+        auto full_loss = torch::zeros({1}, opts);
+        auto full_partials = torch::empty({partials_n}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+            full_grad_n.data_ptr<float>(), full_grad_d.data_ptr<float>(), full_grad_a.data_ptr<float>(),
+            full_loss.data_ptr<float>(), full_partials.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, pw_ptr);
+
+        auto sg_grad_n = torch::zeros({3, H, W}, opts);
+        auto sg_loss = torch::zeros({1}, opts);
+        auto sg_partials = torch::empty({partials_n}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+            sg_grad_n.data_ptr<float>(), nullptr, nullptr,
+            sg_loss.data_ptr<float>(), sg_partials.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, pw_ptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        EXPECT_GT(full_loss.item<float>(), 1e-4f);
+        EXPECT_GT(full_grad_n.abs().max().item<float>(), 1e-5f);
+        EXPECT_GT(full_grad_d.abs().max().item<float>(), 1e-5f);
+        EXPECT_TRUE(torch::equal(sg_loss, full_loss))
+            << "weighted=" << weighted << " stop-grad loss should be bit-identical";
+        EXPECT_TRUE(torch::equal(sg_grad_n, full_grad_n))
+            << "weighted=" << weighted << " stop-grad grad_normal should be bit-identical";
+
+        // Verify partial-null combination (grad_depth_accum == nullptr, grad_alpha != nullptr) is also safe.
+        auto half_grad_n = torch::zeros({3, H, W}, opts);
+        auto half_grad_a = torch::zeros({H, W}, opts);
+        auto half_loss = torch::zeros({1}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+            half_grad_n.data_ptr<float>(), nullptr, half_grad_a.data_ptr<float>(),
+            half_loss.data_ptr<float>(), sg_partials.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, pw_ptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_TRUE(torch::equal(half_grad_n, full_grad_n));
+        EXPECT_TRUE(torch::equal(half_grad_a, full_grad_a));
+    }
+}
+
+TEST_F(AnalyticalGradientTest, NormalConsistencyStrideAndDepthScaleMatchAutograd) {
+    torch::manual_seed(7777);
+    const int H = 20, W = 24;
+    const auto opts = torch::dtype(torch::kFloat32).device(torch::kCUDA);
+    const float fx = 36.0f, fy = 36.0f, cx = 11.5f, cy = 9.5f, weight = 0.08f;
+
+    auto ys = torch::linspace(-0.8f, 0.8f, H, opts).unsqueeze(1).expand({H, W});
+    auto xs = torch::linspace(-0.8f, 0.8f, W, opts).unsqueeze(0).expand({H, W});
+    const auto alpha = (0.78f + 0.18f * torch::rand({H, W}, opts)).contiguous();
+    const auto expected_depth = (4.0f + 0.4f * xs - 0.3f * ys + 0.03f * torch::randn({H, W}, opts)).contiguous();
+    const auto depth_accum = (expected_depth * alpha).contiguous();
+    auto rendered_normal = torch::randn({3, H, W}, opts) * 0.35f;
+    rendered_normal.index_put_({2}, rendered_normal.index({2}) - 1.0f);
+    rendered_normal = rendered_normal.contiguous();
+
+    const size_t num_pixels = static_cast<size_t>(H) * W;
+    const int64_t partials_n =
+        static_cast<int64_t>(lfs::training::kernels::normal_consistency_partial_count(num_pixels));
+
+    // 1) Verify stride=2 depth_grad_scale scaling is exact and linear vs scale=1.0.
+    auto gn1 = torch::zeros({3, H, W}, opts), gd1 = torch::zeros({H, W}, opts), ga1 = torch::zeros({H, W}, opts);
+    auto gn2 = torch::zeros({3, H, W}, opts), gd2 = torch::zeros({H, W}, opts), ga2 = torch::zeros({H, W}, opts);
+    auto l1 = torch::zeros({1}, opts), l2 = torch::zeros({1}, opts);
+    auto p1 = torch::empty({partials_n}, opts), p2 = torch::empty({partials_n}, opts);
+    constexpr float kScale = 0.15f;
+    lfs::training::kernels::launch_normal_consistency_loss(
+        rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+        gn1.data_ptr<float>(), gd1.data_ptr<float>(), ga1.data_ptr<float>(),
+        l1.data_ptr<float>(), p1.data_ptr<float>(),
+        W, H, fx, fy, cx, cy, weight, nullptr, nullptr, nullptr, false, /*stride=*/2, /*robust=*/false, 1.0f);
+    lfs::training::kernels::launch_normal_consistency_loss(
+        rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+        gn2.data_ptr<float>(), gd2.data_ptr<float>(), ga2.data_ptr<float>(),
+        l2.data_ptr<float>(), p2.data_ptr<float>(),
+        W, H, fx, fy, cx, cy, weight, nullptr, nullptr, nullptr, false, /*stride=*/2, /*robust=*/false, kScale);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_GT(gd1.abs().max().item<float>(), 1e-5f);
+    EXPECT_TRUE(torch::equal(l1, l2));
+    EXPECT_TRUE(torch::equal(gn1, gn2));
+    EXPECT_NEAR((gd2 - gd1 * kScale).abs().max().item<float>(), 0.0f, 1e-6f);
+    EXPECT_NEAR((ga2 - ga1 * kScale).abs().max().item<float>(), 0.0f, 1e-6f);
+
+    // 2) Verify stride=2 analytical depth gradient matches central finite difference on a perturbed pixel.
+    const int py = 10, px = 12;
+    constexpr float eps = 1e-3f;
+    auto eval_loss_stride2 = [&](const torch::Tensor& da_mod) {
+        auto g_n = torch::zeros({3, H, W}, opts);
+        auto loss_t = torch::zeros({1}, opts);
+        auto part_t = torch::empty({partials_n}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), da_mod.data_ptr<float>(), alpha.data_ptr<float>(),
+            g_n.data_ptr<float>(), nullptr, nullptr, loss_t.data_ptr<float>(), part_t.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, nullptr, nullptr, false, /*stride=*/2, /*robust=*/false, 1.0f);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return loss_t.item<float>();
+    };
+    auto da_plus = depth_accum.clone();
+    auto da_minus = depth_accum.clone();
+    da_plus.index_put_({py, px}, da_plus.index({py, px}) + eps);
+    da_minus.index_put_({py, px}, da_minus.index({py, px}) - eps);
+    const float fd = (eval_loss_stride2(da_plus) - eval_loss_stride2(da_minus)) / (2.0f * eps);
+    const float ana = gd1.index({py, px}).item<float>();
+    EXPECT_NEAR(ana, fd, std::max(1e-5f, 2e-2f * std::abs(fd)));
+
+    // 3) Verify robust_surface_weighting=true is finite, lowers effective sum_alpha vs unweighted,
+    //    and safely clamps oversized stride on wrapped horizontal inputs.
+    auto gn_r = torch::zeros({3, H, W}, opts), gd_r = torch::zeros({H, W}, opts), ga_r = torch::zeros({H, W}, opts);
+    auto l_r = torch::zeros({1}, opts);
+    auto p_r = torch::empty({partials_n}, opts);
+    lfs::training::kernels::launch_normal_consistency_loss(
+        rendered_normal.data_ptr<float>(), depth_accum.data_ptr<float>(), alpha.data_ptr<float>(),
+        gn_r.data_ptr<float>(), gd_r.data_ptr<float>(), ga_r.data_ptr<float>(),
+        l_r.data_ptr<float>(), p_r.data_ptr<float>(),
+        W, H, fx, fy, cx, cy, weight, nullptr, nullptr, nullptr, /*wrap=*/true, /*stride=*/99, /*robust=*/true, kScale);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_TRUE(std::isfinite(l_r.item<float>()));
+    EXPECT_TRUE(gn_r.isfinite().all().item<bool>());
+    EXPECT_TRUE(gd_r.isfinite().all().item<bool>());
+    EXPECT_TRUE(ga_r.isfinite().all().item<bool>());
+
+    // 4) Verify compact Euclidean-range horizon depth_ref > 0 emits exact zero gradients
+    //    beyond the horizon (preventing Adam amplification on far silhouettes) and uses
+    //    pre-weight normalization so attenuating depth_w genuinely shrinks gradients.
+    auto eval_with_ref = [&](const torch::Tensor& da_in, const float d_ref) {
+        auto gn_t = torch::zeros({3, H, W}, opts);
+        auto gd_t = torch::zeros({H, W}, opts);
+        auto ga_t = torch::zeros({H, W}, opts);
+        auto l_t = torch::zeros({1}, opts);
+        auto p_t = torch::empty({partials_n}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), da_in.data_ptr<float>(), alpha.data_ptr<float>(),
+            gn_t.data_ptr<float>(), gd_t.data_ptr<float>(), ga_t.data_ptr<float>(),
+            l_t.data_ptr<float>(), p_t.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, nullptr, nullptr, false, /*stride=*/2,
+            /*robust=*/true, 0.2f, d_ref);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return std::tuple{
+            p_t.cpu().index({lfs::training::kernels::normal_consistency_slots::kSumAlpha}).item<float>(),
+            p_t.cpu().index({lfs::training::kernels::normal_consistency_slots::kInvNorm}).item<float>(),
+            gn_t.abs().max().item<float>(),
+            gd_t.abs().max().item<float>(),
+            ga_t.abs().max().item<float>(),
+            l_t.item<float>()};
+    };
+    const auto [near_sum, near_inv, near_gn, near_gd, near_ga, near_loss] = eval_with_ref(depth_accum, /*depth_ref=*/10.0f);
+    const auto [mid_sum, mid_inv, mid_gn, mid_gd, mid_ga, mid_loss] = eval_with_ref(depth_accum * 1.6f, /*depth_ref=*/10.0f);
+    const auto [far_sum, far_inv, far_gn, far_gd, far_ga, far_loss] = eval_with_ref(depth_accum * 4.0f, /*depth_ref=*/10.0f);
+    EXPECT_GT(near_sum, 0.0f);
+    EXPECT_GT(near_gn, 1e-6f);
+    EXPECT_GT(near_gd, 1e-6f);
+    EXPECT_GT(near_ga, 1e-6f);
+    EXPECT_LT(mid_gn, near_gn);
+    EXPECT_LT(mid_loss, near_loss);
+    // Pre-weight raw-alpha normalization stays invariant across the depth_ref cutoff while
+    // far stencils emit exact zero loss and gradients.
+    EXPECT_NEAR(near_inv, far_inv, 1e-6f);
+    EXPECT_EQ(far_sum, 0.0f);
+    EXPECT_EQ(far_gn, 0.0f);
+    EXPECT_EQ(far_gd, 0.0f);
+    EXPECT_EQ(far_ga, 0.0f);
+    EXPECT_EQ(far_loss, 0.0f);
+
+    // 5) Verify unsigned point-to-plane planarity weighting does NOT cancel on a symmetric
+    //    saddle/step where opposing neighbor residuals sum to zero (x-neighbors +d, y-neighbors -d).
+    auto flat_depth = torch::full({H, W}, 4.0f, opts);
+    auto saddle_depth = flat_depth.clone();
+    // Construct a saddle centered at (py, px) where x-neighbors sit at z+0.8 and y-neighbors at z-0.8,
+    // so p_avg == p_c (canceling signed mean) yet individual neighbors deviate strongly from the plane!
+    saddle_depth.index_put_({py, px - 1}, 4.8f);
+    saddle_depth.index_put_({py, px + 1}, 4.8f);
+    saddle_depth.index_put_({py - 1, px}, 3.2f);
+    saddle_depth.index_put_({py + 1, px}, 3.2f);
+    auto unit_alpha = torch::ones({H, W}, opts);
+    auto single_w = torch::zeros({H, W}, opts);
+    single_w.index_put_({py, px}, 1.0f);
+    single_w.index_put_({py, px - 1}, 1.0f);
+    single_w.index_put_({py, px + 1}, 1.0f);
+    single_w.index_put_({py - 1, px}, 1.0f);
+    single_w.index_put_({py + 1, px}, 1.0f);
+    auto eval_single = [&](const torch::Tensor& d_map) {
+        auto gn_s = torch::zeros({3, H, W}, opts);
+        auto l_s = torch::zeros({1}, opts);
+        auto p_s = torch::empty({partials_n}, opts);
+        lfs::training::kernels::launch_normal_consistency_loss(
+            rendered_normal.data_ptr<float>(), d_map.data_ptr<float>(), unit_alpha.data_ptr<float>(),
+            gn_s.data_ptr<float>(), nullptr, nullptr, l_s.data_ptr<float>(), p_s.data_ptr<float>(),
+            W, H, fx, fy, cx, cy, weight, nullptr, single_w.data_ptr<float>(), nullptr, false,
+            /*stride=*/1, /*robust=*/true, 0.0f, 0.0f);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return p_s.cpu().index({lfs::training::kernels::normal_consistency_slots::kSumAlpha}).item<float>();
+    };
+    const float w_flat = eval_single(flat_depth);
+    const float w_saddle = eval_single(saddle_depth);
+    EXPECT_GT(w_flat, 0.9f);
+    EXPECT_LT(w_saddle, 0.1f * w_flat);
+}

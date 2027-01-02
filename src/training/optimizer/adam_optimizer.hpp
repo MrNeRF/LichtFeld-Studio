@@ -196,7 +196,8 @@ namespace lfs::training {
         // Retain the allocation for both explicit and fused Adam; CPU inputs are uploaded.
         void set_mean_step_far_mask(lfs::core::Tensor mask);
         // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
-        // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
+        // follow the splats, and the coordinate's step bound; an empty tensor or a negative/non-finite bound
+        // turns it off, while lr == 0 keeps observer anchors live in observe-only mode without moment updates.
         void set_ray_depth(lfs::core::Tensor state, float lr);
         // Optional symmetric observability gate, camera free-space clearance, ground support
         // envelope guard (with retained grid storage for device lifetime and stream sync), and
@@ -226,8 +227,9 @@ namespace lfs::training {
             float scene_far_limit = 0.0f) noexcept;
         // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
         void set_ray_depth_view(const float* camera_position, float far_limit) noexcept;
-        // The next step's loss compares rendered depth with an external depth target, which a move along the
-        // coordinate changes: that step leaves the coordinate and its statistics alone.
+        // The next step's loss compares rendered depth with an external depth target or rolling-shutter view,
+        // which a move along the coordinate changes: runs observe-only (lr=0, updating only observer anchors
+        // without touching Adam moments or moving geometry).
         void skip_ray_depth_step() noexcept { ray_depth_skip_ = true; }
         [[nodiscard]] const lfs::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
         void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);

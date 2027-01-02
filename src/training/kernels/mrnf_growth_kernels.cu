@@ -97,7 +97,8 @@ namespace lfs::training::mrnf_strategy {
                 const float mz = burial.means[i * 3u + 2u];
                 if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
                     const SupportEnvelopeParams& env = burial.env;
-                    bool buried = is_buried_below_support_envelope(env, mx, my, mz);
+                    bool buried = is_buried_below_support_envelope(env, mx, my, mz) ||
+                                  is_multi_observer_buried_below_support_envelope_dev(env, mx, my, mz);
                     if (!buried && burial.ray_depth_state != nullptr) {
                         const float* row = burial.ray_depth_state + i * 6u;
                         if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {

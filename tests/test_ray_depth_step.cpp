@@ -540,6 +540,34 @@ namespace {
         }
     }
 
+    TEST(RayDepthStepMath, ObserveOnlyZeroLrUpdatesObserverAnchorsWithoutTouchingMomentsOrGeometry) {
+        // Pre-populated row with non-zero Adam moments (m, v) from earlier photometric steps.
+        float row[ray_depth::kStateStride] = {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 0.50f};
+        float mean[3] = {0.0f, 0.0f, 10.0f};
+        float ls[3] = {-1.0f, -1.0f, -1.0f};
+        const float quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        const float cam[3] = {2.0f, 0.0f, 0.0f};
+        const float g_x[3] = {3.0f, -1.5f, 2.0f};
+
+        const auto p = ray_depth::propose(row, mean, ls, quat, cam, g_x, /*lr=*/0.0f, /*step_bound=*/0.1f, true);
+        EXPECT_FLOAT_EQ(p.dt, 0.0f);
+        EXPECT_GT(p.bperp2, 0.0f);
+        // Adam moments (row[4], row[5]) must remain bit-identical; baseline spread row[3] updates.
+        EXPECT_FLOAT_EQ(row[4], 0.25f);
+        EXPECT_FLOAT_EQ(row[5], 0.50f);
+        EXPECT_GT(row[3], 1.0f);
+
+        ray_depth::commit(row, mean, ls, cam, p.dt, p.bperp2 >= 0.0f, 100.0f, nullptr, nullptr, true);
+        // Observer anchor moves toward camera while mean and log_scales remain bit-identical.
+        EXPECT_GT(row[0], 0.0f);
+        EXPECT_FLOAT_EQ(mean[0], 0.0f);
+        EXPECT_FLOAT_EQ(mean[1], 0.0f);
+        EXPECT_FLOAT_EQ(mean[2], 10.0f);
+        EXPECT_FLOAT_EQ(ls[0], -1.0f);
+        EXPECT_FLOAT_EQ(ls[1], -1.0f);
+        EXPECT_FLOAT_EQ(ls[2], -1.0f);
+    }
+
     INSTANTIATE_TEST_SUITE_P(Rasterizers, RayDepthRasterizerTest, ::testing::Values(false, true),
                              [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Gut" : "FastGS"; });
 

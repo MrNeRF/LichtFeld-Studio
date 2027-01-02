@@ -641,7 +641,8 @@ namespace lfs::training {
             const float max_flatness_ratio,
             const cudaStream_t stream,
             const lfs::core::Tensor* flat_class_mask = nullptr,
-            const bool require_mask = false) {
+            const bool require_mask = false,
+            const bool skip_rods_and_isotropic = true) {
             if (max_flatness_ratio <= 0.0f || max_flatness_ratio >= 1.0f || model.size() == 0) {
                 return;
             }
@@ -665,12 +666,17 @@ namespace lfs::training {
                 }
             }
             const lfs::core::CUDAStreamGuard guard(stream);
-            // Keep a 1.5mm physical thickness floor so sub-1.8cm detail splats (bicycle spokes,
-            // railings, carvings) are not crushed into sub-millimeter wafers while planar wall/floor
-            // surfels (>= 2cm) still enforce the full max_flatness_ratio.
-            constexpr float kMinPlanarLogThickness = -6.5022902f; // log(0.0015f)
+            // Scale-equivariant planar thickness floor (~1.5e-5 of scene scale, ~1.5mm on a
+            // 100m scene) so fine detail splats are not crushed into numerical wafers while
+            // planar wall/floor surfels still enforce the full max_flatness_ratio.
+            const float scene_scale = model.get_scene_scale();
+            const float min_planar_log_thickness =
+                (std::isfinite(scene_scale) && scene_scale > 0.0f)
+                    ? std::log(1.5e-5f * scene_scale)
+                    : -20.0f;
             lfs::core::cuda::enforce_flat_scales(
-                model.scaling_raw(), frozen_mask, max_flatness_ratio, kMinPlanarLogThickness, active_mask);
+                model.scaling_raw(), frozen_mask, max_flatness_ratio, min_planar_log_thickness,
+                active_mask, skip_rods_and_isotropic);
         }
 
         [[nodiscard]] float nonplanar_min_thickness_ratio(
@@ -15053,6 +15059,7 @@ namespace lfs::training {
                         lfs::core::Tensor normal_terms_weight;
                         lfs::core::Tensor photometric_terms_weight;
                         bool depth_grad_buffers_active = false;
+                        bool external_depth_loss_active = false;
                         lfs::core::Tensor active_depth_loss_grad;
                         lfs::core::Tensor active_depth_loss_grad_alpha;
                         lfs::core::Tensor active_normal_loss_grad;
@@ -16011,8 +16018,10 @@ namespace lfs::training {
                                         tile_loss = tile_loss + depth_loss_scalar_;
                                         // Rendered against an external depth target, the loss changes along the
                                         // ray-depth coordinate: this step leaves the coordinate alone.
-                                        if (depth_weight_now > 0.0f)
+                                        if (depth_weight_now > 0.0f) {
+                                            external_depth_loss_active = true;
                                             strategy_->get_optimizer().skip_ray_depth_step();
+                                        }
                                     }
                                 } else {
                                     LOG_WARN("Skipping depth loss for '{}': rendered depth shape and target depth shape differ",
@@ -16401,6 +16410,13 @@ namespace lfs::training {
                                     active_normal_loss_grad.zero_();
                                     tile_grad_normal = active_normal_loss_grad;
                                 }
+                                // Apply unified robust surface normal consistency (resolution-adaptive
+                                // stencil stride, 3D point-to-plane planarity x Fisher cos^2(incidence)
+                                // x compact Euclidean-range horizon with pre-weight raw-alpha normalization).
+                                // When external depth supervision is active on this step (e.g. LiDAR),
+                                // retain 1.0x depth coupling; otherwise use gentle 0.20x 2-way coupling
+                                // to sharpen surfaces cleanly.
+                                const float nc_depth_scale = external_depth_loss_active ? 1.0f : 0.20f;
                                 ensure_depth_grad_buffers(
                                     rendered_depth, consistency_stream, !depth_grad_buffers_active);
 
@@ -16432,6 +16448,8 @@ namespace lfs::training {
                                     gsplat_ctx &&
                                     gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR &&
                                     tile_x == 0 && render_w == render_full_width;
+                                const int nc_stride = std::max(1, std::min(render_w, render_h) / 768);
+                                const float nc_depth_ref = 1.25f * strategy_->get_model().get_scene_scale();
                                 lfs::training::kernels::launch_normal_consistency_loss(
                                     rendered_normal.ptr<float>(),
                                     rendered_depth.ptr<float>(),
@@ -16452,9 +16470,17 @@ namespace lfs::training {
                                     consistency_pixel_weight,
                                     gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>()
                                                : fastgs_lens_rays(consistency_stream),
-                                    consistency_wrap_x);
+                                    consistency_wrap_x,
+                                    nc_stride,
+                                    /*robust_surface_weighting=*/true,
+                                    nc_depth_scale,
+                                    nc_depth_ref);
 
                                 tile_loss = tile_loss + normal_consistency_scalar_;
+                                if (nc_depth_scale > 0.0f &&
+                                    step_params.normal_consistency_weight > 0.0f) {
+                                    strategy_->get_optimizer().skip_ray_depth_step();
+                                }
                             }
                         }
 
@@ -17057,6 +17083,14 @@ namespace lfs::training {
                                     n_pixels, bg_c[0], bg_c[1], bg_c[2], weight,
                                     /*accumulate=*/grad_alpha_was_valid, penalty_stream);
                             }
+                        }
+
+                        // Rolling-shutter scanlines have distinct camera centers/orientations,
+                        // violating the pinhole radial-scale invariance assumed by ray_depth.
+                        // Keep ray_depth observe-only (lr=0) so observer anchors stay live
+                        // without spurious outward radial drift.
+                        if (cam && cam->has_rolling_shutter() && strategy_) {
+                            strategy_->get_optimizer().skip_ray_depth_step();
                         }
 
                         current_phase = StepPhase::Backward;

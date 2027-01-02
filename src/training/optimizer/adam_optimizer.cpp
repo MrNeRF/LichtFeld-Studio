@@ -349,7 +349,7 @@ namespace lfs::training {
     }
 
     void AdamOptimizer::set_ray_depth(lfs::core::Tensor state, const float lr) {
-        if (!state.is_valid() || state.numel() == 0 || !(lr > 0.0f)) {
+        if (!state.is_valid() || state.numel() == 0 || !std::isfinite(lr) || lr < 0.0f) {
             ray_depth_state_ = {};
             ray_depth_lr_ = 0.0f;
             return;
@@ -452,7 +452,9 @@ namespace lfs::training {
         lfs::core::Tensor support_envelope_grid,
         const float scene_far_limit) noexcept {
         ray_depth_state_ = std::move(ray_depth);
-        ray_depth_lr_ = (ray_depth_state_.is_valid() && ray_depth_lr > 0.0f) ? ray_depth_lr : 0.0f;
+        ray_depth_lr_ = (ray_depth_state_.is_valid() && std::isfinite(ray_depth_lr) && ray_depth_lr >= 0.0f)
+                            ? ray_depth_lr
+                            : 0.0f;
         ray_depth_symmetric_ = symmetric_observability;
         ray_depth_clearance_ = clearance;
         if (support_envelope.grid != nullptr && support_envelope_grid.is_valid() &&
@@ -690,7 +692,7 @@ namespace lfs::training {
                 }
             } ray_depth_guard{nullptr, batch_stream};
             const auto* means_state = get_state(ParamType::Means);
-            if (ray_depth_camera != nullptr && !ray_depth_skipped && ray_depth_bound() && means_state != nullptr &&
+            if (ray_depth_camera != nullptr && ray_depth_bound() && means_state != nullptr &&
                 means_state->grad.is_valid() && means_state->grad.numel() > 0) {
                 auto& rotations = splat_data_.rotation_raw();
                 const auto n = ray_depth_state_.shape()[0];
@@ -709,7 +711,7 @@ namespace lfs::training {
                 ray_depth.far_limit = ray_depth_far_limit_;
                 ray_depth.proposals = ray_depth_guard.ptr;
                 ray_depth.n = static_cast<int>(n);
-                ray_depth.lr = ray_depth_lr_;
+                ray_depth.lr = ray_depth_skipped ? 0.0f : ray_depth_lr_;
                 ray_depth.mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
                 ray_depth.frozen_mask = frozen_mask_ptr();
                 ray_depth.frozen_mask_size = frozen_mask_size();
@@ -1922,11 +1924,11 @@ namespace lfs::training {
             ray_depth_support_grid_.sync_to_stream(execution_stream);
             fused.support_envelope = ray_depth_support_envelope_;
         }
-        if (fused.means.enabled && !ray_depth_skip_ && ray_depth_bound()) {
+        if (fused.means.enabled && ray_depth_bound()) {
             ray_depth_state_.sync_to_stream(execution_stream);
             fused.ray_depth_state = ray_depth_state_.ptr<float>();
             fused.ray_depth_n = static_cast<int>(ray_depth_state_.shape()[0]);
-            fused.ray_depth_lr = ray_depth_lr_;
+            fused.ray_depth_lr = ray_depth_skip_ ? 0.0f : ray_depth_lr_;
             fused.ray_depth_mean_lr = static_cast<float>(get_param_lr(ParamType::Means));
             fused.ray_depth_symmetric = ray_depth_symmetric_;
             fused.camera_clearance = ray_depth_clearance_;

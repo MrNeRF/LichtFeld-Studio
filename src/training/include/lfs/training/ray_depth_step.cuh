@@ -123,6 +123,13 @@ namespace lfs::training::ray_depth {
         }
         p.bperp2 = ::fmaxf(bb - rb * rb, 0.0f);
 
+        // Observe-only steps (lr <= 0) keep observer anchors and baseline geometry live
+        // without contaminating Adam moments (m, v) from non-photometric / rolling-shutter grads.
+        if (!(lr > 0.0f)) {
+            observe_baseline(row, p.bperp2);
+            return p;
+        }
+
         const float m = kBeta1 * row[4] + (1.0f - kBeta1) * g;
         const float v = row[5] == 0.0f ? g * g : kBeta2 * row[5] + (1.0f - kBeta2) * g * g;
         row[4] = m;

@@ -361,7 +361,8 @@ namespace lfs::training::mrnf_strategy {
         float covered_log_size_floor = std::numeric_limits<float>::infinity(),
         const OccludedCloudFilterParams* cloud_filter = nullptr,
         bool extent_clearance = true,
-        const float* persistent_screen_share = nullptr);
+        float* persistent_screen_share = nullptr,
+        float exterior_ewa_limit = 0.0f);
 
     // In-place exponentially decayed max of per-splat angular screen share across refine windows.
     void launch_update_persistent_screen_share(

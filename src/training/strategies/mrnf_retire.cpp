@@ -51,7 +51,7 @@ namespace lfs::training {
 
     bool MRNF::should_build_support_envelope() const noexcept {
         return !_support_envelope_attempted && _params && _params->stop_refine > 0 &&
-               !_temporal_motion && !_params->use_lidar_priors && !surfel_mode() && !_params->flat_init &&
+               !_temporal_motion && !is_lidar_isolated() && !surfel_mode() &&
                !_params->random && !_params->gut && _splat_data && _views && _views->size() >= 4 &&
                _splat_data->size() >= 500 && _splat_data->means().device() == lfs::core::Device::CUDA;
     }
@@ -68,7 +68,7 @@ namespace lfs::training {
 
     bool MRNF::should_build_camera_clearance() const noexcept {
         return serv_stage1_enabled() && !_camera_clearance_attempted && _params && _params->stop_refine > 0 &&
-               !_temporal_motion && !_params->use_lidar_priors && !surfel_mode() && !_params->random &&
+               !_temporal_motion && !is_lidar_isolated() && !surfel_mode() && !_params->random &&
                !_params->gut && _splat_data && _views && _views->size() >= 4 &&
                _splat_data->size() >= 64 && _splat_data->means().device() == lfs::core::Device::CUDA;
     }

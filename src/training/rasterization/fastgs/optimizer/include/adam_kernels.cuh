@@ -750,11 +750,16 @@ namespace fast_lfs::optimizer::kernels::adam {
                 args.log_scales[b3], args.log_scales[b3 + 1], args.log_scales[b3 + 2],
                 args.mean_step_median_extent);
         }
+        const bool rd_near_skip =
+            args.symmetric_observability &&
+            args.mean_step_far_mask != nullptr &&
+            prim < args.mean_step_far_mask_n &&
+            !args.mean_step_far_mask[prim];
         const float g_x[3] = {gx0, gx1, gx2};
         const auto p = rd::propose(args.state + static_cast<int64_t>(prim) * rd::kStateStride,
                                    args.means + b3, args.log_scales + b3,
                                    args.rotations + static_cast<int64_t>(prim) * 4, args.camera,
-                                   g_x, args.lr * lr_scale,
+                                   g_x, rd_near_skip ? 0.0f : (args.lr * lr_scale),
                                    rd::kSidewaysSteps * row_mean_lr,
                                    args.symmetric_observability);
         args.proposals[prim] = p.bperp2 >= 0.0f ? p.dt : rd::kNotObserved;

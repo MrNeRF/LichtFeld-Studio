@@ -3185,39 +3185,52 @@ namespace lfs::core {
                 LOG_DEBUG("Computing and filling values...");
             }
 
+            const bool is_lidar_mode =
+                params.optimization.use_lidar_priors ||
+                params.optimization.lidar_solid_field ||
+                params.optimization.lidar_depth_weight > 0.0f ||
+                param::canonical_training_profile_name(params.optimization.training_profile) ==
+                    param::kTrainingProfileLidar;
+
             const auto apply_flat_init = [&](Tensor& means_t, Tensor& scaling_t, Tensor& rotation_t) {
                 if (!params.optimization.flat_init || params.optimization.random) {
                     return;
                 }
+                const bool geometry_adaptive =
+                    params.optimization.use_lidar_priors || (!is_lidar_mode && num_points >= 64);
                 cuda::init_flat_surfel_rotations_and_scales(
                     means_t, pcd.normals, scaling_t, rotation_t,
                     params.optimization.flat_init_ratio,
                     params.optimization.flat_init_tangent_scale,
                     1e-4f,
-                    /*geometry_adaptive=*/params.optimization.use_lidar_priors);
+                    geometry_adaptive,
+                    /*prefer_planar_over_rod=*/!is_lidar_mode);
                 LOG_INFO("Flat surfel init applied to {} splats (normals={}, ratio={:.3f}, tangent_mult={:.2f}, adaptive={})",
                          num_points,
                          pcd.normals.is_valid() && pcd.normals.size(0) == num_points ? "pointcloud" : "knn_pca",
                          params.optimization.flat_init_ratio,
                          params.optimization.flat_init_tangent_scale,
-                         params.optimization.use_lidar_priors);
+                         geometry_adaptive);
             };
 
             const auto clamp_mrnf_outlier_scales = [&](Tensor& scaling_t) {
-                if (!use_mrnf_seed_scaling || num_points < 64 ||
-                    params.optimization.use_lidar_priors || params.optimization.flat_init) {
+                if (!use_mrnf_seed_scaling || num_points < 64 || is_lidar_mode) {
                     return;
                 }
-                // Cap extreme SfM triangulation-outlier initial scales at 12x the cloud's median
-                // scale so isolated fringe points cannot spawn 6-39m volumetric clouds at step 0
-                // while leaving distant surfaces and LiDAR/flat initialization completely untouched.
+                // Cap extreme SfM triangulation-outlier initial scales so isolated fringe points
+                // cannot spawn 6-39m volumetric clouds at step 0 while leaving distant surfaces and
+                // mixed sparse+surface-seed clouds untouched.
                 auto s0_cpu = scaling_t.slice(1, 0, 1).squeeze(1).cpu().contiguous();
                 std::vector<float> vals(s0_cpu.ptr<float>(), s0_cpu.ptr<float>() + num_points);
                 const size_t mid = vals.size() / 2;
                 std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
                 const float med_log = vals[mid];
-                if (std::isfinite(med_log)) {
-                    const float max_log = med_log + std::log(12.0f);
+                const size_t p90 = std::min(vals.size() - 1, (vals.size() * 9) / 10);
+                std::nth_element(vals.begin() + static_cast<std::ptrdiff_t>(mid),
+                                 vals.begin() + static_cast<std::ptrdiff_t>(p90), vals.end());
+                const float p90_log = vals[p90];
+                if (std::isfinite(med_log) && std::isfinite(p90_log)) {
+                    const float max_log = std::max(med_log + std::log(12.0f), p90_log + std::log(3.0f));
                     scaling_t.clamp_(-25.0f, max_log);
                 }
             };

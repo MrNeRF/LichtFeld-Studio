@@ -501,7 +501,8 @@ namespace lfs::training::mrnf_strategy {
         const float covered_log_size_floor,
         const OccludedCloudFilterParams cloud_filter,
         const bool extent_clearance,
-        const float* __restrict__ persistent_screen_share) {
+        float* __restrict__ persistent_screen_share,
+        const float exterior_ewa_limit) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -565,16 +566,27 @@ namespace lfs::training::mrnf_strategy {
 
         // Ground-support burial applies even to completely occluded underground blobs (do not
         // gate on rendered_count > 0); positive multi-view surface support stays protected so
-        // real multi-level terrain or underpasses are never destructively eroded.
+        // real multi-level terrain or underpasses are never destructively eroded, except for
+        // giant (>= 24x scene median) slabs that are multi-observer buried below the global
+        // scene floor behind solid ground rays.
+        const bool multi_obs_buried =
+            !is_planar_wall && support_envelope.grid != nullptr && means != nullptr &&
+            is_multi_observer_buried_below_support_envelope_dev(
+                support_envelope, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]);
+        const bool buried_giant_below_support =
+            multi_obs_buried && isfinite(covered_log_size_floor) &&
+            fmaxf(log_scales[idx * 3u + 0u],
+                  fmaxf(log_scales[idx * 3u + 1u], log_scales[idx * 3u + 2u])) >=
+                covered_log_size_floor + 1.3862944f;
         const bool buried_below_support =
-            !is_planar_wall && !positive_support &&
-            support_envelope.grid != nullptr && means != nullptr &&
-            (is_buried_below_support_envelope(
-                 support_envelope, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]) ||
-             is_multi_observer_buried_below_support_envelope_dev(
-                 support_envelope, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u]));
+            buried_giant_below_support ||
+            (!is_planar_wall && !positive_support &&
+             support_envelope.grid != nullptr && means != nullptr &&
+             (multi_obs_buried ||
+              is_buried_below_support_envelope(
+                  support_envelope, means[idx * 3u + 0u], means[idx * 3u + 1u], means[idx * 3u + 2u])));
 
-        // Surface-level Gaussians protruding > 0.5m underground get vertical-axis-only flattening
+        // Surface-level Gaussians protruding > 0.5 * cell underground get vertical-axis-only flattening
         // without opacity decay or horizontal footprint loss so street/terrain opacity stays solid
         // while spiky underground skirts disappear. Requires valid rotations so flat horizontal
         // road splats are never misclassified via their wide horizontal extent.
@@ -636,7 +648,7 @@ namespace lfs::training::mrnf_strategy {
         const bool strong_pos_consensus =
             have_ev && signed_evidence::has_strong_positive_consensus(ev);
         const bool oversized_persistent_slab =
-            !is_planar_wall && persistent_screen_share != nullptr &&
+            !ScaleRenderedOnly && !is_planar_wall && persistent_screen_share != nullptr &&
             isfinite(persistent_screen_share[idx]) && persistent_screen_share[idx] > 0.030f;
         const bool unverified_mud_slab =
             oversized_persistent_slab && !strong_pos_consensus &&
@@ -649,12 +661,13 @@ namespace lfs::training::mrnf_strategy {
         const float t_shrink_scale = base_t * r_scale;
 
         const float opacity_delta = opacity_decay * t_shrink;
+        const float op_before_decay = d_sigmoid(raw_opacities[idx]);
         // A sigmoid/logit round trip loses finite saturated logits even when
         // decay is disabled. Still repair infinities from older checkpoints.
         if ((clearance_pen > 0.0f || buried_below_support || oversized_occluded_cloud ||
              !RenderedOnly || rendered_count[idx] > 0.0f) &&
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
-            const float op = d_sigmoid(raw_opacities[idx]);
+            const float op = op_before_decay;
             float eff_delta = opacity_delta;
             const float total_boost = fmaxf(4.0f * clearance_pen, evidence_decay_boost);
             if (total_boost > 0.0f) {
@@ -697,12 +710,64 @@ namespace lfs::training::mrnf_strategy {
         const bool allow_normal_scale_decay =
             (r_scale > 0.0f) &&
             (!RenderedOnly || buried_below_support || oversized_occluded_cloud ||
-             oversized_persistent_slab || clearance_pen > 0.0f || evidence_decay_boost > 0.0f ||
+             oversized_persistent_slab ||
+             clearance_pen > 0.0f || evidence_decay_boost > 0.0f ||
              rendered_count[idx] > 0.0f || (!ScaleRenderedOnly && !OpaquePreserving));
         const bool apply_protrusion_flatten =
             protruding_below_support && !coherent_positive_support && scale_decay > 0.0f &&
             rotations != nullptr && means != nullptr;
-        if (!allow_normal_scale_decay && !apply_protrusion_flatten)
+        // Exterior EWA 1-pixel perspective-linearization bound (f * (sigma / d)^2 <= 1 px):
+        // Close-up interior geometry uses MRNF slab_reserve subdivision, whereas splats strictly
+        // outside the camera hull (d_centroid > 1.10 * orbit_radius) are not subdivided by
+        // slab_reserve and can inflate into opaque horizon billboards under the global hinge.
+        // Smoothly contract only axes exceeding the opacity-exact camera-intrinsic EWA 1-pixel
+        // bound, leaving interior surfaces, opacity, unrendered LiDAR surfels, and thin thickness
+        // axes completely untouched.
+        bool exterior_ewa_excess = false;
+        float ewa_excess_log = 0.0f;
+        float ewa_q_cur = 0.0f;
+        float ewa_op_term_before = 0.0f;
+        const bool allow_exterior_ewa =
+            !is_planar_wall && exterior_ewa_limit > 0.0f && exterior_ewa_limit < 1.0f &&
+            persistent_screen_share != nullptr && means != nullptr &&
+            (!ScaleRenderedOnly || !RenderedOnly || rendered_count[idx] > 0.0f);
+        if (allow_exterior_ewa) {
+            const float ext_r =
+                cloud_filter.orbit_radius > 0.0f ? cloud_filter.orbit_radius : cloud_filter.cam_max_radius;
+            const float cur_share = persistent_screen_share[idx];
+            if (ext_r > 0.0f && isfinite(cur_share) && cur_share > 0.0f) {
+                const float mx = means[idx * 3u + 0u];
+                const float my = means[idx * 3u + 1u];
+                const float mz = means[idx * 3u + 2u];
+                if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
+                    const float dx = mx - cloud_filter.cam_centroid_x;
+                    const float dy = my - cloud_filter.cam_centroid_y;
+                    const float dz = mz - cloud_filter.cam_centroid_z;
+                    const float ext_cut = 1.10f * ext_r;
+                    if (dx * dx + dy * dy + dz * dz > ext_cut * ext_cut) {
+                        const float op_term = logf(fmaxf(255.0f * op_before_decay, 1.0f));
+                        if (op_term > 0.0f) {
+                            // Exact algebraic inverse of gaussian_screen_share:
+                            //   s = q / (1 + sqrt(1 - q^2))  <=>  q = 2s / (1 + s^2) = r / d
+                            // Scale the alpha=1 limit q_l by sqrt(log(255*op)/log(255)) so
+                            // f * (sigma / d)^2 <= 1 px holds for all opacities > 1/255.
+                            const float s_c = fminf(cur_share, 0.999999f);
+                            const float q_c = (2.0f * s_c) / (1.0f + s_c * s_c);
+                            const float q_l = (2.0f * exterior_ewa_limit) /
+                                              (1.0f + exterior_ewa_limit * exterior_ewa_limit);
+                            const float q_l_eff = q_l * sqrtf(op_term / 5.541263545f);
+                            if (q_l_eff > 0.0f && q_c > q_l_eff) {
+                                exterior_ewa_excess = true;
+                                ewa_q_cur = q_c;
+                                ewa_op_term_before = op_term;
+                                ewa_excess_log = logf(q_c / q_l_eff);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!allow_normal_scale_decay && !apply_protrusion_flatten && !exterior_ewa_excess)
             return;
 
         const float decay_factor = allow_normal_scale_decay ? [&]() {
@@ -760,7 +825,7 @@ namespace lfs::training::mrnf_strategy {
                 const float u_m = support_envelope.e1_x * mx + support_envelope.e1_y * my + support_envelope.e1_z * mz;
                 const float v_m = support_envelope.e2_x * mx + support_envelope.e2_y * my + support_envelope.e2_z * mz;
                 const float h_m = support_envelope.n_x * mx + support_envelope.n_y * my + support_envelope.n_z * mz;
-                const float h_cut = lookup_h_cut(support_envelope, u_m, v_m);
+                const float h_cut = lookup_h_cut_or_floor(support_envelope, u_m, v_m);
                 const float s0 = expf(fminf(log_scales[idx * 3u + 0u], 20.0f));
                 const float s1 = expf(fminf(log_scales[idx * 3u + 1u], 20.0f));
                 const float s2 = expf(fminf(log_scales[idx * 3u + 2u], 20.0f));
@@ -772,12 +837,14 @@ namespace lfs::training::mrnf_strategy {
                 const float sigma_n2 = fmaxf(1e-12f, v_var[0] + v_var[1] + v_var[2]);
                 const float sigma_n = sqrtf(sigma_n2);
                 // Contract axes proportionally to their actual vertical variance share
-                // (up_proj[d] * s_d)^2 / sigma_n^2 toward the permissible normal extent
-                // sigma_n <= max(0.05, 0.5 * (h - h_cut + 0.35)), handling tilted elongated
-                // Gaussians while leaving horizontal road axes and opacity untouched.
+                // (up_proj[d] * s_d)^2 / sigma_n^2 toward the scale-equivariant permissible
+                // normal extent, handling tilted elongated Gaussians while leaving horizontal
+                // road axes and opacity untouched.
                 float target_ratio = 0.65f;
-                if (isfinite(h_cut) && isfinite(h_m) && sigma_n > 1e-6f) {
-                    const float max_sigma_n = fmaxf(0.05f, 0.5f * fmaxf(0.0f, h_m - h_cut + 0.35f));
+                const float env_cell = support_envelope.inv_cell > 0.0f ? (1.0f / support_envelope.inv_cell) : 0.0f;
+                if (isfinite(h_cut) && isfinite(h_m) && sigma_n > 1e-6f && env_cell > 0.0f) {
+                    const float max_sigma_n =
+                        fmaxf(0.05f * env_cell, 0.5f * fmaxf(0.0f, h_m - h_cut + 0.35f * env_cell));
                     const float needed = fminf(1.0f, max_sigma_n / sigma_n);
                     target_ratio = 1.0f - 0.40f * (1.0f - needed);
                 }
@@ -792,6 +859,8 @@ namespace lfs::training::mrnf_strategy {
                 }
             }
         }
+        const float ls_max_before =
+            fmaxf(log_scales[idx * 3 + 0], fmaxf(log_scales[idx * 3 + 1], log_scales[idx * 3 + 2]));
         float ls[3];
 #pragma unroll
         for (int d = 0; d < 3; ++d) {
@@ -825,6 +894,23 @@ namespace lfs::training::mrnf_strategy {
                 constexpr float kSoftPullFrac = 0.12f;
                 ls[max_ax] = s_max - (kSoftPullFrac * r) * (s_max - soft_cap);
             }
+        }
+        if (exterior_ewa_excess && isfinite(ls_max_before) && isfinite(ls[0]) && isfinite(ls[1]) && isfinite(ls[2])) {
+            const float ewa_log_cap = ls_max_before - ewa_excess_log;
+#pragma unroll
+            for (int d = 0; d < 3; ++d) {
+                if (ls[d] > ewa_log_cap) {
+                    ls[d] = ls[d] - 0.5f * (ls[d] - ewa_log_cap);
+                }
+            }
+            const float ls_max_after = fmaxf(ls[0], fmaxf(ls[1], ls[2]));
+            const float op_after = d_sigmoid(raw_opacities[idx]);
+            const float op_term_after = logf(fmaxf(255.0f * op_after, 1.0f));
+            const float op_scale =
+                (ewa_op_term_before > 0.0f) ? sqrtf(fmaxf(op_term_after, 0.0f) / ewa_op_term_before) : 1.0f;
+            const float q_new =
+                fminf(fmaxf(ewa_q_cur * expf(ls_max_after - ls_max_before) * op_scale, 0.0f), 1.0f);
+            persistent_screen_share[idx] = q_new / (1.0f + sqrtf(fmaxf(1.0f - q_new * q_new, 0.0f)));
         }
         log_scales[idx * 3 + 0] = ls[0];
         log_scales[idx * 3 + 1] = ls[1];
@@ -910,14 +996,16 @@ namespace lfs::training::mrnf_strategy {
         //    actual camera projections (never deletes freshly split children with proj == 0),
         //    quiet error window, visually inactive reach/peak (or severe footprint occlusion),
         //    and oversized scale or deep plunge below the global floor.
-        if (!positive_support && support_envelope.grid != nullptr && proj >= 10.0f) {
+        const bool buried_giant_candidate =
+            isfinite(covered_log_size_floor) && ls_max >= covered_log_size_floor + 1.3862944f;
+        if ((!positive_support || buried_giant_candidate) && support_envelope.grid != nullptr && proj >= 10.0f) {
             const float mx = means[idx * 3u + 0u];
             const float my = means[idx * 3u + 1u];
             const float mz = means[idx * 3u + 2u];
             const bool buried_local_or_steep =
-                is_buried_below_support_envelope(support_envelope, mx, my, mz);
+                !positive_support && is_buried_below_support_envelope(support_envelope, mx, my, mz);
             const bool buried_multi_obs =
-                !buried_local_or_steep &&
+                (!buried_local_or_steep || (buried_giant_candidate && final_audit)) &&
                 is_multi_observer_buried_below_support_envelope_dev(support_envelope, mx, my, mz);
             if (buried_local_or_steep || buried_multi_obs) {
                 const float h = support_envelope.n_x * mx +
@@ -930,7 +1018,8 @@ namespace lfs::training::mrnf_strategy {
                 const float peak_cap = strict_quiet ? (final_audit ? 0.08f : 0.05f) : 0.05f;
                 const float reach_cap = strict_quiet ? (final_audit ? 0.20f : 0.15f) : 0.12f;
                 if (giant_or_deep &&
-                    ((peak < peak_cap && true_reach < reach_cap) || footprint_buried_occluded)) {
+                    ((buried_giant_candidate && buried_multi_obs && final_audit) ||
+                     (peak < peak_cap && true_reach < reach_cap) || footprint_buried_occluded)) {
                     out_mask[idx] = true;
                     return;
                 }
@@ -1077,7 +1166,8 @@ namespace lfs::training::mrnf_strategy {
         const float covered_log_size_floor,
         const OccludedCloudFilterParams* cloud_filter,
         const bool extent_clearance,
-        const float* persistent_screen_share) {
+        float* persistent_screen_share,
+        const float exterior_ewa_limit) {
 
         if (N == 0)
             return;
@@ -1110,7 +1200,7 @@ namespace lfs::training::mrnf_strategy {
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                         means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                        cloud_arg, extent_clearance, persistent_screen_share);
+                        cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
@@ -1118,7 +1208,7 @@ namespace lfs::training::mrnf_strategy {
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                         means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                        cloud_arg, extent_clearance, persistent_screen_share);
+                        cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -1128,7 +1218,7 @@ namespace lfs::training::mrnf_strategy {
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                         means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                        cloud_arg, extent_clearance, persistent_screen_share);
+                        cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
@@ -1136,7 +1226,7 @@ namespace lfs::training::mrnf_strategy {
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
                         log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                         means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                        cloud_arg, extent_clearance, persistent_screen_share);
+                        cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -1147,7 +1237,7 @@ namespace lfs::training::mrnf_strategy {
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                     means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                    cloud_arg, extent_clearance, persistent_screen_share);
+                    cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
@@ -1155,7 +1245,7 @@ namespace lfs::training::mrnf_strategy {
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
                     log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay,
                     means, clearance_arg, signed_evidence, rotations, envelope_arg, covered_log_size_floor,
-                    cloud_arg, extent_clearance, persistent_screen_share);
+                    cloud_arg, extent_clearance, persistent_screen_share, exterior_ewa_limit);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

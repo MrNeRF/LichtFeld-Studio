@@ -1783,22 +1783,38 @@ namespace {
         EXPECT_NE(fp_a.hash, fp_b.hash);
         EXPECT_NE(fp_a.hash, fp_c.hash);
 
-        // Schema v5 hashes mask policy so changing mode, inversion, or threshold invalidates cache.
+        // Unmasked cameras produce identical fingerprints for MaskMode::None and default Ignore,
+        // so Trainer with default mask_mode=None reuses sidecars written by preprocess.
         const lfs::training::DepthAnchorMaskPolicy pol_none{
             .mode = lfs::core::param::MaskMode::None, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto fp_unmasked_none = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_none);
+        EXPECT_EQ(fp_full.hash, fp_unmasked_none.hash);
+
+        // Once a camera has a mask, changing mode, inversion, or threshold invalidates the cache.
+        const auto mask_file = temp.path / "mask.png";
+        const std::vector<uint8_t> mask_img(16 * 16, 255);
+        ASSERT_TRUE(save_png(mask_file, mask_img.data(), 16, 16, 1, 8, 0));
+        auto masked_cam = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            3000.0f, 3000.0f, 2000.0f, 1500.0f,
+            Tensor(), Tensor(), CameraModelType::PINHOLE,
+            "highres.png", temp.path / "highres.png", mask_file,
+            4000, 3000, 1);
+        masked_cam->set_depth_path(depth_file);
         const lfs::training::DepthAnchorMaskPolicy pol_inv{
             .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = true, .mask_threshold = 0.5f};
         const lfs::training::DepthAnchorMaskPolicy pol_thr{
             .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.25f};
         const lfs::training::DepthAnchorMaskPolicy pol_3c{
             .mode = lfs::core::param::MaskMode::SegmentAndIgnore, .invert_masks = false, .mask_threshold = 0.5f};
-        const auto fp_none = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_none);
-        const auto fp_inv = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_inv);
-        const auto fp_thr = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_thr);
-        const auto fp_3c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_3c);
-        EXPECT_NE(fp_full.hash, fp_none.hash);
-        EXPECT_NE(fp_full.hash, fp_inv.hash);
-        EXPECT_NE(fp_full.hash, fp_thr.hash);
-        EXPECT_NE(fp_full.hash, fp_3c.hash);
+        const auto fp_masked_default = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0);
+        const auto fp_none = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_none);
+        const auto fp_inv = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_inv);
+        const auto fp_thr = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_thr);
+        const auto fp_3c = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_3c);
+        EXPECT_NE(fp_masked_default.hash, fp_none.hash);
+        EXPECT_NE(fp_masked_default.hash, fp_inv.hash);
+        EXPECT_NE(fp_masked_default.hash, fp_thr.hash);
+        EXPECT_NE(fp_masked_default.hash, fp_3c.hash);
     }
 } // namespace

@@ -268,6 +268,8 @@ namespace lfs::training {
         }
         if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) && have_gpu_geom) {
             _support_envelope.grid().sync_to_stream(s);
+            if (_support_envelope.observer_uvh_dev().is_valid())
+                _support_envelope.observer_uvh_dev().sync_to_stream(s);
             burial.env = _support_envelope.kernel_params();
             burial.means = _splat_data->means().ptr<float>();
             burial.log_scales = _splat_data->scaling_raw().ptr<float>();

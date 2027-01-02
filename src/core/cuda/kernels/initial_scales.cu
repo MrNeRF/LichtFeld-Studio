@@ -723,6 +723,7 @@ namespace lfs::core::cuda {
 
         __global__ void init_flat_surfels_kernel(
             const float* __restrict__ normals,
+            const float* __restrict__ fallback_normals,
             const float* __restrict__ planarity,
             const float* __restrict__ linearity,
             const float* __restrict__ major_axis,
@@ -731,7 +732,8 @@ namespace lfs::core::cuda {
             const uint32_t n,
             const float log_tangent_mult,
             const float log_flat_ratio,
-            const float min_log_scale) {
+            const float min_log_scale,
+            const bool prefer_planar_over_rod) {
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
@@ -742,9 +744,14 @@ namespace lfs::core::cuda {
             if (planarity != nullptr && linearity != nullptr && major_axis != nullptr) {
                 const float lin = linearity[i];
                 const float plan = planarity[i];
-                if (isfinite(lin) && lin >= 0.60f) {
+                // In non-LiDAR SfM mode (prefer_planar_over_rod=true), avoid misclassifying
+                // anisotropically sampled planar surfaces (planarity >= 0.75) as 1D rods;
+                // LiDAR preserves its existing linearity precedence.
+                const bool suppress_rod_for_plane =
+                    prefer_planar_over_rod && isfinite(plan) && plan >= 0.75f;
+                if (isfinite(lin) && lin >= 0.60f && !suppress_rod_for_plane) {
                     // 1D linear structure (wrought-iron bar, pole, cable): needle aligned to major axis (+Z).
-                    const float s_perp = fminf(s_tan, fmaxf(s_tan + logf(0.25f), logf(0.003f)));
+                    const float s_perp = fminf(s_tan, fmaxf(s_tan + logf(0.25f), min_log_scale));
                     scaling[size_t{i} * 3 + 0] = s_perp;
                     scaling[size_t{i} * 3 + 1] = s_perp;
                     scaling[size_t{i} * 3 + 2] = s_tan;
@@ -782,17 +789,24 @@ namespace lfs::core::cuda {
             scaling[size_t{i} * 3 + 2] = s_nrm;
 
             float4 q = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
-            if (normals != nullptr) {
-                const float nx = normals[size_t{i} * 3 + 0];
-                const float ny = normals[size_t{i} * 3 + 1];
-                const float nz = normals[size_t{i} * 3 + 2];
+            auto align_from = [&](const float* src) -> bool {
+                if (src == nullptr)
+                    return false;
+                const float nx = src[size_t{i} * 3 + 0];
+                const float ny = src[size_t{i} * 3 + 1];
+                const float nz = src[size_t{i} * 3 + 2];
                 const float norm2 = nx * nx + ny * ny + nz * nz;
                 if (isfinite(norm2) && norm2 > 0.0625f) {
                     const float inv = rsqrtf(norm2);
                     // Shortest-arc quaternion mapping local +Z = (0, 0, 1) to unit normal u:
                     // R(q)[:, 2] == u exactly under wxyz convention.
                     q = shortest_arc_z_to_unit(nx * inv, ny * inv, nz * inv);
+                    return true;
                 }
+                return false;
+            };
+            if (!align_from(normals)) {
+                (void)align_from(fallback_normals);
             }
             rotation[size_t{i} * 4 + 0] = q.x;
             rotation[size_t{i} * 4 + 1] = q.y;
@@ -808,7 +822,8 @@ namespace lfs::core::cuda {
             const size_t active_size,
             const size_t n,
             const float log_max_ratio,
-            const float min_log_scale) {
+            const float min_log_scale,
+            const bool skip_rods_and_isotropic) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
@@ -841,6 +856,17 @@ namespace lfs::core::cuda {
                 s_b = s1;
             }
             const float s_mid = fminf(s_a, s_b);
+            if (skip_rods_and_isotropic) {
+                const float s_max = fmaxf(s_a, s_b);
+                // Spare 1D rods/needles (s_max / s_mid >= 2.5) and any isotropic or prolate
+                // Gaussian whose two minor axes are nearly equal (s_mid / s_min < 1.25, e.g.
+                // spheres (1,1,1) and prolate rods (2,1,1)) so flattening never picks an
+                // arbitrary minor axis and only constrains genuine oblate surface disks.
+                constexpr float kLogRodRatio = 0.91629073f; // log(2.5f)
+                constexpr float kLogIsoRatio = 0.22314355f; // log(1.25f)
+                if ((s_max - s_mid) >= kLogRodRatio || (s_mid - s_min) < kLogIsoRatio)
+                    return;
+            }
             const float cap = fmaxf(s_mid + log_max_ratio, min_log_scale);
             if (s_min > cap) {
                 s[min_ax] = cap;
@@ -1003,7 +1029,8 @@ namespace lfs::core::cuda {
         const float flat_ratio,
         const float tangent_scale_mult,
         const float min_scale,
-        const bool geometry_adaptive) {
+        const bool geometry_adaptive,
+        const bool prefer_planar_over_rod) {
         LFS_ASSERT(scaling.device() == Device::CUDA && scaling.dtype() == DataType::Float32);
         LFS_ASSERT(scaling.ndim() == 2 && scaling.size(1) == 3 && scaling.is_contiguous());
         LFS_ASSERT(rotation.device() == Device::CUDA && rotation.dtype() == DataType::Float32);
@@ -1025,6 +1052,7 @@ namespace lfs::core::cuda {
         const bool run_adaptive = geometry_adaptive && has_valid_means && count >= 32;
 
         Tensor resolved_normals;
+        Tensor fallback_normals;
         Tensor pca_planarity;
         Tensor pca_linearity;
         Tensor pca_major_axis;
@@ -1034,7 +1062,7 @@ namespace lfs::core::cuda {
                                    : normals.to(DataType::Float32).cuda().contiguous();
             resolved_normals.sync_to_stream(stream);
         }
-        if (run_adaptive || (!has_supplied_normals && has_valid_means && count >= 3)) {
+        if (run_adaptive || ((!has_supplied_normals || prefer_planar_over_rod) && has_valid_means && count >= 3)) {
             Tensor means_cuda = (means.device() == Device::CUDA && means.dtype() == DataType::Float32)
                                     ? (means.is_contiguous() ? means : means.contiguous())
                                     : means.to(DataType::Float32).cuda().contiguous();
@@ -1053,6 +1081,8 @@ namespace lfs::core::cuda {
             }
             if (!has_supplied_normals) {
                 resolved_normals = std::move(pca_normals);
+            } else if (prefer_planar_over_rod) {
+                fallback_normals = std::move(pca_normals);
             }
         }
 
@@ -1061,6 +1091,7 @@ namespace lfs::core::cuda {
         const float clamped_min = std::max(min_scale, 1e-6f);
         init_flat_surfels_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
             resolved_normals.is_valid() ? resolved_normals.ptr<float>() : nullptr,
+            fallback_normals.is_valid() ? fallback_normals.ptr<float>() : nullptr,
             pca_planarity.is_valid() ? pca_planarity.ptr<float>() : nullptr,
             pca_linearity.is_valid() ? pca_linearity.ptr<float>() : nullptr,
             pca_major_axis.is_valid() ? pca_major_axis.ptr<float>() : nullptr,
@@ -1069,7 +1100,8 @@ namespace lfs::core::cuda {
             static_cast<uint32_t>(count),
             std::log(clamped_mult),
             std::log(clamped_ratio),
-            std::log(clamped_min));
+            std::log(clamped_min),
+            prefer_planar_over_rod);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "init flat surfels");
         nvtxRangePop();
     }
@@ -1079,7 +1111,8 @@ namespace lfs::core::cuda {
         const Tensor& frozen_mask,
         const float max_flatness_ratio,
         const float min_log_scale,
-        const Tensor& active_mask) {
+        const Tensor& active_mask,
+        const bool skip_rods_and_isotropic) {
         if (!(max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f))
             return;
         if (!scaling.is_valid() || scaling.ndim() != 2 || scaling.size(1) != 3)
@@ -1118,7 +1151,8 @@ namespace lfs::core::cuda {
             active_size,
             count,
             std::log(max_flatness_ratio),
-            min_log_scale);
+            min_log_scale,
+            skip_rods_and_isotropic);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "enforce flat scales");
     }
 

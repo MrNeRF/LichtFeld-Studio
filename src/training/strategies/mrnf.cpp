@@ -2895,6 +2895,17 @@ namespace lfs::training {
         const bool slab_reserve_active =
             !surfel_mode() && _schedule.paced_growth && _coarse_resolution_cap >= 1.0f &&
             slab_share_src != nullptr;
+        Tensor slab_exterior_mask;
+        if (slab_reserve_active && _camera_hull_valid && _orbit_radius > 0.0f &&
+            _splat_data->means().device() == Device::CUDA && _splat_data->means().shape()[0] == n) {
+            slab_exterior_mask = Tensor::zeros_bool({n}, Device::CUDA);
+            mrnf_strategy::launch_far_field_mask(
+                _splat_data->means().ptr<float>(),
+                _cam_centroid[0], _cam_centroid[1], _cam_centroid[2],
+                1.10f * _orbit_radius,
+                slab_exterior_mask.ptr<bool>(),
+                n);
+        }
         Tensor slab_split_mask;
         const auto read_packed_counts = [&](int64_t (&out)[4], const char*) {
             const cudaStream_t s = lfs::core::getCurrentCUDAStream();
@@ -2912,7 +2923,14 @@ namespace lfs::training {
                 return sample_gumbel_topk(part_weights, part_k, part_seed);
             const int slab_quota = (part_k * 3) / 20; // strictly bounded <= 15%
             const auto slab_excess = ((*slab_share_src - 0.025f) / 0.025f).clamp(0.0f, 8.0f);
-            const auto slab_active_mask = (part_weights > 0.0f);
+            auto slab_active_mask = (part_weights > 0.0f);
+            // Slab reserve targets close-up interior surface pancakes inside the camera hull,
+            // never exterior far-field sheets outside 1.10x orbit radius (owned by exterior EWA).
+            if (slab_exterior_mask.is_valid() && slab_exterior_mask.numel() == n) {
+                slab_active_mask = slab_active_mask.logical_and(slab_exterior_mask.logical_not());
+            } else if (_far_field_mask.is_valid() && _far_field_mask.numel() == n) {
+                slab_active_mask = slab_active_mask.logical_and(_far_field_mask.logical_not());
+            }
             const float mean_pw =
                 part_weights.sum().item<float>() / static_cast<float>(std::max<size_t>(1, n));
             const Tensor slab_base =
@@ -3927,14 +3945,26 @@ namespace lfs::training {
         }
         mrnf_strategy::OccludedCloudFilterParams cloud_filter{};
         const bool have_cloud_filter = have_gpu_means && make_cloud_filter_params(n, cloud_filter);
-        const float* pss_ptr =
-            (have_gpu_means && !surfel_mode() && _schedule.paced_growth &&
+        float* pss_ptr =
+            (have_gpu_means && (_schedule.paced_growth || surfel_mode()) &&
              _persistent_screen_share.is_valid() && _persistent_screen_share.device() == lfs::core::Device::CUDA &&
              _persistent_screen_share.numel() == n)
                 ? _persistent_screen_share.ptr<float>()
                 : nullptr;
         if (pss_ptr != nullptr) {
             _persistent_screen_share.sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
+        const float exterior_ewa_limit =
+            (pss_ptr != nullptr && _camera_hull_valid &&
+             (!_params || !_params->gut) &&
+             _projection_limit > 0.0f && _projection_limit < 1.0f)
+                ? _projection_limit
+                : 0.0f;
+        if (!have_cloud_filter && exterior_ewa_limit > 0.0f && _orbit_radius > 0.0f) {
+            cloud_filter.cam_centroid_x = _cam_centroid[0];
+            cloud_filter.cam_centroid_y = _cam_centroid[1];
+            cloud_filter.cam_centroid_z = _cam_centroid[2];
+            cloud_filter.orbit_radius = _orbit_radius;
         }
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
@@ -3958,9 +3988,10 @@ namespace lfs::training {
             se_ptr, (_schedule.paced_growth || use_envelope) ? _splat_data->rotation_raw().ptr<float>() : nullptr,
             use_envelope ? &envelope_params : nullptr,
             !surfel_mode() ? _covered_log_size_floor : std::numeric_limits<float>::infinity(),
-            have_cloud_filter ? &cloud_filter : nullptr,
+            (have_cloud_filter || exterior_ewa_limit > 0.0f) ? &cloud_filter : nullptr,
             /*extent_clearance=*/_schedule.paced_growth,
-            pss_ptr);
+            pss_ptr,
+            exterior_ewa_limit);
     }
 
     void MRNF::enforce_max_cap() {
@@ -4773,6 +4804,23 @@ namespace lfs::training {
         sync_mean_learning_rate();
     }
 
+    float MRNF::compute_ray_depth_scene_far_limit(
+        const mrnf_strategy::SupportEnvelopeParams& ep) const noexcept {
+        if (!_support_envelope.valid() && !_camera_hull_valid)
+            return 0.0f;
+        const float env_diag =
+            (_support_envelope.valid() && ep.inv_cell > 0.0f)
+                ? std::hypot(static_cast<float>(ep.nx) / ep.inv_cell,
+                             static_cast<float>(ep.ny) / ep.inv_cell)
+                : 0.0f;
+        const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
+        const float scale_ref = _splat_data ? 4.0f * std::max(0.0f, _splat_data->get_scene_scale()) : 0.0f;
+        const float scene_ref = std::max({env_diag, cam_span, scale_ref});
+        if (!std::isfinite(scene_ref) || !(scene_ref > 0.0f))
+            return 0.0f;
+        return 6.0f * scene_ref;
+    }
+
     void MRNF::sync_ray_depth() {
         if (!_optimizer || !_splat_data)
             return;
@@ -4784,28 +4832,12 @@ namespace lfs::training {
             env_params = _support_envelope.kernel_params();
             env_grid = _support_envelope.grid();
         }
-        // Scene-grounded ray-depth far horizon (prevents 10^10 far plane from letting ray_depth
-        // fling splats to kilometer-scale outliers while giving generous headroom >= 200 m half-range
-        // and symmetrically freezing ray_depth beyond 0.5 * limit so real distant ridges never contract).
-        const auto compute_scene_far_limit = [&](const mrnf_strategy::SupportEnvelopeParams& ep) -> float {
-            if (!_support_envelope.valid() && !_camera_hull_valid)
-                return 0.0f;
-            const float env_diag =
-                (_support_envelope.valid() && ep.inv_cell > 0.0f)
-                    ? std::hypot(static_cast<float>(ep.nx) / ep.inv_cell,
-                                 static_cast<float>(ep.ny) / ep.inv_cell)
-                    : 0.0f;
-            const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
-            const float scale_ref = 4.0f * std::max(0.0f, _splat_data->get_scene_scale());
-            const float scene_ref = std::max({env_diag, cam_span, scale_ref});
-            if (!std::isfinite(scene_ref) || !(scene_ref > 0.0f))
-                return 0.0f;
-            return std::max(400.0f, 6.0f * scene_ref);
-        };
-        const float scene_far_limit = compute_scene_far_limit(env_params);
+        const float scene_far_limit = compute_ray_depth_scene_far_limit(env_params);
         // Ray-depth moves canonical means along a single camera's ray, which is
-        // ill-posed for synchronized multi-view temporal batches.
-        const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
+        // ill-posed for synchronized multi-view temporal batches. During coarse blurred
+        // stages, keep state allocated in observe-only mode (lr=0) so observer anchors stay live.
+        const bool on = !_temporal_motion && _params &&
+                        _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
@@ -4900,8 +4932,10 @@ namespace lfs::training {
             state.append_zeros(n - rows);
             state.slice(0, rows, n).fill_(ray_depth::kUnobserved);
         }
+        const bool coarse_blocked = _coarse_resolution_cap < 1.0f;
         const double decay = _mean_lr_unscaled / static_cast<double>(_params->means_lr);
-        _optimizer->set_ray_depth(state, static_cast<float>(_params->ray_depth_lr * decay));
+        _optimizer->set_ray_depth(
+            state, coarse_blocked ? 0.0f : static_cast<float>(_params->ray_depth_lr * decay));
     }
 
     void MRNF::sync_mean_learning_rate() {
@@ -5259,19 +5293,7 @@ namespace lfs::training {
                     : mrnf_strategy::SupportEnvelopeParams{};
             const auto env_grid =
                 _support_envelope.valid() ? _support_envelope.grid() : lfs::core::Tensor();
-            float scene_far_limit = 0.0f;
-            if (_support_envelope.valid() || _camera_hull_valid) {
-                const float env_diag =
-                    (_support_envelope.valid() && env_params.inv_cell > 0.0f)
-                        ? std::hypot(static_cast<float>(env_params.nx) / env_params.inv_cell,
-                                     static_cast<float>(env_params.ny) / env_params.inv_cell)
-                        : 0.0f;
-                const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
-                const float scale_ref = _splat_data ? 4.0f * std::max(0.0f, _splat_data->get_scene_scale()) : 0.0f;
-                const float scene_ref = std::max({env_diag, cam_span, scale_ref});
-                if (std::isfinite(scene_ref) && scene_ref > 0.0f)
-                    scene_far_limit = std::max(400.0f, 6.0f * scene_ref);
-            }
+            const float scene_far_limit = compute_ray_depth_scene_far_limit(env_params);
             _optimizer->set_ray_depth_guard(have_rd && serv_stage1_enabled(), clearance_params, env_params, env_grid,
                                             scene_far_limit);
             if (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid()) {
@@ -5608,23 +5630,16 @@ namespace lfs::training {
                     : mrnf_strategy::SupportEnvelopeParams{};
             const auto env_grid =
                 _support_envelope.valid() ? _support_envelope.grid() : lfs::core::Tensor();
-            float scene_far_limit = 0.0f;
-            if (_support_envelope.valid() || _camera_hull_valid) {
-                const float env_diag =
-                    (_support_envelope.valid() && env_params.inv_cell > 0.0f)
-                        ? std::hypot(static_cast<float>(env_params.nx) / env_params.inv_cell,
-                                     static_cast<float>(env_params.ny) / env_params.inv_cell)
-                        : 0.0f;
-                const float cam_span = _camera_hull_valid ? 2.0f * _orbit_radius : 0.0f;
-                const float scale_ref =
-                    (_splat_data != nullptr) ? 4.0f * std::max(0.0f, _splat_data->get_scene_scale()) : 0.0f;
-                const float scene_ref = std::max({env_diag, cam_span, scale_ref});
-                if (std::isfinite(scene_ref) && scene_ref > 0.0f)
-                    scene_far_limit = std::max(400.0f, 6.0f * scene_ref);
-            }
+            const float scene_far_limit = compute_ray_depth_scene_far_limit(env_params);
+            const bool coarse_blocked = _coarse_resolution_cap < 1.0f;
+            const double decay = (_params && _params->means_lr > 0.0f)
+                                     ? (_mean_lr_unscaled / static_cast<double>(_params->means_lr))
+                                     : 1.0;
+            const float effective_rd_lr =
+                (ray_depth_on && !coarse_blocked) ? static_cast<float>(_params->ray_depth_lr * decay) : 0.0f;
             _optimizer->rebind_transient_serv_state_noexcept(
                 ray_depth_on ? _ray_depth_state : lfs::core::Tensor(),
-                ray_depth_on ? _params->ray_depth_lr : 0.0f,
+                effective_rd_lr,
                 ray_depth_on && stage1_on,
                 clearance_params,
                 (!_topology_frozen && serv_stage2_enabled() && _signed_evidence.is_valid())
@@ -5768,8 +5783,12 @@ namespace lfs::training {
     }
 
     void MRNF::set_coarse_resolution_cap(const float cap_fraction) {
+        const bool was_coarse = _coarse_resolution_cap < 1.0f;
         _coarse_resolution_cap =
             (std::isfinite(cap_fraction) && cap_fraction > 0.0f) ? std::clamp(cap_fraction, 0.05f, 1.0f) : 1.0f;
+        if (was_coarse != (_coarse_resolution_cap < 1.0f)) {
+            sync_ray_depth();
+        }
     }
 
     void MRNF::refresh_decay_schedule_from_current_state() {

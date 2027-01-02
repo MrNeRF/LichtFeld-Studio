@@ -286,13 +286,21 @@ namespace lfs::training {
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
+        [[nodiscard]] bool is_lidar_isolated() const noexcept {
+            return _params &&
+                   (_params->use_lidar_priors ||
+                    _params->lidar_solid_field ||
+                    _params->lidar_depth_weight > 0.0f ||
+                    lfs::core::param::canonical_training_profile_name(_params->training_profile) ==
+                        lfs::core::param::kTrainingProfileLidar);
+        }
         [[nodiscard]] bool surfel_mode() const noexcept {
             return _params && _params->use_lidar_priors &&
                    _params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f;
         }
         [[nodiscard]] bool subsurface_guard_active() const noexcept {
-            return _support_envelope.valid() && _params && !_temporal_motion && !_params->use_lidar_priors &&
-                   !surfel_mode() && !_params->flat_init && !_params->random && !_params->gut &&
+            return _support_envelope.valid() && _params && !_temporal_motion && !is_lidar_isolated() &&
+                   !surfel_mode() && !_params->random && !_params->gut &&
                    !_topology_frozen;
         }
         [[nodiscard]] bool should_build_support_envelope() const noexcept;
@@ -313,7 +321,7 @@ namespace lfs::training {
         }
         [[nodiscard]] bool camera_clearance_guard_active() const noexcept {
             return serv_stage1_enabled() && _camera_clearance.valid() && _params &&
-                   _params->stop_refine > 0 && !_temporal_motion && !_params->use_lidar_priors &&
+                   _params->stop_refine > 0 && !_temporal_motion && !is_lidar_isolated() &&
                    !surfel_mode() && !_params->random && !_params->gut && !_topology_frozen;
         }
         [[nodiscard]] bool should_build_camera_clearance() const noexcept;
@@ -422,6 +430,8 @@ namespace lfs::training {
         void ensure_mean_step_far_mask();
         // Keeps one ray-depth row per splat (new rows unobserved) and hands it to the optimizer
         // with the current step bound; releases it when ray_depth_lr is 0.
+        [[nodiscard]] float compute_ray_depth_scene_far_limit(
+            const mrnf_strategy::SupportEnvelopeParams& ep) const noexcept;
         void sync_ray_depth();
         void ensure_ray_depth_rows(size_t n);
         [[nodiscard]] size_t densification_row_count() const;

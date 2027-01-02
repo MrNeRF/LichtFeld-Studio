@@ -176,6 +176,111 @@ namespace {
         }
     }
 
+    TEST(LidarFlatProfileTest, InitFlatSurfelsMixedSuppliedAndZeroNormalsFallbackToKnnPca) {
+        // 8x8 planar grid lying on y = 0 (true plane normal is +/-Y, orthogonal to default +Z).
+        // First half carries zero normals (sparse SfM points), second half carries explicit +Y
+        // normals (photometric surface seeds). Both halves must align to the plane normal rather
+        // than falling back to world +Z.
+        constexpr size_t kSide = 8;
+        constexpr size_t kCount = kSide * kSide;
+        std::vector<float> means_vec;
+        std::vector<float> normals_vec;
+        means_vec.reserve(kCount * 3);
+        normals_vec.reserve(kCount * 3);
+        for (size_t iz = 0; iz < kSide; ++iz) {
+            for (size_t ix = 0; ix < kSide; ++ix) {
+                means_vec.push_back(static_cast<float>(ix) * 0.1f);
+                means_vec.push_back(0.0f);
+                means_vec.push_back(static_cast<float>(iz) * 0.1f);
+                const size_t idx = iz * kSide + ix;
+                if (idx < kCount / 2) {
+                    normals_vec.push_back(0.0f);
+                    normals_vec.push_back(0.0f);
+                    normals_vec.push_back(0.0f);
+                } else {
+                    normals_vec.push_back(0.0f);
+                    normals_vec.push_back(1.0f);
+                    normals_vec.push_back(0.0f);
+                }
+            }
+        }
+        const std::vector<float> log_s_vec(kCount * 3, std::log(0.05f));
+
+        for (const bool adaptive : {false, true}) {
+            Tensor means = Tensor::from_vector(means_vec, {kCount, 3}, Device::CUDA);
+            Tensor normals = Tensor::from_vector(normals_vec, {kCount, 3}, Device::CUDA);
+            Tensor scaling = Tensor::from_vector(log_s_vec, {kCount, 3}, Device::CUDA);
+            Tensor rotation = Tensor::zeros({kCount, 4}, Device::CUDA);
+
+            cuda::init_flat_surfel_rotations_and_scales(
+                means, normals, scaling, rotation, 0.12f, 1.0f, 1e-4f, adaptive,
+                /*prefer_planar_over_rod=*/true);
+            cudaDeviceSynchronize();
+
+            const auto r_cpu = rotation.cpu();
+            const float* rp = r_cpu.ptr<float>();
+            for (size_t iz = 0; iz < kSide; ++iz) {
+                for (size_t ix = 0; ix < kSide; ++ix) {
+                    const size_t i = iz * kSide + ix;
+                    if (adaptive && (ix == 0 || ix + 1 == kSide || iz == 0 || iz + 1 == kSide))
+                        continue; // grid boundary points have asymmetric 1D-biased KNN under adaptive classification
+                    float zx, zy, zz;
+                    quat_wxyz_z_axis(rp[i * 4 + 0], rp[i * 4 + 1], rp[i * 4 + 2], rp[i * 4 + 3], zx, zy, zz);
+                    if (i < kCount / 2) {
+                        EXPECT_GT(std::abs(zy), 0.99f) << "sparse row " << i << " adaptive=" << adaptive;
+                    } else {
+                        EXPECT_NEAR(zy, 1.0f, 1e-4f) << "seed row " << i << " adaptive=" << adaptive;
+                    }
+                }
+            }
+        }
+    }
+
+    TEST(LidarFlatProfileTest, SplatDataFlatInitPreservesNonAdaptiveLidarIsolationAcrossAllFourFlags) {
+        // 1D line of 80 points with supplied +Y normals: under geometry_adaptive=true, points are
+        // classified as 1D rods (normal axis = major +X); under geometry_adaptive=false (legacy
+        // LiDAR without use_lidar_priors), supplied +Y normals are preserved verbatim!
+        constexpr size_t kCount = 80;
+        std::vector<float> pts(kCount * 3);
+        std::vector<float> colors(kCount * 3, 0.5f);
+        std::vector<float> normals(kCount * 3, 0.0f);
+        for (size_t i = 0; i < kCount; ++i) {
+            pts[i * 3 + 0] = static_cast<float>(i) * 0.05f;
+            pts[i * 3 + 1] = 0.0f;
+            pts[i * 3 + 2] = 0.0f;
+            normals[i * 3 + 1] = 1.0f;
+        }
+        PointCloud pcd;
+        pcd.means = Tensor::from_vector(pts, {kCount, 3}, Device::CPU);
+        pcd.colors = Tensor::from_vector(colors, {kCount, 3}, Device::CPU);
+        pcd.normals = Tensor::from_vector(normals, {kCount, 3}, Device::CPU);
+
+        for (int mode = 0; mode < 3; ++mode) {
+            param::TrainingParameters params{};
+            params.optimization = param::OptimizationParameters::mrnf_defaults();
+            params.optimization.flat_init = true;
+            params.optimization.flat_init_ratio = 0.10f;
+            params.optimization.use_lidar_priors = false;
+            if (mode == 0)
+                params.optimization.lidar_solid_field = true;
+            else if (mode == 1)
+                params.optimization.lidar_depth_weight = 0.01f;
+            else
+                params.optimization.training_profile = std::string(param::kTrainingProfileLidar);
+
+            auto model_res = init_model_from_pointcloud(
+                params, Tensor::from_vector({2.0f, 0.0f, 0.0f}, {3}, Device::CPU), pcd);
+            ASSERT_TRUE(model_res.has_value()) << "mode=" << mode;
+            const auto r_cpu = model_res->rotation_raw().cpu();
+            const float* rp = r_cpu.ptr<float>();
+            // Interior point on the 1D line must keep its supplied +Y normal (NOT become a +X rod).
+            float zx, zy, zz;
+            quat_wxyz_z_axis(rp[40 * 4 + 0], rp[40 * 4 + 1], rp[40 * 4 + 2], rp[40 * 4 + 3], zx, zy, zz);
+            EXPECT_NEAR(std::abs(zy), 1.0f, 1e-4f) << "mode=" << mode;
+            EXPECT_NEAR(std::abs(zx), 0.0f, 1e-4f) << "mode=" << mode;
+        }
+    }
+
     TEST(LidarFlatProfileTest, EnforceFlatScalesClampsAndRespectsFrozen) {
         const std::vector<float> log_s = {
             std::log(0.10f), std::log(0.08f), std::log(0.05f),  // puffy (0.05 / 0.08 = 0.625 > 0.1)

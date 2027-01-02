@@ -34,20 +34,25 @@ namespace lfs::training::kernels {
     // normal map and the normal derived from the rendered expected depth
     // (E = accum/alpha, unprojected through the intrinsics, central-difference
     // cross product, oriented toward the camera with a detached sign):
-    //   L = weight * sum(alpha * (1 - cos(n_render, n_depth))) / max(sum(alpha), 1)
-    // Gradients flow BOTH ways: into the rendered normal map (added to
-    // grad_normal) and through n_depth into the accumulated-depth and alpha
-    // maps (atomically added to grad_depth_accum / grad_alpha), which is what
-    // couples splat orientation to actual surface position.
-    // All grad buffers must be pre-initialized (zeroed or holding other loss
-    // gradients); this kernel accumulates into them.
+    //   Standard (robust_surface=false, depth_grad_scale=1.0): analytical gradient
+    //   of L = weight * sum(sg(alpha) * (1 - cos(n_render, n_depth))) / max(sum(sg(alpha)), 1)
+    //   (per-pixel alpha weight and denominator are detached, matching the autograd test contract).
+    //   Robust surrogate mode (robust_surface=true): attaches detached geometry weights
+    //   w_geom = planarity_w * cos^2(incidence) * (1 - min(r_max / depth_ref, 1)^2)^2
+    //   normalized by pre-weight sum(alpha) (continuous across depth_ref; zero gradient
+    //   for r_max >= depth_ref) and optionally scales depth/alpha gradients by
+    //   depth_grad_scale while keeping rendered-normal gradients at 1.0.
+    // Passing grad_depth_accum = nullptr and grad_alpha = nullptr runs pure
+    // one-way stop-gradient orientation alignment: n_render -> sg(n_depth).
+    // All non-null grad buffers must be pre-initialized (zeroed or holding other
+    // loss gradients); this kernel accumulates into them.
     void launch_normal_consistency_loss(
         const float* rendered_normal,      // [3*H*W] CHW accumulated normals
         const float* rendered_depth_accum, // [H*W] accumulated depth
         const float* rendered_alpha,       // [H*W]
         float* grad_normal,                // [3*H*W] CHW, accumulated into
-        float* grad_depth_accum,           // [H*W], accumulated into
-        float* grad_alpha,                 // [H*W], accumulated into
+        float* grad_depth_accum,           // [H*W], accumulated into (optional: nullptr detaches depth)
+        float* grad_alpha,                 // [H*W], accumulated into (optional: nullptr detaches alpha)
         float* loss_out,                   // [1], written
         float* partial_sums,               // [normal_consistency_partial_count(num_pixels)]
         int width,
@@ -60,7 +65,11 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
         const float* camera_rays = nullptr, // optional [H,W,3], Z or radial convention
-        bool wrap_horizontal = false);
+        bool wrap_horizontal = false,
+        int finite_diff_stride = 1,
+        bool robust_surface_weighting = false,
+        float depth_grad_scale = 1.0f,
+        float depth_ref = 0.0f);
 
     // Prior-supervised depth normals: alpha-weighted cosine between the prior
     // normal map and the normal derived from rendered expected depth. Gradients
