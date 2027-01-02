@@ -192,7 +192,7 @@ button.disabled {
 }
 
 #tabbar button.active {
-    background-color: @{blend(surface_bright,primary,button.tint_active)};
+    background-color: @{controls.selected};
     border-color: @{primary};
     color: @{text};
 }

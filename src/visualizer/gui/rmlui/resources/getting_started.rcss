@@ -34,7 +34,7 @@
     padding-top: 56.25%;
     border-width: 1dp;
 
-    transition: background-color border-color 0.12s quadratic-out;
+    transition: background-color 0.09s quadratic-out, border-color 0.09s quadratic-out;
 }
 
 .play-icon {

@@ -39,7 +39,7 @@
             <select data-value="page_size"><option value="100">100</option><option value="250">250</option>
                 <option value="500">500</option><option value="1000">1,000</option></select>
         </div>
-        <label class="checkbox-row log-wrap"><input type="checkbox" data-checked="wrap" /><span>@tr:logging.wrap</span></label>
+        <label class="checkbox-row log-wrap"><input type="checkbox" data-checked="wrap" class="setting-switch"><span/></input><span>@tr:logging.wrap</span></label>
     </div>
     <div class="log-actions">
         <button type="button" class="btn btn--secondary" data-event-click="pause">

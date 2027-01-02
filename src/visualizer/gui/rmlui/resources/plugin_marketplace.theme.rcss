@@ -100,14 +100,13 @@
 
 .mp-view-btn:hover {
     color: @{text};
-    background-color: @{alpha(primary,0.10)};
-    border-color: @{primary};
+    background-color: @{controls.hover};
 }
 
 .mp-view-btn.selected,
 .mp-view-btn.selected:hover {
     color: @{text};
-    background-color: @{alpha(primary,0.22)};
+    background-color: @{controls.selected};
     border-color: @{primary};
 }
 
@@ -305,3 +304,5 @@
 .confirm-dialog .separator {
     background-color: @{alpha(border,0.70)};
 }
+
+.mp-view-btn.selected img { image-color: @{controls.accent}; }

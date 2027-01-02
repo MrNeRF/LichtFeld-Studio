@@ -1,11 +1,11 @@
 .log-search-box input[type="text"], .log-settings-bar input[type="text"], .log-field select {
-    background-color: @{surface_bright}; color: @{text}; border-color: @{border};
+    background-color: @{controls.field}; color: @{text}; border-color: @{border};
     border-radius: @{num(size.frame_rounding)}dp;
 }
 .log-search-box input[type="text"]:hover, .log-settings-bar input[type="text"]:hover,
 .log-field select:hover { border-color: @{primary}; }
 .log-search-box input[type="text"]:focus, .log-search-box input[type="text"]:focus-visible {
-    border-color: @{primary}; background-color: @{surface_bright}; color: @{text};
+    border-color: @{primary}; background-color: @{controls.field}; color: @{text};
 }
 .log-settings-bar input[type="text"]:focus, .log-settings-bar input[type="text"]:focus-visible { border-color: @{primary}; }
 #log-scroll scrollbarvertical sliderbar, #log-scroll scrollbarhorizontal sliderbar { background-color: @{alpha(text_dim, 0.55)}; }
@@ -23,4 +23,4 @@
 
 .log-settings-bar { border-bottom-color: @{border}; }
 
-.log-row.is-selected, .log-row.is-selected:hover { background-color: @{alpha(primary, 0.18)}; }
+.log-row.is-selected, .log-row.is-selected:hover { background-color: @{controls.selected}; }

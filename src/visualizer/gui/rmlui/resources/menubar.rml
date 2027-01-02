@@ -14,38 +14,47 @@
             </div>
         </div>
         <div id="menu-toolbar">
-            <div class="icon-btn menu-toolbar-btn"
-                 data-for="button : menu_camera_buttons"
-                 data-class-disabled="!button.enabled"
-                 data-attr-id="button.button_id"
-                 data-class-selected="button.selected"
-                 data-attr-data-action="button.action"
-                 data-attr-data-value="button.value"
-                 data-attr-data-tooltip="button.tooltip_key"
-                 data-attr-title="button.tooltip_text">
-                <img data-attr-src="button.icon_src" />
+            <div class="menu-toolbar-group">
+                <div class="icon-btn menu-toolbar-btn"
+                     data-for="button : menu_camera_buttons"
+                     data-class-disabled="!button.enabled"
+                     data-attr-id="button.button_id"
+                     data-class-selected="button.selected"
+                     data-attr-data-action="button.action"
+                     data-attr-data-value="button.value"
+                     data-attr-data-tooltip="button.tooltip_key"
+                     data-attr-title="button.tooltip_text">
+                    <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
+                </div>
             </div>
             <div class="menu-toolbar-separator"></div>
-            <div class="icon-btn menu-toolbar-btn"
-                 data-for="button : menu_render_buttons"
-                 data-attr-id="button.button_id"
-                 data-class-selected="button.selected"
-                 data-attr-data-action="button.action"
-                 data-attr-data-value="button.value"
-                 data-attr-data-tooltip="button.tooltip_key"
-                 data-attr-title="button.tooltip_text">
-                <img data-attr-src="button.icon_src" />
+            <div class="menu-toolbar-group">
+                <div class="icon-btn menu-toolbar-btn"
+                     data-for="button : menu_render_buttons"
+                     data-attr-id="button.button_id"
+                     data-class-selected="button.selected"
+                     data-attr-data-action="button.action"
+                     data-attr-data-value="button.value"
+                     data-attr-data-tooltip="button.tooltip_key"
+                     data-attr-title="button.tooltip_text">
+                    <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
+                </div>
             </div>
             <div class="menu-toolbar-separator"></div>
-            <div class="icon-btn menu-toolbar-btn"
-                 data-for="button : menu_projection_buttons"
-                 data-attr-id="button.button_id"
-                 data-class-selected="button.selected"
-                 data-attr-data-action="button.action"
-                 data-attr-data-value="button.value"
-                 data-attr-data-tooltip="button.tooltip_key"
-                 data-attr-title="button.tooltip_text">
-                <img data-attr-src="button.icon_src" />
+            <div class="menu-toolbar-group">
+                <div class="icon-btn menu-toolbar-btn"
+                     data-for="button : menu_projection_buttons"
+                     data-attr-id="button.button_id"
+                     data-class-selected="button.selected"
+                     data-attr-data-action="button.action"
+                     data-attr-data-value="button.value"
+                     data-attr-data-tooltip="button.tooltip_key"
+                     data-attr-title="button.tooltip_text">
+                    <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
+                </div>
             </div>
         </div>
         <div id="menu-right">
@@ -76,6 +85,7 @@
                      data-action="toggle_independent_split_view"
                      title="@tr:ui.independent_split_view">
                     <img src="../icon/layout-columns.png" />
+                    <span class="mode-mark"/>
                 </div>
                 <div id="menu-window-toggle-ui"
                      class="icon-btn menu-window-btn menu-window-utility-btn"
@@ -83,6 +93,7 @@
                      data-keymap-action="toggle_ui"
                      title="@tr:ui.hide_ui">
                     <img src="../icon/layout-off.png" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="menu-window-separator"></div>
                 <div id="menu-window-minimize"

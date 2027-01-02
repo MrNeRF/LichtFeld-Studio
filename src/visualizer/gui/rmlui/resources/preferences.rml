@@ -105,13 +105,13 @@
           <div class="preferences-setting">
             <div class="preferences-row preferences-checkbox-row">
               <span class="preferences-label">@tr:menu.file.auto_save_on_close</span>
-              <input type="checkbox" data-checked="auto_save_on_close" />
+              <input type="checkbox" data-checked="auto_save_on_close" class="setting-switch"><span/></input>
             </div>
           </div>
           <div class="preferences-setting">
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.embed_dataset_by_default_description">
             <span class="preferences-label">@tr:preferences.embed_dataset_by_default</span>
-            <input type="checkbox" data-checked="embed_dataset_by_default" />
+            <input type="checkbox" data-checked="embed_dataset_by_default" class="setting-switch"><span/></input>
           </div>
           </div>
         </div>
@@ -147,11 +147,11 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.project_manager_open_at_startup_description">
             <span class="preferences-label">@tr:preferences.project_manager_open_at_startup</span>
-            <input type="checkbox" data-checked="project_manager_open_at_startup" />
+            <input type="checkbox" data-checked="project_manager_open_at_startup" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.project_manager_remember_state_description">
             <span class="preferences-label">@tr:preferences.project_manager_remember_state</span>
-            <input type="checkbox" data-checked="project_manager_remember_state" />
+            <input type="checkbox" data-checked="project_manager_remember_state" class="setting-switch"><span/></input>
           </div>
         </div>
         <div class="section-header text-accent" data-class-is-expanded="gallery_expanded" data-event-click="toggle_section('gallery')">
@@ -173,11 +173,11 @@
             <span class="preferences-description preferences-warning" data-if="thumbnails_safe_mode">@tr:preferences.thumbnails.safe_mode_notice</span>
             <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.thumbnails.licht_enabled_description">
               <span class="preferences-label">@tr:preferences.thumbnails.licht_enabled</span>
-              <input type="checkbox" data-checked="thumbnails_licht_enabled" data-attrif-disabled="thumbnails_controls_disabled" />
+              <input type="checkbox" data-checked="thumbnails_licht_enabled" data-attrif-disabled="thumbnails_controls_disabled" class="setting-switch"><span/></input>
             </div>
             <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.thumbnails.ply_enabled_description">
               <span class="preferences-label">@tr:preferences.thumbnails.ply_enabled</span>
-              <input type="checkbox" data-checked="thumbnails_ply_enabled" data-attrif-disabled="thumbnails_controls_disabled" />
+              <input type="checkbox" data-checked="thumbnails_ply_enabled" data-attrif-disabled="thumbnails_controls_disabled" class="setting-switch"><span/></input>
             </div>
             <span class="preferences-description" data-if="thumbnails_ply_enabled">@tr:preferences.thumbnails.ply_scope_warning</span>
             <span class="preferences-description" data-if="thumbnails_ply_externally_managed">@tr:preferences.thumbnails.ply_externally_managed_hint</span>
@@ -267,7 +267,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.marketplace_git_checkout_description">
             <span class="preferences-label">@tr:plugin_marketplace.install_as_git_checkout</span>
-            <input type="checkbox" data-checked="marketplace_git_checkout" data-attrif-disabled="!marketplace_git_available" />
+            <input type="checkbox" data-checked="marketplace_git_checkout" data-attrif-disabled="!marketplace_git_available" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-description" data-if="!marketplace_git_available">
             @tr:preferences.marketplace_git_unavailable
@@ -314,11 +314,11 @@
         <div class="section-header text-accent">@tr:preferences.viewport_style_defaults</div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.hide_outside_depth_box">
           <span class="preferences-label">@tr:main_panel.hide_outside_depth_box</span>
-          <input type="checkbox" class="" data-checked="default_hide_outside_depth_box" />
+          <input type="checkbox" data-checked="default_hide_outside_depth_box" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.selection_outline">
           <span class="preferences-label">@tr:main_panel.selection_outline</span>
-          <input type="checkbox" data-checked="default_selection_outline" />
+          <input type="checkbox" data-checked="default_selection_outline" class="setting-switch"><span/></input>
         </div>
         <div data-if="default_selection_outline">
           <div class="preferences-row" data-tooltip="tooltip.selection_outline_color">
@@ -345,32 +345,32 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.selection_outline_holes">
             <span class="preferences-label">@tr:main_panel.selection_outline_holes</span>
-            <input type="checkbox" data-checked="default_selection_outline_holes" />
+            <input type="checkbox" data-checked="default_selection_outline_holes" class="setting-switch"><span/></input>
           </div>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.coord_axes">
           <span class="preferences-label">@tr:main_panel.show_coord_axes</span>
-          <input type="checkbox" class="" data-checked="default_show_coord_axes" />
+          <input type="checkbox" data-checked="default_show_coord_axes" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.pivot">
           <span class="preferences-label">@tr:main_panel.show_pivot</span>
-          <input type="checkbox" class="" data-checked="default_show_pivot" />
+          <input type="checkbox" data-checked="default_show_pivot" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.grid">
           <span class="preferences-label">@tr:main_panel.show_grid</span>
-          <input type="checkbox" class="" data-checked="default_show_grid" />
+          <input type="checkbox" data-checked="default_show_grid" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.camera_frustums">
           <span class="preferences-label">@tr:main_panel.camera_frustums</span>
-          <input type="checkbox" class="" data-checked="default_show_camera_frustums" />
+          <input type="checkbox" data-checked="default_show_camera_frustums" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.desaturate_unselected">
           <span class="preferences-label">@tr:main_panel.desaturate_unselected</span>
-          <input type="checkbox" class="" data-checked="default_desaturate_unselected" />
+          <input type="checkbox" data-checked="default_desaturate_unselected" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row preferences-checkbox-row" data-tooltip="tooltip.desaturate_cropping">
           <span class="preferences-label">@tr:main_panel.desaturate_cropping</span>
-          <input type="checkbox" class="" data-checked="default_desaturate_cropping" />
+          <input type="checkbox" data-checked="default_desaturate_cropping" class="setting-switch"><span/></input>
         </div>
         <div class="preferences-row" data-tooltip="preferences.default_focal_length_hint">
           <span class="preferences-label" data-reset-prop="focal_length_mm">@tr:sequencer.focal_length_mm</span>
@@ -475,7 +475,7 @@
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.theme_vignette">
           <span class="setting-row__label-col">@tr:main_panel.theme_vignette</span>
           <label class="setting-row__control-col setting-row__control-col--checkbox">
-            <input type="checkbox" data-checked="theme_vignette_enabled" />
+            <input type="checkbox" data-checked="theme_vignette_enabled" class="setting-switch"><span/></input>
           </label>
         </div>
         <div data-if="theme_vignette_enabled">
@@ -530,7 +530,7 @@
         <div class="section-content">
           <div class="preferences-row preferences-checkbox-row" data-tooltip="gamepad.navigation_help">
             <span class="preferences-label">@tr:gamepad.navigation_enabled</span>
-            <input type="checkbox" data-checked="gamepad_navigation_enabled" />
+            <input type="checkbox" data-checked="gamepad_navigation_enabled" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row">
             <span class="preferences-label">@tr:gamepad.navigation_device</span>
@@ -558,7 +558,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="gamepad.profile.remember_help">
             <span class="preferences-label">@tr:gamepad.profile.remember</span>
-            <input type="checkbox" data-checked="gamepad_profile_remember" data-attrif-disabled="!gamepad_profile_has_device" />
+            <input type="checkbox" data-checked="gamepad_profile_remember" data-attrif-disabled="!gamepad_profile_has_device" class="setting-switch"><span/></input>
           </div>
           <span class="preferences-description" data-if="gamepad_profile_message != ''">{{ gamepad_profile_message }}</span>
           <div class="preferences-settings-group">
@@ -655,7 +655,7 @@
         <div class="section-content">
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.vr_enabled_help">
             <span class="preferences-label">@tr:preferences.vr_enabled</span>
-            <input type="checkbox" data-checked="vr_enabled" />
+            <input type="checkbox" data-checked="vr_enabled" class="setting-switch"><span/></input>
           </div>
           <div class="setting-row setting-row--aligned" data-tooltip="preferences.vr_resolution_scale_help">
             <span class="setting-row__label-col">@tr:preferences.vr_resolution_scale</span>
@@ -680,7 +680,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.vr_show_hands_help">
             <span class="preferences-label">@tr:preferences.vr_show_hands</span>
-            <input type="checkbox" data-checked="vr_show_hands" />
+            <input type="checkbox" data-checked="vr_show_hands" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row" data-tooltip="preferences.vr_runtime_help">
             <span class="preferences-label">@tr:preferences.vr_runtime</span>
@@ -712,7 +712,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.new_project_align_grid</span>
-            <input type="checkbox" data-checked="new_project_align_grid" />
+            <input type="checkbox" data-checked="new_project_align_grid" class="setting-switch"><span/></input>
           </div>
           <span class="preferences-description">@tr:preferences.new_project_navigation_help</span>
           <div class="setting-row setting-row--aligned" data-tooltip="preferences.zoom_speed_tooltip">
@@ -724,7 +724,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.zoom_to_cursor_tooltip">
             <span class="preferences-label">@tr:preferences.zoom_to_cursor</span>
-            <input type="checkbox" data-checked="zoom_to_cursor" />
+            <input type="checkbox" data-checked="zoom_to_cursor" class="setting-switch"><span/></input>
           </div>
           <div class="setting-row setting-row--aligned" data-tooltip="preferences.navigation_speed_tooltip">
             <span class="setting-row__label-col">@tr:preferences.navigation_speed</span>
@@ -735,11 +735,11 @@
           </div>
           <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.camera_browse_repeat_tooltip">
             <span class="preferences-label">@tr:preferences.camera_browse_repeat</span>
-            <input type="checkbox" data-checked="camera_browse_repeat" />
+            <input type="checkbox" data-checked="camera_browse_repeat" class="setting-switch"><span/></input>
           </div>
           <div class="setting-row setting-row--aligned" data-if="camera_browse_repeat">
             <span class="setting-row__label-col">@tr:preferences.camera_browse_repeat_rate</span>
-            <div class="setting-row__control-col preferences-repeat-rate">
+            <div class="setting-row__control-col preferences-repeat-rate num-field">
               <input type="text" class="number-input" data-value="camera_browse_repeat_rate" maxlength="2"
                      data-event-change="camera_repeat_rate_change(ev.value)"
                      data-event-blur="commit_camera_repeat_rate" data-event-escapecancel="cancel_camera_repeat_rate" data-event-numericstep="step_camera_repeat_rate(ev.direction)" />
@@ -749,7 +749,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.remember_camera_navigation</span>
-            <input type="checkbox" data-checked="remember_navigation" />
+            <input type="checkbox" data-checked="remember_navigation" class="setting-switch"><span/></input>
           </div>
         </div>
 
@@ -760,11 +760,11 @@
         <div class="section-content" data-if="view_snap_expanded">
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.enable_axis_view_snap</span>
-            <input type="checkbox" data-checked="view_snap" />
+            <input type="checkbox" data-checked="view_snap" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.remember_camera_view_snap</span>
-            <input type="checkbox" data-checked="remember_view_snap" />
+            <input type="checkbox" data-checked="remember_view_snap" class="setting-switch"><span/></input>
           </div>
         </div>
 
@@ -842,12 +842,12 @@
           </div>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.native_floating_windows</span>
-            <input type="checkbox" data-checked="native_floating_windows"/>
+            <input type="checkbox" data-checked="native_floating_windows" class="setting-switch"><span/></input>
           </div>
           <span class="preferences-description">@tr:preferences.native_floating_windows_restart</span>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:capture.legacy_windows_label</span>
-            <input type="checkbox" data-checked="use_legacy_capture_windows"/>
+            <input type="checkbox" data-checked="use_legacy_capture_windows" class="setting-switch"><span/></input>
           </div>
           <span class="preferences-description">@tr:capture.legacy_windows_desc</span>
         </div>
@@ -861,7 +861,7 @@
         <div class="section-content" data-if="scene_graph_expanded">
           <div class="preferences-row preferences-checkbox-row preferences-interface-option" data-tooltip="preferences.scene_graph_selection_markers_description">
             <span class="preferences-label">@tr:preferences.scene_graph_selection_markers</span>
-            <input type="checkbox" data-checked="scene_graph_selection_markers" data-attrif-disabled="mcp_safe_mode" />
+            <input type="checkbox" data-checked="scene_graph_selection_markers" data-attrif-disabled="mcp_safe_mode" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row" data-tooltip="preferences.drag_format_hint">
             <span class="preferences-label">@tr:preferences.drag_default</span>
@@ -890,7 +890,7 @@
             <div class="preferences-row preferences-checkbox-row">
               <span class="preferences-label">{{ row.label }}</span>
               <input type="checkbox" data-checked="row.registered"
-                     data-event-change="set_file_association(row.extension, row.registered)" />
+                     data-event-change="set_file_association(row.extension, row.registered)" class="setting-switch"><span/></input>
             </div>
           </div>
         </div>
@@ -911,7 +911,7 @@
           </div>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.mcp_expose_network</span>
-            <input type="checkbox" data-checked="mcp_expose_network" data-attrif-disabled="mcp_safe_mode" />
+            <input type="checkbox" data-checked="mcp_expose_network" data-attrif-disabled="mcp_safe_mode" class="setting-switch"><span/></input>
           </div>
           <span class="preferences-description preferences-warning">@tr:preferences.mcp_network_warning</span>
           <div class="preferences-row">
@@ -932,7 +932,7 @@
           <span class="preferences-description preferences-setting-hint" data-if="mcp_port_override_visible">{{ mcp_port_override_text }}</span>
           <div class="preferences-row preferences-checkbox-row">
             <span class="preferences-label">@tr:preferences.mcp_request_logging</span>
-            <input type="checkbox" data-checked="mcp_request_logging" data-attrif-disabled="mcp_safe_mode" />
+            <input type="checkbox" data-checked="mcp_request_logging" data-attrif-disabled="mcp_safe_mode" class="setting-switch"><span/></input>
           </div>
           <div class="preferences-row">
             <span class="preferences-label">@tr:preferences.mcp_status</span>
@@ -964,7 +964,7 @@
       <button class="btn btn--warning" data-event-click="reset_current_section" data-if="show_section_reset">{{ reset_section_label }}</button>
       <span class="preferences-actions-spacer"></span>
       <button class="btn btn--warning" data-event-click="reset_all_settings">@tr:preferences.reset_all_settings</button>
-      <button class="btn btn--primary" data-event-click="accept_and_close">@tr:common.ok</button>
+      <button class="btn btn--primary btn--prominent" data-event-click="accept_and_close">@tr:common.ok</button>
     </div>
   </div>
 

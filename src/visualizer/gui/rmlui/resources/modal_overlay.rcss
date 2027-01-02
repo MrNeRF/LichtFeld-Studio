@@ -217,15 +217,8 @@ body {
     padding: 0;
     margin: 8dp 0;
 }
-.modal-check input {
-    box-sizing: border-box;
-    width: 16dp;
-    height: 16dp;
-    flex-shrink: 0;
-    margin: 0;
-    padding: 0;
-}
-.modal-check span { display: block; line-height: 28dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.modal-check input { margin: 0; }
+.modal-check > span { display: block; line-height: 28dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Export controls reserve a gutter even when RmlUi overlays its scrollbar. */
 .sequencer-export-form {

@@ -196,7 +196,16 @@ body {
     gap: 1dp;
 }
 
+.menu-toolbar-group {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 26dp;
+    gap: 1dp;
+}
+
 .menu-toolbar-btn {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -210,9 +219,8 @@ body {
     box-sizing: border-box;
     flex-shrink: 0;
     cursor: pointer;
-    /* These records are rebuilt when Preferences changes the active mode.
-     * RmlUi otherwise keeps the old transition track alive after the selected
-     * class moves, leaving the border one selection behind. */
+    /* Keep selection immediate when the mode records are rebuilt.
+     * Only the child glyph animates during a press. */
     transition: none;
 }
 
@@ -222,9 +230,7 @@ body {
 }
 
 .menu-window-btn {
-    /* This bar is cached between input events: a transition cannot finish
-       painting after the pointer leaves. */
-    transition: none;
+    transition: background-color 0.09s quadratic-out;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -246,6 +252,7 @@ body {
 }
 
 .menu-window-utility-btn {
+    position: relative;
     /* State changes must reach their final color before the menu is cached. */
     transition: none;
 }

@@ -4,18 +4,19 @@
   <link type="text/rcss" href="capture_rail.rcss"/>
 </head>
 <body template="docked-panel" data-model="capture_rail">
-  <div class="cs-rail">
+  <div class="workspace-title cs-rail-head">
+    <button class="panel-name" data-event-click="workspace_picker()" data-tooltip="workspace.switch">
+      <span>@tr:capture.panel_title</span><img src="../icon/ui/down.png"/>
+    </button>
+    <span class="cs-spacer"></span>
+    <span class="cs-rail-flow">{{flow_text}}</span>
+    <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
+            data-event-click="show_timeline"
+            data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
+            data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
+  </div>
 
-    <div class="cs-rail-head">
-      <span class="cs-rail-title">@tr:capture.panel_title</span>
-      <span class="cs-spacer"></span>
-      <span class="cs-rail-flow">{{flow_text}}</span>
-      <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
-              data-event-click="show_timeline"
-              data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
-              data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
-    </div>
-
+  <div class="cs-rail workspace-body">
     <!-- 1 · Source -->
     <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1" data-class-is-locked="locked1">
       <div class="cs-card-head" data-event-click="stage1" data-attr-aria-disabled="locked1 ? 'true' : 'false'">
@@ -129,7 +130,7 @@
           <div id="cs-shelf" class="cs-shelf" data-if="has_recent"></div>
           <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
         </div>
-        <button class="btn btn--primary cs-primary" data-if="has_capture" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
+        <button class="btn btn--primary btn--prominent cs-primary" data-if="has_capture" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
       </div>
     </div>
 
@@ -182,7 +183,7 @@
           <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_reset_intervals" data-attrif-disabled="!range_can_reset" data-attr-title="range_reset_label" data-attr-aria-label="range_reset_label">@tr:capture.btn_reset</button>
         </div>
         <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
-        <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
+        <button class="btn btn--primary btn--prominent cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
       </div>
     </div>
 
@@ -208,7 +209,7 @@
         <button type="button" class="btn btn--secondary cs-full" data-if="operator_mask_running" data-event-click="cancel_operator_mask">@tr:capture.mask_operator_stop</button>
         <span class="cs-truth">@tr:capture.mask_legend</span>
         <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
-        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
+        <button class="btn btn--primary btn--prominent cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
       </div>
     </div>
 
@@ -263,7 +264,7 @@
           </div>
         </div>
         <span class="cs-note" data-if="!slam_started &amp;&amp; calibration_error != ''">{{calibration_error}}</span>
-        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam || calibration_error != ''">@tr:capture.start_slam</button>
+        <button class="btn btn--primary btn--prominent cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam || calibration_error != ''">@tr:capture.start_slam</button>
         <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
                   data-attrif-disabled="!can_pause_slam" data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>
@@ -378,10 +379,10 @@
             <option value="bin">@tr:capture.dataset_export_binary</option>
             <option value="txt">@tr:capture.dataset_export_text</option>
           </select>
-          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"/> <span>@tr:capture.dataset_export_undistort</span></label>
-          <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train"/> <span>@tr:capture.exact_operator_masks</span></label>
+          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train" class="setting-switch"><span/></input> <span>@tr:capture.dataset_export_undistort</span></label>
+          <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train" class="setting-switch"><span/></input> <span>@tr:capture.exact_operator_masks</span></label>
         </div>
-        <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
+        <button class="btn btn--primary btn--prominent cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
         <span class="cs-note" data-if="handed_off &amp;&amp; has_visual_depth_seed &amp;&amp; training_seed_count != ''">
           <span>@tr:capture.training_seed_budget</span> · {{training_seed_count}}
         </span>

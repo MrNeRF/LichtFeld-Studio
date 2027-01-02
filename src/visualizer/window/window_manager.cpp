@@ -1053,6 +1053,14 @@ namespace lfs::vis {
     }
 
     void WindowManager::dispatchQueuedEvent(const SDL_Event& event) {
+        // Keep actions discoverable on devices that cannot reliably hover.
+        if (event.type == SDL_EVENT_PEN_PROXIMITY_IN || event.type == SDL_EVENT_FINGER_DOWN ||
+            event.type == SDL_EVENT_PEN_DOWN) {
+            direct_pointer_ = true;
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+            direct_pointer_ = event.motion.which == SDL_TOUCH_MOUSEID || event.motion.which == SDL_PEN_MOUSEID;
+        }
+
         // This path can run inside SDL's event watch. Defer handle ownership
         // changes until the native pump has returned, outside watcher locks.
         switch (event.type) {

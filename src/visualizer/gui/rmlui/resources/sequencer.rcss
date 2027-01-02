@@ -400,7 +400,10 @@ body {
     width: 1dp;
 }
 
+/* Keep the key silhouettes above the guides, including at coincident times. */
 #keyframes {
+    z-index: 1;
+    pointer-events: none;
     display: block;
     position: absolute;
     left: 0;
@@ -423,6 +426,25 @@ body {
     pointer-events: none;
 }
 
+.keyframe-center {
+    display: block;
+    position: absolute;
+    left: 2dp;
+    top: 2dp;
+    right: 2dp;
+    bottom: 2dp;
+    pointer-events: none;
+}
+
+.keyframe.selected {
+    z-index: 1;
+}
+
+.keyframe.selected .keyframe-center,
+.keyframe.loop-point .keyframe-center {
+    display: none;
+}
+
 .keyframe.loop-point {
     transform: none;
 
@@ -434,6 +456,8 @@ body {
 }
 
 #playhead {
+    z-index: 1;
+    pointer-events: none;
     display: block;
     position: absolute;
     top: 0;
@@ -452,6 +476,25 @@ body {
     pointer-events: none;
     transform-origin: 50% 50%;
     transition: transform 0.12s quadratic-out, background-color 0.12s quadratic-out;
+}
+
+#playhead-handle span {
+    display: block;
+    position: absolute;
+    pointer-events: none;
+}
+
+.playhead-cap {
+    width: 14dp;
+    height: 8dp;
+}
+
+.playhead-tip {
+    top: 2dp;
+    left: 2dp;
+    width: 10dp;
+    height: 10dp;
+    transform: rotate(45deg);
 }
 
 #playhead-handle.hot {
@@ -487,6 +530,14 @@ body {
     align-items: center;
     margin-left: 8dp;
     padding-left: 8dp;
+}
+
+#current-time,
+#duration,
+#duration-input,
+#sequence-fps-display,
+#sequence-fps-input {
+    font-family: "JetBrains Mono";
 }
 
 #current-time {
@@ -847,6 +898,7 @@ body {
 }
 
 #timeline-tooltip {
+    z-index: 2;
     display: none;
     position: absolute;
     min-width: 112dp;

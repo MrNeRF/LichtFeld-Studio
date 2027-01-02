@@ -897,6 +897,7 @@ namespace lfs::vis::gui {
     void RmlMenuBar::suspend() {
         cancelStartupWindowControlPress();
         portal_transfer_animation_active_ = false;
+        rml_animation_active_ = false;
         wants_input_ = false;
         mouse_pos_valid_ = false;
         last_mouse_x_ = 0;
@@ -2271,12 +2272,19 @@ namespace lfs::vis::gui {
     }
 
     Rml::Element* RmlMenuBar::toolbarButtonAtPoint(const float x, const float y) const {
-        const auto find_button = [x, y](Rml::Element* root) -> Rml::Element* {
+        const auto find_button = [x, y](const auto& self, Rml::Element* root) -> Rml::Element* {
             if (!root)
                 return nullptr;
             for (int i = 0; i < root->GetNumChildren(); ++i) {
                 auto* child = root->GetChild(i);
-                if (!child || child->GetDisplay() == Rml::Style::Display::None || !child->HasAttribute("data-action"))
+                if (!child || child->GetDisplay() == Rml::Style::Display::None)
+                    continue;
+                if (child->IsClassSet("menu-toolbar-group")) {
+                    if (auto* button = self(self, child))
+                        return button;
+                    continue;
+                }
+                if (!child->HasAttribute("data-action"))
                     continue;
                 const auto box = child->GetAbsoluteOffset(Rml::BoxArea::Border);
                 const auto size = child->GetBox().GetSize(Rml::BoxArea::Border);
@@ -2286,9 +2294,9 @@ namespace lfs::vis::gui {
             return nullptr;
         };
 
-        if (auto* button = find_button(menu_toolbar_))
+        if (auto* button = find_button(find_button, menu_toolbar_))
             return button;
-        return find_button(menu_window_controls_);
+        return find_button(find_button, menu_window_controls_);
     }
 
     bool RmlMenuBar::handleStartupWindowControlPointer(const float x, const float y, const bool pressed) {
@@ -2740,7 +2748,8 @@ namespace lfs::vis::gui {
 
         const bool size_changed = (ctx_w != last_ctx_w_ || ctx_h != last_ctx_h_);
         const bool refresh_cache = render_needed_ || theme_changed || size_changed ||
-                                   tooltip_changed || direct_cache_.texture == 0 || portal_transfer_animation_active_;
+                                   tooltip_changed || direct_cache_.texture == 0 ||
+                                   portal_transfer_animation_active_ || rml_animation_active_;
 
         if (refresh_cache) {
             rml_context_->SetDimensions(Rml::Vector2i(ctx_w, ctx_h));
@@ -2749,6 +2758,7 @@ namespace lfs::vis::gui {
                 last_document_h_ = ctx_h;
             }
             rml_context_->Update();
+            rml_animation_active_ = rml_context_->GetNextUpdateDelay() == 0;
             if (open_menu_index_ >= 0)
                 sizeOpenDropdowns();
         }

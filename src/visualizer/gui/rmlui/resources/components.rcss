@@ -212,6 +212,44 @@ input[type="checkbox"] {
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
 }
 
+/* Settings retain native checkbox bindings, keyboard access and label clicks.
+   The thumb is decorative. Only its transform moves, never the hit box. */
+input.setting-switch {
+    position: relative;
+    box-sizing: border-box;
+    width: 28dp;
+    min-width: 28dp;
+    height: 16dp;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 0.10s quadratic-out, border-color 0.10s quadratic-out;
+}
+
+input.setting-switch > span {
+    display: block;
+    position: absolute;
+    pointer-events: none;
+    left: 2dp;
+    top: 2dp;
+    width: 10dp;
+    height: 10dp;
+    transform: translateX(0dp);
+    transition: transform 0.14s cubic-out;
+}
+
+input.setting-switch:checked > span {
+    transform: translateX(12dp);
+}
+
+input.setting-switch:active:not(:disabled) > span {
+    transform: translateX(1dp) scaleX(1.16);
+    transition: transform 0.035s quadratic-out;
+}
+
+input.setting-switch:active:checked:not(:disabled) > span {
+    transform: translateX(11dp) scaleX(1.16);
+}
+
 /* ── Form: Radio ────────────────────────────────────────── */
 
 input[type="radio"] {
@@ -253,8 +291,8 @@ input[type="text"] {
     font-size: 12dp;
     border-width: 1dp;
 
-    height: 18dp;
-    min-height: 18dp;
+    height: 20dp;
+    min-height: 20dp;
     padding: 1dp 4dp;
     box-sizing: border-box;
     transition: border-color 0.12s quadratic-out;
@@ -285,8 +323,8 @@ select {
     font-size: 12dp;
     border-width: 1dp;
 
-    height: 18dp;
-    min-height: 18dp;
+    height: 20dp;
+    min-height: 20dp;
     padding: 0;
     min-width: 80dp;
     box-sizing: border-box;
@@ -550,7 +588,7 @@ progress {
     overflow: hidden;
     width: 90dp;
     min-width: 90dp;
-    min-height: 18dp;
+    min-height: 20dp;
     padding: 0 6dp;
     display: flex;
     align-items: center;
@@ -573,6 +611,20 @@ progress {
     top: 0;
     bottom: 0;
     width: 0%;
+}
+
+/* This marker only appears after the drag threshold, at the value Esc restores. */
+.scrub-field-origin {
+    display: none;
+    position: absolute;
+    top: 1dp;
+    bottom: 1dp;
+    width: 1dp;
+    pointer-events: none;
+}
+
+.scrub-field.is-dragging .scrub-field-origin {
+    display: block;
 }
 
 .scrub-field-display,
@@ -807,6 +859,19 @@ progress {
     transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
 }
 
+/* Dialog footers share the trainer's action height. Keep toolbars compact. */
+.rendering-simplify-actions > .btn,
+.ep-buttons > .btn,
+.impdlg-buttons > .btn,
+.m2s-buttons > .btn,
+.sp-actions > .btn,
+.confirm-buttons > .btn,
+.bugreport-submit {
+    box-sizing: border-box;
+    min-height: 27dp;
+    padding: 4dp 8dp;
+}
+
 /* <button> is no form control in RmlUi: its disabled attribute sets no :disabled. */
 .btn:disabled,
 .btn[disabled],
@@ -824,30 +889,52 @@ select:disabled,
     display: none;
 }
 
-.btn--primary {
-
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--success {
-
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--warning {
-
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-.btn--error {
-
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
 .btn--secondary {
     background-color: transparent;
+}
 
-    transition: background-color 0.12s quadratic-out;
+.window-control,
+#close-btn,
+.interactive-row,
+.select-chip,
+.tab-close,
+.tab,
+.tab-nav,
+.menu-item,
+.menu-label,
+.asset-button,
+.im-image-button {
+    transition: background-color 0.09s quadratic-out, color 0.09s quadratic-out;
+}
+
+/* Fast press, softer release. Keep the actual pointer target stationary. */
+.btn:active,
+button:active,
+.icon-btn:active,
+.num-step-btn:active,
+.transport-btn:active {
+    transition: background-color 0.035s quadratic-out, border-color 0.035s quadratic-out;
+}
+
+button.window-control > img,
+#close-btn > img,
+.training-action > img,
+.icon-btn > img,
+.transport-btn > img,
+.im-image-button > img,
+.asset-button > img {
+    transition: transform 0.115s cubic-out;
+}
+
+button.window-control:active:not([disabled]) > img,
+#close-btn:active > img,
+.training-action:active:not([disabled]) > img,
+.icon-btn:active:not(.disabled):not(.is-disabled):not([disabled]):not(:disabled) > img,
+.transport-btn:active:not(.disabled) > img,
+.im-image-button:active:not([disabled]) > img,
+.asset-button:active:not([disabled]) > img {
+    transform: translateY(1dp) scale(0.93);
+    transition: transform 0.035s quadratic-out;
 }
 
 /* ── Icon Button ────────────────────────────────────────── */
@@ -953,25 +1040,44 @@ crf-curve {
     box-sizing: border-box;
 }
 
-/* Square and exactly as tall as the 18dp fields beside it. */
-.num-step-btn {
-    width: 18dp;
+/* A single outer border follows focus on either the editor or a step button.
+   RmlUi propagates :focus to the ancestors of the focused element. */
+.num-field {
+    display: flex;
+    align-items: center;
+    flex: 1 1 0dp;
+    min-width: 0;
+    height: 20dp;
+    box-sizing: border-box;
+    border-width: 1dp;
+}
+
+input.number-input,
+input[type="text"][step],
+.num-field input[type="text"] {
+    text-align: right;
+    font-family: "JetBrains Mono";
+}
+
+.num-field input[type="text"] {
     height: 18dp;
+    min-height: 18dp;
+    border-width: 0;
+    padding: 0 5dp;
+}
+
+.num-step-btn {
+    width: 20dp;
+    height: 18dp;
+    min-width: 20dp;
     padding: 0;
     box-sizing: border-box;
     text-align: center;
-    line-height: 16dp;
+    line-height: 18dp;
     font-size: 12dp;
-    border-width: 1dp;
-    margin-left: 2dp;
+    border-width: 0 0 0 1dp;
     flex-shrink: 0;
     cursor: pointer;
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-/* Steppers sit against their field: the row gap stays between columns. */
-.setting-row > .num-step-btn {
-    margin-left: -4dp;
 }
 
 /* ── Full-width button ─────────────────────────────────── */
@@ -1031,3 +1137,127 @@ crf-curve {
 .frame-tooltip.visible {
     display: block;
 }
+
+/* An absolute marker distinguishes a persistent choice from hover without
+   resizing any hit target, including the compact viewport tools. */
+.mode-mark {
+    position: absolute;
+    display: none;
+    pointer-events: none;
+    left: 22%;
+    bottom: 0;
+    width: 56%;
+    height: 2dp;
+}
+
+.selected > .mode-mark,
+.active > .mode-mark {
+    display: block;
+}
+
+.disabled > .mode-mark,
+:disabled > .mode-mark {
+    display: none;
+}
+
+/* Workspace panel navigation and quick settings. */
+.workspace-title, .workspace-tabs, .workspace-search, .quick-heading,
+.quick-row, .quick-pair, .result-name, .detail-link, .panel-name {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+.workspace-title, .workspace-tabs, .workspace-search { flex-shrink: 0; }
+.workspace-body { min-height: 0; flex: 1; overflow: hidden auto; padding-right: 4dp; }
+.workspace-title { min-height: 30dp; margin-bottom: 4dp; gap: 6dp; }
+.panel-name, .detail-link, .workspace-tabs button, .result-name, .workspace-search button {
+    background-color: transparent;
+    border-width: 0;
+    padding: 0;
+    cursor: pointer;
+    transition: background-color 0.09s quadratic-out;
+}
+.panel-name { font-size: 15dp; font-weight: 600; padding: 3dp 1dp; gap: 6dp; }
+.workspace-title img, .detail-link img { width: 11dp; height: 11dp; pointer-events: none; }
+.workspace-search {
+    height: 30dp;
+    padding: 0 7dp;
+    gap: 5dp;
+    box-sizing: border-box;
+    border-width: 1dp;
+    margin: 4dp 0 2dp;
+}
+.workspace-search input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    background-color: transparent;
+    border-width: 0;
+    box-shadow: none;
+}
+.workspace-search img { width: 13dp; height: 13dp; }
+.workspace-tabs {
+    border-bottom-width: 1dp;
+    gap: 0 12dp;
+    margin: 0 0 4dp;
+    flex-wrap: wrap;
+}
+.workspace-tabs button { padding: 6dp 0; border-bottom-width: 2dp; font-size: 12dp; }
+.quick-heading {
+    margin-top: 6dp;
+    padding-top: 6dp;
+    border-top-width: 1dp;
+    gap: 6dp;
+    min-height: 23dp;
+    font-weight: 600;
+    flex-wrap: wrap;
+}
+#workspace-basic > .quick-heading:first-child { margin-top: 0; padding-top: 0; border-top-width: 0; }
+.quick-heading > img { width: 14dp; height: 14dp; flex-shrink: 0; }
+.quick-heading > span { flex: 1 1 auto; }
+.detail-link { gap: 3dp; padding: 3dp 0; font-size: 11dp; font-weight: 400; }
+.quick-pair { flex-wrap: wrap; gap: 0 12dp; }
+.quick-pair > .quick-row, .quick-pair > .quick-stack { flex: 1 1 125dp; }
+.quick-row { justify-content: space-between; gap: 3dp; min-height: 27dp; }
+.quick-row > span, .quick-caption { min-width: 0; flex: 1; white-space: normal; }
+.quick-stack { min-width: 0; padding: 2dp 0; }
+.quick-stack > span { display: block; margin-bottom: 2dp; }
+.quick-row select, .quick-row .quick-number { width: 45%; min-width: 96dp; }
+.quick-stack select, .quick-stack .quick-number { width: 100%; box-sizing: border-box; }
+.quick-number { display: flex; min-width: 0; }
+.quick-note { display: block; font-size: 11dp; }
+.workspace-result { border-bottom-width: 1dp; padding: 4dp 0; }
+.result-name { width: 100%; justify-content: space-between; padding: 4dp 0; gap: 6dp; flex-wrap: wrap; }
+.result-name span { white-space: normal; }
+
+.quick-number > .scrub-field { flex: 1; width: auto; min-width: 0; }
+.quick-pair > .detail-link { margin-left: auto; }
+#workspace-advanced .setting-row { flex-wrap: wrap; }
+
+.quick-pair > .setting-row {
+    flex: 1 1 125dp;
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 2dp 0;
+}
+.quick-pair > .setting-row > span { display: block; margin-bottom: 2dp; }
+.quick-pair > .setting-row select { width: 100%; box-sizing: border-box; }
+.directory-entry {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 8dp;
+    padding: 8dp 4dp;
+    box-sizing: border-box;
+    border-width: 0 0 1dp 0;
+    cursor: pointer;
+    text-align: left;
+    white-space: normal;
+    transition: background-color 0.10s quadratic-out;
+}
+.directory-entry img { width: 15dp; height: 15dp; pointer-events: none; }
+.directory-entry div { flex: 1; min-width: 0; }
+.directory-entry .quick-note { margin-top: 3dp; }
+.detail-path { display: flex; flex-shrink: 0; align-items: center; gap: 12dp; padding: 2dp 0 5dp; }
+.detail-path > span { flex: 1; min-width: 0; font-weight: 600; }

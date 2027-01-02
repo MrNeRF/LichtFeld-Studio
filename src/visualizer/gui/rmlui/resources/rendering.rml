@@ -4,6 +4,153 @@
     <link type="text/rcss" href="rendering.rcss" />
   </head>
   <body template="docked-panel" data-model="rendering">
+    <div class="workspace-title">
+      <button class="panel-name" data-event-click="workspace_picker()" data-tooltip="workspace.switch">
+        <span>@tr:window.rendering</span><img src="../icon/ui/down.png"/>
+      </button>
+
+    </div>
+  <div id="rendering-search-container" class="workspace-search">
+    <img id="rendering-search-icon" src="../icon/scene/search.png" />
+    <input id="rendering-search-input" type="text" data-value="pv_search_query" placeholder="@tr:workspace.rendering_search" />
+    <button id="rendering-search-clear" type="button" data-if="pv_search_query != ''" data-event-click="pv_search_clear">
+      <img src="../icon/scene/x.png" />
+    </button>
+  </div>
+  <div class="workspace-tabs">
+    <button data-class-selected="workspace_mode == 'basic'" data-event-click="workspace_tab('basic')">@tr:workspace.basic</button>
+    <button data-class-selected="workspace_mode == 'advanced'" data-event-click="workspace_tab('advanced')">@tr:workspace.advanced</button>
+    <button data-class-selected="workspace_mode == 'changed'" data-event-click="workspace_tab('changed')"><span>@tr:workspace.changed</span> · {{workspace_count}}</button>
+  </div>
+  <div class="detail-path" data-if="workspace_group != '' &amp;&amp; !workspace_filter">
+    <button class="detail-link" data-event-click="workspace_back()"><img src="../icon/ui/back.png"/><span>@tr:workspace.back</span></button>
+    <span>{{workspace_heading}}</span>
+  </div>
+  <div id="workspace-scroll" class="rendering-scroll-region">
+    <div data-if="workspace_filter">
+      <div class="workspace-result" data-for="entry : workspace_results">
+        <button class="result-name" data-event-click="workspace_detail(entry.key)">
+          <span>{{entry.label}}</span><span class="text-accent">{{entry.current}}</span>
+        </button>
+        <button class="detail-link" data-if="entry.resettable" data-event-click="workspace_reset(entry.key)">
+          <img src="../icon/undo.png"/><span>@tr:workspace.default</span><span>{{entry.original}}</span>
+        </button>
+      </div>
+      <div class="text-disabled" data-if="workspace_results.size == 0">@tr:workspace.empty</div>
+    </div>
+    <div id="workspace-basic" data-if="!workspace_filter &amp;&amp; workspace_mode == 'basic'">
+      <div class="quick-heading"><img src="../icon/scene/camera.png"/><span>@tr:workspace.projection</span><button class="detail-link" data-event-click="workspace_detail('camera')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+        <div class="quick-row" data-if="show_fov_controls"><div class="quick-caption"><span data-reset-prop="focal_length_mm">@tr:workspace.focal</span><span class="quick-note">{{fov_display}}</span></div><div class="quick-number"><input type="range" class="setting-slider" data-value="quick_focal_length_mm" min="10" max="200" step="0.1" /></div></div>
+      <div class="quick-pair">
+        <label class="quick-row"><span data-reset-prop="equirectangular">@tr:workspace.camera</span><input type="checkbox" class="setting-switch" data-checked="equirectangular"><span/></input></label>
+        <label class="quick-row"><span data-reset-prop="depth_of_field">@tr:workspace.dof</span><input type="checkbox" class="setting-switch" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible &amp;&amp; !depth_of_field"><span/></input></label>
+      </div>
+<button class="detail-link" data-event-click="workspace_detail('depth_of_field')" data-if="depth_of_field &amp;&amp; dof_eligible"><span>@tr:workspace.focus</span><img src="../icon/ui/right.png"/></button>
+        <label class="quick-row"><span data-reset-prop="chromatic_aberration_enabled">@tr:workspace.chromatic</span><input type="checkbox" class="setting-switch" data-checked="chromatic_aberration_enabled" data-attrif-disabled="!dof_eligible &amp;&amp; !chromatic_aberration_enabled"><span/></input></label>
+      <div class="quick-heading"><img src="../icon/layout-grid.png"/><span>@tr:workspace.viewport</span><button class="detail-link" data-event-click="workspace_detail('viewport_advanced')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+      <div class="quick-pair">
+        <label class="quick-row"><span data-reset-prop="show_grid">@tr:workspace.grid</span><input type="checkbox" class="setting-switch" data-checked="show_grid"><span/></input></label>
+        <label class="quick-row"><span data-reset-prop="show_coord_axes">@tr:workspace.axes</span><input type="checkbox" class="setting-switch" data-checked="show_coord_axes"><span/></input></label>
+      </div>
+      <div class="quick-pair">
+        <label class="quick-row"><span data-reset-prop="show_camera_frustums">@tr:workspace.cameras</span><input type="checkbox" class="setting-switch" data-checked="show_camera_frustums"><span/></input></label>
+        <label class="quick-row"><span data-reset-prop="show_pivot">@tr:workspace.pivot</span><input type="checkbox" class="setting-switch" data-checked="show_pivot"><span/></input></label>
+      </div>
+      <div class="quick-heading"><img src="../icon/adjustments.png"/><span>@tr:workspace.quality</span><button class="detail-link" data-event-click="workspace_detail('quality_advanced')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+      <div class="quick-pair">
+        <div class="quick-stack"><div class="quick-caption"><span data-reset-prop="render_scale">@tr:workspace.scale</span></div><div class="quick-number"><input type="range" class="setting-slider" data-value="quick_render_scale" min="0.25" max="1" step="0.01" /></div></div>
+        <div class="quick-stack"><span data-reset-prop="sh_degree">@tr:workspace.sh</span><select data-value="sh_degree">
+            <option value="0" data-tooltip="tooltip.opt.sh_degree.0">0</option>
+            <option value="1" data-tooltip="tooltip.opt.sh_degree.1">1</option>
+            <option value="2" data-tooltip="tooltip.opt.sh_degree.2">2</option>
+            <option value="3" data-tooltip="tooltip.opt.sh_degree.3">3</option>
+          </select></div>
+      </div>
+      <div class="quick-pair">
+        <label class="quick-row"><span data-reset-prop="mip_filter">@tr:workspace.mip</span><input type="checkbox" class="setting-switch" data-checked="mip_filter"><span/></input></label>
+        <label class="quick-row"><span data-reset-prop="lod_enabled">@tr:workspace.lod</span><input type="checkbox" class="setting-switch" data-checked="lod_enabled"><span/></input></label>
+      </div>
+      <div class="quick-heading"><img src="../icon/world.png"/><span>@tr:workspace.env</span><button class="detail-link" data-event-click="workspace_detail('environment')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+        <div class="quick-row"><span data-reset-prop="environment_mode">@tr:workspace.background</span><select data-value="environment_mode">
+            <option value="SOLID_COLOR" data-tooltip="tooltip.opt.environment_mode.solid_color">@tr:ui.solid_color</option>
+            <option value="EQUIRECTANGULAR" data-tooltip="tooltip.opt.environment_mode.equirect">@tr:ui.equirectangular_hdri</option>
+            <option value="SKYSPHERE" data-tooltip="tooltip.opt.environment_mode.skybox">@tr:ui.skybox</option>
+          </select></div>
+        <label class="quick-row"><span data-reset-prop="haze_enabled">@tr:workspace.haze</span><input type="checkbox" class="setting-switch" data-checked="haze_enabled" data-attrif-disabled="!dof_eligible &amp;&amp; !haze_enabled"><span/></input></label>
+      <div class="quick-heading"><img src="../icon/color-picker.png"/><span>@tr:workspace.color</span><button class="detail-link" data-event-click="workspace_detail('post_process')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+        <div class="quick-row"><span data-reset-prop="color_tonemapping">@tr:workspace.tone</span><select data-value="color_tonemapping">
+            <option value="none">@tr:export.none</option>
+            <option value="linear">@tr:scene.keyframe_easing.linear</option>
+            <option value="filmic">@tr:rendering.tonemapping.filmic</option>
+            <option value="hejl">Hejl</option>
+            <option value="aces">ACES</option>
+            <option value="aces2">ACES 2</option>
+            <option value="neutral">@tr:rendering.tonemapping.neutral</option>
+          </select></div>
+        <div class="quick-row"><div class="quick-caption"><span data-reset-prop="color_exposure">@tr:workspace.exposure</span></div><div class="quick-number"><input type="range" class="setting-slider" data-value="quick_color_exposure" min="0.1" max="8" step="0.01" data-attrif-disabled="color_tonemapping == 'none'" /></div></div>
+        <label class="quick-row"><span data-reset-prop="apply_appearance_correction">@tr:workspace.correction</span><input type="checkbox" class="setting-switch" data-checked="apply_appearance_correction"><span/></input></label>
+      <div class="quick-heading"><img src="../icon/lasso.png"/><span>@tr:workspace.overlays</span><button class="detail-link" data-event-click="workspace_detail('selection')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+        <label class="quick-row"><span data-reset-prop="selection_outline">@tr:workspace.selection</span><input type="checkbox" class="setting-switch" data-checked="selection_outline"><span/></input></label>
+      <div class="quick-heading"><img src="../icon/scene/mesh.png"/><span>@tr:workspace.mesh</span><button class="detail-link" data-event-click="workspace_detail('mesh')"><span>@tr:workspace.details</span><img src="../icon/ui/right.png"/></button></div>
+      <div class="quick-pair">
+        <label class="quick-row"><span data-reset-prop="mesh_wireframe">@tr:workspace.wireframe</span><input type="checkbox" class="setting-switch" data-checked="mesh_wireframe" data-attrif-disabled="!mesh_wireframe_supported"><span/></input></label>
+        <label class="quick-row"><span data-reset-prop="mesh_shadow_enabled">@tr:workspace.shadows</span><input type="checkbox" class="setting-switch" data-checked="mesh_shadow_enabled"><span/></input></label>
+      </div>
+    </div>
+    <div class="workspace-directory" data-if="!workspace_filter &amp;&amp; workspace_mode == 'advanced' &amp;&amp; workspace_group == ''">
+        <button class="directory-entry" data-event-click="workspace_open('camera')">
+          <img src="../icon/scene/camera.png"/>
+          <div><span>@tr:workspace.camera</span><span class="quick-note">@tr:workspace.camera_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('viewport')">
+          <img src="../icon/layout-grid.png"/>
+          <div><span>@tr:workspace.viewport</span><span class="quick-note">@tr:workspace.viewport_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('quality')">
+          <img src="../icon/adjustments.png"/>
+          <div><span>@tr:workspace.quality</span><span class="quick-note">@tr:workspace.quality_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('environment')">
+          <img src="../icon/world.png"/>
+          <div><span>@tr:workspace.environment</span><span class="quick-note">@tr:workspace.environment_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('post_process')">
+          <img src="../icon/color-picker.png"/>
+          <div><span>@tr:workspace.post_process</span><span class="quick-note">@tr:workspace.post_process_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('selection')">
+          <img src="../icon/lasso.png"/>
+          <div><span>@tr:workspace.selection</span><span class="quick-note">@tr:workspace.selection_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('mesh')">
+          <img src="../icon/scene/mesh.png"/>
+          <div><span>@tr:workspace.mesh</span><span class="quick-note">@tr:workspace.mesh_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('collision')" data-if="collision_has_collision">
+          <img src="../icon/collision.png"/>
+          <div><span>@tr:workspace.collision</span><span class="quick-note">@tr:workspace.collision_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('other_views')">
+          <img src="../icon/depth-map.png"/>
+          <div><span>@tr:workspace.other_views</span><span class="quick-note">@tr:workspace.other_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+        <button class="directory-entry" data-event-click="workspace_open('all')">
+          <img src="../icon/layout-list.png"/>
+          <div><span>@tr:workspace.all</span><span class="quick-note">@tr:workspace.all_hint</span></div>
+          <img src="../icon/ui/right.png"/>
+        </button>
+    </div>
+    <div id="workspace-advanced" data-if="!workspace_filter &amp;&amp; workspace_mode == 'advanced' &amp;&amp; workspace_group != ''">
+    <div data-workspace-group="camera" data-if="workspace_group == 'all' || workspace_group == 'camera'">
     <div class="section-header text-accent" id="hdr-camera" data-event-click="toggle_section('camera')">
       <span class="section-arrow text-accent is-expanded" id="arrow-camera">▶</span>
       <span class="text-accent">{{label_hdr_camera}}</span>
@@ -27,20 +174,20 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.equirectangular">
         <span class="setting-row__label-col" data-reset-prop="equirectangular">{{label_equirectangular}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="equirectangular" />
+          <input type="checkbox" data-checked="equirectangular" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.depth_of_field">
         <span class="setting-row__label-col">{{label_depth_of_field}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible &amp;&amp; !depth_of_field" />
+          <input type="checkbox" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible &amp;&amp; !depth_of_field" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row text-disabled" data-if="!dof_eligible">@tr:main_panel.depth_of_field_unavailable</div>
       <div class="setting-row setting-row--aligned" data-if="dof_eligible || chromatic_aberration_enabled" data-tooltip="tooltip.chromatic_aberration">
         <span class="setting-row__label-col" data-reset-prop="chromatic_aberration_enabled">{{label_chromatic_aberration_enabled}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="chromatic_aberration_enabled" />
+          <input type="checkbox" data-checked="chromatic_aberration_enabled" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; chromatic_aberration_enabled">@tr:main_panel.chromatic_aberration_unavailable</div>
@@ -68,7 +215,7 @@
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.chromatic_reverse">
           <span class="setting-row__label-col" data-reset-prop="chromatic_reverse">{{label_chromatic_reverse}}</span>
           <label class="setting-row__control-col setting-row__control-col--checkbox">
-            <input type="checkbox" data-checked="chromatic_reverse" />
+            <input type="checkbox" data-checked="chromatic_reverse" class="setting-switch"><span/></input>
           </label>
         </div>
       </div>
@@ -104,14 +251,14 @@
             <span data-if="focus_pick_pending">@tr:main_panel.focus_pick_pending</span>
           </div>
           <div class="setting-row__control-col">
-            <button type="button" class="btn btn--secondary" data-event-click="pick_focus_point" data-tooltip="tooltip.pick_focus_point">@tr:main_panel.pick_focus_point</button>
+            <button type="button" class="btn btn--secondary" data-workspace-key="pick_focus" data-event-click="pick_focus_point" data-tooltip="tooltip.pick_focus_point">@tr:main_panel.pick_focus_point</button>
             <button type="button" class="btn btn--secondary" data-event-click="release_focus_point" data-if="focus_point_locked">@tr:main_panel.release_focus_point</button>
           </div>
         </div>
         <div class="setting-row setting-row--aligned" data-if="focus_point_locked" data-tooltip="tooltip.show_focus_point">
           <span class="setting-row__label-col" data-reset-prop="show_focus_point">{{label_show_focus_point}}</span>
           <label class="setting-row__control-col setting-row__control-col--checkbox">
-            <input type="checkbox" data-checked="show_focus_point" />
+            <input type="checkbox" data-checked="show_focus_point" class="setting-switch"><span/></input>
           </label>
         </div>
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.lens_scene_units_per_meter">
@@ -123,6 +270,121 @@
         </div>
       </div>
     </div>
+    </div>
+    <div data-workspace-group="viewport" data-if="workspace_group == 'all' || workspace_group == 'viewport'">
+    <div class="section-header text-accent" id="hdr-viewport" data-event-click="toggle_section('viewport')">
+      <span class="section-arrow text-accent is-expanded" id="arrow-viewport">▶</span>
+      <span class="text-accent">{{label_hdr_viewport}}</span>
+    </div>
+    <div class="section-content" id="sec-viewport">
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col" data-reset-prop="point_cloud_mode">{{label_point_cloud_mode}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="point_cloud_mode" class="setting-switch"><span/></input></label>
+      </div>
+
+      <div class="guide-pair">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid" data-keymap-action="toggle_grid">
+          <span class="setting-row__label-col" data-reset-prop="show_grid">{{label_show_grid}}</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="show_grid" class="setting-switch"><span/></input>
+          </label>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.coord_axes">
+          <span class="setting-row__label-col" data-reset-prop="show_coord_axes">{{label_show_coord_axes}}</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="show_coord_axes" class="setting-switch"><span/></input>
+          </label>
+        </div>
+      </div>
+      <div class="guide-pair">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.camera_frustums" data-keymap-action="toggle_camera_frustums">
+          <span class="setting-row__label-col" data-reset-prop="show_camera_frustums">{{label_show_camera_frustums}}</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="show_camera_frustums" class="setting-switch"><span/></input>
+          </label>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.pivot">
+          <span class="setting-row__label-col" data-reset-prop="show_pivot">{{label_show_pivot}}</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="show_pivot" class="setting-switch"><span/></input>
+          </label>
+        </div>
+      </div>
+      <div class="section-header text-accent" id="hdr-viewport-advanced" data-event-click="toggle_section('viewport_advanced')">
+        <span class="section-arrow text-accent" id="arrow-viewport-advanced">▶</span>
+        <span class="text-accent">{{label_hdr_advanced}}</span>
+      </div>
+      <div class="section-content collapsed" id="sec-viewport-advanced">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.point_size">
+          <span class="setting-row__label-col" data-reset-prop="voxel_size">{{label_voxel_size}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="voxel_size" min="0.0002" max="0.1" step="0.0002" />
+            <span class="slider-value">{{voxel_size | format_float(4)}}</span>
+          </div>
+        </div>
+        <div data-if="show_coord_axes">
+          <div class="setting-row setting-row--aligned" data-tooltip="tooltip.axes_size">
+            <span class="setting-row__label-col" data-reset-prop="axes_size">{{label_axes_size}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="axes_size" min="0.5" max="10" step="0.01" />
+              <span class="slider-value">{{axes_size | format_float(3)}}</span>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="preferences.navigation_up_help">
+          <span class="setting-row__label-col">@tr:preferences.navigation_up_axis</span>
+          <div class="setting-row__control-col setting-row__control-col--fill">
+            <select data-workspace-key="up_axis" data-value="navigation_up_idx">
+              <option value="0">@tr:preferences.navigation_up_legacy_y</option>
+              <option value="1">@tr:preferences.navigation_up_data_z</option>
+            </select>
+          </div>
+        </div>
+        <div class="text-muted">@tr:preferences.navigation_project_hint</div>
+        <div data-if="show_grid">
+          <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid_plane">
+            <span class="setting-row__label-col" data-reset-prop="grid_plane">{{label_grid_plane}}</span>
+            <div class="setting-row__control-col setting-row__control-col--fill rendering-grid-plane">
+              <select data-value="grid_plane">
+                <option value="0" data-tooltip="tooltip.opt.grid_plane.yz">@tr:ui.grid_plane_yz</option>
+                <option value="1" data-tooltip="tooltip.opt.grid_plane.xz">@tr:ui.grid_plane_xz</option>
+                <option value="2" data-tooltip="tooltip.opt.grid_plane.xy">@tr:ui.grid_plane_xy</option>
+              </select>
+              <button class="btn btn--secondary" data-workspace-key="align_grid" data-event-click="align_navigation_grid" data-tooltip="preferences.align_navigation_grid">@tr:preferences.align_grid_short</button>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid_opacity">
+            <span class="setting-row__label-col" data-reset-prop="grid_opacity">{{label_grid_opacity}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="grid_opacity" min="0" max="1" step="0.01" />
+              <span class="slider-value">{{grid_opacity | format_float(3)}}</span>
+            </div>
+          </div>
+        </div>
+        <div data-if="show_camera_frustums">
+          <div class="setting-row setting-row--aligned" data-tooltip="tooltip.camera_frustum_scale">
+            <span class="setting-row__label-col" data-reset-prop="camera_frustum_scale">{{label_camera_frustum_scale}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="camera_frustum_scale" min="0.01" max="10" step="0.01" />
+              <span class="slider-value">{{camera_frustum_scale | format_float(3)}}</span>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned" data-tooltip="tooltip.hide_disabled_camera_frustums">
+            <span class="setting-row__label-col" data-reset-prop="hide_disabled_camera_frustums">{{label_hide_disabled_camera_frustums}}</span>
+            <label class="setting-row__control-col setting-row__control-col--checkbox">
+              <input type="checkbox" data-checked="hide_disabled_camera_frustums" class="setting-switch"><span/></input>
+            </label>
+          </div>
+        </div>
+        <div class="text-muted">@tr:rendering_panel.project_values_hint</div>
+        <div class="rendering-default-actions">
+          <button class="btn btn--secondary" data-workspace-key="save_defaults" data-event-click="save_defaults" data-tooltip="rendering_panel.save_defaults_hint">@tr:rendering_panel.save_defaults</button>
+          <button class="btn btn--secondary" data-workspace-key="apply_defaults" data-event-click="apply_defaults" data-tooltip="rendering_panel.apply_defaults_hint">@tr:rendering_panel.apply_defaults</button>
+        </div>
+      </div>
+    </div>
+    </div>
+    <div data-workspace-group="quality" data-if="workspace_group == 'all' || workspace_group == 'quality'">
     <div class="section-header text-accent" id="hdr-quality" data-event-click="toggle_section('quality')">
       <span class="section-arrow text-accent" id="arrow-quality">▶</span>
       <span class="text-accent">{{label_hdr_quality}}</span>
@@ -149,7 +411,7 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mip_filter">
         <span class="setting-row__label-col" data-reset-prop="mip_filter">{{label_mip_filter}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="mip_filter" />
+          <input type="checkbox" data-checked="mip_filter" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="section-header text-accent" id="hdr-quality-advanced" data-event-click="toggle_section('quality_advanced')">
@@ -202,7 +464,7 @@
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.lod_enabled">
           <span class="setting-row__label-col" data-reset-prop="lod_enabled">{{label_lod_enabled}}</span>
           <label class="setting-row__control-col setting-row__control-col--checkbox">
-            <input type="checkbox" data-checked="lod_enabled" />
+            <input type="checkbox" data-checked="lod_enabled" class="setting-switch"><span/></input>
           </label>
         </div>
         <div data-if="lod_enabled">
@@ -270,13 +532,15 @@
             <div class="setting-row setting-row--aligned" data-tooltip="tooltip.lod_debug_mode">
               <span class="setting-row__label-col" data-reset-prop="lod_debug_mode">{{label_lod_debug_mode}}</span>
               <label class="setting-row__control-col setting-row__control-col--checkbox">
-                <input type="checkbox" data-checked="lod_debug_mode" />
+                <input type="checkbox" data-checked="lod_debug_mode" class="setting-switch"><span/></input>
               </label>
             </div>
           </div>
         </div>
       </div>
     </div>
+    </div>
+    <div data-workspace-group="environment" data-if="workspace_group == 'all' || workspace_group == 'environment'">
     <div class="section-header text-accent" id="hdr-environment" data-event-click="toggle_section('environment')">
       <span class="section-arrow text-accent" id="arrow-environment">▶</span>
       <span class="text-accent">{{label_hdr_environment}}</span>
@@ -303,7 +567,7 @@
         <span class="setting-row__label-col">{{label_environment_map_path}}</span>
         <div class="setting-row__control-col setting-row__control-col--fill rendering-environment-map-shell">
           <div class="rendering-environment-map-picker">
-            <select id="environment-map-preset" data-value="environment_map_preset">
+            <select id="environment-map-preset" data-workspace-key="environment_map_path" data-value="environment_map_preset">
               <option value="0" data-tooltip="tooltip.opt.environment_map_preset.kloofendal">Kloofendal Pure Sky</option>
               <option value="1" data-tooltip="tooltip.opt.environment_map_preset.alps">Alps Field</option>
               <option value="__custom__" data-tooltip="tooltip.opt.environment_map_preset.custom" data-if="environment_map_has_custom_option">{{environment_map_last_custom_display_name}}</option>
@@ -330,7 +594,7 @@
       <div class="setting-row setting-row--aligned" data-if="dof_eligible || haze_enabled" data-tooltip="tooltip.haze_enabled">
         <span class="setting-row__label-col" data-reset-prop="haze_enabled">{{label_haze_enabled}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="haze_enabled" />
+          <input type="checkbox" data-checked="haze_enabled" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; haze_enabled">@tr:main_panel.haze_unavailable</div>
@@ -409,6 +673,8 @@
         </div>
       </div>
     </div>
+    </div>
+    <div data-workspace-group="post_process" data-if="workspace_group == 'all' || workspace_group == 'post_process'">
     <div class="section-header text-accent" id="hdr-post-process" data-event-click="toggle_section('post_process')">
       <span class="section-arrow text-accent" id="arrow-post-process">▶</span>
       <span class="text-accent">{{label_hdr_post_process}}</span>
@@ -438,7 +704,7 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.appearance_correction">
         <span class="setting-row__label-col" data-reset-prop="apply_appearance_correction">{{label_apply_appearance_correction}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="apply_appearance_correction" />
+          <input type="checkbox" data-checked="apply_appearance_correction" class="setting-switch"><span/></input>
         </label>
       </div>
       <div data-if="apply_appearance_correction">
@@ -462,7 +728,7 @@
           <div class="setting-row setting-row--aligned" data-tooltip="tooltip.ppisp_vignette_enabled">
             <span class="setting-row__label-col" data-reset-prop="ppisp_vignette_enabled">{{label_ppisp_vignette_enabled}}</span>
             <label class="setting-row__control-col setting-row__control-col--checkbox">
-              <input type="checkbox" data-checked="ppisp_vignette_enabled" />
+              <input type="checkbox" data-checked="ppisp_vignette_enabled" class="setting-switch"><span/></input>
             </label>
           </div>
           <div data-if="ppisp_vignette_enabled">
@@ -532,111 +798,22 @@
         </div>
       </div>
     </div>
-    <div class="section-header text-accent" id="hdr-viewport" data-event-click="toggle_section('viewport')">
-      <span class="section-arrow text-accent is-expanded" id="arrow-viewport">▶</span>
-      <span class="text-accent">{{label_hdr_viewport}}</span>
     </div>
-    <div class="section-content" id="sec-viewport">
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.point_size">
-        <span class="setting-row__label-col" data-reset-prop="voxel_size">{{label_voxel_size}}</span>
-        <div class="setting-row__control-col setting-row__control-col--slider">
-          <input type="range" class="setting-slider" data-value="voxel_size" min="0.0002" max="0.1" step="0.0002" />
-          <span class="slider-value">{{voxel_size | format_float(4)}}</span>
-        </div>
-      </div>
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.coord_axes">
-        <span class="setting-row__label-col" data-reset-prop="show_coord_axes">{{label_show_coord_axes}}</span>
-        <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="show_coord_axes" />
-        </label>
-      </div>
-      <div data-if="show_coord_axes">
-        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.axes_size">
-          <span class="setting-row__label-col" data-reset-prop="axes_size">{{label_axes_size}}</span>
-          <div class="setting-row__control-col setting-row__control-col--slider">
-            <input type="range" class="setting-slider" data-value="axes_size" min="0.5" max="10" step="0.01" />
-            <span class="slider-value">{{axes_size | format_float(3)}}</span>
-          </div>
-        </div>
-      </div>
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.pivot">
-        <span class="setting-row__label-col" data-reset-prop="show_pivot">{{label_show_pivot}}</span>
-        <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="show_pivot" />
-        </label>
-      </div>
-      <div class="setting-row setting-row--aligned" data-tooltip="preferences.navigation_up_help">
-        <span class="setting-row__label-col">@tr:preferences.navigation_up_axis</span>
-        <div class="setting-row__control-col setting-row__control-col--fill">
-          <select data-value="navigation_up_idx">
-            <option value="0">@tr:preferences.navigation_up_legacy_y</option>
-            <option value="1">@tr:preferences.navigation_up_data_z</option>
-          </select>
-        </div>
-      </div>
-      <div class="text-muted">@tr:preferences.navigation_project_hint</div>
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid" data-keymap-action="toggle_grid">
-        <span class="setting-row__label-col" data-reset-prop="show_grid">{{label_show_grid}}</span>
-        <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="show_grid" />
-        </label>
-      </div>
-      <div data-if="show_grid">
-        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid_plane">
-          <span class="setting-row__label-col" data-reset-prop="grid_plane">{{label_grid_plane}}</span>
-          <div class="setting-row__control-col setting-row__control-col--fill rendering-grid-plane">
-            <select data-value="grid_plane">
-              <option value="0" data-tooltip="tooltip.opt.grid_plane.yz">@tr:ui.grid_plane_yz</option>
-              <option value="1" data-tooltip="tooltip.opt.grid_plane.xz">@tr:ui.grid_plane_xz</option>
-              <option value="2" data-tooltip="tooltip.opt.grid_plane.xy">@tr:ui.grid_plane_xy</option>
-            </select>
-            <button class="btn btn--secondary" data-event-click="align_navigation_grid" data-tooltip="preferences.align_navigation_grid">@tr:preferences.align_grid_short</button>
-          </div>
-        </div>
-        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.grid_opacity">
-          <span class="setting-row__label-col" data-reset-prop="grid_opacity">{{label_grid_opacity}}</span>
-          <div class="setting-row__control-col setting-row__control-col--slider">
-            <input type="range" class="setting-slider" data-value="grid_opacity" min="0" max="1" step="0.01" />
-            <span class="slider-value">{{grid_opacity | format_float(3)}}</span>
-          </div>
-        </div>
-      </div>
-      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.camera_frustums" data-keymap-action="toggle_camera_frustums">
-        <span class="setting-row__label-col" data-reset-prop="show_camera_frustums">{{label_show_camera_frustums}}</span>
-        <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="show_camera_frustums" />
-        </label>
-      </div>
-      <div data-if="show_camera_frustums">
-        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.camera_frustum_scale">
-          <span class="setting-row__label-col" data-reset-prop="camera_frustum_scale">{{label_camera_frustum_scale}}</span>
-          <div class="setting-row__control-col setting-row__control-col--slider">
-            <input type="range" class="setting-slider" data-value="camera_frustum_scale" min="0.01" max="10" step="0.01" />
-            <span class="slider-value">{{camera_frustum_scale | format_float(3)}}</span>
-          </div>
-        </div>
-        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.hide_disabled_camera_frustums">
-          <span class="setting-row__label-col" data-reset-prop="hide_disabled_camera_frustums">{{label_hide_disabled_camera_frustums}}</span>
-          <label class="setting-row__control-col setting-row__control-col--checkbox">
-            <input type="checkbox" data-checked="hide_disabled_camera_frustums" />
-          </label>
-        </div>
-      </div>
-      <div class="text-muted">@tr:rendering_panel.project_values_hint</div>
-      <div class="rendering-default-actions">
-        <button class="btn btn--secondary" data-event-click="save_defaults" data-tooltip="rendering_panel.save_defaults_hint">@tr:rendering_panel.save_defaults</button>
-        <button class="btn btn--secondary" data-event-click="apply_defaults" data-tooltip="rendering_panel.apply_defaults_hint">@tr:rendering_panel.apply_defaults</button>
-      </div>
-    </div>
+    <div data-workspace-group="selection" data-if="workspace_group == 'all' || workspace_group == 'selection'">
     <div class="section-header text-accent" id="hdr-selection" data-event-click="toggle_section('selection')">
       <span class="section-arrow text-accent" id="arrow-selection">▶</span>
       <span class="text-accent">{{label_hdr_selection}}</span>
     </div>
     <div class="section-content collapsed" id="sec-selection">
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col" data-reset-prop="isolate_selected_gaussians">{{label_isolate_selected_gaussians}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="isolate_selected_gaussians" class="setting-switch"><span/></input></label>
+      </div>
+
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.selection_outline">
         <span class="setting-row__label-col">{{label_selection_outline}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="selection_outline" />
+          <input type="checkbox" data-checked="selection_outline" class="setting-switch"><span/></input>
         </label>
       </div>
       <div data-if="selection_outline">
@@ -664,25 +841,25 @@
         </div>
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.selection_outline_holes">
           <span class="setting-row__label-col">{{label_selection_outline_holes}}</span>
-          <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="selection_outline_holes" /></label>
+          <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="selection_outline_holes" class="setting-switch"><span/></input></label>
         </div>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.desaturate_unselected">
         <span class="setting-row__label-col" data-reset-prop="desaturate_unselected">{{label_desaturate_unselected}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="desaturate_unselected" />
+          <input type="checkbox" data-checked="desaturate_unselected" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.desaturate_cropping">
         <span class="setting-row__label-col" data-reset-prop="desaturate_cropping">{{label_desaturate_cropping}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="desaturate_cropping" />
+          <input type="checkbox" data-checked="desaturate_cropping" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.hide_outside_depth_box">
         <span class="setting-row__label-col" data-reset-prop="hide_outside_depth_box">{{label_hide_outside_depth_box}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="hide_outside_depth_box" />
+          <input type="checkbox" data-checked="hide_outside_depth_box" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.selection_color_preview">
@@ -705,7 +882,7 @@
           <input type="text" class="color-hex" data-value="selection_color_center_marker_hex" />
         </div>
       </div>
-      <div class="selection-groups">
+      <div class="selection-groups" data-workspace-key="selection_groups">
         <div class="selection-groups__title">{{label_selection_groups}}</div>
         <button type="button" class="btn btn--secondary btn--full" data-event-click="selection_group_add">{{label_add_selection_group}}</button>
         <div id="selection-groups-list">
@@ -720,6 +897,8 @@
         <span class="empty-message" data-if="show_no_selection_groups">{{label_no_selection_groups}}</span>
       </div>
     </div>
+    </div>
+    <div data-workspace-group="mesh" data-if="workspace_group == 'all' || workspace_group == 'mesh'">
     <div class="section-header text-accent" id="hdr-mesh" data-event-click="toggle_section('mesh')">
       <span class="section-arrow text-accent" id="arrow-mesh">▶</span>
       <span class="text-accent">{{label_hdr_mesh}}</span>
@@ -728,7 +907,7 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh_wireframe">
         <span class="setting-row__label-col" data-reset-prop="mesh_wireframe">{{label_mesh_wireframe}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="mesh_wireframe" data-attrif-disabled="!mesh_wireframe_supported" />
+          <input type="checkbox" data-checked="mesh_wireframe" data-attrif-disabled="!mesh_wireframe_supported" class="setting-switch"><span/></input>
         </label>
       </div>
       <div data-if="mesh_wireframe">
@@ -767,13 +946,13 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh_backface_culling">
         <span class="setting-row__label-col" data-reset-prop="mesh_backface_culling">{{label_mesh_backface_culling}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="mesh_backface_culling" />
+          <input type="checkbox" data-checked="mesh_backface_culling" class="setting-switch"><span/></input>
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.mesh_shadow_enabled">
         <span class="setting-row__label-col" data-reset-prop="mesh_shadow_enabled">{{label_mesh_shadow_enabled}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="mesh_shadow_enabled" />
+          <input type="checkbox" data-checked="mesh_shadow_enabled" class="setting-switch"><span/></input>
         </label>
       </div>
       <div data-if="mesh_shadow_enabled">
@@ -790,6 +969,42 @@
         </div>
       </div>
     </div>
+    </div>
+    <div data-workspace-group="other_views" data-if="workspace_group == 'all' || workspace_group == 'other_views'">
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col" data-reset-prop="normal_view">{{label_normal_view}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox"><input type="checkbox" data-checked="normal_view" class="setting-switch"><span/></input></label>
+      </div>
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col" data-reset-prop="depth_view_min">{{label_depth_view_min}}</span>
+        <div class="setting-row__control-col setting-row__control-col--slider">
+          <input type="range" class="setting-slider" data-scrub-prop="depth_view_min" min="-10000" max="10000" step="0.01" />
+        </div>
+      </div>
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col" data-reset-prop="depth_view_max">{{label_depth_view_max}}</span>
+        <div class="setting-row__control-col setting-row__control-col--slider">
+          <input type="range" class="setting-slider" data-scrub-prop="depth_view_max" min="-10000" max="10000" step="0.01" />
+        </div>
+      </div>
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col">@tr:workspace.scene_upscaler</span>
+        <div class="setting-row__control-col setting-row__control-col--fill">
+          <select data-value="scene_upscaler" data-attrif-disabled="view_backends.size &lt; 2">
+            <option data-for="choice : view_backends" data-attr-value="choice.id">{{choice.label}}</option>
+          </select>
+        </div>
+      </div>
+      <div class="setting-row setting-row--aligned">
+        <span class="setting-row__label-col">@tr:workspace.scene_upscaler_preset</span>
+        <div class="setting-row__control-col setting-row__control-col--fill">
+          <select data-value="scene_upscaler_preset" data-attrif-disabled="view_presets.size &lt; 2">
+            <option data-for="choice : view_presets" data-attr-value="choice.id">{{choice.label}}</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div data-workspace-group="collision" data-if="workspace_group == 'all' || workspace_group == 'collision'">
     <div class="section" data-if="collision_has_collision">
       <div class="section-header text-accent" id="hdr-collision" data-event-click="toggle_section('collision')">
         <span class="section-arrow text-accent is-expanded" id="arrow-collision">▶</span>
@@ -807,6 +1022,9 @@
       <div data-if="collision_error != ''"><span>@tr:status.error</span>: {{collision_error}}</div>
       </div>
     </div>
+    </div>
+    </div>
+  </div>
     <div id="color-picker-popup" class="color-picker-popup">
       <color-picker id="color-picker-el" data-attr-red="picker_r" data-attr-green="picker_g" data-attr-blue="picker_b" data-event-change="picker_change" />
       <div class="color-popup-fields" data-if="editing_background_color">

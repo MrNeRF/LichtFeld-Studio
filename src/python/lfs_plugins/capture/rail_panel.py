@@ -16,6 +16,7 @@ import lichtfeld as lf
 from ..panels import panel_class
 from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
+from ..workspace_settings import bind_panel_picker
 from . import controller as controller_mod, masks as mk, open_capture
 from .telemetry import MaskTiming, merge_details, summary_for
 
@@ -164,6 +165,7 @@ class CaptureRailPanel(Panel):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
+        bind_panel_picker(model, self)
         st = controller_mod.get
         model.bind_func("people_range_running", lambda: st()._people_range is not None)
         model.bind_func("mask_range_running", lambda: st()._active_range_job is not None)

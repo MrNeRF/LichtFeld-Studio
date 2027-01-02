@@ -558,10 +558,21 @@ namespace lfs::vis::gui::rml_theme {
             const auto border = colorToRml(p.border);
             const auto background = colorToRml(p.background);
 
+            // Keep ordinary controls quiet without using disabled opacity for readable content.
+            const ThemeColor label = blend(p.text_dim, p.text, 0.58f);
+            const ThemeColor muted = blend(p.text_dim, p.text, 0.25f);
+            const ThemeColor accent = blend(p.primary, p.text, is_light ? 0.32f : 0.28f);
+            // Darken the light-theme warning without mixing in a cool text hue.
+            const ThemeColor excluded = is_light
+                                            ? blend(p.warning, ThemeColor{0, 0, 0, 1}, 0.38f)
+                                            : blend(p.warning, p.text, 0.14f);
+            const ThemeColor field = blend(p.surface, p.background, 0.86f);
+            const ThemeColor edge = blend(p.surface, p.border, 0.57f);
+
             ThemeColor menu_toolbar_bg = t.menu_background();
             menu_toolbar_bg.w = 1.0f;
             const ThemeColor menu_toolbar_selected_bg =
-                blend(menu_toolbar_bg, p.primary, std::clamp(t.menu.active_alpha, 0.24f, 0.55f));
+                blend(menu_toolbar_bg, p.primary, std::clamp(t.menu.active_alpha * 0.4f, 0.12f, 0.24f));
             const ThemeColor viewport_glass_base =
                 blend(p.surface, p.background, is_light ? 0.04f : 0.10f);
 
@@ -644,11 +655,11 @@ namespace lfs::vis::gui::rml_theme {
             const auto viewport_toolbar_glass_decor = translucent_vertical_decor(
                 viewport_glass_gradient, viewport_toolbar_glass_opacity);
             const ThemeColor viewport_toolbar_selected_bg =
-                blend(viewport_glass_base, p.primary, 0.56f);
+                blend(viewport_glass_base, p.primary, 0.18f);
             const ThemeGradient viewport_toolbar_selected_gradient{
-                blend(viewport_glass_gradient.start, progress_gradient.start, 0.56f),
-                blend(viewport_glass_gradient.end, progress_gradient.end, 0.56f)};
-            constexpr float VIEWPORT_TOOLBAR_SELECTED_OPACITY = 0.82f;
+                blend(viewport_glass_base, progress_gradient.start, 0.18f),
+                blend(viewport_glass_base, progress_gradient.end, 0.18f)};
+            constexpr float VIEWPORT_TOOLBAR_SELECTED_OPACITY = 0.97f;
             const auto viewport_toolbar_selected_decor = t.gradients.progress
                                                              ? translucent_vertical_decor(
                                                                    viewport_toolbar_selected_gradient,
@@ -662,9 +673,9 @@ namespace lfs::vis::gui::rml_theme {
                                                                   ? readableIconColor(
                                                                         viewport_toolbar_selected_gradient,
                                                                         VIEWPORT_TOOLBAR_SELECTED_OPACITY,
-                                                                        p.text)
+                                                                        accent)
                                                                   : readableIconColor(
-                                                                        viewport_toolbar_selected_bg, p.text);
+                                                                        viewport_toolbar_selected_bg, accent);
             const auto viewport_toolbar_shadow = t.shadows.enabled
                                                      ? std::format(
                                                            "0dp 3dp 12dp {}",
@@ -675,25 +686,25 @@ namespace lfs::vis::gui::rml_theme {
 
             const ThemeGradient viewport_gizmo_gradient = viewport_glass_gradient;
             const ThemeGradient viewport_gizmo_hover_gradient{
-                blend(viewport_gizmo_gradient.start, p.primary, 0.16f),
-                blend(viewport_gizmo_gradient.end, p.primary, 0.16f)};
-            const ThemeGradient viewport_gizmo_selected_gradient = progress_gradient;
+                blend(viewport_gizmo_gradient.start, p.text, 0.08f),
+                blend(viewport_gizmo_gradient.end, p.text, 0.08f)};
+            const ThemeGradient viewport_gizmo_selected_gradient = viewport_toolbar_selected_gradient;
             const float VIEWPORT_GIZMO_OPACITY = viewport_chrome_solid
                                                      ? 1.0f
                                                  : viewport_chrome_frosted
                                                      ? (is_light ? 0.48f : 0.42f)
                                                      : 0.64f;
             constexpr float VIEWPORT_GIZMO_HOVER_OPACITY = 0.76f;
-            constexpr float VIEWPORT_GIZMO_SELECTED_OPACITY = 0.82f;
-            constexpr float VIEWPORT_GIZMO_SELECTED_HOVER_OPACITY = 0.88f;
+            constexpr float VIEWPORT_GIZMO_SELECTED_OPACITY = VIEWPORT_TOOLBAR_SELECTED_OPACITY;
+            constexpr float VIEWPORT_GIZMO_SELECTED_HOVER_OPACITY = VIEWPORT_GIZMO_SELECTED_OPACITY;
             const ThemeColor viewport_gizmo_selected_icon =
                 readableIconColor(viewport_gizmo_selected_gradient,
-                                  VIEWPORT_GIZMO_SELECTED_OPACITY, p.text);
+                                  VIEWPORT_GIZMO_SELECTED_OPACITY, accent);
             const ThemeGradient viewport_gizmo_selected_hover_gradient{
                 blend(viewport_gizmo_selected_gradient.start,
-                      viewport_gizmo_selected_icon, 0.10f),
+                      p.text, 0.04f),
                 blend(viewport_gizmo_selected_gradient.end,
-                      viewport_gizmo_selected_icon, 0.10f)};
+                      p.text, 0.04f)};
             const auto viewport_gizmo_decor = translucent_vertical_decor(
                 viewport_gizmo_gradient, VIEWPORT_GIZMO_OPACITY);
             const auto viewport_gizmo_hover_decor = t.gradients.panel_body
@@ -754,13 +765,19 @@ namespace lfs::vis::gui::rml_theme {
                                                  colorToRml(t.gradients.panel_body->end), surface)
                                            : std::format("decorator: none; background-color: {}",
                                                          colorToRml(t.toolbar_background()));
+            const ThemeGradient selected_gradient{
+                blend(menu_toolbar_bg, progress_gradient.start, 0.18f),
+                blend(menu_toolbar_bg, progress_gradient.end, 0.18f)};
             const auto selected_control_decor = t.gradients.progress
-                                                    ? progress_fill_decor
+                                                    ? std::format("decorator: vertical-gradient({} {}); background-color: {}",
+                                                                  colorToRml(selected_gradient.start),
+                                                                  colorToRml(selected_gradient.end),
+                                                                  colorToRml(menu_toolbar_selected_bg))
                                                     : std::format("decorator: none; background-color: {}",
                                                                   colorToRml(menu_toolbar_selected_bg));
             const ThemeColor selected_control_icon = t.gradients.progress
-                                                         ? readableIconColor(progress_gradient, p.text)
-                                                         : readableIconColor(menu_toolbar_selected_bg, p.text);
+                                                         ? readableIconColor(selected_gradient, accent)
+                                                         : readableIconColor(menu_toolbar_selected_bg, accent);
             const ThemeGradient scrub_track_gradient = t.gradients.scrubber_track.value_or(
                 ThemeGradient{is_light
                                   ? blend(p.surface, p.surface_bright, 0.10f)
@@ -864,7 +881,15 @@ namespace lfs::vis::gui::rml_theme {
                 {"components.border_soft", colorToRmlAlpha(p.border, 0.3f)},
                 {"components.border_med", colorToRmlAlpha(p.border, 0.5f)},
                 {"components.text_hi", colorToRmlAlpha(p.text, 0.9f)},
-                {"menu.toolbar_icon", colorToRml(readableIconColor(menu_toolbar_bg, p.text))},
+                {"controls.label", colorToRml(readableIconColor(p.surface, label))},
+                {"controls.muted", colorToRml(readableIconColor(p.surface, muted))},
+                {"controls.accent", colorToRml(readableIconColor(p.surface, accent))},
+                {"controls.excluded", colorToRml(readableIconColor(p.surface, excluded))},
+                {"controls.field", colorToRml(field)},
+                {"controls.edge", colorToRml(edge)},
+                {"controls.hover", colorToRmlAlpha(p.text, 0.08f)},
+                {"controls.selected", colorToRmlAlpha(p.primary, 0.16f)},
+                {"menu.toolbar_icon", colorToRml(readableIconColor(menu_toolbar_bg, label))},
                 {"menu.toolbar_selected_decor", selected_control_decor},
                 {"menu.toolbar_selected_icon", colorToRml(selected_control_icon)},
                 {"chrome.menu_decor", menu_chrome_decor},
@@ -894,13 +919,13 @@ namespace lfs::vis::gui::rml_theme {
                 {"window.shadow_ambient_color", colorToRmlAlpha({0, 0, 0, 1}, t.shadows.alpha * floating_shadow.ambient_alpha)},
                 {"asset.icon.check", assetToken("icon/check.png")},
                 {"asset.icon.dropdown_arrow", assetToken("icon/dropdown-arrow.png")},
-                {"panel.row_hover", colorToRmlAlpha(p.primary, 0.12f)},
-                {"panel.row_selected", colorToRmlAlpha(p.primary, 0.28f)},
-                {"panel.row_selected_hover", colorToRmlAlpha(p.primary, 0.38f)},
+                {"panel.row_hover", colorToRmlAlpha(p.text, 0.07f)},
+                {"panel.row_selected", colorToRmlAlpha(p.primary, 0.16f)},
+                {"panel.row_selected_hover", colorToRmlAlpha(p.primary, 0.23f)},
                 {"panel.tab_inactive_bg", colorToRmlAlpha(p.surface_bright, 0.55f)},
-                {"panel.tab_hover_bg", colorToRmlAlpha(p.primary, 0.09f)},
+                {"panel.tab_hover_bg", colorToRmlAlpha(p.text, 0.08f)},
                 {"panel.tab_hover_border", colorToRmlAlpha(p.primary, 0.43f)},
-                {"panel.tab_active_bg", colorToRmlAlpha(p.primary, 0.11f)},
+                {"panel.tab_active_bg", colorToRmlAlpha(p.primary, 0.16f)},
                 {"panel.tab_active_border", colorToRmlAlpha(p.primary, 0.52f)},
                 {"panel.chip_accent_bg", colorToRmlAlpha(p.primary, 0.28f)},
                 {"panel.chip_accent_border", colorToRmlAlpha(p.primary, 0.59f)},
@@ -973,12 +998,8 @@ namespace lfs::vis::gui::rml_theme {
                  colorToRml(readableIconColor(viewport_gizmo_selected_hover_gradient,
                                               VIEWPORT_GIZMO_SELECTED_HOVER_OPACITY,
                                               p.text))},
-                {"viewport.selected_hover", colorToRml(ThemeColor{
-                                                std::min(1.0f, p.primary.x + 0.1f),
-                                                std::min(1.0f, p.primary.y + 0.1f),
-                                                std::min(1.0f, p.primary.z + 0.1f),
-                                                p.primary.w})},
-                {"viewport.hover_bg", colorToRmlAlpha(p.surface_bright, 0.3f)},
+                {"viewport.selected_hover", colorToRmlAlpha(p.primary, 0.23f)},
+                {"viewport.hover_bg", colorToRmlAlpha(p.text, 0.08f)},
                 {"viewport.status_backdrop", colorToRmlAlpha(p.background, 0.55f)},
                 {"viewport.panel_bg", colorToRmlAlpha(p.surface, 0.97f)},
                 {"viewport.panel_border", colorToRmlAlpha(p.border, 0.45f)},

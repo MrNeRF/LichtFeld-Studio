@@ -296,10 +296,6 @@ scene-graph,
     flex-shrink: 0;
 }
 
-.tree-row.keyboard-cursor {
-    border-left-width: 2dp;
-}
-
 .tree-checkbox {
     display: inline-block;
     position: absolute;
@@ -426,6 +422,8 @@ scene-graph,
 /* Inline rename input */
 .rename-input {
     display: inline;
+    height: 18dp;
+    min-height: 18dp;
     min-width: 0;
     width: auto;
     flex-grow: 1;
@@ -451,4 +449,44 @@ scene-graph,
 
 .empty-state {
     padding: 6dp 0;
+}
+
+/* Guide positions follow the disclosure arrows and stay out of hit testing. */
+.tree-guide,
+.tree-guide-arm {
+    position: absolute;
+    pointer-events: none;
+    width: 1dp;
+    height: 100%;
+    top: 0;
+}
+
+.tree-guide.last {
+    height: 50%;
+}
+
+.tree-guide-arm {
+    display: none;
+    left: 0;
+    top: 10dp;
+    width: 10dp;
+    height: 1dp;
+}
+
+.tree-guide.branch .tree-guide-arm {
+    display: block;
+}
+
+/* Keep the action slot in the layout while suppressing its hit target. */
+.tree-row .trash-icon {
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.tree-row:hover .trash-icon,
+.tree-row.selected .trash-icon,
+#tree-container:focus-visible .tree-row.keyboard-cursor .trash-icon,
+.direct-pointer .tree-row .trash-icon {
+    visibility: visible;
+    pointer-events: auto;
 }

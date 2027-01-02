@@ -7,7 +7,7 @@
 .tab {
     border-radius: 6dp 6dp 0 0;
     background-color: @{dock.tab_idle_background};
-    color: @{text_dim};
+    color: @{controls.muted};
     border-color: @{border};
 }
 
@@ -33,7 +33,7 @@
 }
 
 .tab-close {
-    color: @{text_dim};
+    color: @{controls.muted};
 }
 
 .tab-close:hover,
@@ -44,7 +44,7 @@
 
 .tab-nav {
     background-color: @{right_panel.tab_nav_bg};
-    color: @{text_dim};
+    color: @{controls.muted};
 }
 
 .tab-nav:hover {

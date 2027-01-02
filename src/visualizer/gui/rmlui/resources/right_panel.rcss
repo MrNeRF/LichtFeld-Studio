@@ -62,7 +62,7 @@ body {
     position: absolute;
     left: 0;
     right: 0;
-    top: 6dp;
+    top: 42dp;
     bottom: 0;
     display: flex;
     flex-direction: column;
@@ -77,7 +77,7 @@ body {
 }
 
 #tab-bar.with-scroll #tab-strip-viewport {
-    top: 26dp;
+    top: 62dp;
     bottom: 20dp;
 }
 
@@ -100,44 +100,44 @@ body {
 
 .tab-nav.hidden { display: none; }
 .tab-nav:disabled { cursor: default; }
-#tab-scroll-up { top: 6dp; }
+#tab-scroll-up { top: 42dp; }
 #tab-scroll-down { bottom: 0; }
 
-.tab {
-    position: relative;
-    display: block;
-    flex: 0 0 auto;
-    box-sizing: border-box;
-    width: 25dp;
-    min-height: 28dp;
-    margin: 0 0 0 3dp;
-    padding: 0;
-    border-width: 1dp;
+#panel-picker {
+    top: 3dp;
+    height: 32dp;
+    border-bottom-width: 1dp;
+}
 
-    white-space: nowrap;
+.tab, #panel-picker {
+    display: flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
     tab-index: auto;
     nav: auto;
+    transition: background-color 0.10s quadratic-out;
+}
+
+.tab {
+    position: relative;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    height: 31dp;
+    width: 25dp;
+    margin: 0 0 0 3dp;
+    border-width: 1dp;
 }
 
 .tab.active {
     width: 28dp;
     margin-left: 0;
     border-right-width: 0;
-    font-weight: 600;
 }
 
-.tab-label {
-    position: absolute;
-    display: block;
-    top: 9dp;
-    height: 20dp;
-    line-height: 20dp;
-    white-space: nowrap;
-    transform-origin: 0 0;
-    transform: rotate(-90deg);
-    pointer-events: none;
-}
+.tab.closeable { height: 50dp; padding-bottom: 18dp; }
+.tab-icon, #panel-picker img { width: 17dp; height: 17dp; pointer-events: none; }
+.tab:active .tab-icon, #panel-picker:active img { transform: translateY(1dp); }
 
 .tab-close {
     position: absolute;

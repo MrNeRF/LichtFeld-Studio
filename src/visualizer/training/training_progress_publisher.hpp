@@ -28,8 +28,20 @@ namespace lfs::vis {
             std::int64_t num_gaussians = 0;
         };
 
+        void reset() {
+            std::lock_guard lock(mutex_);
+            pending_.reset();
+            last_published_ = {};
+            snapshot_iteration_ = 0;
+        }
+
         void offer(const Progress& progress, const Clock::time_point now) {
             std::lock_guard lock(mutex_);
+            // GPU loss readbacks from before a pause can arrive after resume.
+            // Never replace the pause snapshot with an older sample.
+            if (progress.iteration < snapshot_iteration_) {
+                return;
+            }
             pending_ = progress;
             publishIfDueLocked(now);
         }
@@ -43,6 +55,7 @@ namespace lfs::vis {
             std::lock_guard lock(mutex_);
             auto& store = app_store();
             lfs::core::reactive::BatchUpdate batch(store.store());
+            snapshot_iteration_ = iteration;
             store.iteration.set(iteration);
             store.num_gaussians.set(num_gaussians);
             pending_.reset();
@@ -74,6 +87,7 @@ namespace lfs::vis {
         mutable std::mutex mutex_;
         std::optional<Progress> pending_;
         Clock::time_point last_published_{};
+        int snapshot_iteration_ = 0;
     };
 
 } // namespace lfs::vis

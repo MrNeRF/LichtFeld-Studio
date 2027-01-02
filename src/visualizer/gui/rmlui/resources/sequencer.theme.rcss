@@ -55,18 +55,22 @@
     background-color: @{primary};
 }
 
+.keyframe-center {
+    background-color: @{background};
+}
+
 .keyframe.alternate {
     background-color: @{secondary};
 }
 
 .keyframe.selected {
     border-color: @{text};
-    border-width: @{stroke.normal}dp;
-    background-color: @{lighten(primary,0.2)};
+    border-width: @{stroke.emphasis}dp;
+    background-color: @{primary};
 }
 
 .keyframe.alternate.selected {
-    background-color: @{lighten(secondary,0.2)};
+    background-color: @{secondary};
 }
 
 .keyframe.loop-point {
@@ -158,7 +162,7 @@
 }
 
 .transport-icon {
-    image-color: @{text};
+    image-color: @{controls.label};
 }
 
 #track-bar {
@@ -189,11 +193,11 @@
     color: @{text_dim};
 }
 
-#playhead-handle {
+#playhead-handle span {
     background-color: @{error};
 }
 
-#playhead-handle.hot {
+#playhead-handle.hot span {
     background-color: @{lighten(error,0.12)};
 }
 
@@ -209,7 +213,10 @@
     background-color: @{alpha(text,0.75)};
 }
 
-#current-time,
+#current-time {
+    color: @{controls.accent};
+}
+
 #floating-title,
 #sequence-fps-display,
 #sequence-fps-input,
@@ -235,19 +242,22 @@
 }
 
 .transport-btn:hover {
-    background-color: @{alpha(text,0.12)};
+    background-color: @{controls.hover};
 }
 
 .transport-btn:active {
     background-color: @{alpha(text,0.20)};
 }
 
-.transport-btn.active {
-    background-color: @{alpha(primary,0.31)};
+.transport-btn.active,
+.play-btn {
+    background-color: @{controls.selected};
 }
 
-.transport-btn.toggle.active {
-    background-color: @{alpha(primary,0.20)};
+.transport-btn.active .transport-icon,
+.play-btn .transport-icon,
+#btn-add .transport-icon {
+    image-color: @{controls.accent};
 }
 
 .transport-btn.primary {
@@ -262,13 +272,6 @@
     background-color: @{alpha(error,0.30)};
 }
 
-#btn-camera-path.active {
-    background-color: @{alpha(primary,0.30)};
-    border-width: 1dp;
-    border-color: @{primary};
-}
-
-#btn-add .transport-icon,
 #btn-clear .transport-icon {
     image-color: @{error};
 }

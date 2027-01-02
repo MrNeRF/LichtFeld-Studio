@@ -138,7 +138,7 @@
 }
 
 .asset-search-box {
-    background-color: @{surface_bright};
+    background-color: @{controls.field};
     border-color: @{border};
 }
 
@@ -198,8 +198,12 @@
     color: @{text};
 }
 
+.asset-view-button.is-active img {
+    image-color: @{controls.accent};
+}
+
 .asset-view-button.is-active {
-    background-color: @{lighten(surface_bright,0.06)};
+    background-color: @{controls.selected};
     color: @{text};
     border-color: @{primary};
 }
@@ -295,13 +299,13 @@
 .asset-card.is-selected,
 .asset-list-row.is-selected {
     border-color: @{primary};
-    background-color: @{alpha(primary,0.18)};
+    background-color: @{controls.selected};
 }
 
 .asset-card.is-missing.is-selected,
 .asset-list-row.is-missing.is-selected {
-    border-color: @{primary};
-    background-color: @{alpha(primary,0.18)};
+    border-color: @{error};
+    background-color: @{controls.selected};
 }
 
 .asset-card-thumb {

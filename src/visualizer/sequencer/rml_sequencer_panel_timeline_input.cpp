@@ -433,7 +433,7 @@ namespace lfs::vis {
                                              timeToX(controller_.playhead(), 0.0f, width),
                                              width,
                                              PLAYHEAD_HANDLE_WIDTH * s);
-        // Playhead hit = circle at the actual #playhead-handle render position.
+        // Keep the circular grab target centered on the pointed playhead handle.
         // Y comes from the rendered handle bounds (handle sits in the ruler at a
         // fixed offset from #track-area top), X comes from playhead_x — using the
         // element's X would be one frame stale because updatePlayhead runs after

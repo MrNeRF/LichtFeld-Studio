@@ -3,7 +3,8 @@
 .cs-well-label, .cs-well-foot { color: @{text}; }
 .cs-well-empty { color: @{text_dim}; }
 .cs-legend { color: @{text_dim}; }
-.cs-time, .cs-tv, .cs-state { color: @{text}; }
+.cs-time { color: @{controls.accent}; }
+.cs-tv, .cs-state { color: @{text}; }
 .cs-kept { color: @{primary}; }
 .cs-tk, .cs-tdim, .cs-axis, .cs-status { color: @{text_dim}; }
 .cs-tsep { background-color: @{alpha(border,0.7)}; }
@@ -17,16 +18,16 @@
 .cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
 .cs-lane { border-bottom-color: @{border}; }
 .cs-axis { color: @{alpha(text,0.72)}; }
-.cs-playhead { background-color: @{primary}; }
-.cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
+.cs-playhead { background-color: @{error}; }
+.cs-playhead-cap { background-color: @{error}; border-radius: @{radius.control}dp; }
 .cs-spinner > progress, .cs-spinner > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
-.cs-panorama-toggle.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
+.cs-panorama-toggle.active { background-color: @{controls.selected}; border-color: @{primary}; }
 .cs-panorama { background-color: @{background}; }
 
 .capture-brush-cursor { border-color: @{primary}; }
 .capture-brush-cursor.is-erasing { border-color: @{error}; }
 
-.capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
+.capture-mask-tools .btn.is-selected { color: @{controls.accent}; background-color: @{controls.selected}; border-color: @{primary}; }
 .capture-mask-status { color: @{text_dim}; }
 .capture-mask-spinner > progress, .capture-mask-spinner > progress fill { image-color: @{primary}; background-color: transparent; border-width: 0; decorator: none; }
 

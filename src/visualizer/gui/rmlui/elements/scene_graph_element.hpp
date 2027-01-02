@@ -158,6 +158,8 @@ namespace lfs::vis::gui {
             bool temporal_dataset = false;
             bool temporal_splat = false;
             int depth = 0;
+            size_t parent_row = kUnsetVisibleRange;
+            bool has_next_sibling = false;
             bool visible = true;
             bool has_children = false;
             bool collapsed = false;
@@ -188,6 +190,7 @@ namespace lfs::vis::gui {
         struct RowSlot {
             Rml::Element* root = nullptr;
             Rml::Element* content = nullptr;
+            std::vector<Rml::Element*> guides;
             Rml::Element* selection_checkbox = nullptr;
             Rml::Element* vis_icon = nullptr;
             Rml::Element* transport_icon = nullptr;
@@ -236,6 +239,7 @@ namespace lfs::vis::gui {
         [[nodiscard]] const VirtualCameraView* findVirtualCameraView(core::NodeId id) const;
         void rebuildIndex();
         void syncVisibleRows(bool force);
+        void bindGuides(RowSlot& slot, const FlatRow& row);
         void bindRow(RowSlot& slot, const FlatRow& row, size_t absolute_index);
         void hideRow(RowSlot& slot);
         void updateHeader();

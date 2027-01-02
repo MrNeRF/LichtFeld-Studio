@@ -18,7 +18,7 @@
 .log-action-spacer { flex: 1; }
 .log-wrap { display: flex; height: 28dp; align-items: center; gap: 6dp; flex: 0 0 auto; }
 .log-wrap input[type="checkbox"] { margin: 0; flex-shrink: 0; }
-.log-wrap span { font-size: 12dp; line-height: 16dp; }
+.log-wrap > span { font-size: 12dp; line-height: 16dp; }
 .log-actions .btn { min-width: 74dp; }
 
 .log-search-box { position: relative; display: flex; align-items: center; min-height: 28dp; }

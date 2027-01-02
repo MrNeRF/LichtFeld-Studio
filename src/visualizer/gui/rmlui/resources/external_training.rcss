@@ -1,6 +1,9 @@
-#content-wrap { padding: 12dp; }
+#content-wrap { padding: 6dp; overflow: hidden; min-height: 0; flex: 1; }
+#content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .et-current { border-left-width: 3dp; padding-left: 11dp; }
 .et-current span { display: block; margin-bottom: 8dp; }
 select { width: 100%; margin-bottom: 8dp; }
-button { margin-top: 6dp; }
+.workspace-body > span { display: block; margin: 6dp 0; }
+.workspace-body > .section-label { font-weight: 600; margin: 8dp 0; }
+.workspace-body button { margin-top: 6dp; }
 .status-error { display: block; margin-top: 8dp; }

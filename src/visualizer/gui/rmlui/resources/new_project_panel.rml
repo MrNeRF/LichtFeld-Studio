@@ -61,7 +61,7 @@
           <div class="impdlg-control-row">
             <span class="impdlg-value text-default">{{sparse_path}}</span>
             <label class="impdlg-checkbox-label">
-              <input type="checkbox" data-checked="apply_auto_crop" />
+              <input type="checkbox" data-checked="apply_auto_crop" class="setting-switch"><span/></input>
               <span class="text-muted">@tr:load_dataset_popup.apply_auto_crop</span>
             </label>
           </div>
@@ -87,7 +87,7 @@
         <span class="impdlg-field-label text-muted">@tr:new_project.embed_dataset</span>
         <div class="impdlg-control-main">
           <label class="impdlg-checkbox-label">
-            <input type="checkbox" data-checked="embed_dataset" />
+            <input type="checkbox" data-checked="embed_dataset" class="setting-switch"><span/></input>
             <span class="text-muted">@tr:new_project.embed_dataset_description</span>
           </label>
         </div>
@@ -117,7 +117,7 @@
           <div class="impdlg-control-row">
             <input type="text" class="impdlg-input" data-value="max_width_str" step="16" min="0" />
             <label class="impdlg-checkbox-label">
-              <input type="checkbox" data-checked="max_width_disabled" />
+              <input type="checkbox" data-checked="max_width_disabled" class="setting-switch"><span/></input>
               <span class="text-muted">@tr:load_dataset_popup.max_width_disable</span>
             </label>
           </div>
@@ -127,7 +127,7 @@
       <div class="impdlg-control-group" data-if="source_is_dataset && show_min_track_length">
         <span class="impdlg-field-label text-muted">@tr:load_dataset_popup.min_track_length</span>
         <div class="impdlg-control-main">
-          <div class="impdlg-control-row">
+          <div class="num-field impdlg-track-length">
             <input type="text" class="impdlg-input impdlg-track-length-input" data-value="min_track_length_str" data-event-numericstep="min_track_length_step(ev.direction)" />
             <button class="num-step-btn" data-event-click="min_track_length_step(-1)">-</button>
             <button class="num-step-btn" data-event-click="min_track_length_step(1)">+</button>
@@ -140,7 +140,7 @@
 
     <div class="impdlg-buttons">
       <button type="button" class="btn btn--secondary impdlg-action-btn" data-event-click="do_cancel">@tr:common.cancel</button>
-      <button type="button" class="btn btn--primary impdlg-action-btn" data-attrif-disabled="!can_create" data-event-click="do_create">@tr:new_project.create</button>
+      <button type="button" class="btn btn--primary btn--prominent impdlg-action-btn" data-attrif-disabled="!can_create" data-event-click="do_create">@tr:new_project.create</button>
     </div>
     <input class="submit-proxy" type="submit" />
   </form>

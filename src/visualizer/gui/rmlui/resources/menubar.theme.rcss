@@ -16,9 +16,14 @@
     border-radius: 2dp;
 }
 
+.menu-toolbar-group {
+    background-color: @{controls.field};
+    border-radius: 5dp;
+}
+
 .menu-toolbar-btn {
     border-color: transparent;
-    border-radius: 6dp;
+    border-radius: 4dp;
 }
 
 .menu-window-btn {
@@ -156,7 +161,7 @@ body {
 }
 
 .menu-toolbar-btn:hover {
-    background-color: @{menu.hover};
+    background-color: @{controls.hover};
 }
 
 .menu-toolbar-btn img,
@@ -176,8 +181,11 @@ body {
     image-color: #ffffff;
 }
 
-.menu-window-separator,
 .menu-toolbar-separator {
+    background-color: transparent;
+}
+
+.menu-window-separator {
     background-color: @{menu.border};
 }
 
@@ -187,7 +195,7 @@ body {
 
 .menu-toolbar-btn.selected {
     @{menu.toolbar_selected_decor};
-    border-color: @{primary};
+    border-color: transparent;
 }
 
 .menu-toolbar-btn.selected img,

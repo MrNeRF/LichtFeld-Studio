@@ -11,5 +11,5 @@
     <span class="progress__text">{{progress}}%</span>
   </div>
 </div>
-<div class="rendering-simplify-error" data-if="message != ''">{{message}}</div><div class="rendering-simplify-actions"><button class="btn btn--primary" data-event-click="apply()" data-if="!running">@tr:common.apply</button><button class="btn btn--secondary" data-event-click="cancel()" data-if="running">@tr:common.cancel</button><button class="btn btn--secondary" data-event-click="cancel()" data-if="!running">@tr:common.cancel</button></div>
+<div class="rendering-simplify-error" data-if="message != ''">{{message}}</div><div class="rendering-simplify-actions"><button class="btn btn--primary btn--prominent" data-event-click="apply()" data-if="!running">@tr:common.apply</button><button class="btn btn--secondary" data-event-click="cancel()" data-if="running">@tr:common.cancel</button><button class="btn btn--secondary" data-event-click="cancel()" data-if="!running">@tr:common.cancel</button></div>
 </body></rml>

@@ -154,7 +154,7 @@ body,
 }
 
 #gpu-icon {
-    image-color: @{text_dim};
+    image-color: @{controls.muted};
 }
 
 #gpu-icon:hover {
@@ -162,7 +162,7 @@ body,
 }
 
 #gpu-icon.active {
-    image-color: @{text};
+    image-color: @{controls.accent};
 }
 
 #progress-container.tessle {

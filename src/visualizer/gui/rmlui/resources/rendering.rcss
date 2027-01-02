@@ -1,24 +1,41 @@
 /* Rendering panel — panel-specific styles only.
  * Shared widget styles are in components.rcss (auto-included via applyTheme). */
 
-body {
-    font-family: Inter;
+/* The floating camera, simplification and collision tools share this
+   stylesheet. Only the dock needs a bounded scrolling workspace. */
+body.docked-panel {
     padding: 0;
     bottom: 0;
 }
 
-#content-wrap {
-    min-width: 0;
+.docked-panel #content-wrap {
     min-height: 0;
-    flex: 1;
     padding: 6dp;
-    overflow-x: hidden;
-    overflow-y: auto;
+    overflow: hidden;
 }
 
-#content {
+.docked-panel #content {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
     min-width: 0;
-    flex-shrink: 0;
+    min-height: 0;
+}
+
+.guide-pair {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 12dp;
+}
+
+.guide-pair > .setting-row {
+    flex: 1 1 124dp;
+    width: auto;
+}
+
+.guide-pair .setting-row__label-col {
+    flex: 1;
+    min-width: 0;
 }
 
 .color-picker-popup {
@@ -116,7 +133,7 @@ body {
 }
 
 .rendering-simplify-actions > .btn {
-    flex-grow: 1;
+    flex: 1;
 }
 
 .rendering-simplify-progress {
@@ -188,3 +205,13 @@ body {
     margin: 4dp 0 8dp;
 }
 .rendering-default-actions .btn { flex: 0 1 auto; white-space: normal; }
+
+.rendering-scroll-region {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding-right: 4dp;
+    padding-bottom: 6dp;
+}

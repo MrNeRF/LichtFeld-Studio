@@ -1709,6 +1709,11 @@ def test_run_templates_render_every_row_kind_they_contain():
             selector = f"row.kind == '{kind}'"
             assert any(
                 re.search(widget_of[kind] + re.escape(selector), block)
+                # A numeric field can gate the input and both step buttons together.
+                or (
+                    kind == "number"
+                    and re.search(rf'<div\b[^>]*data-if="{selector}"[^>]*>\s*' + widget_of[kind], block)
+                )
                 or (selector in opening and re.search(widget_of[kind], block))
                 or (len(kinds) == 1 and "row.kind" not in block and re.search(widget_of[kind], block))
                 for opening, block in blocks

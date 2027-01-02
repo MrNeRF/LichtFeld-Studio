@@ -4,7 +4,9 @@
 
 #include "gui/rml_right_panel.hpp"
 #include "core/logger.hpp"
+#include "core/services.hpp"
 #include "gui/gui_focus_state.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/panel_layout.hpp"
 #include "gui/panel_registry.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
@@ -19,7 +21,6 @@
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Element.h>
-#include <RmlUi/Core/ElementUtilities.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -29,6 +30,18 @@
 namespace lfs::vis::gui {
 
     namespace {
+        const char* panelIcon(std::string_view id) {
+            if (id == "lfs.rendering")
+                return "../icon/adjustments.png";
+            if (id == "lfs.training")
+                return "../icon/histogram.png";
+            if (id == "lfs.capture_rail")
+                return "../icon/video.png";
+            if (id == "lfs.external_training")
+                return "../icon/gpu.png";
+            return "../icon/puzzle.png";
+        }
+
         bool setPixelProperty(Rml::Element* element, Rml::PropertyId id, float value) {
             const auto* current = element->GetLocalProperty(id);
             if (current && current->unit == Rml::Unit::PX && std::abs(current->Get<float>() - value) < 0.001f)
@@ -116,6 +129,22 @@ namespace lfs::vis::gui {
         ctor.Bind("tabs_overflow", &tabs_overflow_);
         ctor.Bind("can_scroll_tabs_up", &can_scroll_tabs_up_);
         ctor.Bind("can_scroll_tabs_down", &can_scroll_tabs_down_);
+        ctor.BindEventCallback("pick_panel", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+            auto* gui = services().guiOrNull();
+            if (!gui)
+                return;
+            std::vector<ContextMenuItem> items;
+            for (const auto& tab : tabs_) {
+                if (tab.id != active_tab_)
+                    items.push_back({.label = tab.label, .action = tab.id, .icon = panelIcon(tab.id)});
+            }
+            if (!items.empty())
+                gui->globalContextMenu().request(std::move(items), prev_mouse_x_, prev_mouse_y_,
+                                                 [](std::string_view id) {
+                                                     if (auto* manager = services().guiOrNull())
+                                                         manager->focusMainPanelTab(std::string(id));
+                                                 });
+        });
         ctor.BindEventCallback("scroll_tabs_up",
                                [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
                                    scrollTabs(-tab_strip_viewport_el_->GetClientHeight() * 0.75f);
@@ -158,7 +187,6 @@ namespace lfs::vis::gui {
     void RmlRightPanel::shutdown() {
         tab_model_ = {};
         tabs_.clear();
-        tab_text_metrics_.clear();
         tab_scroll_pending_ = false;
         tab_layout_dirty_ = true;
         tab_navigation_dirty_ = true;
@@ -203,7 +231,6 @@ namespace lfs::vis::gui {
         tooltip_.setHover({}, nullptr);
         tab_strip_viewport_el_ = nullptr;
         base_rcss_.clear();
-        tab_text_metrics_.assign(tabs_.size(), {});
         tab_scroll_pending_ = false;
         tab_layout_dirty_ = true;
         tab_navigation_dirty_ = true;
@@ -273,7 +300,6 @@ namespace lfs::vis::gui {
 
         if (tabs_ != tabs) {
             tabs_ = tabs;
-            tab_text_metrics_.assign(tabs_.size(), {});
             tab_layout_dirty_ = true;
             tab_navigation_dirty_ = true;
             reveal_active_tab_ = true;
@@ -301,68 +327,17 @@ namespace lfs::vis::gui {
         }
         if (tab_navigation_dirty_) {
             syncTabNavigation();
+            rml_context_->Update();
             tab_navigation_dirty_ = false;
         }
         if (!tab_layout_dirty_)
             return;
 
-        // Overflow controls change the viewport size; font and scroll changes
-        // can then move labels. Hover redraws need only the context update above.
-        for (int pass = 0; pass < 4; ++pass) {
-            const bool layout_changed = layoutTabs();
-            if (layout_changed)
-                rml_context_->Update();
-            const bool scroll_changed = syncTabScrollState();
-            if (scroll_changed)
-                rml_context_->Update();
-            if (!layout_changed && !scroll_changed)
-                break;
-        }
+        // Showing the overflow controls changes the available scroll range.
+        for (int pass = 0; pass < 4 && syncTabScrollState(); ++pass)
+            rml_context_->Update();
         tab_layout_dirty_ = false;
         tab_scroll_pending_ = false;
-    }
-
-    bool RmlRightPanel::layoutTabs() {
-        bool changed = false;
-        const float dp = rml_context_->GetDensityIndependentPixelRatio();
-        constexpr float text_clearance_dp = 2.0f;
-        const float line_height = std::ceil(20.0f * dp);
-        for (std::size_t i = 0; i < tabs_.size(); ++i) {
-            const auto& tab = tabs_[i];
-            auto* button = document_->GetElementById(tab.dom_id);
-            if (!button)
-                continue;
-            auto* label = button->GetChild(0);
-            if (!label)
-                continue;
-            // Rotation changes drawing and hit testing, but not layout. Reserve
-            // the measured text length on the vertical axis, including plugin labels.
-            auto& metrics = tab_text_metrics_[i];
-            const auto font = label->GetFontFaceHandle();
-            if (metrics.font != font || metrics.dp != dp) {
-                metrics = {font, dp, std::ceil(Rml::ElementUtilities::GetStringWidth(label, tab.label) + text_clearance_dp * dp)};
-            }
-            const float text_width = metrics.width;
-            const float close_height = tab.closeable ? 18.0f * dp : 0.0f;
-            const float height = std::ceil(std::max(28.0f * dp, text_width + 18.0f * dp + close_height));
-            changed |= setPixelProperty(button, Rml::PropertyId::Height, height);
-            // A rotated line box must fit across the tab. Snap its origin and
-            // dimensions in physical pixels so fractional scales do not clip or
-            // blur glyph edges. Keep clearance for the font's ink overhang.
-            const auto origin = button->GetAbsoluteOffset(Rml::BoxArea::Padding);
-            const float content_width = button->GetBox().GetSize(Rml::BoxArea::Padding).x;
-            const float content_height = button->GetBox().GetSize(Rml::BoxArea::Padding).y;
-            const float left = std::round(origin.x + (content_width - line_height) * 0.5f) - origin.x;
-            // Center the rotated text along the tab. Exclude its trailing ink
-            // clearance from the text center.
-            const float top = std::round(origin.y + (content_height - close_height + text_width - text_clearance_dp * dp) * 0.5f) - origin.y;
-            changed |= setPixelProperty(label, Rml::PropertyId::Width, text_width);
-            changed |= setPixelProperty(label, Rml::PropertyId::Height, line_height);
-            changed |= setPixelProperty(label, Rml::PropertyId::LineHeight, line_height);
-            changed |= setPixelProperty(label, Rml::PropertyId::Left, left);
-            changed |= setPixelProperty(label, Rml::PropertyId::Top, top);
-        }
-        return changed;
     }
 
     void RmlRightPanel::scrollTabs(float delta) {
@@ -401,7 +376,7 @@ namespace lfs::vis::gui {
             return false;
         const float dp = rml_context_->GetDensityIndependentPixelRatio();
         const float rail_height = tab_bar_el_ ? tab_bar_el_->GetClientHeight() : tab_strip_viewport_el_->GetClientHeight();
-        const bool overflow = tab_strip_viewport_el_->GetScrollHeight() > rail_height - 6.0f * dp + 0.5f;
+        const bool overflow = tab_strip_viewport_el_->GetScrollHeight() > rail_height - 42.0f * dp + 0.5f;
         if (tabs_overflow_ != overflow) {
             tabs_overflow_ = overflow;
             tab_model_.DirtyVariable("tabs_overflow");
@@ -465,6 +440,8 @@ namespace lfs::vis::gui {
             if (!button)
                 continue;
 
+            if (auto* icon = button->GetChild(0))
+                icon->SetAttribute("src", Rml::String(panelIcon(tab.id)));
             const std::string previous_id = "#" + tabs_[(i + count - 1) % count].dom_id;
             const std::string next_id = "#" + tabs_[(i + 1) % count].dom_id;
             button->SetProperty("nav-up", previous_id);
@@ -866,8 +843,6 @@ namespace lfs::vis::gui {
                 reveal_active_tab_ = true;
 
             const bool geometry_changed = dims_changed || layout_changed || theme_changed;
-            if (theme_changed)
-                tab_text_metrics_.assign(tabs_.size(), {});
             tab_layout_dirty_ |= geometry_changed;
             if (geometry_changed) {
                 if (splitter_el_) {
@@ -908,7 +883,8 @@ namespace lfs::vis::gui {
             last_fbo_h_ = h;
             last_scene_h_ = layout.scene_h;
             last_splitter_h_ = layout.splitter_h;
-            render_needed_ = false;
+            // Hover, focus and theme transitions must finish even after input stops.
+            render_needed_ = rml_context_->GetNextUpdateDelay() == 0;
             input_dirty_ = false;
         }
 

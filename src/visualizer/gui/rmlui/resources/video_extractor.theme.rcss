@@ -129,11 +129,26 @@ body {
 
 .transport-btn:hover,
 .transport-btn:focus-visible {
-    background-color: @{components.border_soft};
+    background-color: @{controls.hover};
 }
 
 .transport-btn img {
-    image-color: @{text};
+    image-color: @{controls.label};
+}
+
+.transport-btn--primary {
+    background-color: @{controls.selected};
+}
+
+.transport-btn--primary img {
+    image-color: @{controls.accent};
+}
+
+#time-label,
+.time-input,
+.fps-input,
+.interval-input {
+    font-family: "JetBrains Mono";
 }
 
 .hdr-badge,
@@ -183,7 +198,10 @@ body {
     background-color: @{primary};
 }
 
-#timeline-playhead,
+#timeline-playhead {
+    background-color: @{error};
+}
+
 .value-slider sliderbar {
     background-color: @{text};
 }
@@ -236,7 +254,7 @@ input.time-input--end {
 }
 
 .batch-video-item--selected {
-    background-color: @{blend(surface,primary,button.tint_active)};
+    background-color: @{controls.selected};
 }
 
 .value-slider sliderbar:hover {

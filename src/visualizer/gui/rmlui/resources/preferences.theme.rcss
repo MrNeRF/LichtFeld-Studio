@@ -35,7 +35,7 @@
 }
 
 .preferences-nav-item {
-    color: @{text_dim};
+    color: @{controls.muted};
     background-color: @{panel.tab_inactive_bg};
     border-color: @{border};
 }
@@ -76,14 +76,14 @@
 }
 
 .preferences-nav-child.active {
-    color: @{primary};
+    color: @{controls.accent};
     border-left-color: @{primary};
     border-left-width: 2dp;
 }
 
 .preferences-theme-variant.active {
     color: @{text};
-    background-color: @{blend(surface,primary,button.tint_active)};
+    background-color: @{controls.selected};
     border-color: @{primary};
 }
 

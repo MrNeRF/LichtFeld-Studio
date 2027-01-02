@@ -22,6 +22,8 @@ from .training_confirm import (
     confirm_discard_work_then,
 )
 from .types import Panel
+from .workspace_settings import WorkspaceSettings
+from .rml_keys import KI_LEFT, KI_RIGHT, KI_ESCAPE
 from .ui import RuntimeState, PanelStateBinding
 from .utils import refresh_scene_sidecars
 
@@ -87,6 +89,9 @@ class IterationRateTracker:
 
     def add_sample(self, iteration):
         now = time.monotonic()
+        # A delayed progress event can follow a newer pause snapshot.
+        if self.samples and iteration < self.samples[-1][0]:
+            self.clear()
         self.samples.append((iteration, now))
         self.samples = [
             (i, t) for i, t in self.samples if now - t <= self.WINDOW_SECONDS
@@ -284,10 +289,12 @@ class TrainingPanel(Panel):
         self._pv_publish_pending = []
         self._pv_publish_pending_ids = set()
         self._pv_publish_scheduled = False
+        self._workspace = WorkspaceSettings(self)
         self._handle = None
         self._project_saved_time = 0.0
         self._new_save_step = 7000
         self._last_state = ""
+        self._monitor_training = False
         self._last_session = None
         self._last_save_steps = None
         self._color_edit_prop = None
@@ -303,6 +310,10 @@ class TrainingPanel(Panel):
         self._last_bg_color = None
         self._doc = None
         self._popup_el = None
+        self._samples = {"loss": [], "psnr": []}
+        self._cursor = {"loss": None, "psnr": None}
+        self._loss_window = 200
+        self._show_mean = True
         self._loss_graph_el = None
         self._step_repeat_prop = None
         self._step_repeat_dir = 0
@@ -357,13 +368,15 @@ class TrainingPanel(Panel):
         )
         return {
             "expanded": sorted(set(SECTIONS) - self._collapsed),
-            "property_search": self._pv_search_query,
+            "property_search": self._workspace.query,
             "steps_scaling_lock": auto_locked,
         }
 
     def apply_chrome(self, payload):
         self._collapsed = set(INITIALLY_COLLAPSED)
-        self._pv_search_query = ""
+        if not hasattr(self, "_workspace"):
+            self._workspace = WorkspaceSettings(self)
+        self._workspace.query = ""
         auto_locked = True
         if not isinstance(payload, dict):
             self._restore_auto_scale_steps_locked(auto_locked)
@@ -375,7 +388,8 @@ class TrainingPanel(Panel):
             self._collapsed = set(INITIALLY_COLLAPSED) - {str(name) for name in expanded}
         search = payload.get("property_search")
         if isinstance(search, str):
-            self._pv_search_query = search
+            self._workspace.query = search
+            self._workspace.generation = None
         if "steps_scaling_lock" in payload:
             auto_locked = bool(payload.get("steps_scaling_lock"))
         self._restore_auto_scale_steps_locked(auto_locked)
@@ -391,10 +405,13 @@ class TrainingPanel(Panel):
         d = lf.dataset_params
 
         self._bind_labels(model)
-        self._bind_property_search(model)
+        model.bind_func("pv_search_active", lambda: bool(self._pv_search_query.strip()))
         self._bind_visibility(model, p, d)
         self._bind_disabled(model, p)
         self._bind_dataset_bools(model, d)
+        for prop in ("input_lut", "min_track_length", "output_path"):
+            model.bind_func("dataset_" + prop, lambda key=prop: str(getattr(d(), key, "")) if d() and d().has_params() else "")
+        model.bind_event("dataset_edit", self._edit_dataset)
         self._bind_select_props(model, p, d)
         self._bind_text_props(model, p)
         self._bind_bespoke_num_props(model, p, d)
@@ -417,6 +434,7 @@ class TrainingPanel(Panel):
             for row in binding.rows
         }
         self._bind_events(model)
+        self._workspace.bind(model)
         self._handle = model.get_handle()
         for binding in self._pv_bindings:
             binding.attach_handle(self._handle)
@@ -616,16 +634,10 @@ class TrainingPanel(Panel):
             )
 
         model.bind_func("btn_start", _btn_start)
-
-    def _bind_property_search(self, model):
-        model.bind(
-            "pv_search_query",
-            lambda: self._pv_search_query,
-            self._set_property_search_query,
-        )
-        model.bind_func(
-            "pv_search_active", lambda: bool(self._pv_search_query.strip())
-        )
+        model.bind_func("btn_start_tooltip", lambda: (
+            "training.tooltip.btn_resume" if _display_iteration(_training_session_state()) > 0
+            else "training.tooltip.btn_start"
+        ))
 
     def _set_property_search_query(self, value):
         query = str(value or "")
@@ -1540,6 +1552,43 @@ class TrainingPanel(Panel):
                 return lf.ui.tr("messages.err_non_pinhole")
             return message
 
+        def _rate():
+            if _presents_stored_session(_training_session_state()):
+                return ""
+            if RuntimeState.trainer_state.value == "running":
+                _rate_tracker.add_sample(RuntimeState.iteration.value)
+            speed = _rate_tracker.get_rate()
+            return f"{speed:.1f} {tr('workspace.speed')}" if speed > 0 else ""
+
+        def _limits():
+            params = p()
+            if not params or not params.has_params():
+                return ""
+            return (f"{params.iterations:,} {tr('workspace.iterations')} · "
+                    f"{_compact_count(params.max_cap)} {tr('workspace.cap')}")
+
+        model.bind_func("setup_limits", _limits)
+        model.bind_func("run_state", lambda: _status_mode().removeprefix(tr("status.mode")).strip())
+        model.bind_func("run_rate", _rate)
+        model.bind_func("run_percent", lambda: f"{float(self._progress_value):.1%}")
+        model.bind_func("run_splats", lambda: f"{RuntimeState.num_gaussians.value:,} {tr('workspace.splats')}")
+
+        def _room_percent():
+            used, _ = _densify_vram()
+            percent = f"{used:.2%}" if 0 < used < 0.01 else f"{used:.0%}"
+            return f"{percent} {tr('workspace.used')}"
+
+        model.bind_func("room_percent", _room_percent)
+        model.bind_func("room_capacity", lambda: f"{self._densify_vram['capacity']:,}" if self._densify_vram else "")
+        model.bind_func("room_splats", lambda: f"+{_densify_vram()[1]:,} {tr('workspace.splats')}")
+        model.bind_func("room_gib", lambda: (
+            f"{_densify_vram()[1] * self._densify_vram['bytes_per_gaussian'] / 2**30:.2f} GiB {tr('workspace.left')}"
+            if self._densify_vram else ""))
+        model.bind_func("loss_window", lambda: self._loss_window)
+        model.bind_func("show_mean", lambda: self._show_mean)
+        for graph in ("loss", "psnr"):
+            model.bind_func(graph + "_reading", lambda g=graph: self._reading(g))
+            model.bind_func(graph + "_count", lambda g=graph: str(len(self._samples[g])))
         model.bind_func("status_mode", _status_mode)
         model.bind_func("status_iteration", _status_iteration)
         model.bind_func("status_gaussians", _status_gaussians)
@@ -1550,6 +1599,7 @@ class TrainingPanel(Panel):
         model.bind_func("densify_vram_value", lambda: str(_densify_vram()[0]))
         model.bind_func("densify_vram_text", _densify_vram_text)
         model.bind_func("densify_vram_class", _densify_vram_class)
+        model.bind_func("monitor_training", lambda: self._monitor_training)
         model.bind_func("loss_label", lambda: self._loss_label)
         model.bind_func("loss_tick_max", lambda: self._loss_tick_max)
         model.bind_func("loss_tick_mid", lambda: self._loss_tick_mid)
@@ -1625,10 +1675,15 @@ class TrainingPanel(Panel):
         )
 
     def _bind_events(self, model):
+        model.bind_event("graph_window", self._on_graph_window)
+        model.bind_event("graph_mean", self._on_graph_mean)
+        model.bind_event("graph_inspect", self._on_graph_inspect)
+        model.bind_event("show_capacity", self._show_capacity)
         model.bind_event("toggle_section", self._on_toggle_section)
         model.bind_event("color_click", self._on_color_click)
         model.bind_event("picker_change", self._on_picker_change)
         model.bind_event("action", self._on_action)
+        model.bind_event("training_view", self._on_training_view)
         model.bind_event("remove_step", self._on_remove_step_event)
         model.bind_event("num_step", self._on_num_step)
         model.bind_event("pv_step", self._on_num_step)
@@ -1638,7 +1693,6 @@ class TrainingPanel(Panel):
         model.bind_event("pv_blur", self._on_pv_number_input_blur)
         model.bind_event("pv_escape", self._on_pv_number_input_escape)
         model.bind_event("pv_value_change", self._on_pv_value_change)
-        model.bind_event("pv_search_clear", self._on_pv_search_clear)
         model.bind_event(
             "toggle_step_scaling_lock", self._on_step_scaling_lock_toggle
         )
@@ -1732,6 +1786,7 @@ class TrainingPanel(Panel):
                 self._capture_ppisp_sidecar_path_snapshot,
                 self._restore_ppisp_sidecar_path_snapshot,
             )
+        self._last_loss_signature = self._last_psnr_signature = None
         self._loss_graph_el = doc.get_element_by_id("loss-graph-el")
         self._psnr_graph_el = doc.get_element_by_id("psnr-graph-el")
         self._scrub_fields.mount(doc)
@@ -1858,6 +1913,12 @@ class TrainingPanel(Panel):
             self._sync_text_bufs(changed)
             self._handle.dirty_all()
         dirty = self._flush_pv_publish() or params_changed
+        if dirty:
+            self._workspace.generation = None
+        dirty |= self._workspace.refresh((RuntimeState.scene_generation.value,
+                                          RuntimeState.language_generation.value,
+                                          RuntimeState.trainer_state.value))
+        dirty |= self._workspace.reveal(doc)
         language_generation = RuntimeState.language_generation.value
         if language_generation != self._last_language_generation:
             self._last_language_generation = language_generation
@@ -1869,6 +1930,7 @@ class TrainingPanel(Panel):
         scene_generation = RuntimeState.scene_generation.value
         if scene_generation != self._last_scene_generation:
             self._last_scene_generation = scene_generation
+            self._densify_vram_key = None
             self._sync_text_bufs(None, True)
             self._handle.dirty_all()
             dirty = True
@@ -1889,8 +1951,20 @@ class TrainingPanel(Panel):
             dirty = True
         state = RuntimeState.trainer_state.value
         if state != self._last_state:
+            # In short docks the actions share a scroll area with the settings.
+            # Bring them back into view on checkpoint load and run transitions.
+            if self._doc and state in ("running", "paused", "ready", "completed", "stopped", "error"):
+                layout = self._doc.query_selector(".training-panel-layout")
+                if layout:
+                    layout.scroll_top = 0
+            # A resume is part of the same run. Keep the user's current view.
+            if state not in ("running", "paused"):
+                self._monitor_training = False
+            elif self._last_state not in ("running", "paused"):
+                self._monitor_training = True
             self._last_state = state
-            if state == "ready":
+            if state in ("ready", "running"):
+                # Do not count time spent paused toward the live rate.
                 _rate_tracker.clear()
             self._sync_text_bufs()
             self._handle.dirty_all()
@@ -1900,16 +1974,18 @@ class TrainingPanel(Panel):
             if it != self._last_iteration:
                 self._last_iteration = it
                 self._handle.dirty("status_iteration")
+                self._handle.dirty("run_rate")
                 self._handle.dirty("progress_text")
                 self._handle.dirty("show_training_telemetry")
                 dirty = True
             if state == "stopping":
                 self._handle.dirty("status_mode")
+                self._handle.dirty("run_state")
 
             ng = RuntimeState.num_gaussians.value
             if ng != self._last_num_gaussians:
                 self._last_num_gaussians = ng
-                for name in ("status_gaussians", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
+                for name in ("status_gaussians", "run_splats", "room_percent", "room_splats", "room_gib", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
                     self._handle.dirty(name)
                 dirty = True
 
@@ -1943,6 +2019,8 @@ class TrainingPanel(Panel):
             self._progress_value = str(frac)
             if self._handle:
                 self._handle.dirty("progress_value")
+                if self._doc:
+                    self._handle.dirty("run_percent")
             return True
         return False
 
@@ -1957,7 +2035,7 @@ class TrainingPanel(Panel):
             return False
         self._densify_vram = room
         if self._handle:
-            for name in ("show_densify_vram", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
+            for name in ("show_densify_vram", "room_percent", "room_capacity", "room_splats", "room_gib", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
                 self._handle.dirty(name)
         return True
 
@@ -2257,8 +2335,79 @@ class TrainingPanel(Panel):
         self._pv_publish_scheduled = False
         self._doc = None
         self._escape_revert.clear()
+        self._workspace.pending = None
         self._scrub_fields.unmount()
         self._default_reset.unmount()
+
+    def _show_capacity(self, handle, event, args):
+        self._on_training_view(handle, event, ["parameters"])
+        self._workspace.navigate("advanced", "max_cap")
+
+    def _reading(self, graph):
+        data = self._samples[graph]
+        if not data:
+            return ""
+        index = self._cursor[graph] if self._monitor_training else None
+        value = data[-1 if index is None else min(index, len(data) - 1)]
+        text = f"{value:.4f}" if graph == "loss" else f"{value:.2f} dB"
+        return text if index is None else f"#{index + 1} · {text}"
+
+    def _on_graph_window(self, handle, event, args):
+        count = int(args[0])
+        if count in (50, 100, 200):
+            self._loss_window = count
+            self._cursor["loss"] = None
+            self._last_loss_signature = None
+            self._update_loss_graph()
+            handle.dirty("loss_window")
+
+    def _on_graph_mean(self, handle, event, args):
+        self._show_mean = not self._show_mean
+        self._loss_graph_el.set_attribute("mean-window", "12" if self._show_mean else "1")
+        self._last_loss_signature = None
+        self._update_loss_graph()
+        handle.dirty("show_mean")
+
+    def _on_graph_inspect(self, handle, event, args):
+        graph, action = map(str, args)
+        count = len(self._samples[graph])
+        if not count or not self._monitor_training:
+            return
+        el = self._loss_graph_el if graph == "loss" else self._psnr_graph_el
+        index = self._cursor[graph]
+        if action == "move":
+            x = float(event.get_parameter("mouse_x", "0")) - el.absolute_left
+            index = round((count - 1) * x / max(1, el.client_width))
+        elif action == "key":
+            key = int(event.get_parameter("key_identifier", "0"))
+            if key not in (KI_LEFT, KI_RIGHT, KI_ESCAPE):
+                return
+            event.stop_propagation()
+            index = count - 1 if index is None else index
+            index = None if key == KI_ESCAPE else index + (1 if key == KI_RIGHT else -1)
+        else:
+            index = None
+        self._cursor[graph] = None if index is None else min(count - 1, max(0, index))
+        self._sync_cursor(graph)
+
+    def _sync_cursor(self, graph):
+        if not self._doc:
+            return
+        if self._handle:
+            self._handle.dirty(graph + "_reading")
+            self._handle.dirty(graph + "_count")
+        el = self._doc.get_element_by_id(graph + "-cursor")
+        if not el:
+            return
+        count = len(self._samples[graph])
+        index = self._cursor[graph]
+        if index is None or index >= count or not self._monitor_training:
+            self._cursor[graph] = None
+            el.set_property("display", "none")
+        else:
+            percent = index * 100 / (count - 1) if count > 1 else 50
+            el.set_property("left", f"{min(99.5, percent):.2f}%")
+            el.set_property("display", "block")
 
     def _update_loss_graph(self):
         if not self._loss_graph_el:
@@ -2268,6 +2417,8 @@ class TrainingPanel(Panel):
             if self._last_loss_signature is None:
                 return False
             self._last_loss_signature = None
+            self._samples["loss"] = []
+            self._sync_cursor("loss")
             lf.push_loss_to_element(self._loss_graph_el, [])
             self._loss_label = ""
             self._loss_tick_max = ""
@@ -2279,10 +2430,13 @@ class TrainingPanel(Panel):
                 self._handle.dirty("loss_tick_mid")
                 self._handle.dirty("loss_tick_min")
             return True
-        signature = (len(loss_data), float(loss_data[-1]))
+        loss_data = loss_data[-self._loss_window:]
+        signature = tuple(loss_data)
         if signature == self._last_loss_signature:
             return False
         self._last_loss_signature = signature
+        self._samples["loss"] = loss_data
+        self._sync_cursor("loss")
         data_min, data_max = lf.push_loss_to_element(self._loss_graph_el, loss_data)
         self._loss_label = f"{tr('status.loss')}: {loss_data[-1]:.4f}"
         mid = data_min + (data_max - data_min) * 0.5
@@ -2307,6 +2461,8 @@ class TrainingPanel(Panel):
             if self._last_psnr_signature is None:
                 return False
             self._last_psnr_signature = None
+            self._samples["psnr"] = []
+            self._sync_cursor("psnr")
             lf.push_psnr_to_element(self._psnr_graph_el, [])
             self._psnr_label = ""
             self._psnr_tick_max = ""
@@ -2322,8 +2478,10 @@ class TrainingPanel(Panel):
         if signature == self._last_psnr_signature:
             return False
         self._last_psnr_signature = signature
+        self._samples["psnr"] = psnr_data
+        self._sync_cursor("psnr")
         data_min, data_max = lf.push_psnr_to_element(self._psnr_graph_el, psnr_data)
-        self._psnr_label = f"{tr('status.psnr')}: {psnr_data[-1]:.2f}"
+        self._psnr_label = f"{tr('status.psnr')}: {psnr_data[-1]:.2f} dB"
         mid = data_min + (data_max - data_min) * 0.5
         tick_values = [data_max, mid, data_min]
         max_abs = max(abs(data_min), abs(data_max))
@@ -2591,6 +2749,76 @@ class TrainingPanel(Panel):
             RuntimeState.trainer_state.value == "ready"
             and RuntimeState.iteration.value == 0
         ) or _trainer_run_is_finished()
+
+    def _edit_dataset(self, handle, event, args):
+        dataset = lf.dataset_params()
+        if not dataset or not dataset.has_params() or not dataset.can_edit():
+            return
+        key = str(args[0])
+        value = event.current_target().get_attribute("value", "")
+        if key not in ("min_track_length", "input_lut"):
+            return
+        try:
+            if key == "min_track_length":
+                value = max(0, int(value))
+            setattr(dataset, key, value)
+        except (ValueError, RuntimeError, OverflowError):
+            pass  # Invalid text reverts to the native value on commit.
+        self._workspace.generation = None
+        handle.dirty("dataset_" + key)
+
+    def _workspace_properties(self):
+        params = lf.optimization_params()
+        if not params or not params.has_params():
+            return
+        ids = ["strategy", "training_profile", "training_schedule", "sh_degree",
+               "depth_loss_mode", "lambda_dssim", "init_opacity",
+               "ppisp_controller_activation_step", *self._pv_binding_by_prop]
+        for key in dict.fromkeys(ids):
+            try:
+                if key == "training_schedule" and not _supports_training_schedule(params):
+                    continue
+                info = params.prop_info(key)
+                if key in ("reset_every", "prune_opacity") and params.strategy != "igs+":
+                    info = dict(info, note=tr("workspace.igs_only"), reset=False)
+                elif key == "min_opacity" and params.strategy != "mcmc":
+                    info = dict(info, note=tr("workspace.mcmc_only"), reset=False)
+                elif key == "ppisp_reg_weight" and (not params.ppisp or params.use_exposure_correction):
+                    info = dict(info, note=tr("workspace.ppisp_only"), reset=False)
+                value = property_view._params_value(params, key)
+                default = params.builtin_default(key)
+            except (AttributeError, TypeError, ValueError, KeyError, RuntimeError):
+                continue
+            label = info.get("name") or key.replace("_", " ").capitalize()
+            if info.get("locale_key"):
+                label = tr_fallback(info["locale_key"], label)
+            yield key, label.rstrip(":"), value, default, info
+
+        # File controls and evaluation masks use specialized editors, not registry rows.
+        special = {"reset": False}
+        for key in ("bg_color", "bg_image_path", "noise_infill_mesh", "ppisp_sidecar_path",
+                    "eval_mask", "save_steps"):
+            value = getattr(params, key)
+            default = params.builtin_default("bg_color") if key == "bg_color" else ""
+            if key == "save_steps":
+                default = None
+            yield key, tr("workspace." + key), value, default, special
+        yield "auto_steps", tr("workspace.auto"), self._step_scaling_auto_effective(), True, special
+        reports = _eval_report_sets(params)
+        yield "eval_mask_report", tr("workspace.eval_mask_report"), reports[0], "mask", special
+        for key in EVAL_PIXEL_SETS:
+            yield "also_" + key, tr("workspace.also_" + key), key in reports[1:], False, special
+        dataset = lf.dataset_params()
+        if not dataset or not dataset.has_params():
+            return
+        yield "camera_masks", tr("workspace.masks"), self._camera_masks_summary(dataset), None, special
+        for key in ("data_path", "output_path", "images", "input_lut", "min_track_length",
+                    "resize_factor", "max_width", "dataloader_seed", "use_cpu_cache",
+                    "use_16bit_color", "sharpen_kernel", "sharpen_amount", "sharpen_radius",
+                    "sharpen_threshold", "test_every"):
+            info = dataset.prop_info(key)
+            default = None if info.get("readonly") or key == "output_path" else info.get("default")
+            yield key, info.get("name", key), getattr(dataset, key), default, special
 
     def _reset_default(self, prop):
         params = lf.optimization_params()
@@ -3013,9 +3241,6 @@ class TrainingPanel(Panel):
                     if other_binding is not None:
                         other_binding.set_value(other, False)
 
-    def _on_pv_search_clear(self, *_args):
-        self._set_property_search_query("")
-
     def _queue_pv_publish(self, binding):
         binding_id = id(binding)
         if binding_id not in self._pv_publish_pending_ids:
@@ -3229,6 +3454,17 @@ class TrainingPanel(Panel):
                 handle.dirty("picker_g")
                 handle.dirty("picker_b")
             self._picker_click_handled = True
+
+    def _on_training_view(self, handle, event, args):
+        if not args:
+            return
+        monitor = args[0] == "monitor"
+        if monitor != self._monitor_training:
+            self._monitor_training = monitor
+            for graph in ("loss", "psnr"):
+                self._cursor[graph] = None
+                self._sync_cursor(graph)
+            handle.dirty("monitor_training")
 
     def _on_action(self, handle, event, args):
         if not args:

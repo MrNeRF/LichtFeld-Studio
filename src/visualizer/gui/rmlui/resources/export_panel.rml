@@ -82,7 +82,7 @@
               <div class="setting-row setting-row--aligned" data-tooltip="export_dialog.include_provenance_hint">
                 <span class="setting-row__label-col">@tr:export_dialog.include_provenance</span>
                 <div class="setting-row__control-col">
-                  <input type="checkbox" data-attrif-checked="include_provenance" data-event-change="toggle_include_provenance" />
+                  <input type="checkbox" data-attrif-checked="include_provenance" data-event-change="toggle_include_provenance" class="setting-switch"><span/></input>
                 </div>
               </div>
             </div>
@@ -130,7 +130,7 @@
             <div class="ep-section" data-if="show_ssog_settings">
               <div class="setting-row setting-row--aligned">
                 <span class="setting-row__label-col">@tr:export_dialog.ssog_bundle</span>
-                <div class="setting-row__control-col"><input type="checkbox" data-attrif-checked="ssog_bundle" data-event-change="toggle_ssog_bundle" /></div>
+                <div class="setting-row__control-col"><input type="checkbox" data-attrif-checked="ssog_bundle" data-event-change="toggle_ssog_bundle" class="setting-switch"><span/></input></div>
               </div>
               <div class="setting-row setting-row--aligned" data-if="show_ssog_folder">
                 <span class="setting-row__label-col">@tr:export_dialog.folder_name</span>
@@ -178,7 +178,7 @@
                 <div class="setting-row setting-row--aligned">
                   <span class="setting-row__label-col">@tr:export_dialog.rad_flip_y</span>
                   <div class="setting-row__control-col">
-                    <input type="checkbox" data-attrif-checked="rad_flip_y" data-event-change="toggle_rad_flip_y" />
+                    <input type="checkbox" data-attrif-checked="rad_flip_y" data-event-change="toggle_rad_flip_y" class="setting-switch"><span/></input>
                   </div>
                 </div>
               </div>
@@ -192,7 +192,7 @@
       <span id="export-error" class="ep-error hidden" data-class-hidden="hide_export_error">{{ export_error_text }}</span>
       <div class="ep-buttons">
         <button type="button" class="btn btn--secondary ep-action-btn" data-event-click="do_cancel">@tr:export.cancel</button>
-        <input id="btn-export" class="btn ep-action-btn"
+        <input id="btn-export" class="btn btn--prominent ep-action-btn"
                type="submit"
                data-class-btn--primary="can_export"
                data-class-btn--secondary="!can_export"

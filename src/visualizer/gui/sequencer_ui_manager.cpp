@@ -1791,7 +1791,7 @@ namespace lfs::vis::gui {
             html += "</select></label>";
             html += field("width", "sequencer.export_width", draft->width);
             html += field("height", "sequencer.export_height", draft->height);
-            html += std::format(R"(<label class="modal-check"><input type="checkbox" name="aspect_locked" value="1"{} /><span>{}</span></label>)",
+            html += std::format(R"(<label class="modal-check"><input type="checkbox" name="aspect_locked" value="1"{} class="setting-switch"><span/></input><span>{}</span></label>)",
                                 draft->aspect_locked ? " checked=\"checked\"" : "", escape(LOC("sequencer.export_lock")));
             html += std::format(R"(<div class="modal-field"><span class="modal-field-label">{}</span><span class="modal-field-value" data-form-value="aspect_display">{}</span><button type="button" class="btn btn--secondary" data-form-action="swap">{}</button></div>)",
                                 escape(LOC("sequencer.export_aspect")), escape(draft->aspectLabel()), escape(LOC("sequencer.export_swap")));

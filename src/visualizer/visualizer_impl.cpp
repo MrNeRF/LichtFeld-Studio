@@ -2248,6 +2248,7 @@ namespace lfs::vis {
         });
 
         state::TrainingStarted::when([this](const auto& event) {
+            training_progress_publisher_.reset();
             auto& store = app_store();
             lfs::core::reactive::BatchUpdate batch(store.store());
             store.trainer_loaded.set(true);
@@ -2288,6 +2289,7 @@ namespace lfs::vis {
         });
 
         internal::TrainerReady::when([this](const auto&) {
+            training_progress_publisher_.reset();
             auto& store = app_store();
             lfs::core::reactive::BatchUpdate batch(store.store());
             store.trainer_loaded.set(true);

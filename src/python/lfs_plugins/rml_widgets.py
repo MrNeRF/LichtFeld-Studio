@@ -385,6 +385,8 @@ def aligned_checkbox_row(container, id, label="", checked=False, data_prop=""):
     cb = control.append_child("input")
     cb.set_id(f"cb-{id}")
     cb.set_attribute("type", "checkbox")
+    cb.set_class("setting-switch", True)
+    cb.append_child("span")
     if data_prop:
         cb.set_attribute("data-prop", data_prop)
     if checked:
