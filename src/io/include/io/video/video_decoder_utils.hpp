@@ -120,9 +120,8 @@ namespace lfs::io::video {
             const int64_t bitrate = s->codecpar->bit_rate;
             const bool better =
                 (best_idx < 0) ||
-                (is_default != best_default ? is_default :
-                 pixels != best_pixels ? pixels > best_pixels :
-                 bitrate > best_bitrate);
+                (is_default != best_default ? is_default : pixels != best_pixels ? pixels > best_pixels
+                                                                                 : bitrate > best_bitrate);
             if (better) {
                 best_idx = idx;
                 best_default = is_default;

@@ -5029,7 +5029,8 @@ TEST(SlamColmapExport, Av1SoftwareDecodeExtractsNativeFramesViaLibdav1d) {
     const fs::path av1_clip = root / "sample_av1.mp4";
     const std::string cmd =
         "ffmpeg -y -hide_banner -loglevel error -f lavfi -i testsrc2=size=160x120:rate=10:duration=1 "
-        "-c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p \"" + av1_clip.string() + "\"";
+        "-c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p \"" +
+        av1_clip.string() + "\"";
     if (std::system(cmd.c_str()) != 0 || !fs::exists(av1_clip)) {
         fs::remove_all(root, ec);
         GTEST_SKIP() << "system ffmpeg with libaom-av1 unavailable to generate synthetic AV1 clip";

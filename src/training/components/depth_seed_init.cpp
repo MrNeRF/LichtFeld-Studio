@@ -5,7 +5,6 @@
 #include "components/depth_seed_init.hpp"
 #include "components/background_sh.hpp"
 #include "components/calibration_correction.hpp"
-#include "depth_anchor/depth_anchor_cache.hpp"
 #include "core/cuda/initial_scales.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/cuda_error.hpp"
@@ -13,6 +12,7 @@
 #include "core/logger.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "depth_anchor/depth_anchor_cache.hpp"
 #include "io/cache_image_loader.hpp"
 #include "kernels/tsdf_fusion.hpp"
 #include "lfs/training/tsdf_camera_model.cuh"
@@ -1739,9 +1739,15 @@ namespace lfs::training {
 
                 if (photo_ok && !sfm_grid.has_point_within(Vec3{s.x, s.y, s.z})) {
                     out_gap_candidates.push_back(DepthSeedCandidate{
-                        s.x, s.y, s.z,
-                        s.nx, s.ny, s.nz,
-                        s.r, s.g, s.b,
+                        s.x,
+                        s.y,
+                        s.z,
+                        s.nx,
+                        s.ny,
+                        s.nz,
+                        s.r,
+                        s.g,
+                        s.b,
                         sig_p,
                         s.depth_conf,
                         s.normal_conf,

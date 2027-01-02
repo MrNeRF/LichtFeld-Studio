@@ -6626,10 +6626,10 @@ TEST(MRNFStrategyTest, FinalAuditBuriedGiantPrunesUnsupportedAtLeastAsReadilyAsS
     // 4 spatially separated observers above ground at y = -2.0 (h = +2.0) surrounding the origin,
     // each ray crossing supported cells before reaching (0, +5.0, 0).
     auto observers = Tensor::from_vector(
-        {-8.0f,  0.0f, 2.0f,
-          8.0f,  0.0f, 2.0f,
-          0.0f, -8.0f, 2.0f,
-          0.0f,  8.0f, 2.0f},
+        {-8.0f, 0.0f, 2.0f,
+         8.0f, 0.0f, 2.0f,
+         0.0f, -8.0f, 2.0f,
+         0.0f, 8.0f, 2.0f},
         {4, 3}, Device::CUDA);
     mrnf_strategy::SupportEnvelopeParams env{};
     env.grid = grid.ptr<float>();

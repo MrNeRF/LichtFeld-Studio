@@ -1786,7 +1786,9 @@ namespace {
         // Unmasked cameras produce identical fingerprints for MaskMode::None and default Ignore,
         // so Trainer with default mask_mode=None reuses sidecars written by preprocess.
         const lfs::training::DepthAnchorMaskPolicy pol_none{
-            .mode = lfs::core::param::MaskMode::None, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::None,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto fp_unmasked_none = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_none);
         EXPECT_EQ(fp_full.hash, fp_unmasked_none.hash);
 
@@ -1802,11 +1804,17 @@ namespace {
             4000, 3000, 1);
         masked_cam->set_depth_path(depth_file);
         const lfs::training::DepthAnchorMaskPolicy pol_inv{
-            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = true, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = true,
+            .mask_threshold = 0.5f};
         const lfs::training::DepthAnchorMaskPolicy pol_thr{
-            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.25f};
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = false,
+            .mask_threshold = 0.25f};
         const lfs::training::DepthAnchorMaskPolicy pol_3c{
-            .mode = lfs::core::param::MaskMode::SegmentAndIgnore, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::SegmentAndIgnore,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto fp_masked_default = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0);
         const auto fp_none = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_none);
         const auto fp_inv = lfs::training::computeAnchorFingerprint(pts_gpu, {masked_cam}, -1, 0, pol_inv);

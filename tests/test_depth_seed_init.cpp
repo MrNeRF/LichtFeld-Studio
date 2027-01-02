@@ -72,9 +72,9 @@ namespace {
     TEST(DepthSeedInitTest, MaterializeSeedsExactDiskGeometryAndQuaternions) {
         std::vector<DepthSeedCandidate> seeds;
         const std::vector<std::array<float, 3>> normals = {
-            {0.0f, 0.0f, 1.0f},   // identity +Z
-            {0.0f, 0.0f, -1.0f},  // antiparallel -Z
-            {0.0f, 1.0f, 0.0f},   // +Y
+            {0.0f, 0.0f, 1.0f},  // identity +Z
+            {0.0f, 0.0f, -1.0f}, // antiparallel -Z
+            {0.0f, 1.0f, 0.0f},  // +Y
             {0.57735027f, -0.57735027f, 0.57735027f},
         };
         for (size_t i = 0; i < normals.size(); ++i) {
@@ -136,7 +136,6 @@ namespace {
         }
     }
 
-
     TEST(DepthSeedInitTest, TsdfVolumetricGrazingRoadAndAlleyCurtainEndToEnd) {
         // Exercises the complete GPU Volumetric TSDF pipeline end-to-end on a grazing-road
         // geometry (height 1.5m, forward road out to 16m, f=400px, v=0.20m) + false alley curtain.
@@ -162,9 +161,12 @@ namespace {
             c.cam_center[1] = cy_w;
             c.cam_center[2] = cz_w;
             // Identity rotation (camera +X = world +X, +Y = world +Y down, +Z = world +Z forward)
-            c.w2c[0] = 1.0f; c.w2c[3] = -cx_w;
-            c.w2c[5] = 1.0f; c.w2c[7] = -cy_w;
-            c.w2c[10] = 1.0f; c.w2c[11] = -cz_w;
+            c.w2c[0] = 1.0f;
+            c.w2c[3] = -cx_w;
+            c.w2c[5] = 1.0f;
+            c.w2c[7] = -cy_w;
+            c.w2c[10] = 1.0f;
+            c.w2c[11] = -cz_w;
             c.w2c[15] = 1.0f;
             return c;
         };
@@ -191,7 +193,9 @@ namespace {
                         const float zw = cam.cam_center[2] + t * dz;
                         if (t > 0.5f && zw >= 2.0f && zw <= 18.0f) {
                             best_d = t;
-                            nx = 0.0f; ny = -1.0f; nz = 0.0f;
+                            nx = 0.0f;
+                            ny = -1.0f;
+                            nz = 0.0f;
                         }
                     }
                     // Upper half: either a false alley curtain at z=8m (in integration views) OR
@@ -201,7 +205,9 @@ namespace {
                         const float t = (z_wall - cam.cam_center[2]) / dz;
                         if (t > 0.5f && t < best_d) {
                             best_d = t;
-                            nx = 0.0f; ny = 0.0f; nz = -1.0f;
+                            nx = 0.0f;
+                            ny = 0.0f;
+                            nz = -1.0f;
                         }
                     }
                     if (best_d < 1e8f) {
@@ -350,7 +356,6 @@ namespace {
             << "Disjoint open-alley validation views must carve 100% of false curtain surfels!";
     }
 
-
     TEST(DepthSeedInitTest, TsdfSampleSfmResidualsFrontVisibleZbufRejectsOccludedBackWall) {
         using namespace lfs::training;
         constexpr int W = 64, H = 64;
@@ -457,17 +462,29 @@ namespace {
         std::vector<tsdf_kernels::TsdfVisibility> vi(4);
         for (int k = 0; k < 4; ++k) {
             cr[k].x = static_cast<float>(k);
-            cr[k].nx = 0.0f; cr[k].ny = 0.0f; cr[k].nz = -1.0f;
+            cr[k].nx = 0.0f;
+            cr[k].ny = 0.0f;
+            cr[k].nz = -1.0f;
             cr[k].spacing = 0.05f;
             cr[k].sigma_perp = 0.02f;
             cr[k].integration_views = 5u;
             vi[k].rgb_w = 1.0f;
-            vi[k].rgb_r = 0.5f; vi[k].rgb_g = 0.5f; vi[k].rgb_b = 0.5f;
+            vi[k].rgb_r = 0.5f;
+            vi[k].rgb_g = 0.5f;
+            vi[k].rgb_b = 0.5f;
         }
-        vi[0].support_views = 3u; vi[0].free_views = 8u; vi[0].support_w = 1000.0f;
-        vi[1].support_views = 8u; vi[1].free_views = 3u; vi[1].support_w = 1.0f;
-        vi[2].support_views = 4u; vi[2].free_views = 4u;
-        cr[3].integration_views = 0u; cr[3].flags = 1u; vi[3].support_views = 10u; vi[3].free_views = 0u;
+        vi[0].support_views = 3u;
+        vi[0].free_views = 8u;
+        vi[0].support_w = 1000.0f;
+        vi[1].support_views = 8u;
+        vi[1].free_views = 3u;
+        vi[1].support_w = 1.0f;
+        vi[2].support_views = 4u;
+        vi[2].free_views = 4u;
+        cr[3].integration_views = 0u;
+        cr[3].flags = 1u;
+        vi[3].support_views = 10u;
+        vi[3].free_views = 0u;
 
         auto d_cr = lfs::core::Tensor::empty({4 * sizeof(tsdf_kernels::TsdfCrossing)}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
         auto d_vi = lfs::core::Tensor::empty({4 * sizeof(tsdf_kernels::TsdfVisibility)}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
@@ -503,10 +520,17 @@ namespace {
         tsdf_cam::TsdfCameraModel cam{};
         cam.valid = true;
         cam.calib_residual_zero = true;
-        cam.width = W; cam.height = H;
-        cam.fx = 40.0f; cam.fy = 40.0f; cam.cx = 16.0f; cam.cy = 16.0f;
+        cam.width = W;
+        cam.height = H;
+        cam.fx = 40.0f;
+        cam.fy = 40.0f;
+        cam.cx = 16.0f;
+        cam.cy = 16.0f;
         cam.lens.kind = fast_lfs::rasterization::ProjectionKind::Pinhole;
-        cam.w2c[0] = 1.0f; cam.w2c[5] = 1.0f; cam.w2c[10] = 1.0f; cam.w2c[15] = 1.0f;
+        cam.w2c[0] = 1.0f;
+        cam.w2c[5] = 1.0f;
+        cam.w2c[10] = 1.0f;
+        cam.w2c[15] = 1.0f;
 
         // 1) Classify RayStates across all BackgroundSH seal_depth states:
         //   - Left-top (x<16, y<16): seal=-2.0f, fg_bwd=0, raw_d=0 -> Infinity (except masked y=2 -> Unknown, NaN at (4,4) -> Unknown!)
@@ -559,8 +583,10 @@ namespace {
         vgpu.normal = d_nrm.ptr<float>();
         vgpu.rgb = d_rgb.ptr<float>();
         vgpu.mask = d_mask.ptr<float>();
-        vgpu.width = W; vgpu.height = H;
-        vgpu.anchor_model = 1; vgpu.anchor_scale = 1.0f;
+        vgpu.width = W;
+        vgpu.height = H;
+        vgpu.anchor_model = 1;
+        vgpu.anchor_scale = 1.0f;
         vgpu.use_optical_axis_depth = true;
 
         // Place a trusted front SfM patch at z=4.0m covering lower-right quadrant (x>=16, y>=16).
@@ -597,13 +623,13 @@ namespace {
 
         auto rs_cpu = d_rs.to(lfs::core::Device::CPU).contiguous();
         const uint8_t* rsp = rs_cpu.ptr<uint8_t>();
-        EXPECT_EQ(rsp[10 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Infinity));  // verified open sky (-2.0f & raw=0)
-        EXPECT_EQ(rsp[2 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Unknown));    // masked zero-depth
-        EXPECT_EQ(rsp[4 * W + 4], static_cast<uint8_t>(DepthSeedRayState::Unknown));    // NaN raw depth MUST NOT be Infinity!
-        EXPECT_EQ(rsp[24 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Unknown));   // bare-tree gap (-0.25f) leak -> Unknown!
-        EXPECT_EQ(rsp[4 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Unknown));   // dome match (-0.05f) leak -> Unknown!
-        EXPECT_EQ(rsp[10 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Unknown));  // open-sky (-2.0f) finite leak -> Unknown!
-        EXPECT_EQ(rsp[24 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Finite));   // confirmed FG (-1.0f)
+        EXPECT_EQ(rsp[10 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Infinity)); // verified open sky (-2.0f & raw=0)
+        EXPECT_EQ(rsp[2 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Unknown));   // masked zero-depth
+        EXPECT_EQ(rsp[4 * W + 4], static_cast<uint8_t>(DepthSeedRayState::Unknown));   // NaN raw depth MUST NOT be Infinity!
+        EXPECT_EQ(rsp[24 * W + 8], static_cast<uint8_t>(DepthSeedRayState::Unknown));  // bare-tree gap (-0.25f) leak -> Unknown!
+        EXPECT_EQ(rsp[4 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Unknown));  // dome match (-0.05f) leak -> Unknown!
+        EXPECT_EQ(rsp[10 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Unknown)); // open-sky (-2.0f) finite leak -> Unknown!
+        EXPECT_EQ(rsp[24 * W + 24], static_cast<uint8_t>(DepthSeedRayState::Finite));  // confirmed FG (-1.0f)
 
         tsdf_kernels::TsdfRayStateCounts h_rc{};
         ASSERT_EQ(cudaMemcpy(&h_rc, d_rc.ptr<uint8_t>(), sizeof(h_rc), cudaMemcpyDeviceToHost), cudaSuccess);
@@ -629,8 +655,8 @@ namespace {
         vgpu.ray_state = d_rs.ptr<uint8_t>();
         std::vector<tsdf_kernels::TsdfCrossing> cr(3);
         cr[0] = tsdf_kernels::TsdfCrossing{0ull, -1.0f, -0.75f, 5.0f, 0.0f, 0.0f, -1.0f, 0.05f, 0.02f, 1.0f, 4u, 0u};
-        cr[1] = tsdf_kernels::TsdfCrossing{1ull,  1.0f, -1.0f,  5.0f, 0.0f, 0.0f, -1.0f, 0.05f, 0.02f, 1.0f, 4u, 0u};
-        cr[2] = tsdf_kernels::TsdfCrossing{2ull,  1.2f,  1.2f,  6.0f, 0.0f, 0.0f, -1.0f, 0.05f, 0.02f, 1.0f, 4u, 0u};
+        cr[1] = tsdf_kernels::TsdfCrossing{1ull, 1.0f, -1.0f, 5.0f, 0.0f, 0.0f, -1.0f, 0.05f, 0.02f, 1.0f, 4u, 0u};
+        cr[2] = tsdf_kernels::TsdfCrossing{2ull, 1.2f, 1.2f, 6.0f, 0.0f, 0.0f, -1.0f, 0.05f, 0.02f, 1.0f, 4u, 0u};
         auto d_cr = lfs::core::Tensor::empty({3 * sizeof(tsdf_kernels::TsdfCrossing)}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
         auto d_vi = lfs::core::Tensor::zeros({3 * sizeof(tsdf_kernels::TsdfVisibility)}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
         ASSERT_EQ(cudaMemcpy(d_cr.ptr<uint8_t>(), cr.data(), 3 * sizeof(tsdf_kernels::TsdfCrossing), cudaMemcpyHostToDevice), cudaSuccess);
@@ -659,7 +685,6 @@ namespace {
         EXPECT_EQ(hvi[2].blocked_support_views, 1u);
     }
 
-
     TEST(DepthSeedInitTest, Stage3CSimilarityScaleInvarianceOfAnchorFixedPointAndCalBasis) {
         using namespace lfs::training;
         // Verify that scaling world coordinates and voxel_size by alpha=10.0 yields identically
@@ -669,10 +694,17 @@ namespace {
             tsdf_cam::TsdfCameraModel cam{};
             cam.valid = true;
             cam.calib_residual_zero = true;
-            cam.width = W; cam.height = H;
-            cam.fx = 40.0f; cam.fy = 40.0f; cam.cx = 16.0f; cam.cy = 16.0f;
+            cam.width = W;
+            cam.height = H;
+            cam.fx = 40.0f;
+            cam.fy = 40.0f;
+            cam.cx = 16.0f;
+            cam.cy = 16.0f;
             cam.lens.kind = fast_lfs::rasterization::ProjectionKind::Pinhole;
-            cam.w2c[0] = 1.0f; cam.w2c[5] = 1.0f; cam.w2c[10] = 1.0f; cam.w2c[15] = 1.0f;
+            cam.w2c[0] = 1.0f;
+            cam.w2c[5] = 1.0f;
+            cam.w2c[10] = 1.0f;
+            cam.w2c[15] = 1.0f;
 
             std::vector<float> depth_h(W * H, 4.0f * scale), mask_h(W * H, 1.0f);
             std::vector<float> nrm_h(3 * W * H, 0.0f), rgb_h(3 * W * H, 0.6f);
@@ -689,8 +721,10 @@ namespace {
             vgpu.normal = d_nrm.ptr<float>();
             vgpu.rgb = d_rgb.ptr<float>();
             vgpu.mask = d_mask.ptr<float>();
-            vgpu.width = W; vgpu.height = H;
-            vgpu.anchor_model = 1; vgpu.anchor_scale = 1.0f;
+            vgpu.width = W;
+            vgpu.height = H;
+            vgpu.anchor_model = 1;
+            vgpu.anchor_scale = 1.0f;
             vgpu.use_optical_axis_depth = true;
             vgpu.depth_cal_ref_length = 4.0f * scale;
             vgpu.has_depth_cal = true;
@@ -756,11 +790,19 @@ namespace {
         // road OR an occluded rear wall behind a foreground object!
         constexpr int W = 32, H = 32;
         tsdf_cam::TsdfCameraModel cam{};
-        cam.valid = true; cam.calib_residual_zero = true;
-        cam.width = W; cam.height = H;
-        cam.fx = 80.0f; cam.fy = 80.0f; cam.cx = 16.0f; cam.cy = 16.0f;
+        cam.valid = true;
+        cam.calib_residual_zero = true;
+        cam.width = W;
+        cam.height = H;
+        cam.fx = 80.0f;
+        cam.fy = 80.0f;
+        cam.cx = 16.0f;
+        cam.cy = 16.0f;
         cam.lens.kind = fast_lfs::rasterization::ProjectionKind::Pinhole;
-        cam.w2c[0] = 1.0f; cam.w2c[5] = 1.0f; cam.w2c[10] = 1.0f; cam.w2c[15] = 1.0f;
+        cam.w2c[0] = 1.0f;
+        cam.w2c[5] = 1.0f;
+        cam.w2c[10] = 1.0f;
+        cam.w2c[15] = 1.0f;
 
         std::vector<float> depth_h(W * H, 10.23f), mask_h(W * H, 1.0f);
         std::vector<float> nrm_h(3 * W * H, 0.0f), rgb_h(3 * W * H, 0.5f);
@@ -772,9 +814,15 @@ namespace {
         auto d_rgb = lfs::core::Tensor::from_vector(rgb_h, {3, H, W}, lfs::core::Device::CUDA);
 
         DepthSeedViewGpu vgpu{};
-        vgpu.cam = cam; vgpu.depth = d_depth.ptr<float>(); vgpu.normal = d_nrm.ptr<float>();
-        vgpu.rgb = d_rgb.ptr<float>(); vgpu.mask = d_mask.ptr<float>();
-        vgpu.width = W; vgpu.height = H; vgpu.anchor_model = 1; vgpu.anchor_scale = 1.0f;
+        vgpu.cam = cam;
+        vgpu.depth = d_depth.ptr<float>();
+        vgpu.normal = d_nrm.ptr<float>();
+        vgpu.rgb = d_rgb.ptr<float>();
+        vgpu.mask = d_mask.ptr<float>();
+        vgpu.width = W;
+        vgpu.height = H;
+        vgpu.anchor_model = 1;
+        vgpu.anchor_scale = 1.0f;
         vgpu.use_optical_axis_depth = true;
 
         std::vector<tsdf_kernels::TsdfSurfelOut> surfels(3);
@@ -884,7 +932,10 @@ namespace {
             f << "# Camera list\n1 PINHOLE " << W << " " << H << " " << F << " " << F << " " << (0.5f * W) << " " << (0.5f * H) << "\n";
         }
         // Build sparse outer-ring points on the plane z = 3.5 + 0.4 * x + 0.4 * y so the center is a genuine void.
-        struct Pt { int id; float x, y, z; };
+        struct Pt {
+            int id;
+            float x, y, z;
+        };
         std::vector<Pt> pts;
         int pid = 1;
         for (int iy = -24; iy <= 24; ++iy) {
@@ -1108,8 +1159,5 @@ namespace {
 
         fs::remove_all(root, ec);
     }
-
-
-
 
 } // namespace

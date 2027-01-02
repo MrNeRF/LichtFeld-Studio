@@ -2,8 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "kernels/tsdf_fusion.hpp"
 #include "core/cuda_error.hpp"
+#include "kernels/tsdf_fusion.hpp"
 
 #include <cmath>
 #include <cuda/atomic>
@@ -802,118 +802,118 @@ namespace lfs::training::tsdf_kernels {
             const float px_rad = 1.0f / f_eff;
 
             for (uint32_t tid = threadIdx.x; tid < static_cast<uint32_t>(kBlockVoxels); tid += blockDim.x) {
-            const int32_t lx = static_cast<int32_t>(tid & 7u);
-            const int32_t ly = static_cast<int32_t>((tid >> 3) & 7u);
-            const int32_t lz = static_cast<int32_t>(tid >> 6);
+                const int32_t lx = static_cast<int32_t>(tid & 7u);
+                const int32_t ly = static_cast<int32_t>((tid >> 3) & 7u);
+                const int32_t lz = static_cast<int32_t>(tid >> 6);
 
-            const float X[3] = {
-                grid.origin_x + (static_cast<float>(bc.bx * kBlockSide + lx) + 0.5f) * v,
-                grid.origin_y + (static_cast<float>(bc.by * kBlockSide + ly) + 0.5f) * v,
-                grid.origin_z + (static_cast<float>(bc.bz * kBlockSide + lz) + 0.5f) * v,
-            };
-            if (!inside_hull(grid, X[0], X[1], X[2]))
-                continue;
-
-            float px = 0.0f, py = 0.0f, d_x = 0.0f;
-            if (!project_world_point(view.cam, X, px, py, d_x))
-                continue;
-            if (!(d_x > min_valid_depth))
-                continue;
-            if (!inside_aperture_guard(view, px, py))
-                continue;
-            const int ix = static_cast<int>(floorf(px));
-            const int iy = static_cast<int>(floorf(py));
-            if (ix < 1 || iy < 1 || ix + 1 >= view.width || iy + 1 >= view.height)
-                continue;
-
-            // Check 4 nearest mask taps strictly inside mask & aperture.
-            if (view.mask != nullptr) {
-                const int x0 = static_cast<int>(floorf(px - 0.5f));
-                const int y0 = static_cast<int>(floorf(py - 0.5f));
-                if (x0 < 0 || y0 < 0 || x0 + 1 >= view.width || y0 + 1 >= view.height)
+                const float X[3] = {
+                    grid.origin_x + (static_cast<float>(bc.bx * kBlockSide + lx) + 0.5f) * v,
+                    grid.origin_y + (static_cast<float>(bc.by * kBlockSide + ly) + 0.5f) * v,
+                    grid.origin_z + (static_cast<float>(bc.bz * kBlockSide + lz) + 0.5f) * v,
+                };
+                if (!inside_hull(grid, X[0], X[1], X[2]))
                     continue;
-                const int w = view.width;
-                if (view.mask[y0 * w + x0] < mask_valid_threshold ||
-                    view.mask[y0 * w + x0 + 1] < mask_valid_threshold ||
-                    view.mask[(y0 + 1) * w + x0] < mask_valid_threshold ||
-                    view.mask[(y0 + 1) * w + x0 + 1] < mask_valid_threshold) {
+
+                float px = 0.0f, py = 0.0f, d_x = 0.0f;
+                if (!project_world_point(view.cam, X, px, py, d_x))
+                    continue;
+                if (!(d_x > min_valid_depth))
+                    continue;
+                if (!inside_aperture_guard(view, px, py))
+                    continue;
+                const int ix = static_cast<int>(floorf(px));
+                const int iy = static_cast<int>(floorf(py));
+                if (ix < 1 || iy < 1 || ix + 1 >= view.width || iy + 1 >= view.height)
+                    continue;
+
+                // Check 4 nearest mask taps strictly inside mask & aperture.
+                if (view.mask != nullptr) {
+                    const int x0 = static_cast<int>(floorf(px - 0.5f));
+                    const int y0 = static_cast<int>(floorf(py - 0.5f));
+                    if (x0 < 0 || y0 < 0 || x0 + 1 >= view.width || y0 + 1 >= view.height)
+                        continue;
+                    const int w = view.width;
+                    if (view.mask[y0 * w + x0] < mask_valid_threshold ||
+                        view.mask[y0 * w + x0 + 1] < mask_valid_threshold ||
+                        view.mask[(y0 + 1) * w + x0] < mask_valid_threshold ||
+                        view.mask[(y0 + 1) * w + x0 + 1] < mask_valid_threshold) {
+                        continue;
+                    }
+                }
+
+                float P_obs[3], nw[3], rw[3];
+                float d_obs = 0.0f, cos_inc = 0.0f;
+                if (!decode_pixel_surface(view, ix, iy, mask_valid_threshold, min_valid_depth,
+                                          P_obs, nw, rw, d_obs, cos_inc)) {
                     continue;
                 }
-            }
-
-            float P_obs[3], nw[3], rw[3];
-            float d_obs = 0.0f, cos_inc = 0.0f;
-            if (!decode_pixel_surface(view, ix, iy, mask_valid_threshold, min_valid_depth,
-                                      P_obs, nw, rw, d_obs, cos_inc)) {
-                continue;
-            }
-            if (!pixel_plane_continuous(view, ix, iy, P_obs, nw, d_obs,
-                                        v, mask_valid_threshold, min_valid_depth)) {
-                continue;
-            }
-
-            // Exact world-space oriented perpendicular signed distance:
-            // positive in front of surface (camera side), negative behind surface!
-            const float s_perp = nw[0] * (X[0] - P_obs[0]) +
-                                 nw[1] * (X[1] - P_obs[1]) +
-                                 nw[2] * (X[2] - P_obs[2]);
-            // Curless & Levoy (1996) guarded asymmetric perpendicular TSDF update:
-            //   - Behind surface (s_perp < -trunc): occluded -> DO NOTHING (zero erosion!).
-            //   - Narrow surface band (|s_perp| <= trunc): exact unbiased signed perpendicular distance.
-            //   - Guard zone (trunc < s_perp <= 1.25*trunc): neutral (zero bias on grazing road depth noise!).
-            //   - Confirmed open front free space (1.25*trunc < s_perp <= 4*trunc, strictly in front along ray,
-            //     non-grazing cos_inc >= 0.20): gentle +trunc push kills parallel floating ghost sheets!
-            if (!isfinite(s_perp) || s_perp < -grid.trunc_dist || s_perp > 4.0f * grid.trunc_dist)
-                continue;
-            const bool is_front_freespace = (s_perp > 1.25f * grid.trunc_dist);
-            if (s_perp > grid.trunc_dist && !is_front_freespace)
-                continue;
-            if (is_front_freespace && (d_x >= d_obs - 1.25f * grid.trunc_dist || cos_inc < 0.20f))
-                continue;
-            const float s_eff = is_front_freespace ? grid.trunc_dist : s_perp;
-
-            // Check orthogonal distance from voxel X to the pixel's viewing ray (P_obs, rw)
-            // rather than raw plane-tangent displacement (a voxel displaced by s_perp
-            // off a grazing road naturally shifts |s_perp|*tan(theta) along the road plane; the
-            // orthogonal ray-distance check preserves 100% of grazing road voxels while rejecting
-            // any unprojection mismatch!).
-            if (!is_front_freespace) {
-                const float ux = X[0] - P_obs[0];
-                const float uy = X[1] - P_obs[1];
-                const float uz = X[2] - P_obs[2];
-                const float along = ux * rw[0] + uy * rw[1] + uz * rw[2];
-                const float rx = ux - along * rw[0];
-                const float ry = uy - along * rw[1];
-                const float rz = uz - along * rw[2];
-                const float max_ray_off = fmaxf(1.5f * v, 1.5f * d_obs * px_rad);
-                if ((rx * rx + ry * ry + rz * rz) > max_ray_off * max_ray_off)
+                if (!pixel_plane_continuous(view, ix, iy, P_obs, nw, d_obs,
+                                            v, mask_valid_threshold, min_valid_depth)) {
                     continue;
-            }
+                }
 
-            // Discretization- and calibration-aware inverse-variance weight:
-            // Incorporates per-camera measured held-out relative residual plus physical angular/pitch
-            // uncertainty sigma_ang = 0.5 * sigma_rel_cam * d_obs, giving natural 1/d^2 falloff
-            // so close views dominate over distant grazing views without scene-specific distance caps.
-            const float sigma_rel_cam = fmaxf(view.depth_cal_sigma_rel, 0.015f);
-            const float sigma_d = fmaxf(sigma_rel_cam * d_obs, 0.5f * v);
-            const float sigma_ang = 0.5f * sigma_rel_cam * d_obs;
-            const float sigma_px = d_obs * px_rad;
-            const float sigma_perp2 = (sigma_d * cos_inc) * (sigma_d * cos_inc) +
-                                      sigma_ang * sigma_ang +
-                                      sigma_px * sigma_px +
-                                      (v * v) / 12.0f;
-            const float w_base = (sigma_perp2 > 0.0f) ? (1.0f / sigma_perp2) : 0.0f;
-            const float w = is_front_freespace ? (0.25f * w_base) : w_base;
+                // Exact world-space oriented perpendicular signed distance:
+                // positive in front of surface (camera side), negative behind surface!
+                const float s_perp = nw[0] * (X[0] - P_obs[0]) +
+                                     nw[1] * (X[1] - P_obs[1]) +
+                                     nw[2] * (X[2] - P_obs[2]);
+                // Curless & Levoy (1996) guarded asymmetric perpendicular TSDF update:
+                //   - Behind surface (s_perp < -trunc): occluded -> DO NOTHING (zero erosion!).
+                //   - Narrow surface band (|s_perp| <= trunc): exact unbiased signed perpendicular distance.
+                //   - Guard zone (trunc < s_perp <= 1.25*trunc): neutral (zero bias on grazing road depth noise!).
+                //   - Confirmed open front free space (1.25*trunc < s_perp <= 4*trunc, strictly in front along ray,
+                //     non-grazing cos_inc >= 0.20): gentle +trunc push kills parallel floating ghost sheets!
+                if (!isfinite(s_perp) || s_perp < -grid.trunc_dist || s_perp > 4.0f * grid.trunc_dist)
+                    continue;
+                const bool is_front_freespace = (s_perp > 1.25f * grid.trunc_dist);
+                if (s_perp > grid.trunc_dist && !is_front_freespace)
+                    continue;
+                if (is_front_freespace && (d_x >= d_obs - 1.25f * grid.trunc_dist || cos_inc < 0.20f))
+                    continue;
+                const float s_eff = is_front_freespace ? grid.trunc_dist : s_perp;
 
-            TsdfVoxel& vox = grid.blocks[bidx].voxel[tid];
-            vox.sum_ws += w * s_eff;
-            vox.sum_w += w;
-            vox.sum_ws2 += w * s_eff * s_eff;
-            if (!is_front_freespace) {
-                const uint32_t cnt = vox.support & kSupportCountMask;
-                if (cnt < kSupportCountMask)
-                    vox.support = (vox.support & kSfmAnchorBit) | (cnt + 1u);
-            }
+                // Check orthogonal distance from voxel X to the pixel's viewing ray (P_obs, rw)
+                // rather than raw plane-tangent displacement (a voxel displaced by s_perp
+                // off a grazing road naturally shifts |s_perp|*tan(theta) along the road plane; the
+                // orthogonal ray-distance check preserves 100% of grazing road voxels while rejecting
+                // any unprojection mismatch!).
+                if (!is_front_freespace) {
+                    const float ux = X[0] - P_obs[0];
+                    const float uy = X[1] - P_obs[1];
+                    const float uz = X[2] - P_obs[2];
+                    const float along = ux * rw[0] + uy * rw[1] + uz * rw[2];
+                    const float rx = ux - along * rw[0];
+                    const float ry = uy - along * rw[1];
+                    const float rz = uz - along * rw[2];
+                    const float max_ray_off = fmaxf(1.5f * v, 1.5f * d_obs * px_rad);
+                    if ((rx * rx + ry * ry + rz * rz) > max_ray_off * max_ray_off)
+                        continue;
+                }
+
+                // Discretization- and calibration-aware inverse-variance weight:
+                // Incorporates per-camera measured held-out relative residual plus physical angular/pitch
+                // uncertainty sigma_ang = 0.5 * sigma_rel_cam * d_obs, giving natural 1/d^2 falloff
+                // so close views dominate over distant grazing views without scene-specific distance caps.
+                const float sigma_rel_cam = fmaxf(view.depth_cal_sigma_rel, 0.015f);
+                const float sigma_d = fmaxf(sigma_rel_cam * d_obs, 0.5f * v);
+                const float sigma_ang = 0.5f * sigma_rel_cam * d_obs;
+                const float sigma_px = d_obs * px_rad;
+                const float sigma_perp2 = (sigma_d * cos_inc) * (sigma_d * cos_inc) +
+                                          sigma_ang * sigma_ang +
+                                          sigma_px * sigma_px +
+                                          (v * v) / 12.0f;
+                const float w_base = (sigma_perp2 > 0.0f) ? (1.0f / sigma_perp2) : 0.0f;
+                const float w = is_front_freespace ? (0.25f * w_base) : w_base;
+
+                TsdfVoxel& vox = grid.blocks[bidx].voxel[tid];
+                vox.sum_ws += w * s_eff;
+                vox.sum_w += w;
+                vox.sum_ws2 += w * s_eff * s_eff;
+                if (!is_front_freespace) {
+                    const uint32_t cnt = vox.support & kSupportCountMask;
+                    if (cnt < kSupportCountMask)
+                        vox.support = (vox.support & kSfmAnchorBit) | (cnt + 1u);
+                }
             }
         }
 
@@ -1050,8 +1050,12 @@ namespace lfs::training::tsdf_kernels {
                             if constexpr (WritePass) {
                                 local_c[local_n] = TsdfCrossing{
                                     pack_crossing_key(vx, vy, vz, axis),
-                                    Px, Py, Pz,
-                                    nrm_x, nrm_y, nrm_z,
+                                    Px,
+                                    Py,
+                                    Pz,
+                                    nrm_x,
+                                    nrm_y,
+                                    nrm_z,
                                     h_i,
                                     sigma_perp,
                                     0.5f * w_comb,
@@ -1608,9 +1612,15 @@ namespace lfs::training::tsdf_kernels {
                         atomicAdd(&stats->photo_validated_surfels, 1u);
                 }
                 out_surfels[out_idx] = TsdfSurfelOut{
-                    c.x, c.y, c.z,
-                    c.nx, c.ny, c.nz,
-                    r, g, b,
+                    c.x,
+                    c.y,
+                    c.z,
+                    c.nx,
+                    c.ny,
+                    c.nz,
+                    r,
+                    g,
+                    b,
                     c.spacing,
                     c.sigma_perp,
                     weight_out,
@@ -2426,9 +2436,13 @@ namespace lfs::training::tsdf_kernels {
                 }
             }
             const int gx = min(max(static_cast<int>(px * static_cast<float>(kCalZbufSide) /
-                                                    static_cast<float>(view.width)), 0), kCalZbufSide - 1);
+                                                    static_cast<float>(view.width)),
+                                   0),
+                               kCalZbufSide - 1);
             const int gy = min(max(static_cast<int>(py * static_cast<float>(kCalZbufSide) /
-                                                    static_cast<float>(view.height)), 0), kCalZbufSide - 1);
+                                                    static_cast<float>(view.height)),
+                                   0),
+                               kCalZbufSide - 1);
             atomicMin(&zbuf[gy * kCalZbufSide + gx], __float_as_uint(r_sfm));
         }
 
@@ -2490,9 +2504,13 @@ namespace lfs::training::tsdf_kernels {
                 }
             }
             const int gx = min(max(static_cast<int>(px * static_cast<float>(kCalZbufSide) /
-                                                    static_cast<float>(view.width)), 0), kCalZbufSide - 1);
+                                                    static_cast<float>(view.width)),
+                                   0),
+                               kCalZbufSide - 1);
             const int gy = min(max(static_cast<int>(py * static_cast<float>(kCalZbufSide) /
-                                                    static_cast<float>(view.height)), 0), kCalZbufSide - 1);
+                                                    static_cast<float>(view.height)),
+                                   0),
+                               kCalZbufSide - 1);
             const uint32_t zb = zbuf[gy * kCalZbufSide + gx];
             if (zb == kCalZbufFltMaxBits)
                 return false;

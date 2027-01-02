@@ -535,7 +535,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                                     const float sin_alpha = fminf(sqrtf(k2) * inv_q, 0.999999f);
                                     const float cos_alpha = sqrtf(fmaxf(1.0f - sin_alpha * sin_alpha, 0.0f));
                                     const float3 ref = (fabsf(q_hat.x) < 0.9f) ? make_float3(1.0f, 0.0f, 0.0f)
-                                                                             : make_float3(0.0f, 1.0f, 0.0f);
+                                                                               : make_float3(0.0f, 1.0f, 0.0f);
                                     float3 t1 = make_float3(
                                         q_hat.y * ref.z - q_hat.z * ref.y,
                                         q_hat.z * ref.x - q_hat.x * ref.z,

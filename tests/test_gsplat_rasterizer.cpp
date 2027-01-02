@@ -2749,7 +2749,9 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
     {
         auto cam = make_cam(depth_path, bin_mask_path);
         const lfs::training::DepthAnchorMaskPolicy pol{
-            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
         ASSERT_TRUE(anchors.contains("view.png"));
         ASSERT_TRUE(anchors.at("view.png").depth.valid);
@@ -2759,7 +2761,9 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
     {
         auto cam = make_cam(depth_path, bin_mask_path);
         const lfs::training::DepthAnchorMaskPolicy pol{
-            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = true, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = true,
+            .mask_threshold = 0.5f};
         const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
         ASSERT_TRUE(anchors.contains("view.png"));
         ASSERT_TRUE(anchors.at("view.png").depth.valid);
@@ -2769,7 +2773,9 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
     {
         auto cam = make_cam(depth_path, three_mask_path);
         const lfs::training::DepthAnchorMaskPolicy pol{
-            .mode = lfs::core::param::MaskMode::SegmentAndIgnore, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::SegmentAndIgnore,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
         ASSERT_TRUE(anchors.contains("view.png"));
         ASSERT_TRUE(anchors.at("view.png").depth.valid);
@@ -2779,7 +2785,9 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
     {
         auto cam = make_cam(uniform_depth_path, directory / "does_not_exist.png");
         const lfs::training::DepthAnchorMaskPolicy pol{
-            .mode = lfs::core::param::MaskMode::None, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::None,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
         ASSERT_TRUE(anchors.contains("view.png"));
         ASSERT_TRUE(anchors.at("view.png").depth.valid);
@@ -2841,7 +2849,9 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
         cam_m2->set_mask_tensor(Tensor::zeros({height, width}, Device::CPU));
         const auto seed_fp = lfs::training::computeAnchorSeedFingerprint(means);
         const lfs::training::DepthAnchorMaskPolicy pol_ig{
-            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.5f};
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = false,
+            .mask_threshold = 0.5f};
         const auto fp_m1 = lfs::training::computeAnchorFingerprint(seed_fp, {cam_m1}, -1, 0, {}, true, pol_ig);
         const auto fp_m2 = lfs::training::computeAnchorFingerprint(seed_fp, {cam_m2}, -1, 0, {}, true, pol_ig);
         EXPECT_NE(fp_m1.hash, fp_m2.hash);
@@ -2858,7 +2868,8 @@ TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
             const uint32_t img_bytes = row_bytes * static_cast<uint32_t>(height);
             const uint32_t file_bytes = 54u + img_bytes;
             std::vector<uint8_t> bmp(file_bytes, 0u);
-            bmp[0] = 'B'; bmp[1] = 'M';
+            bmp[0] = 'B';
+            bmp[1] = 'M';
             std::memcpy(bmp.data() + 2, &file_bytes, 4);
             const uint32_t off = 54u, dib = 40u;
             const int32_t bw = width, bh = height;

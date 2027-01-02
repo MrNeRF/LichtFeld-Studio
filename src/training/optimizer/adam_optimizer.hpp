@@ -6,8 +6,8 @@
 
 #include "core/splat_data.hpp"
 #include "lfs/training/camera_clearance.cuh"
-#include "lfs/training/support_envelope.cuh"
 #include "lfs/training/fastgs_phase_memory.hpp"
+#include "lfs/training/support_envelope.cuh"
 #include <array>
 #include <atomic>
 #include <cstdint>

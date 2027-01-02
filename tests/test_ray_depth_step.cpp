@@ -486,7 +486,7 @@ namespace {
 
         // 7. Supported local cell deeper than global floor_cut: local finite h_cut must NOT be
         //    falsely overridden by global floor_h - floor_margin (e.g. a real sunken depression).
-        grid[0] = -12.0f; // cell (u in [-2,-1], v in [-2,-1]) allows down to Y=+12.0m
+        grid[0] = -12.0f;                                   // cell (u in [-2,-1], v in [-2,-1]) allows down to Y=+12.0m
         const float sunken_start[3] = {-1.5f, 8.5f, -1.5f}; // Y=+8.5m -> +9.35m (below floor_cut Y=+8m, above local h_cut Y=+12m)
         EXPECT_TRUE(ray_depth::outward_move_allowed(sunken_start, anchor, camera, std::log(1.1f), kFarLimit, &env));
         EXPECT_FALSE(mrnf_strategy::is_buried_below_support_envelope(env, -1.5f, 9.35f, -1.5f));

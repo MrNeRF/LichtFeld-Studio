@@ -52,7 +52,7 @@ namespace lfs::training::tsdf_kernels {
         TsdfBlockCoord* block_coords = nullptr;
         uint32_t* block_count = nullptr;
         uint32_t* overflow = nullptr;
-        uint32_t table_mask = 0;     // table_capacity - 1 (power of two)
+        uint32_t table_mask = 0; // table_capacity - 1 (power of two)
         uint32_t block_capacity = 0;
         float origin_x = 0.0f;
         float origin_y = 0.0f;
@@ -162,8 +162,8 @@ namespace lfs::training::tsdf_kernels {
         uint32_t camera_uid,
         float mask_valid_threshold,
         float min_valid_depth,
-        uint32_t* d_coarse_zbuf, // [512 * 512] uint32 scratch
-        uint8_t* d_valid_flags,  // [n_sfm] uint8 scratch
+        uint32_t* d_coarse_zbuf,  // [512 * 512] uint32 scratch
+        uint8_t* d_valid_flags,   // [n_sfm] uint8 scratch
         uint32_t* d_block_counts, // [ceil(n_sfm / 256)] uint32 scratch
         TsdfDepthCalSample* d_out_samples,
         uint32_t* d_out_count,
@@ -225,9 +225,9 @@ namespace lfs::training::tsdf_kernels {
     // Legacy single-tile Pass-0 anchor allocation + deterministic stamping wrapper (for unit tests).
     bool launch_tsdf_anchor_sfm(
         const TsdfGridDevice& grid,
-        const float* d_positions,  // [N, 3]
-        const float* d_normals,    // [N, 3] unit world normals oriented toward cameras
-        const float* d_planarity,  // [N] in [0, 1]
+        const float* d_positions, // [N, 3]
+        const float* d_normals,   // [N, 3] unit world normals oriented toward cameras
+        const float* d_planarity, // [N] in [0, 1]
         uint32_t n_points,
         float min_planarity,
         cudaStream_t stream);
@@ -299,10 +299,10 @@ namespace lfs::training::tsdf_kernels {
     struct TsdfRayStateCounts {
         uint64_t finite = 0;
         uint64_t infinity = 0;
-        uint64_t excl_open_leak = 0;    // seal == -2.0f with finite DA3 depth
-        uint64_t excl_gap_leak = 0;     // seal == -0.25f (bare-tree gap) with finite DA3 depth
-        uint64_t excl_dome_leak = 0;    // seal == -0.05f (sky-dome match) with finite DA3 depth
-        uint64_t excl_border_leak = 0;  // seal == 0.0f / other non-FG with finite DA3 depth
+        uint64_t excl_open_leak = 0;   // seal == -2.0f with finite DA3 depth
+        uint64_t excl_gap_leak = 0;    // seal == -0.25f (bare-tree gap) with finite DA3 depth
+        uint64_t excl_dome_leak = 0;   // seal == -0.05f (sky-dome match) with finite DA3 depth
+        uint64_t excl_border_leak = 0; // seal == 0.0f / other non-FG with finite DA3 depth
     };
 
     // Classify per-pixel RayState (Unknown / Finite / Infinity) using verified BackgroundSH
@@ -315,11 +315,11 @@ namespace lfs::training::tsdf_kernels {
     // and zero front SfM hit.
     bool launch_tsdf_classify_ray_states(
         const DepthSeedViewGpu& view,
-        const uint8_t* d_sky_fg_bwd,   // optional [H, W] uint8 (0 = verified open sky, != 0 = FG/HOLD)
-        const uint64_t* d_front_hits,  // optional [H, W] uint64 front hits
+        const uint8_t* d_sky_fg_bwd,  // optional [H, W] uint8 (0 = verified open sky, != 0 = FG/HOLD)
+        const uint64_t* d_front_hits, // optional [H, W] uint64 front hits
         float mask_valid_threshold,
         float min_valid_depth,
-        uint8_t* d_out_ray_state,      // [H, W] uint8 DepthSeedRayState
+        uint8_t* d_out_ray_state, // [H, W] uint8 DepthSeedRayState
         cudaStream_t stream,
         const float* d_sky_seal_depth = nullptr, // optional [H, W] float32 BackgroundSH seal_depth
         bool sky_path_active = false,
@@ -353,7 +353,7 @@ namespace lfs::training::tsdf_kernels {
         float min_valid_depth,
         const TsdfSurfelOut* d_surfels,
         uint32_t num_surfels,
-        uint64_t* d_obs_back_hits, // [view.width * view.height] uint64 scratch
+        uint64_t* d_obs_back_hits,    // [view.width * view.height] uint64 scratch
         uint32_t* d_joint_extra_free, // [num_surfels] accumulated extra free votes
         cudaStream_t stream,
         const uint64_t* d_front_hits = nullptr,

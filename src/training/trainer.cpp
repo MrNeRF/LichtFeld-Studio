@@ -8,6 +8,7 @@
 #include "components/calibration_correction.hpp"
 #include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
+#include "components/depth_seed_init.hpp"
 #include "components/equirect_yaw.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
@@ -32,7 +33,6 @@
 #include "core/environment.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
-#include "components/depth_seed_init.hpp"
 #include "core/exif.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
@@ -14054,8 +14054,7 @@ namespace lfs::training {
                                     step_params.surface_consistent_depth,
                                     coarse_active ? coarse_stage.width : 0,
                                     coarse_active ? coarse_stage.height : 0,
-                                    /*reserve_color_mean=*/(fused_extra_gradients.sky_nullspace_reg_weight > 0.0f &&
-                                                            fused_extra_gradients.sky_sh_coeffs != nullptr) ||
+                                    /*reserve_color_mean=*/(fused_extra_gradients.sky_nullspace_reg_weight > 0.0f && fused_extra_gradients.sky_sh_coeffs != nullptr) ||
                                         fused_extra_gradients.window_expected_alpha != nullptr,
                                     /*reserve_edge=*/fused_extra_gradients.edge_score_out != nullptr);
                                 if (rasterize_result) {
@@ -18259,7 +18258,7 @@ namespace lfs::training {
                 eval_ppisp_nearest_.store(0);
                 eval_ppisp_nearest_exif_.store(0);
                 eval_shared_calib_applied_.store(0);
-        eval_bilateral_transfer_applied_.store(0);
+                eval_bilateral_transfer_applied_.store(0);
                 if (had_appearance)
                     reset_evaluation_appearance();
             });

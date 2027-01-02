@@ -35,14 +35,14 @@ namespace lfs::training {
 
     struct DepthSeedViewGpu {
         tsdf_cam::TsdfCameraModel cam{};
-        const float* depth = nullptr;     // [H, W] float32 prior
-        const float* normal = nullptr;    // [3, H, W] float32 OpenCV camera-space unit normals
-        const float* rgb = nullptr;       // [3, H, W] float32 RGB in [0, 1]
-        const float* mask = nullptr;      // [H, W] float32 in [0, 1] (nullptr => all valid)
+        const float* depth = nullptr;       // [H, W] float32 prior
+        const float* normal = nullptr;      // [3, H, W] float32 OpenCV camera-space unit normals
+        const float* rgb = nullptr;         // [3, H, W] float32 RGB in [0, 1]
+        const float* mask = nullptr;        // [H, W] float32 in [0, 1] (nullptr => all valid)
         const uint8_t* ray_state = nullptr; // optional [H, W] DepthSeedRayState
         int width = 0;
         int height = 0;
-        int anchor_model = 0;             // 0 = disparity, 1 = linear depth
+        int anchor_model = 0; // 0 = disparity, 1 = linear depth
         float anchor_scale = 0.0f;
         float anchor_shift = 0.0f;
         float anchor_floor = 0.0f;

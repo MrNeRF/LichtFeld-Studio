@@ -137,14 +137,14 @@ namespace lfs::training::mrnf_strategy {
         float cam_centroid_x = 0.0f;                  // training camera hull centroid
         float cam_centroid_y = 0.0f;
         float cam_centroid_z = 0.0f;
-        float orbit_radius = 0.0f;                    // raw max_c ||c - centroid|| for exterior classification
-        float cam_max_radius = 0.0f;                  // conservative upper bound on max_c ||c - centroid|| for d_max
-        float min_focal_px = 0.0f;                    // min_c min_sensor sigma_min(J_pixel) at active res (<= 0 disables)
-        float rs_omega_shear = 0.0f;                  // max rolling-shutter rotational scanline compression factor
-        float rs_dt_shear = 0.0f;                     // max rolling-shutter translational scanline compression (m)
-        float min_sigma_px = 0.75f;                   // lower bound on minor-axis screen sigma (px); reach_lb(0.75) = 0.582 >> 0.40
-        bool mip_filter = true;                       // conservative default; runtime sets actual _params->mip_filter
-        bool terminal_audit = false;                  // true at final post-polish step (0 recovery steps remaining)
+        float orbit_radius = 0.0f;   // raw max_c ||c - centroid|| for exterior classification
+        float cam_max_radius = 0.0f; // conservative upper bound on max_c ||c - centroid|| for d_max
+        float min_focal_px = 0.0f;   // min_c min_sensor sigma_min(J_pixel) at active res (<= 0 disables)
+        float rs_omega_shear = 0.0f; // max rolling-shutter rotational scanline compression factor
+        float rs_dt_shear = 0.0f;    // max rolling-shutter translational scanline compression (m)
+        float min_sigma_px = 0.75f;  // lower bound on minor-axis screen sigma (px); reach_lb(0.75) = 0.582 >> 0.40
+        bool mip_filter = true;      // conservative default; runtime sets actual _params->mip_filter
+        bool terminal_audit = false; // true at final post-polish step (0 recovery steps remaining)
     };
 
 #ifdef __CUDACC__
@@ -542,10 +542,10 @@ namespace lfs::training::mrnf_strategy {
         const float* ray_depth_state = nullptr; // [N, 6]
         const float* signed_evidence = nullptr; // [N, kStateStride] SERV-inspired signed multiview evidence
         OccludedCloudFilterParams cloud_filter{};
-        float giant_log_size_floor = 0.0f;      // log(6 * median_scale)
-        float ray_min_depth = 0.0f;             // 0.5 * floor_margin for DDA crossing
-        float ray_min_plunge_tan = 0.20f;       // plunge guard sparing shallow horizons
-        float faint_opacity_cutoff = 0.05f;     // faint buried giants get zero need
+        float giant_log_size_floor = 0.0f;  // log(6 * median_scale)
+        float ray_min_depth = 0.0f;         // 0.5 * floor_margin for DDA crossing
+        float ray_min_plunge_tan = 0.20f;   // plunge guard sparing shallow horizons
+        float faint_opacity_cutoff = 0.05f; // faint buried giants get zero need
     };
 
     void launch_fold_need(

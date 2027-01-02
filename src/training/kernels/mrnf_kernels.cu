@@ -793,7 +793,8 @@ namespace lfs::training::mrnf_strategy {
                 eff_scale_decay *= (0.15f + 0.85f * fmaxf(1.0f - op_s * op_s, 0.0f));
             }
             return 1.0f - eff_scale_decay * t_shrink_scale;
-        }() : 1.0f;
+        }()
+                                                            : 1.0f;
 
         float vert_shrink[3] = {1.0f, 1.0f, 1.0f};
         if (apply_protrusion_flatten) {

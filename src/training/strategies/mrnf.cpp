@@ -2907,7 +2907,7 @@ namespace lfs::training {
                 n);
         }
         Tensor slab_split_mask;
-        const auto read_packed_counts = [&](int64_t (&out)[4], const char*) {
+        const auto read_packed_counts = [&](int64_t(&out)[4], const char*) {
             const cudaStream_t s = lfs::core::getCurrentCUDAStream();
             LFS_CUDA_CHECK_MSG(
                 cudaMemcpyAsync(out, _refine_counts_dev.ptr<int64_t>(),
