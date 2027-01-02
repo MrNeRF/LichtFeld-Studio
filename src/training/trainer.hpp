@@ -989,6 +989,15 @@ namespace lfs::training {
         [[nodiscard]] bool normal_supervision_active(int iter) const {
             return params_.optimization.normal_supervision_active(iter);
         }
+        [[nodiscard]] bool is_lidar_training_mode() const noexcept {
+            return lidar_priors_active_ ||
+                   params_.optimization.use_lidar_priors ||
+                   params_.optimization.lidar_solid_field ||
+                   params_.optimization.lidar_depth_weight > 0.0f ||
+                   lfs::core::param::canonical_training_profile_name(
+                       params_.optimization.training_profile) ==
+                       lfs::core::param::kTrainingProfileLidar;
+        }
 
         // Cleanup method for re-initialization
         void cleanup();
@@ -1757,6 +1766,7 @@ namespace lfs::training {
         std::expected<void, std::string> harvestLossReadbacks(bool drain, bool in_controller_phase);
 
         int invisible_iteration_streak_ = 0;
+        bool depth_seed_init_completed_ = false;
         [[nodiscard]] std::optional<lfs::Error> check_invisible_iteration(int iter);
 
         // Python control scripts (file paths) to execute before training starts

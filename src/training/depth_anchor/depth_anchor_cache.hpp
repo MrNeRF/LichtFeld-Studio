@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
+#include "core/parameters.hpp"
 #include "training/kernels/depth_loss.hpp"
 
 #include <cstdint>
@@ -71,6 +73,30 @@ namespace lfs::training {
     [[nodiscard]] std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
         const lfs::core::Camera& cam, int tile_x, int tile_y);
 
+    // Mask filtering semantics applied when sampling depth priors for anchor calibration,
+    // matching training's mask_policy.hpp contract.
+    struct DepthAnchorMaskPolicy {
+        lfs::core::param::MaskMode mode = lfs::core::param::MaskMode::Ignore;
+        bool invert_masks = false;
+        float mask_threshold = 0.5f;
+        bool use_alpha_as_mask = false;
+    };
+
+    // Content-safe mask decoder shared by depth-anchor fitting and Step-0 volumetric TSDF:
+    // decodes disk-backed explicit masks and RGBA alpha masks directly from disk (bypassing
+    // CacheLoader's size+mtime cache) with Camera::mask_prior-identical quantization,
+    // inversion order, undistortion, and already-resized in-memory mask preservation.
+    [[nodiscard]] lfs::core::Tensor loadFreshCameraMaskForPrior(
+        const lfs::core::Camera& cam,
+        int resize_factor,
+        int max_width,
+        bool invert_mask,
+        float mask_threshold,
+        bool binarize_mask,
+        bool apply_undistortion,
+        lfs::core::MaskSampling sampling,
+        bool use_alpha_as_mask);
+
     using DepthAnchorProgress = std::function<void(std::size_t done, std::size_t total)>;
     [[nodiscard]] std::string depthAnchorCameraKey(const lfs::core::Camera& camera);
     [[nodiscard]] RawDepthAnchorMap computeRawDepthAnchors(
@@ -78,10 +104,12 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         int resize_factor,
         int max_width,
-        const DepthAnchorProgress& progress = {}, bool native = true);
+        const DepthAnchorProgress& progress = {},
+        bool native = true,
+        const DepthAnchorMaskPolicy& mask_policy = {});
 
     // Fingerprints the fit's seed geometry, camera observations, intrinsics,
-    // pose, and depth-file metadata and content. Startup only: the cloud is
+    // pose, mask policy, and depth-file metadata and content. Startup only: the cloud is
     // copied to the host once. Different cloud subsets conservatively miss.
     [[nodiscard]] std::uint64_t computeAnchorSeedFingerprint(const lfs::core::Tensor& means);
     [[nodiscard]] DepthAnchorFingerprint computeAnchorFingerprint(
@@ -89,7 +117,9 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         int resize_factor,
         int max_width,
-        const DepthAnchorProgress& progress = {}, bool native = true);
+        const DepthAnchorProgress& progress = {},
+        bool native = true,
+        const DepthAnchorMaskPolicy& mask_policy = {});
 
     [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
         const std::uint64_t seed_fingerprint,
@@ -102,8 +132,10 @@ namespace lfs::training {
         const lfs::core::Tensor& means,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         const int resize_factor = -1,
-        const int max_width = 0) {
-        return computeAnchorFingerprint(computeAnchorSeedFingerprint(means), cameras, resize_factor, max_width);
+        const int max_width = 0,
+        const DepthAnchorMaskPolicy& mask_policy = {}) {
+        return computeAnchorFingerprint(
+            computeAnchorSeedFingerprint(means), cameras, resize_factor, max_width, {}, true, mask_policy);
     }
 
     // Sidecar lives next to the depth priors it aligns: derived from the shared

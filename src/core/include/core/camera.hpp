@@ -334,6 +334,16 @@ namespace lfs::core {
             float z = 0.0f;
         };
 
+        // Convention of exported 2D sparse observations relative to rolling-shutter motion:
+        // - Unknown: not declared by sidecar (legacy datasets).
+        // - RawSensor: raw distorted/measured sensor pixels captured at row readout time.
+        // - FrameCenterCompensated: 2D pixels shifted in-place to frame-center time (t=0).
+        enum class SfmObservationConvention : std::uint8_t {
+            Unknown = 0,
+            RawSensor = 1,
+            FrameCenterCompensated = 2,
+        };
+
         // Observations stored in a project and decoded on first use.
         class SfmObservationSource {
         public:
@@ -344,11 +354,19 @@ namespace lfs::core {
 
         void set_sfm_observations(std::vector<SfmObservation> observations) {
             _sfm_observations = std::move(observations);
+            _sfm_observation_point3d_ids.clear();
+            _sfm_observation_source.reset();
+        }
+        void set_sfm_observations(std::vector<SfmObservation> observations,
+                                  std::vector<std::int64_t> point3d_ids) {
+            _sfm_observations = std::move(observations);
+            _sfm_observation_point3d_ids = std::move(point3d_ids);
             _sfm_observation_source.reset();
         }
         void set_sfm_observation_source(std::shared_ptr<const SfmObservationSource> source,
                                         const Uuid& camera_node, std::size_t count) {
             _sfm_observations.clear();
+            _sfm_observation_point3d_ids.clear();
             _sfm_observation_source = std::move(source);
             _sfm_observation_node = camera_node;
             _sfm_observation_count = count;
@@ -357,11 +375,20 @@ namespace lfs::core {
             return _sfm_observation_source ? _sfm_observation_source->observations(_sfm_observation_node)
                                            : _sfm_observations;
         }
+        [[nodiscard]] const std::vector<std::int64_t>& sfm_observation_point3d_ids() const noexcept {
+            return _sfm_observation_point3d_ids;
+        }
         [[nodiscard]] std::size_t sfm_observation_count() const noexcept {
             return _sfm_observation_source ? _sfm_observation_count : _sfm_observations.size();
         }
         [[nodiscard]] const SfmObservationSource* sfm_observation_source() const noexcept {
             return _sfm_observation_source.get();
+        }
+        void set_sfm_observation_convention(SfmObservationConvention convention) noexcept {
+            _sfm_observation_convention = convention;
+        }
+        [[nodiscard]] SfmObservationConvention sfm_observation_convention() const noexcept {
+            return _sfm_observation_convention;
         }
 
         // Rewrites image/mask/depth/normal paths that live under old_root to the same
@@ -583,9 +610,11 @@ namespace lfs::core {
         mutable cudaStream_t _stream = nullptr;
 
         std::vector<SfmObservation> _sfm_observations;
+        std::vector<std::int64_t> _sfm_observation_point3d_ids;
         std::shared_ptr<const SfmObservationSource> _sfm_observation_source;
         Uuid _sfm_observation_node{};
         std::size_t _sfm_observation_count = 0;
+        SfmObservationConvention _sfm_observation_convention = SfmObservationConvention::Unknown;
     };
     inline float focal2fov(float focal, int pixels) {
         return 2.0f * std::atan(pixels / (2.0f * focal));

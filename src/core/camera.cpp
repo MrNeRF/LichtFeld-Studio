@@ -356,9 +356,11 @@ namespace lfs::core {
             view->_mask_revision = _mask_revision;
         }
         view->_sfm_observations = _sfm_observations;
+        view->_sfm_observation_point3d_ids = _sfm_observation_point3d_ids;
         view->_sfm_observation_source = _sfm_observation_source;
         view->_sfm_observation_node = _sfm_observation_node;
         view->_sfm_observation_count = _sfm_observation_count;
+        view->_sfm_observation_convention = _sfm_observation_convention;
         view->adopt_undistortion(params, UndistortDestination::Calibration);
         view->prepare_undistortion();
         view->restore_image_dimensions(view->camera_width(), view->camera_height(), false);
@@ -441,9 +443,11 @@ namespace lfs::core {
           _undistort_destination(other._undistort_destination),
           _undistort_params(other._undistort_params),
           _sfm_observations(std::move(other._sfm_observations)),
+          _sfm_observation_point3d_ids(std::move(other._sfm_observation_point3d_ids)),
           _sfm_observation_source(std::move(other._sfm_observation_source)),
           _sfm_observation_node(other._sfm_observation_node),
-          _sfm_observation_count(other._sfm_observation_count) {
+          _sfm_observation_count(other._sfm_observation_count),
+          _sfm_observation_convention(other._sfm_observation_convention) {
         {
             const std::lock_guard lock(other._stream_mutex);
             _stream = other._stream;
@@ -537,9 +541,11 @@ namespace lfs::core {
             _undistort_destination = other._undistort_destination;
             _undistort_params = other._undistort_params;
             _sfm_observations = std::move(other._sfm_observations);
+            _sfm_observation_point3d_ids = std::move(other._sfm_observation_point3d_ids);
             _sfm_observation_source = std::move(other._sfm_observation_source);
             _sfm_observation_node = other._sfm_observation_node;
             _sfm_observation_count = other._sfm_observation_count;
+            _sfm_observation_convention = other._sfm_observation_convention;
 
             other._mask_loaded = false;
             other._rolling_shutter = {};
@@ -575,9 +581,11 @@ namespace lfs::core {
             _mask_asset_owner = other._mask_asset_owner;
         }
         _sfm_observations = other._sfm_observations;
+        _sfm_observation_point3d_ids = other._sfm_observation_point3d_ids;
         _sfm_observation_source = other._sfm_observation_source;
         _sfm_observation_node = other._sfm_observation_node;
         _sfm_observation_count = other._sfm_observation_count;
+        _sfm_observation_convention = other._sfm_observation_convention;
         {
             const std::lock_guard prior_lock(other._prior_mutex);
             const std::lock_guard intr_lock(other._intrinsics_mutex);

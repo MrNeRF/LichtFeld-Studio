@@ -2020,7 +2020,9 @@ namespace lfs::training {
         // resume rebuilds the same support.
         install.keep_initial_point_cloud =
             evalMaskNeedsInitialPoints(params) || params.optimization.use_lidar_priors ||
-            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere;
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere ||
+            point_cloud_to_use.has_surface_seeds ||
+            point_cloud_to_use.tracked_sfm_cloud != nullptr;
         return std::optional<TrainingModelGraphInstall>{std::move(install)};
     }
 

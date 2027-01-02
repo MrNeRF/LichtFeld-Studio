@@ -32,6 +32,7 @@
 #include "core/environment.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
+#include "components/depth_seed_init.hpp"
 #include "core/exif.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
@@ -5817,7 +5818,22 @@ namespace lfs::training {
         lfs::core::Tensor means;
         const char* geometry = "initial point cloud";
         if (!resumed) {
-            means = strategy_->get_model().means();
+            const bool allow_tracked =
+                !is_lidar_training_mode() && !params_.optimization.random &&
+                !params_.optimization.colors_only &&
+                params_.optimization.noise_infill_mesh.empty() &&
+                !(params_.init_path.has_value() && !params_.init_path->empty()) &&
+                params_.add_splat_paths.empty();
+            const auto sfm_ref = (allow_tracked && scene_) ? scene_->getInitialPointCloud()
+                                                           : std::shared_ptr<lfs::core::PointCloud>{};
+            if (sfm_ref && sfm_ref->tracked_sfm_cloud &&
+                sfm_ref->tracked_sfm_cloud->size() >= 3 &&
+                sfm_ref->tracked_sfm_cloud->means.is_valid()) {
+                means = sfm_ref->tracked_sfm_cloud->means.as_dtype(lfs::core::DataType::Float32).contiguous();
+                geometry = "tracked multi-view SfM landmarks";
+            } else {
+                means = strategy_->get_model().means();
+            }
             if (!means.is_valid() || means.numel() == 0) {
                 LOG_WARN("Depth anchors: no initial point cloud available; depth supervision is disabled without anchors");
                 return;
@@ -5843,6 +5859,12 @@ namespace lfs::training {
             cameras.push_back(group.photograph);
         const auto sidecar = depthAnchorSidecarPath(cameras);
 
+        const DepthAnchorMaskPolicy anchor_mask_policy{
+            .mode = params_.optimization.mask_mode,
+            .invert_masks = params_.optimization.invert_masks,
+            .mask_threshold = params_.optimization.mask_threshold,
+            .use_alpha_as_mask = params_.optimization.use_alpha_as_mask,
+        };
         DepthAnchorFingerprint fingerprint;
         double fingerprint_ms = 0.0;
         double source_ms = 0.0;
@@ -5858,7 +5880,7 @@ namespace lfs::training {
                         if (file == 1 || file == total || file % 256 == 0)
                             LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
                     },
-                    !params_.optimization.gut);
+                    !params_.optimization.gut, anchor_mask_policy);
                 fingerprint_ms += phase_ms(start);
             }
             nvtxRangePush("depth_anchors/read_sidecar");
@@ -5879,7 +5901,17 @@ namespace lfs::training {
             const auto source = getParams();
             auto loaded = loadInitialPointCloud(source, scene_->getTrainingDataOrigin());
             if (loaded && *loaded && (*loaded)->means.is_valid() && (*loaded)->means.numel() > 0) {
-                means = (*loaded)->means.as_dtype(lfs::core::DataType::Float32).contiguous();
+                const bool use_tracked_anchors =
+                    !is_lidar_training_mode() && !source.optimization.random &&
+                    !source.optimization.colors_only &&
+                    source.optimization.noise_infill_mesh.empty() &&
+                    !(source.init_path.has_value() && !source.init_path->empty()) &&
+                    source.add_splat_paths.empty() &&
+                    (*loaded)->tracked_sfm_cloud &&
+                    (*loaded)->tracked_sfm_cloud->size() >= 3 &&
+                    (*loaded)->tracked_sfm_cloud->means.is_valid();
+                const auto& anchor_src = use_tracked_anchors ? (*loaded)->tracked_sfm_cloud->means : (*loaded)->means;
+                means = anchor_src.as_dtype(lfs::core::DataType::Float32).contiguous();
                 seed = computeAnchorSeedFingerprint(means);
                 const auto& opt = source.optimization;
                 const bool legacy_geometry_unverified =
@@ -5925,7 +5957,7 @@ namespace lfs::training {
                         if (started == 1 || started == total || started % 256 == 0)
                             LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);
                     },
-                    !params_.optimization.gut);
+                    !params_.optimization.gut, anchor_mask_policy);
             }
             source_ms = phase_ms(compute_start);
             if (!sidecar.empty() && !writeDepthAnchorSidecar(sidecar, raw, fingerprint)) {
@@ -6626,6 +6658,8 @@ namespace lfs::training {
                 LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
                          params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
+            depth_anchors_.clear();
+            depth_anchor_fit_attempted_ = false;
 
             // A staged startup trainer does not yet own process-wide training state.
             if (!defer_initial_publication)
@@ -6879,6 +6913,7 @@ namespace lfs::training {
             physical_lens_slots_.clear();
             skybox_.reset();
             clear_skybox_snapshot();
+            depth_seed_init_completed_ = false;
             if (auto result = initialize_bilateral_grid(); !result) {
                 return std::unexpected(result.error());
             }
@@ -11443,8 +11478,11 @@ namespace lfs::training {
             for (size_t mp = 0; mp < n_mask_probes; ++mp) {
                 const size_t midx = (n_mask_probes == 1) ? 0 : (mp * (cams.size() - 1)) / (n_mask_probes - 1);
                 try {
-                    auto sample_mask = const_cast<lfs::core::Camera*>(cams[midx])->read_mask_prior(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                                                                   /*invert_mask=*/false, params_.optimization.mask_threshold, /*binarize=*/true);
+                    auto sample_mask = loadFreshCameraMaskForPrior(
+                        *cams[midx], params_.dataset.resize_factor, params_.dataset.max_width,
+                        /*invert_mask=*/false, params_.optimization.mask_threshold, /*binarize=*/true,
+                        /*apply_undistortion=*/true, lfs::core::MaskSampling::Continuous,
+                        params_.optimization.use_alpha_as_mask);
                     if (sample_mask.is_valid() && sample_mask.numel() > 0) {
                         auto mask_cpu = sample_mask.cpu().contiguous();
                         const int mh = static_cast<int>(mask_cpu.ndim() == 3 ? mask_cpu.shape()[1] : mask_cpu.shape()[0]);
@@ -18827,6 +18865,242 @@ namespace lfs::training {
                 LOG_INFO("Images carry alpha: targets are composited over the training background");
             }
             evaluate_solid_bg_hole_sealing();
+
+            // Clean, source-agnostic Step-0 C5 Volumetric TSDF gap-fill initialization:
+            // Fills genuine spatial voids (>= 2*h from existing sparse SfM/SLAM points) with
+            // multi-view free-space-verified surfels whenever depth + normal priors exist on disk,
+            // while keeping master's MRNF training pipeline intact (ZERO custom training losses,
+            // skipped on LiDAR profiles and when surface_seeds.ply was already merged).
+            {
+                const bool is_lidar_mode = is_lidar_training_mode();
+                const bool can_tsdf_gapfill =
+                    !is_lidar_mode &&
+                    !params_.optimization.gut && !params_.optimization.random &&
+                    !params_.optimization.colors_only &&
+                    params_.optimization.noise_infill_mesh.empty() &&
+                    !params_.temporal_training && !temporal_range_.has_value() &&
+                    !depth_seed_init_completed_ &&
+                    current_iteration_.load(std::memory_order_relaxed) == 0 &&
+                    !params_.resume_checkpoint.has_value() &&
+                    !params_.resume_project.has_value() &&
+                    !params_.init_path.has_value() &&
+                    params_.add_splat_paths.empty() &&
+                    !params_.evaluate_only &&
+                    strategy_ && train_dataset_;
+
+                if (can_tsdf_gapfill) {
+                    std::vector<std::shared_ptr<lfs::core::Camera>> tsdf_photographs = training_photographs_vec;
+                    if (tsdf_photographs.empty()) {
+                        if (auto grouped = lfs::core::group_camera_views(
+                                train_dataset_->get_cameras(), scene_->getAllCameras())) {
+                            tsdf_photographs.reserve(grouped->size());
+                            for (const auto& [photo, drawn] : *grouped) {
+                                tsdf_photographs.push_back(photo);
+                                for (const auto& view : drawn) {
+                                    if (view && photo && view != photo) {
+                                        if (!view->has_depth() && photo->has_depth())
+                                            view->set_depth_path(photo->depth_path());
+                                        if (!view->has_normal() && photo->has_normal())
+                                            view->set_normal_path(photo->normal_path());
+                                    }
+                                }
+                            }
+                        } else {
+                            tsdf_photographs = train_dataset_->get_cameras();
+                        }
+                    }
+
+                    size_t tsdf_paired_cams = 0;
+                    std::vector<const lfs::core::Camera*> tsdf_normal_cams;
+                    for (const auto& cam : tsdf_photographs) {
+                        if (cam && cam->has_depth() && cam->has_normal()) {
+                            ++tsdf_paired_cams;
+                            tsdf_normal_cams.push_back(cam.get());
+                        }
+                    }
+                    // Volumetric TSDF requires >= 3 integration + >= 3 disjoint validation views.
+                    constexpr size_t kMinTsdfPairedCameras = 6u;
+                    const auto sfm_ref = (tsdf_paired_cams >= kMinTsdfPairedCameras)
+                                             ? sfm_support_cloud(scene_, params_)
+                                             : std::shared_ptr<lfs::core::PointCloud>{};
+                    const bool already_seeded = sfm_ref && sfm_ref->has_surface_seeds;
+                    if (tsdf_paired_cams >= kMinTsdfPairedCameras && !already_seeded) {
+                        bool use_metric_tsdf = is_metric_depth_mode(params_.optimization.depth_loss_mode);
+                        if (use_metric_tsdf) {
+                            for (const auto& cam : tsdf_photographs) {
+                                if (cam && cam->has_depth() && cam->depth_prior_quantization_step() > 0.0f) {
+                                    use_metric_tsdf = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!use_metric_tsdf && depth_anchors_.empty()) {
+                            fitDepthAnchors(tsdf_paired_cams);
+                        }
+                        bool tsdf_normal_usable = aux_pipeline_config.load_normals && normal_prior_usable_;
+                        lfs::core::Camera::NormalPriorDecode tsdf_normal_decode{
+                            .srgb = normal_prior_srgb_,
+                            .flip_yz = normal_prior_flip_yz_,
+                            .world_space = normal_prior_world_space_,
+                            .world_rotation = normal_prior_world_rotation_,
+                        };
+                        if (!aux_pipeline_config.load_normals) {
+                            const auto conv = resolve_normal_prior_convention(
+                                tsdf_normal_cams, params_.optimization.normal_loss_space);
+                            tsdf_normal_usable = conv.usable;
+                            if (conv.usable) {
+                                tsdf_normal_decode = {
+                                    .srgb = conv.srgb,
+                                    .flip_yz = conv.flip_yz,
+                                    .world_space = conv.world_space,
+                                    .world_rotation = conv.world_rotation,
+                                };
+                                if (evaluator_) {
+                                    evaluator_->set_normal_prior_decode(tsdf_normal_decode);
+                                }
+                            }
+                        }
+                        const bool anchors_ready = use_metric_tsdf || !depth_anchors_.empty();
+                        if (tsdf_normal_usable && anchors_ready) {
+                            // Transactional mixed-cloud replacement: when COLMAP mixes multi-view tracked
+                            // landmarks with untracked dense points, build a candidate base model from the
+                            // tracked landmarks and only commit if volumetric TSDF produces >= 1 surfel;
+                            // otherwise the original model remains untouched.
+                            std::optional<lfs::core::SplatData> tracked_base_model;
+                            if (sfm_ref && sfm_ref->tracked_sfm_cloud &&
+                                sfm_ref->tracked_sfm_cloud->size() >= 3 &&
+                                sfm_ref->tracked_sfm_cloud->means.is_valid()) {
+                                const int max_cap = params_.optimization.max_cap;
+                                lfs::core::Tensor sc = scene_ ? scene_->getSceneCenter() : lfs::core::Tensor{};
+                                if (!sc.is_valid() || sc.numel() == 0)
+                                    sc = sfm_ref->tracked_sfm_cloud->means.mean({0});
+                                sc = sc.as_device(max_cap > 0 ? lfs::core::Device::CPU : lfs::core::Device::CUDA);
+                                auto tracked_init = lfs::core::init_model_from_pointcloud(
+                                    params_, sc, *sfm_ref->tracked_sfm_cloud, max_cap);
+                                if (tracked_init) {
+                                    if (max_cap > 0 && max_cap < static_cast<int>(tracked_init->size()))
+                                        lfs::core::random_choose(*tracked_init, max_cap);
+                                    tracked_base_model.emplace(std::move(*tracked_init));
+                                    LOG_INFO("DA3_SEED_INIT using {} tracked multi-view landmarks (transactional mixed-cloud base)",
+                                             tracked_base_model->size());
+                                }
+                            }
+
+                            DepthSeedInputs seed_in{};
+                            if (tracked_base_model) {
+                                seed_in.sfm_reference_means = sfm_ref->tracked_sfm_cloud->means;
+                            } else if (sfm_ref && sfm_ref->means.is_valid() && sfm_ref->means.ndim() == 2 &&
+                                       sfm_ref->means.shape()[0] >= 3 && sfm_ref->means.shape()[1] >= 3) {
+                                seed_in.sfm_reference_means = sfm_ref->means;
+                            }
+                            seed_in.train_cameras = train_dataset_->get_cameras();
+                            seed_in.depth_anchors = &depth_anchors_;
+                            seed_in.calibration = calibration_correction_.get();
+                            seed_in.skybox = skybox_.get();
+                            for (const auto& [cid, guard] : fisheye_aperture_guards_) {
+                                seed_in.aperture_guards.emplace(
+                                    cid, DepthSeedApertureGuard{guard.cx_norm, guard.cy_norm, guard.r_norm});
+                            }
+                            seed_in.normal_decode = tsdf_normal_decode;
+                            seed_in.mask_mode = params_.optimization.mask_mode;
+                            seed_in.use_alpha_as_mask = params_.optimization.use_alpha_as_mask;
+                            seed_in.invert_masks = training_inverts_masks(
+                                params_.optimization.mask_mode, params_.optimization.invert_masks);
+                            seed_in.mask_threshold = params_.optimization.mask_threshold;
+                            seed_in.binarize_masks =
+                                binarizes_mask(params_.optimization.mask_mode, params_.optimization.mask_threshold);
+                            seed_in.mask_sampling = mask_sampling_for(params_.optimization.mask_mode);
+                            seed_in.apply_undistortion = params_.optimization.undistort;
+                            seed_in.metric_depth_mode = use_metric_tsdf;
+                            seed_in.resize_factor = params_.dataset.resize_factor;
+                            seed_in.dataset_max_width = params_.dataset.max_width;
+                            seed_in.max_cap = params_.optimization.max_cap > 0
+                                                  ? static_cast<size_t>(params_.optimization.max_cap)
+                                                  : 0u;
+                            seed_in.flat_init_ratio = params_.optimization.flat_init_ratio;
+
+                            auto seed_res = build_depth_seeded_model(
+                                tracked_base_model ? *tracked_base_model : strategy_->get_model(),
+                                seed_in, training_stream_);
+                            if (!seed_res.ok) {
+                                LOG_WARN("DA3_SEED_INIT skipped cleanly ({}); continuing with SfM points", seed_res.error);
+                            } else if (seed_res.added_seeds > 0 && seed_res.merged_model) {
+                                std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+                                std::unique_lock<std::mutex> combined_lock =
+                                    scene_ ? scene_->acquireCombinedModelExclusive() : std::unique_lock<std::mutex>{};
+                                std::unique_lock<std::shared_mutex> model_lock(model_access_mutex_);
+                                waitForModelReaders();
+                                const auto barrier = beginExportableDensifyBarrier();
+                                if (barrier == ExportableDensifyBarrierBegin::Failed) {
+                                    return lfs::Status::failure(lfs::make_error({
+                                        .code = lfs::ErrorCode::Internal,
+                                        .domain = lfs::ErrorDomain::Training,
+                                        .user_message = "Failed to acquire exportable densify barrier for TSDF gap-fill init",
+                                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                                    }));
+                                }
+                                struct BarrierRelease {
+                                    Trainer* self = nullptr;
+                                    bool active = false;
+                                    ~BarrierRelease() {
+                                        if (active && self)
+                                            (void)self->endExportableDensifyBarrier();
+                                    }
+                                } release_barrier{this, barrier == ExportableDensifyBarrierBegin::Acquired};
+                                LiveModelMutationGuard mutation_guard("depth_seed_init_swap");
+
+                                auto& splat = strategy_->get_model();
+                                auto backup_splat = std::move(splat);
+                                bool committed = false;
+                                struct CommitRollbackGuard {
+                                    Trainer* self = nullptr;
+                                    lfs::core::SplatData* splat_ptr = nullptr;
+                                    lfs::core::SplatData* backup_ptr = nullptr;
+                                    bool* committed_ptr = nullptr;
+                                    ~CommitRollbackGuard() {
+                                        if (!committed_ptr || *committed_ptr || !self || !splat_ptr || !backup_ptr)
+                                            return;
+                                        try {
+                                            *splat_ptr = std::move(*backup_ptr);
+                                            self->strategy_->initialize(self->get_runtime_optimization_params());
+                                            self->strategy_->get_optimizer().phase_memory = {};
+                                            apply_frozen_ranges_to_optimizer(
+                                                *splat_ptr, self->strategy_->get_optimizer(),
+                                                self->params_.freeze_lr_scale);
+                                        } catch (const std::exception& e) {
+                                            LOG_ERROR("DA3_SEED_INIT rollback failed: {}", e.what());
+                                        } catch (...) {
+                                            LOG_ERROR("DA3_SEED_INIT rollback failed with unknown exception");
+                                        }
+                                    }
+                                } rollback_guard{this, &splat, &backup_splat, &committed};
+
+                                splat = std::move(*seed_res.merged_model);
+                                strategy_->initialize(get_runtime_optimization_params());
+                                strategy_->get_optimizer().phase_memory = {};
+                                apply_frozen_ranges_to_optimizer(
+                                    splat, strategy_->get_optimizer(), params_.freeze_lr_scale);
+                                if (auto alloc_res = ensureModelTensorAllocatorStorage(splat, "TSDF gap-fill initialization");
+                                    !alloc_res) {
+                                    return lfs::Status::failure(lfs::make_error({
+                                        .code = lfs::ErrorCode::Internal,
+                                        .domain = lfs::ErrorDomain::Training,
+                                        .user_message = alloc_res.error(),
+                                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                                    }));
+                                }
+                                committed = true;
+                                syncTrainingSceneTopology(scene_, splat);
+                                ++mutation_epoch_;
+                                if (skybox_) {
+                                    skybox_->sky_votes() = {};
+                                }
+                            }
+                            depth_seed_init_completed_ = true;
+                        }
+                    }
+                }
+            }
 
             if (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals) {
                 const size_t total_iters = static_cast<size_t>(std::max(1, get_total_iterations()));

@@ -793,16 +793,22 @@ namespace lfs::training::kernels {
                 return out;
             }
 
-            // Robust residual scale from the median absolute deviation.
-            std::vector<float> abs_res(n);
-            for (size_t i = 0; i < n; ++i) {
-                abs_res[i] = std::fabs(static_cast<float>(ys[i] - (initial.a * ts[i] + initial.b)));
-            }
-            std::nth_element(abs_res.begin(), abs_res.begin() + n / 2, abs_res.end());
-            const double mad_sigma = 1.4826 * abs_res[n / 2];
-            const double eps = std::max(3.0 * mad_sigma, 1.0e-6 + 1.0e-4 * std::fabs(initial.b));
-
+            // Least-Median-of-Squares (LMedS, 50% breakdown point, scale-equivariant) over sampled
+            // pairs so extreme outlier landmarks cannot inflate the initial OLS residual scale.
             const size_t score_stride = std::max<size_t>(1, n / kRansacScoreSubset);
+            const size_t sub_n = (n + score_stride - 1) / score_stride;
+            std::vector<double> sub_res(sub_n);
+            const auto median_abs_residual = [&](const double a, const double b) {
+                size_t k = 0;
+                for (size_t i = 0; i < n; i += score_stride) {
+                    sub_res[k++] = std::fabs(static_cast<double>(ys[i]) - (a * static_cast<double>(ts[i]) + b));
+                }
+                const size_t mid = k / 2;
+                std::nth_element(sub_res.begin(), sub_res.begin() + static_cast<std::ptrdiff_t>(mid),
+                                 sub_res.begin() + static_cast<std::ptrdiff_t>(k));
+                return sub_res[mid];
+            };
+
             uint32_t state = seed | 1u;
             const auto next_rand = [&state]() {
                 state ^= state << 13;
@@ -813,12 +819,7 @@ namespace lfs::training::kernels {
 
             double best_a = initial.a;
             double best_b = initial.b;
-            size_t best_score = 0;
-            for (size_t i = 0; i < n; i += score_stride) {
-                if (std::fabs(ys[i] - (initial.a * ts[i] + initial.b)) <= eps) {
-                    ++best_score;
-                }
-            }
+            double best_med = median_abs_residual(initial.a, initial.b);
 
             for (int it = 0; it < kRansacIterations; ++it) {
                 const size_t i0 = next_rand() % n;
@@ -829,18 +830,24 @@ namespace lfs::training::kernels {
                 }
                 const double a = (static_cast<double>(ys[i1]) - ys[i0]) / dt;
                 const double b = ys[i0] - a * ts[i0];
-                size_t score = 0;
-                for (size_t i = 0; i < n; i += score_stride) {
-                    if (std::fabs(ys[i] - (a * ts[i] + b)) <= eps) {
-                        ++score;
-                    }
-                }
-                if (score > best_score) {
-                    best_score = score;
+                const double med = median_abs_residual(a, b);
+                if (med < best_med) {
+                    best_med = med;
                     best_a = a;
                     best_b = b;
                 }
             }
+
+            const double mad_sigma = 1.4826 * best_med;
+            size_t y_k = 0;
+            for (size_t i = 0; i < n; i += score_stride) {
+                sub_res[y_k++] = std::fabs(static_cast<double>(ys[i]));
+            }
+            const size_t y_mid = y_k / 2;
+            std::nth_element(sub_res.begin(), sub_res.begin() + static_cast<std::ptrdiff_t>(y_mid),
+                             sub_res.begin() + static_cast<std::ptrdiff_t>(y_k));
+            const double y_scale = std::max(std::fabs(best_b), sub_res[y_mid]);
+            const double eps = std::max(3.0 * mad_sigma, 1.0e-6 + 1.0e-4 * y_scale);
 
             const double consensus_a = best_a;
             const double consensus_b = best_b;
@@ -852,8 +859,12 @@ namespace lfs::training::kernels {
             }
             const double refined_a = refined.a;
             const double refined_b = refined.b;
+            // Re-evaluate the median residual on the ridged least-squares refit so noiseless
+            // synthetic/LiDAR depth pairs are not rejected when best_med == 0 < ridge shrinkage.
+            const double eps_refined =
+                std::max(eps, 3.0 * 1.4826 * median_abs_residual(refined_a, refined_b));
             refined = ls_fit([&](size_t i) {
-                return std::fabs(ys[i] - (refined_a * ts[i] + refined_b)) <= eps;
+                return std::fabs(ys[i] - (refined_a * ts[i] + refined_b)) <= eps_refined;
             });
             return refined.usable ? refined : out;
         }

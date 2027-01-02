@@ -1041,6 +1041,7 @@ set(TEST_FILES
     test_evaluation_split.cpp
     test_component_config_serialization.cpp
     test_lidar_flat_profile.cpp
+    test_depth_seed_init.cpp
     test_training_snapshot_service.cpp
     test_atomic_output.cpp
     test_geometry_payload.cpp

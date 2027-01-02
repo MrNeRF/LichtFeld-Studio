@@ -17,6 +17,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "gsplat_view_render.hpp"
 #include "gut_camera_model_cuda.hpp"
+#include "io/cache_image_loader.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "optimizer/adam_optimizer.hpp"
@@ -2585,6 +2586,370 @@ TEST(DepthAnchorFit, UsesOnlyThePointsTheCameraObserved) {
     ASSERT_TRUE(depth.valid);
     EXPECT_NEAR(depth.scale, 10.0f, 0.1f);
     EXPECT_NEAR(depth.shift, 0.0f, 0.05f);
+}
+
+TEST(DepthAnchorFit, SparseObservationsAreNotSwampedByCorruptedCloudProjection) {
+    constexpr int width = 64;
+    constexpr int height = 48;
+    constexpr float focal = 50.0f;
+    const auto surface_depth = [](const float u) { return 2.0f + 4.0f * u / width; };
+
+    const auto directory = std::filesystem::temp_directory_path() / "lfs_depth_anchor_sparse_obs";
+    std::filesystem::create_directories(directory);
+    const auto depth_path = directory / "view.png";
+    std::vector<std::uint16_t> prior(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            prior[static_cast<size_t>(y) * width + x] =
+                static_cast<std::uint16_t>(std::lround(surface_depth(x + 0.5f) / 10.0f * 65535.0f));
+    ASSERT_TRUE(lfs::core::save_png(depth_path, prior.data(), width, height, 1, 16, 1));
+
+    auto R = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU);
+    auto T = Tensor::zeros({3}, Device::CPU);
+    auto camera = std::make_shared<lfs::core::Camera>(
+        R, T, focal, focal, width / 2.0f, height / 2.0f, Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE,
+        "view.png", std::filesystem::path{}, std::filesystem::path{}, width, height, 0, 0, depth_path);
+    camera->set_image_dimensions(width, height);
+
+    // Only 48 true observed tracks (< 256 legacy threshold) alongside 1,500 corrupted cloud points
+    // at wrong depths: observation-first LMedS must fit the 48 real tracks cleanly without swamping.
+    std::vector<lfs::core::Camera::SfmObservation> observations;
+    std::vector<float> cloud;
+    for (int iy = 0; iy < 6; ++iy) {
+        for (int ix = 0; ix < 8; ++ix) {
+            const float u = 4.5f + ix * 7.5f;
+            const float v = 4.5f + iy * 7.5f;
+            const float rx = (u - width / 2.0f) / focal;
+            const float ry = (v - height / 2.0f) / focal;
+            const float z = surface_depth(u);
+            observations.push_back({u, v, rx * z, ry * z, z});
+            cloud.insert(cloud.end(), {rx * z, ry * z, z});
+        }
+    }
+    for (int y = 0; y < height; y += 2) {
+        for (int x = 0; x < width; x += 2) {
+            const float u = x + 0.5f;
+            const float v = y + 0.5f;
+            const float rx = (u - width / 2.0f) / focal;
+            const float ry = (v - height / 2.0f) / focal;
+            const float z_wrong = 1.0f + 0.2f * (static_cast<float>(x) / width);
+            cloud.insert(cloud.end(), {rx * z_wrong, ry * z_wrong, z_wrong});
+        }
+    }
+    camera->set_sfm_observations(std::move(observations));
+    const auto means = Tensor::from_vector(cloud, {cloud.size() / 3, size_t{3}}, Device::CUDA);
+
+    const auto anchors = lfs::training::computeRawDepthAnchors(means, {camera}, -1, 0);
+    std::filesystem::remove_all(directory);
+    ASSERT_TRUE(anchors.contains("view.png"));
+    const auto& depth = anchors.at("view.png").depth;
+    ASSERT_TRUE(depth.valid);
+    EXPECT_NEAR(depth.scale, 10.0f, 0.1f);
+    EXPECT_NEAR(depth.shift, 0.0f, 0.05f);
+}
+
+TEST(DepthAnchorFit, HonorsMaskPolicyInversionNoneAndThreeClass) {
+    struct ScopedImageLoader {
+        ScopedImageLoader() {
+            lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+                auto [data, w, h, c] = lfs::core::load_image(p.path, p.resize_factor, p.max_width);
+                if (!data)
+                    throw std::runtime_error("failed to load test mask");
+                std::vector<float> buf(static_cast<size_t>(h) * w);
+                for (size_t i = 0; i < buf.size(); ++i)
+                    buf[i] = static_cast<float>(data[i * static_cast<size_t>(c)]) / 255.0f;
+                lfs::core::free_image(data);
+                return Tensor::from_vector(
+                    buf, TensorShape({static_cast<size_t>(1), static_cast<size_t>(h), static_cast<size_t>(w)}),
+                    Device::CPU);
+            });
+        }
+        ~ScopedImageLoader() { lfs::core::set_image_loader({}); }
+    } loader_guard;
+
+    constexpr int width = 64;
+    constexpr int height = 48;
+    constexpr float focal = 50.0f;
+    // Left half (x < 32): prior encodes z/10 (true scale = 10).
+    // Right half (x >= 32): prior encodes z/20 (true scale = 20).
+    // Strong vertical gradient keeps var(prior) >> kDepthLossTargetVarRidge on both halves.
+    const auto surface_depth = [](const float u, const float v) {
+        return 2.0f + 2.0f * u / width + 6.0f * v / height;
+    };
+
+    const auto directory = std::filesystem::temp_directory_path() / "lfs_depth_anchor_mask_policy";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    const auto depth_path = directory / "view.png";
+    const auto uniform_depth_path = directory / "view_uniform.png";
+    const auto bin_mask_path = directory / "mask_bin.png";
+    const auto three_mask_path = directory / "mask_3c.png";
+
+    std::vector<std::uint16_t> prior(static_cast<size_t>(width) * height);
+    std::vector<std::uint16_t> uniform_prior(static_cast<size_t>(width) * height);
+    std::vector<std::uint8_t> bin_mask(static_cast<size_t>(width) * height);
+    std::vector<std::uint8_t> three_mask(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float z = surface_depth(x + 0.5f, y + 0.5f);
+            const bool left = x < width / 2;
+            const float denom = left ? 10.0f : 20.0f;
+            prior[static_cast<size_t>(y) * width + x] =
+                static_cast<std::uint16_t>(std::lround(z / denom * 65535.0f));
+            uniform_prior[static_cast<size_t>(y) * width + x] =
+                static_cast<std::uint16_t>(std::lround(z / 10.0f * 65535.0f));
+            // Binary mask: 255 on left, 0 on right.
+            bin_mask[static_cast<size_t>(y) * width + x] = left ? 255 : 0;
+            // Three-class mask: left = Segment (128, excluded), right = Keep (255, kept).
+            three_mask[static_cast<size_t>(y) * width + x] = left ? 128 : 255;
+        }
+    }
+    ASSERT_TRUE(lfs::core::save_png(depth_path, prior.data(), width, height, 1, 16, 1));
+    ASSERT_TRUE(lfs::core::save_png(uniform_depth_path, uniform_prior.data(), width, height, 1, 16, 1));
+    ASSERT_TRUE(lfs::core::save_png(bin_mask_path, bin_mask.data(), width, height, 1, 8, 1));
+    ASSERT_TRUE(lfs::core::save_png(three_mask_path, three_mask.data(), width, height, 1, 8, 1));
+
+    auto make_cam = [&](const std::filesystem::path& dp, const std::filesystem::path& mp) {
+        auto R = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU);
+        auto T = Tensor::zeros({3}, Device::CPU);
+        auto cam = std::make_shared<lfs::core::Camera>(
+            R, T, focal, focal, width / 2.0f, height / 2.0f, Tensor(), Tensor(),
+            lfs::core::CameraModelType::PINHOLE,
+            "view.png", std::filesystem::path{}, mp, width, height, 0, 0, dp);
+        cam->set_image_dimensions(width, height);
+        std::vector<lfs::core::Camera::SfmObservation> obs;
+        for (int y = 1; y < height; y += 2) {
+            for (int x = 1; x < width; x += 2) {
+                const float u = x + 0.5f;
+                const float v = y + 0.5f;
+                const float rx = (u - width / 2.0f) / focal;
+                const float ry = (v - height / 2.0f) / focal;
+                const float z = surface_depth(u, v);
+                obs.push_back({u, v, rx * z, ry * z, z});
+            }
+        }
+        cam->set_sfm_observations(std::move(obs));
+        return cam;
+    };
+
+    std::vector<float> cloud;
+    for (int y = 1; y < height; y += 2) {
+        for (int x = 1; x < width; x += 2) {
+            const float u = x + 0.5f;
+            const float v = y + 0.5f;
+            const float rx = (u - width / 2.0f) / focal;
+            const float ry = (v - height / 2.0f) / focal;
+            const float z = surface_depth(u, v);
+            cloud.insert(cloud.end(), {rx * z, ry * z, z});
+        }
+    }
+    const auto means = Tensor::from_vector(cloud, {cloud.size() / 3, size_t{3}}, Device::CUDA);
+
+    // 1) Ignore (non-inverted): selects left half -> scale ~ 10.
+    {
+        auto cam = make_cam(depth_path, bin_mask_path);
+        const lfs::training::DepthAnchorMaskPolicy pol{
+            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
+        ASSERT_TRUE(anchors.contains("view.png"));
+        ASSERT_TRUE(anchors.at("view.png").depth.valid);
+        EXPECT_NEAR(anchors.at("view.png").depth.scale, 10.0f, 0.25f);
+    }
+    // 2) Ignore (inverted): selects right half -> scale ~ 20.
+    {
+        auto cam = make_cam(depth_path, bin_mask_path);
+        const lfs::training::DepthAnchorMaskPolicy pol{
+            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = true, .mask_threshold = 0.5f};
+        const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
+        ASSERT_TRUE(anchors.contains("view.png"));
+        ASSERT_TRUE(anchors.at("view.png").depth.valid);
+        EXPECT_NEAR(anchors.at("view.png").depth.scale, 20.0f, 0.5f);
+    }
+    // 3) SegmentAndIgnore (three-class): excludes left Segment (128), keeps right Keep (255) -> scale ~ 20.
+    {
+        auto cam = make_cam(depth_path, three_mask_path);
+        const lfs::training::DepthAnchorMaskPolicy pol{
+            .mode = lfs::core::param::MaskMode::SegmentAndIgnore, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
+        ASSERT_TRUE(anchors.contains("view.png"));
+        ASSERT_TRUE(anchors.at("view.png").depth.valid);
+        EXPECT_NEAR(anchors.at("view.png").depth.scale, 20.0f, 0.5f);
+    }
+    // 4) MaskMode::None: ignores missing/declared mask paths cleanly instead of skipping the camera.
+    {
+        auto cam = make_cam(uniform_depth_path, directory / "does_not_exist.png");
+        const lfs::training::DepthAnchorMaskPolicy pol{
+            .mode = lfs::core::param::MaskMode::None, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto anchors = lfs::training::computeRawDepthAnchors(means, {cam}, -1, 0, {}, true, pol);
+        ASSERT_TRUE(anchors.contains("view.png"));
+        ASSERT_TRUE(anchors.at("view.png").depth.valid);
+        EXPECT_NEAR(anchors.at("view.png").depth.scale, 10.0f, 0.25f);
+    }
+    // 5) use_alpha_as_mask: excludes right half via RGBA alpha channel -> scale ~ 10; inverted -> ~ 20;
+    //    and content-hashes mask files & in-memory masks even if file path/size/mtime or revision match.
+    {
+        const auto rgba_path = directory / "view_rgba.png";
+        std::vector<std::uint8_t> rgba(static_cast<size_t>(width) * height * 4, 128);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                rgba[(static_cast<size_t>(y) * width + x) * 4 + 3] = (x < width / 2) ? 255 : 0;
+            }
+        }
+        ASSERT_TRUE(lfs::core::save_png(rgba_path, rgba.data(), width, height, 4, 8, 1));
+        auto R = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU);
+        auto T = Tensor::zeros({3}, Device::CPU);
+        auto cam_alpha = std::make_shared<lfs::core::Camera>(
+            R, T, focal, focal, width / 2.0f, height / 2.0f, Tensor(), Tensor(),
+            lfs::core::CameraModelType::PINHOLE,
+            "view_rgba.png", rgba_path, std::filesystem::path{}, width, height, 0, 0, depth_path);
+        cam_alpha->set_image_dimensions(width, height);
+        cam_alpha->set_has_alpha(true);
+        std::vector<lfs::core::Camera::SfmObservation> obs;
+        for (int y = 1; y < height; y += 2) {
+            for (int x = 1; x < width; x += 2) {
+                const float u = x + 0.5f, v = y + 0.5f;
+                const float z = surface_depth(u, v);
+                obs.push_back({u, v, ((u - width / 2.0f) / focal) * z, ((v - height / 2.0f) / focal) * z, z});
+            }
+        }
+        cam_alpha->set_sfm_observations(std::move(obs));
+
+        const lfs::training::DepthAnchorMaskPolicy pol_alpha{
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = false,
+            .mask_threshold = 0.5f,
+            .use_alpha_as_mask = true};
+        const auto anchors_a = lfs::training::computeRawDepthAnchors(means, {cam_alpha}, -1, 0, {}, true, pol_alpha);
+        ASSERT_TRUE(anchors_a.contains("view_rgba.png"));
+        ASSERT_TRUE(anchors_a.at("view_rgba.png").depth.valid);
+        EXPECT_NEAR(anchors_a.at("view_rgba.png").depth.scale, 10.0f, 0.25f);
+
+        const lfs::training::DepthAnchorMaskPolicy pol_alpha_inv{
+            .mode = lfs::core::param::MaskMode::Ignore,
+            .invert_masks = true,
+            .mask_threshold = 0.5f,
+            .use_alpha_as_mask = true};
+        const auto anchors_ai = lfs::training::computeRawDepthAnchors(means, {cam_alpha}, -1, 0, {}, true, pol_alpha_inv);
+        ASSERT_TRUE(anchors_ai.contains("view_rgba.png"));
+        ASSERT_TRUE(anchors_ai.at("view_rgba.png").depth.valid);
+        EXPECT_NEAR(anchors_ai.at("view_rgba.png").depth.scale, 20.0f, 0.5f);
+
+        // Two fresh cameras with different in-memory masks (both at revision=1) MUST yield distinct fingerprints!
+        auto cam_m1 = make_cam(depth_path, {});
+        auto cam_m2 = make_cam(depth_path, {});
+        cam_m1->set_mask_tensor(Tensor::ones({height, width}, Device::CPU));
+        cam_m2->set_mask_tensor(Tensor::zeros({height, width}, Device::CPU));
+        const auto seed_fp = lfs::training::computeAnchorSeedFingerprint(means);
+        const lfs::training::DepthAnchorMaskPolicy pol_ig{
+            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto fp_m1 = lfs::training::computeAnchorFingerprint(seed_fp, {cam_m1}, -1, 0, {}, true, pol_ig);
+        const auto fp_m2 = lfs::training::computeAnchorFingerprint(seed_fp, {cam_m2}, -1, 0, {}, true, pol_ig);
+        EXPECT_NE(fp_m1.hash, fp_m2.hash);
+
+        // UInt8(1) (normalizes to 1/255) vs Float32(1.0) MUST NOT collide in the fingerprint!
+        auto cam_u8 = make_cam(depth_path, {});
+        cam_u8->set_mask_tensor(Tensor::full({height, width}, 1.0f, Device::CPU).to(DataType::UInt8));
+        const auto fp_u8 = lfs::training::computeAnchorFingerprint(seed_fp, {cam_u8}, -1, 0, {}, true, pol_ig);
+        EXPECT_NE(fp_m1.hash, fp_u8.hash);
+
+        // 6) Same-size, same-mtime disk mask replacement MUST bypass shared CacheLoader and never return stale pixels.
+        const auto write_uncompressed_bmp = [&](const std::filesystem::path& path, const bool keep_left) {
+            const uint32_t row_bytes = static_cast<uint32_t>(width) * 3u;
+            const uint32_t img_bytes = row_bytes * static_cast<uint32_t>(height);
+            const uint32_t file_bytes = 54u + img_bytes;
+            std::vector<uint8_t> bmp(file_bytes, 0u);
+            bmp[0] = 'B'; bmp[1] = 'M';
+            std::memcpy(bmp.data() + 2, &file_bytes, 4);
+            const uint32_t off = 54u, dib = 40u;
+            const int32_t bw = width, bh = height;
+            const uint16_t planes = 1u, bpp = 24u;
+            std::memcpy(bmp.data() + 10, &off, 4);
+            std::memcpy(bmp.data() + 14, &dib, 4);
+            std::memcpy(bmp.data() + 18, &bw, 4);
+            std::memcpy(bmp.data() + 22, &bh, 4);
+            std::memcpy(bmp.data() + 26, &planes, 2);
+            std::memcpy(bmp.data() + 28, &bpp, 2);
+            std::memcpy(bmp.data() + 34, &img_bytes, 4);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const uint8_t v = ((x < width / 2) == keep_left) ? 255u : 0u;
+                    const size_t idx = 54u + static_cast<size_t>(height - 1 - y) * row_bytes + static_cast<size_t>(x) * 3u;
+                    bmp[idx] = bmp[idx + 1] = bmp[idx + 2] = v;
+                }
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(out.good());
+            out.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+            ASSERT_TRUE(out.good());
+        };
+        const auto swap_mask_path = directory / "swap_mask.bmp";
+        write_uncompressed_bmp(swap_mask_path, /*keep_left=*/true);
+        const auto orig_size = std::filesystem::file_size(swap_mask_path);
+        const auto orig_mtime = std::filesystem::last_write_time(swap_mask_path);
+        auto cam_swap = make_cam(depth_path, swap_mask_path);
+
+        // Install the exact production CacheLoader-backed image loader callback so Camera::read_mask_prior
+        // exercises the shared CPU cache and genuinely serves stale pixels on same-size/same-mtime overwrites.
+        auto& cache_loader = lfs::io::CacheLoader::getInstance(true);
+        cache_loader.reset_cache();
+        cache_loader.update_cache_params(true, 1, /*min_free_gb=*/0.0f, /*min_free_ratio=*/0.0f,
+                                         false, lfs::io::DEFAULT_PRINT_STATUS_FREQ);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                p.path,
+                {.resize_factor = p.resize_factor,
+                 .max_width = p.max_width,
+                 .cuda_stream = p.stream,
+                 .output_uint8 = p.output_uint8,
+                 .skip_blob_cache = p.skip_blob_cache,
+                 .mask_grayscale = p.mask_grayscale});
+        });
+        // Warm the production CacheLoader via Camera::read_mask_prior on the left-half mask.
+        auto warmed = cam_swap->read_mask_prior(1, 0, false, 0.5f, true, false, lfs::core::MaskSampling::Continuous);
+        ASSERT_TRUE(warmed.is_valid());
+        const auto fp_before = lfs::training::computeAnchorFingerprint(seed_fp, {cam_swap}, -1, 0, {}, true, pol_ig);
+        const auto anc_before = lfs::training::computeRawDepthAnchors(means, {cam_swap}, -1, 0, {}, true, pol_ig);
+        ASSERT_TRUE(anc_before.contains("view.png"));
+        ASSERT_TRUE(anc_before.at("view.png").depth.valid);
+        EXPECT_NEAR(anc_before.at("view.png").depth.scale, 10.0f, 0.25f);
+
+        // Overwrite with right-half mask having the EXACT same byte size and mtime!
+        write_uncompressed_bmp(swap_mask_path, /*keep_left=*/false);
+        std::filesystem::last_write_time(swap_mask_path, orig_mtime);
+        ASSERT_EQ(std::filesystem::file_size(swap_mask_path), orig_size);
+        ASSERT_EQ(std::filesystem::last_write_time(swap_mask_path), orig_mtime);
+
+        // Prove production Camera::read_mask_prior WOULD return stale cached left-half pixels even after
+        // releasing camera cache, while both computeRawDepthAnchors and loadFreshCameraMaskForPrior (used by
+        // Step-0 TSDF) bypass CacheLoader and observe the fresh right-half mask!
+        cam_swap->release_cached_mask();
+        auto stale_mask = cam_swap->read_mask_prior(1, 0, false, 0.5f, true, false, lfs::core::MaskSampling::Continuous)
+                              .cpu()
+                              .to(DataType::Float32)
+                              .contiguous();
+        ASSERT_TRUE(stale_mask.is_valid());
+        EXPECT_GT(stale_mask.ptr<float>()[0], 0.5f) << "Expected production CacheLoader to hold stale left-half mask";
+
+        const auto fp_after = lfs::training::computeAnchorFingerprint(seed_fp, {cam_swap}, -1, 0, {}, true, pol_ig);
+        EXPECT_NE(fp_before.hash, fp_after.hash);
+        const auto anc_after = lfs::training::computeRawDepthAnchors(means, {cam_swap}, -1, 0, {}, true, pol_ig);
+        ASSERT_TRUE(anc_after.contains("view.png"));
+        ASSERT_TRUE(anc_after.at("view.png").depth.valid);
+        EXPECT_NEAR(anc_after.at("view.png").depth.scale, 20.0f, 0.5f)
+            << "Depth anchor mask decode returned stale CacheLoader pixels after same-size/same-mtime overwrite!";
+
+        auto fresh_tsdf_mask = lfs::training::loadFreshCameraMaskForPrior(
+                                   *cam_swap, 1, 0, false, 0.5f, true, false,
+                                   lfs::core::MaskSampling::Continuous, false)
+                                   .cpu()
+                                   .to(DataType::Float32)
+                                   .contiguous();
+        ASSERT_TRUE(fresh_tsdf_mask.is_valid());
+        EXPECT_LT(fresh_tsdf_mask.ptr<float>()[0], 0.5f) << "TSDF fresh mask must see cleared left half";
+        EXPECT_GT(fresh_tsdf_mask.ptr<float>()[width - 1], 0.5f) << "TSDF fresh mask must see active right half";
+    }
+
+    std::filesystem::remove_all(directory);
 }
 
 TEST_F(GsplatRasterizerTest, ExpectedRadialDepthBehindCameraHasCorrectGradients) {

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,14 @@ namespace lfs::core {
         // For Gaussian point clouds (optional, can be empty for basic point clouds)
         Tensor normals;      // [N, 3] float32
         Tensor reflectivity; // Optional [N] float32 normalized in [0, 1]
+        // True when sibling validated surface_seeds.ply was already merged at load time,
+        // allowing Step-0 volumetric TSDF gap-fill to skip redundant re-seeding.
+        bool has_surface_seeds = false;
+        // Populated only when a COLMAP sparse model mixes tracked multi-view landmarks
+        // (track_count > 0) with untracked dense points (track_count == 0), so Step-0
+        // volumetric TSDF and depth-anchor fitting can transactionally seed from clean
+        // multi-view geometry without discarding the original cloud if TSDF skips or fails.
+        std::shared_ptr<PointCloud> tracked_sfm_cloud;
         // PLY export may request the conventional zero normal columns without
         // materialising an [N,3] tensor. This is intentionally separate from
         // `normals`: callers that provide actual normals still take precedence.

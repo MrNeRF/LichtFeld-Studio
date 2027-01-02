@@ -129,6 +129,7 @@ set(TRAINING_NEW_SOURCES
     components/calibration_correction.cpp
     components/corner_wedges.cpp
     components/background_sh.cpp
+    components/depth_seed_init.cpp
     components/equirect_yaw.cpp
     components/camera_pose_refinement.cpp
     components/capture_sessions.cpp
@@ -157,6 +158,8 @@ set(TRAINING_NEW_SOURCES
         lidar/lidar_support_shell.cu
         lidar/lidar_freespace_carving.cu
         lidar/lidar_mono_fusion.cu
+        kernels/depth_seed_init.cu
+        kernels/tsdf_fusion.cu
         noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp

@@ -257,6 +257,14 @@ namespace lfs::io {
                                       ? center
                                       : center.to(point_cloud->means.device());
                 point_cloud->means = point_cloud->means - center_dev;
+                if (point_cloud->tracked_sfm_cloud && point_cloud->tracked_sfm_cloud->size() > 0 &&
+                    point_cloud->tracked_sfm_cloud->means.is_valid()) {
+                    auto tracked_center = center.device() == point_cloud->tracked_sfm_cloud->means.device()
+                                              ? center
+                                              : center.to(point_cloud->tracked_sfm_cloud->means.device());
+                    point_cloud->tracked_sfm_cloud->means =
+                        point_cloud->tracked_sfm_cloud->means - tracked_center;
+                }
             }
 
             auto neg_center = center.neg();

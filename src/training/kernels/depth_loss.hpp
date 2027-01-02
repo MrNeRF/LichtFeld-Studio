@@ -56,6 +56,9 @@ namespace lfs::training::kernels {
     constexpr float kDepthLossMetricSigmaAbs = 0.05f;
     constexpr float kDepthLossMetricSigmaRel = 0.01f;
     constexpr int kDepthAnchorMinSamples = 256;
+    // Minimum guaranteed-visible per-camera SfM observations for a direct 2-DoF affine anchor fit
+    // without falling back to unverified full-cloud projection.
+    constexpr int kDepthAnchorMinObservedSamples = 16;
     // Ridge term on the prior variance in the affine fits. Near the 8-bit
     // quantization noise floor the slope shrinks toward zero.
     constexpr float kDepthLossTargetVarRidge = 1.5e-5f;

@@ -579,6 +579,471 @@ TEST_F(ColmapImageLayoutTest, ColmapLoaderPreservesTracklessPointsAndPlyNormalsU
     }
 }
 
+TEST_F(ColmapImageLayoutTest, ColmapLoaderMergesSiblingSurfaceSeedsPlyWithMixedNormals) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device required for COLMAP point cloud load";
+    }
+
+    const fs::path dataset = temp_dir_ / "lsfm_surface_seeds_merge";
+    write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 1 1 100 100 0.5 0.5\n");
+    write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
+    write_png(dataset / "images" / "a.png");
+    write_text_file(dataset / "sparse" / "0" / "points3D.txt",
+                    "1 0.0 0.0 1.0 10 20 30 0.1 1 0\n"
+                    "2 1.0 0.0 1.0 40 50 60 0.2 1 0\n");
+    write_text_file(dataset / "sparse" / "0" / "surface_seeds.ply",
+                    "ply\n"
+                    "format ascii 1.0\n"
+                    "element vertex 2\n"
+                    "property float x\n"
+                    "property float y\n"
+                    "property float z\n"
+                    "property float nx\n"
+                    "property float ny\n"
+                    "property float nz\n"
+                    "property uchar red\n"
+                    "property uchar green\n"
+                    "property uchar blue\n"
+                    "end_header\n"
+                    "0.5 0.0 1.0 0.0 1.0 0.0 100 110 120\n"
+                    "1.5 0.0 1.0 1.0 0.0 0.0 130 140 150\n");
+
+    lfs::io::ColmapLoader loader;
+    {
+        const lfs::io::LoadOptions opts{.centralize = lfs::io::CentralizeDataset::Off};
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        ASSERT_EQ(scene.point_cloud->size(), 4u);
+        ASSERT_TRUE(scene.point_cloud->normals.is_valid());
+        const auto n_cpu = scene.point_cloud->normals.cpu().contiguous();
+        const float* np = n_cpu.ptr<float>();
+        // Sparse points [0..1] keep zero normals; surface seeds [2..3] keep unit normals.
+        for (size_t k = 0; k < 6; ++k) {
+            EXPECT_FLOAT_EQ(np[k], 0.0f);
+        }
+        EXPECT_FLOAT_EQ(np[6], 0.0f);
+        EXPECT_FLOAT_EQ(np[7], 1.0f);
+        EXPECT_FLOAT_EQ(np[8], 0.0f);
+        EXPECT_FLOAT_EQ(np[9], 1.0f);
+        EXPECT_FLOAT_EQ(np[10], 0.0f);
+        EXPECT_FLOAT_EQ(np[11], 0.0f);
+    }
+
+    // Track filter explicitly requests filtered sparse tracks only; surface_seeds.ply is not merged.
+    {
+        const lfs::io::LoadOptions opts{
+            .min_track_length = 1,
+            .centralize = lfs::io::CentralizeDataset::Off,
+        };
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 2u);
+    }
+
+    // Explicit custom points3D.ply takes precedence without merging sibling surface_seeds.ply.
+    write_text_file(dataset / "sparse" / "0" / "points3D.ply",
+                    "ply\n"
+                    "format ascii 1.0\n"
+                    "element vertex 1\n"
+                    "property float x\n"
+                    "property float y\n"
+                    "property float z\n"
+                    "property uchar red\n"
+                    "property uchar green\n"
+                    "property uchar blue\n"
+                    "end_header\n"
+                    "2.0 3.0 4.0 200 210 220\n");
+    {
+        const lfs::io::LoadOptions opts{.centralize = lfs::io::CentralizeDataset::Off};
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 1u);
+    }
+}
+
+namespace {
+
+    std::string test_sha256_hex(const std::string& data) {
+        static constexpr uint32_t kK[64] = {
+            0x428a2f98u,
+            0x71374491u,
+            0xb5c0fbcfu,
+            0xe9b5dba5u,
+            0x3956c25bu,
+            0x59f111f1u,
+            0x923f82a4u,
+            0xab1c5ed5u,
+            0xd807aa98u,
+            0x12835b01u,
+            0x243185beu,
+            0x550c7dc3u,
+            0x72be5d74u,
+            0x80deb1feu,
+            0x9bdc06a7u,
+            0xc19bf174u,
+            0xe49b69c1u,
+            0xefbe4786u,
+            0x0fc19dc6u,
+            0x240ca1ccu,
+            0x2de92c6fu,
+            0x4a7484aau,
+            0x5cb0a9dcu,
+            0x76f988dau,
+            0x983e5152u,
+            0xa831c66du,
+            0xb00327c8u,
+            0xbf597fc7u,
+            0xc6e00bf3u,
+            0xd5a79147u,
+            0x06ca6351u,
+            0x14292967u,
+            0x27b70a85u,
+            0x2e1b2138u,
+            0x4d2c6dfcu,
+            0x53380d13u,
+            0x650a7354u,
+            0x766a0abbu,
+            0x81c2c92eu,
+            0x92722c85u,
+            0xa2bfe8a1u,
+            0xa81a664bu,
+            0xc24b8b70u,
+            0xc76c51a3u,
+            0xd192e819u,
+            0xd6990624u,
+            0xf40e3585u,
+            0x106aa070u,
+            0x19a4c116u,
+            0x1e376c08u,
+            0x2748774cu,
+            0x34b0bcb5u,
+            0x391c0cb3u,
+            0x4ed8aa4au,
+            0x5b9cca4fu,
+            0x682e6ff3u,
+            0x748f82eeu,
+            0x78a5636fu,
+            0x84c87814u,
+            0x8cc70208u,
+            0x90befffau,
+            0xa4506cebu,
+            0xbef9a3f7u,
+            0xc67178f2u,
+        };
+        auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+        uint32_t h[8] = {
+            0x6a09e667u,
+            0xbb67ae85u,
+            0x3c6ef372u,
+            0xa54ff53au,
+            0x510e527fu,
+            0x9b05688cu,
+            0x1f83d9abu,
+            0x5be0cd19u,
+        };
+        std::vector<uint8_t> msg(data.begin(), data.end());
+        const uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ull;
+        msg.push_back(0x80u);
+        while ((msg.size() % 64u) != 56u)
+            msg.push_back(0u);
+        for (int shift = 56; shift >= 0; shift -= 8)
+            msg.push_back(static_cast<uint8_t>((bit_len >> shift) & 0xffu));
+        for (size_t off = 0; off < msg.size(); off += 64u) {
+            uint32_t w[64]{};
+            for (int i = 0; i < 16; ++i) {
+                w[i] = (uint32_t(msg[off + 4 * i]) << 24) | (uint32_t(msg[off + 4 * i + 1]) << 16) |
+                       (uint32_t(msg[off + 4 * i + 2]) << 8) | uint32_t(msg[off + 4 * i + 3]);
+            }
+            for (int i = 16; i < 64; ++i) {
+                const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+            }
+            uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                const uint32_t ch = (e & f) ^ ((~e) & g);
+                const uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
+                const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                const uint32_t t2 = S0 + maj;
+                hh = g;
+                g = f;
+                f = e;
+                e = d + t1;
+                d = c;
+                c = b;
+                b = a;
+                a = t1 + t2;
+            }
+            h[0] += a;
+            h[1] += b;
+            h[2] += c;
+            h[3] += d;
+            h[4] += e;
+            h[5] += f;
+            h[6] += g;
+            h[7] += hh;
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(64);
+        for (uint32_t word : h) {
+            for (int shift = 28; shift >= 0; shift -= 4)
+                out.push_back(kHex[(word >> shift) & 0xfu]);
+        }
+        return out;
+    }
+
+} // namespace
+
+TEST_F(ColmapImageLayoutTest, SurfaceSeedsJsonValidationFailsClosedAndRejectsDuplicates) {
+    if (!has_cuda_device()) {
+        GTEST_SKIP() << "CUDA device required for COLMAP point cloud load";
+    }
+    ASSERT_EQ(test_sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    const fs::path dataset = temp_dir_ / "lsfm_surface_seeds_validation";
+    write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 1 1 100 100 0.5 0.5\n");
+    write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
+    write_png(dataset / "images" / "a.png");
+    write_text_file(dataset / "sparse" / "0" / "points3D.txt",
+                    "1 0.0 0.0 1.0 10 20 30 0.1 1 0\n"
+                    "2 1.0 0.0 1.0 40 50 60 0.2 1 0\n");
+
+    // 1st vertex duplicates sparse point #1 (0,0,1); 2nd vertex is unique with an unnormalized finite normal.
+    const std::string seeds_ply =
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 2\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property float nx\n"
+        "property float ny\n"
+        "property float nz\n"
+        "property uchar red\n"
+        "property uchar green\n"
+        "property uchar blue\n"
+        "end_header\n"
+        "0.0 0.0 1.0 0.0 0.0 1.0 10 20 30\n"
+        "2.5 0.0 1.0 0.0 2.0 0.0 130 140 150\n";
+    const fs::path seeds_ply_path = dataset / "sparse" / "0" / "surface_seeds.ply";
+    const fs::path seeds_json_path = dataset / "sparse" / "0" / "surface_seeds.json";
+    write_text_file(seeds_ply_path, seeds_ply);
+    const std::string actual_sha = test_sha256_hex(seeds_ply);
+
+    lfs::io::ColmapLoader loader;
+    const lfs::io::LoadOptions opts{.centralize = lfs::io::CentralizeDataset::Off};
+
+    // Case 1: Stale 0-accepted JSON paired with non-empty PLY MUST fail closed.
+    write_text_file(seeds_json_path, nlohmann::json{
+                                         {"schema_version", 2},
+                                         {"seed_ply_vertices", 0},
+                                         {"stats", {{"seeds_accepted", 0}, {"seeds_fused", 0}}},
+                                     }
+                                         .dump(2));
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 2u);
+        EXPECT_TRUE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("Rejected surface_seeds.ply") != std::string::npos;
+        }));
+    }
+
+    // Case 2: SHA-256 mismatch MUST fail closed.
+    write_text_file(seeds_json_path, nlohmann::json{
+                                         {"schema_version", 2},
+                                         {"seed_ply_vertices", 2},
+                                         {"seed_ply_sha256", std::string(64, '0')},
+                                         {"stats", {{"seeds_accepted", 4}, {"seeds_fused", 2}}},
+                                     }
+                                         .dump(2));
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 2u);
+    }
+
+    // Case 3: Already-merged manifest MUST fail closed.
+    write_text_file(seeds_json_path, nlohmann::json{
+                                         {"schema_version", 2},
+                                         {"seed_ply_vertices", 2},
+                                         {"seed_ply_sha256", actual_sha},
+                                         {"options", {{"merged", true}}},
+                                         {"stats", {{"seeds_accepted", 4}, {"seeds_fused", 2}}},
+                                     }
+                                         .dump(2));
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 2u);
+    }
+
+    // Case 4: Valid matching provenance merges ONLY the unique seed (duplicate rejected, normal re-normalized).
+    write_text_file(seeds_json_path, nlohmann::json{
+                                         {"schema_version", 2},
+                                         {"seed_ply_vertices", 2},
+                                         {"seed_ply_sha256", actual_sha},
+                                         {"provenance",
+                                          {{"seed_ply_sha256", actual_sha},
+                                           {"seed_ply_bytes", seeds_ply.size()},
+                                           {"seed_ply_vertices", 2},
+                                           {"train_only", true},
+                                           {"total_views_count", 1}}},
+                                         {"options", {{"merged", false}}},
+                                         {"stats", {{"seeds_accepted", 3}, {"seeds_fused", 2}}},
+                                     }
+                                         .dump(2));
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        ASSERT_EQ(scene.point_cloud->size(), 3u);
+        ASSERT_TRUE(scene.point_cloud->normals.is_valid());
+        const auto n_cpu = scene.point_cloud->normals.cpu().contiguous();
+        const float* np = n_cpu.ptr<float>();
+        // Point [2] is the unique surface seed whose (0,2,0) normal was normalized to (0,1,0).
+        EXPECT_NEAR(np[6], 0.0f, 1e-5f);
+        EXPECT_NEAR(np[7], 1.0f, 1e-5f);
+        EXPECT_NEAR(np[8], 0.0f, 1e-5f);
+    }
+}
+
+TEST_F(ColmapImageLayoutTest, WriteColmapReconstructionPreservesRefinedIntrinsicsAndTwoAxisRollingShutter) {
+    const fs::path dataset = temp_dir_ / "rs_intrinsics_roundtrip";
+    const fs::path src_sparse = dataset / "sparse" / "0";
+    write_text_file(src_sparse / "cameras.txt",
+                    "1 OPENCV 640 480 500 505 320 240 -0.1 0.02 0.001 -0.002\n");
+    write_text_file(src_sparse / "images.txt",
+                    "1 1 0 0 0 0 0 0 1 a.png\n\n"
+                    "2 1 0 0 0 1 0 0 1 b.png\n\n");
+    write_text_file(src_sparse / "points3D.txt",
+                    "1 0.0 0.0 4.0 10 20 30 0.1\n");
+
+    const nlohmann::json rs_in = {
+        {"version", 1},
+        {"shutter_type", "ROLLING_TOP_TO_BOTTOM"},
+        {"readout_seconds", {0.004, 0.012}},
+        {"cameras",
+         {{{"camera_id", 1},
+           {"shutter_type", "ROLLING_TOP_TO_BOTTOM"},
+           {"readout_seconds", {0.004, 0.012}},
+           {"fraction_frame_step", {0.1, 0.3}},
+           {"motion_time_unit", "second"}}}},
+        {"views",
+         {{{"image_id", 1},
+           {"camera_id", 1},
+           {"name", "a.png"},
+           {"shutter_type", "ROLLING_TOP_TO_BOTTOM"},
+           {"readout_seconds", {0.004, 0.012}},
+           {"omega_camera", {0.0, 0.4, 0.0}},
+           {"velocity_camera", {1.2, 0.0, 0.0}},
+           {"pose_start", {{"qvec", {1.0, 0.0, 0.0, 0.0}}, {"tvec", {-0.02, 0.0, 0.0}}}},
+           {"pose_end", {{"qvec", {1.0, 0.0, 0.0, 0.0}}, {"tvec", {0.02, 0.0, 0.0}}}}},
+          {{"image_id", 2},
+           {"camera_id", 1},
+           {"name", "b.png"},
+           {"shutter_type", "ROLLING_TOP_TO_BOTTOM"},
+           {"readout_seconds", {0.004, 0.012}},
+           {"omega_camera", {0.0, 0.2, 0.0}},
+           {"velocity_camera", {0.6, 0.0, 0.0}},
+           {"pose_start", {{"qvec", {1.0, 0.0, 0.0, 0.0}}, {"tvec", {0.98, 0.0, 0.0}}}},
+           {"pose_end", {{"qvec", {1.0, 0.0, 0.0, 0.0}}, {"tvec", {1.02, 0.0, 0.0}}}}}}},
+    };
+    write_text_file(src_sparse / "rolling-shutter.json", rs_in.dump(2));
+
+    const auto loaded = lfs::io::read_colmap_cameras_only(src_sparse);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+    const auto& cams = std::get<0>(*loaded);
+    ASSERT_EQ(cams.size(), 2u);
+    const float expected_readout = std::hypot(0.004f, 0.012f);
+    for (const auto& cam : cams) {
+        ASSERT_TRUE(cam->has_rolling_shutter());
+        EXPECT_NEAR(cam->rolling_shutter().readout_seconds, expected_readout, 1e-6f);
+    }
+
+    // Refine intrinsics differently on camera 0 vs camera 1 (forcing camera_id split) and apply rigid+scale transform.
+    auto rad0 = lfs::core::Tensor::from_vector({-0.12f, 0.03f}, {2}, lfs::core::Device::CPU);
+    auto tan0 = lfs::core::Tensor::from_vector({0.002f, -0.003f}, {2}, lfs::core::Device::CPU);
+    cams[0]->set_physical_intrinsics(525.0f, 530.0f, 318.5f, 241.5f, rad0, tan0);
+
+    auto rad1 = lfs::core::Tensor::from_vector({-0.08f, 0.01f}, {2}, lfs::core::Device::CPU);
+    auto tan1 = lfs::core::Tensor::from_vector({-0.001f, 0.001f}, {2}, lfs::core::Device::CPU);
+    cams[1]->set_physical_intrinsics(540.0f, 545.0f, 322.0f, 238.0f, rad1, tan1);
+
+    const glm::mat4 world_tf = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(2.0f, 0.0f, 0.0f)),
+                                          glm::vec3(2.0f));
+    std::vector<lfs::io::ColmapCameraWriteData> write_cams;
+    for (const auto& cam : cams) {
+        write_cams.push_back({.camera = cam, .data_world_transform = world_tf});
+    }
+
+    const fs::path out_sparse = temp_dir_ / "rs_intrinsics_out" / "sparse" / "0";
+    const auto write_res = lfs::io::write_colmap_reconstruction(dataset, out_sparse, write_cams, nullptr);
+    ASSERT_TRUE(write_res.has_value()) << write_res.error().format();
+
+    // Verify native two-axis readout_seconds vector and fraction_frame_step survived into rolling-shutter.json.
+    const fs::path out_rs_path = out_sparse / "rolling-shutter.json";
+    ASSERT_TRUE(fs::exists(out_rs_path));
+    std::ifstream rs_file(out_rs_path);
+    ASSERT_TRUE(rs_file.is_open());
+    const nlohmann::json rs_out = nlohmann::json::parse(rs_file);
+    ASSERT_TRUE(rs_out.contains("readout_seconds") && rs_out["readout_seconds"].is_array());
+    ASSERT_EQ(rs_out["readout_seconds"].size(), 2u);
+    EXPECT_NEAR(rs_out["readout_seconds"][0].get<double>(), 0.004, 1e-6);
+    EXPECT_NEAR(rs_out["readout_seconds"][1].get<double>(), 0.012, 1e-6);
+    ASSERT_TRUE(rs_out.contains("cameras") && rs_out["cameras"].is_array());
+    EXPECT_EQ(rs_out["cameras"].size(), 2u);
+    for (const auto& cj : rs_out["cameras"]) {
+        ASSERT_TRUE(cj.contains("readout_seconds") && cj["readout_seconds"].is_array());
+        EXPECT_NEAR(cj["readout_seconds"][0].get<double>(), 0.004, 1e-6);
+        EXPECT_NEAR(cj["readout_seconds"][1].get<double>(), 0.012, 1e-6);
+        ASSERT_TRUE(cj.contains("fraction_frame_step") && cj["fraction_frame_step"].is_array());
+        EXPECT_NEAR(cj["fraction_frame_step"][0].get<double>(), 0.1, 1e-6);
+        EXPECT_NEAR(cj["fraction_frame_step"][1].get<double>(), 0.3, 1e-6);
+    }
+
+    // Reload exported sparse reconstruction and verify refined intrinsics AND scaled RS endpoints survived.
+    const auto reloaded = lfs::io::read_colmap_cameras_only(out_sparse);
+    ASSERT_TRUE(reloaded.has_value()) << reloaded.error().format();
+    const auto& rcams = std::get<0>(*reloaded);
+    ASSERT_EQ(rcams.size(), 2u);
+    for (const auto& rc : rcams) {
+        ASSERT_TRUE(rc->has_rolling_shutter());
+        EXPECT_NEAR(rc->rolling_shutter().readout_seconds, expected_readout, 1e-6f);
+        // Under uniform scale 2.0, relative endpoint translation [-0.02, +0.02] scales to [-0.04, +0.04].
+        EXPECT_NEAR(rc->rolling_shutter().start_rel[3], -0.04f, 1e-4f);
+        EXPECT_NEAR(rc->rolling_shutter().end_rel[3], 0.04f, 1e-4f);
+        if (rc->image_name() == "a.png") {
+            EXPECT_NEAR(rc->focal_x(), 525.0f, 1e-3f);
+            EXPECT_NEAR(rc->focal_y(), 530.0f, 1e-3f);
+            EXPECT_NEAR(rc->center_x(), 318.5f, 1e-3f);
+            EXPECT_NEAR(rc->center_y(), 241.5f, 1e-3f);
+        } else {
+            EXPECT_EQ(rc->image_name(), "b.png");
+            EXPECT_NEAR(rc->focal_x(), 540.0f, 1e-3f);
+            EXPECT_NEAR(rc->focal_y(), 545.0f, 1e-3f);
+            EXPECT_NEAR(rc->center_x(), 322.0f, 1e-3f);
+            EXPECT_NEAR(rc->center_y(), 238.0f, 1e-3f);
+        }
+    }
+}
+
 // Catches a wrong parallax limit or ray centre, resolved points that move, a far point clamped off its ray, depths
 // along the baseline (no resolvable parallax) treated as resolvable, and viewer imports without camera views that
 // clamp. Two cameras 1 apart with a 100 px focal resolve 0.25 px of parallax straight ahead out to 400.
