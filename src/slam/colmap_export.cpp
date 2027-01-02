@@ -18,6 +18,7 @@
 #include <core/camera.hpp>
 #include <core/camera_selection_algorithms.hpp>
 #include <core/camera_types.h>
+#include <core/camera_views.hpp>
 #include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -35,6 +36,7 @@
 #include <fstream>
 #include <functional>
 #include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <io/atomic_output.hpp>
 #include <io/cache_image_loader.hpp>
 #include <io/camera_mask_resolver.hpp>
@@ -323,6 +325,21 @@ namespace lfs::slam {
                 throw core::OperationCancelled();
         }
 
+        void writeExportMaskManifest(const std::filesystem::path& dir_path,
+                                     const std::vector<ExportedCameraMaskEntry>& entries, bool strict_write) {
+            // Reopening the folder finds the masks and their cameras through this list.
+            std::vector<core::param::CameraMaskSpec> manifest;
+            manifest.reserve(entries.size());
+            for (const auto& entry : entries)
+                manifest.push_back({.camera = entry.selector, .file = entry.file});
+            if (const auto written = lfs::io::write_camera_masks_manifest(dir_path, manifest); !written) {
+                if (strict_write)
+                    throw std::runtime_error(LOCF("capture.export_mask_write_failed",
+                                                  core::path_to_utf8(dir_path / lfs::io::CAMERA_MASKS_MANIFEST)));
+                LOG_WARN("In-memory handoff could not write the static camera mask list: {}", written.error().message);
+            }
+        }
+
         template <typename MetaFn, typename DirFn>
         ExportedStaticCameraMasks exportStaticCameraMasksForCameras(
             const Snapshot& state,
@@ -439,17 +456,8 @@ namespace lfs::slam {
             if (out.entries.empty())
                 return out;
 
-            // Reopening the folder finds the masks and their cameras through this list.
-            std::vector<core::param::CameraMaskSpec> manifest;
-            manifest.reserve(out.entries.size());
-            for (const auto& entry : out.entries)
-                manifest.push_back({.camera = entry.selector, .file = entry.file});
-            if (const auto written = lfs::io::write_camera_masks_manifest(dir_path, manifest); !written) {
-                if (strict_write)
-                    throw std::runtime_error(LOCF("capture.export_mask_write_failed",
-                                                  core::path_to_utf8(dir_path / lfs::io::CAMERA_MASKS_MANIFEST)));
-                LOG_WARN("In-memory handoff could not write the static camera mask list: {}", written.error().message);
-            }
+            if (!strict_write)
+                writeExportMaskManifest(dir_path, out.entries, false);
             return out;
         }
 
@@ -509,18 +517,18 @@ namespace lfs::slam {
             return splitPackedFisheye(frame, packed.layout, packed.reverse_lenses).at(lens).contiguous();
         }
 
-        using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
+        using ExportUndistortion = std::vector<std::vector<core::PinholeView>>;
         ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras,
                                                   const std::stop_token& stop = {});
 
         void undistortExportedDataset(
             const std::filesystem::path& images_dir,
             const std::filesystem::path& masks_dir,
-            const std::vector<ColmapImage>& images,
+            std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
             const DatasetExportProgress& progress,
-            const std::vector<ExportedCameraMaskEntry>& camera_masks = {},
+            std::vector<ExportedCameraMaskEntry>& camera_masks,
             const std::stop_token& stop = {});
 
         struct ColmapPoint3D {
@@ -4619,7 +4627,7 @@ namespace lfs::slam {
         // Export standalone static per-camera masks (e.g. lens circle/rim, static paint, Stage 3
         // camera masks) into camera_masks/ so Training Parameters and CLI --camera-mask can use
         // them directly without duplicating per-image static files.
-        const auto exported_static_masks = exportStaticCameraMasksForCameras(
+        auto exported_static_masks = exportStaticCameraMasksForCameras(
             state, images,
             [&](const size_t idx) -> std::tuple<uint32_t, int, int> {
                 const auto& img = images[idx];
@@ -4801,22 +4809,6 @@ namespace lfs::slam {
             }
         }
 
-        if (!undistortion.empty())
-            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress,
-                                     exported_static_masks.entries, stop);
-        throwIfExportCancelled(stop);
-        if (out_camera_masks) {
-            out_camera_masks->clear();
-            out_camera_masks->reserve(exported_static_masks.entries.size());
-            for (const auto& entry : exported_static_masks.entries) {
-                out_camera_masks->push_back(core::param::CameraMaskSpec{
-                    .camera = entry.selector,
-                    .file = entry.file,
-                });
-            }
-        }
-
-        report(DatasetExportPhase::Writing);
         std::vector<ColmapPoint3D> exported_points;
         const bool use_depth = canExportDepthPointCloud(state);
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
@@ -4850,6 +4842,29 @@ namespace lfs::slam {
                 cam_span = span_len;
         }
 
+        const bool has_rolling_shutter =
+            std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
+        if (has_rolling_shutter)
+            fillMissingRollingShutterKinematics(images, state, candidate_storage);
+        // Use physical photographs for motion and scene bounds before expanding virtual views.
+        if (!undistortion.empty())
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress,
+                                     exported_static_masks.entries, stop);
+        throwIfExportCancelled(stop);
+        if (!exported_static_masks.entries.empty())
+            writeExportMaskManifest(camera_masks_dir, exported_static_masks.entries, true);
+        if (out_camera_masks) {
+            out_camera_masks->clear();
+            out_camera_masks->reserve(exported_static_masks.entries.size());
+            for (const auto& entry : exported_static_masks.entries) {
+                out_camera_masks->push_back(core::param::CameraMaskSpec{
+                    .camera = entry.selector,
+                    .file = entry.file,
+                });
+            }
+        }
+
+        report(DatasetExportPhase::Writing);
         const bool valid_points = raw_points.is_valid() && raw_points.ndim() == 2 && raw_points.shape()[1] == 3 &&
                                   raw_points.shape()[0] > 0 && raw_points.dtype() == core::DataType::Float32;
         const bool is_lidar_cloud = use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
@@ -5068,10 +5083,6 @@ namespace lfs::slam {
             }
         }
         throwIfExportCancelled(stop);
-        const bool has_rolling_shutter =
-            std::isfinite(state.rolling_shutter_readout_s) && std::abs(state.rolling_shutter_readout_s) > 1e-6;
-        if (has_rolling_shutter)
-            fillMissingRollingShutterKinematics(images, state, candidate_storage);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         std::vector<RollingShutterViewRecord> rs_views;
@@ -5354,8 +5365,10 @@ namespace lfs::slam {
             return d;
         }
         void undistortExportedImage(const std::filesystem::path& path,
-                                    const core::UndistortParams& params, const bool mask,
-                                    const std::stop_token& stop = {}) {
+                                    const std::vector<core::PinholeView>& views,
+                                    const std::vector<std::filesystem::path>& targets, bool mask,
+                                    const std::stop_token& stop) {
+            const auto& params = views.front().params;
             throwIfExportCancelled(stop);
             auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
                               : io::load_rgb_image_cpu_decoded(path, {});
@@ -5368,21 +5381,26 @@ namespace lfs::slam {
                             .squeeze(0);
             }
 
-            auto output = mask ? core::undistort_mask_area(input, params, input.stream())
-                               : core::undistort_image(input, params, input.stream());
-            throwIfExportCancelled(stop);
             // Preserve any EXIF APP1 exposure tags across undistortion re-encoding.
             const auto saved_exif = (!mask && isJpegExtension(path))
                                         ? readExistingJpegExifApp1(path)
                                         : std::vector<uint8_t>{};
-            // Staged originals can be hard links. Publish the replacement as a new file.
-            io::ScopedAtomicOutputFile staged(path, io::AtomicOutputTempName::PreserveExtension);
-            core::save_image(staged.temp_path(), std::move(output));
-            if (!saved_exif.empty())
-                (void)osmo::inject_jpeg_exif_app1(staged.temp_path(), saved_exif);
-            throwIfExportCancelled(stop);
-            if (auto committed = staged.commit(); !committed)
-                throw std::runtime_error(committed.error().format());
+            for (size_t i = 0; i < views.size(); ++i) {
+                throwIfExportCancelled(stop);
+                const auto& view = views[i].params;
+                auto output = mask ? core::undistort_mask_area(input, view, input.stream())
+                                   : core::undistort_image(input, view, input.stream());
+                // Staged originals can be hard links. Publish the replacement as a new file.
+                io::ScopedAtomicOutputFile staged(targets[i], io::AtomicOutputTempName::PreserveExtension);
+                core::save_image(staged.temp_path(), std::move(output));
+                if (!saved_exif.empty())
+                    (void)osmo::inject_jpeg_exif_app1(staged.temp_path(), saved_exif);
+                throwIfExportCancelled(stop);
+                if (auto committed = staged.commit(); !committed)
+                    throw std::runtime_error(committed.error().format());
+            }
+            if (views.size() > 1)
+                core::native_fs::remove(path);
         }
 
         ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras,
@@ -5398,12 +5416,20 @@ namespace lfs::slam {
                     throw std::runtime_error(std::format("Cannot undistort COLMAP camera model {}", camera.model_id));
 
                 const auto lens = decodeColmapCameraParams(camera);
+                if (camera.model_id == 5 || camera.model_id == 10) {
+                    const core::Camera source(core::Tensor::eye(3, core::Device::CPU),
+                                              core::Tensor::zeros({3}, core::Device::CPU), lens.fx, lens.fy, lens.cx, lens.cy,
+                                              lens.radial, lens.tangential, lens.type, "", {}, {}, int(camera.width), int(camera.height), 0, camera.camera_id);
+                    maps[i] = core::plan_camera_views_default(source);
+                    if (!maps[i].empty())
+                        continue;
+                }
                 const auto params = core::compute_undistort_params(
                     lens.fx, lens.fy, lens.cx, lens.cy, int(camera.width), int(camera.height),
                     lens.radial, lens.tangential, lens.type);
                 if (params.crop_solve_failed)
                     throw std::runtime_error(std::format("Cannot find a valid undistortion crop for camera {}", camera.camera_id));
-                maps[i] = params;
+                maps[i].push_back({params, ""});
             }
             return maps;
         }
@@ -5411,52 +5437,124 @@ namespace lfs::slam {
         void undistortExportedDataset(
             const std::filesystem::path& images_dir,
             const std::filesystem::path& masks_dir,
-            const std::vector<ColmapImage>& images,
+            std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
             const DatasetExportProgress& progress,
-            const std::vector<ExportedCameraMaskEntry>& camera_masks,
+            std::vector<ExportedCameraMaskEntry>& camera_masks,
             const std::stop_token& stop) {
             throwIfExportCancelled(stop);
-            for (size_t i = 0; i < cameras.size(); ++i) {
-                if (const auto& params = maps[i]) {
-                    auto& camera = cameras[i];
-                    camera.model_id = 1; // PINHOLE
-                    camera.width = params->dst_width;
-                    camera.height = params->dst_height;
-                    camera.params = {params->dst_fx, params->dst_fy, params->dst_cx, params->dst_cy};
+            std::vector<uint32_t> first_id(maps.size());
+            bool split = false;
+            for (size_t i = 0; i < maps.size(); ++i) {
+                const auto& views = maps[i];
+                first_id[i] = static_cast<uint32_t>(cameras.size() + 1);
+                split |= views.size() > 1;
+                for (size_t j = 0; j < views.size(); ++j) {
+                    const auto& p = views[j].params;
+                    const auto id = j == 0 ? uint32_t(i + 1) : uint32_t(cameras.size() + 1);
+                    io::ColmapBinaryCameraRecord camera{id, 1, uint64_t(p.dst_width), uint64_t(p.dst_height), {p.dst_fx, p.dst_fy, p.dst_cx, p.dst_cy}};
+                    if (j == 0)
+                        cameras[i] = std::move(camera);
+                    else
+                        cameras.push_back(std::move(camera));
                 }
             }
-
-            const auto requires_undistortion = [&](const ColmapImage& image) {
-                return maps[image.camera_id - 1].has_value();
+            const auto viewId = [&](uint32_t id, size_t j) {
+                return j == 0 ? id : uint32_t(first_id[id - 1] + j - 1);
             };
-            const size_t total = std::count_if(images.begin(), images.end(), requires_undistortion);
+            std::unordered_set<std::string> stems;
+            const auto reserveStem = [&](std::string stem) {
+                std::transform(stem.begin(), stem.end(), stem.begin(),
+                               [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                return stems.insert(std::move(stem)).second;
+            };
+            size_t total = 0;
+            for (const auto& image : images) {
+                if (split)
+                    reserveStem(core::path_to_utf8(core::utf8_to_path(image.name).stem()));
+                if (!maps[image.camera_id - 1].empty())
+                    ++total;
+            }
             size_t done = 0;
             if (progress && total && !stop.stop_requested())
                 progress(DatasetExportPhase::Undistort, 0, total);
-            for (const auto& image : images) {
+            std::vector<ColmapImage> expanded;
+            for (auto& image : images) {
                 throwIfExportCancelled(stop);
-                if (const auto& params = maps[image.camera_id - 1]) {
-                    const auto name = core::utf8_to_path(image.name);
-                    undistortExportedImage(images_dir / name, *params, false, stop);
-                    throwIfExportCancelled(stop);
-                    const auto mask_path = masks_dir / name.stem().concat(".png");
-                    if (lfs::core::native_fs::is_regular_file(mask_path))
-                        undistortExportedImage(mask_path, *params, true, stop);
-                    if (progress && !stop.stop_requested())
-                        progress(DatasetExportPhase::Undistort, ++done, total);
+                const auto& views = maps[image.camera_id - 1];
+                if (views.empty()) {
+                    if (split)
+                        expanded.push_back(std::move(image));
+                    continue;
                 }
-            }
-            for (const auto& entry : camera_masks) {
-                throwIfExportCancelled(stop);
-                if (entry.camera_id >= 1 && entry.camera_id <= maps.size()) {
-                    if (const auto& params = maps[entry.camera_id - 1]) {
-                        if (lfs::core::native_fs::is_regular_file(entry.file))
-                            undistortExportedImage(entry.file, *params, true, stop);
+                const auto name = core::utf8_to_path(image.name);
+                const auto mask_path = masks_dir / name.stem().concat(".png");
+                std::vector<std::filesystem::path> outputs, masks;
+                for (size_t j = 0; j < views.size(); ++j) {
+                    auto dest = name;
+                    if (views.size() > 1) {
+                        auto stem = core::path_to_utf8(name.stem()) + views[j].suffix;
+                        while (!reserveStem(stem))
+                            stem += "_";
+                        dest = core::utf8_to_path(stem);
+                        dest += name.extension();
                     }
+                    outputs.push_back(images_dir / dest);
+                    masks.push_back(masks_dir / dest.stem().concat(".png"));
+                    if (!split)
+                        continue;
+                    if (views.size() == 1) {
+                        expanded.push_back(std::move(image));
+                        continue;
+                    }
+                    auto& out = expanded.emplace_back();
+                    out.has_omega_camera = image.has_omega_camera;
+                    out.has_velocity_camera = image.has_velocity_camera;
+                    out.omega_from_gyro = image.omega_from_gyro;
+                    out.rotate_cw_turns = image.rotate_cw_turns;
+                    out.name = core::path_to_utf8(dest);
+                    out.camera_id = viewId(image.camera_id, j);
+                    // The planner stores view-to-source row-major. GLM reads its transpose.
+                    const glm::dmat3 rotation(glm::make_mat3(views[j].params.view_rotation));
+                    const auto& q = image.qvec;
+                    const auto r = glm::normalize(glm::quat_cast(rotation) * glm::dquat(q[0], q[1], q[2], q[3]));
+                    out.qvec = {r.w, r.x, r.y, r.z};
+                    const auto t = rotation * glm::make_vec3(image.tvec.data());
+                    out.tvec = {t.x, t.y, t.z};
+                    out.omega_camera = rotation * image.omega_camera;
+                    out.velocity_camera = rotation * image.velocity_camera;
                 }
+                undistortExportedImage(images_dir / name, views, outputs, false, stop);
+                if (core::native_fs::is_regular_file(mask_path))
+                    undistortExportedImage(mask_path, views, masks, true, stop);
+                if (progress && !stop.stop_requested())
+                    progress(DatasetExportPhase::Undistort, ++done, total);
             }
+            if (split) {
+                images = std::move(expanded);
+                for (size_t i = 0; i < images.size(); ++i)
+                    images[i].id = static_cast<uint32_t>(i + 1);
+            }
+            std::vector<ExportedCameraMaskEntry> entries;
+            for (const auto& entry : camera_masks) {
+                const auto& views = maps.at(entry.camera_id - 1);
+                if (views.size() <= 1) {
+                    if (!views.empty())
+                        undistortExportedImage(entry.file, views, {entry.file}, true, stop);
+                    entries.push_back(entry);
+                    continue;
+                }
+                std::vector<std::filesystem::path> targets;
+                for (size_t j = 0; j < views.size(); ++j) {
+                    const auto id = viewId(entry.camera_id, j);
+                    const auto file = entry.file.parent_path() / std::format("view_{}.png", id);
+                    targets.push_back(file);
+                    entries.push_back({id, std::to_string(id), file});
+                }
+                undistortExportedImage(entry.file, views, targets, true, stop);
+            }
+            camera_masks = std::move(entries);
         }
     } // namespace
 

@@ -25,6 +25,7 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <core/camera.hpp>
+#include <core/camera_views.hpp>
 #include <core/image_io.hpp>
 #include <core/point_cloud.hpp>
 #include <core/progress.hpp>
@@ -970,6 +971,91 @@ TEST(DepthOrientation, RectangularQuarterTurnsAndDisplayRotationMatchRotatedIntr
             }
         }
         EXPECT_EQ(std::count(seen.begin(), seen.end(), uint8_t{1}), std::ptrdiff_t(kW * kH));
+    }
+}
+
+TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
+    namespace fs = std::filesystem;
+    using namespace lfs;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
+        GTEST_SKIP() << "CUDA device unavailable";
+    const test::licht::TemporaryDirectory temporary("slam-wide-views");
+    const auto& root = temporary.path;
+    constexpr int size = 128;
+    const auto rgb = core::Tensor::full({size, size, 3}, 160, core::Device::CPU, core::DataType::UInt8);
+    slam::Snapshot state;
+    state.fisheye = true;
+    state.image_width = state.image_height = size;
+    for (int i = 0; i < 3; ++i) {
+        slam::CameraSample c;
+        c.id = i + 1;
+        c.source_image_path = root / std::format("photo{}.png", i);
+        core::save_image_u8(c.source_image_path, rgb, 90);
+        c.image_width = c.image_height = c.colmap_width = c.colmap_height = size;
+        c.colmap_model_id = i == 1 ? 10 : 5;
+        const double focal = i == 2 ? 110 : 36;
+        c.colmap_params = {focal, focal, 64, 64, 0.001, 0, 0, 0};
+        if (i == 1)
+            c.colmap_params.resize(12);
+        c.center = glm::dvec3(i + 1, 0.3, 0.2);
+        c.native_valid_mask = slam::buildFisheyeCircleMask(size, size, 64, 64, 0.4);
+        state.cameras.push_back(c);
+    }
+    const auto raw = root / "raw";
+    slam::exportColmapDataset(state, raw, 100);
+    const auto original = io::read_colmap_cameras_and_images(raw);
+    ASSERT_TRUE(original) << original.error().message;
+    const auto& sources = std::get<0>(original->value);
+    ASSERT_EQ(sources.size(), 3u);
+    for (const bool binary : {true, false}) {
+        const auto out = root / (binary ? "binary" : "text");
+        std::vector<core::param::CameraMaskSpec> masks;
+        slam::exportColmapDataset(state, out, 100, {}, nullptr, {.binary = binary, .undistort = true}, &masks);
+        const auto loaded = binary ? io::read_colmap_cameras_and_images(out) : io::read_colmap_cameras_and_images_text(out);
+        ASSERT_TRUE(loaded) << loaded.error().message;
+        const auto& cameras = std::get<0>(loaded->value);
+        EXPECT_EQ(io::discover_colmap_camera_masks(out), masks);
+        EXPECT_EQ(masks.size(), cameras.size());
+        size_t expected = 0;
+        for (const auto& source : sources) {
+            const auto plan = core::plan_camera_views_default(*source);
+            if (source->focal_x() > 100) {
+                EXPECT_TRUE(plan.empty());
+                EXPECT_TRUE(fs::exists(out / "images" / source->image_name()));
+                ++expected;
+                continue;
+            }
+            ASSERT_GT(plan.size(), 1u);
+            EXPECT_FALSE(fs::exists(out / "images" / source->image_name()));
+            const auto views = core::make_camera_views(*source, plan, 0);
+            expected += views.size();
+            for (const auto& view : views) {
+                const auto it = std::find_if(cameras.begin(), cameras.end(), [&](const auto& c) { return c->image_name() == view->image_name(); });
+                ASSERT_NE(it, cameras.end()) << view->image_name();
+                const auto& actual = **it;
+                EXPECT_EQ(actual.camera_model_type(), core::CameraModelType::PINHOLE);
+                EXPECT_NEAR(actual.focal_x(), view->focal_x(), 1e-4);
+                EXPECT_NEAR(actual.center_x(), view->center_x(), 1e-4);
+                EXPECT_NEAR(actual.center_y(), view->center_y(), 1e-4);
+                const auto rotation = actual.R().cpu().to_vector();
+                const auto reference = view->R().cpu().to_vector();
+                for (int k = 0; k < 9; ++k)
+                    EXPECT_NEAR(rotation[k], reference[k], 1e-5);
+                const auto translation = actual.T().cpu().to_vector();
+                const auto expected_t = view->T().cpu().to_vector();
+                for (int k = 0; k < 3; ++k)
+                    EXPECT_NEAR(translation[k], expected_t[k], 1e-5);
+                const auto name = core::utf8_to_path(actual.image_name());
+                EXPECT_EQ(core::get_image_info(out / "images" / name), std::make_tuple(view->camera_width(), view->camera_height(), 3));
+                const auto mask = out / "masks" / name.stem().concat(".png");
+                EXPECT_EQ(core::get_image_info(mask), std::make_tuple(view->camera_width(), view->camera_height(), 1));
+                const auto spec = std::find_if(masks.begin(), masks.end(), [&](const auto& m) { return m.camera == std::to_string(actual.camera_id()); });
+                ASSERT_NE(spec, masks.end());
+                EXPECT_EQ(core::get_image_info(spec->file), core::get_image_info(mask));
+            }
+        }
+        EXPECT_EQ(cameras.size(), expected);
     }
 }
 
@@ -6602,23 +6688,31 @@ TEST(SlamColmapExport, StaticPerCameraMasksExportedUndistortedAndWiredForHandoff
         EXPECT_EQ(cam->extra_mask_paths()[0].filename(), expected_file);
     }
 
-    // 2. Disk COLMAP export with undistort=true writes & undistorts camera_masks/lens{1,2}.png
-    //    to match the undistorted PINHOLE image dimensions.
+    // Disk export needs one static mask per pinhole camera, shared across both frames.
     const auto undistort_out = root / "colmap_undistort";
     std::vector<lfs::core::param::CameraMaskSpec> exported_masks;
     exportColmapDataset(state, undistort_out, 100, {}, nullptr, {.binary = false, .undistort = true}, &exported_masks);
-    ASSERT_EQ(exported_masks.size(), 2u);
+    const auto reopened = lfs::io::read_colmap_cameras_and_images_text(undistort_out);
+    ASSERT_TRUE(reopened) << reopened.error().message;
+    const auto& cameras = std::get<0>(reopened->value);
+    const auto expected = lfs::core::count_camera_views(*loaded.cameras[0]) + lfs::core::count_camera_views(*loaded.cameras[1]);
+    ASSERT_EQ(exported_masks.size(), expected);
+    ASSERT_EQ(cameras.size(), expected * 2);
+    EXPECT_EQ(lfs::io::discover_colmap_camera_masks(undistort_out), exported_masks);
     for (const auto& spec : exported_masks) {
         ASSERT_TRUE(fs::is_regular_file(spec.file));
         const auto [mw, mh, mc] = lfs::core::get_image_info(spec.file);
-        (void)mc;
-        const auto img_name = spec.file.filename() == "lens1.png"
-                                  ? "rig_000000000000_lens1.jpg"
-                                  : "rig_000000000000_lens2.jpg";
-        const auto [iw, ih, ic] = lfs::core::get_image_info(undistort_out / "images" / img_name);
-        (void)ic;
-        EXPECT_EQ(mw, iw);
-        EXPECT_EQ(mh, ih);
+        EXPECT_EQ(mc, 1);
+        int matched = 0;
+        for (const auto& camera : cameras) {
+            if (std::to_string(camera->camera_id()) != spec.camera)
+                continue;
+            const auto [iw, ih, ic] = lfs::core::get_image_info(camera->image_path());
+            EXPECT_EQ(mw, iw);
+            EXPECT_EQ(mh, ih);
+            ++matched;
+        }
+        EXPECT_EQ(matched, 2);
     }
 }
 
