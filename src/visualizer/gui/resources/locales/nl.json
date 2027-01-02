@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP-indeling",
     "dataset_export_binary": "Binair (.bin)",
     "dataset_export_text": "Tekst (.txt)",
+    "training_seed_budget": "Startpunten voor training",
+    "training_seed_hint": "Handmatige limieten tellen ook de punten van de ijle puntenwolk mee. Geometrische filtering kan het totaal verlagen.",
     "dataset_export_undistort": "Beeldvervorming corrigeren",
     "pick_folder": "Map openen…",
     "pick_file": "Open file…",

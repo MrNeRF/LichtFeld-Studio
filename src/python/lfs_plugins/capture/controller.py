@@ -475,6 +475,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
         self.dataset_export_undistort = False
+        self.training_seed_budget = "0"
+        self._handoff_max_points = 0
         self.exact_operator_masks = False
         self.input_color = "auto"  # auto, original, hdr_to_sdr, builtin:<id> or a .cube path
         self.clip_input_colors: dict[str, str] = {}  # the same for clips that differ, by path

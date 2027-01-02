@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP 格式",
     "dataset_export_binary": "二进制 (.bin)",
     "dataset_export_text": "文本 (.txt)",
+    "training_seed_budget": "训练初始点数",
+    "training_seed_hint": "手动设置的上限包含稀疏点。几何过滤可能会减少最终点数。",
     "dataset_export_undistort": "校正图像畸变",
     "pick_folder": "打开文件夹…",
     "pick_file": "Open file…",

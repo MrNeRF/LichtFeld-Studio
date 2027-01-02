@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP 형식",
     "dataset_export_binary": "바이너리 (.bin)",
     "dataset_export_text": "텍스트 (.txt)",
+    "training_seed_budget": "학습용 초기 포인트 수",
+    "training_seed_hint": "수동으로 지정한 상한에는 희소 포인트도 포함됩니다. 기하 필터링으로 총 포인트 수가 줄어들 수 있습니다.",
     "dataset_export_undistort": "이미지 왜곡 보정",
     "pick_folder": "폴더 열기…",
     "pick_file": "Open file…",

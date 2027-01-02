@@ -4588,6 +4588,8 @@
     "dataset_export_format": "Format COLMAP",
     "dataset_export_binary": "Binaire (.bin)",
     "dataset_export_text": "Texte (.txt)",
+    "training_seed_budget": "Points initiaux pour l’entraînement",
+    "training_seed_hint": "Les limites manuelles incluent les points épars. Le filtrage géométrique peut réduire le total.",
     "dataset_export_undistort": "Corriger la distorsion des images",
     "pick_folder": "Ouvrir un dossier…",
     "pick_file": "Open file…",

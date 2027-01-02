@@ -4588,6 +4588,8 @@
     "dataset_export_format": "Format COLMAP",
     "dataset_export_binary": "Binarny (.bin)",
     "dataset_export_text": "Tekstowy (.txt)",
+    "training_seed_budget": "Punkty początkowe treningu",
+    "training_seed_hint": "Limity ręczne obejmują punkty rzadkiej chmury. Filtrowanie geometryczne może zmniejszyć ich łączną liczbę.",
     "dataset_export_undistort": "Skoryguj zniekształcenia obrazów",
     "pick_folder": "Otwórz folder…",
     "pick_file": "Open file…",

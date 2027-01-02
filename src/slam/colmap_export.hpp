@@ -17,6 +17,11 @@ namespace lfs::slam {
     inline constexpr size_t kDefaultColmapExportMaxPoints = 4'000'000;
     inline constexpr size_t kHardColmapExportMaxPoints = 4'000'000;
 
+    enum class ExportPointSource { Sparse,
+                                   VisualDepth,
+                                   Lidar };
+    [[nodiscard]] ExportPointSource exportPointSource(const Snapshot& state);
+
     // Geometry- and confidence-aware point-cloud pruning options replacing blind uniform striding.
     struct PointCloudPruneOptions {
         size_t target_max_points = 0;               // 0 = geometry-driven (no flat cap); > 0 = soft importance-ranked budget.

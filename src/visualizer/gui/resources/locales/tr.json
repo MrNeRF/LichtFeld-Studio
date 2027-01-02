@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP biçimi",
     "dataset_export_binary": "İkili (.bin)",
     "dataset_export_text": "Metin (.txt)",
+    "training_seed_budget": "Eğitim için başlangıç noktaları",
+    "training_seed_hint": "Elle belirlenen sınırlara seyrek noktalar dahildir. Geometrik filtreleme toplam sayıyı azaltabilir.",
     "dataset_export_undistort": "Görüntülerin bozulmasını düzelt",
     "pick_folder": "Klasör aç…",
     "pick_file": "Dosya aç…",

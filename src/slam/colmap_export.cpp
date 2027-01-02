@@ -2833,6 +2833,14 @@ namespace lfs::slam {
         }
     } // namespace
 
+    ExportPointSource exportPointSource(const Snapshot& state) {
+        if (!canExportDepthPointCloud(state))
+            return ExportPointSource::Sparse;
+        return state.visual_points.is_valid() || state.lidar_rmse_m > 0.0
+                   ? ExportPointSource::Lidar
+                   : ExportPointSource::VisualDepth;
+    }
+
     float computeOpticalSharpness(const uint8_t* rgb, const int w, const int h) {
         if (!rgb || w < 3 || h < 3)
             return 0.0f;
@@ -4820,7 +4828,8 @@ namespace lfs::slam {
         }
 
         std::vector<ColmapPoint3D> exported_points;
-        const bool use_depth = canExportDepthPointCloud(state);
+        const auto point_source = exportPointSource(state);
+        const bool use_depth = point_source != ExportPointSource::Sparse;
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
@@ -4877,7 +4886,7 @@ namespace lfs::slam {
         report(DatasetExportPhase::Writing);
         const bool valid_points = raw_points.is_valid() && raw_points.ndim() == 2 && raw_points.shape()[1] == 3 &&
                                   raw_points.shape()[0] > 0 && raw_points.dtype() == core::DataType::Float32;
-        const bool is_lidar_cloud = use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
+        const bool is_lidar_cloud = point_source == ExportPointSource::Lidar;
         const bool visual_hybrid_export = use_depth && !is_lidar_cloud && max_points >= 100'000 &&
                                           state.points.is_valid() && state.points.ndim() == 2 &&
                                           state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
@@ -6498,7 +6507,8 @@ namespace lfs::slam {
 
         // Build geometry/confidence-pruned PointCloud directly in memory (zero PLY/BIN round-trip!),
         // matching exportColmapDataset()'s far-floater cutoff and sparse background landmark supplementation.
-        const bool use_depth = canExportDepthPointCloud(state);
+        const auto point_source = exportPointSource(state);
+        const bool use_depth = point_source != ExportPointSource::Sparse;
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;
@@ -6517,7 +6527,7 @@ namespace lfs::slam {
             // meter-scale gaps, and default to kDefaultColmapExportMaxPoints matching disk export.
             PointCloudPruneOptions effective_prune_options = prune_options;
             const bool is_lidar_cloud =
-                use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
+                point_source == ExportPointSource::Lidar;
             if (is_lidar_cloud) {
                 effective_prune_options.enable_geometry_pruning = false;
                 if (effective_prune_options.target_max_points == 0)

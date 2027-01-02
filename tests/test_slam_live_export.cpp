@@ -1965,6 +1965,44 @@ TEST(SlamColmapExport, SparseSupplementFiltersSkyCloudsByGravityColorAndStrength
     std::filesystem::remove_all(root);
 }
 
+TEST(SlamColmapExport, ExplicitVisualSeedBudgetCanExceedAutomaticLimit) {
+    using namespace lfs::slam;
+    const auto root = std::filesystem::temp_directory_path() / "lfs_test_visual_seed_budget";
+    auto state = makeSparseSupplementSnapshot(root, true);
+    constexpr size_t count = 400'000;
+    state.depth_points = lfs::core::Tensor::empty({count, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::full({count, 3}, 0.5f, lfs::core::Device::CPU);
+    state.depth_normals = {};
+    auto* xyz = state.depth_points.ptr<float>();
+    for (size_t i = 0; i < count; ++i) {
+        xyz[3 * i] = 0.02f * float(i % 100) - 1.f;
+        xyz[3 * i + 1] = 0.02f * float(i / 100 % 100) - 1.f;
+        xyz[3 * i + 2] = 2.f + 0.02f * float(i / 10000);
+    }
+    EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / "auto").point_count, 360'000u);
+    EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / "manual", {.target_max_points = 750'000}).point_count, count);
+    std::filesystem::remove_all(root);
+}
+
+TEST(SlamColmapExport, VisualSeedBudgetRequiresAnExportableNonLidarDepthCloud) {
+    using namespace lfs::slam;
+    Snapshot state;
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
+    state.depth_points = lfs::core::Tensor::zeros({1000, 3}, lfs::core::Device::CPU);
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::VisualDepth);
+    state.depth_surface_stale = true;
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
+    state.depth_surface_stale = false;
+    ++state.map_warp_epoch;
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::Sparse);
+    state.depth_warp_epoch = state.map_warp_epoch;
+    state.lidar_rmse_m = 0.01;
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::Lidar);
+    state.lidar_rmse_m = 0;
+    state.visual_points = state.depth_points;
+    EXPECT_EQ(exportPointSource(state), ExportPointSource::Lidar);
+}
+
 TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryParityUnderMatchedAndBindingBudgets) {
     const auto root = std::filesystem::temp_directory_path() / "lfs_test_sparse_supplement_parity";
     auto state = makeSparseSupplementSnapshot(root, true);

@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP-Format",
     "dataset_export_binary": "Binär (.bin)",
     "dataset_export_text": "Text (.txt)",
+    "training_seed_budget": "Startpunkte für das Training",
+    "training_seed_hint": "Manuelle Limits schließen die Punkte der dünnen Punktwolke ein. Die geometrische Filterung kann die Gesamtzahl verringern.",
     "dataset_export_undistort": "Bilder entzerren",
     "pick_folder": "Ordner öffnen…",
     "pick_file": "Open file…",

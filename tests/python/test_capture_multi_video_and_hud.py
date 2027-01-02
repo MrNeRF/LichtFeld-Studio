@@ -958,8 +958,13 @@ def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(captur
         ctrl.pool.shutdown(wait=True)
 
 
-@pytest.mark.parametrize("mode", ["export", "disk_training", "memory", "persistent_memory"])
-def test_capture_dataset_placement_is_snapshotted_before_background_work(capture_modules, tmp_path, mode):
+@pytest.mark.parametrize("mode", ["export", "disk_training", "disk_with_masks", "memory", "persistent_memory"])
+@pytest.mark.parametrize("visual_depth,budget,expected", [
+    (True, "0", 0), (True, "750000", 750_000), (False, "750000", 0),
+])
+def test_capture_dataset_placement_is_snapshotted_before_background_work(
+    capture_modules, tmp_path, mode, visual_depth, budget, expected
+):
     module = capture_modules.controller
     ctrl = module.CaptureController()
     transform = tuple(float(i) for i in range(16))
@@ -980,14 +985,19 @@ def test_capture_dataset_placement_is_snapshotted_before_background_work(capture
         assert release.wait(timeout=5)
         received.append(tuple(value))
 
-    def export(path, *_args, output_transform=None, **_kwargs):
+    def export(path, max_points, *_args, output_transform=None, **_kwargs):
         wait_and_check(output_transform)
+        assert max_points == (4_000_000 if mode == "export" else expected or 4_000_000)
         sparse = Path(path) / "sparse"
         sparse.mkdir()
         (sparse / "fresh.bin").write_bytes(b"dataset")
+        if mode == "disk_with_masks":
+            return path, []
 
-    def prepare(_selection, _epoch, *, progress, output_transform=None, staging_dir=""):
+    def prepare(_selection, _epoch, *, progress, output_transform=None, staging_dir="", max_points=0):
         wait_and_check(output_transform)
+        assert max_points == expected
+        assert bool(staging_dir) == (mode == "persistent_memory")
         if staging_dir:
             sparse = Path(staging_dir) / "sparse"
             sparse.mkdir()
@@ -995,14 +1005,20 @@ def test_capture_dataset_placement_is_snapshotted_before_background_work(capture
         return lambda *_: {"staging_root": str(tmp_path), "masks": 0}
 
     ctrl.publisher = SimpleNamespace(dataset_output_transform=snapshot)
-    ctrl.session = SimpleNamespace(export_colmap=export, _validate_dataset_destination=Mock())
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export, _validate_dataset_destination=Mock())
     ctrl.slam_phase = "done"
     ctrl.handoff_phase = "ready"
+    if mode == "disk_with_masks":
+        ctrl.session._export_colmap_with_masks = export
+        ctrl.session.export_colmap = Mock(side_effect=AssertionError("expected mask-aware export"))
+    ctrl.snap["has_visual_depth_seed"] = visual_depth
+    assert ctrl.training_seed_budget == "0"
+    ctrl.training_seed_budget = budget
     target = tmp_path / "dataset"
     try:
         if mode in ("memory", "persistent_memory"):
-            ctrl._start_memory_handoff(ctrl.session, prepare, None, 1,
-                                       target=target if mode == "persistent_memory" else None, overwrite=False)
+            ctrl._choose_dataset_destination = lambda: target
+            ctrl.train(choose_destination=mode == "persistent_memory")
             future = ctrl.handoff_future
         elif mode == "export":
             ctrl._choose_dataset_destination = lambda: target
@@ -1013,6 +1029,7 @@ def test_capture_dataset_placement_is_snapshotted_before_background_work(capture
             future = ctrl.export_future
         assert entered.wait(timeout=5)
         current[0] = changed
+        ctrl.training_seed_budget = "1500000"
         release.set()
         future.result(timeout=5)
         assert received == [transform]
@@ -1718,7 +1735,11 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     publisher = Mock(return_value=placement)
     studio.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
+    studio.snap["has_visual_depth_seed"] = True
+    studio.training_seed_budget = "1500000"
+
     def write_dataset(path, _budget, frame_selection, *, output_transform, binary, undistort, **_kwargs):
+        assert _budget == 1_500_000
         assert binary is True and undistort is False
         assert frame_selection == selection
         assert output_transform == placement
@@ -1732,6 +1753,8 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     try:
         studio.train()
         assert studio.handoff_future.exception(timeout=5) is not None
+        assert studio.session._prepare_handoff.call_args.kwargs["max_points"] == 1_500_000
+        studio.training_seed_budget = "0"
         monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
         publisher.return_value = None
         studio.dataset_export_format = "txt"
@@ -4636,6 +4659,7 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert ctrl.handoff_phase == "loading"
     assert ctrl.handoff_counts.get("in_memory") is True
     assert ctrl.handoff_counts.get("masks") == 4
+    assert ctrl.handoff_counts["points"] == 5000
     assert fake_params.mask_mode == "ignore"
 
     # 2. Explicit output_dir still triggers disk COLMAP export cleanly.

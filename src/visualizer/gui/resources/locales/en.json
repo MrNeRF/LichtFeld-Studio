@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP format",
     "dataset_export_binary": "Binary (.bin)",
     "dataset_export_text": "Text (.txt)",
+    "training_seed_budget": "Training seed points",
+    "training_seed_hint": "Manual limits include sparse points. Geometry filtering can reduce the final count.",
     "dataset_export_undistort": "Undistort images",
     "pick_folder": "Open folder…",
     "pick_file": "Open file…",

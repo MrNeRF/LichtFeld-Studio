@@ -4588,6 +4588,8 @@
     "dataset_export_format": "COLMAP 形式",
     "dataset_export_binary": "バイナリ (.bin)",
     "dataset_export_text": "テキスト (.txt)",
+    "training_seed_budget": "学習用の初期点数",
+    "training_seed_hint": "手動の上限には疎な点群も含まれます。形状によるフィルタリングで総点数が減る場合があります。",
     "dataset_export_undistort": "画像の歪みを補正する",
     "pick_folder": "フォルダーを開く…",
     "pick_file": "Open file…",

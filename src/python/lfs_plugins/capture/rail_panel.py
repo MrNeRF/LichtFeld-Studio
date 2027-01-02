@@ -422,6 +422,9 @@ class CaptureRailPanel(Panel):
                    lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
         model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
                    lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
+        b("has_visual_depth_seed", lambda: bool((st().snap or {}).get("has_visual_depth_seed")))
+        model.bind("training_seed_budget", lambda: st().training_seed_budget,
+                   lambda v: setattr(st(), "training_seed_budget", str(v)))
         b("can_refine_operator_masks", lambda: st().can_refine_operator_masks())
         model.bind("exact_operator_masks", lambda: st().exact_operator_masks,
                    lambda v: setattr(st(), "exact_operator_masks", bool(v)))
@@ -2148,7 +2151,10 @@ class CaptureRailPanel(Panel):
         if s.handoff_phase == "handed_off":
             cams = int(s.handoff_counts.get("cameras", 0))
             masks = int(s.handoff_counts.get("masks", 0))
-            return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
+            text = f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
+            if points := s.handoff_counts.get("points"):
+                text += f" · {lf.ui.tr('capture.training_seed_budget')}: {points:,}"
+            return text
         return ""
 
     @staticmethod
