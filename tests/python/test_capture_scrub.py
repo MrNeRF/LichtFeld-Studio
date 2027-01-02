@@ -1867,7 +1867,7 @@ def test_capture_handoff_keeps_camera_frustums_enabled_on_settle(capture_timelin
     studio.handoff_phase = "settling"
     studio._configure_lens_params_for_handoff = Mock()
     studio._set_iteration_budget = Mock()
-    studio.loaded_bounds = Mock(return_value=None)
+    studio._loaded_geometry = Mock(return_value=(None, 0))
     studio.open_training_tab = Mock()
     studio.touch = Mock()
 

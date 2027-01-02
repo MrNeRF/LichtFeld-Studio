@@ -960,7 +960,7 @@ def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(captur
 
 @pytest.mark.parametrize("mode", ["export", "disk_training", "disk_with_masks", "memory", "persistent_memory"])
 @pytest.mark.parametrize("visual_depth,budget,expected", [
-    (True, "0", 0), (True, "750000", 750_000), (False, "750000", 0),
+    (True, "0", 0), (True, "750000", 750_000), (False, "750000", 0), (True, "99", 0),
 ])
 def test_capture_dataset_placement_is_snapshotted_before_background_work(
     capture_modules, tmp_path, mode, visual_depth, budget, expected
@@ -1630,7 +1630,8 @@ def test_capture_handoff_trains_native_lenses_without_undistort(
         monkeypatch.setattr(module.lf, attr, val, raising=False)
     order = []
     monkeypatch.setattr(ctrl, "_set_iteration_budget", lambda: order.append((params.gut, params.undistort, params.pose_opt)))
-    for name in ("loaded_bounds", "open_training_tab", "touch"):
+    monkeypatch.setattr(ctrl, "_loaded_geometry", lambda: (None, 0))
+    for name in ("open_training_tab", "touch"):
         monkeypatch.setattr(ctrl, name, lambda: None)
     ctrl.final_bounds = None
     ctrl.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
@@ -1778,16 +1779,24 @@ def test_capture_disk_seed_count_uses_loaded_cloud_only_at_handoff(capture_modul
     ctrl = capture_modules.controller.CaptureController()
     ctrl.snap["has_visual_depth_seed"] = True
     ctrl.handoff_counts["in_memory"] = False
-    ctrl.handoff_phase = "settling"
+    monkeypatch.setattr(capture_modules.lf, "get_render_settings", lambda: None, raising=False)
+    for name in ("_configure_lens_params_for_handoff", "_set_iteration_budget", "open_training_tab", "touch"):
+        monkeypatch.setattr(ctrl, name, lambda: None)
+    ctrl.final_bounds = None
+    ctrl._finish_camera_loading(["frame.jpg"])
+    assert ctrl.handoff_phase == "settling"
+    ctrl.settle["t0"] = 0.0
     means = SimpleNamespace(shape=(712345, 3))
     node = SimpleNamespace(type="POINTCLOUD", point_cloud=lambda: SimpleNamespace(means=means))
     monkeypatch.setattr(capture_modules.lf, "get_scene", lambda: SimpleNamespace(get_nodes=lambda: [node]), raising=False)
     monkeypatch.setattr(capture_modules.lf.capture, "point_cloud_bounds", lambda *_: None, raising=False)
-    ctrl.loaded_bounds()
+    ctrl._settle_view()
+    assert ctrl.handoff_phase == "handed_off"
     assert ctrl.handoff_counts["points"] == 712345
-    ctrl.handoff_phase = "handed_off"
     means.shape = (800000, 3)
-    ctrl.loaded_bounds()
+    ctrl.settle["framed_at"] = 0.0
+    ctrl.camera = SimpleNamespace(mode="idle")
+    ctrl._settle_view()
     assert ctrl.handoff_counts["points"] == 712345
 
 

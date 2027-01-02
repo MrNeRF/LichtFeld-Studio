@@ -651,6 +651,7 @@ namespace lfs::python {
             .def("_export_colmap_with_masks", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress, const std::optional<std::array<double, 16>>& output_transform, std::stop_source* const cancel) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
+                    // Capture training presets apply only to visual depth, including when masks require disk staging.
                     slam::DatasetExportOptions options{.binary = binary, .undistort = undistort, .visual_seed_only = true};
                     options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     options.output_transform = datasetOutputTransform(output_transform);

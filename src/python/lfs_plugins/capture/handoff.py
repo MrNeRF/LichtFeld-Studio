@@ -1640,7 +1640,10 @@ class SlamHandoffMixin:
         )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
-        max_points = int(self.training_seed_budget) if self.snap.get("has_visual_depth_seed") else 0
+        budget = str(self.training_seed_budget)
+        max_points = 0
+        if self.snap.get("has_visual_depth_seed") and budget in ("360000", "750000", "1500000", "4000000"):
+            max_points = int(budget)
 
         def launch(destination=requested, *, do_overwrite=overwrite) -> None:
             self.sam.close()
@@ -2237,10 +2240,11 @@ class SlamHandoffMixin:
 
             self._handoff_release_future = self._schedule_handoff_cleanup(release_session)
 
-    def loaded_bounds(self):
+    @staticmethod
+    def _loaded_geometry():
         scene = lf.get_scene()
         if scene is None:
-            return None
+            return None, 0
         means = None
         try:
             for node in scene.get_nodes():
@@ -2258,11 +2262,8 @@ class SlamHandoffMixin:
             except Exception:
                 means = None
         if means is None:
-            return None
-        # Reuse the loaded tensor metadata, without reopening the exported model.
-        if self.handoff_phase == "settling" and self.snap.get("has_visual_depth_seed") and not self.handoff_counts.get("in_memory"):
-            self.handoff_counts["points"] = int(means.shape[0])
-        return lf.capture.point_cloud_bounds(means, 2.0, 98.0)
+            return None, 0
+        return lf.capture.point_cloud_bounds(means, 2.0, 98.0), int(means.shape[0])
 
     def _settle_view(self) -> None:
         st = self.settle
@@ -2289,7 +2290,9 @@ class SlamHandoffMixin:
             cam = getattr(self, "camera", None)
             if cam is not None and hasattr(cam, "check_user_override"):
                 cam.check_user_override()
-            lb = self.loaded_bounds()
+            lb, points = self._loaded_geometry()
+            if points and self.snap.get("has_visual_depth_seed") and not self.handoff_counts.get("in_memory"):
+                self.handoff_counts["points"] = points
             b = lb if lb is not None else self.final_bounds
             st["framed_bounds"] = b
             if b is not None and not getattr(cam, "user_override", False):
@@ -2305,7 +2308,7 @@ class SlamHandoffMixin:
             if cam is not None and hasattr(cam, "check_user_override"):
                 cam.check_user_override()
             if cam is not None and getattr(cam, "mode", None) == "idle" and not getattr(cam, "user_override", False):
-                lb = self.loaded_bounds()
+                lb, _ = self._loaded_geometry()
                 b = lb if lb is not None else self.final_bounds
                 if b is not None and b != st.get("framed_bounds"):
                     self._frame_overview(b)

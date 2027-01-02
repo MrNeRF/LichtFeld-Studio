@@ -1998,9 +1998,9 @@ TEST(SlamColmapExport, VisualSeedBudgetRequiresAnExportableNonLidarDepthCloud) {
         EXPECT_EQ(buildLoadedSceneFromSnapshot(state, root / name, {.target_max_points = 100}).point_count, 100u);
         const auto disk = root / name / "export";
         exportColmapDataset(state, disk, 100, {}, nullptr, {.visual_seed_only = true});
-        const auto cloud = lfs::io::load_ply_point_cloud(disk / "sparse" / "0" / "points3D.ply");
-        ASSERT_TRUE(cloud.has_value());
-        EXPECT_EQ(cloud->means.shape()[0], original.point_count);
+        const auto points = lfs::io::read_colmap_point3D_binary_records(disk / "sparse" / "0" / "points3D.bin");
+        ASSERT_TRUE(points.has_value()) << points.error().format();
+        EXPECT_EQ(points->value.size(), original.point_count);
     };
     EXPECT_EQ(exportPointSource(state), ExportPointSource::VisualDepth);
     state.depth_surface_stale = true;
