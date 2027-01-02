@@ -7,6 +7,11 @@ re:failed to (?:vk|vma).*
 re:failed to create saved RmlUi layer.*
 re:failed to create RmlUi Vulkan layer.*
 
+# Asset Manager sort headers use these image paths and a conditional binding in RML.
+../icon/ui/sort-down.png
+../icon/ui/sort-up.png
+col_{column}_sorted
+
 # Asset names and external handles retain their canonical spelling.
 Kloofendal Pure Sky
 Alps Field
