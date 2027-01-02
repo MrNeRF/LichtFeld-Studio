@@ -83,10 +83,13 @@ def test_shipped_locale_files_are_strict_utf8_without_bom_or_replacement_charact
 
 def test_rml_translation_directives_resolve():
     directive = re.compile(r"@tr:([A-Za-z0-9_.-]+)")
-    directives = {
-        path: directive.findall(path.read_text(encoding="utf-8"))
-        for path in (ROOT / "src" / "visualizer" / "gui" / "rmlui" / "resources").rglob("*.rml")
-    }
+    # WorkspaceSettings builds headings from directory actions and detail targets' groups.
+    group = re.compile(r"workspace_open\('([a-z0-9_]+)'\)" r'|data-workspace-group="([a-z0-9_]+)"')
+    directives = {}
+    for path in (ROOT / "src" / "visualizer" / "gui" / "rmlui" / "resources").rglob("*.rml"):
+        source = path.read_text(encoding="utf-8")
+        directives[path] = set(directive.findall(source))
+        directives[path].update(f"workspace.{action or target}" for action, target in group.findall(source))
     for locale_path in sorted(LOCALES.glob("*.json")):
         localized = dict(_flatten(json.loads(locale_path.read_text(encoding="utf-8"))))
         for path, keys in directives.items():
