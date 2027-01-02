@@ -1525,6 +1525,8 @@ class CaptureRailPanel(Panel):
                 brand = f"Tersus {model}"
             return f"{brand} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
+            if s.has_hybrid_clips():
+                return _tr("capture.source_hybrid_360_video", "Hybrid 360° + camera")
             if s.is_fisheye and s.lens_count == 2:
                 return lf.ui.tr("capture.source_dual_fisheye")
             if s.lens_count > 1:

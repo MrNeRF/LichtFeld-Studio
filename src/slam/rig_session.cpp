@@ -327,16 +327,6 @@ namespace lfs::slam {
             }
         };
 
-        struct NativeColmapCamera {
-            int model_id = 0; // 5 = OPENCV_FISHEYE, 10 = THIN_PRISM_FISHEYE
-            int width = 0;
-            int height = 0;
-            std::vector<double> params;
-            double rms_error_px = 0.0;
-            double max_error_px = 0.0;
-            double radial_limit_deg = 0.0;
-        };
-
         rig::ImageAffine makeNativeAffine(const rig::LensCalibration& cal, int native_w, int native_h) {
             rig::ImageAffine aff;
             aff.scale_x = double(native_w) / double(std::max(1, cal.width));
@@ -368,8 +358,10 @@ namespace lfs::slam {
             return std::numbers::pi;
         }
 
-        NativeColmapCamera rigLensToNativeColmapCamera(const rig::RigFrontendCamera& lens,
-                                                       int native_w, int native_h) {
+    } // namespace
+
+    NativeColmapCamera rigLensToNativeColmapCamera(const rig::RigFrontendCamera& lens,
+                                                   int native_w, int native_h) {
             NativeColmapCamera out;
             if (native_w <= 0 || native_h <= 0)
                 return out;
@@ -552,11 +544,11 @@ namespace lfs::slam {
             return out;
         }
 
-        core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
-                                              int native_w, int native_h,
-                                              const core::Tensor& sample_rgb_tracking,
-                                              const CaptureMaskSpec* capture_masks = nullptr,
-                                              const size_t lens_idx = 0) {
+        core::Tensor buildNativeLensValidMaskImpl(const rig::RigFrontendCamera& lens,
+                                                  int native_w, int native_h,
+                                                  const core::Tensor& sample_rgb_tracking,
+                                                  const CaptureMaskSpec* capture_masks,
+                                                  const size_t lens_idx) {
             if (native_w <= 0 || native_h <= 0)
                 return {};
             const auto& cal = lens.calibration;
@@ -684,6 +676,15 @@ namespace lfs::slam {
             return mask;
         }
 
+    core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
+                                          int native_w, int native_h,
+                                          const core::Tensor& sample_rgb_tracking,
+                                          const CaptureMaskSpec* capture_masks,
+                                          const size_t lens_idx) {
+        return buildNativeLensValidMaskImpl(lens, native_w, native_h, sample_rgb_tracking, capture_masks, lens_idx);
+    }
+
+    namespace {
         uint64_t rigClipBodyKey(const RecordingMetadata& meta,
                                 const std::array<int, 2>& widths,
                                 const std::array<int, 2>& heights) {

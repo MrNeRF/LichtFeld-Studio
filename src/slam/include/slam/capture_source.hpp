@@ -57,6 +57,7 @@ namespace lfs::slam {
         int height = 0;
         double fps = 30.0;
         uint64_t size_bytes = 0;
+        size_t track_count = 1;
         std::vector<int> stream_indices;
         RecordingPreviewInfo preview;
         double creation_epoch_s = -1.0;
@@ -234,6 +235,9 @@ namespace lfs::slam {
         void validateSplitVideoSources() const;
         [[nodiscard]] double duration() const noexcept;
         [[nodiscard]] size_t lensCount() const noexcept;
+        [[nodiscard]] bool hasHybridClips() const noexcept;
+        [[nodiscard]] bool hasDualFisheyeClips() const noexcept;
+        [[nodiscard]] size_t clipLensCount(size_t clip_index) const noexcept;
         [[nodiscard]] const std::vector<CaptureLensInfo>& lenses() const noexcept;
         [[nodiscard]] size_t clipCount() const noexcept;
         [[nodiscard]] const std::vector<CaptureClipInfo>& clips() const noexcept;

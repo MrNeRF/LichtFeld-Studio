@@ -862,6 +862,7 @@ namespace lfs::python {
                     result["sample_revision"] = s->keyframe_samples ? s->keyframe_samples->revision : 0;
                     result["covisibility_revision"] = s->covisibility_revision;
                     result["lens_count"] = s->lens_count;
+                    result["has_hybrid_clips"] = s->has_hybrid_clips;
                     result["video_count"] = s->video_count;
                     result["active_video_index"] = s->active_video_index;
                     {

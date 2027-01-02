@@ -123,7 +123,7 @@ class CaptureTimelinePanel(Panel):
         ))
         b("match_mode", lambda: st().timeline_mode == "match")
         b("hold_ref", lambda: bool(getattr(st(), "hold_ref", False)))
-        b("show_second_well", lambda: st().lens_count > 1)
+        b("show_second_well", lambda: st().active_clip_lens_count() > 1)
         b("match_badge0", lambda: self._match_badge(0))
         b("match_badge1", lambda: self._match_badge(1))
         b("lens0_inliers", lambda: self._lens_inlier_text(0)[0])
@@ -194,7 +194,7 @@ class CaptureTimelinePanel(Panel):
         b("chip_text", self._chip_text)
         b("right_text", self._right_text)
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
-        b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
+        b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().active_clip_lens_count() > 1)
         b("show_slam_lane", lambda: st().timeline_mode == "match")
         b("show_motion", lambda: st().timeline_mode != "mask" and bool(st().odometry and st().odometry.get("times_s")))
         b("film_pending", lambda: self._film_job is not None)
@@ -583,7 +583,7 @@ class CaptureTimelinePanel(Panel):
         W, H = dock.absolute_width, dock.absolute_height
         if W < 50 or H < 50:
             return
-        wells_n = 2 if s.lens_count > 1 else 1
+        wells_n = 2 if s.active_clip_lens_count() > 1 else 1
         aspects = tuple(
             float(frame.shape[1]) / max(1, int(frame.shape[0])) if frame is not None else 1.0
             for frame in s.displayed[1:1 + wells_n]
@@ -692,6 +692,8 @@ class CaptureTimelinePanel(Panel):
             frame_idx = None
             src_lenses = getattr(s, "match_source_lenses", None)
             mask_lens = int(src_lenses[lens]) if (src_lenses and lens < len(src_lenses)) else lens
+            if show_mask and s.has_hybrid_clips() and s.active_clip_lens_count() <= 1:
+                show_mask = False
             if show_mask:
                 if has_exact_src_frame:
                     frame_idx = int(src_frames[lens])
@@ -805,11 +807,16 @@ class CaptureTimelinePanel(Panel):
                 key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], ext_sig, error_rgb, warning_rgb)
                 if key == self._well_key[lens]:
                     return key, None
-                circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
-                occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
-                    s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
+                hide_rig_masks = s.has_hybrid_clips() and s.active_clip_lens_count() <= 1
+                circ = None if hide_rig_masks else (
+                    s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
                 )
-                op = (
+                occ = None if hide_rig_masks else (
+                    s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
+                        s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
+                    )
+                )
+                op = None if hide_rig_masks else (
                     s.tracked_overlay_mask_for(lens, frame_idx)
                     if hasattr(s, "tracked_overlay_mask_for")
                     else (s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None)
@@ -941,11 +948,14 @@ class CaptureTimelinePanel(Panel):
             key = ("mask", s.source, idx, lens, s.wells_rev, s.paint_rev[lens], ext_sig, box, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None, aspect
-            circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
-            occ = s.effective_occluder(lens, idx) if hasattr(s, "effective_occluder") else (
-                s.occluders[lens] if s.mask_presets.get("rim", False) else None
+            hide_rig_masks = s.has_hybrid_clips() and s.active_clip_lens_count() <= 1
+            circ = None if hide_rig_masks else (s.circles[lens] if s.mask_presets.get("circle", True) else None)
+            occ = None if hide_rig_masks else (
+                s.effective_occluder(lens, idx) if hasattr(s, "effective_occluder") else (
+                    s.occluders[lens] if s.mask_presets.get("rim", False) else None
+                )
             )
-            op = (
+            op = None if hide_rig_masks else (
                 s.tracked_overlay_mask_for(lens, idx)
                 if hasattr(s, "tracked_overlay_mask_for")
                 else s.sam_mask_for(lens, idx)

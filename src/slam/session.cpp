@@ -3356,11 +3356,15 @@ namespace lfs::slam {
                     finish_run();
                     return;
                 }
-                if (metadata.report.at("video_tracks").size() == 2) {
+                const bool is_hybrid_multi_video =
+                    metadata.report.value("input_kind", std::string{}) == "multi_video_hybrid";
+                if (!is_hybrid_multi_video && metadata.report.at("video_tracks").size() == 2) {
                     runRig(options, metadata, state, stop, started);
                     finish_run();
                     return;
                 }
+                if (is_hybrid_multi_video)
+                    state.has_hybrid_clips = true;
                 options.resolveDepthDefaults();
                 const auto initial_timeline =
                     resolveClipTimeline(metadata.report, clip_paths, std::max(1.0, options.target_fps));
@@ -3370,7 +3374,7 @@ namespace lfs::slam {
                 std::vector<size_t> clip_order(clip_paths.size());
                 for (size_t i = 0; i < clip_paths.size(); ++i)
                     clip_order[i] = i;
-                if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
+                if (clip_paths.size() > 1 && options.auto_order_clips && !is_hybrid_multi_video && !stop.stop_requested()) {
                     state.message = std::format("Pre-scanning {} clips for overlap and camera grouping", clip_paths.size());
                     publish(state);
                     auto prescan_inputs =
@@ -3411,10 +3415,10 @@ namespace lfs::slam {
                     video_options.native_luma_max_width = 3200;
 
                 const auto refreshed_metadata =
-                    (clip_paths.size() > 1 && options.auto_order_clips)
+                    (clip_paths.size() > 1 && options.auto_order_clips && !is_hybrid_multi_video)
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : metadata;
-                if (clip_paths.size() > 1 && options.auto_order_clips) {
+                if (clip_paths.size() > 1 && options.auto_order_clips && !is_hybrid_multi_video) {
                     state.resolved_video_colors = std::make_shared<const io::video::VideoStreamColorTable>(
                         io::video::buildVideoStreamColorTable(refreshed_metadata.stream_hdr_formats, options.color));
                     video_options.resolved_colors = state.resolved_video_colors;
@@ -3442,7 +3446,10 @@ namespace lfs::slam {
                                                 : timeline[i].duration;
                     total_duration += clip_dur;
                 }
-                if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
+                if (options.capture_masks &&
+                    (options.capture_masks->hasExternalMasksForLens(0) ||
+                     options.capture_masks->hasExternalMasksForLens(1) ||
+                     options.capture_masks->hasAutomaticMasks())) {
                     state.capture_masks = options.capture_masks;
                     state.source_clocks = clip_clocks;
                 }
@@ -3534,18 +3541,27 @@ namespace lfs::slam {
                 }
 
                 // Parallel submap tracking across 2..4 workers sharing SlamGpuService for offline
-                // multi-video sets or explicitly split long recordings.
-                const int requested_parallel_workers = submapWorkers(
-                    clip_paths.size(), total_duration, options.range, options.realtime,
-                    options.parallel_submap_workers, options.start_timestamp);
+                // multi-video sets, hybrid 360+mono captures, or explicitly split long recordings.
+                const int requested_parallel_workers =
+                    is_hybrid_multi_video
+                        ? (options.parallel_submap_workers == 0
+                               ? static_cast<int>(std::min<size_t>(4, clip_paths.size()))
+                               : std::clamp(options.parallel_submap_workers, 1, 4))
+                        : submapWorkers(clip_paths.size(), total_duration, options.range, options.realtime,
+                                        options.parallel_submap_workers, options.start_timestamp);
                 std::vector<VideoChunkPlan> chunks;
-                if (requested_parallel_workers >= 2 && !stop.stop_requested()) {
+                if ((requested_parallel_workers >= 2 || is_hybrid_multi_video) && !stop.stop_requested()) {
                     if (clip_paths.size() >= 2) {
                         chunks.reserve(clip_paths.size());
+                        const auto clips_it = refreshed_metadata.report.find("clips");
+                        const bool has_clip_meta =
+                            clips_it != refreshed_metadata.report.end() && clips_it->is_array();
                         for (size_t i = 0; i < clip_paths.size(); ++i) {
                             VideoChunkPlan plan{
                                 i, i, clip_paths[i], 0.0, 0.0, probed_offsets[i], 0.0, 0.0};
                             plan.clip_label = core::path_to_utf8(clip_paths[i].filename());
+                            if (has_clip_meta && i < clips_it->size() && (*clips_it)[i].is_object())
+                                plan.track_count = std::max<size_t>(1, (*clips_it)[i].value("track_count", size_t(1)));
                             if (i < state.clip_take_group_indices.size())
                                 plan.take_group_index = state.clip_take_group_indices[i];
                             if (i < state.clip_take_labels.size())
@@ -3636,7 +3652,7 @@ namespace lfs::slam {
                                 state.radial_distortion = worker_snap.radial_distortion;
                                 state.tangential_distortion = worker_snap.tangential_distortion;
                                 state.centered_principal_point = worker_snap.centered_principal_point;
-                                state.lens_count = 1;
+                                state.lens_count = worker_snap.lens_count > 0 ? worker_snap.lens_count : 1;
                                 state.display_rotation = worker_snap.display_rotation;
                                 state.points = worker_snap.points;
                                 state.colors = worker_snap.colors;
@@ -3660,13 +3676,28 @@ namespace lfs::slam {
                                 state.preview_source_frame_left = worker_snap.preview_source_frame_left;
                                 state.has_preview_source_frame_left = worker_snap.has_preview_source_frame_left;
                                 state.preview_source_lens_left = worker_snap.preview_source_lens_left;
+                                state.preview_source_frame_right = worker_snap.preview_source_frame_right;
+                                state.has_preview_source_frame_right = worker_snap.has_preview_source_frame_right;
+                                state.preview_source_lens_right = worker_snap.preview_source_lens_right;
                                 if (worker_snap.preview.is_valid()) {
                                     state.preview = worker_snap.preview;
                                     ++state.preview_revision_left;
                                 }
+                                if (worker_snap.preview_right.is_valid()) {
+                                    state.preview_right = worker_snap.preview_right;
+                                    ++state.preview_revision_right;
+                                } else if (state.lens_count == 1) {
+                                    state.preview_right = {};
+                                }
                                 if (worker_snap.preview_ref.is_valid()) {
                                     state.preview_ref = worker_snap.preview_ref;
                                     ++state.preview_ref_revision_left;
+                                }
+                                if (worker_snap.preview_ref_right.is_valid()) {
+                                    state.preview_ref_right = worker_snap.preview_ref_right;
+                                    ++state.preview_ref_revision_right;
+                                } else if (state.lens_count == 1) {
+                                    state.preview_ref_right = {};
                                 }
                                 state.map_version = state.map_version + 1;
                                 if (switched)
@@ -3759,7 +3790,8 @@ namespace lfs::slam {
                         parallel_merged_finalized = parallel_has_map;
                         publish(state);
 
-                        const bool needs_upright = !state.gravity_alignment.available && !par.merged_camera.isRig();
+                        const bool needs_upright =
+                            !state.gravity_alignment.available && (!par.merged_camera.isRig() || par.has_hybrid_clips);
                         if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
                             state.phase = SlamPhase::Colorizing;
                             state.state = "Adding depth";

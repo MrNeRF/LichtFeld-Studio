@@ -1171,9 +1171,12 @@ namespace lfs::slam {
 
         std::vector<RecordingMetadata> per_clip;
         std::vector<std::filesystem::path> valid_paths;
+        std::vector<size_t> clip_track_counts;
         per_clip.reserve(videos.size());
         valid_paths.reserve(videos.size());
-        size_t expected_tracks = 0;
+        clip_track_counts.reserve(videos.size());
+        bool has_mono_clips = false;
+        bool has_rig_clips = false;
         double total_duration = 0.0;
         bool all_ready = true;
         json clips_json = json::array();
@@ -1222,12 +1225,11 @@ namespace lfs::slam {
                     "Multi-video SLAM requires 1-track or 2-track camera videos (unsupported track count in '" +
                     filename + "')");
             }
-            if (expected_tracks == 0) {
-                expected_tracks = track_count;
-            } else if (track_count != expected_tracks) {
-                throw std::runtime_error(
-                    "Cannot mix single-camera videos and dual-fisheye rig recordings in one SLAM session");
-            }
+            if (track_count == 2)
+                has_rig_clips = true;
+            else
+                has_mono_clips = true;
+            clip_track_counts.push_back(track_count);
 
             const auto& t0 = tracks[0];
             const int width = t0.value("width", 0);
@@ -1361,9 +1363,21 @@ namespace lfs::slam {
                 clip.report.erase(it);
             }
         }
-        RecordingMetadata result = std::move(per_clip.front());
+        const bool is_hybrid = has_mono_clips && has_rig_clips;
+        size_t primary_idx = 0;
+        if (is_hybrid) {
+            for (size_t i = 0; i < clip_track_counts.size(); ++i) {
+                if (clip_track_counts[i] == 2) {
+                    primary_idx = i;
+                    break;
+                }
+            }
+        }
+        RecordingMetadata result = std::move(per_clip[primary_idx]);
         result.clip_previews = std::move(clip_previews);
-        for (size_t i = 1; i < per_clip.size(); ++i) {
+        for (size_t i = 0; i < per_clip.size(); ++i) {
+            if (i == primary_idx)
+                continue;
             if (per_clip[i].flight_tracks.empty())
                 result.flight_tracks.clear();
             else if (!result.flight_tracks.empty())
@@ -1371,9 +1385,11 @@ namespace lfs::slam {
             for (const auto& [key, fmt] : per_clip[i].stream_hdr_formats)
                 result.stream_hdr_formats.insert_or_assign(key, fmt);
         }
-        result.source = valid_paths.front();
+        result.source = valid_paths[primary_idx];
         auto& report = result.report;
-        report["input_kind"] = expected_tracks == 2 ? "multi_video_rig" : "multi_video";
+        report["input_kind"] = is_hybrid ? "multi_video_hybrid" : (has_rig_clips ? "multi_video_rig" : "multi_video");
+        report["has_dual_fisheye_clips"] = has_rig_clips;
+        report["has_mono_clips"] = has_mono_clips;
         report["video_count"] = valid_paths.size();
         report["video_paths"] = std::move(video_paths_json);
         report["clips"] = std::move(clips_json);
@@ -1391,7 +1407,7 @@ namespace lfs::slam {
         report["tracking_calibration_ready"] = all_ready;
         const std::string base_status = report.value("status", std::string());
         report["status"] = std::to_string(valid_paths.size()) + " videos (" +
-                           (expected_tracks == 2 ? "dual-fisheye rig" : "camera") +
+                           (is_hybrid ? "hybrid 360° + camera" : (has_rig_clips ? "dual-fisheye rig" : "camera")) +
                            ") ready for unified SLAM" +
                            (base_status.empty() ? "" : ": " + base_status);
         return result;

@@ -23140,3 +23140,592 @@ TEST(OsmoMetadataTest, Oq102ReadoutTimingCalmCurationAndRollingShutterExport) {
 
     std::filesystem::remove_all(tmp_root, ec);
 }
+
+TEST(HybridSlam, CameraModelProjectsDualFisheyeAndMonoSensorsWithJacobians) {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+
+    rig::RigFrontendOptions rig_opts;
+    rig_opts.processing_width_per_camera = 640;
+    rig_opts.processing_height_per_camera = 640;
+    for (unsigned l = 0; l < 2; ++l) {
+        auto& c = rig_opts.cameras[l];
+        c.video_stream_index = int(l);
+        c.calibration.model = rig::LensModel::ThetaPolynomial4;
+        c.calibration.width = 640;
+        c.calibration.height = 640;
+        c.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+        c.calibration.camera_matrix(0, 0) = 180.0;
+        c.calibration.camera_matrix(1, 1) = 180.0;
+        c.calibration.camera_matrix(0, 2) = 320.0;
+        c.calibration.camera_matrix(1, 2) = 320.0;
+        c.calibration.theta_polynomial = {0.0, 0.0, 0.0, 0.0};
+        c.calibration.theta_max = 1.75; // > 90 deg half-FOV (negative z supported)
+        c.image.scale_x = 1.0;
+        c.image.scale_y = 1.0;
+        c.image.offset_x = 0.0;
+        c.image.offset_y = 0.0;
+        c.image.output_width = 640;
+        c.image.output_height = 640;
+    }
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d(0.0, 0.0, 0.02);
+    rig_opts.cameras[1].R_sr = Eigen::AngleAxisd(std::numbers::pi, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    rig_opts.cameras[1].t_sr = Eigen::Vector3d(0.0, 0.0, 0.02);
+
+    CameraModel hybrid = CameraModel::fromRig(rig_opts).toHybrid();
+    Calibration persp;
+    persp.model = Calibration::Model::Pinhole;
+    persp.width = 800;
+    persp.height = 600;
+    persp.fx = 550.0;
+    persp.fy = 550.0;
+    persp.cx = 400.0;
+    persp.cy = 300.0;
+
+    Calibration mono_fish;
+    mono_fish.model = Calibration::Model::Fisheye;
+    mono_fish.width = 960;
+    mono_fish.height = 720;
+    mono_fish.fx = 360.0;
+    mono_fish.fy = 360.0;
+    mono_fish.cx = 480.0;
+    mono_fish.cy = 360.0;
+    mono_fish.k = {-0.02, 0.005, 0.0, 0.0};
+
+    const auto [b_persp, s_persp] = hybrid.addHybridMonoCamera(persp);
+    const auto [b_persp_dup, s_persp_dup] = hybrid.addHybridMonoCamera(persp);
+    const auto [b_fish, s_fish] = hybrid.addHybridMonoCamera(mono_fish);
+
+    EXPECT_TRUE(hybrid.isRig());
+    EXPECT_TRUE(hybrid.isHybrid());
+    EXPECT_EQ(hybrid.sensorCount(), 4u);
+    EXPECT_EQ(hybrid.bodyCount(), 3u);
+    EXPECT_EQ(hybrid.rigBodyCount(), 1u);
+    EXPECT_EQ(hybrid.monoCameraCount(), 2u);
+    EXPECT_EQ(b_persp, 1u);
+    EXPECT_EQ(s_persp, 2u);
+    EXPECT_EQ(b_persp_dup, b_persp);
+    EXPECT_EQ(s_persp_dup, s_persp);
+    EXPECT_EQ(b_fish, 2u);
+    EXPECT_EQ(s_fish, 3u);
+
+    EXPECT_TRUE(hybrid.isDualFisheyeSensor(0));
+    EXPECT_TRUE(hybrid.isDualFisheyeSensor(1));
+    EXPECT_FALSE(hybrid.isMonoSensor(0));
+    EXPECT_FALSE(hybrid.isMonoSensor(1));
+    EXPECT_FALSE(hybrid.isDualFisheyeSensor(2));
+    EXPECT_FALSE(hybrid.isDualFisheyeSensor(3));
+    EXPECT_TRUE(hybrid.isMonoSensor(2));
+    EXPECT_TRUE(hybrid.isMonoSensor(3));
+    EXPECT_EQ(hybrid.monoSlotForSensor(2), 0u);
+    EXPECT_EQ(hybrid.monoSlotForSensor(3), 1u);
+    EXPECT_EQ(hybrid.sensorForMonoSlot(0), 2u);
+    EXPECT_EQ(hybrid.sensorForMonoSlot(1), 3u);
+
+    EXPECT_TRUE(hybrid.sameRigidBody(0, 1));
+    EXPECT_FALSE(hybrid.sameRigidBody(0, 2));
+    EXPECT_FALSE(hybrid.sameRigidBody(2, 3));
+    EXPECT_EQ(hybrid.activeSensorRange(0), (std::pair<unsigned, unsigned>{0u, 2u}));
+    EXPECT_EQ(hybrid.activeSensorRange(1), (std::pair<unsigned, unsigned>{2u, 3u}));
+    EXPECT_EQ(hybrid.activeSensorRange(2), (std::pair<unsigned, unsigned>{3u, 4u}));
+
+    // Verify >90 deg (negative z) ray works on dual-fisheye sensor 0, while perspective sensor 2 rejects negative z.
+    const Eigen::Vector3d wide_pt(2.0, 0.3, -0.2);
+    Eigen::Vector2d uv_wide;
+    EXPECT_TRUE(hybrid.projectRig(0, wide_pt, uv_wide, true));
+    const auto ray_wide = hybrid.unprojectRig(0, uv_wide);
+    ASSERT_TRUE(ray_wide.has_value());
+    EXPECT_GT(ray_wide->dot((wide_pt - hybrid.sensorOriginInRig(0)).normalized()), 0.9999);
+    Eigen::Vector2d uv_behind;
+    EXPECT_FALSE(hybrid.projectRig(2, wide_pt, uv_behind, true));
+
+    // Verify projectRigWithJacobian matches finite differences across all 4 hybrid sensors.
+    const std::array<Eigen::Vector3d, 4> test_pts = {
+        Eigen::Vector3d(0.4, -0.3, 2.5),
+        Eigen::Vector3d(-0.5, 0.2, -2.5),
+        Eigen::Vector3d(0.6, -0.4, 3.0),
+        Eigen::Vector3d(-0.8, 0.5, 2.2),
+    };
+    for (unsigned s = 0; s < 4; ++s) {
+        Eigen::Vector2d uv;
+        Eigen::Matrix<double, 2, 3> J;
+        ASSERT_TRUE(hybrid.projectRigWithJacobian(s, test_pts[s], uv, J, true)) << "sensor=" << s;
+        const auto ray = hybrid.unprojectRig(s, uv);
+        ASSERT_TRUE(ray.has_value()) << "sensor=" << s;
+        EXPECT_GT(ray->dot((test_pts[s] - hybrid.sensorOriginInRig(s)).normalized()), 0.9999) << "sensor=" << s;
+        constexpr double eps = 1e-6;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Vector3d p_hi = test_pts[s], p_lo = test_pts[s];
+            p_hi[axis] += eps;
+            p_lo[axis] -= eps;
+            Eigen::Vector2d uv_hi, uv_lo;
+            ASSERT_TRUE(hybrid.projectRig(s, p_hi, uv_hi, false));
+            ASSERT_TRUE(hybrid.projectRig(s, p_lo, uv_lo, false));
+            const Eigen::Vector2d fd = (uv_hi - uv_lo) / (2.0 * eps);
+            EXPECT_NEAR(J(0, axis), fd.x(), 1e-3) << "sensor=" << s << " axis=" << axis;
+            EXPECT_NEAR(J(1, axis), fd.y(), 1e-3) << "sensor=" << s << " axis=" << axis;
+        }
+    }
+
+    // Verify setMonoCalibration updates hybrid sensor focal/dimensions cleanly.
+    persp.fx = 600.0;
+    persp.fy = 600.0;
+    hybrid.setMonoCalibration(persp, 0);
+    EXPECT_NEAR(hybrid.focal(2), 600.0, 1e-6);
+}
+
+TEST(HybridSlam, MergeDualFisheyeRigAndScaledMonoSubmapWithJointBA) {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+
+    rig::RigFrontendOptions rig_opts;
+    rig_opts.processing_width_per_camera = 640;
+    rig_opts.processing_height_per_camera = 640;
+    for (unsigned l = 0; l < 2; ++l) {
+        auto& c = rig_opts.cameras[l];
+        c.video_stream_index = int(l);
+        c.calibration.model = rig::LensModel::ThetaPolynomial4;
+        c.calibration.width = 640;
+        c.calibration.height = 640;
+        c.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+        c.calibration.camera_matrix(0, 0) = 210.0;
+        c.calibration.camera_matrix(1, 1) = 210.0;
+        c.calibration.camera_matrix(0, 2) = 320.0;
+        c.calibration.camera_matrix(1, 2) = 320.0;
+        c.calibration.theta_polynomial = {0.0, 0.0, 0.0, 0.0};
+        c.calibration.theta_max = 1.65;
+        c.image.scale_x = 1.0;
+        c.image.scale_y = 1.0;
+        c.image.output_width = 640;
+        c.image.output_height = 640;
+    }
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d(0.0, 0.0, 0.02);
+    rig_opts.cameras[1].R_sr = Eigen::AngleAxisd(std::numbers::pi, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    rig_opts.cameras[1].t_sr = Eigen::Vector3d(0.0, 0.0, 0.02);
+    const CameraModel rig_cam = CameraModel::fromRig(rig_opts);
+
+    Calibration mono_cal;
+    mono_cal.model = Calibration::Model::Pinhole;
+    mono_cal.width = 800;
+    mono_cal.height = 600;
+    mono_cal.fx = 520.0;
+    mono_cal.fy = 520.0;
+    mono_cal.cx = 400.0;
+    mono_cal.cy = 300.0;
+    const CameraModel mono_cam = CameraModel::fromMono(mono_cal);
+
+    // Deterministic synthetic 3D scene around a 360-degree corridor + front hero cluster.
+    std::mt19937 rng(20270102u);
+    std::uniform_real_distribution<double> u_xy(-4.5, 4.5);
+    std::uniform_real_distribution<double> u_y(-2.0, 2.0);
+    std::uniform_real_distribution<double> u_z(2.8, 7.5);
+    std::vector<Eigen::Vector3d> gt_pts;
+    std::vector<std::array<uint8_t, kRootSiftDim>> gt_descs;
+    gt_pts.reserve(180);
+    gt_descs.reserve(180);
+    auto make_desc = [&](size_t idx) {
+        std::mt19937 drng(static_cast<uint32_t>(10007u + idx * 7919u));
+        std::uniform_real_distribution<float> fdist(0.0f, 1.0f);
+        std::array<float, kRootSiftDim> v{};
+        float sum = 0.0f;
+        for (float& x : v) {
+            x = fdist(drng);
+            sum += x * x;
+        }
+        const float inv = 512.0f / std::sqrt(std::max(1e-8f, sum));
+        std::array<uint8_t, kRootSiftDim> out{};
+        for (size_t k = 0; k < kRootSiftDim; ++k)
+            out[k] = static_cast<uint8_t>(std::clamp(int(std::lround(v[k] * inv)), 0, 255));
+        return out;
+    };
+    for (size_t i = 0; i < 120; ++i) {
+        gt_pts.emplace_back(u_xy(rng), u_y(rng), u_z(rng));
+        gt_descs.push_back(make_desc(i));
+    }
+    // Rear landmarks visible only to 360 lens 1.
+    for (size_t i = 120; i < 160; ++i) {
+        gt_pts.emplace_back(u_xy(rng), u_y(rng), -u_z(rng));
+        gt_descs.push_back(make_desc(i));
+    }
+
+    // Build dual-fisheye rig submap in metric world coordinates.
+    auto rig_map = std::make_unique<SlamMap>();
+    std::vector<uint32_t> rig_lm_ids(gt_pts.size(), 0);
+    for (size_t k = 0; k < 10; ++k) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = k + 1;
+        kf->clip_id = 0;
+        kf->mono_camera_index = 0;
+        kf->timestamp = double(k) * 0.5;
+        const Eigen::Vector3d C(double(k) * 0.35 - 1.5, 0.15 * std::sin(double(k)), 0.1 * std::cos(double(k)));
+        const Eigen::Matrix3d R =
+            Eigen::AngleAxisd(0.06 * std::sin(double(k)), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        kf->pose_cw = SE3{R, -(R * C)};
+        kf->ensureGridCount(2);
+        for (size_t pi = 0; pi < gt_pts.size(); ++pi) {
+            const Eigen::Vector3d p_rig = kf->pose_cw * gt_pts[pi];
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!rig_cam.projectRig(s, p_rig, uv, true, 12.0))
+                    continue;
+                const auto b = rig_cam.unprojectSensor(s, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_origin = rig_cam.sensorOriginInRig(s);
+                obs.rig_dir = (rig_cam.R_sr(s).transpose() * (*b)).normalized();
+                obs.sensor = uint8_t(s);
+                obs.sigma_px = 1.0f;
+                obs.physical_group = uint32_t(pi);
+                obs.raw_index = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), gt_descs[pi].begin(), gt_descs[pi].end());
+                kf->landmark_ids.push_back(0);
+            }
+        }
+        kf->grids[0].build(kf->observations, 0, rig_cam.width(0), rig_cam.height(0));
+        kf->grids[1].build(kf->observations, 1, rig_cam.width(1), rig_cam.height(1));
+        kf->place_sig = rig_map->place_db.computeSignature(kf->descriptors, kf->observations.size());
+        auto added = rig_map->addKeyframe(kf);
+        for (size_t oi = 0; oi < added->observations.size(); ++oi) {
+            const size_t pi = added->observations[oi].physical_group;
+            if (rig_lm_ids[pi] == 0) {
+                auto lm = rig_map->createLandmark(gt_pts[pi], added->id, {0.5f, 0.5f, 0.5f});
+                std::memcpy(lm->descriptor.data(), gt_descs[pi].data(), kRootSiftDim);
+                rig_lm_ids[pi] = lm->id;
+            }
+            rig_map->addObservation(added->id, uint32_t(oi), rig_lm_ids[pi]);
+        }
+        rig_map->updateCovisibility(added->id);
+    }
+
+    // Build monocular perspective submap in an arbitrarily scaled + rotated + translated frame!
+    const double mono_scale_from_world = 0.42;
+    const Eigen::Matrix3d R_mw = Eigen::AngleAxisd(0.45, Eigen::Vector3d(0.2, 1.0, -0.1).normalized()).toRotationMatrix();
+    const Eigen::Vector3d t_mw(3.2, -1.4, 2.7);
+    const Sim3 S_mw{mono_scale_from_world, R_mw, t_mw};
+
+    auto mono_map = std::make_unique<SlamMap>();
+    std::vector<uint32_t> mono_lm_ids(gt_pts.size(), 0);
+    std::vector<Eigen::Vector3d> mono_gt_centers;
+    for (size_t k = 0; k < 10; ++k) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = 100 + k;
+        kf->clip_id = 1;
+        kf->mono_camera_index = 0;
+        kf->timestamp = 10.0 + double(k) * 0.5;
+        const Eigen::Vector3d C_w(double(k) * 0.30 - 1.3, 0.25, 0.45 + 0.05 * double(k));
+        mono_gt_centers.push_back(C_w);
+        const Eigen::Matrix3d R_cw_w =
+            Eigen::AngleAxisd(-0.05 * std::cos(double(k)), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const SE3 pose_w{R_cw_w, -(R_cw_w * C_w)};
+        const Eigen::Matrix3d R_cm = pose_w.R * R_mw.transpose();
+        const Eigen::Vector3d C_m = S_mw * C_w;
+        kf->pose_cw = SE3{R_cm, -(R_cm * C_m)};
+        kf->ensureGridCount(1);
+        for (size_t pi = 0; pi < 120; ++pi) {
+            const Eigen::Vector3d p_m = S_mw * gt_pts[pi];
+            const Eigen::Vector3d p_c = kf->pose_cw * p_m;
+            Eigen::Vector2d uv;
+            if (!mono_cam.projectRig(0, p_c, uv, true, 10.0))
+                continue;
+            const auto b = mono_cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sensor = 0;
+            obs.sigma_px = 1.0f;
+            obs.physical_group = uint32_t(pi);
+            obs.raw_index = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), gt_descs[pi].begin(), gt_descs[pi].end());
+            kf->landmark_ids.push_back(0);
+        }
+        kf->grids[0].build(kf->observations, 0, mono_cam.width(0), mono_cam.height(0));
+        kf->place_sig = mono_map->place_db.computeSignature(kf->descriptors, kf->observations.size());
+        auto added = mono_map->addKeyframe(kf);
+        for (size_t oi = 0; oi < added->observations.size(); ++oi) {
+            const size_t pi = added->observations[oi].physical_group;
+            if (mono_lm_ids[pi] == 0) {
+                auto lm = mono_map->createLandmark(S_mw * gt_pts[pi], added->id, {0.5f, 0.5f, 0.5f});
+                std::memcpy(lm->descriptor.data(), gt_descs[pi].data(), kRootSiftDim);
+                mono_lm_ids[pi] = lm->id;
+            }
+            mono_map->addObservation(added->id, uint32_t(oi), mono_lm_ids[pi]);
+        }
+        mono_map->updateCovisibility(added->id);
+    }
+
+    // Place the mono submap BEFORE the rig submap to verify anchor-first rig preference!
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(TrackedSubmap{0, 1, mono_cam, std::move(mono_map)});
+    submaps.push_back(TrackedSubmap{1, 0, rig_cam, std::move(rig_map)});
+
+    SlamMap merged_map;
+    CameraModel merged_cam = mono_cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true; // Must still use Sim(3) for the mono submap!
+    mopts.min_place_score = 0.05f;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 5.0;
+
+    const auto rep = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(rep.submaps_merged, 2u);
+    EXPECT_EQ(rep.submaps_disconnected, 0u);
+    EXPECT_GT(rep.landmarks_fused, 30u);
+    EXPECT_TRUE(merged_cam.isHybrid());
+    EXPECT_EQ(merged_cam.rigBodyCount(), 1u);
+    EXPECT_EQ(merged_cam.monoCameraCount(), 1u);
+    EXPECT_EQ(merged_map.numKeyframes(), 20u);
+
+    // Verify mono keyframe centers were recovered accurately into the dual-fisheye rig's metric world frame.
+    std::vector<double> mono_center_errs;
+    std::vector<double> reproj_errs;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        if (kf->clip_id == 1) {
+            const size_t k = size_t(kf->frame_id - 100);
+            ASSERT_LT(k, mono_gt_centers.size());
+            mono_center_errs.push_back((kf->pose_cw.center() - mono_gt_centers[k]).norm());
+        }
+        for (size_t oi = 0; oi < kf->observations.size(); ++oi) {
+            const uint32_t lid = kf->landmark_ids[oi];
+            if (lid == 0)
+                continue;
+            const auto lm = merged_map.getLandmark(lid);
+            if (!lm || lm->erased)
+                continue;
+            Eigen::Vector2d uv;
+            ASSERT_TRUE(merged_cam.projectRig(kf->observations[oi].sensor, kf->pose_cw * lm->position, uv, false));
+            reproj_errs.push_back((uv - kf->observations[oi].pixel).norm());
+        }
+    }
+    ASSERT_EQ(mono_center_errs.size(), 10u);
+    for (const double err : mono_center_errs)
+        EXPECT_LT(err, 0.02) << "Mono keyframe must align into metric 360 rig frame";
+    ASSERT_FALSE(reproj_errs.empty());
+    std::nth_element(reproj_errs.begin(), reproj_errs.begin() + reproj_errs.size() / 2, reproj_errs.end());
+    EXPECT_LT(reproj_errs[reproj_errs.size() / 2], 0.5);
+}
+
+TEST(HybridSlam, ReadMultiVideoMetadataAllowsHybridAndColmapExportSeparatesMasks) {
+    using namespace lfs::slam;
+
+    const auto tmp_root =
+        std::filesystem::temp_directory_path() / ("lfs_hybrid_export_test_" + std::to_string(std::rand()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root);
+
+    // 1. Verify readMultiVideoMetadata accepts 2-track dual-fisheye + 1-track mono clips together.
+    const std::filesystem::path fake_360 = tmp_root / "clip_360.insv";
+    const std::filesystem::path fake_mono = tmp_root / "clip_hero.mp4";
+    const auto meta = readMultiVideoMetadata(
+        {fake_360, fake_mono}, CameraVendor::Auto, {},
+        [&](const std::filesystem::path& p) -> RecordingMetadata {
+            RecordingMetadata m;
+            m.source = p;
+            const bool is_360 = (p == fake_360);
+            m.report = {
+                {"vendor", is_360 ? "insta360" : "dji"},
+                {"product", is_360 ? "Insta360 X4" : "DJI OsmoAction5 Pro"},
+                {"duration_seconds", 10.0},
+                {"tracking_calibration_ready", true},
+                {"status", "Ready"},
+                {"video_tracks",
+                 is_360
+                     ? nlohmann::json::array({
+                           {{"stream_index", 0}, {"width", 64}, {"height", 64}, {"duration_seconds", 10.0}, {"frame_count", 300}, {"average_frame_rate", {30, 1}}},
+                           {{"stream_index", 1}, {"width", 64}, {"height", 64}, {"duration_seconds", 10.0}, {"frame_count", 300}, {"average_frame_rate", {30, 1}}},
+                       })
+                     : nlohmann::json::array({
+                           {{"stream_index", 0}, {"width", 80}, {"height", 60}, {"duration_seconds", 10.0}, {"frame_count", 300}, {"average_frame_rate", {30, 1}}},
+                       })},
+            };
+            return m;
+        });
+    EXPECT_EQ(meta.report.at("input_kind").get<std::string>(), "multi_video_hybrid");
+    EXPECT_TRUE(meta.report.at("has_dual_fisheye_clips").get<bool>());
+    EXPECT_TRUE(meta.report.at("has_mono_clips").get<bool>());
+    ASSERT_EQ(meta.report.at("clips").size(), 2u);
+    EXPECT_EQ(meta.report["clips"][0].at("track_count").get<size_t>(), 2u);
+    EXPECT_EQ(meta.report["clips"][1].at("track_count").get<size_t>(), 1u);
+
+    // 2. Verify hybrid COLMAP export separates 360 lens-circle masks from mono frames.
+    auto make_img = [&](const std::string& name, int w, int h) {
+        const auto p = tmp_root / name;
+        auto t = lfs::core::Tensor::empty({size_t(h), size_t(w), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(t.data_ptr(), 180, t.bytes());
+        lfs::core::save_image_u8(p, t, 95);
+        return p;
+    };
+    const auto p360_l0 = make_img("r0.jpg", 64, 64);
+    const auto p360_l1 = make_img("r1.jpg", 64, 64);
+    const auto pmono_0 = make_img("m0.jpg", 80, 60);
+    const auto pmono_1 = make_img("m1.jpg", 80, 60);
+
+    auto spec = std::make_shared<CaptureMaskSpec>();
+    spec->enable_lens_circle = true;
+    spec->lens_circle_radius_fraction = 0.40;
+    spec->ensureLensCount(2);
+    spec->static_lens_valid_mask[0] = buildFisheyeCircleMask(64, 64, 32.0, 32.0, 0.40);
+    spec->static_lens_valid_mask[1] = buildFisheyeCircleMask(64, 64, 32.0, 32.0, 0.40);
+    spec->markFrozen();
+
+    Snapshot snap;
+    snap.gravity_leveling = false;
+    snap.has_hybrid_clips = true;
+    snap.lens_count = 2;
+    snap.video_count = 2;
+    snap.source_video_paths = {fake_360, fake_mono};
+    snap.capture_masks = spec;
+    snap.points = lfs::core::Tensor::from_vector(
+        {0.0f, 0.0f, 4.0f, 1.0f, 0.0f, 4.0f, 0.0f, 1.0f, 4.0f}, {3, 3}, lfs::core::Device::CPU);
+    snap.colors = lfs::core::Tensor::from_vector(
+        {0.5f, 0.5f, 0.5f, 0.6f, 0.6f, 0.6f, 0.7f, 0.7f, 0.7f}, {3, 3}, lfs::core::Device::CPU);
+
+    for (unsigned l = 0; l < 2; ++l) {
+        CameraSample c;
+        c.id = l + 1;
+        c.pair_index = 1;
+        c.timestamp = 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(0.0, 0.0, double(l) * 0.05);
+        c.is_slam_keyframe = true;
+        c.clip_lens_count = 2;
+        c.lens_index = l;
+        c.source_video_index = 0;
+        c.source_image_path = (l == 0) ? p360_l0 : p360_l1;
+        c.source_image_width = 64;
+        c.source_image_height = 64;
+        c.colmap_model_id = 5; // OPENCV_FISHEYE
+        c.colmap_width = 64;
+        c.colmap_height = 64;
+        c.colmap_params = {20.0, 20.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+        c.capture_masks = spec;
+        snap.cameras.push_back(std::move(c));
+    }
+    for (int i = 0; i < 2; ++i) {
+        CameraSample c;
+        c.id = uint32_t(3 + i);
+        c.timestamp = 2.0 + double(i);
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.5, 0.0, 0.0);
+        c.is_slam_keyframe = true;
+        c.clip_lens_count = 1;
+        c.lens_index = 0;
+        c.source_video_index = 1;
+        c.source_image_path = (i == 0) ? pmono_0 : pmono_1;
+        c.source_image_width = 80;
+        c.source_image_height = 60;
+        c.colmap_model_id = 1; // PINHOLE
+        c.colmap_width = 80;
+        c.colmap_height = 60;
+        c.colmap_params = {55.0, 55.0, 40.0, 30.0};
+        c.capture_masks = spec; // Must be ignored for mono samples in hybrid mode!
+        snap.cameras.push_back(std::move(c));
+    }
+
+    const auto out_dir = tmp_root / "hybrid_colmap";
+    std::vector<lfs::core::param::CameraMaskSpec> out_camera_masks;
+    exportColmapDataset(snap, out_dir, 1000, {}, nullptr, {}, &out_camera_masks);
+
+    auto loaded = lfs::io::read_colmap_cameras_and_images(out_dir, "images");
+    ASSERT_TRUE(loaded.has_value());
+    const auto& cams = std::get<0>(loaded->value);
+    ASSERT_EQ(cams.size(), 4u);
+
+    size_t rig_circle_masked = 0;
+    size_t mono_full_valid = 0;
+    for (const auto& cam : cams) {
+        std::filesystem::path mp = cam->mask_path();
+        if (mp.empty()) {
+            const std::string cid_str = std::to_string(cam->camera_id());
+            for (const auto& ms : out_camera_masks) {
+                if (ms.camera == cid_str && !ms.file.empty()) {
+                    mp = ms.file;
+                    break;
+                }
+            }
+        }
+        if (cam->image_name().find("_rig_") != std::string::npos) {
+            ASSERT_FALSE(mp.empty()) << "360 rig view must retain lens-circle mask";
+            auto [data, mw, mh, mc] = lfs::core::load_image(mp);
+            ASSERT_NE(data, nullptr);
+            ASSERT_GT(mw, 0);
+            ASSERT_GT(mh, 0);
+            const uint8_t corner = data[0];
+            const uint8_t center = data[(size_t(mh / 2) * size_t(mw) + size_t(mw / 2)) * size_t(mc)];
+            lfs::core::free_image(data);
+            EXPECT_EQ(corner, 0u) << "360 rig mask corners must be masked out by lens circle";
+            EXPECT_EQ(center, 255u) << "360 rig mask center must stay valid";
+            if (corner == 0u && center == 255u)
+                ++rig_circle_masked;
+        } else {
+            if (mp.empty()) {
+                ++mono_full_valid;
+            } else {
+                // When masks/ exists for 360 views, export emits an all-255 valid mask for mono views.
+                auto [data, mw, mh, mc] = lfs::core::load_image(mp);
+                ASSERT_NE(data, nullptr);
+                bool all_valid = true;
+                for (size_t i = 0, n = size_t(mw) * size_t(mh); i < n; ++i) {
+                    if (data[i * size_t(mc)] != 255u) {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                lfs::core::free_image(data);
+                EXPECT_TRUE(all_valid) << "Mono view in hybrid session must not receive 360 lens-circle mask";
+                if (all_valid)
+                    ++mono_full_valid;
+            }
+        }
+    }
+    EXPECT_EQ(rig_circle_masked, 2u);
+    EXPECT_EQ(mono_full_valid, 2u);
+
+    std::filesystem::remove_all(tmp_root, ec);
+}
+
+TEST(HybridSlam, DiscoverAndClassifyHybridFolderIncludes360AndMonoSkipsLrvProxies) {
+    const auto tmp_root =
+        std::filesystem::temp_directory_path() / ("lfs_hybrid_discover_test_" + std::to_string(std::rand()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root);
+
+    auto touch = [&](const std::string& name) {
+        const auto p = tmp_root / name;
+        std::ofstream out(p, std::ios::binary);
+        out << "stub";
+        return p;
+    };
+    const auto v360 = touch("VID_20260921_140000_00_001.insv");
+    (void)touch("LRV_20260921_140000_01_001.insv");
+    (void)touch("LRV_20260921_140000_01_001.mp4");
+    (void)touch("PRO_LRV_20260921_140000_01_001.mp4");
+    const auto vmono = touch("DJI_20260921_140500_0001.MP4");
+
+    const auto discovered = lfs::core::discover_slam_video_files(tmp_root);
+    ASSERT_EQ(discovered.size(), 2u);
+    EXPECT_EQ(discovered[0].filename(), v360.filename());
+    EXPECT_EQ(discovered[1].filename(), vmono.filename());
+
+    const auto bundle = lfs::core::classify_slam_capture_drop({tmp_root});
+    EXPECT_TRUE(bundle.unhandled.empty());
+    ASSERT_EQ(bundle.videos.size(), 2u);
+    EXPECT_EQ(bundle.videos[0].filename(), v360.filename());
+    EXPECT_EQ(bundle.videos[1].filename(), vmono.filename());
+
+    std::filesystem::remove_all(tmp_root, ec);
+}

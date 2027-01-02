@@ -797,6 +797,42 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return i
         return len(self.clips) - 1
 
+    def has_hybrid_clips(self) -> bool:
+        if self.source is not None and hasattr(self.source, "has_hybrid_clips"):
+            try:
+                return bool(self.source.has_hybrid_clips)
+            except Exception:
+                pass
+        counts = {max(1, int(c.get("track_count", 1))) for c in (self.clips or ())}
+        return len(counts) > 1
+
+    @classmethod
+    def _clip_lens_count_for_frame(cls, source, frame_index: int) -> int:
+        base_lc = min(2, max(1, int(getattr(source, "lens_count", 1) or 1)))
+        if base_lc <= 1:
+            return 1
+        if hasattr(source, "clip_index_for_frame") and hasattr(source, "clip_lens_count"):
+            try:
+                ci = int(source.clip_index_for_frame(int(frame_index)))
+                return min(2, max(1, int(source.clip_lens_count(ci))))
+            except Exception:
+                pass
+        return base_lc
+
+    def active_clip_lens_count(self) -> int:
+        if self.timeline_mode == "match":
+            snap_lc = int((self.snap or {}).get("lens_count", 0) or 0)
+            if snap_lc > 0:
+                return min(2, snap_lc)
+            return min(2, max(1, int(self.lens_count or 1)))
+        if self.source is not None:
+            return self._clip_lens_count_for_frame(self.source, int(self.frame))
+        if self.clips:
+            ci = self.active_clip_index()
+            if 0 <= ci < len(self.clips):
+                return min(2, max(1, int(self.clips[ci].get("track_count", self.lens_count or 1))))
+        return min(2, max(1, int(self.lens_count or 1)))
+
     def review_clip_span(self, index=None):
         if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
             return None
@@ -2221,7 +2257,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     @classmethod
     def _decode_frame_preview(cls, source, index, max_dim=0):
         try:
-            lens_count = min(2, max(1, int(getattr(source, "lens_count", 1))))
+            lens_count = cls._clip_lens_count_for_frame(source, int(index))
             dual_lens = lens_count > 1
             max_dim = max_dim or (mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM)
             fc = getattr(source, "frame_count", None)
@@ -2275,9 +2311,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _accept_frame_preview(self, source, index, left, right) -> bool:
         if source is not self.source or index != self.frame:
             return False
+        clip_lens = self._clip_lens_count_for_frame(source, int(index))
         avail = self._available_lenses(source)
         need_left = (0 in avail) if avail else True
-        need_right = (1 in avail) if avail else (source.lens_count > 1)
+        need_right = (clip_lens > 1) and ((1 in avail) if avail else (source.lens_count > 1))
         if (need_left and left is None) or (need_right and right is None):
             if self.frame_preview_failed:
                 return False

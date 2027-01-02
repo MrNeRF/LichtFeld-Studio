@@ -164,6 +164,7 @@ namespace lfs::slam {
             bool starts_segment = false;
             int video_stream_index = -1;
             unsigned lens_index = 0;
+            bool is_dual_fisheye = false;
             int rotate_cw_turns = 0;
             glm::dvec3 omega_camera{0.0};
             glm::dvec3 velocity_camera{0.0};
@@ -184,7 +185,13 @@ namespace lfs::slam {
             }
         };
 
-        void attachValidMasks(ColmapImage& img, const CameraSample& sample) {
+        bool sampleIsDualFisheye(const Snapshot& state, const CameraSample& sample) noexcept {
+            if (sample.depth_rectified)
+                return false;
+            return state.has_hybrid_clips ? (sample.clip_lens_count >= 2) : (state.lens_count >= 2);
+        }
+
+        void attachValidMasks(ColmapImage& img, const CameraSample& sample, const Snapshot& state) {
             const auto usable = [](const core::Tensor& mask) {
                 return mask.is_valid() && mask.ndim() == 2 && mask.dtype() == core::DataType::UInt8 &&
                        mask.shape()[0] > 0 && mask.shape()[1] > 0;
@@ -196,7 +203,10 @@ namespace lfs::slam {
                 img.secondary_valid_mask = sample.depth_valid_mask;
             img.source_width = sample.source_image_width;
             img.source_height = sample.source_image_height;
-            if (sample.capture_masks && img.source_width > 0 && img.source_height > 0) {
+            // In hybrid 360 + mono captures, CaptureMaskSpec holds dual-fisheye lens-circle,
+            // rim, and operator masks that must only apply to 2-lens 360 samples.
+            const bool allow_capture_masks = !state.has_hybrid_clips || img.is_dual_fisheye;
+            if (allow_capture_masks && sample.capture_masks && img.source_width > 0 && img.source_height > 0) {
                 img.capture_masks = sample.capture_masks;
                 img.source_frame_index = sample.source_frame_index;
             }
@@ -414,8 +424,8 @@ namespace lfs::slam {
                     dir_created = true;
                 }
                 std::string filename;
-                if (state.lens_count >= 2 && group_lens.contains(cam_id) && group_lens[cam_id].has_value() &&
-                    lens_group_counts[*group_lens[cam_id]] == 1) {
+                if (!state.has_hybrid_clips && state.lens_count >= 2 && group_lens.contains(cam_id) &&
+                    group_lens[cam_id].has_value() && lens_group_counts[*group_lens[cam_id]] == 1) {
                     filename = std::format("lens{}.png", *group_lens[cam_id] + 1);
                 } else {
                     filename = std::format("camera_{}.png", cam_id);
@@ -2273,14 +2283,15 @@ namespace lfs::slam {
                 : stop_(stop) {
                 if (!selection.exact_operator_masks)
                     return;
-                if (state.lens_count != 2 || (state.operator_mask_status != OperatorMaskStatus::Masked &&
-                                              state.operator_mask_status != OperatorMaskStatus::Partial))
+                if ((state.lens_count != 2 && !state.has_hybrid_clips) ||
+                    (state.operator_mask_status != OperatorMaskStatus::Masked &&
+                     state.operator_mask_status != OperatorMaskStatus::Partial))
                     throw std::invalid_argument("Per-frame operator masks require a tracked dual-fisheye operator");
                 refiner_.emplace(stop_);
             }
 
             void apply(ColmapImage& image, const core::Tensor& rgb, const std::filesystem::path& path = {}) {
-                if (!refiner_ || !image.capture_masks)
+                if (!refiner_ || !image.is_dual_fisheye || !image.capture_masks)
                     return;
                 throwIfExportCancelled(stop_);
                 const auto prompt = image.capture_masks->operatorPrompt(image.lens_index, image.source_frame_index);
@@ -2412,7 +2423,7 @@ namespace lfs::slam {
             }
             if (is_fisheye_lens)
                 return 2.35f;
-            if (state.lens_count >= 2 && !sample.depth_rectified)
+            if (sampleIsDualFisheye(state, sample))
                 return 2.0f;
             return 1.1f;
         }
@@ -2476,7 +2487,20 @@ namespace lfs::slam {
                     throw std::runtime_error(LOC("capture.err_panorama_faces_missing"));
                 return candidates;
             }
-            if (state.lens_count == 2) {
+            if (state.has_hybrid_clips) {
+                for (const auto& c : display_cameras) {
+                    if (isLiveSample(state, c.id))
+                        continue;
+                    const bool has_media = file_exists_cached(c.source_image_path) ||
+                                           file_exists_cached(c.image_path) ||
+                                           file_exists_cached(resolveSampleVideo(state, c).path);
+                    if (!has_media)
+                        continue;
+                    if (sampleIsDualFisheye(state, c) && (c.colmap_model_id <= 0 || c.colmap_params.empty()))
+                        continue;
+                    candidates.push_back(&c);
+                }
+            } else if (state.lens_count == 2) {
                 for (const auto& c : display_cameras) {
                     if (isLiveSample(state, c.id))
                         continue;
@@ -2518,13 +2542,15 @@ namespace lfs::slam {
             const auto& display_cameras = state.displayCameras();
             if (!options.enabled || !options.use_tracked_trajectory)
                 return display_cameras;
-            if (!state.tracked_rig_cameras.empty())
-                return state.tracked_rig_cameras;
-            if (state.lens_count != 1)
-                return display_cameras;
+            if (!state.has_hybrid_clips) {
+                if (!state.tracked_rig_cameras.empty())
+                    return state.tracked_rig_cameras;
+                if (state.lens_count != 1)
+                    return display_cameras;
+            }
 
             const auto traj = state.trajectorySamples();
-            if (traj.size() <= display_cameras.size())
+            if (!state.has_hybrid_clips && traj.size() <= display_cameras.size())
                 return display_cameras;
 
             std::unordered_map<std::string, bool> file_exists_cache;
@@ -2543,6 +2569,8 @@ namespace lfs::slam {
             // Verify that trajectory samples actually carry media pointers (PTS/video or image path).
             size_t extractable_traj = 0;
             for (const auto& t : traj) {
+                if (state.has_hybrid_clips && t.clip_lens_count >= 2)
+                    continue;
                 if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
                     continue;
                 const bool has_img = !t.source_image_path.empty() && file_exists_cached(t.source_image_path);
@@ -2551,7 +2579,7 @@ namespace lfs::slam {
                 if (has_img || has_vid)
                     ++extractable_traj;
             }
-            if (extractable_traj < 2)
+            if (!state.has_hybrid_clips && extractable_traj < 2)
                 return display_cameras;
 
             // Index non-live keyframes by clip template, (clip, source_pts), and (clip, ms timestamp).
@@ -2562,6 +2590,8 @@ namespace lfs::slam {
             kfs.reserve(display_cameras.size());
             for (const auto& c : display_cameras) {
                 if (isLiveSample(state, c.id))
+                    continue;
+                if (state.has_hybrid_clips && c.clip_lens_count >= 2)
                     continue;
                 const size_t kidx = kfs.size();
                 kfs.push_back(&c);
@@ -2574,10 +2604,23 @@ namespace lfs::slam {
 
             std::vector<uint8_t> kf_used(kfs.size(), 0);
             std::vector<CameraSample> pool;
-            pool.reserve(traj.size() + kfs.size());
+            pool.reserve(traj.size() + kfs.size() + state.tracked_rig_cameras.size());
+
+            if (state.has_hybrid_clips) {
+                if (!state.tracked_rig_cameras.empty()) {
+                    pool.insert(pool.end(), state.tracked_rig_cameras.begin(), state.tracked_rig_cameras.end());
+                } else {
+                    for (const auto& c : display_cameras) {
+                        if (!isLiveSample(state, c.id) && c.clip_lens_count >= 2)
+                            pool.push_back(c);
+                    }
+                }
+            }
 
             for (size_t ti = 0; ti < traj.size(); ++ti) {
                 const auto& t = traj[ti];
+                if (state.has_hybrid_clips && t.clip_lens_count >= 2)
+                    continue;
                 if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
                     continue;
                 const auto vp = resolveSampleVideo(state, t.source_video_index, t.source_video_path).path;
@@ -2639,7 +2682,7 @@ namespace lfs::slam {
                     s.colmap_height = tmpl->colmap_height;
                     if (!s.native_valid_mask.is_valid() && tmpl->native_valid_mask.is_valid())
                         s.native_valid_mask = tmpl->native_valid_mask;
-                    if (s.source_video_index < state.source_clocks.size()) {
+                    if (!state.has_hybrid_clips && s.source_video_index < state.source_clocks.size()) {
                         s.capture_masks = state.capture_masks;
                         s.source_frame_index = state.source_clocks[s.source_video_index].at(s.source_local_timestamp);
                     }
@@ -2657,6 +2700,10 @@ namespace lfs::slam {
                     return a.source_video_index < b.source_video_index;
                 return a.timestamp < b.timestamp;
             });
+            if (state.has_hybrid_clips) {
+                for (size_t i = 0; i < pool.size(); ++i)
+                    pool[i].id = static_cast<uint32_t>(i + 1);
+            }
             return pool;
         }
 
@@ -2917,10 +2964,10 @@ namespace lfs::slam {
 
         std::vector<ExposureUnit> units;
         const bool group_rig_pairs =
-            state.lens_count >= 2 && !candidates.empty() && !candidates.front()->depth_rectified;
+            (state.has_hybrid_clips || state.lens_count >= 2) && !candidates.empty() && !candidates.front()->depth_rectified;
         if (group_rig_pairs) {
             bool synced_multi_video_rig = false;
-            {
+            if (!state.has_hybrid_clips) {
                 bool all_match_lens = true;
                 uint32_t max_vid = 0;
                 for (const auto* s : candidates) {
@@ -2934,6 +2981,17 @@ namespace lfs::slam {
             }
             std::map<std::pair<uint32_t, uint64_t>, size_t> pair_to_unit;
             for (const auto* s : candidates) {
+                if (state.has_hybrid_clips && !sampleIsDualFisheye(state, *s)) {
+                    ExposureUnit u;
+                    u.samples.push_back(s);
+                    u.chrono_index = units.size();
+                    u.clip_index = s->source_video_index;
+                    u.timestamp = s->timestamp;
+                    u.starts_segment = s->starts_segment;
+                    u.is_keyframe = s->is_slam_keyframe;
+                    units.push_back(std::move(u));
+                    continue;
+                }
                 const uint32_t unit_clip = synced_multi_video_rig ? 0u : s->source_video_index;
                 const auto key = std::make_pair(unit_clip, s->pair_index);
                 auto [it, ins] = pair_to_unit.emplace(key, units.size());
@@ -4162,8 +4220,9 @@ namespace lfs::slam {
             int sensor_height = 0;
             const int sample_disp_rot =
                 sample->source_display_rotation >= 0 ? sample->source_display_rotation : state.display_rotation;
+            const bool is_dual_fisheye_sample = sampleIsDualFisheye(state, *sample);
             const int sample_cw_turns =
-                (!sample->depth_rectified && state.lens_count != 2) ? normalizedClockwiseTurns(sample_disp_rot) : 0;
+                (!sample->depth_rectified && !is_dual_fisheye_sample) ? normalizedClockwiseTurns(sample_disp_rot) : 0;
             ColmapCameraKey key;
             if (sample->colmap_model_id > 0 && !sample->colmap_params.empty() &&
                 sample->colmap_width > 0 && sample->colmap_height > 0) {
@@ -4304,7 +4363,7 @@ namespace lfs::slam {
             }
 
             std::string filename;
-            if (state.lens_count >= 2 && !sample->depth_rectified) {
+            if (is_dual_fisheye_sample) {
                 std::string ext = ".jpg";
                 if (!sample->source_image_path.empty() && sample->source_image_path.has_extension())
                     ext = core::path_to_utf8(sample->source_image_path.extension());
@@ -4376,9 +4435,10 @@ namespace lfs::slam {
                     : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
+            img.is_dual_fisheye = is_dual_fisheye_sample;
             img.rotate_cw_turns = sample_cw_turns;
             attachRollingShutterMotion(img, *sample, R_disp_from_sens);
-            attachValidMasks(img, *sample);
+            attachValidMasks(img, *sample, state);
             images.push_back(std::move(img));
         }
 
@@ -5548,8 +5608,9 @@ namespace lfs::slam {
             int width = 0, height = 0, sensor_width = 0, sensor_height = 0;
             const int sample_disp_rot =
                 sample->source_display_rotation >= 0 ? sample->source_display_rotation : state.display_rotation;
+            const bool is_dual_fisheye_sample = sampleIsDualFisheye(state, *sample);
             const int sample_cw_turns =
-                (!sample->depth_rectified && state.lens_count != 2) ? normalizedClockwiseTurns(sample_disp_rot) : 0;
+                (!sample->depth_rectified && !is_dual_fisheye_sample) ? normalizedClockwiseTurns(sample_disp_rot) : 0;
 
             ColmapCameraKey key;
             if (sample->colmap_model_id > 0 && !sample->colmap_params.empty() &&
@@ -5687,7 +5748,7 @@ namespace lfs::slam {
             }
 
             std::string filename;
-            if (state.lens_count >= 2 && !sample->depth_rectified) {
+            if (is_dual_fisheye_sample) {
                 std::string ext = ".jpg";
                 if (!sample->source_image_path.empty() && sample->source_image_path.has_extension())
                     ext = core::path_to_utf8(sample->source_image_path.extension());
@@ -5768,9 +5829,10 @@ namespace lfs::slam {
             img.timestamp = sample->source_local_timestamp >= 0.0 ? sample->source_local_timestamp : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
+            img.is_dual_fisheye = is_dual_fisheye_sample;
             img.rotate_cw_turns = sample_cw_turns;
             attachRollingShutterMotion(img, *sample, R_disp_from_sens);
-            attachValidMasks(img, *sample);
+            attachValidMasks(img, *sample, state);
             images.push_back(std::move(img));
         }
 

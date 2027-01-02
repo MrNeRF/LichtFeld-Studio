@@ -550,9 +550,11 @@ namespace lfs::slam::engine {
         };
 
         std::vector<MonoIntrSpec> opt_specs;
-        std::vector<int8_t> sensor_to_intr_slot(camera.isRig() ? size_t(0) : camera.monoCameraCount(), int8_t(-1));
+        const size_t intr_sensor_slots =
+            !camera.isRig() ? camera.monoCameraCount() : (camera.isHybrid() ? size_t(camera.sensorCount()) : size_t(0));
+        std::vector<int8_t> sensor_to_intr_slot(intr_sensor_slots, int8_t(-1));
         if (options.optimize_mono_intrinsics && refined_camera != nullptr &&
-            !camera.isRig() && camera.monoCameraCount() > 0 &&
+            (!camera.isRig() || camera.isHybrid()) && camera.monoCameraCount() > 0 &&
             poses.size() >= 6 && points.size() >= 40) {
             constexpr size_t kMaxJointOptMonoCams = 16;
             const bool explicit_multi = !options.optimize_mono_camera_indices.empty();
@@ -566,16 +568,18 @@ namespace lfs::slam::engine {
             const size_t n_mono = camera.monoCameraCount();
             std::vector<size_t> cam_pose_counts(n_mono, 0);
             std::vector<size_t> cam_point_counts(n_mono, 0);
-            if (n_mono == 1) {
+            if (!camera.isHybrid() && n_mono == 1) {
                 cam_pose_counts[0] = poses.size();
                 cam_point_counts[0] = points.size();
             } else {
                 std::vector<uint8_t> pose_seen(n_mono * poses.size(), 0);
                 std::vector<uint8_t> point_seen(n_mono * points.size(), 0);
                 for (const auto& e : edges) {
-                    if (e.outlier || e.sensor >= n_mono)
+                    if (e.outlier || !camera.isMonoSensor(e.sensor))
                         continue;
-                    const size_t s = size_t(e.sensor);
+                    const size_t s = camera.monoSlotForSensor(e.sensor);
+                    if (s >= n_mono)
+                        continue;
                     if (e.pose_idx >= 0 && size_t(e.pose_idx) < poses.size()) {
                         uint8_t& flag = pose_seen[s * poses.size() + size_t(e.pose_idx)];
                         if (!flag) {
@@ -596,7 +600,10 @@ namespace lfs::slam::engine {
             for (const unsigned cam_idx : req_cams) {
                 if (opt_specs.size() >= kMaxJointOptMonoCams)
                     break;
-                if (cam_idx >= n_mono || sensor_to_intr_slot[cam_idx] >= 0)
+                if (cam_idx >= n_mono)
+                    continue;
+                const unsigned sensor_idx = camera.isHybrid() ? camera.sensorForMonoSlot(cam_idx) : cam_idx;
+                if (sensor_idx >= sensor_to_intr_slot.size() || sensor_to_intr_slot[sensor_idx] >= 0)
                     continue;
                 if (cam_pose_counts[cam_idx] < 6 || cam_point_counts[cam_idx] < 40)
                     continue;
@@ -663,12 +670,12 @@ namespace lfs::slam::engine {
                                 max_corner_theta = std::max(max_corner_theta, th);
                         }
                     }
-                    const double init_limit = camera.monotonicLimitForSensor(cam_idx);
+                    const double init_limit = camera.monotonicLimitForSensor(sensor_idx);
                     const double target_theta = max_corner_theta > 0.1 ? (max_corner_theta + 0.04) : 1.35;
                     spec.nominal_check_max_theta = std::clamp(std::min(target_theta, 0.94 * init_limit), 0.5, 1.50);
                 }
 
-                sensor_to_intr_slot[cam_idx] = static_cast<int8_t>(opt_specs.size());
+                sensor_to_intr_slot[sensor_idx] = static_cast<int8_t>(opt_specs.size());
                 opt_specs.push_back(spec);
             }
         }
@@ -859,7 +866,6 @@ namespace lfs::slam::engine {
         // used to reject optical-center-collapsed edges when reject_outliers is enabled and to keep
         // back-substituted point steps inside the valid projection domain.
         constexpr double kBacksubDampAlpha = 0.25;
-        const bool dual_fisheye_rig = camera.isRig() && !camera.isMultiCameraRig();
         double min_valid_depth = 1e-5;
         {
             const size_t max_samples = std::min<size_t>(4096, edges.size());
@@ -875,7 +881,7 @@ namespace lfs::slam::engine {
                 const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
                 const Eigen::Vector3d p_s =
                     camera.isRig() ? (camera.R_sr(e.sensor) * p_rig + camera.t_sr(e.sensor)) : p_rig;
-                const bool sensor_neg_z = dual_fisheye_rig || camera.supportsWideHemisphere(e.sensor);
+                const bool sensor_neg_z = camera.isDualFisheyeSensor(e.sensor) || camera.supportsWideHemisphere(e.sensor);
                 const bool use_norm = sensor_neg_z || camera.isFisheye(e.sensor);
                 const double d = use_norm ? p_s.norm() : p_s.z();
                 if (std::isfinite(d) && d > 1e-6 && (sensor_neg_z || p_s.z() > 1e-6))
@@ -887,7 +893,7 @@ namespace lfs::slam::engine {
                 min_valid_depth = std::clamp(1e-3 * dsamples[mid], 1e-5, 0.05);
             }
         }
-        auto is_depth_collapsed = [dual_fisheye_rig, min_valid_depth](
+        auto is_depth_collapsed = [min_valid_depth](
                                       const CameraModel& cam, unsigned sensor, const Eigen::Vector3d& p_rig) -> bool {
             if (!cam.usesSensor(sensor))
                 return true;
@@ -895,7 +901,7 @@ namespace lfs::slam::engine {
                 cam.isRig() ? (cam.R_sr(sensor) * p_rig + cam.t_sr(sensor)) : p_rig;
             if (!p_s.allFinite())
                 return true;
-            if (dual_fisheye_rig || cam.supportsWideHemisphere(sensor))
+            if (cam.isDualFisheyeSensor(sensor) || cam.supportsWideHemisphere(sensor))
                 return !(p_s.norm() > min_valid_depth);
             if (cam.isFisheye(sensor))
                 return !(p_s.z() > 1e-6 && p_s.norm() > min_valid_depth);
@@ -2626,8 +2632,8 @@ namespace lfs::slam::engine {
                                             continue;
                                         const auto& e = edges[ei];
                                         const Eigen::Vector3d p_rig = cand_poses[e.pose_idx].pose_cw * cand_pos;
-                                        if (!cand_cam.isRig() &&
-                                            cand_cam.monoCalibration(e.sensor).model == Calibration::Model::Pinhole) {
+                                        if (cand_cam.isMonoSensor(e.sensor) &&
+                                            cand_cam.monoCalibrationForSensor(e.sensor).model == Calibration::Model::Pinhole) {
                                             const double z_min = (cur_state == 2) ? min_valid_depth : 1e-6;
                                             if (!p_rig.allFinite() || !(p_rig.z() > z_min))
                                                 return false;

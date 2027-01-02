@@ -389,6 +389,9 @@ namespace lfs::slam {
                     clip_meta_json = &report;
                 }
                 if (clip_meta_json) {
+                    clip.track_count = std::max<size_t>(
+                        1, clip_meta_json->value("track_count",
+                                                 clip.stream_indices.empty() ? nlenses : clip.stream_indices.size()));
                     clip.creation_epoch_s = clip_meta_json->value("creation_epoch_s", 0.0);
                     clip.take_group_index = clip_meta_json->value("take_group_index", -1);
                     clip.take_start_label = clip_meta_json->value("take_start_label", std::string{});
@@ -397,6 +400,8 @@ namespace lfs::slam {
                     clip.has_gps = clip_meta_json->value("has_gps", false);
                     clip.tracking_calibration_kind =
                         clip_meta_json->value("tracking_calibration_kind", std::string{});
+                } else {
+                    clip.track_count = std::max<size_t>(1, clip.stream_indices.empty() ? nlenses : clip.stream_indices.size());
                 }
 
                 std::error_code sz_ec;
@@ -882,6 +887,31 @@ namespace lfs::slam {
         }
         return impl_->clips.size() - 1;
     }
+    bool CaptureSource::hasHybridClips() const noexcept {
+        bool has_mono = false;
+        bool has_rig = false;
+        for (const auto& c : impl_->clips) {
+            if (c.track_count >= 2)
+                has_rig = true;
+            else
+                has_mono = true;
+        }
+        return has_mono && has_rig;
+    }
+    bool CaptureSource::hasDualFisheyeClips() const noexcept {
+        if (impl_->clips.empty())
+            return impl_->lenses.size() >= 2;
+        for (const auto& c : impl_->clips) {
+            if (c.track_count >= 2)
+                return true;
+        }
+        return false;
+    }
+    size_t CaptureSource::clipLensCount(const size_t clip_index) const noexcept {
+        if (clip_index < impl_->clips.size())
+            return std::max<size_t>(1, impl_->clips[clip_index].track_count);
+        return lensCount();
+    }
     uint64_t CaptureSource::startTimeNs() const noexcept { return impl_->start_time_ns; }
 
     size_t CaptureSource::frameCount(const size_t lens) const noexcept {
@@ -1032,6 +1062,8 @@ namespace lfs::slam {
         if (impl_->kind == CaptureSourceKind::Video && lens < 2 && !impl_->clips.empty()) {
             const size_t clip_idx = clipIndexForFrame(frame_index);
             const auto& clip = impl_->clips[clip_idx];
+            if (lens >= std::max<size_t>(1, clip.track_count))
+                return {};
             const size_t local_frame = frame_index >= clip.start_frame ? (frame_index - clip.start_frame) : 0;
             const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
                                                              : double(local_frame) / std::max(1e-3, clip.fps);
@@ -1130,18 +1162,32 @@ namespace lfs::slam {
         for (size_t l = 0; l < lc; ++l)
             previews[l].reserve(size_t(count));
         // Read active lenses at each sample step together so dual-lens MCAP/bag frames share chunk cache hits.
+        // For hybrid video sources, restrict rim-occluder sampling to 2-track dual-fisheye clips.
+        std::vector<size_t> rig_sample_frames;
+        if (hasHybridClips()) {
+            for (const auto& c : impl_->clips) {
+                if (c.track_count < 2 || c.frame_count == 0)
+                    continue;
+                for (size_t f = 0; f < c.frame_count; ++f)
+                    rig_sample_frames.push_back(c.start_frame + f);
+            }
+            if (rig_sample_frames.size() < 10)
+                return masks;
+        }
         for (int k = 0; k < count; ++k) {
             for (size_t l = 0; l < lc; ++l) {
-                const size_t lfc = frameCount(l);
+                const size_t lfc = rig_sample_frames.empty() ? frameCount(l) : rig_sample_frames.size();
                 if (lfc < 10)
                     continue;
                 const size_t l_count = std::min<size_t>(size_t(count), lfc);
                 if (size_t(k) >= l_count)
                     continue;
-                const size_t idx =
+                const size_t pos =
                     l_count > 1 ? static_cast<size_t>(std::llround(double(k) * double(lfc - 1) / double(l_count - 1)))
                                 : 0;
-                auto img = readPreview(l, std::min(idx, lfc - 1), max_dim);
+                const size_t idx = rig_sample_frames.empty() ? std::min(pos, lfc - 1)
+                                                             : rig_sample_frames[std::min(pos, lfc - 1)];
+                auto img = readPreview(l, idx, max_dim);
                 if (img.is_valid() && img.ndim() == 3 && img.shape()[2] >= 3)
                     previews[l].push_back(img.cpu().contiguous());
             }
@@ -2215,7 +2261,7 @@ namespace lfs::slam {
                                        std::optional<io::video::VideoColorOptions> color) {
         if (!source)
             throw std::invalid_argument("CaptureOperatorMaskJob: null source");
-        if (source->kind() != CaptureSourceKind::Video || source->lensCount() != 2)
+        if (source->kind() != CaptureSourceKind::Video || !source->hasDualFisheyeClips())
             throw std::invalid_argument("CaptureOperatorMaskJob: requires a dual-fisheye video source");
         if (impl_->started.exchange(true))
             throw std::logic_error("CaptureOperatorMaskJob can only be started once");
@@ -2250,6 +2296,16 @@ namespace lfs::slam {
                 double max_clip_fps = 0.0;
                 for (size_t i = 0; i < clips.size() && !stop.stop_requested(); ++i) {
                     const auto& clip = clips[i];
+                    if (clip.track_count != 2) {
+                        RigClipTimelineInfo info;
+                        info.start_offset = clip.start_time;
+                        info.start_frame = clip.start_frame;
+                        info.duration = 0.0;
+                        info.fps = clip.fps > 0.0 ? clip.fps : fps_eff;
+                        info.frame_count = 0;
+                        timeline_infos.push_back(std::move(info));
+                        continue;
+                    }
                     if (std::isfinite(clip.fps) && clip.fps > max_clip_fps)
                         max_clip_fps = clip.fps;
                     RigVideoOptions reader;
@@ -2317,7 +2373,7 @@ namespace lfs::slam {
 
                 size_t total_active_clips = 0;
                 for (size_t i = 0; i < clips.size(); ++i) {
-                    if (clips[i].duration > 0.0 && !planned_spans[i].eligible_frames.empty())
+                    if (clips[i].track_count == 2 && clips[i].duration > 0.0 && !planned_spans[i].eligible_frames.empty())
                         ++total_active_clips;
                 }
 
@@ -2332,7 +2388,7 @@ namespace lfs::slam {
                 for (size_t i = 0; i < clips.size() && !stop.stop_requested(); ++i) {
                     const auto& clip = clips[i];
                     const auto& span = planned_spans[i];
-                    if (clip.duration <= 0.0 || span.eligible_frames.empty())
+                    if (clip.track_count != 2 || clip.duration <= 0.0 || span.eligible_frames.empty())
                         continue;
                     const double src_fps = clip.fps > 0.0 ? clip.fps : fps_eff;
                     const size_t active_idx = attempted_clips;

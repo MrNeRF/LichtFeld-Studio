@@ -507,6 +507,9 @@ namespace lfs::python {
             .def_prop_ro("path", [](const slam::CaptureSource& s) { return core::path_to_utf8(s.path()); })
             .def_prop_ro("duration", &slam::CaptureSource::duration)
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
+            .def_prop_ro("has_hybrid_clips", &slam::CaptureSource::hasHybridClips)
+            .def_prop_ro("has_dual_fisheye_clips", &slam::CaptureSource::hasDualFisheyeClips)
+            .def("clip_lens_count", &slam::CaptureSource::clipLensCount, nb::arg("clip_index"))
             .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
             .def("without_video", [](const slam::CaptureSource& s, size_t index, const std::stop_source* cancellation) {
                     nb::gil_scoped_release release;
@@ -539,6 +542,7 @@ namespace lfs::python {
                     d["height"] = c.height;
                     d["fps"] = c.fps;
                     d["size_bytes"] = c.size_bytes;
+                    d["track_count"] = c.track_count;
                     d["color"] = c.preview.color;
                     d["hdr_type"] = c.preview.hdr_type;
                     d["hdr_to_sdr_supported"] = c.preview.hdr_to_sdr_supported;

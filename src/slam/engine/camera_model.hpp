@@ -105,11 +105,11 @@ namespace lfs::slam::engine {
         }
 
         void setMonoCalibration(const Calibration& cal, unsigned s = 0) {
-            if (is_rig_)
+            if (is_rig_ && !hybrid_)
                 return;
             const double lim = computeMonotonicLimit(cal);
             const size_t count = mono_count_.load(std::memory_order_acquire);
-            if (s == 0 && count == 0) {
+            if (s == 0 && count == 0 && !hybrid_) {
                 if (mono_cameras_.size() < kMaxMonoCameras) {
                     mono_cameras_.resize(kMaxMonoCameras);
                     mono_initial_cameras_.resize(kMaxMonoCameras);
@@ -124,7 +124,14 @@ namespace lfs::slam::engine {
                 if (s < mono_limits_.size())
                     mono_limits_[s] = lim;
             }
-            if (s == 0) {
+            if (hybrid_ && s < mono_slot_to_sensor_.size()) {
+                const unsigned sensor_idx = mono_slot_to_sensor_[s];
+                if (sensor_idx < width_.size()) {
+                    width_[sensor_idx] = cal.width;
+                    height_[sensor_idx] = cal.height;
+                    focal_[sensor_idx] = std::max(100.0, 0.5 * (cal.fx + cal.fy));
+                }
+            } else if (!is_rig_ && s == 0) {
                 mono_ = cal;
                 mono_limit_ = lim;
                 width_[0] = cal.width;
@@ -276,25 +283,249 @@ namespace lfs::slam::engine {
             return m;
         }
 
+        // Converts a mono or dual-fisheye rig CameraModel into a hybrid CameraModel that can hold
+        // both 2-lens dual-fisheye rigid bodies and 1-sensor monocular cameras simultaneously.
+        [[nodiscard]] CameraModel toHybrid() const {
+            if (hybrid_)
+                return *this;
+            if (is_rig_ && multi_camera_rig_)
+                throw std::invalid_argument("Multi-camera rigid rig cannot be converted to hybrid dual-fisheye + mono model");
+            CameraModel m;
+            m.is_rig_ = true;
+            m.multi_camera_rig_ = false;
+            m.hybrid_ = true;
+            m.sensor_count_ = 0;
+            m.mono_cameras_.resize(kMaxMonoCameras);
+            m.mono_initial_cameras_.resize(kMaxMonoCameras);
+            m.mono_limits_.resize(kMaxMonoCameras, 16.0);
+            m.mono_count_.store(0, std::memory_order_release);
+            m.width_.clear();
+            m.height_.clear();
+            m.focal_.clear();
+            m.R_sr_.clear();
+            m.t_sr_.clear();
+            m.sensor_origin_in_rig_.clear();
+            m.sensor_active_.clear();
+            m.rig_valid_.clear();
+            if (is_rig_) {
+                for (const auto& body : rig_bodies_) {
+                    (void)m.addHybridRigBody(body);
+                }
+            } else {
+                const size_t n_mono = mono_count_.load(std::memory_order_acquire);
+                for (size_t i = 0; i < n_mono; ++i) {
+                    const Calibration* init_cal =
+                        i < mono_initial_cameras_.size() ? &mono_initial_cameras_[i] : nullptr;
+                    (void)m.addHybridMonoCamera(mono_cameras_[i], init_cal, /*deduplicate=*/false);
+                }
+            }
+            return m;
+        }
+
+        // Appends a 2-lens dual-fisheye rigid body to a hybrid CameraModel.
+        // Returns {body_index, first_sensor_index}.
+        std::pair<uint8_t, unsigned> addHybridRigBody(const rig::RigFrontendOptions& rig_opts) {
+            if (!hybrid_)
+                throw std::logic_error("addHybridRigBody requires a hybrid CameraModel");
+            if (hybrid_bodies_.size() >= kMaxMonoCameras || sensor_count_ + 2u > kMaxMonoCameras)
+                throw std::runtime_error("Hybrid SLAM supports at most 255 bodies/sensors");
+            const uint8_t body_idx = static_cast<uint8_t>(hybrid_bodies_.size());
+            const unsigned sensor_begin = sensor_count_;
+            const size_t rig_idx = rig_bodies_.size();
+            if (rig_bodies_.empty())
+                rig_ = rig_opts;
+            rig_bodies_.push_back(rig_opts);
+            hybrid_bodies_.push_back(HybridBodyDesc{
+                .is_dual_fisheye = true,
+                .sensor_begin = sensor_begin,
+                .sensor_count = 2u,
+                .rig_body_index = rig_idx,
+                .mono_slot = 0,
+            });
+            for (unsigned lens = 0; lens < 2u; ++lens) {
+                const auto& cam = rig_opts.cameras[lens];
+                const int w = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
+                const int h = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
+                const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
+                const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
+                width_.push_back(w);
+                height_.push_back(h);
+                focal_.push_back(std::max(100.0, 0.5 * (fx + fy)));
+                R_sr_.push_back(cam.R_sr);
+                t_sr_.push_back(cam.t_sr);
+                sensor_origin_in_rig_.push_back(-cam.R_sr.transpose() * cam.t_sr);
+                sensor_active_.push_back(rig_opts.uses_camera(lens) ? 1u : 0u);
+                rig_valid_.push_back(cam.calibration.valid() && cam.image.valid());
+                hybrid_sensors_.push_back(HybridSensorDesc{
+                    .body_index = body_idx,
+                    .is_dual_fisheye = true,
+                    .rig_body_index = rig_idx,
+                    .rig_lens = lens,
+                    .mono_slot = 0,
+                });
+            }
+            sensor_count_ += 2u;
+            return {body_idx, sensor_begin};
+        }
+
+        // Registers a 1-sensor monocular camera body in a hybrid CameraModel (deduplicating
+        // identical calibrations when requested). Returns {body_index, sensor_index}.
+        std::pair<uint8_t, unsigned> addHybridMonoCamera(const Calibration& cal,
+                                                         const Calibration* initial_cal = nullptr,
+                                                         const bool deduplicate = true) {
+            if (!hybrid_)
+                throw std::logic_error("addHybridMonoCamera requires a hybrid CameraModel");
+            auto approx = [](const double a, const double b) {
+                return std::abs(a - b) <= 1e-4 * std::max(1.0, std::max(std::abs(a), std::abs(b)));
+            };
+            auto matches = [&](const Calibration& existing) {
+                return existing.model == cal.model && existing.width == cal.width &&
+                       existing.height == cal.height && existing.device_serial == cal.device_serial &&
+                       approx(existing.fx, cal.fx) && approx(existing.fy, cal.fy) &&
+                       approx(existing.cx, cal.cx) && approx(existing.cy, cal.cy) &&
+                       approx(existing.p1, cal.p1) && approx(existing.p2, cal.p2) &&
+                       approx(existing.k[0], cal.k[0]) && approx(existing.k[1], cal.k[1]) &&
+                       approx(existing.k[2], cal.k[2]) && approx(existing.k[3], cal.k[3]);
+            };
+            if (deduplicate) {
+                for (size_t b = 0; b < hybrid_bodies_.size(); ++b) {
+                    const auto& bd = hybrid_bodies_[b];
+                    if (bd.is_dual_fisheye)
+                        continue;
+                    const size_t slot = bd.mono_slot;
+                    if (matches(mono_cameras_[slot]) || matches(mono_initial_cameras_[slot])) {
+                        return {static_cast<uint8_t>(b), bd.sensor_begin};
+                    }
+                }
+            }
+            const size_t slot = mono_count_.load(std::memory_order_acquire);
+            if (slot >= kMaxMonoCameras || hybrid_bodies_.size() >= kMaxMonoCameras || sensor_count_ >= kMaxMonoCameras)
+                throw std::runtime_error("Hybrid SLAM supports at most 255 camera bodies/sensors");
+            if (mono_cameras_.size() < kMaxMonoCameras) {
+                mono_cameras_.resize(kMaxMonoCameras);
+                mono_initial_cameras_.resize(kMaxMonoCameras);
+                mono_limits_.resize(kMaxMonoCameras, 16.0);
+            }
+            const uint8_t body_idx = static_cast<uint8_t>(hybrid_bodies_.size());
+            const unsigned sensor_idx = sensor_count_;
+            mono_cameras_[slot] = cal;
+            mono_initial_cameras_[slot] = initial_cal ? *initial_cal : cal;
+            mono_limits_[slot] = computeMonotonicLimit(cal);
+            if (slot == 0) {
+                mono_ = cal;
+                mono_limit_ = mono_limits_[0];
+            }
+            mono_slot_to_sensor_.push_back(sensor_idx);
+            hybrid_bodies_.push_back(HybridBodyDesc{
+                .is_dual_fisheye = false,
+                .sensor_begin = sensor_idx,
+                .sensor_count = 1u,
+                .rig_body_index = 0,
+                .mono_slot = slot,
+            });
+            hybrid_sensors_.push_back(HybridSensorDesc{
+                .body_index = body_idx,
+                .is_dual_fisheye = false,
+                .rig_body_index = 0,
+                .rig_lens = 0,
+                .mono_slot = slot,
+            });
+            width_.push_back(cal.width);
+            height_.push_back(cal.height);
+            focal_.push_back(std::max(100.0, 0.5 * (cal.fx + cal.fy)));
+            R_sr_.push_back(Eigen::Matrix3d::Identity());
+            t_sr_.push_back(Eigen::Vector3d::Zero());
+            sensor_origin_in_rig_.push_back(Eigen::Vector3d::Zero());
+            sensor_active_.push_back(1u);
+            rig_valid_.push_back(false);
+            sensor_count_ += 1u;
+            mono_count_.store(slot + 1, std::memory_order_release);
+            return {body_idx, sensor_idx};
+        }
+
         [[nodiscard]] bool isRig() const { return is_rig_; }
+        [[nodiscard]] bool isHybrid() const { return is_rig_ && hybrid_; }
         [[nodiscard]] bool isMultiCameraRig() const { return is_rig_ && multi_camera_rig_; }
+        [[nodiscard]] bool isDualFisheyeSensor(const unsigned s) const {
+            if (!is_rig_ || multi_camera_rig_)
+                return false;
+            if (hybrid_)
+                return s < hybrid_sensors_.size() && hybrid_sensors_[s].is_dual_fisheye;
+            return s < sensor_count_;
+        }
+        [[nodiscard]] bool isMonoSensor(const unsigned s) const {
+            if (!is_rig_)
+                return s < mono_count_.load(std::memory_order_acquire);
+            if (hybrid_)
+                return s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye;
+            return false;
+        }
+        [[nodiscard]] size_t monoSlotForSensor(const unsigned s) const {
+            if (!is_rig_)
+                return size_t(s);
+            if (hybrid_ && s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye)
+                return hybrid_sensors_[s].mono_slot;
+            return 0u;
+        }
+        [[nodiscard]] unsigned sensorForMonoSlot(const size_t slot) const {
+            if (!is_rig_)
+                return static_cast<unsigned>(slot);
+            if (hybrid_ && slot < mono_slot_to_sensor_.size())
+                return mono_slot_to_sensor_[slot];
+            return 0u;
+        }
+        [[nodiscard]] size_t bodyCount() const {
+            if (hybrid_)
+                return hybrid_bodies_.size();
+            if (is_rig_ && !multi_camera_rig_)
+                return rig_bodies_.size();
+            if (!is_rig_)
+                return monoCameraCount();
+            return 1u;
+        }
+        [[nodiscard]] bool bodyIsDualFisheye(const uint8_t b) const {
+            if (hybrid_)
+                return b < hybrid_bodies_.size() && hybrid_bodies_[b].is_dual_fisheye;
+            return is_rig_ && !multi_camera_rig_;
+        }
+        [[nodiscard]] size_t bodyRigIndex(const uint8_t b) const {
+            if (hybrid_ && b < hybrid_bodies_.size())
+                return hybrid_bodies_[b].rig_body_index;
+            return size_t(b);
+        }
+        [[nodiscard]] size_t bodyMonoSlot(const uint8_t b) const {
+            if (hybrid_ && b < hybrid_bodies_.size())
+                return hybrid_bodies_[b].mono_slot;
+            return size_t(b);
+        }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
         [[nodiscard]] size_t rigBodyCount() const { return (is_rig_ && !multi_camera_rig_) ? rig_bodies_.size() : 0u; }
         [[nodiscard]] const rig::RigFrontendOptions& rigBodyOptions(const size_t body_index) const {
             return rig_bodies_.at(body_index);
         }
         [[nodiscard]] size_t rigBodyIndex(const unsigned s) const {
+            if (hybrid_)
+                return (s < hybrid_sensors_.size() && hybrid_sensors_[s].is_dual_fisheye) ? hybrid_sensors_[s].rig_body_index : 0u;
             return (is_rig_ && !multi_camera_rig_ && s < sensor_count_) ? (s / 2u) : 0u;
         }
         [[nodiscard]] bool sameRigidBody(const unsigned s1, const unsigned s2) const {
             if (!is_rig_ || s1 >= sensor_count_ || s2 >= sensor_count_)
                 return false;
+            if (hybrid_)
+                return s1 < hybrid_sensors_.size() && s2 < hybrid_sensors_.size() &&
+                       hybrid_sensors_[s1].body_index == hybrid_sensors_[s2].body_index;
             return multi_camera_rig_ || (s1 / 2u) == (s2 / 2u);
         }
         [[nodiscard]] std::pair<unsigned, unsigned> activeSensorRange(const uint8_t camera_or_body_index) const {
             if (!is_rig_) {
                 const unsigned s = unsigned(camera_or_body_index);
                 return {s, s + 1u};
+            }
+            if (hybrid_) {
+                if (camera_or_body_index >= hybrid_bodies_.size())
+                    return {0u, 0u};
+                const auto& bd = hybrid_bodies_[camera_or_body_index];
+                return {bd.sensor_begin, bd.sensor_begin + bd.sensor_count};
             }
             if (multi_camera_rig_ || rig_bodies_.size() <= 1)
                 return {0u, sensor_count_};
@@ -313,7 +544,9 @@ namespace lfs::slam::engine {
         [[nodiscard]] unsigned effectiveSensor(unsigned obs_sensor, uint8_t mono_camera_index) const {
             return is_rig_ ? obs_sensor : unsigned(mono_camera_index);
         }
-        [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_count_.load(std::memory_order_acquire); }
+        [[nodiscard]] size_t monoCameraCount() const {
+            return (!is_rig_ || hybrid_) ? mono_count_.load(std::memory_order_acquire) : 0u;
+        }
         [[nodiscard]] bool usesSensor(unsigned s) const {
             return is_rig_ ? (s < sensor_count_ && s < sensor_active_.size() && sensor_active_[s])
                            : (s < mono_count_.load(std::memory_order_acquire));
@@ -391,6 +624,11 @@ namespace lfs::slam::engine {
                 return mono_initial_cameras_[s];
             return mono_;
         }
+        [[nodiscard]] const Calibration& monoCalibrationForSensor(unsigned s) const {
+            if (hybrid_ && s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye)
+                return monoCalibration(static_cast<unsigned>(hybrid_sensors_[s].mono_slot));
+            return monoCalibration(s);
+        }
         [[nodiscard]] const rig::RigFrontendOptions& rigOptions() const { return rig_; }
         [[nodiscard]] const MultiCameraRigOptions& multiCameraRigOptions() const { return multi_rig_; }
         [[nodiscard]] bool isFisheye(unsigned s = 0) const {
@@ -399,11 +637,21 @@ namespace lfs::slam::engine {
             if (multi_camera_rig_)
                 return s < multi_rig_.sensors.size() &&
                        multi_rig_.sensors[s].calibration.model == Calibration::Model::Fisheye;
+            if (hybrid_) {
+                if (s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye)
+                    return monoCalibration(static_cast<unsigned>(hybrid_sensors_[s].mono_slot)).model ==
+                           Calibration::Model::Fisheye;
+                return s < hybrid_sensors_.size() && hybrid_sensors_[s].is_dual_fisheye;
+            }
             return true;
         }
 
         [[nodiscard]] bool supportsWideHemisphere(unsigned s = 0) const {
-            return !is_rig_ && monoCalibration(s).supportsWideHemisphere();
+            if (!is_rig_)
+                return monoCalibration(s).supportsWideHemisphere();
+            if (hybrid_ && s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye)
+                return monoCalibration(static_cast<unsigned>(hybrid_sensors_[s].mono_slot)).supportsWideHemisphere();
+            return false;
         }
 
         // Minimum cosine of bearing angle to consider a point in front of sensor.
@@ -411,6 +659,8 @@ namespace lfs::slam::engine {
             if (!is_rig_)
                 return monoCalibration(s).model == Calibration::Model::Fisheye ? 0.05 : 0.15;
             if (multi_camera_rig_)
+                return isFisheye(s) ? 0.05 : 0.15;
+            if (hybrid_ && s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye)
                 return isFisheye(s) ? 0.05 : 0.15;
             return -0.35;
         }
@@ -422,8 +672,8 @@ namespace lfs::slam::engine {
         [[nodiscard]] std::optional<Eigen::Vector3d> unprojectSensor(unsigned s, const Eigen::Vector2d& pixel) const {
             if (!usesSensor(s))
                 return std::nullopt;
-            if (!is_rig_ || multi_camera_rig_) {
-                const auto& cal = monoCalibration(s);
+            if (!is_rig_ || multi_camera_rig_ || (hybrid_ && !isDualFisheyeSensor(s))) {
+                const auto& cal = monoCalibrationForSensor(s);
                 const auto b = cal.bearing({pixel.x(), pixel.y()});
                 if (!b)
                     return std::nullopt;
@@ -433,9 +683,11 @@ namespace lfs::slam::engine {
                     return std::nullopt;
                 return out / n;
             }
-            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
+            const size_t body_idx = hybrid_ ? hybrid_sensors_[s].rig_body_index : (s / 2u);
+            const unsigned lens_idx = hybrid_ ? hybrid_sensors_[s].rig_lens : (s % 2u);
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || body_idx >= rig_bodies_.size())
                 return std::nullopt;
-            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
+            const auto& cam = rig_bodies_[body_idx].cameras[lens_idx];
             return rig::unproject(cam.calibration, pixel, cam.image, cam.inverse_branch);
         }
 
@@ -461,12 +713,14 @@ namespace lfs::slam::engine {
                                          bool check_bounds = true, double margin = 0.0) const {
             if (!p_s.allFinite())
                 return false;
-            if (!is_rig_ || multi_camera_rig_) {
-                return projectCalibration(monoCalibration(s), monotonicLimit(s), p_s, uv, check_bounds, margin);
+            if (!is_rig_ || multi_camera_rig_ || (hybrid_ && !isDualFisheyeSensor(s))) {
+                return projectCalibration(monoCalibrationForSensor(s), monotonicLimit(s), p_s, uv, check_bounds, margin);
             }
-            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
+            const size_t body_idx = hybrid_ ? hybrid_sensors_[s].rig_body_index : (s / 2u);
+            const unsigned lens_idx = hybrid_ ? hybrid_sensors_[s].rig_lens : (s % 2u);
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || body_idx >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
+            const auto& cam = rig_bodies_[body_idx].cameras[lens_idx];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -503,14 +757,16 @@ namespace lfs::slam::engine {
                                                      bool check_bounds = false) const {
             if (!p_s.allFinite())
                 return false;
-            if (!is_rig_ || multi_camera_rig_) {
-                return projectCalibrationWithJacobian(monoCalibration(s), monotonicLimit(s), p_s, uv, J_s, check_bounds);
+            if (!is_rig_ || multi_camera_rig_ || (hybrid_ && !isDualFisheyeSensor(s))) {
+                return projectCalibrationWithJacobian(monoCalibrationForSensor(s), monotonicLimit(s), p_s, uv, J_s, check_bounds);
             }
 
             // Dual-fisheye LensCalibration rig projection & Jacobian.
-            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
+            const size_t body_idx = hybrid_ ? hybrid_sensors_[s].rig_body_index : (s / 2u);
+            const unsigned lens_idx = hybrid_ ? hybrid_sensors_[s].rig_lens : (s % 2u);
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || body_idx >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
+            const auto& cam = rig_bodies_[body_idx].cameras[lens_idx];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -654,6 +910,14 @@ namespace lfs::slam::engine {
         [[nodiscard]] double monotonicLimit(unsigned s = 0) const {
             if (is_rig_ && multi_camera_rig_ && s < multi_rig_limits_.size())
                 return multi_rig_limits_[s];
+            if (hybrid_) {
+                if (s < hybrid_sensors_.size() && !hybrid_sensors_[s].is_dual_fisheye) {
+                    const size_t slot = hybrid_sensors_[s].mono_slot;
+                    if (slot < mono_limits_.size())
+                        return mono_limits_[slot];
+                }
+                return 16.0;
+            }
             if (s < mono_count_.load(std::memory_order_acquire) && s < mono_limits_.size())
                 return mono_limits_[s];
             return mono_limit_;
@@ -862,8 +1126,24 @@ namespace lfs::slam::engine {
             return true;
         }
 
+        struct HybridBodyDesc {
+            bool is_dual_fisheye = false;
+            unsigned sensor_begin = 0;
+            unsigned sensor_count = 1;
+            size_t rig_body_index = 0;
+            size_t mono_slot = 0;
+        };
+        struct HybridSensorDesc {
+            uint8_t body_index = 0;
+            bool is_dual_fisheye = false;
+            size_t rig_body_index = 0;
+            unsigned rig_lens = 0;
+            size_t mono_slot = 0;
+        };
+
         bool is_rig_ = false;
         bool multi_camera_rig_ = false;
+        bool hybrid_ = false;
         unsigned sensor_count_ = 1;
         Calibration mono_;
         double mono_limit_ = 16.0;
@@ -871,6 +1151,9 @@ namespace lfs::slam::engine {
         std::vector<Calibration> mono_initial_cameras_;
         std::vector<double> mono_limits_;
         CopyableAtomicSize mono_count_;
+        std::vector<HybridBodyDesc> hybrid_bodies_;
+        std::vector<HybridSensorDesc> hybrid_sensors_;
+        std::vector<unsigned> mono_slot_to_sensor_;
         rig::RigFrontendOptions rig_;
         std::vector<rig::RigFrontendOptions> rig_bodies_;
         std::vector<bool> rig_valid_;

@@ -16,6 +16,22 @@ namespace lfs::slam::rig {
 }
 
 namespace lfs::slam {
+    struct NativeColmapCamera {
+        int model_id = 0; // 5 = OPENCV_FISHEYE, 10 = THIN_PRISM_FISHEYE
+        int width = 0;
+        int height = 0;
+        std::vector<double> params;
+        double rms_error_px = 0.0;
+        double max_error_px = 0.0;
+        double radial_limit_deg = 0.0;
+    };
+    NativeColmapCamera rigLensToNativeColmapCamera(const rig::RigFrontendCamera& lens,
+                                                   int native_w, int native_h);
+    core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
+                                          int native_w, int native_h,
+                                          const core::Tensor& sample_rgb_tracking,
+                                          const CaptureMaskSpec* capture_masks = nullptr,
+                                          size_t lens_idx = 0);
     bool rigProjectedAnchorInPhysicalDomain(const CameraSample&, const rig::RigFrontendCamera&, glm::dvec3 world);
     struct RigDepthProjectionVisibility {
         CameraSample camera;

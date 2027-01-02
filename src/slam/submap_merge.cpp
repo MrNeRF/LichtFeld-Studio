@@ -12,8 +12,14 @@
 #include "gpmf_metadata.hpp"
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
+#include "operator_mask.hpp"
+#include "osmo_metadata.hpp"
 #include "preview.hpp"
 #include "recording_calibration.hpp"
+#include "recording_metadata.hpp"
+#include "rig_frontend.hpp"
+#include "rig_self_calibration.hpp"
+#include "rig_video.hpp"
 #include "sift_matcher.hpp"
 #include "sky_mask_tracker.hpp"
 #include "srt_metadata.hpp"
@@ -1095,7 +1101,7 @@ namespace lfs::slam {
         }
 
         bool hasUnrefinedAutoMonoCamera(const engine::CameraModel& cam) {
-            if (cam.isRig())
+            if (cam.isRig() && !cam.isHybrid())
                 return false;
             for (unsigned ci = 0; ci < cam.monoCameraCount(); ++ci) {
                 if (cam.monoCalibration(ci).isAutoEstimated())
@@ -1474,20 +1480,23 @@ namespace lfs::slam {
                 return stats;
 
             std::vector<unsigned> active_opt_cams;
-            if (!opt_mono_cam_indices.empty() && !target_camera.isRig() && target_camera.monoCameraCount() > 0) {
+            if (!opt_mono_cam_indices.empty() && (!target_camera.isRig() || target_camera.isHybrid()) &&
+                target_camera.monoCameraCount() > 0) {
                 const size_t n_mono = target_camera.monoCameraCount();
                 std::vector<size_t> cam_poses(n_mono, 0);
                 std::vector<size_t> cam_points(n_mono, 0);
-                if (n_mono == 1) {
+                if (!target_camera.isHybrid() && n_mono == 1) {
                     cam_poses[0] = ba_poses.size();
                     cam_points[0] = ba_points.size();
                 } else {
                     std::vector<uint8_t> pose_seen(n_mono * ba_poses.size(), 0);
                     std::vector<uint8_t> point_seen(n_mono * ba_points.size(), 0);
                     for (const auto& e : ba_edges) {
-                        if (e.sensor >= n_mono)
+                        if (!target_camera.isMonoSensor(e.sensor))
                             continue;
-                        const size_t s = size_t(e.sensor);
+                        const size_t s = target_camera.monoSlotForSensor(e.sensor);
+                        if (s >= n_mono)
+                            continue;
                         uint8_t& pf = pose_seen[s * ba_poses.size() + size_t(e.pose_idx)];
                         if (!pf) {
                             pf = 1;
@@ -1821,22 +1830,25 @@ namespace lfs::slam {
             };
             std::vector<CandPair> raw_cands;
             std::unordered_map<uint64_t, size_t> seen_pairs;
-            const double max_dist =
-                (target_camera.isRig() ? kRigMaxDistFactor : kMonoMaxDistFactor) * median_depth;
             {
                 std::lock_guard lock(target_map.mutex);
                 for (size_t i = 0; i < kfs.size(); ++i) {
                     const auto& ka = kfs[i];
+                    const bool ka_rig = target_camera.bodyIsDualFisheye(ka.kf->mono_camera_index);
                     for (size_t j = i + 1; j < kfs.size(); ++j) {
                         const auto& kb = kfs[j];
                         if (ka.submap_id == kb.submap_id)
                             continue;
+                        const bool kb_rig = target_camera.bodyIsDualFisheye(kb.kf->mono_camera_index);
+                        const bool pair_has_360 = ka_rig || kb_rig || (target_camera.isRig() && !target_camera.isHybrid());
+                        const double pair_max_dist =
+                            (pair_has_360 ? kRigMaxDistFactor : kMonoMaxDistFactor) * median_depth;
                         const double d = (ka.center - kb.center).norm();
-                        if (!(d <= max_dist))
+                        if (!(d <= pair_max_dist))
                             continue;
                         const double view_cos =
-                            target_camera.isRig() ? 1.0 : std::clamp(ka.z_dir.dot(kb.z_dir), -1.0, 1.0);
-                        if (!target_camera.isRig() && view_cos < kMonoMinViewCos)
+                            pair_has_360 ? 1.0 : std::clamp(ka.z_dir.dot(kb.z_dir), -1.0, 1.0);
+                        if (!pair_has_360 && view_cos < kMonoMinViewCos)
                             continue;
                         size_t cov = 0;
                         if (const auto cit = ka.kf->covisibility.find(kb.id); cit != ka.kf->covisibility.end())
@@ -1873,10 +1885,14 @@ namespace lfs::slam {
                             const double dist = (kfs[a].center - kfs[b].center).norm();
                             if (!std::isfinite(dist))
                                 continue;
+                            const bool pair_has_360 =
+                                target_camera.bodyIsDualFisheye(kfs[a].kf->mono_camera_index) ||
+                                target_camera.bodyIsDualFisheye(kfs[b].kf->mono_camera_index) ||
+                                (target_camera.isRig() && !target_camera.isHybrid());
                             const double raw_cos = kfs[a].z_dir.dot(kfs[b].z_dir);
                             const double view_cos =
-                                target_camera.isRig() ? 1.0
-                                                      : (std::isfinite(raw_cos) ? std::clamp(raw_cos, -1.0, 1.0) : -1.0);
+                                pair_has_360 ? 1.0
+                                             : (std::isfinite(raw_cos) ? std::clamp(raw_cos, -1.0, 1.0) : -1.0);
                             seen_pairs.emplace(key, raw_cands.size());
                             raw_cands.push_back({a, b, cov, dist, view_cos, safe_score, false});
                         }
@@ -3555,10 +3571,23 @@ namespace lfs::slam {
             // fisheye vs rectilinear seams with depressed global BoW cosine), run a relaxed retrieval
             // rescue pass under the exact same geometric Sim(3)/SE(3) RANSAC verification gate plus
             // pooled multi-pair Sim(3) consensus verification for wide-baseline multi-pass seams.
+            // Build a deterministic merge visit order that prefers calibrated dual-fisheye rig
+            // submaps first when anchoring a hybrid rig + mono session so metric rig scale and
+            // 360-degree coverage form the target anchor before monocular Sim(3) clips attach.
+            std::vector<size_t> visit_order(submaps.size());
+            std::iota(visit_order.begin(), visit_order.end(), 0u);
+            std::stable_sort(visit_order.begin(), visit_order.end(), [&](const size_t a, const size_t b) {
+                const bool a_rig = submaps[a].camera.isRig() && !submaps[a].camera.isMultiCameraRig();
+                const bool b_rig = submaps[b].camera.isRig() && !submaps[b].camera.isMultiCameraRig();
+                return a_rig > b_rig;
+            });
+
             bool relaxed_retrieval = start_relaxed;
             while (!stop.stop_requested()) {
                 bool progress = false;
-                for (size_t si = 0; si < submaps.size() && !stop.stop_requested(); ++si) {
+                for (const size_t si : visit_order) {
+                    if (stop.stop_requested())
+                        break;
                     if (merged_flags[si] || empty_flags[si] || !submaps[si].map)
                         continue;
                     auto& sub = submaps[si];
@@ -3573,6 +3602,10 @@ namespace lfs::slam {
                         std::lock_guard lock(target_map.mutex);
                         return target_map.numKeyframes() == 0;
                     }();
+                    // Never fix scale when aligning a monocular submap (arbitrary scale) onto a rig/hybrid map.
+                    SubmapMergeOptions pair_opts = options;
+                    if (!target_camera.isRig() || !sub.camera.isRig())
+                        pair_opts.fix_scale = false;
 
                     SeamAlignment best_seam;
                     std::vector<SeamAlignment> all_seams;
@@ -3778,7 +3811,7 @@ namespace lfs::slam {
                                 if (raw.size() < options.min_inliers)
                                     continue;
                                 auto seam = verifySeamPair(target_camera, sub.camera, *tkf, *skf,
-                                                           target_map, sub_map, raw, options);
+                                                           target_map, sub_map, raw, pair_opts);
                                 if (seam.valid && seam_consistent_with_gps(seam)) {
                                     if (!best_seam.valid || seam.inliers > best_seam.inliers ||
                                         (seam.inliers == best_seam.inliers && seam.median_err_px < best_seam.median_err_px)) {
@@ -3791,18 +3824,18 @@ namespace lfs::slam {
                                 const bool auto_intr =
                                     hasUnrefinedAutoMonoCamera(target_camera) || hasUnrefinedAutoMonoCamera(sub.camera);
                                 const double pooled_thresh =
-                                    auto_intr ? std::max(options.reprojection_threshold_px, 10.0)
-                                              : std::max(options.reprojection_threshold_px, 7.5);
+                                    auto_intr ? std::max(pair_opts.reprojection_threshold_px, 10.0)
+                                              : std::max(pair_opts.reprojection_threshold_px, 7.5);
                                 auto pooled_seams = verifyPooledSeam(
                                     target_camera, sub.camera, target_map, sub_map,
-                                    pooled_inputs, options, pooled_thresh);
+                                    pooled_inputs, pair_opts, pooled_thresh);
                                 // Independent monocular initializations can use very different units.
                                 // Only retry failed multi-view consensus, with the strict pixel gate.
-                                if (pooled_seams.empty() && !options.fix_scale && !have_gps_prior &&
-                                    !target_camera.isRig() && !sub.camera.isRig()) {
+                                if (pooled_seams.empty() && !pair_opts.fix_scale && !have_gps_prior &&
+                                    (!target_camera.isRig() || !sub.camera.isRig())) {
                                     pooled_seams = verifyPooledSeam(
                                         target_camera, sub.camera, target_map, sub_map,
-                                        pooled_inputs, options, options.reprojection_threshold_px, 50.0);
+                                        pooled_inputs, pair_opts, pair_opts.reprojection_threshold_px, 50.0);
                                 }
                                 if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
                                     best_seam = pooled_seams.front();
@@ -3816,7 +3849,7 @@ namespace lfs::slam {
                                 // correspondence set using deduplicated landmark support + robust pixel loss.
                                 auto pooled_seams = verifyPooledSeam(
                                     target_camera, sub.camera, target_map, sub_map,
-                                    pooled_inputs, options, options.reprojection_threshold_px,
+                                    pooled_inputs, pair_opts, pair_opts.reprojection_threshold_px,
                                     20.0, &best_seam.S_target_from_sub);
                                 if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
                                     best_seam = pooled_seams.front();
@@ -3843,11 +3876,81 @@ namespace lfs::slam {
                     {
                         std::scoped_lock lock(target_map.mutex, sub_map.mutex);
 
-                        // Register submap's monocular calibrations into target_camera if heterogeneous.
+                        // Register submap's calibrations/rig bodies into target_camera.
                         std::unordered_map<uint8_t, uint8_t> cam_idx_remap;
-                        if (!target_camera.isRig() && !sub.camera.isRig()) {
+                        std::unordered_map<uint8_t, uint8_t> sensor_idx_remap;
+                        if (target_empty) {
+                            target_camera = sub.camera;
+                        } else if (!target_camera.isRig() && !sub.camera.isRig()) {
                             for (unsigned m = 0; m < sub.camera.monoCameraCount(); ++m) {
                                 cam_idx_remap[uint8_t(m)] = target_camera.addMonoCalibration(sub.camera.monoCalibration(m));
+                            }
+                        } else if ((target_camera.isHybrid() || sub.camera.isHybrid() ||
+                                    target_camera.isRig() != sub.camera.isRig()) &&
+                                   !target_camera.isMultiCameraRig() && !sub.camera.isMultiCameraRig()) {
+                            // Hybrid rig + mono or multi-body dual-fisheye merge: promote target_camera
+                            // to hybrid mode so each 360 rig keeps its rigid 2-lens body and each mono
+                            // camera registers as a 1-sensor body with identity extrinsics.
+                            const bool target_was_mono = !target_camera.isRig();
+                            if (!target_camera.isHybrid()) {
+                                target_camera = target_camera.toHybrid();
+                                if (target_was_mono) {
+                                    // Existing pure-mono keyframes stored spatial lookup in grids[0];
+                                    // rebuild per-sensor grids so hybrid sensor lookups always match.
+                                    for (const uint32_t tkid : target_map.keyframe_order) {
+                                        const auto tkf = target_map.getKeyframe(tkid);
+                                        if (!tkf || tkf->erased)
+                                            continue;
+                                        const unsigned ns = target_camera.sensorForMonoSlot(tkf->mono_camera_index);
+                                        for (auto& obs : tkf->observations)
+                                            obs.sensor = static_cast<uint8_t>(ns);
+                                        tkf->grids.clear();
+                                        tkf->ensureGridCount(size_t(ns) + 1);
+                                        tkf->grids[ns].build(tkf->observations, ns, target_camera.width(ns),
+                                                             target_camera.height(ns));
+                                    }
+                                    for (auto& trec : target_map.trajectory) {
+                                        const unsigned ns = target_camera.sensorForMonoSlot(trec.mono_camera_index);
+                                        for (auto& anc : trec.anchors)
+                                            anc.sensor = static_cast<uint8_t>(ns);
+                                    }
+                                }
+                            }
+                            if (!sub.camera.isRig()) {
+                                for (unsigned m = 0; m < sub.camera.monoCameraCount(); ++m) {
+                                    const auto [nb, ns] = target_camera.addHybridMonoCamera(
+                                        sub.camera.monoCalibration(m), &sub.camera.monoInitialCalibration(m));
+                                    cam_idx_remap[uint8_t(m)] = nb;
+                                    sensor_idx_remap[uint8_t(m)] = static_cast<uint8_t>(ns);
+                                }
+                            } else if (!sub.camera.isHybrid()) {
+                                for (size_t b = 0; b < sub.camera.rigBodyCount(); ++b) {
+                                    const auto [nb, ns0] = target_camera.addHybridRigBody(sub.camera.rigBodyOptions(b));
+                                    cam_idx_remap[static_cast<uint8_t>(b)] = nb;
+                                    sensor_idx_remap[static_cast<uint8_t>(2 * b)] = static_cast<uint8_t>(ns0);
+                                    sensor_idx_remap[static_cast<uint8_t>(2 * b + 1)] = static_cast<uint8_t>(ns0 + 1);
+                                }
+                            } else {
+                                for (size_t b = 0; b < sub.camera.bodyCount(); ++b) {
+                                    const uint8_t old_b = static_cast<uint8_t>(b);
+                                    const auto [os_begin, os_end] = sub.camera.activeSensorRange(old_b);
+                                    if (sub.camera.bodyIsDualFisheye(old_b)) {
+                                        const auto [nb, ns0] = target_camera.addHybridRigBody(
+                                            sub.camera.rigBodyOptions(sub.camera.bodyRigIndex(old_b)));
+                                        cam_idx_remap[old_b] = nb;
+                                        for (unsigned os = os_begin; os < os_end; ++os)
+                                            sensor_idx_remap[static_cast<uint8_t>(os)] =
+                                                static_cast<uint8_t>(ns0 + (os - os_begin));
+                                    } else {
+                                        const unsigned mslot = static_cast<unsigned>(sub.camera.bodyMonoSlot(old_b));
+                                        const auto [nb, ns] = target_camera.addHybridMonoCamera(
+                                            sub.camera.monoCalibration(mslot),
+                                            &sub.camera.monoInitialCalibration(mslot));
+                                        cam_idx_remap[old_b] = nb;
+                                        for (unsigned os = os_begin; os < os_end; ++os)
+                                            sensor_idx_remap[static_cast<uint8_t>(os)] = static_cast<uint8_t>(ns);
+                                    }
+                                }
                             }
                         }
 
@@ -3876,6 +3979,25 @@ namespace lfs::slam {
                                 // keep their prebuilt spatial grid in grids[0].
                                 for (auto& obs : new_kf->observations)
                                     obs.sensor = new_kf->mono_camera_index;
+                            } else if (target_camera.isHybrid() && !cam_idx_remap.empty()) {
+                                if (auto it = cam_idx_remap.find(old_kf->mono_camera_index); it != cam_idx_remap.end())
+                                    new_kf->mono_camera_index = it->second;
+                                for (auto& obs : new_kf->observations) {
+                                    const uint8_t old_s =
+                                        sub.camera.isRig() ? obs.sensor : old_kf->mono_camera_index;
+                                    if (auto sit = sensor_idx_remap.find(old_s); sit != sensor_idx_remap.end())
+                                        obs.sensor = sit->second;
+                                }
+                                const auto [s_begin, s_end] =
+                                    target_camera.activeSensorRange(new_kf->mono_camera_index);
+                                new_kf->grids.clear();
+                                new_kf->ensureGridCount(s_end);
+                                for (unsigned s = s_begin; s < s_end; ++s) {
+                                    if (target_camera.usesSensor(s)) {
+                                        new_kf->grids[s].build(new_kf->observations, s, target_camera.width(s),
+                                                               target_camera.height(s));
+                                    }
+                                }
                             }
                             new_kf->landmark_ids.assign(old_kf->observations.size(), 0);
                             new_kf->covisibility.clear();
@@ -3977,7 +4099,7 @@ namespace lfs::slam {
                             if (const auto rit = kf_id_remap.find(rec.ref_kf_id); rit != kf_id_remap.end())
                                 new_ref = rit->second;
                             uint8_t new_cam = rec.mono_camera_index;
-                            if (!target_camera.isRig()) {
+                            if (!target_camera.isRig() || (target_camera.isHybrid() && !cam_idx_remap.empty())) {
                                 if (const auto cit = cam_idx_remap.find(rec.mono_camera_index); cit != cam_idx_remap.end())
                                     new_cam = cit->second;
                             }
@@ -3995,8 +4117,15 @@ namespace lfs::slam {
                                     if (const auto lit = lm_id_remap.find(lid); lit != lm_id_remap.end()) {
                                         auto copy = a;
                                         copy.lm_id = lit->second;
-                                        if (!target_camera.isRig())
+                                        if (!target_camera.isRig()) {
                                             copy.sensor = new_cam;
+                                        } else if (target_camera.isHybrid() && !sensor_idx_remap.empty()) {
+                                            const uint8_t old_s =
+                                                sub.camera.isRig() ? a.sensor : rec.mono_camera_index;
+                                            if (const auto sit = sensor_idx_remap.find(old_s);
+                                                sit != sensor_idx_remap.end())
+                                                copy.sensor = sit->second;
+                                        }
                                         remapped_anchors.push_back(copy);
                                     }
                                 }
@@ -4221,9 +4350,11 @@ namespace lfs::slam {
                         {
                             std::lock_guard lock(target_map.mutex);
                             for (const uint32_t kid : target_map.keyframe_order) {
-                                if (const auto kf = target_map.getKeyframe(kid); kf && !kf->erased &&
-                                                                                 kf->mono_camera_index < n_cams) {
-                                    ++kf_counts[kf->mono_camera_index];
+                                if (const auto kf = target_map.getKeyframe(kid);
+                                    kf && !kf->erased && !target_camera.bodyIsDualFisheye(kf->mono_camera_index)) {
+                                    const size_t mslot = target_camera.bodyMonoSlot(kf->mono_camera_index);
+                                    if (mslot < n_cams)
+                                        ++kf_counts[mslot];
                                 }
                             }
                         }
@@ -4349,15 +4480,17 @@ namespace lfs::slam {
                 unifyAutoEstimatedCameras(target_map, target_camera);
                 std::vector<unsigned> auto_cam_indices;
                 std::vector<unsigned> embedded_cam_indices;
-                if (!target_camera.isRig() && target_camera.monoCameraCount() > 0) {
+                if ((!target_camera.isRig() || target_camera.isHybrid()) && target_camera.monoCameraCount() > 0) {
                     const size_t n_cams = target_camera.monoCameraCount();
                     std::vector<size_t> kf_counts(n_cams, 0);
                     {
                         std::lock_guard lock(target_map.mutex);
                         for (const uint32_t kid : target_map.keyframe_order) {
-                            if (const auto kf = target_map.getKeyframe(kid); kf && !kf->erased &&
-                                                                             kf->mono_camera_index < n_cams) {
-                                ++kf_counts[kf->mono_camera_index];
+                            if (const auto kf = target_map.getKeyframe(kid);
+                                kf && !kf->erased && !target_camera.bodyIsDualFisheye(kf->mono_camera_index)) {
+                                const size_t mslot = target_camera.bodyMonoSlot(kf->mono_camera_index);
+                                if (mslot < n_cams)
+                                    ++kf_counts[mslot];
                             }
                         }
                     }
@@ -4984,10 +5117,16 @@ namespace lfs::slam {
         };
         std::unordered_map<size_t, ClipTelemetry> clip_telemetry;
         std::optional<CaptureMotion::GpsOrigin> shared_gps_origin;
+        bool has_rig_chunks = false;
+        bool has_mono_chunks = false;
         for (const auto& ch : chunks) {
-            if (!clip_fisheye_probes.contains(ch.clip_index))
+            if (ch.track_count >= 2)
+                has_rig_chunks = true;
+            else
+                has_mono_chunks = true;
+            if (ch.track_count < 2 && !clip_fisheye_probes.contains(ch.clip_index))
                 clip_fisheye_probes.emplace(ch.clip_index, std::make_unique<ClipFisheyeProbeCache>());
-            if (options.use_orientation && !clip_telemetry.contains(ch.clip_index)) {
+            if (options.use_orientation && ch.track_count < 2 && !clip_telemetry.contains(ch.clip_index)) {
                 ClipTelemetry tel;
                 if (auto gpmf = readGpmfMetadata(ch.path, stop))
                     tel.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
@@ -5013,6 +5152,121 @@ namespace lfs::slam {
                 clip_telemetry.emplace(ch.clip_index, std::move(tel));
             }
         }
+        out.has_hybrid_clips = has_rig_chunks && has_mono_chunks;
+
+        // Prepare shared CaptureMaskSpec for hybrid/rig chunks (running automatic operator masking
+        // upfront on 2-track dual-fisheye clips when not already precomputed in Step 3).
+        std::shared_ptr<const CaptureMaskSpec> effective_capture_masks =
+            (options.capture_masks && !options.capture_masks->isFrozen())
+                ? options.capture_masks->snapshot()
+                : options.capture_masks;
+        if (effective_capture_masks && effective_capture_masks->hasAutomaticMasks()) {
+            out.operator_mask_status = effective_capture_masks->automatic_masks_partial
+                                           ? OperatorMaskStatus::Partial
+                                           : OperatorMaskStatus::Masked;
+        }
+        if (has_rig_chunks && options.operator_mask && !options.realtime &&
+            !(effective_capture_masks && effective_capture_masks->hasAutomaticMasks()) &&
+            !stop.stop_requested()) {
+            emit_status_snapshot("Masking operator on 360° clips…");
+            const double target_fps =
+                (std::isfinite(options.target_fps) && options.target_fps > 0.0) ? options.target_fps : 30.0;
+            std::vector<RigClipTimelineInfo> rig_timelines(chunks.size());
+            std::vector<RigVideoOptions> rig_readers(chunks.size());
+            double total_dur = 0.0;
+            for (size_t ci = 0; ci < chunks.size() && !stop.stop_requested(); ++ci) {
+                const auto& ch = chunks[ci];
+                rig_timelines[ci].start_offset = ch.global_offset_s;
+                rig_timelines[ci].start_frame = ch.clock.start_frame;
+                rig_timelines[ci].fps = ch.clock.fps > 0.0 ? ch.clock.fps : target_fps;
+                if (ch.track_count < 2) {
+                    rig_timelines[ci].duration = 0.0;
+                    rig_timelines[ci].frame_count = 0;
+                    continue;
+                }
+                const auto clip_meta = readRecordingMetadata(ch.path, options.camera_vendor, stop);
+                const auto& tracks = clip_meta.report.at("video_tracks");
+                if (tracks.size() != 2)
+                    continue;
+                RigVideoOptions ropts;
+                ropts.decoding = base_vopts;
+                ropts.decoding.retain_cpu_preview = false;
+                ropts.decoding.read_motion_metadata = false;
+                if (options.packed_fisheye) {
+                    ropts.packed_layout = options.packed_fisheye->layout;
+                    ropts.reverse_packed_lenses = options.packed_fisheye->reverse_lenses;
+                }
+                configureRecordingRigInputs(ropts, clip_meta, ch.path, {0, 1});
+                rig_readers[ci] = ropts;
+                const double cdur = std::max(0.0, tracks[0].value("duration_seconds", clip_meta.report.value("duration_seconds", 0.0)));
+                rig_timelines[ci].duration = cdur;
+                rig_timelines[ci].frame_count = tracks[0].value("frame_count", size_t(0));
+                if (cdur > 0.0)
+                    rig_timelines[ci].frame_times = readRigPresentationTimes(ropts, stop);
+                total_dur = std::max(total_dur, ch.global_offset_s + cdur);
+            }
+            const auto planned = planOperatorMaskSpans(
+                rig_timelines, options.range, total_dur,
+                std::max(0.0, options.range.in_time), target_fps, options.maximum_frames, nullptr);
+            std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> collected;
+            size_t masked_clips = 0, partial_clips = 0, failed_clips = 0, missing_clips = 0, attempted_clips = 0;
+            bool any_cancelled = false;
+            for (size_t ci = 0; ci < chunks.size() && !stop.stop_requested(); ++ci) {
+                if (chunks[ci].track_count < 2 || rig_timelines[ci].duration <= 0.0 ||
+                    planned[ci].eligible_frames.empty())
+                    continue;
+                ++attempted_clips;
+                auto found = findOperatorMasks(
+                    rig_readers[ci], chunks[ci].clock, planned[ci], {true, true}, stop,
+                    std::function<void(const OperatorMaskProgress&)>{});
+                if (found.status == OperatorMaskStatus::Masked || found.status == OperatorMaskStatus::Partial) {
+                    ++masked_clips;
+                    if (found.status == OperatorMaskStatus::Partial)
+                        ++partial_clips;
+                    for (size_t l = 0; l < 2; ++l)
+                        std::ranges::move(found.lenses[l], std::back_inserter(collected[l]));
+                } else if (found.status == OperatorMaskStatus::Cancelled) {
+                    any_cancelled = true;
+                } else if (found.status == OperatorMaskStatus::MissingWeights) {
+                    ++missing_clips;
+                    break;
+                } else if (found.status == OperatorMaskStatus::Failed) {
+                    ++failed_clips;
+                }
+            }
+            if (stop.stop_requested() || any_cancelled) {
+                out.operator_mask_status = OperatorMaskStatus::Cancelled;
+            } else if (masked_clips > 0) {
+                auto masks = effective_capture_masks
+                                 ? std::make_shared<CaptureMaskSpec>(*effective_capture_masks)
+                                 : std::make_shared<CaptureMaskSpec>();
+                if (!effective_capture_masks)
+                    masks->lens_circle_radius_fraction = 0.0;
+                masks->ensureLensCount(2);
+                for (size_t l = 0; l < 2; ++l) {
+                    std::ranges::move(collected[l], std::back_inserter(masks->automatic_masks[l]));
+                    std::ranges::stable_sort(masks->automatic_masks[l], {}, &CaptureMaskSpec::AutomaticMask::frame);
+                }
+                masks->automatic_masks_in_calibrated_order = true;
+                masks->automatic_masks_partial = (failed_clips > 0 || missing_clips > 0 || partial_clips > 0);
+                masks->markFrozen();
+                effective_capture_masks = std::move(masks);
+                out.operator_mask_status = (failed_clips > 0 || missing_clips > 0 || partial_clips > 0)
+                                               ? OperatorMaskStatus::Partial
+                                               : OperatorMaskStatus::Masked;
+            } else if (failed_clips > 0) {
+                out.operator_mask_status = OperatorMaskStatus::Failed;
+            } else if (missing_clips > 0) {
+                out.operator_mask_status = OperatorMaskStatus::MissingWeights;
+            } else if (attempted_clips > 0) {
+                out.operator_mask_status = OperatorMaskStatus::NotFound;
+            }
+        }
+        out.effective_capture_masks = effective_capture_masks;
+
+        std::vector<std::optional<RigClipExportMeta>> worker_rig_meta(chunks.size());
+        std::vector<std::unordered_map<uint64_t, std::array<int64_t, 2>>> worker_rig_pts(chunks.size());
+        std::vector<std::unordered_map<uint64_t, uint64_t>> worker_rig_src_idx(chunks.size());
 
         auto probe_anycalib_for_clip = [&](const std::filesystem::path& clip_path, Calibration& cal) {
             if (!options.calibration.empty() || stop.stop_requested())
@@ -5162,6 +5416,574 @@ namespace lfs::slam {
                         follow_state->statuses[idx].progress = 0.01f;
                     }
                     emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
+                    if (chunk.track_count >= 2) {
+                        // Dual-fisheye 360° rig submap worker (native RigVideo + RigFrontend + SlamEngine).
+                        const auto clip_meta = readRecordingMetadata(chunk.path, options.camera_vendor, stop);
+                        const auto& tracks = clip_meta.report.at("video_tracks");
+                        if (tracks.size() != 2) {
+                            throw std::runtime_error(std::format(
+                                "Dual-fisheye submap worker expected 2 video tracks in '{}'",
+                                core::path_to_utf8(chunk.path.filename())));
+                        }
+                        const auto sidecar = recordingRigSidecar(chunk.path);
+                        std::error_code rig_ec;
+                        const bool has_rig_file =
+                            !sidecar.empty() && core::native_fs::is_regular_file(sidecar, rig_ec);
+                        const std::filesystem::path calib_path =
+                            !options.calibration.empty() ? options.calibration : sidecar;
+
+                        rig::RigFrontendOptions rig_opts;
+                        RigSelfCalibrationReport self_calib_report;
+                        bool self_calibrated = false;
+                        if (options.calibration.empty() && !has_rig_file) {
+                            Options cal_opts = options;
+                            cal_opts.video = chunk.path;
+                            cal_opts.videos = {chunk.path};
+                            cal_opts.capture_masks = effective_capture_masks;
+                            cal_opts.start_timestamp = 0.0;
+                            cal_opts.range = {};
+                            auto sc = selfCalibrateDualFisheyeRig(cal_opts, clip_meta, chunk.clock, stop);
+                            rig_opts = std::move(sc.cameras);
+                            self_calib_report = std::move(sc.report);
+                            self_calibrated = true;
+                        } else {
+                            rig_opts = loadRecordingRigConfiguration(clip_meta, calib_path, options.processing_width);
+                        }
+
+                        const auto track_indices = recordingRigTrackIndices(
+                            clip_meta,
+                            {rig_opts.cameras[0].video_stream_index, rig_opts.cameras[1].video_stream_index});
+                        RigClipExportMeta rig_meta;
+                        rig_meta.clock = chunk.clock;
+                        rig_meta.tracks_swapped = (track_indices == std::array<size_t, 2>{1, 0});
+                        rig_meta.operator_status = out.operator_mask_status;
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            const auto& tr = tracks.at(track_indices[lens]);
+                            rig_meta.stream_indices[lens] = tr.at("stream_index").get<int>();
+                            rig_meta.track_paths[lens] = recordingTrackPath(tr, chunk.path);
+                            rig_meta.source_width[lens] = tr.value("width", rig_opts.cameras[lens].calibration.width);
+                            rig_meta.source_height[lens] = tr.value("height", rig_opts.cameras[lens].calibration.height);
+                        }
+                        rig_meta.frame_count = tracks[0].value("frame_count", size_t(0));
+                        const double rig_dur_est = std::max(
+                            0.0, tracks[0].value("duration_seconds", clip_meta.report.value("duration_seconds", 0.0)));
+
+                        std::shared_ptr<const CaptureMaskSpec> clip_masks = effective_capture_masks;
+                        if (rig_meta.tracks_swapped && clip_masks) {
+                            auto remapped = std::make_shared<CaptureMaskSpec>(*clip_masks);
+                            remapped->swapped_dual_lens_spans.push_back(
+                                {chunk.clock.start_frame, chunk.clock.start_frame + rig_meta.frame_count});
+                            remapped->markFrozen();
+                            clip_masks = std::move(remapped);
+                        }
+
+                        RigVideoOptions reader_opts;
+                        reader_opts.processing_width_per_camera = options.processing_width;
+                        reader_opts.decoding = base_vopts;
+                        if (options.packed_fisheye) {
+                            reader_opts.packed_layout = options.packed_fisheye->layout;
+                            reader_opts.reverse_packed_lenses = options.packed_fisheye->reverse_lenses;
+                        }
+                        configureRecordingRigInputs(reader_opts, clip_meta, chunk.path, track_indices);
+
+                        RigVideo rig_video(reader_opts, stop);
+                        rig::RigFrontend frontend(rig_opts);
+                        engine::CameraModel cam_model = engine::CameraModel::fromRig(rig_opts);
+                        engine::EngineConfig ecfg;
+                        ecfg.enable_loop_closure = true;
+                        ecfg.deterministic_ordered_mapping = true;
+                        ecfg.final_global_ba_budget_seconds =
+                            options.final_sparse_ba_budget_seconds > 0.0
+                                ? std::min(3.5, options.final_sparse_ba_budget_seconds * 0.35)
+                                : 0.0;
+                        engine::SlamEngine eng(cam_model, ecfg, stop);
+
+                        const double target_step = 1.0 / std::max(1.0, options.target_fps);
+                        double next_t = chunk.local_start_s;
+                        size_t local_frames = 0;
+                        SubmapTrackingCounts counts;
+                        SubmapTimeline timeline;
+                        std::vector<double> local_rmse_samples;
+                        local_rmse_samples.reserve(256);
+                        std::array<core::Tensor, 2> sample_rgb_for_mask;
+                        std::array<core::Tensor, 2> last_rig_preview;
+                        uint64_t last_rig_src_frame = 0;
+                        double last_rig_local_ts = 0.0;
+                        std::array<size_t, 2> last_rig_lens_feats{0, 0};
+                        engine::TrackingMetrics last_rig_tm;
+                        auto last_live_pub = std::chrono::steady_clock::time_point{};
+                        uint64_t last_follow_seq = 0;
+                        auto build_rig_worker_snapshot = [&]() -> Snapshot {
+                            Snapshot ws;
+                            const auto& map = eng.map();
+                            const double time_origin = chunk.global_offset_s + chunk.local_start_s;
+                            ws.lens_count = 2;
+                            ws.fisheye = true;
+                            ws.active_video_index = chunk.clip_index;
+                            ws.source_video_path = chunk.path;
+                            ws.image_width = cam_model.width(0);
+                            ws.image_height = cam_model.height(0);
+                            ws.fx = cam_model.focal(0);
+                            ws.fy = cam_model.focal(0);
+                            ws.cx = 0.5 * double(ws.image_width);
+                            ws.cy = 0.5 * double(ws.image_height);
+                            ws.timestamp = std::max(0.0, last_rig_local_ts);
+                            ws.duration = rig_dur_est;
+                            ws.frames = local_frames;
+                            ws.tracked_frames = counts.tracked;
+                            ws.state = last_rig_tm.status == engine::TrackingStatus::Tracking ? "Tracking"
+                                       : last_rig_tm.status == engine::TrackingStatus::Lost   ? "Lost"
+                                                                                              : "Initializing";
+                            ws.features = last_rig_lens_feats[0] + last_rig_lens_feats[1];
+                            ws.lens_features = {uint64_t(last_rig_lens_feats[0]), uint64_t(last_rig_lens_feats[1])};
+                            ws.inliers = last_rig_tm.inliers;
+                            ws.lens_inliers = {uint64_t(last_rig_tm.inliers / 2),
+                                               uint64_t(last_rig_tm.inliers - last_rig_tm.inliers / 2)};
+                            ws.rmse = last_rig_tm.rmse_px;
+                            ws.reprojection_median_px = last_rig_tm.rmse_px;
+                            ws.image_rmse = last_rig_tm.rmse_px;
+                            ws.loop_detection_enabled = true;
+                            ws.loop_closures = eng.loopClosures();
+                            for (const auto& r : eng.loopReceipts()) {
+                                if (r.applied) {
+                                    const double t0 = std::max(0.0, std::min(r.candidate_timestamp, r.current_timestamp) - time_origin);
+                                    const double t1 = std::max(0.0, std::max(r.candidate_timestamp, r.current_timestamp) - time_origin);
+                                    ws.loop_arcs.emplace_back(t0, t1);
+                                }
+                            }
+                            ws.followed_submap_timeline = std::make_shared<const SubmapTimeline>(timeline);
+                            ws.preview_source_frame_left = last_rig_src_frame;
+                            ws.has_preview_source_frame_left = last_rig_preview[0].is_valid();
+                            ws.preview_source_lens_left = 0;
+                            ws.preview_source_frame_right = last_rig_src_frame;
+                            ws.has_preview_source_frame_right = last_rig_preview[1].is_valid();
+                            ws.preview_source_lens_right = 1;
+                            if (last_rig_preview[0].is_valid())
+                                ws.preview = last_rig_preview[0];
+                            if (last_rig_preview[1].is_valid())
+                                ws.preview_right = last_rig_preview[1];
+
+                            std::vector<float> pts, cols;
+                            {
+                                std::lock_guard lock(map.mutex);
+                                ws.map_version = map.geometry_version;
+                                ws.map_warp_epoch = map.warp_epoch;
+                                pts.reserve(map.landmarks.size() * 3);
+                                cols.reserve(map.landmarks.size() * 3);
+                                for (const auto& [lid, lm] : map.landmarks) {
+                                    (void)lid;
+                                    if (!lm || lm->erased || !lm->position.allFinite())
+                                        continue;
+                                    pts.push_back(float(lm->position.x()));
+                                    pts.push_back(float(lm->position.y()));
+                                    pts.push_back(float(lm->position.z()));
+                                    cols.push_back(lm->color[0]);
+                                    cols.push_back(lm->color[1]);
+                                    cols.push_back(lm->color[2]);
+                                }
+                                ws.cameras.reserve(map.keyframe_order.size() + 2);
+                                for (const uint32_t kid : map.keyframe_order) {
+                                    const auto kf = map.getKeyframe(kid);
+                                    if (!kf || kf->erased)
+                                        continue;
+                                    auto c = makeCameraSampleFromSE3(kf->pose_cw, kf->timestamp, kf->id);
+                                    c.is_slam_keyframe = true;
+                                    c.source_video_index = static_cast<uint32_t>(chunk.clip_index);
+                                    c.source_video_path = chunk.path;
+                                    c.spanning_root_id = kf->spanning_root;
+                                    c.map_version = ws.map_version;
+                                    ws.cameras.push_back(std::move(c));
+                                }
+                                ws.keyframes = ws.cameras.size();
+                                const auto resolved = map.resolveTrajectoryPoses();
+                                ws.trajectory.reserve(map.trajectory.size());
+                                bool pending_break = false;
+                                for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
+                                    const auto& rec = map.trajectory[ti];
+                                    if (rec.pruned) {
+                                        pending_break = pending_break || rec.starts_segment;
+                                        continue;
+                                    }
+                                    auto c = makeCameraSampleFromSE3(
+                                        resolved[ti], std::max(0.0, rec.timestamp - time_origin),
+                                        uint32_t(rec.frame_id & 0xFFFFFFFFULL));
+                                    c.source_video_index = static_cast<uint32_t>(chunk.clip_index);
+                                    c.starts_segment = pending_break || rec.starts_segment;
+                                    pending_break = false;
+                                    ws.trajectory.push_back(std::move(c));
+                                }
+                            }
+                            if (last_rig_tm.pose_valid) {
+                                auto live_c0 = makeCameraSampleFromSE3(last_rig_tm.pose_cw, ws.timestamp, UINT32_MAX);
+                                live_c0.lens_index = 0;
+                                ws.cameras.push_back(std::move(live_c0));
+                            }
+                            ws.map_points = pts.size() / 3;
+                            ws.points = core::Tensor::empty({ws.map_points, 3}, core::Device::CPU);
+                            ws.colors = core::Tensor::empty({ws.map_points, 3}, core::Device::CPU);
+                            if (!pts.empty()) {
+                                std::copy(pts.begin(), pts.end(), ws.points.ptr<float>());
+                                std::copy(cols.begin(), cols.end(), ws.colors.ptr<float>());
+                            }
+                            return ws;
+                        };
+                        RigVideoFrame rvf;
+                        while (!stop.stop_requested() && rig_video.next(rvf, next_t)) {
+                            const double fts = chunk.global_offset_s + rvf.timestamp;
+                            if (!std::isfinite(fts))
+                                continue;
+                            if (chunk.local_end_s > 0.0 && rvf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
+                                break;
+                            if (options.maximum_frames &&
+                                frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
+                                break;
+                            next_t = rvf.timestamp + target_step - 1e-4;
+                            const uint64_t src_frame_idx =
+                                rvf.reader_source_frame_index
+                                    ? (chunk.clock.start_frame + *rvf.reader_source_frame_index)
+                                    : (chunk.clock.start_frame +
+                                       static_cast<uint64_t>(std::max<double>(
+                                           0.0, std::llround(rvf.timestamp * std::max(1.0, chunk.clock.fps)))));
+                            rvf.source_frame_index = src_frame_idx;
+
+                            for (unsigned lens = 0; lens < 2; ++lens) {
+                                auto& cam = rvf.cameras[lens];
+                                if (!cam.rgb.is_valid() || cam.rgb.ndim() < 2)
+                                    continue;
+                                if (!sample_rgb_for_mask[lens].is_valid())
+                                    sample_rgb_for_mask[lens] = cam.rgb.cpu().contiguous().clone();
+                                if (clip_masks && clip_masks->hasExternalMasksForLens(lens)) {
+                                    const int mh = static_cast<int>(cam.rgb.shape()[0]);
+                                    const int mw = static_cast<int>(cam.rgb.shape()[1]);
+                                    cam.mask = clip_masks->composeNativeValidMask(lens, src_frame_idx, mw, mh, cam.mask);
+                                }
+                            }
+
+                            const auto rff = frontend.extract(rvf, stop);
+                            engine::FrameData fd;
+                            fd.frame_id = (uint64_t(idx) << 32) | uint64_t(local_frames);
+                            fd.clip_id = uint32_t(chunk.clip_index);
+                            fd.mono_camera_index = 0;
+                            fd.timestamp = fts;
+                            fd.source_local_timestamp = rvf.timestamp;
+                            fd.source_pts = rvf.cameras[0].source_pts;
+                            fd.video_stream_index = rig_meta.stream_indices[0];
+                            fd.source_video_path = chunk.path;
+                            fd.source_image_width = rig_meta.source_width[0];
+                            fd.source_image_height = rig_meta.source_height[0];
+                            fd.display_rotation = 0;
+                            fd.ensureGridCount(2);
+
+                            size_t total_obs = 0;
+                            for (unsigned l = 0; l < 2; ++l)
+                                total_obs += rff.lenses[l].observations.size();
+                            fd.observations.reserve(total_obs);
+                            fd.descriptors.resize(total_obs * kRootSiftDim);
+                            size_t desc_write = 0;
+
+                            for (unsigned lens = 0; lens < 2; ++lens) {
+                                if (!cam_model.usesSensor(lens))
+                                    continue;
+                                const auto& lf = rff.lenses[lens];
+                                const auto desc_bytes = lf.descriptors.uint8Bytes();
+                                for (size_t i = 0; i < lf.observations.size(); ++i) {
+                                    const auto& src = lf.observations[i];
+                                    if (!src.calibration_valid)
+                                        continue;
+                                    engine::Observation obs;
+                                    obs.pixel = src.pixel;
+                                    obs.bearing_sensor = src.sensor_bearing;
+                                    obs.rig_origin = src.rig_origin;
+                                    obs.rig_dir = src.rig_direction;
+                                    obs.octave = i < lf.keypoints.size() ? lf.keypoints[i].octave : 0;
+                                    obs.sigma_px = 1.0f + 0.08f * float(std::clamp(obs.octave, 0, 9));
+                                    obs.angle_deg = i < lf.keypoints.size() ? lf.keypoints[i].angle : 0.0f;
+                                    obs.sensor = static_cast<uint8_t>(lens);
+                                    obs.physical_group = src.physical_keypoint_index;
+                                    obs.raw_index = uint32_t(i);
+                                    obs.color = src.color;
+                                    fd.observations.push_back(obs);
+                                    std::memcpy(fd.descriptors.data() + desc_write * kRootSiftDim,
+                                                desc_bytes.data() + src.descriptor_index * kRootSiftDim,
+                                                kRootSiftDim);
+                                    ++desc_write;
+                                }
+                                fd.grids[lens].build(fd.observations, lens, cam_model.width(lens), cam_model.height(lens));
+                            }
+                            fd.descriptors.resize(desc_write * kRootSiftDim);
+
+                            const uint64_t fid = fd.frame_id;
+                            const auto tm = eng.processFrame(fd);
+                            counts.record(tm.status);
+                            worker_rig_pts[idx][fid] = {rvf.cameras[0].source_pts, rvf.cameras[1].source_pts};
+                            worker_rig_src_idx[idx][fid] = src_frame_idx;
+                            last_rig_tm = tm;
+                            last_rig_src_frame = src_frame_idx;
+                            last_rig_local_ts = std::max(0.0, rvf.timestamp - chunk.local_start_s);
+                            last_rig_lens_feats = {rff.lenses[0].observations.size(), rff.lenses[1].observations.size()};
+                            if (live_preview_enabled) {
+                                if (rvf.cameras[0].rgb.is_valid())
+                                    last_rig_preview[0] = rvf.cameras[0].rgb.cpu().contiguous();
+                                if (rvf.cameras[1].rgb.is_valid())
+                                    last_rig_preview[1] = rvf.cameras[1].rgb.cpu().contiguous();
+                            }
+                            if (tm.pose_valid && std::isfinite(tm.rmse_px) && tm.rmse_px > 0.0) {
+                                local_rmse_samples.push_back(tm.rmse_px);
+                                if (local_rmse_samples.size() > 512)
+                                    local_rmse_samples.erase(local_rmse_samples.begin());
+                                if (timeline.fit_trace.empty() || last_rig_local_ts >= timeline.fit_trace.back().first + 0.20)
+                                    timeline.fit_trace.emplace_back(last_rig_local_ts, tm.rmse_px);
+                            }
+                            if (tm.inserted_keyframe) {
+                                if (tm.inserted_reference_timestamp && std::isfinite(*tm.inserted_reference_timestamp))
+                                    timeline.keyframe_timestamps.push_back(
+                                        std::max(0.0, *tm.inserted_reference_timestamp - (chunk.global_offset_s + chunk.local_start_s)));
+                                timeline.keyframe_timestamps.push_back(last_rig_local_ts);
+                            }
+                            ++local_frames;
+
+                            if (live) {
+                                const auto now_tp = std::chrono::steady_clock::now();
+                                const uint64_t cur_seq =
+                                    live->get_follow_change_seq ? live->get_follow_change_seq() : 0;
+                                const bool follow_switched = (cur_seq != last_follow_seq);
+                                const double since_pub =
+                                    last_live_pub == std::chrono::steady_clock::time_point{}
+                                        ? 1e9
+                                        : std::chrono::duration<double>(now_tp - last_live_pub).count();
+                                const bool due = follow_switched || since_pub >= 0.50 ||
+                                                 (tm.inserted_keyframe && since_pub >= 0.25);
+                                if (due) {
+                                    last_live_pub = now_tp;
+                                    last_follow_seq = cur_seq;
+                                    const double frac =
+                                        rig_dur_est > 1e-3
+                                            ? std::clamp(last_rig_local_ts / rig_dur_est, 0.01, 0.99)
+                                            : 0.5;
+                                    bool followed = false;
+                                    uint64_t expected_gen = 0;
+                                    {
+                                        std::lock_guard lock(follow_state->mutex);
+                                        auto& st = follow_state->statuses[idx];
+                                        st.progress = float(frac);
+                                        st.frames_processed = local_frames;
+                                        st.keyframes = eng.map().numKeyframes();
+                                        if (!local_rmse_samples.empty()) {
+                                            auto tmp = local_rmse_samples;
+                                            const size_t mid = tmp.size() / 2;
+                                            std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+                                            st.median_reproj_px = tmp[mid];
+                                            st.high_reproj_warning = (st.median_reproj_px > 2.5);
+                                        }
+                                        const int target_chunk = follow_state->resolveTargetChunkLocked();
+                                        followed = live_preview_enabled && (target_chunk == int(idx));
+                                        expected_gen = follow_state->follow_generation;
+                                    }
+                                    if (followed) {
+                                        Snapshot ws = build_rig_worker_snapshot();
+                                        int req_idx = -1;
+                                        std::string label;
+                                        uint64_t pub_gen = 0, pub_seq = 0;
+                                        std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> cb;
+                                        ParallelFollowState::DispatchGuard guard{follow_state, false};
+                                        {
+                                            std::lock_guard lock(follow_state->mutex);
+                                            if (!follow_state->closed &&
+                                                follow_state->follow_generation == expected_gen &&
+                                                follow_state->resolveTargetChunkLocked() == int(idx) &&
+                                                follow_state->on_live_preview) {
+                                                follow_state->displayed_chunk = int(idx);
+                                                req_idx = follow_state->requested_chunk;
+                                                label = follow_state->formatLabelLocked(int(idx));
+                                                pub_gen = follow_state->follow_generation;
+                                                pub_seq = ++follow_state->preview_publish_seq;
+                                                cb = follow_state->on_live_preview;
+                                                ++follow_state->active_dispatches;
+                                                guard.active = true;
+                                            }
+                                        }
+                                        if (cb)
+                                            cb(int(idx), req_idx, label, ws, pub_gen, pub_seq);
+                                    }
+                                    emit_status_snapshot(
+                                        std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
+                                }
+                            }
+                        }
+
+                        if (!stop.stop_requested()) {
+                            const size_t pre_final_kfs = [&] {
+                                std::lock_guard lock(eng.map().mutex);
+                                return eng.map().numKeyframes();
+                            }();
+                            eng.setFinalGlobalBaBudgetSeconds(
+                                computeAdaptiveSubmapBaBudgetSeconds(pre_final_kfs, options.final_sparse_ba_budget_seconds));
+                            (void)eng.finish();
+                        }
+                        eng.stopWorkers();
+                        if (!stop.stop_requested() && self_calibrated && eng.map().numKeyframes() >= 8) {
+                            const bool opt_intr =
+                                self_calib_report.mode == "image_sequence_fisheye" ||
+                                self_calib_report.mode == "dual_fisheye_video";
+                            if (refineRigCalibrationFromSlamMap(eng.map(), rig_opts, opt_intr, &self_calib_report,
+                                                                stop, false, 0)) {
+                                cam_model = engine::CameraModel::fromRig(rig_opts);
+                            }
+                        }
+
+                        rig_meta.rig_options = rig_opts;
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            if (!rig_opts.uses_camera(lens))
+                                continue;
+                            rig_meta.native_colmap[lens] = rigLensToNativeColmapCamera(
+                                rig_opts.cameras[lens], rig_meta.source_width[lens], rig_meta.source_height[lens]);
+                            rig_meta.native_valid_masks[lens] = buildNativeLensValidMask(
+                                rig_opts.cameras[lens], rig_meta.source_width[lens], rig_meta.source_height[lens],
+                                sample_rgb_for_mask[lens], clip_masks.get(), lens);
+                        }
+                        worker_rig_meta[idx] = std::move(rig_meta);
+
+                        std::optional<Snapshot> completed_rig_snap;
+                        if (live_preview_enabled && local_frames > 0 && eng.map().numKeyframes() > 0)
+                            completed_rig_snap = build_rig_worker_snapshot();
+
+                        auto smap = std::make_unique<engine::SlamMap>();
+                        {
+                            std::lock_guard lock(eng.map().mutex);
+                            smap->moveDataFrom(std::move(eng.map()));
+                        }
+                        const size_t final_kfs = smap->numKeyframes();
+                        double final_med_reproj = 0.0;
+                        if (!local_rmse_samples.empty()) {
+                            auto tmp = local_rmse_samples;
+                            const size_t mid = tmp.size() / 2;
+                            std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+                            final_med_reproj = tmp[mid];
+                        }
+                        {
+                            std::lock_guard lock(diag_mutex);
+                            out.addChunkCounts(local_frames, counts);
+                            const auto diag = rig_video.diagnostics();
+                            for (unsigned lens = 0; lens < 2; ++lens) {
+                                if (diag.cameras[lens].video_stream_index >= 0) {
+                                    const auto& lp = worker_rig_meta[idx]->track_paths[lens].empty()
+                                                         ? chunk.path
+                                                         : worker_rig_meta[idx]->track_paths[lens];
+                                    out.resolved_streams.insert_or_assign(
+                                        io::video::VideoColorStreamKey::make(lp, diag.cameras[lens].video_stream_index),
+                                        diag.cameras[lens].resolved_color);
+                                }
+                                out.video_counters.absorb(diag.cameras[lens]);
+                                any_chunk_diag = true;
+                                all_chunks_hw = all_chunks_hw && diag.cameras[lens].hardware_active;
+                                out.decoder_fallback = out.decoder_fallback || diag.cameras[lens].cpu_fallback;
+                            }
+                        }
+                        submaps[idx].submap_id = uint32_t(idx);
+                        submaps[idx].clip_id = uint32_t(chunk.clip_index);
+                        submaps[idx].camera = cam_model;
+                        submaps[idx].map = std::move(smap);
+                        if (live) {
+                            const bool cancelled = stop.stop_requested();
+                            const bool empty_submap = (final_kfs == 0);
+                            std::optional<Snapshot> to_publish;
+                            int pub_chunk = -1;
+                            std::string pub_label;
+                            std::vector<SubmapWorkerStatus> status_copy;
+                            int disp_idx = -1, req_idx = -1;
+                            std::string disp_label;
+                            double overall_prog = 0.0;
+                            size_t done = 0;
+                            uint64_t pub_gen = 0, pub_preview_seq = 0, pub_status_seq = 0;
+                            std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> preview_cb;
+                            std::function<void(const std::vector<SubmapWorkerStatus>&, int, int, const std::string&,
+                                               double, const std::string&, uint64_t, uint64_t)>
+                                status_cb;
+                            ParallelFollowState::DispatchGuard guard{follow_state, false};
+                            {
+                                std::lock_guard lock(follow_state->mutex);
+                                done = ++follow_state->completed_count;
+                                auto& st = follow_state->statuses[idx];
+                                st.state = cancelled      ? SubmapWorkerState::Cancelled
+                                           : empty_submap ? SubmapWorkerState::Failed
+                                                          : SubmapWorkerState::Done;
+                                st.progress = cancelled ? std::min(st.progress, 0.99f) : 1.0f;
+                                st.frames_processed = local_frames;
+                                st.keyframes = final_kfs;
+                                st.median_reproj_px = final_med_reproj;
+                                st.empty_warning = (!cancelled && empty_submap);
+                                st.high_reproj_warning = (!cancelled && !empty_submap && final_med_reproj > 2.5);
+                                const bool was_followed_active =
+                                    (!follow_state->pinned_completed_click) &&
+                                    (follow_state->displayed_chunk == int(idx) ||
+                                     follow_state->requested_chunk == int(idx) ||
+                                     follow_state->auto_followed_chunk == int(idx));
+                                if (!cancelled && completed_rig_snap)
+                                    follow_state->storeCompletedPreviewLocked(idx, std::move(*completed_rig_snap));
+                                if (!cancelled && was_followed_active) {
+                                    int next_active = -1;
+                                    for (size_t i = 0; i < follow_state->statuses.size(); ++i) {
+                                        if (follow_state->statuses[i].state == SubmapWorkerState::Tracking) {
+                                            next_active = int(i);
+                                            break;
+                                        }
+                                    }
+                                    if (next_active >= 0) {
+                                        if (follow_state->requested_chunk == int(idx))
+                                            follow_state->requested_chunk = -1;
+                                        if (follow_state->auto_followed_chunk != next_active) {
+                                            follow_state->auto_followed_chunk = next_active;
+                                            ++follow_state->follow_generation;
+                                        }
+                                    } else if (!follow_state->closed &&
+                                               follow_state->completed_previews[idx].has_value() &&
+                                               follow_state->on_live_preview) {
+                                        follow_state->displayed_chunk = int(idx);
+                                        pub_chunk = int(idx);
+                                        req_idx = follow_state->requested_chunk;
+                                        pub_label = follow_state->formatLabelLocked(int(idx));
+                                        to_publish = follow_state->completed_previews[idx];
+                                        preview_cb = follow_state->on_live_preview;
+                                    }
+                                }
+                                if (!follow_state->closed) {
+                                    (void)follow_state->resolveTargetChunkLocked();
+                                    pub_gen = follow_state->follow_generation;
+                                    if (to_publish && preview_cb)
+                                        pub_preview_seq = ++follow_state->preview_publish_seq;
+                                    disp_idx = follow_state->displayed_chunk;
+                                    req_idx = follow_state->requested_chunk;
+                                    disp_label = follow_state->formatLabelLocked(disp_idx);
+                                    overall_prog = follow_state->computeOverallProgressLocked();
+                                    status_copy = follow_state->statuses;
+                                    status_cb = follow_state->on_status;
+                                    if (status_cb)
+                                        pub_status_seq = ++follow_state->status_publish_seq;
+                                    if ((to_publish && preview_cb) || status_cb) {
+                                        ++follow_state->active_dispatches;
+                                        guard.active = true;
+                                    }
+                                }
+                            }
+                            if (to_publish && preview_cb)
+                                preview_cb(pub_chunk, req_idx, pub_label, *to_publish, pub_gen, pub_preview_seq);
+                            if (status_cb) {
+                                status_cb(status_copy, disp_idx, req_idx, disp_label, overall_prog,
+                                          cancelled
+                                              ? std::format("Cancelled submap {}/{}", done, chunks.size())
+                                              : std::format("Tracked 360° submap {}/{} ({} pairs)", done, chunks.size(),
+                                                            local_frames),
+                                          pub_gen, pub_status_seq);
+                            }
+                        } else if (on_progress) {
+                            std::lock_guard lock(progress_mutex);
+                            const size_t done = ++completed_chunks;
+                            on_progress(done, chunks.size(),
+                                        std::format("Tracked 360° submap {}/{} ({} pairs)", done, chunks.size(),
+                                                    local_frames));
+                        }
+                        continue;
+                    }
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
@@ -5267,7 +6089,8 @@ namespace lfs::slam {
                             vf.reader_source_frame_index
                                 ? chunk.clock.start_frame + *vf.reader_source_frame_index
                                 : chunk.clock.at(vf.timestamp);
-                        if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0) &&
+                        if (!out.has_hybrid_clips && options.capture_masks &&
+                            options.capture_masks->hasExternalMasksForLens(0) &&
                             vf.rgb.is_valid() && vf.rgb.ndim() >= 2) {
                             const int fh = static_cast<int>(vf.rgb.shape()[0]);
                             const int fw = static_cast<int>(vf.rgb.shape()[1]);
@@ -5941,15 +6764,33 @@ namespace lfs::slam {
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
             for (auto& [fid, mask] : worker_masks[idx])
                 out.keyframe_masks.emplace(fid, std::move(mask));
+            if (worker_rig_meta[idx])
+                out.rig_clip_meta.emplace(static_cast<uint32_t>(chunks[idx].clip_index),
+                                          std::move(*worker_rig_meta[idx]));
+            for (auto& [fid, pts] : worker_rig_pts[idx])
+                out.rig_frame_pts.emplace(fid, pts);
+            for (auto& [fid, sidx] : worker_rig_src_idx[idx])
+                out.rig_frame_source_index.emplace(fid, sidx);
         }
         // An underestimated duration may have exhausted the budget out of order.
         // Leave the map empty so Session retries in recording order.
         if (!stop.stop_requested() && options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
             return out;
+        // Prefer a calibrated dual-fisheye rig submap as the initial target camera when present.
+        bool picked_initial_cam = false;
         for (const auto& sm : submaps) {
-            if (sm.map && sm.map->numKeyframes() > 0) {
+            if (sm.map && sm.map->numKeyframes() > 0 && sm.camera.isRig()) {
                 out.merged_camera = sm.camera;
+                picked_initial_cam = true;
                 break;
+            }
+        }
+        if (!picked_initial_cam) {
+            for (const auto& sm : submaps) {
+                if (sm.map && sm.map->numKeyframes() > 0) {
+                    out.merged_camera = sm.camera;
+                    break;
+                }
             }
         }
         if (!stop.stop_requested()) {
@@ -6132,15 +6973,134 @@ namespace lfs::slam {
         }
 
         // Export keyframes + depth anchors + persisted image paths/thumbnails.
-        const bool heterogeneous_mono = !camera.isRig() && camera.monoCameraCount() > 1;
+        state.has_hybrid_clips = result.has_hybrid_clips || camera.isHybrid();
+        if (result.operator_mask_status != OperatorMaskStatus::Off)
+            state.operator_mask_status = result.operator_mask_status;
+        if (result.effective_capture_masks)
+            state.capture_masks = result.effective_capture_masks;
+        const bool per_sample_mono_colmap =
+            (!camera.isRig() && camera.monoCameraCount() > 1) || camera.isHybrid();
+
+        auto fill_mono_colmap = [](CameraSample& c, const Calibration& cal, int src_w, int src_h) {
+            c.clip_lens_count = 1;
+            c.lens_index = 0;
+            c.image_width = cal.width;
+            c.image_height = cal.height;
+            c.fx = cal.fx;
+            c.fy = cal.fy;
+            c.cx = cal.cx;
+            c.cy = cal.cy;
+            const int col_w = src_w > 0 ? src_w : cal.width;
+            const int col_h = src_h > 0 ? src_h : cal.height;
+            const double sx = cal.width > 0 ? double(col_w) / double(cal.width) : 1.0;
+            const double sy = cal.height > 0 ? double(col_h) / double(cal.height) : 1.0;
+            c.colmap_width = col_w;
+            c.colmap_height = col_h;
+            if (cal.model == Calibration::Model::Fisheye) {
+                c.colmap_model_id = 5;
+                c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                   cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
+            } else if (cal.model == Calibration::Model::RadialTangential) {
+                if (std::abs(cal.k[2]) > 1e-12) {
+                    c.colmap_model_id = 6;
+                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                       cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
+                } else {
+                    c.colmap_model_id = 4;
+                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                       cal.k[0], cal.k[1], cal.p1, cal.p2};
+                }
+            } else {
+                c.colmap_model_id = 1;
+                c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
+            }
+        };
+
+        auto make_rig_lens_sample = [&](const engine::SE3& rig_pose_cw,
+                                        const double timestamp,
+                                        const uint32_t sample_id,
+                                        const uint64_t frame_uid,
+                                        const uint32_t clip_id,
+                                        const uint8_t body_idx,
+                                        const unsigned lens,
+                                        const double local_ts,
+                                        const bool is_kf) -> std::optional<CameraSample> {
+            const size_t rb_idx = camera.bodyRigIndex(body_idx);
+            if (rb_idx >= camera.rigBodyCount())
+                return std::nullopt;
+            const auto& rig_body = camera.rigBodyOptions(rb_idx);
+            if (!rig_body.uses_camera(lens))
+                return std::nullopt;
+            const auto& rc = rig_body.cameras[lens];
+            engine::SE3 lens_pose_cw;
+            lens_pose_cw.R = rc.R_sr * rig_pose_cw.R;
+            lens_pose_cw.t = rc.R_sr * rig_pose_cw.t + rc.t_sr;
+            CameraSample c = makeCameraSampleFromSE3(lens_pose_cw, timestamp, sample_id);
+            c.is_slam_keyframe = is_kf;
+            c.clip_lens_count = 2;
+            c.lens_index = lens;
+            c.source_video_index = clip_id;
+            c.source_frame_uid = frame_uid;
+            c.source_local_timestamp = local_ts;
+            c.source_display_rotation = 0;
+            c.map_version = state.map_version;
+            c.image_width = rc.image.output_width > 0 ? rc.image.output_width : rig_body.processing_width_per_camera;
+            c.image_height = rc.image.output_height > 0 ? rc.image.output_height : rig_body.processing_height_per_camera;
+            c.fx = std::abs(rc.calibration.camera_matrix(0, 0) * rc.image.scale_x);
+            c.fy = std::abs(rc.calibration.camera_matrix(1, 1) * rc.image.scale_y);
+            const Eigen::Vector2d pp = rc.image.forward(rc.calibration.camera_matrix.block<2, 1>(0, 2));
+            c.cx = pp.x();
+            c.cy = pp.y();
+            c.theta_max_rad = rc.calibration.theta_max;
+            if (const auto mit = result.rig_clip_meta.find(clip_id); mit != result.rig_clip_meta.end()) {
+                const auto& rmeta = mit->second;
+                c.source_video_path = rmeta.track_paths[lens];
+                c.video_stream_index = rmeta.stream_indices[lens];
+                c.source_image_width = rmeta.source_width[lens];
+                c.source_image_height = rmeta.source_height[lens];
+                const auto& nc = rmeta.native_colmap[lens];
+                if (nc.model_id > 0 && !nc.params.empty()) {
+                    c.colmap_model_id = nc.model_id;
+                    c.colmap_params = nc.params;
+                    c.colmap_width = nc.width;
+                    c.colmap_height = nc.height;
+                }
+                if (rmeta.native_valid_masks[lens].is_valid())
+                    c.native_valid_mask = rmeta.native_valid_masks[lens];
+            }
+            if (const auto pit = result.rig_frame_pts.find(frame_uid); pit != result.rig_frame_pts.end())
+                c.source_pts = pit->second[lens];
+            if (const auto sit = result.rig_frame_source_index.find(frame_uid); sit != result.rig_frame_source_index.end())
+                c.source_frame_index = sit->second;
+            c.capture_masks = state.capture_masks;
+            return c;
+        };
+
         state.cameras.clear();
-        state.cameras.reserve(map.keyframe_order.size());
+        state.cameras.reserve(map.keyframe_order.size() * (camera.isRig() ? 2u : 1u));
+        uint32_t next_hybrid_cam_id = 1;
         for (const uint32_t kid : map.keyframe_order) {
             const auto kf = map.getKeyframe(kid);
             if (!kf)
                 continue;
-            auto c = makeCameraSampleFromSE3(kf->pose_cw, kf->timestamp, kf->id);
+            if (camera.bodyIsDualFisheye(kf->mono_camera_index)) {
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    const uint32_t sample_id = camera.isHybrid() ? next_hybrid_cam_id++ : (kf->id * 2u + lens);
+                    auto sample = make_rig_lens_sample(
+                        kf->pose_cw, kf->timestamp, sample_id, kf->frame_id,
+                        kf->clip_id, kf->mono_camera_index, lens, kf->source_local_timestamp, true);
+                    if (!sample)
+                        continue;
+                    sample->spanning_root_id = kf->spanning_root;
+                    sample->pair_index = kf->id;
+                    state.cameras.push_back(std::move(*sample));
+                }
+                continue;
+            }
+            const uint32_t sample_id = camera.isHybrid() ? next_hybrid_cam_id++ : kf->id;
+            auto c = makeCameraSampleFromSE3(kf->pose_cw, kf->timestamp, sample_id);
             c.is_slam_keyframe = true;
+            c.clip_lens_count = 1;
             c.source_video_index = kf->clip_id;
             c.source_video_path = kf->source_video_path;
             c.video_stream_index = kf->video_stream_index;
@@ -6156,38 +7116,10 @@ namespace lfs::slam {
             c.map_version = state.map_version;
             c.depth_image_quarter_turns = depthQuarterTurnsForDisplayRotation(
                 kf->display_rotation >= 0 ? kf->display_rotation : state.display_rotation);
-            if (heterogeneous_mono) {
-                const Calibration& cal = camera.monoCalibration(kf->mono_camera_index);
-                c.image_width = cal.width;
-                c.image_height = cal.height;
-                c.fx = cal.fx;
-                c.fy = cal.fy;
-                c.cx = cal.cx;
-                c.cy = cal.cy;
-                const int col_w = kf->source_image_width > 0 ? kf->source_image_width : cal.width;
-                const int col_h = kf->source_image_height > 0 ? kf->source_image_height : cal.height;
-                const double sx = cal.width > 0 ? double(col_w) / double(cal.width) : 1.0;
-                const double sy = cal.height > 0 ? double(col_h) / double(cal.height) : 1.0;
-                c.colmap_width = col_w;
-                c.colmap_height = col_h;
-                if (cal.model == Calibration::Model::Fisheye) {
-                    c.colmap_model_id = 5;
-                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                       cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
-                } else if (cal.model == Calibration::Model::RadialTangential) {
-                    if (std::abs(cal.k[2]) > 1e-12) {
-                        c.colmap_model_id = 6;
-                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                           cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
-                    } else {
-                        c.colmap_model_id = 4;
-                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                           cal.k[0], cal.k[1], cal.p1, cal.p2};
-                    }
-                } else {
-                    c.colmap_model_id = 1;
-                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
-                }
+            if (per_sample_mono_colmap) {
+                const size_t mslot = camera.bodyMonoSlot(kf->mono_camera_index);
+                fill_mono_colmap(c, camera.monoCalibration(static_cast<unsigned>(mslot)),
+                                 kf->source_image_width, kf->source_image_height);
             }
             if (const auto pit = result.keyframe_image_paths.find(kf->frame_id); pit != result.keyframe_image_paths.end()) {
                 c.image_path = pit->second;
@@ -6241,16 +7173,20 @@ namespace lfs::slam {
         // Export trajectory with resolved poses and per-camera intrinsics.
         state.trajectory.clear();
         state.trajectory.reserve(map.trajectory.size());
+        state.tracked_rig_cameras.clear();
         const auto resolved_poses = map.resolveTrajectoryPoses();
         uint32_t prev_clip = UINT32_MAX;
         bool pending_segment_break = false;
+        uint32_t next_rig_traj_id = 1;
         for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
             const auto& rec = map.trajectory[ti];
             if (rec.pruned) {
                 pending_segment_break = pending_segment_break || rec.starts_segment;
                 continue;
             }
+            const bool rec_is_rig = camera.bodyIsDualFisheye(rec.mono_camera_index);
             auto c = makeCameraSampleFromSE3(resolved_poses[ti], rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
+            c.clip_lens_count = rec_is_rig ? 2 : 1;
             c.source_video_index = rec.clip_id;
             c.source_frame_uid = rec.frame_id;
             c.source_local_timestamp = rec.source_local_timestamp;
@@ -6263,38 +7199,19 @@ namespace lfs::slam {
             c.source_mask_path = rec.source_mask_path;
             c.starts_segment = pending_segment_break || rec.starts_segment || (prev_clip != rec.clip_id);
             pending_segment_break = false;
-            if (heterogeneous_mono) {
-                const Calibration& cal = camera.monoCalibration(rec.mono_camera_index);
-                c.image_width = cal.width;
-                c.image_height = cal.height;
-                c.fx = cal.fx;
-                c.fy = cal.fy;
-                c.cx = cal.cx;
-                c.cy = cal.cy;
-                const int col_w = rec.source_image_width > 0 ? rec.source_image_width : cal.width;
-                const int col_h = rec.source_image_height > 0 ? rec.source_image_height : cal.height;
-                const double sx = cal.width > 0 ? double(col_w) / double(cal.width) : 1.0;
-                const double sy = cal.height > 0 ? double(col_h) / double(cal.height) : 1.0;
-                c.colmap_width = col_w;
-                c.colmap_height = col_h;
-                if (cal.model == Calibration::Model::Fisheye) {
-                    c.colmap_model_id = 5;
-                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                       cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
-                } else if (cal.model == Calibration::Model::RadialTangential) {
-                    if (std::abs(cal.k[2]) > 1e-12) {
-                        c.colmap_model_id = 6;
-                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                           cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
-                    } else {
-                        c.colmap_model_id = 4;
-                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                           cal.k[0], cal.k[1], cal.p1, cal.p2};
+            if (rec_is_rig) {
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    if (auto rsample = make_rig_lens_sample(
+                            resolved_poses[ti], rec.timestamp, next_rig_traj_id++, rec.frame_id,
+                            rec.clip_id, rec.mono_camera_index, lens, rec.source_local_timestamp, false)) {
+                        rsample->pair_index = ti;
+                        state.tracked_rig_cameras.push_back(std::move(*rsample));
                     }
-                } else {
-                    c.colmap_model_id = 1;
-                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
                 }
+            } else if (per_sample_mono_colmap) {
+                const size_t mslot = camera.bodyMonoSlot(rec.mono_camera_index);
+                fill_mono_colmap(c, camera.monoCalibration(static_cast<unsigned>(mslot)),
+                                 rec.source_image_width, rec.source_image_height);
             }
             prev_clip = rec.clip_id;
             state.trajectory.push_back(std::move(c));
@@ -6371,6 +7288,23 @@ namespace lfs::slam {
             if (state.calibration_source.empty())
                 state.calibration_source = cal0.source;
             state.lens_count = 1;
+        } else if (camera.isRig()) {
+            state.lens_count = 2;
+            state.fisheye = true;
+            if (!state.cameras.empty()) {
+                const auto& c0 = state.cameras.front();
+                state.image_width = c0.image_width;
+                state.image_height = c0.image_height;
+                state.fx = c0.fx;
+                state.fy = c0.fy;
+                state.cx = c0.cx;
+                state.cy = c0.cy;
+            }
+            if (state.calibration_source.empty()) {
+                state.calibration_source = camera.isHybrid()
+                                               ? "Hybrid dual-fisheye 360° + monocular calibration"
+                                               : "Dual-fisheye rig calibration";
+            }
         }
         if (state.source_image_width <= 0 || state.source_image_height <= 0) {
             for (const auto& c : state.cameras) {

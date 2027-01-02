@@ -44,14 +44,22 @@ namespace lfs::core {
             return lower_ext == ".insv" || lower_ext == ".osv";
         }
 
-        // ONE X2 stores its low-resolution preview with the same .insv suffix
-        // as the original lenses: LRV_YYYYMMDD_HHMMSS_01/11_NNN.insv.
-        inline bool is_insta360_insv_proxy(const std::string_view lower_name) {
-            constexpr std::string_view prefix = "lrv_";
-            constexpr std::string_view suffix = ".insv";
-            if (!lower_name.starts_with(prefix) || !lower_name.ends_with(suffix))
+        // Insta360 stores low-resolution previews alongside the original lenses:
+        // LRV_YYYYMMDD_HHMMSS_01/11_NNN.insv, LRV_YYYYMMDD_HHMMSS_...mp4, PRO_LRV_...mp4.
+        inline bool is_insta360_lrv_proxy(const std::string_view lower_name) {
+            std::string_view rest = lower_name;
+            if (rest.starts_with("pro_lrv_"))
+                rest.remove_prefix(8);
+            else if (rest.starts_with("lrv_"))
+                rest.remove_prefix(4);
+            else
                 return false;
-            const auto body = lower_name.substr(prefix.size(), lower_name.size() - prefix.size() - suffix.size());
+            const bool is_insv = rest.ends_with(".insv");
+            const bool is_mp4 = rest.ends_with(".mp4");
+            if (!is_insv && !is_mp4)
+                return false;
+            const size_t suffix_len = is_insv ? 5u : 4u;
+            const auto body = rest.substr(0, rest.size() - suffix_len);
             // Date, time, lens/proxy code, and a non-empty decimal sequence number.
             if (body.size() < 20 || body[8] != '_' || body[15] != '_' || body[18] != '_')
                 return false;
@@ -59,8 +67,8 @@ namespace lfs::core {
                 return std::ranges::all_of(value, [](const char c) { return c >= '0' && c <= '9'; });
             };
             const auto tag = body.substr(16, 2);
-            return (tag == "01" || tag == "11") && digits(body.substr(0, 8)) &&
-                   digits(body.substr(9, 6)) && digits(body.substr(19));
+            return (tag == "01" || tag == "11" || (is_mp4 && digits(tag))) &&
+                   digits(body.substr(0, 8)) && digits(body.substr(9, 6)) && digits(body.substr(19));
         }
 
         inline bool is_slam_video_extension(const std::string_view lower_ext) {
@@ -219,7 +227,7 @@ namespace lfs::core {
                     continue;
                 const auto ext = to_lower_ascii(path_to_utf8(it->path().extension()));
                 const auto resolved = lfs::core::native_fs::entry_path(dir, it->path());
-                if (is_insta360_insv_proxy(to_lower_ascii(name)))
+                if (is_insta360_lrv_proxy(to_lower_ascii(name)))
                     continue;
                 if (is_rig_video_extension(ext))
                     rig_videos.push_back(resolved);
@@ -284,7 +292,8 @@ namespace lfs::core {
     // Discovers all SLAM video files in `path` in deterministic natural order.
     // Supports:
     //  - a single video file,
-    //  - a flat folder of video files (.insv/.osv preferred over other video formats),
+    //  - a flat folder of video files (including hybrid .insv/.osv + .mp4/.mov folders, with
+    //    dual-fisheye rig files ordered first and Insta360 LRV proxies ignored),
     //  - a wrapper folder containing a dedicated `videos/` subdirectory (flat or nested),
     //  - a folder whose immediate non-auxiliary subdirectories contain video files
     //    (e.g. cam0..camN/*.mp4, video_0..video_N/*.mp4), without pre-empting image sequences.
@@ -306,9 +315,13 @@ namespace lfs::core {
 
         auto finalize = [](std::vector<std::filesystem::path>& rig_videos,
                            std::vector<std::filesystem::path>& other_videos) {
-            auto& chosen = !rig_videos.empty() ? rig_videos : other_videos;
-            std::sort(chosen.begin(), chosen.end(), detail::natural_path_less);
-            return chosen;
+            std::sort(rig_videos.begin(), rig_videos.end(), detail::natural_path_less);
+            std::sort(other_videos.begin(), other_videos.end(), detail::natural_path_less);
+            std::vector<std::filesystem::path> combined;
+            combined.reserve(rig_videos.size() + other_videos.size());
+            combined.insert(combined.end(), rig_videos.begin(), rig_videos.end());
+            combined.insert(combined.end(), other_videos.begin(), other_videos.end());
+            return combined;
         };
 
         // 1. Flat directory of videos.

@@ -7,6 +7,7 @@
 #include "engine/map.hpp"
 #include "engine/place_db.hpp"
 #include "engine/slam_engine.hpp"
+#include "rig_session.hpp"
 #include "video.hpp"
 
 #include <Eigen/Core>
@@ -107,6 +108,7 @@ namespace lfs::slam {
         double overlap_lead_s = 0.0;
         double overlap_tail_s = 0.0;
         SourceFrameClock clock; // Capture-timeline frame numbers that masks are indexed by.
+        size_t track_count = 1; // 1 = monocular clip, 2 = dual-fisheye 360 rig clip.
         int take_group_index = -1;
         std::string take_label;
         std::string clip_label;
@@ -214,6 +216,20 @@ namespace lfs::slam {
         }
     };
 
+    struct RigClipExportMeta {
+        rig::RigFrontendOptions rig_options;
+        std::array<NativeColmapCamera, 2> native_colmap;
+        std::array<core::Tensor, 2> native_valid_masks;
+        std::array<int, 2> source_width{0, 0};
+        std::array<int, 2> source_height{0, 0};
+        std::array<int, 2> stream_indices{-1, -1};
+        std::array<std::filesystem::path, 2> track_paths;
+        SourceFrameClock clock;
+        size_t frame_count = 0;
+        bool tracks_swapped = false;
+        OperatorMaskStatus operator_status = OperatorMaskStatus::Off;
+    };
+
     struct ParallelSubmapResult {
         std::unique_ptr<engine::SlamMap> merged_map;
         engine::CameraModel merged_camera;
@@ -226,6 +242,12 @@ namespace lfs::slam {
         VideoCounterTotals video_counters;
         bool hardware_decode = false;
         bool decoder_fallback = false;
+        bool has_hybrid_clips = false;
+        OperatorMaskStatus operator_mask_status = OperatorMaskStatus::Off;
+        std::shared_ptr<const CaptureMaskSpec> effective_capture_masks;
+        std::unordered_map<uint32_t, RigClipExportMeta> rig_clip_meta;
+        std::unordered_map<uint64_t, std::array<int64_t, 2>> rig_frame_pts;
+        std::unordered_map<uint64_t, uint64_t> rig_frame_source_index;
         std::map<io::video::VideoColorStreamKey, io::video::ResolvedVideoColor> resolved_streams;
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;

@@ -287,6 +287,7 @@ namespace lfs::slam {
         int video_stream_index = -1;
         int image_width = 0, image_height = 0;
         unsigned lens_index = 0;
+        uint8_t clip_lens_count = 1; // 2 for dual-fisheye 360 lens samples, 1 for monocular samples.
         double fx = 0, fy = 0, cx = 0, cy = 0; // Optional per-lens frustum intrinsics, in image pixels.
         double theta_max_rad = 0;              // Optional calibrated half-FOV limit (radians) for fisheye lenses.
         int colmap_model_id = 0;               // Optional per-camera native COLMAP model id (e.g. 5=OPENCV_FISHEYE, 10=THIN_PRISM_FISHEYE).
@@ -761,6 +762,7 @@ namespace lfs::slam {
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
         size_t video_count = 1;
+        bool has_hybrid_clips = false;
         bool parallel_submap_active = false;
         int followed_submap_index = -1;
         int requested_submap_index = -1;
