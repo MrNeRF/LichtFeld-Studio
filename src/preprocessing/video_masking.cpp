@@ -1576,11 +1576,8 @@ namespace lfs::preprocessing {
                                         const auto support = last_good_mask.to(Device::CPU).contiguous().to_vector();
                                         const auto box = detail::recovery_box(support, 256, int(rgb.size(3)), int(rgb.size(2)));
                                         if (box) {
-                                            // Image prediction must see the current image, without temporal memory.
-                                            if (const auto encoded = model->set_image(rgb); !encoded)
-                                                return std::unexpected(encoded.error());
                                             const auto prompt = last_good_mask.mul(20).sub(10);
-                                            auto candidate = model->predict({}, box, false, &prompt);
+                                            auto candidate = model->predict_video_recovery(rgb, *box, prompt);
                                             if (!candidate)
                                                 return std::unexpected(candidate.error());
                                             const auto candidate_raw = project_mask(candidate->masks);
@@ -1588,8 +1585,6 @@ namespace lfs::preprocessing {
                                             recovery_result = candidate_quality.rejection(kSam2MinIou, max_area);
                                             if (recovery_result.empty()) {
                                                 const auto new_seed = candidate->masks.gt(0).to(DataType::Float32).unsqueeze(0);
-                                                if (const auto encoded = model->set_video_image(rgb); !encoded)
-                                                    return std::unexpected(encoded.error());
                                                 prediction = model->seed_video(new_seed, index, int(sequence.size()), reverse, max_area);
                                                 if (!prediction)
                                                     return std::unexpected(prediction.error());

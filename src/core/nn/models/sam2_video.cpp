@@ -12,6 +12,7 @@
 #include <cmath>
 #include <format>
 #include <numbers>
+#include <utility>
 
 namespace lfs::core::nn::models {
     namespace {
@@ -94,6 +95,30 @@ namespace lfs::core::nn::models {
             video_memory_position_ = mem_pos.dtype() == compute_ ? std::move(mem_pos) : mem_pos.to(compute_);
         }
         return {};
+    }
+
+    lfs::Result<Sam2Prediction> Sam2::predict_video_recovery(const Tensor& image, const std::array<float, 4>& box,
+                                                             const Tensor& mask_logits) {
+        if (!video_image_ || !image_set_ || !image.is_valid() || image.ndim() != 4 ||
+            image.size(2) != orig_h_ || image.size(3) != orig_w_ || image.stream() != image_stream_)
+            return video_error("Recovery requires the current video frame on its original stream");
+
+        // Image and video preprocessing use different resamplers. Preserve the video
+        // decoder inputs across set_image(), which otherwise overwrites them in place.
+        struct RestoreVideo {
+            Sam2& model;
+            Tensor embedding, high0, high1;
+            ~RestoreVideo() {
+                model.image_embed_hold_ = std::move(embedding);
+                model.high_res0_hold_ = std::move(high0);
+                model.high_res1_hold_ = std::move(high1);
+                model.image_set_ = model.video_image_ = true;
+            }
+        } restore{*this, std::exchange(image_embed_hold_, Tensor{}),
+                  std::exchange(high_res0_hold_, Tensor{}), std::exchange(high_res1_hold_, Tensor{})};
+        if (const auto encoded = set_image(image); !encoded)
+            return encoded.error();
+        return predict({}, box, false, &mask_logits);
     }
 
     Tensor Sam2::video_attention(const Tensor& query, const Tensor& key, const Tensor& value,
