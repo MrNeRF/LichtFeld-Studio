@@ -3253,19 +3253,17 @@ TEST(MRNFStrategyTest, OpportunityGrowthLifecycle) {
     std::vector<std::shared_ptr<Camera>> views(1000, make_hull_camera(0, 0, 0, 0));
     strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(views), DatasetConfig{}));
     ASSERT_TRUE(strategy.persistent_growth());
-    // Scaling refine_every via --steps-scaler raises the persistent_growth threshold proportionally.
+    // Scaling refine_every via --steps-scaler must NOT turn persistent_growth off on large captures (#4881).
     {
         auto scaled_params = param::OptimizationParameters::mrnf_defaults();
-        scaled_params.scale_steps(2.0f); // refine_every=400 -> threshold max(800, 5*400)=2000
+        scaled_params.scale_steps(2.0f); // refine_every=326
         strategy.set_optimization_params(scaled_params);
-        EXPECT_FALSE(strategy.persistent_growth());
-        std::vector<std::shared_ptr<Camera>> many_views(2100, make_hull_camera(0, 0, 0, 0));
-        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(many_views), DatasetConfig{}));
         EXPECT_TRUE(strategy.persistent_growth());
-        // Restore original 1000-view dataset and recipe params for the rest of the lifecycle checks.
+        scaled_params.refine_every = 1304; // 8x classic cadence
+        strategy.set_optimization_params(scaled_params);
+        EXPECT_TRUE(strategy.persistent_growth());
+        // Restore original recipe params for the rest of the lifecycle checks.
         strategy.set_optimization_params(params);
-        std::vector<std::shared_ptr<Camera>> restored_views(1000, make_hull_camera(0, 0, 0, 0));
-        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(restored_views), DatasetConfig{}));
     }
     ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, nullptr, hooks));
     EXPECT_TRUE(hooks.fold.hold_invisible_means);
@@ -3313,6 +3311,144 @@ TEST(MRNFStrategyTest, OpportunityGrowthLifecycle) {
     strategy.compact_splats(keep);
     ASSERT_EQ(strategy._opportunity_error.numel(), n - 1);
     EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 0);
+}
+
+TEST(MRNFStrategyTest, PersistentGrowthIsInvariantToRefineCadenceAndPreservesHistory) {
+    auto data = create_mrnf_test_splat_data();
+    MRNF strategy(data);
+    auto base_params = recipe_test_params(500'000);
+    strategy.initialize(base_params);
+    EXPECT_FALSE(strategy.persistent_growth()); // missing dataset
+
+    const auto make_views = [](const size_t count) {
+        std::vector<std::shared_ptr<Camera>> cams(count, make_hull_camera(0, 0, 0, 0));
+        return std::make_shared<CameraDataset>(std::move(cams), DatasetConfig{}, CameraDataset::Split::ALL);
+    };
+
+    // Sweep capture sizes and cadences including the old 6027-view 5*refine_every discontinuity (1205 vs 1206 vs 1304).
+    for (const size_t view_count : {size_t{50}, size_t{300}, size_t{800}, size_t{801}, size_t{979},
+                                    size_t{980}, size_t{1000}, size_t{1500}, size_t{6027}}) {
+        strategy.set_training_dataset(make_views(view_count));
+        const bool expected_persistent = view_count > 800u;
+        const std::array<size_t, 10> cadences{
+            1u, 163u, 326u, 489u, 1000u, 1205u, 1206u, 1304u, view_count, 2u * view_count};
+        for (const size_t every : cadences) {
+            auto p = base_params;
+            p.refine_every = every;
+            strategy.set_optimization_params(p);
+            EXPECT_EQ(strategy.persistent_growth(), expected_persistent)
+                << "views=" << view_count << " refine_every=" << every;
+            EXPECT_DOUBLE_EQ(strategy.peak_half_life_steps(),
+                             expected_persistent ? static_cast<double>(view_count) : 800.0)
+                << "views=" << view_count << " refine_every=" << every;
+            strategy.ensure_peak_rows();
+            FastGSFusedMrnfHooks hooks;
+            ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, nullptr, hooks));
+            EXPECT_EQ(hooks.fold.hold_invisible_means, expected_persistent)
+                << "views=" << view_count << " refine_every=" << every;
+        }
+    }
+
+    // Verify exclusions remain intact on large captures (6027 views, refine_every=1304).
+    const auto large_ds = make_views(6027u);
+    strategy.set_training_dataset(large_ds);
+    auto uncapped = base_params;
+    uncapped.max_cap = 0;
+    uncapped.refine_every = 1304;
+    strategy.set_optimization_params(uncapped);
+    EXPECT_FALSE(strategy.persistent_growth());
+
+    auto surfel_params = base_params;
+    surfel_params.refine_every = 1304;
+    surfel_params.use_lidar_priors = true;
+    surfel_params.max_flatness_ratio = 0.08f;
+    strategy.set_optimization_params(surfel_params);
+    EXPECT_FALSE(strategy.persistent_growth());
+
+    // Live cadence change (1x -> 8x steps_scaler: refine_every 163 -> 1304 on 6027 views) must keep
+    // persistent_growth ON and preserve accumulated opportunity history instead of resetting it.
+    auto p1x = base_params;
+    p1x.refine_every = 163;
+    strategy.set_optimization_params(p1x);
+    ASSERT_TRUE(strategy.persistent_growth());
+    const size_t n = data.size();
+    strategy._refine_weight_max.fill_(6.0f);
+    strategy.visibility_accumulator().fill_(8.0f);
+    strategy._exchange_window_views = Tensor::full({n}, 2.0f, Device::CUDA);
+    strategy.update_exchange_importance();
+    ASSERT_TRUE(strategy._opportunity_error.is_valid());
+    ASSERT_EQ(strategy._exchange_windows, 1);
+    const float opp_before = strategy._opportunity_error.cpu().to_vector()[0];
+    const float imp_before = strategy._exchange_importance_sum.cpu().to_vector()[0];
+
+    auto p8x = p1x;
+    p8x.scale_steps(8.0f);
+    ASSERT_EQ(p8x.refine_every, 1304u);
+    strategy.set_optimization_params(p8x);
+    EXPECT_TRUE(strategy.persistent_growth());
+    EXPECT_EQ(strategy._exchange_windows, 1);
+    ASSERT_TRUE(strategy._opportunity_error.is_valid());
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], opp_before);
+    EXPECT_FLOAT_EQ(strategy._exchange_importance_sum.cpu().to_vector()[0], imp_before);
+
+    // Full checkpoint round-trip WITH opportunity history at 6027 views, refine_every=1304.
+    {
+        std::stringstream rt_stream(std::ios::in | std::ios::out | std::ios::binary);
+        strategy.serialize_trailing_state(rt_stream);
+        auto loaded_data = create_mrnf_test_splat_data();
+        MRNF loaded(loaded_data);
+        loaded.initialize(p8x);
+        loaded.set_training_dataset(large_ds);
+        loaded.deserialize_trailing_state(rt_stream);
+        auto adopted_data = create_mrnf_test_splat_data();
+        MRNF adopted(adopted_data);
+        adopted.set_training_dataset(large_ds);
+        adopted.initialize(p8x);
+        // Normal Trainer startup order (set_training_dataset before initialize) must resolve policy log.
+        EXPECT_NE(adopted._last_growth_policy_log.find("views=6027"), std::string::npos);
+        EXPECT_NE(adopted._last_growth_policy_log.find("refine_every=1304"), std::string::npos);
+        EXPECT_NE(adopted._last_growth_policy_log.find("persistent=true"), std::string::npos);
+        adopted.adopt_checkpoint_state(loaded);
+        EXPECT_TRUE(adopted.persistent_growth());
+        EXPECT_EQ(adopted._exchange_windows, 1);
+        ASSERT_TRUE(adopted._opportunity_error.is_valid());
+        EXPECT_FLOAT_EQ(adopted._opportunity_error.cpu().to_vector()[0], opp_before);
+    }
+
+    // Resuming a 6027-view / refine_every=1304 capture from a legacy v1 checkpoint without opportunity state
+    // (as saved before #4881 when 5*refine_every disabled persistence) must cleanly activate persistent growth.
+    {
+        auto legacy_src_data = create_mrnf_test_splat_data();
+        MRNF legacy_src(legacy_src_data);
+        legacy_src.initialize(p8x);
+        legacy_src.set_training_dataset(make_hull_dataset()); // non-persistent -> no opportunity block
+        ASSERT_FALSE(legacy_src.persistent_growth());
+        std::stringstream legacy_trailer(std::ios::in | std::ios::out | std::ios::binary);
+        legacy_src.serialize_trailing_state(legacy_trailer);
+
+        auto resumed_data = create_mrnf_test_splat_data();
+        MRNF resumed(resumed_data);
+        resumed.set_training_dataset(large_ds);
+        resumed.initialize(p8x);
+        resumed.deserialize_trailing_state(legacy_trailer);
+        EXPECT_TRUE(resumed.persistent_growth());
+        EXPECT_FALSE(resumed._opportunity_error.is_valid());
+        resumed._refine_weight_max.fill_(4.0f);
+        resumed.visibility_accumulator().fill_(6.0f);
+        resumed._exchange_window_views = Tensor::full({resumed_data.size()}, 2.0f, Device::CUDA);
+        resumed.update_exchange_importance();
+        EXPECT_TRUE(resumed._opportunity_error.is_valid());
+        EXPECT_EQ(resumed._exchange_windows, 1);
+        EXPECT_FLOAT_EQ(resumed._opportunity_error.cpu().to_vector()[0], 4.0f);
+    }
+
+    // Reattaching a dataset after topology freeze must NOT recreate released densification/screen-share buffers.
+    strategy._topology_frozen = true;
+    data._densification_info = {};
+    data._max_screen_share = {};
+    strategy.set_training_dataset(large_ds);
+    EXPECT_FALSE(data._densification_info.is_valid());
+    EXPECT_FALSE(data._max_screen_share.is_valid());
 }
 
 // Exchange victims rank by contribution per covering view, floored at 5 % of the training views: 10 over 40

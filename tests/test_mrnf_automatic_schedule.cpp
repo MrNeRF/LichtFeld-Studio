@@ -906,8 +906,13 @@ TEST(MrnfAutomaticScheduleTest, PacedGrowthRequiresLargeStaticFastSplit) {
     EXPECT_FLOAT_EQ(large.lr_boost, 1.25f);
     EXPECT_FLOAT_EQ(large.grow_boost, 1.f);
     EXPECT_EQ(large.early_grow_end, -1);
-    EXPECT_FALSE(SchedulePolicy(p, 980).paced_growth);
+    EXPECT_FALSE(SchedulePolicy(p, 979).paced_growth);
+    EXPECT_TRUE(SchedulePolicy(p, 980).paced_growth);
     EXPECT_TRUE(SchedulePolicy(p, 981).paced_growth);
+    p.refine_every = 1304; // 8x classic cadence must not disable paced_growth on large captures (#4881)
+    EXPECT_FALSE(SchedulePolicy(p, 979).paced_growth);
+    EXPECT_TRUE(SchedulePolicy(p, 980).paced_growth);
+    EXPECT_TRUE(SchedulePolicy(p, 6027).paced_growth);
     p.refine_every = 100;
     EXPECT_FALSE(SchedulePolicy(p, 979).paced_growth);
     p.iterations = 1000;
@@ -1535,4 +1540,33 @@ TEST(MrnfAutomaticScheduleTest, DetailGrowthTrailingStatePersistsAndLegacyDefaul
         live.set_optimization_params(params);
         EXPECT_TRUE(live.schedule().detail_growth);
     }
+}
+
+TEST(MrnfAutomaticScheduleTest, PacedGrowthIsInvariantToRefineEvery) {
+    OptimizationParameters p;
+    p.strategy = "mrnf";
+    p.fast_schedule = true;
+    p.max_cap = 5'000'000;
+    p.iterations = 57'900;
+    for (const size_t views : {size_t{50}, size_t{300}, size_t{800}, size_t{801}, size_t{979},
+                               size_t{980}, size_t{1000}, size_t{1500}, size_t{6027}}) {
+        const bool expected = views >= 980u;
+        const std::array<size_t, 11> cadences{
+            1u, 163u, 196u, 326u, 489u, 1000u, 1205u, 1206u, 1304u, views, 2u * views};
+        for (const size_t every : cadences) {
+            p.refine_every = every;
+            const SchedulePolicy policy(p, views);
+            EXPECT_EQ(policy.paced_growth, expected)
+                << "views=" << views << " refine_every=" << every;
+        }
+    }
+    p.refine_every = 1304;
+    p.max_cap = 0;
+    EXPECT_FALSE(SchedulePolicy(p, 6027).paced_growth);
+    p.max_cap = 5'000'000;
+    p.use_lidar_priors = true;
+    EXPECT_FALSE(SchedulePolicy(p, 6027).paced_growth);
+    p.use_lidar_priors = false;
+    p.fast_schedule = false;
+    EXPECT_FALSE(SchedulePolicy(p, 6027).paced_growth);
 }

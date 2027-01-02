@@ -149,8 +149,8 @@ namespace lfs::core::param {
                 std::ranges::for_each(lidar_transient_finalize, rescale);
                 rescale(lidar_transient_end);
             } else {
-                // Keep small captures on their original schedule even with a short refinement interval.
-                paced_growth = params.max_cap > 0 && training_views >= 980 && training_views > 5 * every &&
+                // Keep small captures on their original schedule regardless of refinement cadence.
+                paced_growth = params.max_cap > 0 && training_views >= 980 &&
                                canonical_training_profile_name(params.training_profile) == kTrainingProfileSfm;
                 detail_growth = paced_growth && !params.use_lidar_priors && !params.gut &&
                                 !params.geometry_frozen() && params.max_cap >= 100'000 &&

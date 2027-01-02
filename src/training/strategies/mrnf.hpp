@@ -47,6 +47,7 @@ class MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
 class MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
 class MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
 class MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
+class MRNFStrategyTest_PersistentGrowthIsInvariantToRefineCadenceAndPreservesHistory_Test;
 class MRNFStrategyTest_FastCapacityTracksCompletedFullResolutionDraws_Test;
 class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
@@ -183,6 +184,7 @@ namespace lfs::training {
         void set_temporal_run(bool temporal) {
             temporal_run_ = temporal;
             refresh_capture_schedule();
+            log_growth_policy();
         }
         // True once the blob seeder has seen what the sampler will show it.
         [[nodiscard]] bool blob_views_complete() const noexcept;
@@ -255,6 +257,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
         friend class ::MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
         friend class ::MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
+        friend class ::MRNFStrategyTest_PersistentGrowthIsInvariantToRefineCadenceAndPreservesHistory_Test;
         friend class ::MRNFStrategyTest_FastCapacityTracksCompletedFullResolutionDraws_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
         friend class ::MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
@@ -412,6 +415,7 @@ namespace lfs::training {
         void enforce_max_cap();
         void refresh_decay_schedule_from_current_state();
         void refresh_capture_schedule();
+        void log_growth_policy();
         [[nodiscard]] double next_mean_lr(int iter) const;
         void reset_edge_accumulator();
         void start_blob_seeding();
@@ -544,6 +548,7 @@ namespace lfs::training {
         bool _camera_clearance_attempted = false;                               // built or rejected once at init/resume
         bool _camera_clearance_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
         std::string _last_camera_clearance_log;                                 // deduplicates identical iter-1 rebuild logs
+        std::string _last_growth_policy_log;                                    // deduplicates resolved growth-policy logs
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise

@@ -685,6 +685,7 @@ namespace lfs::training {
         _temporal_motion = std::make_unique<TemporalMotionState>(motion);
         refresh_capture_schedule();
         sync_ray_depth();
+        log_growth_policy();
         // Blob seeding has no timestamp or parent motion for the new rows.
         cancel_blob_seeding();
     }
@@ -854,6 +855,7 @@ namespace lfs::training {
         _camera_clearance_seed_synced = false;
         _camera_clearance.clear();
         _last_camera_clearance_log.clear();
+        _last_growth_policy_log.clear();
         std::vector<SupportEnvelopeCameraSample> env_cameras;
         const bool collect_env = should_build_support_envelope();
         const bool collect_clearance = should_build_camera_clearance();
@@ -864,7 +866,11 @@ namespace lfs::training {
         if (collect_clearance) {
             build_camera_clearance(env_cameras);
         }
+        if (!_topology_frozen && _splat_data && _params && _params->stop_refine > 0) {
+            ensure_densification_info_shape();
+        }
         sync_ray_depth();
+        log_growth_policy();
 
         cancel_blob_seeding();
         // A point cloud that already fills the capacity leaves no room for seeds, so skip capturing views for them.
@@ -905,7 +911,11 @@ namespace lfs::training {
         if (collect_clearance) {
             build_camera_clearance(env_cameras);
         }
+        if (!_topology_frozen && _splat_data && _params && _params->stop_refine > 0) {
+            ensure_densification_info_shape();
+        }
         sync_ray_depth();
+        log_growth_policy();
     }
 
     lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
@@ -5702,7 +5712,9 @@ namespace lfs::training {
 
         refresh_decay_schedule_from_current_state();
         if (_splat_data) {
-            ensure_densification_info_shape();
+            if (!_topology_frozen && _params->stop_refine > 0) {
+                ensure_densification_info_shape();
+            }
             if (renderer_changed) {
                 // FastGS angular measurements and GUT projected areas have
                 // different units; begin a fresh window when switching renderers.
@@ -5716,6 +5728,39 @@ namespace lfs::training {
         if (_optimizer) {
             _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current);
             sync_mean_learning_rate();
+        }
+        log_growth_policy();
+    }
+
+    void MRNF::log_growth_policy() {
+        if (!_params || !_views)
+            return;
+        const size_t views = _views->size();
+        const size_t refine_every = std::max<size_t>(1, _params->refine_every);
+        const double windows_per_pass = static_cast<double>(views) / static_cast<double>(refine_every);
+        const bool persistent = persistent_growth();
+        const double peak_hl = peak_half_life_steps();
+        const float cfg_limit = _params->max_screen_share;
+        const bool tightened_cap = !_params->gut && persistent &&
+                                   screen_share_cap_active(cfg_limit) && _projection_limit < cfg_limit;
+        const float eff_screen_share = tightened_cap ? std::sqrt(_projection_limit * cfg_limit) : cfg_limit;
+        const char* reason = "active";
+        if (!persistent) {
+            if (_params->max_cap <= 0)
+                reason = "uncapped";
+            else if (surfel_mode())
+                reason = "surfel_mode";
+            else
+                reason = "views<=base_peak_half_life";
+        }
+        const std::string line = std::format(
+            "MRNF growth: views={} refine_every={} windows_per_pass={:.2f} persistent={} ({}) "
+            "peak_half_life={:.0f} hold_invisible_means={} fast={} paced={} detail={} screen_share_limit={:.4f}",
+            views, refine_every, windows_per_pass, persistent, reason, peak_hl, persistent,
+            _schedule.fast, _schedule.paced_growth, detail_growth_active(), eff_screen_share);
+        if (line != _last_growth_policy_log) {
+            _last_growth_policy_log = line;
+            LOG_INFO("{}", line);
         }
     }
 

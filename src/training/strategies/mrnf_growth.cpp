@@ -144,15 +144,15 @@ namespace lfs::training {
     }
 
     bool MRNF::persistent_growth() const {
-        if (!_params || _params->max_cap <= 0 || surfel_mode() || !_views)
-            return false;
-        // Account for --steps-scaler N and UI autoScaleSteps (BASE_IMAGE_COUNT=300):
-        // at default refine_every=163, base_peak_half_life=800 corresponds to ~5 refine windows per pass.
-        // Only activate persistent-growth mode when views genuinely exceed both base_peak_half_life and 5 * refine_every.
-        const size_t threshold = std::max<size_t>(
-            base_peak_half_life,
-            static_cast<size_t>(5) * std::max<size_t>(1, _params->refine_every));
-        return _views->size() > threshold;
+        // Persistent growth is a capture-size property, not a refinement-cadence property:
+        // retaining at least half of peak evidence across one nominal pass requires
+        // peak_half_life >= views (H >= V), which exceeds base_peak_half_life whenever
+        // views > base_peak_half_life regardless of refine_every or --steps-scaler.
+        return _params &&
+               _params->max_cap > 0 &&
+               !surfel_mode() &&
+               _views &&
+               _views->size() > base_peak_half_life;
     }
 
     bool MRNF::detail_growth_active() const noexcept {
