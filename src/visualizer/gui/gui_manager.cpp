@@ -6649,7 +6649,8 @@ namespace lfs::vis::gui {
             }
             auto& panels = PanelRegistry::instance();
             const auto active_rail = panels.get_panel(panel_layout_.getActiveTab());
-            if (active_rail && !active_rail->companions.dock.empty() && active_rail->companions.dock != id) {
+            if (rml_right_panel_.on_tab_changed && active_rail &&
+                !active_rail->companions.dock.empty() && active_rail->companions.dock != id) {
                 for (const auto& tab : panels.get_panels_for_space(PanelSpace::MainPanelTab)) {
                     const auto candidate = panels.get_panel(tab.id);
                     if (candidate && candidate->companions.dock == id) {
@@ -9003,7 +9004,7 @@ namespace lfs::vis::gui {
 
             const auto main_tabs = reg.get_panels_for_space(PanelSpace::MainPanelTab);
             right_panel_active_tab_changed = panel_layout_.syncActiveTab(main_tabs, focus_panel_name_);
-            if (right_panel_active_tab_changed)
+            if (right_panel_active_tab_changed && rml_right_panel_.on_tab_changed)
                 rml_right_panel_.on_tab_changed(panel_layout_.getActiveTab());
             std::vector<TabSnapshot> tab_snaps;
             tab_snaps.reserve(main_tabs.size());

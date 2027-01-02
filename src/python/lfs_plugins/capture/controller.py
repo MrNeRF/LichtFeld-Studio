@@ -6236,7 +6236,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return True
             if not lf.undo.can_redo():
                 return False
-            (lf.undo.undo if action == A.UNDO else lf.undo.redo)()
+            lf.undo.redo()
             return True
         if action == A.CAPTURE_TOGGLE_MASK_OVERLAY and self.stage == 3:
             self.toggle_mask_overlay()
