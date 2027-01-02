@@ -26,6 +26,7 @@ class ScrubFieldSpec:
     pixels_per_step: float = 12.0
     logarithmic: bool = False
     log_drag_widths: float = 3.0
+    follow_pointer: bool = False  # Absolute position on the logarithmic track during plain drags.
 
     @property
     def log_offset(self) -> float:
@@ -59,11 +60,13 @@ class ScrubFieldController:
     def __init__(self, specs: dict[str, ScrubFieldSpec],
                  get_value: Callable[[str], float],
                  set_value: Callable[[str, float], None], *,
+                 capture_drag: bool = False,
                  commit_value: Callable[[str, float], None] | None = None,
                  capture_edit: Callable[[str], object] | None = None,
                  restore_edit: Callable[[str, object], None] | None = None,
                  on_error: Callable[[str], None] | None = None):
         self._specs = dict(specs)
+        self._capture_drag = capture_drag
         self._get_value = get_value
         self._set_value = set_value
         self._commit_value = commit_value
@@ -78,8 +81,9 @@ class ScrubFieldController:
         self._doc = doc
         body = doc.get_element_by_id("body")
         target = body if body is not None else doc
-        target.add_event_listener("mousemove", self._on_body_mousemove)
-        target.add_event_listener("mouseup", self._on_body_mouseup)
+        if not self._capture_drag:
+            target.add_event_listener("mousemove", self._on_body_mousemove)
+            target.add_event_listener("mouseup", self._on_body_mouseup)
         doc.add_event_listener("keydown", self._on_keydown)
         self.sync_all()
 
@@ -199,6 +203,16 @@ class ScrubFieldController:
 
         field.add_event_listener("keydown", lambda ev, p=prop: self._on_field_keydown(p, ev))
         field.add_event_listener("mousedown", lambda ev, p=prop: self._on_field_mousedown(p, ev))
+        if self._capture_drag:
+            # Transparent viewport regions have no mouseup target. RmlUi sends
+            # drag and dragend to the pressed element even outside its document.
+            field.set_attribute("data-pointer-drag", "0")
+            field.set_property("drag", "drag")
+            # Only a release on this field can turn a short press into text editing.
+            field.add_event_listener("mouseup", lambda ev, p=prop: self._on_field_mouseup(p, ev))
+            field.add_event_listener("drag", self._on_body_mousemove)
+            field.add_event_listener("dragend", self._on_drag_end)
+            field.add_event_listener("mouseout", self._on_mouseout)
         field.add_event_listener("numericstep", lambda ev, p=prop: self._on_field_wheel(p, ev))
         input_el.add_event_listener("change", lambda ev, p=prop: self._on_input_change(p, ev))
         input_el.add_event_listener("blur", lambda ev, p=prop: self._on_input_blur(p, ev))
@@ -276,6 +290,33 @@ class ScrubFieldController:
         self._apply_drag_position(state, mx, event)
         event.stop_propagation()
 
+    def _cancel_drag(self) -> None:
+        state = self._fields.get(self._active_prop)
+        self._active_prop = None
+        if state is not None:
+            self._restore_edit_value(state)
+            state.dragging = False
+            state.field.set_class("is-dragging", False)
+
+    def _on_mouseout(self, event) -> None:
+        # A cancelled press may not have moved enough to start a drag.
+        if event.get_bool_parameter("cancelled", False):
+            self._cancel_drag()
+
+    def _on_drag_end(self, event) -> None:
+        if self._active_prop is None:
+            return
+        if event.get_bool_parameter("cancelled", False):
+            self._cancel_drag()
+            return
+        self._finish_active_drag(False)
+        if self._doc is not None:
+            self._doc.focus()
+
+    def _on_field_mouseup(self, prop, event) -> None:
+        if self._active_prop == prop and int(event.get_parameter("button", "0")) == 0:
+            self._on_body_mouseup(event)
+
     def _on_body_mouseup(self, event) -> None:
         if self._active_prop is None:
             return
@@ -304,14 +345,9 @@ class ScrubFieldController:
             return
 
         if self._active_prop is not None:
-            state = self._fields.get(self._active_prop)
-            if state is not None:
-                self._restore_edit_value(state)
-                state.dragging = False
-                state.field.set_class("is-dragging", False)
-                self._active_prop = None
-                event.stop_propagation()
-                return
+            self._cancel_drag()
+            event.stop_propagation()
+            return
 
         for state in self._fields.values():
             if not state.editing:
@@ -473,7 +509,11 @@ class ScrubFieldController:
         if spec.logarithmic and spec.min_value >= 0.0:
             offset = spec.log_offset
             lower, upper = math.log(spec.min_value + offset), math.log(spec.max_value + offset)
-            position = math.log(max(spec.min_value, state.drag_value) + offset) + delta_x * (upper - lower) * factor / (spec.log_drag_widths * width)
+            if spec.follow_pointer and not accelerated:
+                fraction = (mouse_x - state.field.absolute_left) / width
+                position = lower + fraction * (upper - lower)
+            else:
+                position = math.log(max(spec.min_value, state.drag_value) + offset) + delta_x * (upper - lower) * factor / (spec.log_drag_widths * width)
             state.drag_value = math.exp(max(lower, min(upper, position))) - offset
         else:
             state.drag_value += delta_x * (spec.max_value - spec.min_value) / width * factor

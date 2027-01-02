@@ -2292,6 +2292,74 @@ def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
     assert "border-color: @{border};" in rule_body(scene_tree_theme, "body")
 
 
+@pytest.mark.parametrize("prop,walk,start,quarter,limit", [
+    ("primary_move_speed", False, 10.0, 31.6, 100),
+    ("secondary_move_speed", True, 0.1, 0.177828, 1000),
+])
+def test_speed_drag_tracks_field_and_ends_off_overlay(toolbar_module, monkeypatch, prop, walk, start, quarter, limit):
+    module, *_ = toolbar_module
+    ui = sys.modules["lichtfeld"].ui
+    state = [start, walk, prop == "secondary_move_speed"]
+    monkeypatch.setattr(ui, "_viewport_movement_speed", lambda: tuple(state), raising=False)
+    monkeypatch.setattr(ui, "_set_viewport_movement_speed",
+                        lambda value, walk, secondary: state.__setitem__(0, value), raising=False)
+    controller = module._ViewportToolbarController()
+    model = _DataModelStub()
+    controller.bind_model(model)
+    controller.attach_handle(model.handle)
+    fields = controller._speed_fields
+    doc = MagicMock()
+    source = MagicMock()
+    doc.query_selector_all.return_value = [source]
+    source.get_attribute.return_value = prop
+    fields.mount(doc)
+    controller._sync_speed()
+    field = fields._fields[prop]
+    field.field.absolute_width = 100
+    field.field.absolute_left = 20
+    listeners = dict(call.args for call in field.field.add_event_listener.call_args_list)
+
+    def mouse(x, cancelled=False, button=0):
+        params = {"button": str(button), "mouse_x": str(x)}
+        return SimpleNamespace(
+            get_parameter=lambda k, default="": params.get(k, default),
+            get_bool_parameter=lambda k, default=False: cancelled if k == "cancelled" else default,
+            stop_propagation=MagicMock())
+
+    listeners["mousedown"](mouse(70))
+    listeners["drag"](mouse(95))
+    assert state[0] == pytest.approx(quarter, rel=0.001)
+    listeners["dragend"](mouse(95, cancelled=True))
+    assert state[0] == pytest.approx(start)
+    listeners["mousedown"](mouse(70))
+    listeners["drag"](mouse(95))
+    from lfs_plugins.rml_keys import KI_ESCAPE
+    fields._on_keydown(SimpleNamespace(get_parameter=lambda *_: KI_ESCAPE, stop_propagation=MagicMock()))
+    listeners["drag"](mouse(130))
+    listeners["dragend"](mouse(95))
+    assert state[0] == pytest.approx(start)
+    listeners["mousedown"](mouse(70))
+    listeners["mouseup"](mouse(70, button=1))
+    listeners["drag"](mouse(500))
+    if not walk:
+        listeners["drag"](mouse(140))
+    assert state[0] == pytest.approx(limit)
+    listeners["dragend"](mouse(140))
+    assert not field.dragging and not field.editing
+    listeners["drag"](mouse(30))
+    assert state[0] == pytest.approx(limit)
+    listeners["mousedown"](mouse(70))
+    listeners["mouseout"](mouse(70, cancelled=True))
+    assert fields._active_prop is None and not field.editing
+    listeners["mousedown"](mouse(70))
+    listeners["dragend"](mouse(70))
+    assert not field.editing
+    listeners["mousedown"](mouse(70))
+    listeners["mouseup"](mouse(70))
+    listeners["dragend"](mouse(70))
+    assert field.editing
+
+
 def test_movement_scrub_follows_mode_rejects_stale_panel_and_resets_range(toolbar_module, monkeypatch):
     module, *_ = toolbar_module
     ui = sys.modules["lichtfeld"].ui
