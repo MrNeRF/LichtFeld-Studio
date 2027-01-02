@@ -221,6 +221,7 @@ namespace lfs::slam {
         engine::SlamEngine::GpsMetricReport gps_metric_report;
         size_t total_frames_processed = 0;
         size_t total_lost_frames = 0;
+        size_t total_loop_closures = 0;
         size_t total_sky_masked_keypoints = 0;
         size_t workers_used = 0;
         VideoCounterTotals video_counters;
@@ -235,9 +236,10 @@ namespace lfs::slam {
 
         void finishMerge(std::vector<ImagePaths>& worker_images, std::stop_token stop);
 
-        void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts) {
+        void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts, const size_t loops) {
             total_frames_processed += frames;
             total_lost_frames += counts.lost;
+            total_loop_closures += loops;
         }
     };
 
