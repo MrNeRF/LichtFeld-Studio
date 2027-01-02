@@ -163,6 +163,7 @@
             <select data-value="raster_backend">
               <option value="3dgs">3DGS</option>
               <option value="3dgut">3DGUT</option>
+              <option value="rayquad">Ray-Quad</option>
             </select>
           </div>
         </div>

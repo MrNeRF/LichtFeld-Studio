@@ -774,6 +774,170 @@ Splat_2D_Vertex project_gaussian_to_camera_gut(
     return { xyz_vs, rgb, cov_vs.xyz, float4(inv_cov_vs, opac), det };
 }
 
+// Ray-Quad tile bounds (pinhole). The raster accepts a pixel only when its ray
+// has q <= k^2 (k = extend_from_opacity) at a closest point farther than NEAR_CLIP,
+// and that point lies in E' = {X : (X-mu)^T Sigma^-1 (X-mu) <= k^2, X.z >= zn} (zn below).
+// So the screen footprint is the projection of E', bounded exactly here:
+//  - E' in front of the eye with mu_z^2 > k^2 Sigma_zz: the silhouette is the
+//    ellipse of the dual conic C* = k^2 Sigma - mu mu^T (stored as a 2D
+//    covariance, so count and emission use it as is);
+//  - otherwise (crossing the camera plane or containing the eye): the bounding
+//    box of x/z and y/z over E', from the tangent planes through the eye and the
+//    cap ellipse at z = NEAR_CLIP, clipped to the image and stored as the
+//    enclosing axis-aligned ellipse.
+// No center-depth cull and no 1024 px clamp; the 3DGUT projection above is used
+// for every other camera model.
+Splat_2D_Vertex project_gaussian_to_camera_rayquad(
+    Gaussian_3D g,
+    Camera cam,
+    uint active_sh,
+    float3 mean_ws,
+    StructuredBuffer<float4> model_transform_rows,
+    uint model_transform_base,
+    bool model_transform_enabled,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
+    const Splat_2D_Vertex none = { float3(0.0), float3(0.0), float3(0.0), float4(0.0), 0.0 };
+    const float3 mu = geom_transform_points(mean_ws, cam.world_view_transform);
+    if (!isfinite(dot(mu, mu)))
+        return none;
+    const float extend = extend_from_opacity(g.opacities);
+    const float k2 = extend * extend;
+    float3x3 cov_ws = get_covariance_from_quat_scales(safe_quat_normalize(g.rotations), g.scales);
+    if (model_transform_enabled)
+        cov_ws = transform_covariance_rows(model_transform_rows, model_transform_base, cov_ws);
+    const float3x3 R = (float3x3)cam.world_view_transform;
+    const float3x3 S = mul(R, mul(cov_ws, transpose(R)));
+    const float szz = S[2][2];
+    if (!(szz > 0.0f) || !isfinite(k2))
+        return none;
+
+    // Cheap frustum reject: the k-level ellipsoid lies inside a sphere of radius
+    // extend * sqrt(trace S) (>= extend * the largest sigma) around mu.
+    const float rad = 1.02f * extend * sqrt(max(S[0][0] + S[1][1] + szz, 0.0f)) + 1.0e-6f;
+    const float2 tan_lo = -float2(cam.cx, cam.cy) / float2(cam.fx, cam.fy);
+    const float2 tan_hi = float2(float(cam.W) - cam.cx, float(cam.H) - cam.cy) / float2(cam.fx, cam.fy);
+    if ((mu.x - tan_lo.x * mu.z) < -rad * sqrt(1.0f + tan_lo.x * tan_lo.x) ||
+        (tan_hi.x * mu.z - mu.x) < -rad * sqrt(1.0f + tan_hi.x * tan_hi.x) ||
+        (mu.y - tan_lo.y * mu.z) < -rad * sqrt(1.0f + tan_lo.y * tan_lo.y) ||
+        (tan_hi.y * mu.z - mu.y) < -rad * sqrt(1.0f + tan_hi.y * tan_hi.y))
+        return none;
+
+    // The raster limits the hit *distance* (> NEAR_CLIP); inside the image that
+    // allows hit depths down to NEAR_CLIP * cos(corner angle).
+    const float tan_x = max(cam.cx, float(cam.W) - cam.cx) / cam.fx;
+    const float tan_y = max(cam.cy, float(cam.H) - cam.cy) / cam.fy;
+    // The viewer's near/far planes act as hit distances here (see evaluate_rayquad_splat).
+    const float near_d = max(NEAR_CLIP, clip_enabled ? clip_near : 0.0f);
+    const float far_d = clip_enabled ? clip_far : 1.0e30f;
+    const float zn = 0.99f * near_d / sqrt(1.0f + tan_x * tan_x + tan_y * tan_y);
+    const float half_depth = sqrt(k2 * szz);
+    if (mu.z + half_depth <= zn || length(mu) - rad > far_d)
+        return none;
+
+    const float2 f = float2(cam.fx, cam.fy);
+    const float2 c_px = float2(cam.cx, cam.cy);
+    float2 center_px;
+    float3 cov_px;  // (xx, xy, yy) of the k-level footprint, pixels^2
+    const float lam = mu.z * mu.z - k2 * szz;
+    if (mu.z > 0.0f && lam > 1.0e-6f * mu.z * mu.z) {
+        // Silhouette ellipse. Center c_a = (mu_a mu_z - k^2 S_az) / lam; shape
+        // Sh_ab = k^2 [u_a^T S u_b - k^2 (S_ab S_zz - S_az S_bz)] / lam^2 with
+        // u_a = mu_z e_a - mu_a e_z (no cancellation for distant splats).
+        const float2 s_az = float2(S[0][2], S[1][2]);
+        const float2 cn = (mu.xy * mu.z - k2 * s_az) / lam;
+        const float3 u0 = float3(mu.z, 0.0f, -mu.x);
+        const float3 u1 = float3(0.0f, mu.z, -mu.y);
+        const float3 su0 = mul(S, u0);
+        const float3 su1 = mul(S, u1);
+        const float inv_l2 = k2 / (lam * lam);
+        float3 sh = float3(dot(u0, su0) - k2 * (S[0][0] * szz - s_az.x * s_az.x),
+                           dot(u0, su1) - k2 * (S[0][1] * szz - s_az.x * s_az.y),
+                           dot(u1, su1) - k2 * (S[1][1] * szz - s_az.y * s_az.y)) * inv_l2;
+        center_px = f * cn + c_px;
+        // Pixel units, padded by 2% plus a quarter pixel^2 against rounding.
+        cov_px = float3(f.x * f.x * sh.x, f.x * f.y * sh.y, f.y * f.y * sh.z) * 1.02f + float3(0.25f, 0.0f, 0.25f);
+    } else {
+        // Bounding box of x/z (axis 0) and y/z (axis 1) over E'.
+        float2 lo = float2(1.0e30f);
+        float2 hi = float2(-1.0e30f);
+        bool2 found = bool2(false, false);
+        for (uint a = 0u; a < 2u; ++a) {
+            const float mua = a == 0u ? mu.x : mu.y;
+            const float saa = a == 0u ? S[0][0] : S[1][1];
+            const float saz = a == 0u ? S[0][2] : S[1][2];
+            // Tangent planes x_a = r z through the eye: (C*aa) - 2 r (C*az) + r^2 (C*zz) = 0.
+            const float qa = k2 * szz - mu.z * mu.z;
+            const float qb = k2 * saz - mua * mu.z;
+            const float qc = k2 * saa - mua * mua;
+            const float disc = qb * qb - qa * qc;
+            if (disc >= 0.0f) {
+                const float sq = sqrt(disc);
+                const float qq = qb + (qb >= 0.0f ? sq : -sq);
+                for (uint r_i = 0u; r_i < 2u; ++r_i) {
+                    const float r = r_i == 0u ? qq / qa : qc / qq;
+                    if (!isfinite(r))
+                        continue;
+                    const float3 n = a == 0u ? float3(1.0f, 0.0f, -r) : float3(0.0f, 1.0f, -r);
+                    const float3 sn = mul(S, n);
+                    const float nsn = dot(n, sn);
+                    if (!(nsn > 0.0f))
+                        continue;
+                    const float side = dot(n, mu) >= 0.0f ? -1.0f : 1.0f;
+                    const float tz = mu.z + side * sqrt(k2 / nsn) * sn.z;
+                    if (tz >= zn) {
+                        lo[a] = min(lo[a], r);
+                        hi[a] = max(hi[a], r);
+                        found[a] = true;
+                    }
+                }
+            }
+        }
+        // Cap ellipse E cut by z = zn.
+        const float dz = zn - mu.z;
+        const float r2 = k2 - dz * dz / szz;
+        if (r2 > 0.0f) {
+            const float2 s_az = float2(S[0][2], S[1][2]);
+            const float2 cc = mu.xy + s_az * (dz / szz);
+            const float2 sd = float2(S[0][0] - s_az.x * s_az.x / szz, S[1][1] - s_az.y * s_az.y / szz);
+            const float2 h = sqrt(max(r2 * sd, float2(0.0f)));
+            lo = min(lo, (cc - h) / zn);
+            hi = max(hi, (cc + h) / zn);
+            found = bool2(true, true);
+        }
+        const float2 img_lo = float2(-float(TILE_WIDTH), -float(TILE_HEIGHT));
+        const float2 img_hi = float2(float(cam.W + TILE_WIDTH), float(cam.H + TILE_HEIGHT));
+        float2 box_lo = found.x && found.y ? f * lo + c_px - 1.0f : img_lo;
+        float2 box_hi = found.x && found.y ? f * hi + c_px + 1.0f : img_hi;
+        box_lo = clamp(box_lo, img_lo, img_hi);
+        box_hi = clamp(box_hi, img_lo, img_hi);
+        if (any(box_hi <= box_lo))
+            return none;
+        center_px = 0.5f * (box_lo + box_hi);
+        // The axis-aligned ellipse with semi-axes sqrt(2) h encloses the box.
+        const float2 hb = 0.5f * (box_hi - box_lo);
+        cov_px = float3(2.0f * hb.x * hb.x, 0.0f, 2.0f * hb.y * hb.y);
+    }
+    if (!isfinite(dot(cov_px, cov_px)) || !isfinite(dot(center_px, center_px)))
+        return none;
+    // Stored like a 2D Gaussian whose extend-level ellipse is the footprint.
+    const float3 cov_vs = cov_px / k2;
+    const float det = compute_det(cov_vs);
+    if (!(det > 0.0f))
+        return none;
+
+    LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transform_rows, model_transform_base, model_transform_enabled)
+    const float3 rgb = compute_color_from_sh_coeffs(g.sh_coeffs, dir, active_sh);
+    // Depth is only a placeholder that passes the center-depth range test in
+    // main(); the raster writes per-pixel t.
+    const float z_lo = max(2.0f * NEAR_CLIP, clip_enabled ? clip_near + depth_offset : 0.0f);
+    const float z_hi = clip_enabled ? max(clip_far + depth_offset, z_lo) : 1.0e30f;
+    const float3 xyz_vs = float3(center_px - 0.5f, clamp(mu.z, z_lo, z_hi));
+    return { xyz_vs, rgb, cov_vs, float4(compute_inverse(cov_vs), g.opacities), det };
+}
+
 
 rectangle get_rectangle_tile_space(
     float2 ndc_xy,
@@ -1399,7 +1563,16 @@ void main(
     const bool clip_enabled = false;
   #endif
   #if LFS_3DGUT_PROJECTION
-    Splat_2D_Vertex splat = project_gaussian_to_camera_gut(
+    // Reveal and custom-effect variants keep the plain 3DGUT path (the effect runs in its projection).
+    const bool rayquad_projection = LFS_REVEAL == 0 && LFS_CUSTOM_EFFECT == 0 &&
+        is_rayquad_mode(uniforms.camera_model) &&
+        projection_cam.model == int(CameraModel::PINHOLE) &&
+        uniforms.splat_render_profile == 0u && !spark_rad_opacity_path;
+    Splat_2D_Vertex splat = rayquad_projection
+        ? project_gaussian_to_camera_rayquad(gauss, projection_cam, active_sh, mean_ws, model_transforms,
+                                             model_transform_base, model_transform_enabled, uniforms.depth_offset,
+                                             clip_near, clip_far, clip_enabled)
+        : project_gaussian_to_camera_gut(
         gauss,
         projection_cam,
         active_sh,

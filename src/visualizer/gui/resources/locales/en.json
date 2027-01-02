@@ -1721,7 +1721,7 @@
     "hide_outside_depth_box": "Hide Gaussians outside the selection depth box",
     "sh_degree": "SH coefficients used for rendering (0-3)",
     "equirectangular": "Render as 360° panorama",
-    "raster_backend": "Gaussian rasterizer: 3DGS or 3DGUT",
+    "raster_backend": "Gaussian rasterizer: 3DGS, 3DGUT, or Ray-Quad (exact pinhole rays on the 3DGUT pipeline; other cameras use 3DGUT)",
     "focal_length": "Focal length in mm (35mm full-frame equivalent)",
     "background": "Viewer background color",
     "coord_axes": "Show world coordinate axes",

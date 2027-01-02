@@ -393,6 +393,9 @@ _vulkan_add_slang_shader(rasterize_forward_plain         alphablend_shader.slang
 _vulkan_add_slang_shader(rasterize_stochastic            alphablend_shader.slang EXPORT_MODE=0 LFS_STOCHASTIC_RASTER=1)
 _vulkan_add_slang_shader(rasterize_stochastic_plain      alphablend_shader.slang EXPORT_MODE=0 LFS_STOCHASTIC_RASTER=1 LFS_RASTER_OVERLAYS=0)
 _vulkan_add_slang_shader(rasterize_forward_3dgut_plain   alphablend_shader.slang EXPORT_MODE=0 LFS_3DGUT_RASTERIZE=1 LFS_RASTER_OVERLAYS=0)
+# Ray-Quad (viewer only, pinhole): exact per-pixel ray/ellipsoid test on the 3DGUT pipeline.
+_vulkan_add_slang_shader(rasterize_forward_3dgut_rayquad       alphablend_shader.slang EXPORT_MODE=0 LFS_3DGUT_RASTERIZE=1 LFS_RAYQUAD_RASTER=1)
+_vulkan_add_slang_shader(rasterize_forward_3dgut_plain_rayquad alphablend_shader.slang EXPORT_MODE=0 LFS_3DGUT_RASTERIZE=1 LFS_RASTER_OVERLAYS=0 LFS_RAYQUAD_RASTER=1)
 # Spark RAD scenes get their own 3DGUT variants so LOD-parent kernels stay out of the ordinary loop.
 _vulkan_add_slang_shader(rasterize_outline_gut_rad alphablend_shader.slang EXPORT_MODE=0 LFS_SELECTION_OUTLINE=1 LFS_3DGUT_RASTERIZE=1 LFS_SPARK_RAD_RASTER=1)
 _vulkan_add_slang_shader(rasterize_outline_gut_plain_rad alphablend_shader.slang EXPORT_MODE=0 LFS_SELECTION_OUTLINE=1 LFS_3DGUT_RASTERIZE=1 LFS_RASTER_OVERLAYS=0 LFS_SPARK_RAD_RASTER=1)

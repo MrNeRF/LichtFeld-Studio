@@ -59,6 +59,15 @@ bool is_gut_projection_mode(uint packed_camera_model) {
     return ((packed_camera_model >> PROJECTION_MODE_SHIFT) & CAMERA_MODEL_MASK) == PROJECTION_MODE_GUT;
 }
 
+// Ray-Quad backend: the 3DGUT chain with exact pinhole ray-quadric evaluation.
+// Packed above the projection-mode byte, so GUT checks keep working.
+static const uint RAYQUAD_MODE_FLAG = 1u << 16;
+
+[ForceInline]
+bool is_rayquad_mode(uint packed_camera_model) {
+    return (packed_camera_model & RAYQUAD_MODE_FLAG) != 0u;
+}
+
 [ForceInline]
 [Differentiable]
 float read_t1_float(uint32_t idx, StructuredBuffer<float> t1) {
@@ -1056,6 +1065,111 @@ float4 evaluate_splat_for_profile(Splat_2D_AlphaBlend g, float2 pixel, uint prof
 float4 evaluate_gut_splat_for_profile(Splat_3D_GUT_AlphaBlend g, float3 origin, float3 direction, uint profile) {
     float4 rgba = evaluate_gut_splat(g, origin, direction);
     return profile == 1u && rgba.a < (1.0f / 255.0f) ? float4(0.0f) : rgba;
+}
+
+// ---------------------------------------------------------------------------
+// Ray-Quad: exact pinhole ray-quadric evaluation.
+//
+// Camera space, pixel ray p = (x_n, y_n, 1). With M_c the whitening map
+// (local = M_c (X - mu)), Q_d = M_c^T M_c = Sigma^-1, L = Q_d mu, s0 = mu.L and
+// Q_n = s0 Q_d - L L^T, the ray's closest approach (in Sigma metric) is at depth
+// t = (L.p) / (p^T Q_d p) and its squared Mahalanobis distance is
+// q = (p^T Q_n p) / (p^T Q_d p). This is the same q as the 3DGUT ray test.
+//
+// Q_n is built as K^T K with K = [m]x M_c, m = M_c mu, so it is PSD with no
+// cancellation. Q_n mu = 0, so for mu_z != 0 the numerator is centered on
+// p0 = mu / mu_z: with (dx, dy) = p.xy - p0 it is a 3-float 2D quadratic.
+// Everything is stored about the screen centre p0 (d = p.xy - p0):
+//   den(d) = p^T Q_d p = a.x dx^2 + 2 a.y dx dy + a.z dy^2 + b.x dx + b.y dy + b.z
+//   num(d) = p^T Q_n p = n.x dx^2 + 2 n.y dx dy + n.z dy^2           (Q_n p0 = 0)
+//   L.p    = mu_z (b.z + (b.x dx + b.y dy) / 2)                      (L = mu_z Q_d p0)
+// k^2 is the cutoff level (alpha < ALPHA_THRESHOLD beyond it), so a pixel with
+// num > k^2 den is rejected exactly, before any divide or exp.
+//
+// The data reuses the 16 floats of the 3DGUT slot, so the shared-memory tile
+// cache does not grow (a 20-float slot cost plain 3DGUT about 60% of its
+// raster time through lower occupancy):
+//   xyz_ws   = (mu_z, p0.x, p0.y)
+//   iscl_rot = rows a, b, n
+//   opacity  = opacity
+//   rgb      = (half2(r, g), half(b), k^2)
+// A splat whose centre lies on the camera plane (|mu_z| <= 1e-4 |mu|) has no p0
+// and is skipped; it is stored as a constant negative denominator.
+// ---------------------------------------------------------------------------
+[ForceInline]
+void rayquad_pack(inout Splat_3D_GUT_AlphaBlend g, float3x4 world_view)
+{
+    const float3 mu = mul(world_view, float4(g.xyz_ws, 1.0f));
+    const float3 color = clamp(g.rgb, float3(0.0f), float3(MAX_BLEND_COLOR));
+    const float kk = 2.0f * power_threshold_for_opacity(g.opacity);
+    g.rgb = float3(asfloat(f32tof16(color.x) | (f32tof16(color.y) << 16u)), asfloat(f32tof16(color.z)), kk);
+    if (!(abs(mu.z) > 1.0e-4f * length(mu))) {
+        g.xyz_ws = float3(0.0f);
+        g.iscl_rot = float3x3(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    // Columns of M_c = M_w R^T: the camera axes in the splat's whitened frame.
+    // Overflow guard: thin splats (scale floored at 1e-8) give whitened axes up
+    // to 1e8 and Q_n ~ |mu|^2 1e32. Every stored term is divided by sigma^2
+    // (sigma = the largest axis norm): q = num/den and t = L.p/den are unchanged,
+    // and the terms stay below ~sigma^2 |mu|^2 (about 1e20 here).
+    const float3 w0 = mul(g.iscl_rot, world_view[0].xyz);
+    const float3 w1 = mul(g.iscl_rot, world_view[1].xyz);
+    const float3 w2 = mul(g.iscl_rot, world_view[2].xyz);
+    const float sigma = max(max(length(w0), length(w1)), max(length(w2), 1.0e-30f));
+    const float3 c0 = w0 / sigma, c1 = w1 / sigma, c2 = w2 / sigma;
+    const float3 m = c0 * mu.x + c1 * mu.y + c2 * mu.z;
+    const float3 k0 = cross(m, c0) * sigma;
+    const float3 k1 = cross(m, c1) * sigma;
+    const float q00 = dot(c0, c0), q01 = dot(c0, c1), q02 = dot(c0, c2);
+    const float q11 = dot(c1, c1), q12 = dot(c1, c2), q22 = dot(c2, c2);
+    const float2 p0 = mu.xy / mu.z;
+    const float3 qp0 = float3(q00 * p0.x + q01 * p0.y + q02, q01 * p0.x + q11 * p0.y + q12,
+                              q02 * p0.x + q12 * p0.y + q22);
+    g.xyz_ws = float3(mu.z, p0);
+    g.iscl_rot[0] = float3(q00, q01, q11);
+    g.iscl_rot[1] = float3(2.0f * qp0.x, 2.0f * qp0.y, p0.x * qp0.x + p0.y * qp0.y + qp0.z);
+    g.iscl_rot[2] = float3(dot(k0, k0), dot(k0, k1), dot(k1, k1));
+}
+
+// Per-pixel hit-distance fade: only hits within one NEAR_CLIP of the near limit
+// fade (scene units).
+static const float RAYQUAD_FADE_BAND = NEAR_CLIP;
+
+// pn: the pixel ray (x_n, y_n); pnorm = |(x_n, y_n, 1)|. t_hit: the camera z of
+// the ray's closest approach (written only for accepted pixels). near_dist and
+// far_dist limit the hit *distance* from the eye (a sphere, not a plane, so the
+// result does not change while the camera turns); the viewer's near/far planes
+// are used as these two distances.
+[ForceInline]
+float4 evaluate_rayquad_splat(Splat_3D_GUT_AlphaBlend g, float2 pn, float pnorm, float near_dist, float far_dist,
+                              out float t_hit)
+{
+    t_hit = 1.0e10f;  // FAR_DEPTH
+    const float2 d = pn - g.xyz_ws.yz;
+    const float xx = d.x * d.x, xy = d.x * d.y, yy = d.y * d.y;
+    const float3 a = g.iscl_rot[0];
+    const float3 b = g.iscl_rot[1];
+    const float3 n = g.iscl_rot[2];
+    const float den = a.x * xx + 2.0f * a.y * xy + a.z * yy + b.x * d.x + b.y * d.y + b.z;
+    const float num = n.x * xx + 2.0f * n.y * xy + n.z * yy;
+    // q > k^2 (or a non-positive denominator): below the alpha cutoff.
+    if (!(num <= g.rgb.z * den))
+        return float4(0.0f);
+    const float inv_den = 1.0f / den;
+    const float t = g.xyz_ws.x * (b.z + 0.5f * (b.x * d.x + b.y * d.y)) * inv_den;
+    // Signed per-pixel t along the ray, as a distance from the eye: a spherical
+    // near limit does not move when the camera turns.
+    const float t_dist = t * pnorm;
+    if (!(t_dist > near_dist) || t_dist > far_dist)
+        return float4(0.0f);
+    t_hit = t;
+    const float q = max(num, 0.0f) * inv_den;
+    const float opacity = g.opacity * smoothstep(near_dist, near_dist + RAYQUAD_FADE_BAND, t_dist);
+    const float alpha = float(clipOpacity(opacity * exp(-0.5f * q)));
+    const uint rg = asuint(g.rgb.x);
+    const float3 color = float3(f16tof32(rg & 0xffffu), f16tof32(rg >> 16u), f16tof32(asuint(g.rgb.y) & 0xffffu));
+    return float4(color * alpha, alpha);
 }
 
 [Differentiable]

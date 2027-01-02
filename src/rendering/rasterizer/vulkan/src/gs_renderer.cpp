@@ -1006,6 +1006,8 @@ std::vector<VulkanGSRendererBase::Builtins::Job> VulkanGSRendererBase::Builtins:
         add(pipeline_rasterize_stochastic[i], "rasterize_stochastic");
         add(pipeline_rasterize_stochastic_plain[i], "rasterize_stochastic_plain");
         add(pipeline_rasterize_forward_3dgut_plain[i], "rasterize_forward_3dgut_plain");
+        add(pipeline_rasterize_forward_3dgut_rayquad[i], "rasterize_forward_3dgut_rayquad");
+        add(pipeline_rasterize_forward_3dgut_plain_rayquad[i], "rasterize_forward_3dgut_plain_rayquad");
         add(pipeline_rasterize_forward_3dgut_rad[i], "rasterize_forward_3dgut_rad");
         add(pipeline_rasterize_forward_3dgut_plain_rad[i], "rasterize_forward_3dgut_plain_rad");
         add(pipeline_rasterize_forward_light[i], "rasterize_forward_light");
@@ -2224,7 +2226,15 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
                 raster_bindings.push_back({buffers.outline_tiles.deviceBuffer, BufferUse::ComputeRead});
             }
             const bool spark_rad = (uniforms.lod_enabled & 4u) != 0u;
-            auto& raster_pipeline = use_gut_rasterization
+            // Ray-Quad has its own raster kernels. The viewer sets the flag only for pinhole
+            // cameras without a reveal or custom effect; outlines and Spark RAD keep 3DGUT's.
+            const bool ray_quad_raster = use_gut_rasterization && !raster_outline && !spark_rad &&
+                                         uniforms.splat_render_profile == 0u &&
+                                         (uniforms.camera_model & kCameraModelRayQuadFlag) != 0u;
+            auto& raster_pipeline = ray_quad_raster
+                                        ? (overlays_active ? pipeline_rasterize_forward_3dgut_rayquad
+                                                           : pipeline_rasterize_forward_3dgut_plain_rayquad)
+                                    : use_gut_rasterization
                                         ? (raster_outline ? (spark_rad ? (overlays_active ? pipeline_rasterize_outline_gut_rad : pipeline_rasterize_outline_gut_plain_rad) : (overlays_active ? pipeline_rasterize_outline_gut : pipeline_rasterize_outline_gut_plain))
                                                           : (spark_rad ? (overlays_active ? pipeline_rasterize_forward_3dgut_rad : pipeline_rasterize_forward_3dgut_plain_rad) : (overlays_active ? pipeline_rasterize_forward_3dgut : pipeline_rasterize_forward_3dgut_plain)))
                                         : (raster_outline ? (overlays_active ? pipeline_rasterize_outline : pipeline_rasterize_outline_plain)

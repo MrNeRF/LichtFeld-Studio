@@ -138,6 +138,42 @@ TEST(RenderSettingsBackendNormalization, Explicit3dgsBackendBeatsStaleGutMirror)
     EXPECT_EQ(lfs::rendering::gaussianRasterBackendFromId("3dgut"), Backend::ThreeDgut);
 }
 
+TEST(RenderSettingsBackendNormalization, RayQuadIsAGutViewerBackend) {
+    using Backend = lfs::rendering::GaussianRasterBackend;
+
+    EXPECT_TRUE(lfs::rendering::isRayQuadBackend(Backend::RayQuad));
+    EXPECT_FALSE(lfs::rendering::isRayQuadBackend(Backend::ThreeDgut));
+    EXPECT_FALSE(lfs::rendering::isRayQuadBackend(Backend::ThreeDgs));
+    EXPECT_TRUE(lfs::rendering::isGutBackend(Backend::RayQuad));
+    EXPECT_TRUE(lfs::rendering::isVkSplatBackend(Backend::RayQuad));
+    // An explicit Ray-Quad choice survives a stale gut mirror in either state.
+    EXPECT_EQ(lfs::rendering::normalizeViewerRasterBackend(Backend::RayQuad, true), Backend::RayQuad);
+    EXPECT_EQ(lfs::rendering::normalizeViewerRasterBackend(Backend::RayQuad, false), Backend::RayQuad);
+    EXPECT_EQ(lfs::rendering::gaussianRasterBackendId(Backend::RayQuad), "rayquad");
+    EXPECT_EQ(lfs::rendering::gaussianRasterBackendFromId("rayquad"), Backend::RayQuad);
+}
+
+TEST(RenderSettingsProxy, EquirectangularRemembersAndRestoresRayQuad) {
+    using Backend = lfs::rendering::GaussianRasterBackend;
+
+    lfs::vis::RenderSettings settings;
+    settings.raster_backend = Backend::RayQuad;
+    settings.gut = true;
+    settings.equirectangular = false;
+
+    auto proxy = lfs::vis::to_proxy(settings);
+    proxy.equirectangular = true;
+    lfs::vis::apply_proxy(settings, proxy);
+    // Ray-Quad is pinhole only: an equirectangular camera runs plain 3DGUT.
+    EXPECT_EQ(settings.raster_backend, Backend::ThreeDgut);
+
+    proxy = lfs::vis::to_proxy(settings);
+    proxy.equirectangular = false;
+    lfs::vis::apply_proxy(settings, proxy);
+    EXPECT_EQ(settings.raster_backend, Backend::RayQuad);
+    EXPECT_TRUE(settings.gut);
+}
+
 TEST(RenderSettingsProxy, GutMirrorStillSwitchesViewerBackend) {
     using Backend = lfs::rendering::GaussianRasterBackend;
 

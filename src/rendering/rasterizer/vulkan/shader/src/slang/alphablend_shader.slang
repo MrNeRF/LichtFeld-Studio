@@ -48,6 +48,12 @@ import utils;
 #define LFS_SPARK_RAD_RASTER 0
 #endif
 
+// Ray-Quad raster: its own variant (pinhole, studio profile, no Spark RAD, no
+// custom effect), so the 3DGUT variants carry none of its code or registers.
+#ifndef LFS_RAYQUAD_RASTER
+#define LFS_RAYQUAD_RASTER 0
+#endif
+
 #ifndef LFS_SKIP_DENSE_TILES
 #define LFS_SKIP_DENSE_TILES 0
 #endif
@@ -467,6 +473,16 @@ void main(
     ray_origin = ray.origin;
     ray_direction = ray.direction;
     thread_active = thread_active && ray.valid;
+#if LFS_RAYQUAD_RASTER
+    // The host picks this variant only for pinhole cameras with the studio profile.
+    const float2 rayquad_pn = (camera_pix_coord + 0.5f - float2(cam.cx, cam.cy)) / float2(cam.fx, cam.fy);
+    const float rayquad_pnorm = sqrt(1.0f + dot(rayquad_pn, rayquad_pn));
+    // The viewer's near/far planes (as the projection stage reads them), used as hit distances.
+    const float4 rayquad_clip = overlay_params[OVERLAY_PARAM_VISIBILITY_FLAGS];
+    const bool rayquad_clip_on = rayquad_clip.w > 0.5f;
+    const float rayquad_near = max(NEAR_CLIP, rayquad_clip_on ? rayquad_clip.y : 0.0f);
+    const float rayquad_far = rayquad_clip_on ? rayquad_clip.z : 1.0e30f;
+#endif
   #if LFS_SELECTION_OUTLINE
     outline_active = outline_active && ray.valid;
   #endif
@@ -525,8 +541,13 @@ void main(
 #endif
             #if SHARED_STRUCT
               #if LFS_3DGUT_RASTERIZE
-                collected_gut_splats[thread_rank] =
-                    load_transformed_splat_gut_alphablend(int32_t(coll_id), uniforms);
+                {
+                    Splat_3D_GUT_AlphaBlend collected = load_transformed_splat_gut_alphablend(int32_t(coll_id), uniforms);
+                  #if LFS_RAYQUAD_RASTER
+                    rayquad_pack(collected, cam.world_view_transform);
+                  #endif
+                    collected_gut_splats[thread_rank] = collected;
+                }
               #else
                 collected_splats[thread_rank] = load_splat_alphablend(coll_id, xy_vs, inv_cov_vs_opacity, rgb);
               #endif
@@ -609,8 +630,13 @@ void main(
                             center_pix_coord, xy_vs[splat_id], inv_cov_vs_opacity[splat_id].xyz,
                             g.opacity, cam))
                         continue;
+                  #if LFS_RAYQUAD_RASTER
+                    float rayquad_t = FAR_DEPTH;
+                    gauss_rgba = evaluate_rayquad_splat(g, rayquad_pn, rayquad_pnorm, rayquad_near, rayquad_far, rayquad_t);
+                  #else
                     gauss_rgba = evaluate_gut_splat_lod(g, ray_origin, ray_direction, spark_rad_opacity_path,
                                                         uniforms.splat_render_profile);
+                  #endif
                   #if LFS_RASTER_OVERLAYS
                     overlay_splat = load_splat_alphablend(splat_id, xy_vs, inv_cov_vs_opacity, rgb);
                   #endif
@@ -665,7 +691,11 @@ void main(
 #endif
 
               #if LFS_3DGUT_RASTERIZE
+                #if LFS_RAYQUAD_RASTER
+                splat_depth = rayquad_t;
+                #else
                 splat_depth = gut_splat_view_depth(g, ray_origin, ray_direction, cam);
+                #endif
                 if (splat_depth < FAR_DEPTH)
                     splat_depth -= uniforms.depth_offset;
               #endif
