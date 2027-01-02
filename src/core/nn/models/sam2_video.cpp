@@ -122,7 +122,7 @@ namespace lfs::core::nn::models {
     std::vector<int> Sam2::reliable_memories(int frame_index) const {
         std::vector<int> recent;
         const auto take = [&](const auto& entry) {
-            if (entry.first != video_seed_ && entry.first != frame_index && entry.second.reliable &&
+            if (entry.first != video_seed_ && entry.first != frame_index && entry.second.features.is_valid() &&
                 recent.size() < size_t(kMemoryFrames - 1))
                 recent.push_back(entry.first);
         };
@@ -327,20 +327,28 @@ namespace lfs::core::nn::models {
         const float iou_val = decoded->iou_value.value_or(0.0f);
         const bool present = obj_val > 0.0f;
         const bool reliable = present && !video_oversized_ && iou_val >= kSam2MinIou;
-        const auto high = resize2d(decoded->low_res_logits.unsqueeze(0), kImage, kImage,
-                                   ResizeMode::Bilinear, CoordTransform::HalfPixel);
-        auto memory = video_memory_encoder(high, false, present);
+        // Unreliable frames still supply object pointers, but never spatial memory.
+        Tensor memory;
+        if (reliable) {
+            const auto high = resize2d(decoded->low_res_logits.unsqueeze(0), kImage, kImage,
+                                       ResizeMode::Bilinear, CoordTransform::HalfPixel);
+            memory = video_memory_encoder(high, false, present);
+        }
         auto result = video_output(decoded->low_res_logits, decoded->object_pointer, decoded->object_score_logits,
                                    decoded->iou, iou_val, obj_val);
-        video_bank_.emplace(frame_index, VideoMemory{std::move(memory), decoded->object_pointer, reliable});
+        video_bank_.emplace(frame_index, VideoMemory{std::move(memory), decoded->object_pointer});
         video_last_ = frame_index;
         const auto kept = reliable_memories(frame_index + direction);
         for (auto entry = video_bank_.begin(); entry != video_bank_.end();) {
-            if (entry->first != video_seed_ && std::abs(frame_index - entry->first) >= kPointerFrames &&
-                std::find(kept.begin(), kept.end(), entry->first) == kept.end())
-                entry = video_bank_.erase(entry);
-            else
-                ++entry;
+            // Tracking is consecutive in one direction. Displaced features cannot re-enter the window.
+            if (entry->first != video_seed_ && std::find(kept.begin(), kept.end(), entry->first) == kept.end()) {
+                if (std::abs(frame_index - entry->first) >= kPointerFrames) {
+                    entry = video_bank_.erase(entry);
+                    continue;
+                }
+                entry->second.features = Tensor{};
+            }
+            ++entry;
         }
         return result;
     }
