@@ -373,6 +373,51 @@ namespace lfs::slam {
             report["has_gps"] = has_gps;
             report["tracking_calibration_kind"] = calib_kind;
         }
+
+        bool compatibleInsvTracks(const nlohmann::json& primary, const nlohmann::json& secondary, bool check_duration = true) {
+            const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
+            const double primary_duration = primary.at("duration_seconds").get<double>();
+            const double secondary_duration = secondary.at("duration_seconds").get<double>();
+            // Split files may omit both start timestamps, but never just one.
+            const bool has_primary_pts = primary.contains("start_pts");
+            const bool has_secondary_pts = secondary.contains("start_pts");
+            const int64_t primary_start_pts = primary.value("start_pts", int64_t{0});
+            const int64_t secondary_start_pts = secondary.value("start_pts", int64_t{0});
+            return rate[0] > 0 && rate[1] > 0 &&
+                   primary.at("average_frame_rate") == secondary.at("average_frame_rate") &&
+                   primary.at("time_base") == secondary.at("time_base") &&
+                   has_primary_pts == has_secondary_pts &&
+                   (!has_primary_pts || primary_start_pts == secondary_start_pts) &&
+                   primary.at("width") == secondary.at("width") &&
+                   primary.at("height") == secondary.at("height") &&
+                   primary.value("display_rotation", 0) == secondary.value("display_rotation", 0) &&
+                   primary_duration > 0 && secondary_duration > 0 &&
+                   (!check_duration || std::abs(primary_duration - secondary_duration) <= 2.0 * rate[1] / rate[0]);
+        }
+
+        // Some dual-track INSV recordings end one or two samples apart. Only shorten
+        // the timeline when both track clocks and declared sample counts agree.
+        void alignInsvTail(nlohmann::json& report, const AVFormatContext& container) {
+            auto& tracks = report.at("video_tracks");
+            auto& first = tracks[0];
+            auto& second = tracks[1];
+            const auto& a = *container.streams[first.at("stream_index").get<unsigned>()];
+            const auto& b = *container.streams[second.at("stream_index").get<unsigned>()];
+            if (a.nb_frames <= 0 || b.nb_frames <= 0 || a.nb_frames == b.nb_frames ||
+                std::abs(a.nb_frames - b.nb_frames) > 2 || a.start_time == AV_NOPTS_VALUE || b.start_time == AV_NOPTS_VALUE ||
+                a.duration <= 0 || b.duration <= 0 || !compatibleInsvTracks(first, second, false))
+                return;
+            for (const auto* stream : {&a, &b}) {
+                if (av_rescale_q(stream->nb_frames, av_inv_q(stream->avg_frame_rate), stream->time_base) != stream->duration)
+                    return;
+            }
+            if (a.duration == b.duration)
+                return;
+            const double end = std::min(a.duration, b.duration) * av_q2d(a.time_base);
+            first["duration_seconds"] = end;
+            second["duration_seconds"] = end;
+            report["insv_common_end_time"] = end;
+        }
     } // namespace
 
     static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
@@ -614,6 +659,8 @@ namespace lfs::slam {
             if (result.insta360->maker) {
                 report["product"] = result.insta360->maker->camera_type;
                 report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
+                if (extension == ".insv" && report["video_tracks"].size() == 2)
+                    alignInsvTail(report, *raw);
                 if (extension == ".insv" && isSupportedSplitInsv(*result.insta360) &&
                     report["video_tracks"].size() == 1) {
                     const auto& companion_path = result.split_insv_companion = potentialSplitInsvCompanionPath(video);
@@ -625,27 +672,9 @@ namespace lfs::slam {
                             throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
                         auto& primary = report["video_tracks"].front();
                         auto secondary = tracks.front();
-                        const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
-                        const double primary_duration = primary.at("duration_seconds").get<double>();
-                        const double secondary_duration = secondary.at("duration_seconds").get<double>();
-                        const bool has_primary_pts = primary.contains("start_pts");
-                        const bool has_secondary_pts = secondary.contains("start_pts");
-                        // Missing-timestamp policy: both tracks must provide start_pts and match,
-                        // or both must omit it identically (one-sided omission is rejected).
-                        const int64_t primary_start_pts = primary.value("start_pts", int64_t{0});
-                        const int64_t secondary_start_pts = secondary.value("start_pts", int64_t{0});
-                        if (rate[0] <= 0 || rate[1] <= 0 ||
-                            primary.at("average_frame_rate") != secondary.at("average_frame_rate") ||
-                            primary.at("time_base") != secondary.at("time_base") ||
-                            has_primary_pts != has_secondary_pts ||
-                            (has_primary_pts && primary_start_pts != secondary_start_pts) ||
-                            primary.at("width") != secondary.at("width") ||
-                            primary.at("height") != secondary.at("height") ||
-                            primary.value("display_rotation", 0) != secondary.value("display_rotation", 0) ||
-                            primary_duration <= 0 || secondary_duration <= 0 ||
-                            std::abs(primary_duration - secondary_duration) > 2.0 * rate[1] / rate[0])
+                        if (!compatibleInsvTracks(primary, secondary))
                             throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
-                        const auto shared_duration = std::min(primary_duration, secondary_duration);
+                        const auto shared_duration = std::min(primary.at("duration_seconds").get<double>(), secondary.at("duration_seconds").get<double>());
                         primary["duration_seconds"] = shared_duration;
                         secondary["duration_seconds"] = shared_duration;
                         primary["source_path"] = core::path_to_utf8(video);
@@ -949,23 +978,7 @@ namespace lfs::slam {
             }
             const auto& primary = primary_tracks.front();
             const auto& secondary = secondary_tracks.front();
-            const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
-            const double primary_duration = primary.at("duration_seconds").get<double>();
-            const double secondary_duration = secondary.at("duration_seconds").get<double>();
-            const bool has_primary_pts = primary.contains("start_pts");
-            const bool has_secondary_pts = secondary.contains("start_pts");
-            const int64_t primary_start_pts = primary.value("start_pts", int64_t{0});
-            const int64_t secondary_start_pts = secondary.value("start_pts", int64_t{0});
-            return rate[0] > 0 && rate[1] > 0 &&
-                   primary.at("average_frame_rate") == secondary.at("average_frame_rate") &&
-                   primary.at("time_base") == secondary.at("time_base") &&
-                   has_primary_pts == has_secondary_pts &&
-                   (!has_primary_pts || primary_start_pts == secondary_start_pts) &&
-                   primary.at("width") == secondary.at("width") &&
-                   primary.at("height") == secondary.at("height") &&
-                   primary.value("display_rotation", 0) == secondary.value("display_rotation", 0) &&
-                   primary_duration > 0 && secondary_duration > 0 &&
-                   std::abs(primary_duration - secondary_duration) <= 2.0 * rate[1] / rate[0];
+            return compatibleInsvTracks(primary, secondary);
         };
         auto resolved = paths;
         bool changed = false;
@@ -1061,10 +1074,11 @@ namespace lfs::slam {
             if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
                 camera.source_to_rig_offset_ns = offset->get<int64_t>();
         }
-        // Split INSV probing establishes a zero-based shared clock and a common
-        // duration. The reader must not decode trailing frames of either lens.
+        // Use the same exclusive limit for calibration, tracking and mask readers.
         if (metadata.hasPairedSplitInsvTracks())
             options.common_end_time = tracks[0].at("duration_seconds").get<double>();
+        else if (metadata.report.contains("insv_common_end_time"))
+            options.common_end_time = metadata.report.at("insv_common_end_time").get<double>();
     }
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
