@@ -187,12 +187,16 @@ def merge_details(snap, proposal, dense_ready):
     if paths:
         if counts is not None and len(counts) != len(paths):
             counts = None
-        disconnected = set(ms.get("disconnected_ids", ()))
+        # A split recording reports segment failures by name above the clip list.
+        disconnected = set(ms.get("disconnected_ids", ())) if len(paths) > 1 else set()
+        empty = set(ms.get("empty_ids", ())) if len(paths) > 1 else set()
         for i, path in enumerate(paths):
             poses, fallback, rejected = clips.get(i, (0, 0, False))
             problems = []
             if i in disconnected:
                 problems.append(tr("capture.diag_disconnected"))
+            if i in empty:
+                problems.append(tr("capture.submap_warn_empty"))
             if poses and fallback * 50 > poses:
                 problems.append(f"{tr('capture.diag_fallback')} {fallback}/{poses} ({fallback / poses:.1%})")
             if rejected:
@@ -209,10 +213,13 @@ def merge_details(snap, proposal, dense_ready):
             distribution = f"{tr('capture.diag_proposed')}  {distribution}"
 
     flagged = sum(bool(issue) for _, _, issue in rows)
-    warning = alerts or flagged or any(ms.get(key) for key in (
-        "global_ba_budget_exhausted", "submaps_disconnected", "submaps_empty", "submaps_failed", "submaps_cancelled"))
+    global_warning = bool(alerts or ms.get("global_ba_budget_exhausted"))
+    warning = global_warning or flagged or any(ms.get(key) for key in (
+        "submaps_disconnected", "submaps_empty", "submaps_failed", "submaps_cancelled"))
     if flagged:
         status = "{} {}/{}".format(tr("capture.diag_flagged"), flagged, len(paths))
+        if global_warning:
+            status = tr("capture.diag_check") + " · " + status
     else:
         status = tr("capture.diag_check") if warning else tr("capture.diag_healthy")
     display = [f"▲ {clip} · {value} · {issue}" if issue else f"{clip} · {value}"

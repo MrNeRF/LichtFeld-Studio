@@ -6066,6 +6066,7 @@ namespace lfs::slam {
         state.submap_merge_summary.valid = true;
         state.submap_merge_summary.diagnostics = result.merge_report.diagnostics;
         state.submap_merge_summary.diagnostics.disconnected_ids = result.merge_report.disconnected_clip_ids;
+        state.submap_merge_summary.diagnostics.empty_ids = result.merge_report.empty_clip_ids;
         state.submap_merge_summary.submaps_total = result.merge_report.submaps_total;
         state.submap_merge_summary.submaps_merged = result.merge_report.submaps_merged;
         state.submap_merge_summary.submaps_disconnected = result.merge_report.submaps_disconnected;

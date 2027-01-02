@@ -618,7 +618,7 @@ namespace lfs::slam {
         bool depth_requested = false;
         std::vector<double> seam_errors, scales;
         size_t pruned = 0;
-        std::vector<uint32_t> disconnected_ids;
+        std::vector<uint32_t> disconnected_ids, empty_ids;
         size_t non_kf = 0, refined = 0, bridged = 0, fallback = 0;
         double median_error = 0;
         size_t ba_runs = 0, ba_applied = 0, rejected_cameras = 0;

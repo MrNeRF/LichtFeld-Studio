@@ -982,6 +982,7 @@ namespace lfs::python {
                             ms["depth_requested"] = d.depth_requested;
                             ms["pruned"] = d.pruned;
                             ms["disconnected_ids"] = d.disconnected_ids;
+                            ms["empty_ids"] = d.empty_ids;
                             ms["non_kf"] = d.non_kf;
                             ms["refined"] = d.refined;
                             ms["bridged"] = d.bridged;

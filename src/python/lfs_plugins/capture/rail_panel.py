@@ -1205,13 +1205,16 @@ class CaptureRailPanel(Panel):
                  d.metrics, d.distribution]
 
         def escape(text):
-            return re.sub(r"([\\|`*_\[\]~])", r"\\\1", html_lib.escape(text, quote=False))
+            # Keep filenames literal when the report is pasted into a GitHub issue.
+            escaped = html_lib.escape(text, quote=False)
+            escaped = re.sub(r"([\\|`*_\[\]~])", r"\\\1", escaped)
+            return re.sub(r"([@#])(?=\w)", r"`\1`", escaped)
 
         report = [f"- {escape(line)}" for text in lines for line in text.splitlines() if line]
         if d.clips:
             tr = lf.ui.tr
-            report.extend(["", f"| {tr('capture.diag_clips')} | {tr('capture.diag_proposed')} | {tr('capture.diag_details')} |",
-                           "| --- | ---: | --- |"])
+            headers = (tr("capture.diag_clips"), tr("capture.diag_proposed"), tr("logging.warnings_errors"))
+            report.extend(["", "| " + " | ".join(map(escape, headers)) + " |", "| --- | ---: | --- |"])
             report.extend(f"| {escape(clip)} | {value} | {escape(issue)} |" for clip, value, issue in d.clips)
         lf.ui.set_clipboard_text("\n".join(report))
 
@@ -1259,7 +1262,7 @@ class CaptureRailPanel(Panel):
         cancelled = int(ms.get("submaps_cancelled", 0) or 0)
         if cancelled > 0:
             parts.append(_tr("capture.merge_cancelled_count", "{count} cancelled").format(count=cancelled))
-        return " · ".join(parts)
+        return " ".join(" · ".join(parts).splitlines())
 
     @staticmethod
     def _merge_ba_budget_warning() -> str:

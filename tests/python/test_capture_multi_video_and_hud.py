@@ -7,6 +7,7 @@ from __future__ import annotations
 import errno
 import importlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -6125,11 +6126,14 @@ def test_merge_diagnostics_flag_and_copy_full_distribution(capture_modules, monk
         "clip_diagnostics": {77: (20, 3, False), 44: (1, 0, True)},
         "disconnected_ids": [86], "focal_lengths": [420, 480], "rejected_cameras": 1,
     }}
+    ctrl.snap["submap_merge_summary"]["disconnected_clip_names"] = ["a\nb_@team.mp4"]
+    ctrl.snap["source_video_paths"][85] = "private/a\nb_<c>&`@team #12.mp4"
     ctrl.snap["source_video_paths"][87] = "private/clip|[88].mp4"
     ctrl.frame_proposal = {"proposed_by_clip": [0 if i == 86 else 42 for i in range(88)]}
     monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
     monkeypatch.setattr(ctrl, "touch", Mock())
     copied = Mock()
+    monkeypatch.setattr(capture_modules.rail.lf.ui, "tr", lambda key: "Clips" if key == "capture.diag_clips" else key)
     monkeypatch.setattr(capture_modules.rail.lf.ui, "get_current_language", lambda: "en", raising=False)
     monkeypatch.setattr(capture_modules.rail.lf.ui, "set_clipboard_text", copied, raising=False)
     panel = capture_modules.rail.CaptureRailPanel()
@@ -6145,13 +6149,36 @@ def test_merge_diagnostics_flag_and_copy_full_distribution(capture_modules, monk
     panel._toggle_diagnostics("flagged")
     panel._copy_diagnostics()
     text = copied.call_args.args[0]
-    assert "3/88" in d.status and "4/768" in text
-    assert "| --- | ---: | --- |" in text and text.count("\n| C") == 88
+    assert "capture.diag_check" in d.status and "3/88" in d.status and "4/768" in text
+    assert r"logging.warnings\_errors" in text
+    assert "| --- | ---: | --- |" in text and len(re.findall(r"^\| C\d+ · ", text, re.M)) == 88
     assert r"| C88 · clip\|\[88\].mp4 | 42 |" in text and "private/" not in text
+    assert r"a b\_&lt;c&gt;&amp;\``@`team `#`12.mp4" in text
+    assert r"a b\_`@`team.mp4" in text
     assert "| C87 · 86.mp4 | 0 |" in text
     ctrl._proposal_future = Mock()
     assert not panel._diagnostics().distribution
     assert len(panel._diagnostics().flagged.splitlines()) == 3
+
+
+def test_merge_diagnostics_count_clips_not_segments(capture_modules):
+    summary = {"valid": True, "submaps_total": 3, "empty_ids": [1], "disconnected_ids": [2]}
+    snap = {"source_video_paths": ["a/x.mp4", "b/x.mp4", "c/y.mp4"], "submap_merge_summary": summary}
+    details = capture_modules.rail.merge_details
+    d = details(snap, None, False)
+    assert "capture.diag_flagged 2/3" in d.status
+    assert len(d.flagged.splitlines()) == 2 and "C1" not in d.flagged
+    assert "capture.submap_warn_empty" in d.flagged
+    assert "capture.diag_disconnected" in d.flagged
+    summary["global_ba_budget_exhausted"] = True
+    assert "capture.diag_check · capture.diag_flagged 2/3" in details(snap, None, False).status
+
+    single = {"source_video_paths": ["long.mp4"], "submap_merge_summary": {
+        "valid": True, "submaps_total": 4, "submaps_empty": 2, "empty_ids": [0, 0],
+        "submaps_disconnected": 1, "disconnected_ids": [0],
+    }}
+    d = details(single, {"proposed_by_clip": [420]}, False)
+    assert d.warning and not d.flagged and "420" in d.rows and "1/1" not in d.status
 
 
 def test_merge_counts_use_snapshot_order_without_frame_filter(capture_modules, monkeypatch):

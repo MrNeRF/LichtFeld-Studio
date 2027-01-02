@@ -22268,6 +22268,7 @@ TEST(SubmapMerge, ReleasesMergedSubmapMapsWhilePreservingDisconnectedSubmaps) {
     EXPECT_EQ(report.submaps_merged, 2u);
     EXPECT_EQ(report.submaps_disconnected, 1u);
     EXPECT_EQ(report.submaps_empty, 1u);
+    EXPECT_EQ(report.empty_clip_ids, (std::vector<uint32_t>{3u}));
     ASSERT_EQ(report.disconnected_clip_ids.size(), 1u);
     EXPECT_EQ(report.disconnected_clip_ids[0], 2u);
     EXPECT_TRUE(report.ba_applied);
