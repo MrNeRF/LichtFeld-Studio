@@ -26,6 +26,7 @@ _PANEL_ICONS = {
     "lfs.rendering": "adjustments",
     "lfs.training": "histogram",
     "lfs.capture_rail": "video",
+    "lfs.frame_extractor_rail": "video",
     "lfs.external_training": "gpu",
 }
 

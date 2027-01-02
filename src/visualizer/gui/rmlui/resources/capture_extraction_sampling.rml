@@ -15,7 +15,7 @@
           <label class="ex-field"><span>@tr:video_extractor.mode</span><select class="control cs-full" data-value="ex_mode"><option value="fps">@tr:video_extractor.mode_fps</option><option value="interval">@tr:video_extractor.mode_interval</option></select></label>
           <label class="ex-field" data-if="ex_mode == 'fps'"><span>@tr:video_extractor.fps_label</span><input type="text" class="control cs-full" data-value="ex_fps"/></label>
           <label class="ex-field" data-if="ex_mode == 'interval'"><span>@tr:video_extractor.interval_tooltip</span><input type="text" class="control cs-full" data-value="ex_interval"/></label>
-          <label class="ex-toggle"><input type="checkbox" data-checked="ex_sharp"/> <span>@tr:video_extractor.sharpness_filter</span></label>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_sharp" class="setting-switch"><span/></input> <span>@tr:video_extractor.sharpness_filter</span></label>
           <div data-if="ex_sharp">
           <label class="ex-field"><span>@tr:video_extractor.sharpness_algorithm</span><select class="control cs-full" data-value="ex_algorithm"><option value="combined">@tr:video_extractor.sharpness_algo_combined</option><option value="tenengrad">@tr:video_extractor.sharpness_algo_tenengrad</option><option value="laplacian">@tr:video_extractor.sharpness_algo_laplacian</option></select></label>
           <label class="ex-field"><span>@tr:video_extractor.sharpness_mode</span><select class="control cs-full" data-value="ex_strategy"><option value="threshold">@tr:video_extractor.sharpness_mode_threshold</option><option value="window">@tr:video_extractor.sharpness_mode_window</option></select></label>
