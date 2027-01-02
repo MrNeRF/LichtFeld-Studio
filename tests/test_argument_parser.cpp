@@ -4111,6 +4111,7 @@ TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidComb
         ASSERT_TRUE(parsed) << parsed.error();
         EXPECT_TRUE((*parsed)->slam_only);
         EXPECT_TRUE((*parsed)->optimization.headless);
+        EXPECT_FALSE((*parsed)->optimization.undistort);
         ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
         EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(capture_dir));
         EXPECT_EQ((*parsed)->dataset.output_path, out_dir);
@@ -4120,11 +4121,12 @@ TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidComb
 
     // 2. --slam combined with --headless works identically.
     {
-        const char* argv[]{"LichtFeld-Studio", "--slam", "--headless", "-d", cap_str.c_str(), "-o", out_str.c_str()};
+        const char* argv[]{"LichtFeld-Studio", "--slam", "--headless", "--undistort", "-d", cap_str.c_str(), "-o", out_str.c_str()};
         const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
         ASSERT_TRUE(parsed) << parsed.error();
         EXPECT_TRUE((*parsed)->slam_only);
         EXPECT_TRUE((*parsed)->optimization.headless);
+        EXPECT_TRUE((*parsed)->optimization.undistort);
         ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
     }
 
