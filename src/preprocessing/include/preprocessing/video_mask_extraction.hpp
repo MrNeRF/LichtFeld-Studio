@@ -3,6 +3,7 @@
 #pragma once
 
 #include "io/video_frame_extractor.hpp"
+#include "preprocessing/video_mask_output_paths.hpp"
 #include "preprocessing/video_masking.hpp"
 
 namespace lfs::preprocessing {
@@ -13,10 +14,8 @@ namespace lfs::preprocessing {
         VideoMaskOptions masking;
     };
 
-    [[nodiscard]] std::filesystem::path video_frames_directory(
-        const std::filesystem::path& output, bool masking);
-    [[nodiscard]] std::filesystem::path video_mask_path(
-        const std::filesystem::path& dataset, const std::filesystem::path& image_name);
+    // Returns a localization key for invalid automatic masking options.
+    [[nodiscard]] const char* video_mask_extraction_error(const VideoMaskExtractionOptions& options);
 
     // Masks one sequence on a private CUDA stream.
     [[nodiscard]] std::expected<VideoMaskReport, Error> mask_video_frames(

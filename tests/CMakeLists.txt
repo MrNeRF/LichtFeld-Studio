@@ -1986,7 +1986,10 @@ set(LFS_PYTHON_SLOW_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_asset_manager_panel.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_async_plugin_loading.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capability_thread_safety.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_multi_video_and_hud.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_scrub.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_errors.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_file_menu_recent.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_histogram_localization_regressions.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_hooks.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_hot_reload_edge_cases.py
@@ -1995,6 +1998,7 @@ set(LFS_PYTHON_SLOW_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_menubar_resources.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_operator_hot_reload.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_operator_system.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_panels_registration.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_pano_coordinate_regressions.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_plugin_callbacks.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_plugin_concurrency.py

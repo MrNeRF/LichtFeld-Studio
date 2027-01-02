@@ -182,6 +182,7 @@ namespace lfs::python {
     [[nodiscard]] LFS_PYTHON_RUNTIME_API lfs::ErrorDomain error_domain_from_string(std::string_view token) noexcept;
 
     LFS_PYTHON_RUNTIME_API void invoke_python_cleanup();
+    LFS_PYTHON_RUNTIME_API bool has_running_frame_extraction();
     LFS_PYTHON_RUNTIME_API void shutdown_python_ui_resources();
 
     // Menu interface for C++ code
@@ -332,6 +333,7 @@ namespace lfs::python {
 
         // Lifecycle
         void (*cleanup)() = nullptr;
+        bool (*has_running_frame_extraction)() = nullptr;
         void (*begin_ui_frame)() = nullptr;
         void (*tick_ui_callbacks)() = nullptr;
         bool (*dispatch_key_event)(int logical_key, int physical_key, int mods, bool repeat) = nullptr;

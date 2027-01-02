@@ -1380,3 +1380,32 @@ def test_file_export_collision_is_disabled_when_there_is_nothing_to_export(monke
     exports = _export_items(module)
     collision = next(item for item in exports if item["operator_id"].endswith("CollisionOperator"))
     assert collision.get("enabled", True) is True
+
+@pytest.mark.parametrize(
+    ("training", "extraction_only", "button_key", "action"),
+    [
+        (False, True, "menu.file.exit", "force_exit"),
+        (False, True, "common.cancel", "cancel_exit"),
+        (True, False, "exit_popup.stop_and_save", "stop_save_and_exit"),
+        (False, False, "common.save", "save_and_exit"),
+    ],
+)
+def test_exit_confirmation_includes_active_extraction(monkeypatch, training, extraction_only, button_key, action):
+    module = _load_file_menu(monkeypatch)
+    dialogs, popup, calls = [], [], []
+    monkeypatch.setitem(sys.modules, "lfs_plugins.capture.controller", SimpleNamespace(extraction_running=lambda: True))
+    monkeypatch.setattr(module, "_project_has_path", lambda: True)
+    monkeypatch.setattr(module.lf.ui, "set_exit_popup_open", popup.append, raising=False)
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", lambda *args: dialogs.append(args), raising=False)
+    monkeypatch.setattr(module.lf, action, lambda: calls.append(action), raising=False)
+
+    module._show_exit_confirmation(training, extraction_only)
+    _, message, buttons, callback = dialogs[0]
+    assert module.lf.ui.tr("exit_popup.extraction_message") in message
+    button = module.lf.ui.tr(button_key)
+    assert button in buttons
+    assert popup == [True]
+    callback(button)
+    assert popup == [True, False]
+    assert calls == [action]
+    assert len(dialogs) == 1

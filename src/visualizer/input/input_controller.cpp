@@ -3851,15 +3851,15 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
-            if (!dropped_is_dir &&
-                (extension == ".mcap" || extension == ".bag" || extension == ".insv" || extension == ".osv")) {
+            if (!dropped_is_dir && (extension == ".mcap" || extension == ".bag")) {
                 cmd::OpenSlamCapture{.path = dropped_path}.emit();
                 LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
                 return;
             }
-            if (!dropped_is_dir && lfs::io::video::is_supported_video_extension(extension)) {
-                if (isCaptureWorkflowActive()) {
+            const bool rig_video = lfs::core::is_rig_video_file_extension(extension);
+            if (!dropped_is_dir && (rig_video || lfs::io::video::is_supported_video_extension(extension))) {
+                if (!rig_video && isCaptureWorkflowActive()) {
                     cmd::OpenSlamCapture{.path = dropped_path}.emit();
                     LOG_INFO("Opening video in Capture via drag-and-drop: {}",
                              lfs::core::path_to_utf8(dropped_path.filename()));
@@ -3898,7 +3898,8 @@ namespace lfs::vis {
                 return;
             }
             if (bundle.is_clean_slam_drop()) {
-                if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
+                if (bundle.is_video_only() && (!bundle.is_plain_video_only() ||
+                                               !isCaptureWorkflowActive())) {
                     const auto primary = bundle.videos.front();
                     cmd::ChooseVideoDropAction{
                         .path = primary,
@@ -4045,7 +4046,8 @@ namespace lfs::vis {
                             continue;
                         }
                         auto bundle = lfs::core::classify_slam_capture_drop({filepath});
-                        if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
+                        if (bundle.is_video_only() && (!bundle.is_plain_video_only() ||
+                                                       !isCaptureWorkflowActive())) {
                             const auto primary = bundle.videos.front();
                             const size_t video_count = bundle.videos.size();
                             cmd::ChooseVideoDropAction{

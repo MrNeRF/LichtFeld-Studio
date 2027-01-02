@@ -50,6 +50,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -246,7 +247,8 @@ namespace lfs::vis {
             void setTabStripScroll(float value);
 
             void requestExitConfirmation(
-                bool training_in_progress = false);
+                bool training_in_progress = false,
+                bool extraction_only = false);
             void openPreferences();
             [[nodiscard]] std::expected<void, std::string> resetLayout();
             [[nodiscard]] std::expected<void, std::string> resetWindowState();
@@ -481,7 +483,9 @@ namespace lfs::vis {
             std::uint64_t synced_menu_language_generation_ = 0;
 
             // Panel layout and viewport
+            void syncUndoWorkspace();
             PanelLayoutManager panel_layout_;
+            std::optional<std::tuple<std::string, std::string, std::uint64_t>> undo_workspace_layout_;
             ViewportLayout viewport_layout_;
             float menu_toolbar_right_edge_ = 0.0f;
             bool force_exit_ = false;

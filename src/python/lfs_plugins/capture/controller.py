@@ -33,6 +33,7 @@ from .camera_director import (
     fmt_capture_date,
     fmt_clock,
 )
+from .extraction import Extraction, OUTPUT, kept_frame_intervals
 from .handoff import (
     PATH_NODE,
     PREVIEW_NODE,
@@ -42,7 +43,8 @@ from .handoff import (
     SlamHandoffMixin,
 )
 
-STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_dataset_export")
+STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam",
+          "capture.stage_dataset_export", "export.export")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
 CAMERA_COLOR_PALETTE = (
     "#38BDF8",
@@ -87,7 +89,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     review_preview_dim = 0
 
-    def __init__(self):
+    def __init__(self, *, extracting: bool = False):
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
@@ -109,6 +111,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._pointer_in_timeline = False
         self._cli_output_path = ""
         self._shutting_down = False
+        self.extraction = Extraction()
+        self.extraction.enabled = extracting
+        prefix = "lfs.frame_extractor" if extracting else "lfs.capture"
+        self.rail_panel_id = f"{prefix}_rail"
+        self.timeline_panel_id = f"{prefix}_timeline"
+        self.preview_panel_id = f"{prefix}_preview"
+        self._mask_undo_scope = f"workspace:{self.rail_panel_id}"
         self.reset()
 
     def ensure_hooks(self) -> None:
@@ -125,6 +134,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def shutdown_hooks(self) -> None:
+        self.extraction.cancel()
         if not self._registered_hooks:
             return
         self._registered_hooks = False
@@ -145,6 +155,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 log.warn(msg)
 
         self._shutting_down = True
+        self.extraction.cancel()
+        self.extraction.retain((), close_session=True)
         self._cancel_source_open()
         export_cancel = getattr(self, "dataset_export_cancel", None)
         if export_cancel is not None:
@@ -291,6 +303,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
+        self.extraction.pre_mask = True
         self.source_kind = ""
         self.metadata: dict[str, Any] = {}
         self.lenses: list[dict[str, Any]] = []
@@ -385,6 +398,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._stroke_history = None
         self._mask_edit_identity = object()
 
+        self._reset_tracking()
+        self._reset_handoff()
+
+    def _reset_tracking(self) -> None:
         # SLAM state (Stage 4)
         self.session = None
         self.publisher = None
@@ -453,6 +470,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         }
         self.cutaway_mode = "auto"
 
+    def _reset_handoff(self) -> None:
         # Stage 5 Handoff (switches straight into regular Training tab)
         self.handoff_phase = "locked"
         self.dataset_dir = ""
@@ -546,7 +564,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return rows
 
     def _confirm_capture_project(self) -> bool:
-        if not self._project_blocks_capture():
+        if self.extraction.enabled or not self._project_blocks_capture():
             return False
         if self.source is not None:
             self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
@@ -704,8 +722,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.clear_source()
 
     def clear_source(self) -> None:
-        if self.source is not None:
-            self._confirm_source_change(self.close_capture)
+        if self.source is None:
+            return
+
+        self._confirm_source_change(self.close_capture)
 
     @staticmethod
     def _default_mask_presets(is_fisheye: bool) -> dict[str, bool]:
@@ -745,7 +765,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             warning_key="capture.packed_change_warning")
 
     def source_change_blocked(self) -> bool:
-        return (self.loading or self._people_range is not None or self.operator_mask_running()
+        return (self.loading or self.extraction.future is not None or self._people_range is not None or self.operator_mask_running()
                 or self.slam_in_progress()
                 or self.handoff_phase in ("exporting", "loading", "settling", "cancelling"))
 
@@ -826,18 +846,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.clip_is_excluded(index) or not self.frame_times:
             return ()
         first, stop = self.review_clip_span(index) or (0, len(self.frame_times))
-        result = []
-        for span in self.capture_range.kept_segments(self.duration):
-            begin = bisect_left(self.frame_times, span.start - 1e-6, first, stop)
-            end = bisect_right(self.frame_times, span.end + 1e-6, begin, stop)
-            # Exclusions own their endpoints; the outer trim includes them.
-            if begin < end and not self.capture_range.is_time_kept(self.frame_times[begin]):
-                begin += 1
-            if begin < end and not self.capture_range.is_time_kept(self.frame_times[end - 1]):
-                end -= 1
-            if begin < end:
-                result.append((begin, end))
-        return tuple(result)
+        selection = self.capture_range
+        return tuple(kept_frame_intervals(self.frame_times, selection,
+                                          selection.kept_segments(self.duration), first, stop))
 
     def clip_kept_frames(self, span):
         first, stop = span
@@ -849,10 +860,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _mask_review_positions(self, index):
         if self._mask_review_revision != self.range_rev:
-            time_range = lf.capture.CaptureRange()
-            time_range.in_time = self.capture_range.in_time
-            time_range.out_time = self.capture_range.out_time
-            time_range.excluded_spans = self.capture_range.excluded_spans
+            time_range = self._copy_capture_range(timing_only=True)
             self._mask_review_frames = (
                 self._select_frames_for_lens(self.source, time_range, self._active_timeline_lens())
                 if self.source is not None
@@ -997,7 +1005,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.touch()
 
     def can_edit_range_intervals(self):
-        return (self.stage == 2 and not self.loading and self.source is not None
+        return (self.stage == 2 and not self.loading and self.extraction.future is None and self.source is not None
                 and bool(self.frame_times) and not self.clip_is_excluded(self.active_clip_index()))
 
     def selected_range_interval(self):
@@ -1126,7 +1134,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_range_interval(self, index, old, new):
         """Edit one frame-aligned interval without changing the other clips."""
-        if self.loading or self.stage != 2 or self.source is None or self.clip_is_excluded(index):
+        if self.loading or self.extraction.future is not None or self.stage != 2 or self.source is None or self.clip_is_excluded(index):
             return False
         if self.clips and not 0 <= index < len(self.clips):
             return False
@@ -1483,11 +1491,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.error = ""
 
         try:
-            lf.ui.set_main_panel_active_tab("lfs.capture_rail")
-            lf.ui.set_panel_enabled("lfs.capture_timeline", True)
-            lf.ui.set_bottom_dock_collapsed(False)
-            lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
-            self._applied_timeline = True
+            lf.ui.set_main_panel_active_tab(self.rail_panel_id)
+            if not self.extraction.enabled:
+                lf.ui.set_panel_enabled(self.timeline_panel_id, True)
+                lf.ui.set_bottom_dock_collapsed(False)
+                lf.ui.activate_bottom_dock_tab(self.timeline_panel_id)
+                self._applied_timeline = True
         except Exception:
             pass
 
@@ -1520,7 +1529,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
                 src = previous.with_videos(multi_paths, cancellation=cancellation)
             else:
-                src = lf.capture.open(multi_paths or norm, cancellation=cancellation)
+                options = {"index_variable_rate": True} if self.extraction.enabled else {}
+                src = lf.capture.open(multi_paths or norm, cancellation=cancellation, **options)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             timeline_lens = self._select_timeline_lens(src)
@@ -1597,7 +1607,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         src = self.source
         if src is None:
             return
-        if src.has_preview_point_cloud and not self._project_blocks_capture():
+        if not self.extraction.enabled and src.has_preview_point_cloud and not self._project_blocks_capture():
             def _cloud_job():
                 res = src.load_preview_point_cloud(1)
                 if res is None:
@@ -1717,6 +1727,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             try:
                 (src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips,
                  opening_input_color, opened_color) = job.result()
+                skipped = meta.get("skipped_clips", ()) if self.extraction.enabled else ()
+                skipped_detail = " · ".join(f'{clip["filename"]}: {clip["reason"]}' for clip in skipped)
+                if skipped_detail and previous_source is not None and list(previous_source.video_paths) == vpaths:
+                    raise RuntimeError(skipped_detail)
                 duration = float(src.duration)
                 source_kind = str(src.kind).split(".")[-1].lower()
                 lens_count = max(1, int(src.lens_count))
@@ -1742,7 +1756,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     suggestion = (float(a), float(b))
                 opening_clip_colors = self.clip_input_colors
                 if previous_source is not None:
-                    self.close_capture()
+                    if self.extraction.enabled:
+                        self.close_capture(keep_options=True)
+                    else:
+                        self.close_capture()
             except Exception as error:
                 self.loading = False
                 self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
@@ -1773,6 +1790,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self._sync_source_color_options()
                 self.lens_count = lens_count
                 self._timeline_lens = self._select_timeline_lens(src)
+                self.extraction.retain(self.extraction.clip_paths(self))
                 self.is_fisheye = is_fisheye
                 self.frame_count = frame_count
                 self.duration = duration
@@ -1807,12 +1825,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     self.lanes_rev += 1
                     self.range_rev += 1
                     self._start_background_analysis()
+                    active_rail = getattr(lf.ui, "get_main_panel_active_tab", lambda: self.rail_panel_id)()
+                    activate_timeline = active_rail == self.rail_panel_id
                     if initial_stage > 1:
-                        self.open_stage(min(4, int(initial_stage)))
+                        self.open_stage(min(4, int(initial_stage)), activate_timeline=activate_timeline)
+                    if self.extraction.enabled and not self.timeline_is_visible():
+                        self.show_timeline(activate=activate_timeline)
                     if auto_start:
                         self.start_slam()
                 except Exception as error:
                     self.error = lf.ui.tr("capture.err_activate_failed").format(error=error)
+                if skipped_detail and not self.error:
+                    self.error = lf.ui.tr("capture.err_open_failed").format(error=skipped_detail)
                 if remember:
                     try:
                         prefs.record_recent_capture(path)
@@ -1943,20 +1967,25 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _stop_timeline_transport(self) -> None:
         try:
-            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+            panel = lf.ui.get_panel_object(self.timeline_panel_id)
         except Exception:
             panel = None
         if panel is not None and hasattr(panel, "stop_transport"):
             panel.stop_transport()
 
-    def close_capture(self) -> None:
+    def close_capture(self, *, keep_options=False) -> None:
+        if self.source is not None:
+            lf.undo._discard_scope(self._mask_undo_scope)
+        self.extraction.cancel()
+        if not keep_options:
+            self.extraction.retain((), close_session=True)
         self._stop_timeline_transport()
         self.cancel_mask_range()
         self.invalidate_operator_mask()
         sam = self.sam
         sam.close()
         scene = lf.get_scene()
-        if scene is not None:
+        if scene is not None and not self.extraction.enabled:
             names = [PREVIEW_NODE, PATH_NODE]
             if self.publisher is not None and self.publisher.name:
                 names.append(self.publisher.name)
@@ -1964,10 +1993,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if name and scene.get_node(name) is not None:
                     scene.remove_node(name)
         handles = (self.rail_handle, self.timeline_handle, self.preview_handle, self.timeline_doc, self.rail_doc)
+        pre_mask = self.extraction.pre_mask
         self.reset()
+        if keep_options:
+            self.extraction.pre_mask = pre_mask
         if sam.busy:
             self.sam = sam
         self.rail_handle, self.timeline_handle, self.preview_handle, self.timeline_doc, self.rail_doc = handles
+        if self.extraction.enabled and not keep_options:
+            lf.ui.set_panel_enabled(self.preview_panel_id, False)
+            lf.ui.set_panel_enabled(self.timeline_panel_id, False)
         self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
@@ -1977,12 +2012,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def flow_text(self) -> str:
         if not self.capture_path:
             return lf.ui.tr("capture.no_source")
+        if self.extraction.enabled:
+            steps = 4 if self.extraction.supports_pre_mask(self) else 3
+            number = steps if self.stage == OUTPUT else self.stage
+            return f"{number}/{steps} · {self.stage_title()}"
         return f"{self.stage}/5 · {self.stage_title()}"
 
     def capture_stage_locked(self, stage: int) -> bool:
+        if stage == OUTPUT:
+            return (not self.extraction.enabled or self.source is None or self.loading
+                    or self._people_range is not None or self._active_range_job is not None)
+        if self.extraction.enabled:
+            if stage > 3 or self.extraction.future:
+                return True
+            if stage == 3 and not self.extraction.supports_pre_mask(self):
+                return True
         return self.status.get(stage) == "locked" or (stage in (1, 2, 3) and self.slam_in_progress())
 
-    def open_stage(self, n: int) -> None:
+    def open_stage(self, n: int, *, activate_timeline: bool = True) -> None:
         if self.loading:
             return
         n = int(n)
@@ -1992,6 +2039,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         prev = self.stage
         if n != prev:
+            self.extraction.proposals.clear()
             self.cancel_people()
             if prev in (4, 5):
                 self.set_hovered_legend_bucket(None)
@@ -2001,8 +2049,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self._range_draft.clear()
                 self._range_selection = None
                 self._clear_range_editor_error()
+        if self.extraction.enabled and n == OUTPUT and prev != n:
+            self.extraction.target_path = self.clips[self.active_clip_index()].get("path", "") if self.clips else ""
+        if n == OUTPUT and prev != OUTPUT:
+            self._stop_timeline_transport()
+            self.extraction.range_changed(self)
         if self.source is not None and n > prev:
-            for step in range(max(2, prev), min(4, n)):
+            first_uncompleted_stage = min(3 if n == OUTPUT else 4, n)
+            for step in range(max(2, prev), first_uncompleted_stage):
                 if self.status.get(step) == "ready":
                     self.status[step] = "done"
         self.stage = n
@@ -2019,14 +2073,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                         break
             if target is not None and target != self.frame:
                 self.seek(self.frame_times[target])
-        elif n in (1, 2):
+        elif n in (1, 2, OUTPUT):
             self.set_timeline_mode("range")
         elif n == 4 and self.slam_phase in ("starting", "running", "finishing"):
             self.set_timeline_mode("match")
         if prev == 3 and n != 3:
             self.sam.close()
         if n in (2, 3) and self.capture_path and not self.timeline_is_visible():
-            self.show_timeline()
+            self.show_timeline(activate=activate_timeline)
             return
         self.touch()
 
@@ -2458,6 +2512,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     @property
     def active_density(self) -> str:
+        if self.extraction.enabled and self.extraction.ordinary(self):
+            return "all"
         if not self.clips:
             return self.density
         first = int(self.clips[self.active_clip_index()]["start_frame"])
@@ -2621,6 +2677,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             arguments["clip_color_transforms"] = exceptions
         return arguments
 
+    def queued_source_color_arguments(self, source):
+        return self._color_arguments(self._color_plan_for(
+            "auto", {}, source.kind, source.metadata(), source.clips()))
+
     def color_arguments(self) -> dict[str, Any]:
         """Keyword arguments that make a decoder follow the current color selections."""
         return self._color_arguments(self._color_plan())
@@ -2640,7 +2700,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     and not (self.metadata or {}).get("equirectangular_tracking"))
 
     def input_color_locked(self) -> bool:
-        return self.slam_phase not in ("ready", "stopped", "error") or self.operator_mask_running()
+        return (self.slam_phase not in ("ready", "stopped", "error") or self.operator_mask_running()
+                or self.extraction.future is not None)
 
     def input_color_status(self) -> str:
         """Describe what the current selections do to the included clips."""
@@ -2720,9 +2781,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _on_effective_color_changed(self, clip_index: int | None = None) -> None:
         self.color_revision = getattr(self, "color_revision", 0) + 1
         self.displayed_color_revision = -1
+        self.extraction.color_changed(self, clip_index)
         self._stop_timeline_transport()
         try:
-            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+            panel = lf.ui.get_panel_object(self.timeline_panel_id)
         except Exception:
             panel = None
         if panel is not None and hasattr(panel, "invalidate_color_caches"):
@@ -3440,11 +3502,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
             return []
-        return (
-            self._select_frames_for_lens(self.source, self.capture_range, self._active_timeline_lens())
-            if self.source is not None
-            else []
-        )
+        if self.source is None:
+            return []
+        selection = self.capture_range
+        if self.extraction.enabled:
+            selection = self._copy_capture_range(timing_only=True)
+        return self._select_frames_for_lens(self.source, selection, self._active_timeline_lens())
 
     def kept_count(self) -> int:
         return len(self.kept_indices())
@@ -3452,11 +3515,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def kept_set(self) -> set[int]:
         return set(self.kept_indices())
 
-    def _copy_capture_range(self):
+    def _copy_capture_range(self, *, timing_only=False):
         rng = lf.capture.CaptureRange()
         rng.in_time = self.capture_range.in_time
         rng.out_time = self.capture_range.out_time
         rng.excluded_spans = list(self.capture_range.excluded_spans)
+        if timing_only:
+            return rng
         rng.density = self.capture_range.density
         rng.clip_density = list(self.capture_range.clip_density)
         if hasattr(rng, "clip_density_param") and hasattr(self.capture_range, "clip_density_param"):
@@ -3496,7 +3561,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def has_sam_edit(self) -> bool:
         clip = self._mask_clip(self.frame)
-        return clip in self.sam_seeds or any(index == clip for index, _ in self.mask_range_jobs)
+        return (clip in self.sam_seeds or any(index == clip for index, _ in self.mask_range_jobs)
+                or (self.extraction.people_masks_only(self)
+                    and any(self._mask_clip(frame) == clip for _, frame in self.sam_single)))
 
     def _set_sam_enabled(self, clip: int, enabled: bool) -> bool:
         enabled = bool(enabled)
@@ -3565,6 +3632,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return bool(
             self.source is not None
             and self.can_edit_masks()
+            and not self.extraction.people_masks_only(self)
             and self._people_range is None
             and not self.operator_mask_running()
             and not self.slam_in_progress()
@@ -4865,6 +4933,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def set_mask_tool(self, tool: str) -> None:
         if tool not in ("sam", "box", "paint", "erase"):
             return
+        if self.extraction.people_masks_only(self):
+            return
         if self.mask_edit_locked() and not (tool in ("paint", "erase") and self.can_brush_people_proposal()):
             return
         self.brush_end()
@@ -4883,6 +4953,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.touch()
 
     def set_paint_scope(self, scope: str) -> None:
+        if scope == "frame" and self.extraction.people_masks_only(self):
+            return
         if not self.mask_edit_locked() and scope in ("static", "frame"):
             self.brush_end()
             self.paint_scope = scope
@@ -5407,7 +5479,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self._static_mask_undo_labels = labels
             labels.add(display_label)
         lf.undo.push(display_label, lambda: restore(before), lambda: restore(after),
-                     scope="capture_mask", estimated_bytes=estimated_bytes)
+                     scope=self._mask_undo_scope, estimated_bytes=estimated_bytes)
 
     def _brush_buffers(self, scope, lens, frame):
         if scope == "static":
@@ -5453,6 +5525,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return False
 
     def brush_start(self, lens: int, u: float, v: float, *, erase: bool | None = None) -> None:
+        if self.extraction.people_masks_only(self):
+            return
         if self.loading or not self.mask_frame_is_kept(self.frame):
             return
         editing_people = self.can_brush_people_proposal()
@@ -5576,6 +5650,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.touch()
 
     def set_mask_preset(self, name: str, enabled: bool) -> None:
+        if self.extraction.people_masks_only(self):
+            return
         if self.loading:
             return
         if name not in self.mask_presets:
@@ -6002,17 +6078,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.touch()
 
     def build_mask_spec(self):
+        people_only = self.extraction.people_masks_only(self)
         spec = mk.build_capture_mask_spec(
-            enable_lens_circle=bool(self.mask_presets.get("circle", True) and self.is_fisheye),
-            enable_rim_occluder=bool(self.mask_presets.get("rim", False) and self.is_fisheye),
+            enable_lens_circle=bool(not people_only and self.mask_presets.get("circle", True) and self.is_fisheye),
+            enable_rim_occluder=bool(not people_only and self.mask_presets.get("rim", False) and self.is_fisheye),
             lens_count=self.lens_count,
             lens_shapes=[self._lens_shape(l) for l in range(min(2, self.lens_count))],
-            static_paint=self.static_paint,
-            static_erase=self.static_erase,
-            clip_paint=[(self._clip_span(i), paint) for i, paint in self.clip_paint.items()],
-            clip_erase=[(self._clip_span(i), erase) for i, erase in self.clip_erase.items()],
-            frame_add=self.frame_add,
-            frame_erase=self.frame_erase,
+            static_paint=[None, None] if people_only else self.static_paint,
+            static_erase=[None, None] if people_only else self.static_erase,
+            clip_paint=[] if people_only else [(self._clip_span(i), paint) for i, paint in self.clip_paint.items()],
+            clip_erase=[] if people_only else [(self._clip_span(i), erase) for i, erase in self.clip_erase.items()],
+            frame_add={} if people_only else self.frame_add,
+            frame_erase={} if people_only else self.frame_erase,
             sam_single_masks={key: mask for key, mask in self.sam_single.items() if self.sam_enabled_for(key[1])},
             range_jobs={key: job for key, job in self.mask_range_jobs.items() if self._sam_enabled_in_clip(key[0])},
             rim_occluders=self.occluders,
@@ -6062,7 +6139,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     loaded_dir_targets.add(target_lens)
                     attached_dirs.add(os.path.normcase(str(p)))
         dropped = list(getattr(self, "dropped_mask_paths", []) or [])
-        if dropped and spec is not None:
+        if not people_only and dropped and spec is not None:
             adder = getattr(spec, "add_static_lens_mask_file", None) or getattr(spec, "set_static_lens_mask_file", None)
             target_count = self.mask_target_count()
             for idx, mpath in enumerate(dropped):
@@ -6183,6 +6260,17 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.set_mask_tool(tool)
 
     def on_global_key(self, logical_key: int, physical_key: int, mods: int, repeat: bool) -> bool:
+        active_rail = lf.ui.get_main_panel_active_tab()
+        if active_rail in ("lfs.capture_rail", "lfs.frame_extractor_rail"):
+            if active_rail != self.rail_panel_id:
+                return False
+        else:
+            active_dock = lf.ui.get_bottom_dock_active_tab()
+            if active_dock in ("lfs.capture_timeline", "lfs.frame_extractor_timeline"):
+                if active_dock != self.timeline_panel_id:
+                    return False
+            elif self.extraction.enabled:
+                return False
         if not self.capture_path or repeat:
             return False
         if self.handoff_phase == "handed_off":
@@ -6223,13 +6311,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return
             mods = 0
             if event.get_bool_parameter("shift_key", False):
-                mods |= int(lf.keymap.Modifier.SHIFT)
+                mods |= lf.keymap.Modifier.SHIFT.value
             if event.get_bool_parameter("ctrl_key", False):
-                mods |= int(lf.keymap.Modifier.CTRL)
+                mods |= lf.keymap.Modifier.CTRL.value
             if event.get_bool_parameter("alt_key", False):
-                mods |= int(lf.keymap.Modifier.ALT)
+                mods |= lf.keymap.Modifier.ALT.value
             if event.get_bool_parameter("meta_key", False):
-                mods |= int(lf.keymap.Modifier.SUPER)
+                mods |= lf.keymap.Modifier.SUPER.value
             action = lf.keymap.get_action_for_key(lf.keymap.ToolMode.CAPTURE, code, mods)
             if action != lf.keymap.Action.NONE and self._dispatch_capture_action(action):
                 event.stop_propagation()
@@ -6284,6 +6372,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _is_tick_busy(self) -> bool:
         return bool(
             self.loading
+            or self.extraction.future is not None
             or self.camera.mode in ("tween", "orbit", "chase")
             or self.sam.busy
             or self._active_range_job is not None
@@ -6327,6 +6416,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
 
         changed = self._poll_jobs()
+        changed |= self.extraction.poll(self)
         changed |= self._poll_frame_decode()
 
         changed |= self._poll_sam()
@@ -6436,6 +6526,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
 
 _CONTROLLER: CaptureController | None = None
+_EXTRACTOR: CaptureController | None = None
 _SHUTTING_DOWN: bool = False
 
 
@@ -6461,8 +6552,28 @@ def get_existing() -> CaptureController | None:
 
 def shutdown() -> None:
     """Called during Python UI cleanup before process GPU teardown."""
-    global _CONTROLLER, _SHUTTING_DOWN
+    global _CONTROLLER, _EXTRACTOR, _SHUTTING_DOWN
     _SHUTTING_DOWN = True
     ctrl, _CONTROLLER = _CONTROLLER, None
-    if ctrl is not None:
-        ctrl.shutdown()
+    extractor, _EXTRACTOR = _EXTRACTOR, None
+    try:
+        if extractor is not None:
+            extractor.shutdown()
+    finally:
+        if ctrl is not None:
+            ctrl.shutdown()
+
+
+def extraction_running() -> bool:
+    return _EXTRACTOR is not None and _EXTRACTOR.extraction.future is not None and not _EXTRACTOR.extraction.future.done()
+
+
+def get_extractor() -> CaptureController:
+    global _EXTRACTOR
+    if _EXTRACTOR is None:
+        _EXTRACTOR = CaptureController(extracting=True)
+    return _EXTRACTOR
+
+
+def get_existing_extractor() -> CaptureController | None:
+    return None if _SHUTTING_DOWN else _EXTRACTOR

@@ -29,6 +29,7 @@ namespace lfs::slam {
             bool assume_equirectangular;
             io::video::VideoColorOptions color;
             std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors;
+            bool exact_video_times;
             uint64_t generation, timeline;
         };
         mutable std::mutex mutex;
@@ -320,7 +321,7 @@ namespace lfs::slam {
                         if (current.lens_count == 1) {
                             decode.video_stream_index = current.stream_indices[0];
                             panorama = metadata.report.value("equirectangular_tracking", false);
-                            decode.use_demux_timeline = panorama;
+                            decode.use_demux_timeline = panorama || input->exact_video_times;
                             video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
@@ -624,7 +625,8 @@ namespace lfs::slam {
     void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy,
                                  std::optional<PackedFisheyeSource> packed, const bool assume_equirectangular,
                                  io::video::VideoColorOptions color,
-                                 std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
+                                 std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors,
+                                 const bool exact_video_times) {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
@@ -645,7 +647,7 @@ namespace lfs::slam {
             ++d.timeline;
             d.requested_input = Impl::Input{
                 video, vendor, width, allow_proxy, packed, assume_equirectangular, std::move(color),
-                std::move(resolved_colors), d.generation, d.timeline};
+                std::move(resolved_colors), exact_video_times, d.generation, d.timeline};
             d.settled_timeline = d.timeline;
             d.settled_seek_revision = 0;
             d.requested_seek.reset();

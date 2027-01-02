@@ -433,6 +433,7 @@ def test_lazy_panel_metadata_matches_real_classes(panels_module):
     fields = (
         "id", "label", "space", "order", "template", "height_mode", "size",
         "options", "update_policy", "update_interval_ms", "style",
+        "companion_dock", "companion_preview", "hide_on_tab_close",
     )
     registered = {
         cls.__name__: cls
@@ -446,6 +447,16 @@ def test_lazy_panel_metadata_matches_real_classes(panels_module):
         assert [getattr(lazy, field) for field in fields] == [
             getattr(real, field) for field in fields
         ], spec_name
+
+    capture = registered["CaptureRailPanel"]
+    assert capture.companion_dock == "lfs.capture_timeline"
+    assert capture.companion_preview == "lfs.capture_preview"
+    assert capture.hide_on_tab_close is False
+
+    extractor = registered["FrameExtractorRailPanel"]
+    assert extractor.companion_dock == "lfs.frame_extractor_timeline"
+    assert extractor.companion_preview == "lfs.frame_extractor_preview"
+    assert extractor.hide_on_tab_close is True
 
 
 def test_lazy_panel_delegates_visibility_changes_to_the_retained_implementation(panels_module, monkeypatch):

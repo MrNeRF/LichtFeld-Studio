@@ -4,9 +4,12 @@
 #include "preprocessing/video_mask_extraction.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include <algorithm>
 #include <array>
 #include <exception>
 
@@ -21,6 +24,25 @@ namespace lfs::preprocessing {
         auto mask = dataset / "masks" / image_name;
         mask += ".png";
         return mask;
+    }
+
+    const char* video_mask_extraction_error(const VideoMaskExtractionOptions& options) {
+        if (!options.enabled)
+            return nullptr;
+
+        const auto& mask = options.masking;
+        if (mask.dilation_radius < 0 || mask.dilation_radius > 128)
+            return "video_extractor.masking_invalid_dilation";
+        if (!mask.weights.empty() && !core::native_fs::is_regular_file(mask.weights))
+            return "video_extractor.masking_invalid_model";
+        const auto valid_fov = [](const float fov) { return fov > 0 && fov < 360; };
+        if ((options.circle.radius_x > 0 && !valid_fov(mask.fisheye_fov_degrees)) ||
+            (mask.recenter_fisheye && !valid_fov(mask.view_fov_degrees)))
+            return "video_extractor.masking_invalid_fov";
+        if (mask.prompt && (mask.prompt->frame < 0 ||
+                            !std::ranges::all_of(mask.prompt->points, [](const auto& point) { return point[0] >= 0 && point[0] <= 1 && point[1] >= 0 && point[1] <= 1; })))
+            return "video_extractor.masking_invalid_seed";
+        return nullptr;
     }
 
     std::expected<VideoMaskReport, Error> mask_video_frames(const std::span<const VideoMaskFrame> frames,
@@ -42,6 +64,10 @@ namespace lfs::preprocessing {
                                                const VideoMaskExtractionOptions& options, std::string& error, std::string* warning) {
         if (warning)
             warning->clear();
+        if (const char* key = video_mask_extraction_error(options)) {
+            error = LOC(key);
+            return io::ExtractionOutcome::Failed;
+        }
         io::VideoFrameExtractor extractor;
         if (!options.enabled) {
             extractor.extract(params, error);

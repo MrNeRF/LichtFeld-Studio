@@ -745,7 +745,8 @@ namespace lfs::slam {
         const uint64_t source_frame_index,
         const int native_w,
         const int native_h,
-        const core::Tensor& base_native_mask, const AutomaticMask* refined) const {
+        const core::Tensor& base_native_mask, const AutomaticMask* refined,
+        const bool require_frame_mask) const {
         if (native_w <= 0 || native_h <= 0)
             return {};
 
@@ -761,14 +762,19 @@ namespace lfs::slam {
         const bool has_static = !(has_frame_tensor && frame->replaces_static) &&
                                 src_lens < static_lens_valid_mask.size() &&
                                 isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
+        bool expects_frame_path = false;
         const std::filesystem::path* frame_path = nullptr;
         if (src_lens < frame_mask_paths.size()) {
             const auto& paths = frame_mask_paths[src_lens];
             const auto it = paths.find(source_frame_index);
+            expects_frame_path = it != paths.end() && !it->second.empty();
             std::error_code ec;
-            if (it != paths.end() && !it->second.empty() && core::native_fs::is_regular_file(it->second, ec))
+            if (expects_frame_path && core::native_fs::is_regular_file(it->second, ec))
                 frame_path = &it->second;
         }
+
+        if (require_frame_mask && (expects_frame_path ? !frame_path : !has_frame_tensor))
+            return {};
 
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
         if (refined && (refined->frame != source_frame_index || refined->masked.size() != kAutomaticWords))
@@ -888,6 +894,9 @@ namespace lfs::slam {
                 // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
             }
         }
+        if (require_frame_mask && expects_frame_path && !applied_frame_path)
+            return {};
+
         if (active_unmask) {
             applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, active_unmask->ptr<uint8_t>(),
                                static_cast<int>(active_unmask->shape()[1]),
