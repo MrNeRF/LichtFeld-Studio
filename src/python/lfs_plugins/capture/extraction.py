@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from _lfs_path_io import Path
 import math
 from threading import Lock
+from uuid import uuid4
 
 import lichtfeld as lf
 
@@ -54,11 +55,50 @@ def clip_segments(clip, times, selection, spans, interval, follow_end=False):
     return result
 
 
+def register_extraction_capability():
+    from ..capabilities import CapabilityRegistry, CapabilitySchema
+    CapabilityRegistry.instance().register(
+        "capture.frame_extraction", _extraction_request,
+        "Run the configured Frame Extractor Output batch. Use action=start, status or cancel. "
+        "Pass the returned job_id to cancel or to check a specific run. Only the latest run is available.",
+        CapabilitySchema(properties={"action": {"type": "string", "enum": ["start", "status", "cancel"]},
+                                     "job_id": {"type": "string"}}, required=["action"]),
+        plugin_name="capture", requires_gui=False)
+
+
+def _extraction_request(args, _context):
+    from .controller import get_existing_extractor
+
+    action = args.get("action")
+    if action not in ("start", "status", "cancel") or args.keys() - {"action", "job_id"}:
+        return {"success": False, "error": "Expected action=start, status or cancel and optional job_id"}
+    studio = get_existing_extractor()
+    if studio is None:
+        return {"success": False, "error": "Open Frame Extractor first"}
+    runner = studio.extraction
+    if action == "start":
+        if "job_id" in args or runner.future is not None:
+            return {"success": False, "error": "Start requires an idle workspace and no job_id"}
+        runner.start(studio, batch=True)
+        if runner.future is None:
+            return {"success": False, "error": studio.error or "Configure the Frame Extractor Output stage first"}
+    elif ("job_id" in args or action == "cancel") and (not runner.job_id or args.get("job_id") != runner.job_id):
+        return {"success": False, "error": "Unknown frame extraction job_id"}
+    if action == "cancel":
+        runner.cancel()
+    if runner.future is not None:
+        return {"job_id": runner.job_id, "state": "cancelling" if runner.control.cancelled else "running",
+                "progress": runner.progress_fraction()}
+    return {"job_id": runner.job_id, **runner.last_run}
+
+
 class Extraction:
     def __init__(self):
         self.enabled = False
         self.options = {}
         self.results = {}
+        self.job_id = None
+        self.last_run = {"state": "idle"}
         self.proposals = {}
         self.keep_going = True
         self.output_root = ""
@@ -600,6 +640,7 @@ class Extraction:
             s.error = str(exc)
             s.touch()
             return
+        self.job_id = uuid4().hex
         self.future.add_done_callback(lambda _: lf.ui.request_redraw())
         s.touch()
 
@@ -631,6 +672,7 @@ class Extraction:
         try:
             results, proposals, resolved_settings = self.future.result()
             if s.source is None:
+                self.last_run = {"state": "cancelled"}
                 return True
             for path, (info, sampling) in resolved_settings.items():
                 self.pending_queue_settings.pop(path, None)
@@ -658,12 +700,27 @@ class Extraction:
             s.error = " · ".join(failures)
             if self.control.cancelled:
                 s.error = lf.ui.tr("video_extractor.batch_stopped")
+            # Snapshot only this run. UI results can include older clips and live review callbacks.
+            state = "failed" if failures else "completed"
+            if self.control.cancelled:
+                state = "cancelled"
+            elif proposals:
+                state = "needs_destination"
+            self.last_run = {
+                "state": state,
+                "results": {path: dict(count=r.count, warning=r.warning, error=r.error,
+                                       stopped=r.stopped, included_in=r.included_in)
+                            for path, r in results.items()},
+                "proposals": dict(self.proposals),
+            }
         except OSError as exc:
             s.error = lf.ui.tr("capture.err_export_failed").format(error=exc)
+            self.last_run = {"state": "failed", "error": s.error}
         except Exception as exc:
             message = str(exc)
             localized = message.startswith("video_extractor.")
             s.error = lf.ui.tr(message) if localized else message
+            self.last_run = {"state": "failed", "error": s.error}
         finally:
             self.future = self.control = self.open_cancellation = None
             self.running_batch_paths.clear()

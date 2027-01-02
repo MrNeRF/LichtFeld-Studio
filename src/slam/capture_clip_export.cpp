@@ -85,6 +85,8 @@ namespace lfs::slam {
                 throw std::runtime_error(probe_error);
         }
         p.rotation = ((metadata.rotation % 360 + p.rotation % 360) % 360 + 360) % 360;
+        // Reviewed masks already include the display orientation applied by RecordingPlayback.
+        job.mask_rotation = (p.rotation - metadata.rotation % 360 + 360) % 360;
         if (p.resolution_mode == io::ResolutionMode::Custom && (p.rotation == 90 || p.rotation == 270))
             std::swap(p.custom_width, p.custom_height);
         using io::video::VideoColorMode;
@@ -104,12 +106,12 @@ namespace lfs::slam {
         return job;
     }
 
-    CaptureClipExportResult runCaptureClipExport(
+    Result<CaptureClipExportResult> runCaptureClipExport(
         const PreparedCaptureClipExport& prepared,
         const std::filesystem::path& output,
         const std::function<bool()>& should_cancel,
         const std::function<void(size_t, size_t)>& progress) {
-        const auto& [params, masking, masks, frame_times, first_frame, mask_rotation, sparse_masks, tonemap_unavailable] = prepared;
+        const auto& [params, masking, masks, frame_times, first_frame, sparse_masks, mask_rotation, tonemap_unavailable] = prepared;
         auto job = params;
         job.source_frame_times = frame_times;
         auto job_options = masking;
@@ -202,14 +204,19 @@ namespace lfs::slam {
             if (reviewed_destination && result == io::ExtractionOutcome::Cancelled && frames.empty())
                 remove_empty_output();
         } catch (const std::exception& e) {
-            // LFS-CENSUS-OK(empty-catch): Return the failure with the successfully written frames.
             if (reviewed_destination) {
                 if (frames.empty())
                     remove_empty_output();
                 else if (mask_failed.load() && job.generate_metadata)
                     remove_output(job.output_dir / "extraction_metadata.json");
             }
-            return {std::move(frames), {}, e.what()};
+            return make_error({
+                .code = ErrorCode::Internal,
+                .domain = ErrorDomain::IO,
+                .user_message = e.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+                .fields = SmallFields{}.add("written_frames", static_cast<std::uint64_t>(frames.size())),
+            });
         }
         std::ranges::stable_sort(frames, [](const auto& a, const auto& b) {
             return a.timestamp != b.timestamp ? a.timestamp < b.timestamp : a.source_frame < b.source_frame;
@@ -226,6 +233,6 @@ namespace lfs::slam {
                 warning += std::vformat(LOC("video_extractor.reviewed_masks_written"), std::make_format_args(written_masks));
             }
         }
-        return {std::move(frames), std::move(warning), {}};
+        return CaptureClipExportResult{std::move(frames), std::move(warning)};
     }
 } // namespace lfs::slam

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/error.hpp"
 #include "io/video_frame_extractor.hpp"
 #include "preprocessing/video_mask_extraction.hpp"
 #include "slam/capture_mask.hpp"
@@ -16,20 +17,19 @@ namespace lfs::slam {
         std::optional<CaptureMaskSpec> masks;
         std::vector<double> frame_times;
         size_t first_frame = 0;
-        int mask_rotation = 0;
         bool sparse_masks = false;
+        int mask_rotation = 0;
         bool tonemap_unavailable = false;
     };
 
     struct CaptureClipExportResult {
         std::vector<core::ExtractedFrame> frames;
         std::string warning;
-        std::string error;
     };
 
     PreparedCaptureClipExport prepareCaptureClipExport(PreparedCaptureClipExport job);
 
-    CaptureClipExportResult runCaptureClipExport(
+    Result<CaptureClipExportResult> runCaptureClipExport(
         const PreparedCaptureClipExport& prepared,
         const std::filesystem::path& output,
         const std::function<bool()>& should_cancel,

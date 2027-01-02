@@ -13,6 +13,7 @@
 #include "io/video/log_luts.hpp"
 #include "io/video/video_color.hpp"
 #include "preprocessing/video_mask_extraction.hpp"
+#include "py_error.hpp"
 #include "py_tensor.hpp"
 #include "py_video_color.hpp"
 #include "slam/capture_clip_export.hpp"
@@ -221,7 +222,6 @@ namespace lfs::python {
             options.enabled = flag("mask");
             const bool sparse_masks = settings.contains("sparse_reviewed_masks") && flag("sparse_reviewed_masks");
             auto masks = reviewed_masks ? std::optional(*reviewed_masks) : std::nullopt;
-            const int mask_rotation = p.rotation;
             auto& mask = options.masking;
             if (options.enabled) {
                 mask.weights = core::utf8_to_path(str("model"));
@@ -249,7 +249,6 @@ namespace lfs::python {
                     std::move(masks),
                     std::move(frame_times),
                     first_frame,
-                    mask_rotation,
                     sparse_masks,
                 });
             }();
@@ -260,12 +259,22 @@ namespace lfs::python {
                     nb::gil_scoped_release release;
                     return slam::runCaptureClipExport(prepared, output, [&] { return control.stop.load(); }, [&](size_t current, size_t total) { control.update(current, total); });
                 }();
-                const auto count = result.frames.size();
-                if (!result.error.empty())
-                    throw partialExtractionError(result.error.c_str(), count);
+                if (!result) {
+                    raise_typed_python_error(result.error());
+                    nb::python_error error;
+                    for (const auto& frame : result.error().frames()) {
+                        for (const auto& field : frame.fields.entries()) {
+                            if (field.key == "written_frames")
+                                if (const auto* count = std::get_if<std::uint64_t>(&field.value))
+                                    error.value().attr("written_frames") = nb::int_(*count);
+                        }
+                    }
+                    throw error;
+                }
+                const auto count = result->frames.size();
                 if (prepared.masks)
-                    return nb::make_tuple(count, result.warning, nb::none());
-                auto review = nb::cpp_function([frames = std::move(result.frames), video = prepared.params.video_path,
+                    return nb::make_tuple(count, result->warning, nb::none());
+                auto review = nb::cpp_function([frames = std::move(result->frames), video = prepared.params.video_path,
                                                 output, weights = prepared.masking.masking.weights, run = core::generate_uuid_v4()] {
                     std::vector<std::filesystem::path> paths;
                     for (const auto& frame : frames)
@@ -273,7 +282,7 @@ namespace lfs::python {
                     if (!paths.empty())
                         core::events::cmd::OpenImagePreview{.paths = std::move(paths), .weights = weights, .frames = frames, .video = video, .output = output, .run = run}.emit();
                 });
-                return nb::make_tuple(count, result.warning, review);
+                return nb::make_tuple(count, result->warning, review);
             });
         }
     } // namespace

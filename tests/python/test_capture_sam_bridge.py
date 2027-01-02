@@ -476,6 +476,125 @@ def test_mono_sparse_reviewed_export_writes_only_matching_masks(lf, tmp_path):
     assert count == len(images) == 2
     assert [sidecar.name for sidecar in sidecars] == [images[0].name + ".png"]
     assert lf.ui.tr("video_extractor.reviewed_masks_written").format(1) in summary
+    with pytest.raises(lf.Error) as failure:
+        run(str(tmp_path), lf.capture.FrameExtractionControl())
+    assert failure.value.written_frames == 0
+    assert sorted((tmp_path / "images").glob("*.png")) == images
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_reviewed_export_applies_display_rotation_once(lf, tmp_path, rotation):
+    from collections import defaultdict
+    import shutil
+    import subprocess
+    import numpy as np
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("MOV display matrix fixture requires ffmpeg")
+
+    def transcode(*args):
+        return subprocess.check_output([ffmpeg, "-v", "error", *args])
+
+    raw, video = tmp_path / "raw.mov", tmp_path / "portrait.mov"
+    transcode("-f", "lavfi", "-i", "color=black:s=128x64:r=5:d=1",
+              "-vf", "drawbox=x=0:y=0:w=64:h=64:c=white:t=fill", "-c:v", "mpeg4", raw)
+    if b"-display_rotation" in transcode("-h", "full"):
+        transcode("-display_rotation", "90", "-i", raw, "-c", "copy", video)
+    else:
+        transcode("-i", raw, "-c", "copy", "-metadata:s:v:0", "rotate=90", video)
+    source = lf.capture.open(str(video), index_variable_rate=True)
+    times = source.frame_times()
+    preview = source.read_preview(0, 0, 128).numpy()
+    assert preview.shape == (128, 64, 3)
+    valid = np.where(preview[:, :, 0] > 127, 255, 0).astype(np.uint8)
+    masks = lf.capture.CaptureMaskSpec()
+    masks.set_frame_mask(0, 0, lf.Tensor.from_numpy(valid))
+    opts = validated({**DEFAULTS, "video": str(video), "mode": "interval", "rotation": str(rotation)},
+                     defaultdict(lambda: "setting"))
+    run = lf.capture._prepare_clip(opts, [(times[0], times[1], times[0])], masks, times, 0)
+    out = tmp_path / "export"
+    assert run(str(out), lf.capture.FrameExtractionControl())[0] == 1
+
+    def pixels(folder):
+        path = next((out / folder).glob("*.png"))
+        return np.frombuffer(transcode("-i", path, "-f", "rawvideo", "-pix_fmt", "gray", "-"), dtype=np.uint8)
+
+    image, mask = pixels("images"), pixels("masks")
+    assert 0 < np.count_nonzero(mask) < mask.size
+    np.testing.assert_array_equal(image > 127, mask > 127)
+
+
+def test_extraction_capability_controls_workspace_batch(lf, tmp_path, monkeypatch):
+    import json
+    from lfs_plugins.capabilities import CapabilityRegistry
+    from lfs_plugins.capture import controller, extraction
+
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    extraction.register_extraction_capability()
+
+    def invoke(action, **kwargs):
+        reply = registry.invoke("capture.frame_extraction", dict(action=action, **kwargs))
+        return json.loads(json.dumps(reply))
+
+    studio = controller.CaptureController(extracting=True)
+    monkeypatch.setattr(controller, "_EXTRACTOR", studio)
+    studio.touch = lambda **_: None
+    try:
+        assert not invoke("start")["success"]
+        video = str(Path(__file__).resolve().parents[1] / "fixtures" / "panorama-vfr.mp4")
+        source = lf.capture.open(video, index_variable_rate=True)
+        studio.source, studio.stage = source, extraction.OUTPUT
+        studio.source_kind, studio.lens_count = source.kind, source.lens_count
+        studio.capture_path, studio.video_paths = video, [video]
+        studio.clips = source.clips()
+        studio.frame_times = source.frame_times()
+        studio.frame_count = len(studio.frame_times)
+        studio.duration = studio.clips[0]["duration"]
+        studio.capture_range.reset(studio.duration)
+        runner = studio.extraction
+        runner.settings(studio).update(output=str(tmp_path / "out"), mode="interval", interval="3")
+        start = invoke("start")
+        assert start["success"] and start["state"] == "running", start
+        assert not invoke("start")["success"]
+        assert not invoke("cancel", job_id="stale")["success"]
+        assert not runner.control.cancelled
+        runner.future.result(timeout=15)
+        assert runner.poll(studio)
+        done = invoke("status", job_id=start["job_id"])
+        assert done["state"] == "completed", done
+        assert done["results"][video]["count"] == len(list((tmp_path / "out").rglob("*.png"))) > 0
+        conflict = invoke("start")
+        runner.future.result(timeout=15)
+        runner.poll(studio)
+        blocked = invoke("status", job_id=conflict["job_id"])
+        assert blocked["state"] == "needs_destination" and video in blocked["proposals"]
+        assert not blocked["results"]
+
+        from threading import Event
+        release = Event()
+        run = extraction.ExtractionBatch.run
+
+        def delayed(batch, progress):
+            assert release.wait(5)
+            return run(batch, progress)
+
+        monkeypatch.setattr(extraction.ExtractionBatch, "run", delayed)
+        runner.settings(studio)["output"] = str(tmp_path / "cancelled")
+        job = invoke("start")
+        try:
+            assert not invoke("cancel", job_id=start["job_id"])["success"]
+            assert invoke("cancel", job_id=job["job_id"])["state"] == "cancelling"
+        finally:
+            release.set()
+        runner.future.result(timeout=15)
+        runner.poll(studio)
+        assert invoke("status")["state"] == "cancelled"
+        assert not (tmp_path / "cancelled").exists()
+    finally:
+        studio.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def test_apply_settings_probes_an_unclicked_queued_video(lf, tmp_path):

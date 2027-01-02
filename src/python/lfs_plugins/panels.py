@@ -388,6 +388,9 @@ def _build_builtin_panel_steps(lf):
     def capture():
         from .capture import CaptureHudOverlay, CaptureRailPanel, CaptureTimelinePanel, get_controller
 
+        from .capture.extraction import register_extraction_capability
+
+        register_extraction_capability()
         lf.register_class(CaptureRailPanel)
         lf.register_class(CaptureTimelinePanel)
         lf.register_class(CaptureHudOverlay)
