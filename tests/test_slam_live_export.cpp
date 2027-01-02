@@ -3932,6 +3932,7 @@ TEST(SlamColmapExport, SynchronizedMultiVideoRigGroupsLensesPerInstantAndUsesTra
     Snapshot snap;
     snap.lens_count = 3;
     snap.video_count = 3;
+    snap.source_video_paths = {"left.mp4", "center.mp4", "right.mp4"};
     snap.image_width = 64;
     snap.image_height = 64;
     snap.fx = 50.0;
@@ -3979,6 +3980,8 @@ TEST(SlamColmapExport, SynchronizedMultiVideoRigGroupsLensesPerInstantAndUsesTra
     const auto prop = proposeDatasetKeyframes(snap, opts);
     EXPECT_EQ(prop.total_keyframes, 30u);
     ASSERT_EQ(prop.selected_camera_ids.size(), 45u); // 15 instants * 3 lenses
+    EXPECT_EQ(prop.proposed_keyframes, 15u);
+    EXPECT_EQ(prop.proposed_by_clip, (std::vector<size_t>{15, 15, 15}));
 
     // Every selected instant must include all 3 synchronized lenses, and frame 0 must be preserved.
     std::unordered_map<uint64_t, uint8_t> instant_mask;

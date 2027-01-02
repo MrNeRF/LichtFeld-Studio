@@ -316,11 +316,11 @@
         <span class="cs-result-dim">{{result_masks}}</span>
         <span class="cs-result-dim">{{result_range}}</span>
         <div class="cs-merge-summary" data-if="has_merge_summary">
-          <div class="cs-chips" data-event-click="toggle_details">
+          <button type="button" class="btn cs-chips cs-diag-header" data-event-click="toggle_details" data-attr-aria-expanded="details_open ? 'true' : 'false'">
             <span class="cs-result-dim">{{merge_summary_line}}</span>
             <span class="cs-chip" data-class-diag-alert="diag_warning">{{diag_status}}</span>
             <span class="cs-chip" data-class-is-on="details_open">@tr:capture.diag_details</span>
-          </div>
+          </button>
           <div class="cs-diag" data-if="details_open">
             <span class="cs-warn-banner-text" data-if="merge_disconnected_text != ''">{{merge_disconnected_text}}</span>
             <span class="cs-warn-banner-text" data-if="merge_ba_budget_warning != ''">{{merge_ba_budget_warning}}</span>
@@ -328,9 +328,9 @@
             <span class="cs-result-dim cs-diag-lines">{{diag_metrics}}</span>
             <span class="cs-result-dim" data-if="diag_distribution != ''">{{diag_distribution}}</span>
             <div class="cs-chips" data-if="diag_large">
-              <span class="cs-chip" data-event-click="toggle_diag_clips" data-class-is-on="diag_clips_open">@tr:capture.diag_clips</span>
-              <span class="cs-chip" data-if="diag_clips_open" data-event-click="diag_all" data-class-is-on="!diag_flagged_only">@tr:capture.diag_all</span>
-              <span class="cs-chip" data-if="diag_clips_open &amp;&amp; diag_has_flags" data-event-click="diag_flags" data-class-is-on="diag_flagged_only">@tr:capture.diag_flagged</span>
+              <button type="button" class="btn cs-chip" data-event-click="toggle_diag_clips" data-class-is-on="diag_clips_open" data-attr-aria-expanded="diag_clips_open ? 'true' : 'false'">@tr:capture.diag_clips</button>
+              <button type="button" class="btn cs-chip" data-if="diag_clips_open" data-event-click="diag_all" data-class-is-on="!diag_flagged_only" data-attr-aria-pressed="!diag_flagged_only ? 'true' : 'false'">@tr:capture.diag_all</button>
+              <button type="button" class="btn cs-chip" data-if="diag_clips_open &amp;&amp; diag_has_flags" data-event-click="diag_flags" data-class-is-on="diag_flagged_only" data-attr-aria-pressed="diag_flagged_only ? 'true' : 'false'">@tr:capture.diag_flagged</button>
             </div>
             <div class="cs-diag-scroll" data-if="diag_clips_open || (!diag_large &amp;&amp; diag_has_flags)">
               <span class="cs-result-dim cs-diag-lines">{{diag_rows}}</span>

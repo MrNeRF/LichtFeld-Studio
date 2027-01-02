@@ -188,6 +188,9 @@ body { width: 100%; height: 100%; }
 .cs-diag { display: flex; flex-direction: column; gap: 4dp; }
 .cs-diag-lines { white-space: pre-line; }
 .cs-diag-scroll { max-height: 120dp; overflow-y: auto; }
+.cs-merge-summary button { tab-index: auto; }
+.cs-diag-header span { pointer-events: none; }
+.cs-merge-summary .cs-diag-header { display: flex; padding: 0; border-width: 0; text-align: left; }
 .cs-merge-summary { display: flex; flex-direction: column; gap: 3dp; padding: 5dp 7dp; border-width: 1dp; }
 .cs-color-legend { display: flex; flex-direction: row; flex-wrap: wrap; gap: 4dp 6dp; padding: 3dp 2dp; }
 .cs-legend-item { display: flex; flex-direction: row; align-items: center; gap: 4dp; max-width: 136dp; padding: 1dp 5dp; border-width: 1dp; cursor: pointer; transition: border-color 0.12s quadratic-out, background-color 0.12s quadratic-out; }

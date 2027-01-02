@@ -2963,11 +2963,17 @@ namespace lfs::slam {
         }
 
         proposal.total_keyframes = units.size();
-        // Synced rig lenses share one exposure and therefore one count.
+        // A synchronized exposure can span several videos, or several lenses in one video.
         proposal.proposed_by_clip.resize(std::max(size_t{1}, state.source_video_paths.size()));
+        std::vector<size_t> last_exposure(proposal.proposed_by_clip.size(), units.size());
         const auto count_clip = [&](const ExposureUnit& unit) {
-            if (unit.clip_index < proposal.proposed_by_clip.size())
-                ++proposal.proposed_by_clip[unit.clip_index];
+            for (const auto* sample : unit.samples) {
+                const auto clip = sample->source_video_index;
+                if (clip < last_exposure.size() && last_exposure[clip] != unit.chrono_index) {
+                    ++proposal.proposed_by_clip[clip];
+                    last_exposure[clip] = unit.chrono_index;
+                }
+            }
         };
         proposal.total_tracked_frames = units.size();
 
