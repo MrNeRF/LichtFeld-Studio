@@ -562,7 +562,10 @@ namespace lfs::vis::gui::rml_theme {
             const ThemeColor label = blend(p.text_dim, p.text, 0.58f);
             const ThemeColor muted = blend(p.text_dim, p.text, 0.25f);
             const ThemeColor accent = blend(p.primary, p.text, is_light ? 0.32f : 0.28f);
-            const ThemeColor excluded = blend(p.warning, p.text, is_light ? 0.39f : 0.14f);
+            // Darken the light-theme warning without mixing in a cool text hue.
+            const ThemeColor excluded = is_light
+                                            ? blend(p.warning, ThemeColor{0, 0, 0, 1}, 0.38f)
+                                            : blend(p.warning, p.text, 0.14f);
             const ThemeColor field = blend(p.surface, p.background, 0.86f);
             const ThemeColor edge = blend(p.surface, p.border, 0.57f);
 
