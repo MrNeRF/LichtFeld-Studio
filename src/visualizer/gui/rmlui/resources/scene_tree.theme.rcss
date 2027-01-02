@@ -143,6 +143,7 @@ body {
 .row-icon.type-icon.dataset      { image-color: @{alpha(primary,0.90)}; }
 .row-icon.type-icon.camera       { image-color: @{alpha(text_dim,0.78)}; }
 .row-icon.type-icon.camera_group { image-color: @{alpha(primary_dim,0.80)}; }
+.row-icon.type-icon.crop_polygon,
 .row-icon.type-icon.cropbox      { image-color: @{alpha(warning,0.90)}; }
 .row-icon.type-icon.transform    { image-color: @{alpha(warning,0.90)}; }
 .row-icon.type-icon.ellipsoid    { image-color: @{alpha(info,0.90)}; }
@@ -210,12 +211,12 @@ body {
     image-color: @{alpha(text_dim,0.55)};
 }
 
-.node-icon.keyframe_group {
-    color: @{alpha(warning,0.80)};
+.row-icon.type-icon.keyframe_group {
+    image-color: @{alpha(warning,0.80)};
 }
 
-.node-icon.keyframe {
-    color: @{alpha(warning,0.90)};
+.row-icon.type-icon.keyframe {
+    image-color: @{alpha(warning,0.90)};
 }
 
 .rename-input {

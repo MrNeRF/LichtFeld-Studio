@@ -695,7 +695,7 @@ class _GizmoToolbarController:
         specs = (
             ("translate", "translation", "toolbar.translate", "Translate"),
             ("rotate", "rotation", "toolbar.rotate", "Rotate"),
-            ("scale", "bounds", "toolbar.scale", "Bounds"),
+            ("scale", "scaling", "toolbar.scale", "Bounds"),
         )
         return [
             _button_record(
@@ -847,7 +847,7 @@ class _GizmoToolbarController:
                  alignment.display_mode == lf.ui.ModelAlignmentDisplayMode.OVERLAY_LEFT, True),
                 ("right", "align.composite_right", "Overlay right", "alignment-overlay-right", "",
                  alignment.display_mode == lf.ui.ModelAlignmentDisplayMode.OVERLAY_RIGHT, True),
-                ("wipe", "align.wipe", "Drag the divider to compare both models from one camera.", "mirror-x", "",
+                ("wipe", "align.wipe", "Drag the divider to compare both models from one camera.", "action/wipe", "",
                  wipe, True),
                 ("link", link_tooltip, "Link cameras", "link", "",
                  linked, not wipe),
@@ -856,7 +856,7 @@ class _GizmoToolbarController:
         else:
             running = alignment.auto_running
             records = [
-                _button_record("align-auto", "model_alignment_auto", "", _icon_src("magnet"),
+                _button_record("align-auto", "model_alignment_auto", "", _icon_src("action/align-models"),
                                tooltip_key="align.auto_stop" if running else "align.auto",
                                tooltip_text="Stop the search" if running else "Align automatically",
                                selected=running, enabled=True),
@@ -870,8 +870,8 @@ class _GizmoToolbarController:
                                tooltip_key="align.clear", tooltip_text="Clear", enabled=True),
             ]
             controls = (
-                ("swap", "align.swap_roles" if can_swap else "align.swap_unavailable", "Swap the fixed and moving models", "",
-                 "⇄", False, can_swap),
+                ("swap", "align.swap_roles" if can_swap else "align.swap_unavailable", "Swap the fixed and moving models",
+                 "ui/swap", "", False, can_swap),
                 ("delete", "align.delete_pair", "Delete selected pair", "scene/trash", "", False, can_delete),
                 cancel,
             )
@@ -892,7 +892,7 @@ class _GizmoToolbarController:
         next_direction = auto_level and lf.ui.get_align_preview()
         records = [
             _button_record(
-                "align-auto-level", "align_auto_level", "", _icon_src("magnet"),
+                "align-auto-level", "align_auto_level", "", _icon_src("action/level"),
                 tooltip_key="align.auto_level_next" if next_direction else "align.auto_level",
                 tooltip_text="Try the next floor direction" if next_direction else "Level automatically",
                 label=_ui_label("align.auto_level_label", "Auto level"),
@@ -929,7 +929,7 @@ class _GizmoToolbarController:
                 "align-snap",
                 "align_toggle_snap",
                 "",
-                _icon_src("world"),
+                _icon_src("action/axis-snap"),
                 tooltip_key="align.snap",
                 tooltip_text="Axis snap",
                 label=_ui_label("align.snap", "Axis snap"),
@@ -940,7 +940,7 @@ class _GizmoToolbarController:
                 "align-edge-to-axis",
                 "align_toggle_edge_to_axis",
                 "",
-                _icon_src("local"),
+                _icon_src("action/edge-x"),
                 tooltip_key="align.edge_to_axis",
                 tooltip_text="Levels the plane, then turns edge 1 to 2 toward the red X arrow. Use Preview to compare.",
                 label=_ui_label("align.edge_label", "1 → 2 along X"),
@@ -1136,7 +1136,7 @@ class _GizmoToolbarController:
 
             records = []
             for mode_id, icon, label in (
-                ("selection", "bounds", "Selection"),
+                ("selection", "action/bounds-pivot", "Selection"),
                 ("individual", "local", "Individual"),
             ):
                 tooltip_key = self._SUBMODE_LOCALE_KEYS.get(f"{active_tool_id}:{mode_id}", "")
@@ -1445,7 +1445,7 @@ class _UtilityToolbarController:
     _PLUGIN_MARKETPLACE_PANEL_ID = "lfs.plugin_marketplace"
     _CAMERA_MODE_SPECS = (
         ("camera-orbit", "orbit", "toolbar.orbit_camera", "Orbit Camera"),
-        ("world", "trackball", "toolbar.free_orbit_camera", "Free Orbit Camera"),
+        ("action/free-orbit", "trackball", "toolbar.free_orbit_camera", "Free Orbit Camera"),
         ("camera-fpv", "fpv", "toolbar.fly_camera", "Fly Camera"),
         ("drone", "drone", "toolbar.drone_camera", "Drone Camera"),
         ("walk", "walk", "collision.walk", "Walk"),
@@ -2237,6 +2237,19 @@ class _ViewportToolbarController:
             if callable(request_update):
                 request_update()
 
+    # Keep the generic toolbar records available to hooks. The viewport has
+    # specific artwork for crop operations and the small selection strip.
+    _VIEWPORT_ICONS = {
+        "crop_object_buttons": {"ellipsoid": "blob", "polygon": "scene/polygon-crop"},
+        "crop_action_buttons": {"crop_fit": "action/fit", "crop_trim": "action/fit-trim"},
+        "selection_mode_buttons": {
+            "centers": "compact/select-centers",
+            "rings": "compact/select-rings",
+            **{key: "compact/" + key for key in ("rectangle", "polygon", "lasso", "box", "sphere")},
+            "color": "compact/color-picker",
+        },
+    }
+
     def _sync_records(self, name, records, doc=None):
         previous = self._record_cache.get(name)
         if previous == records:
@@ -2246,6 +2259,12 @@ class _ViewportToolbarController:
             return True
         self._record_cache[name] = records
         if self._handle:
+            if icons := self._VIEWPORT_ICONS.get(name):
+                records = [
+                    dict(record, icon_src=_icon_src(icon))
+                    if (icon := icons.get(record["value"] or record["action"])) else record
+                    for record in records
+                ]
             self._handle.update_record_list(name, records)
         return True
 

@@ -1,26 +1,4 @@
-<!--
-tags: [film, video, cinema, movie, content, entertainment, multimedia, broadcast, audio]
-category: Media
-version: "1.0"
-unicode: "eafa"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -12" />
-  <path d="M8 4l0 16" />
-  <path d="M16 4l0 16" />
-  <path d="M4 8l4 0" />
-  <path d="M4 16l4 0" />
-  <path d="M4 12l16 0" />
-  <path d="M16 8l4 0" />
-  <path d="M16 16l4 0" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 4H21M5 4V7 M19 4V7 M3 12H21 M3 19H21" stroke="currentColor" stroke-width="1.7" />
+  <path d="M8 8.5L11.5 12 8 15.5 4.5 12Z M16 15.5L19.5 19 16 22.5 12.5 19Z" stroke="none" fill="currentColor" fill-rule="evenodd"/>
 </svg>

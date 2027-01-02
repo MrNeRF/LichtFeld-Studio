@@ -159,17 +159,7 @@ button {
 #controlsWrap > #buttonsContainer .controlButton > svg {
   display: block;
   margin: auto;
-}
-#controlsWrap > #buttonsContainer .controlButton > svg > g.stroke {
-  fill: none;
-  stroke: black;
-  stroke-width: 2;
-  stroke-linejoin: round;
-  opacity: 0.4;
-}
-#controlsWrap > #buttonsContainer .controlButton > svg > g.fill {
-  fill: currentColor;
-  stroke: none;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.55));
 }
 #controlsWrap > #buttonsContainer .controlButton {
   /* camera toggle styling */

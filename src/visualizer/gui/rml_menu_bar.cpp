@@ -2014,7 +2014,7 @@ namespace lfs::vis::gui {
             };
             const NavButtonSpec kNavButtons[] = {
                 {NavMode::Orbit, "camera-orbit", 0},
-                {NavMode::Trackball, "world", 1},
+                {NavMode::Trackball, "action/free-orbit", 1},
                 {NavMode::FPV, "camera-fpv", 2},
                 {NavMode::Drone, "drone", 3},
                 {NavMode::Walk, "walk", 4},
@@ -2054,7 +2054,7 @@ namespace lfs::vis::gui {
                                           "toolbar.gaussian_rings", "Gaussian Rings",
                                           active_mode == "rings"));
             render_buttons.push_back(make("menu-render-centers", "set_render_mode", "centers",
-                                          "circle-dot", "toolbar.center_markers", "Center Markers",
+                                          "action/centers", "toolbar.center_markers", "Center Markers",
                                           active_mode == "centers"));
 
             const bool ortho = settings.orthographic;
@@ -2062,13 +2062,13 @@ namespace lfs::vis::gui {
                                               ortho ? "orthographic" : "perspective",
                                               ortho ? "toolbar.orthographic" : "toolbar.perspective",
                                               ortho ? "Orthographic" : "Perspective", ortho));
-            projection_buttons.push_back(make("menu-depth-view", "toggle_depth_view", "", "depth-map",
+            projection_buttons.push_back(make("menu-depth-view", "toggle_depth_view", "", "action/render-modes",
                                               "toolbar.render_modes", "Render Modes", settings.render_mode_controls_open));
 
             bool view_snap = false;
             if (const auto* ic = lfs::vis::InputController::instance())
                 view_snap = ic->cameraViewSnapEnabled();
-            projection_buttons.push_back(make("menu-view-snap", "toggle_camera_view_snap", "", "magnet",
+            projection_buttons.push_back(make("menu-view-snap", "toggle_camera_view_snap", "", "action/view-snap",
                                               "", "Snap Axis Views", view_snap));
         }
 

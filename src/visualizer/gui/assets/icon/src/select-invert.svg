@@ -1,16 +1,4 @@
-<!-- Derived from Tabler Icons: square-dashed. -->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M20 4 L20 20 L4 20 Z" fill="currentColor" stroke="none" />
-  <path d="M4 6v-1a1 1 0 0 1 1 -1h1m5 0h2m5 0h1a1 1 0 0 1 1 1v1m0 5v2m0 5v1a1 1 0 0 1 -1 1h-1m-5 0h-2m-5 0h-1a1 1 0 0 1 -1 -1v-1m0 -5v-2" />
-  <path d="M20 4 L4 20" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2.5 8V4Q2.5 2.5 4 2.5H8 M16 2.5H20Q21.5 2.5 21.5 4V8 M21.5 16V20Q21.5 21.5 20 21.5H16 M8 21.5H4Q2.5 21.5 2.5 20V16" stroke="currentColor" stroke-width="1.75" />
+  <path d="M6 6H18V18H6ZM6 18L18 6H6Z" stroke="none" fill="currentColor" fill-rule="evenodd"/>
 </svg>

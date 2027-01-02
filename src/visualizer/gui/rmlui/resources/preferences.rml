@@ -608,7 +608,7 @@
               <div class="preferences-binding-row preferences-control-assignment">
                 <span class="preferences-action-name">{{ binding.label }}</span>
                 <span class="preferences-binding-desc">
-                  <span data-if="binding.inherited" data-tooltip="gamepad.binding.inherited">&#x21B3; </span>
+                  <span data-if="binding.inherited" data-tooltip="gamepad.binding.inherited"><img class="ui-glyph" src="../icon/ui/inherit.png"/></span>
                   {{ binding.value }}
                   <span data-if="binding.inverted" data-tooltip="gamepad.binding.inverted"> (−)</span>
                 </span>

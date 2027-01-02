@@ -1522,9 +1522,9 @@ class ImagePreviewPanel(Panel):
         train_icon = doc.get_element_by_id("btn-toggle-training-icon")
         if train_icon:
             icon_src = (
-                "../icon/scene/unlocked.png"
+                "../icon/scene/train-on.png"
                 if node and node.training_enabled
-                else "../icon/scene/locked.png"
+                else "../icon/scene/train-off.png"
             )
             train_icon.set_attribute("src", icon_src)
 

@@ -1,3 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="3" width="6.7" height="6.7" rx="1.4" stroke="currentColor" stroke-width="1.85"/>
+  <rect x="3" y="14.3" width="6.7" height="6.7" rx="1.4" stroke="currentColor" stroke-width="1.85"/>
+  <rect x="14.3" y="3" width="6.7" height="6.7" rx="1.4" stroke="currentColor" stroke-width="1.85"/>
+  <rect x="14.3" y="14.3" width="6.7" height="6.7" rx="1.4" stroke="currentColor" stroke-width="1.85"/>
 </svg>

@@ -1,22 +1,5 @@
-<!--
-tags: [fullscreen, maximize, expand, window, size, resize, direction, content, entertainment, multimedia]
-category: Media
-version: "1.0"
-unicode: "eaea"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M4 8v-2a2 2 0 0 1 2 -2h2" />
-  <path d="M4 16v2a2 2 0 0 0 2 2h2" />
-  <path d="M16 4h2a2 2 0 0 1 2 2v2" />
-  <path d="M16 20h2a2 2 0 0 0 2 -2v-2" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 5V18M21 5V18 M6 9H18M8.9 6.3L6 9 8.9 11.7 M15.1 6.3L18 9 15.1 11.7 M3 18H21" stroke="currentColor" stroke-width="1.6" />
+  <circle cx="3" cy="18" r="2.15" fill="currentColor" stroke="none"/>
+  <circle cx="21" cy="18" r="2.15" fill="currentColor" stroke="none"/>
 </svg>

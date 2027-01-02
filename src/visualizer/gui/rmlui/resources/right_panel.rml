@@ -11,7 +11,7 @@
                 data-tooltip="ui.scroll_panel_tabs_up"
                 data-class-hidden="!tabs_overflow"
                 data-attrif-disabled="!can_scroll_tabs_up"
-                data-event-click="scroll_tabs_up()">&#9650;</button>
+                data-event-click="scroll_tabs_up()"><img class="ui-glyph" src="../icon/ui/expand.png"/></button>
         <div id="tab-edge-before" class="tab-edge"></div>
         <div id="tab-edge-after" class="tab-edge"></div>
         <div id="tab-strip-viewport">
@@ -32,7 +32,7 @@
                 data-tooltip="ui.scroll_panel_tabs_down"
                 data-class-hidden="!tabs_overflow"
                 data-attrif-disabled="!can_scroll_tabs_down"
-                data-event-click="scroll_tabs_down()">&#9660;</button>
+                data-event-click="scroll_tabs_down()"><img class="ui-glyph" src="../icon/ui/collapse.png"/></button>
     </div>
 </body>
 </rml>

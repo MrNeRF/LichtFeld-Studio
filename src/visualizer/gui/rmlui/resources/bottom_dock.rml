@@ -9,7 +9,7 @@
         <button id="tab-scroll-left" class="tab-nav"
                 data-class-hidden="!tabs_overflow"
                 data-class-disabled="!can_scroll_tabs_left"
-                data-event-click="scroll_tabs_left()">&lt;</button>
+                data-event-click="scroll_tabs_left()"><img class="ui-glyph" src="../icon/ui/left.png"/></button>
         <div id="tab-strip-viewport">
             <div data-for="tab : tabs" class="tab"
                  data-attr-id="tab.dom_id"
@@ -25,7 +25,7 @@
         <button id="tab-scroll-right" class="tab-nav"
                 data-class-hidden="!tabs_overflow"
                 data-class-disabled="!can_scroll_tabs_right"
-                data-event-click="scroll_tabs_right()">&gt;</button>
+                data-event-click="scroll_tabs_right()"><img class="ui-glyph" src="../icon/ui/right.png"/></button>
     </div>
     <div id="tab-separator">
         <div id="tab-edge-before" class="tab-edge"></div>

@@ -111,11 +111,6 @@
     border-color: @{primary};
 }
 
-.mp-icon-grid > span,
-.mp-icon-list > span {
-    background-color: @{text};
-}
-
 .mp-collapse-toggle:hover,
 .mp-collapse-toggle:focus-visible {
     color: @{primary};
@@ -200,8 +195,8 @@
     color: @{text_dim};
 }
 
-.mp-star-icon {
-    color: @{warning};
+.mp-star {
+    image-color: @{warning};
 }
 
 .card-metrics {

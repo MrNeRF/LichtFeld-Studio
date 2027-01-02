@@ -800,6 +800,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             "show_selection_multiple", lambda: self._selection_type == "multiple"
         )
 
+        model.bind_func("sort_icon", lambda: "../icon/ui/sort-down.png" if self._sort_descending else "../icon/ui/sort-up.png")
         model.bind_func("asset_list_wide", lambda: self._list_columns()["modified"])
         model.bind_func("asset_list_show_folder", lambda: self._list_columns()["folder"])
         model.bind_func("asset_list_show_size", lambda: self._list_columns()["size"])
@@ -808,6 +809,8 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
                 f"asset_list_{column}_width",
                 lambda column=column: f"{self._list_column_width(column):.1f}dp",
             )
+            field = "saved" if column == "modified" else column
+            model.bind_func(f"col_{column}_sorted", lambda field=field: self._sort_mode == field)
             label_binding = "col_" + column + "_label"
             model.bind_func(label_binding, lambda column=column: self._list_header_label(column))
         model.bind_func("asset_list_gallery_compact", lambda: self._list_columns()["gallery"] == 32)
@@ -1226,7 +1229,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             return
         self._reset_scroll()
         self._refresh_records(assets=True)
-        self._dirty_fields("sort_label", "sort_tooltip")
+        self._dirty_fields("sort_label", "sort_tooltip", "sort_icon")
         self._persist_project_manager_state()
 
     def open_sort_menu(self, _handle=None, _event=None, _args=None) -> None:
@@ -1234,11 +1237,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
     def _list_header_label(self, column: str) -> str:
         field = "saved" if column == "modified" else column
-        label = self._sort_field_label(field)
-        if self._sort_mode == field:
-            arrow = "↓" if self._sort_descending else "↑"
-            return f"{arrow} {label}" if column == "size" else f"{label} {arrow}"
-        return label
+        return self._sort_field_label(field)
 
     def sort_list_column(self, _handle=None, _event=None, args=None) -> None:
         column = str((args or [""])[0])
@@ -4504,6 +4503,8 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
                 "asset_list_show_folder",
                 "asset_list_show_size",
                 "asset_list_gallery_compact",
+                "sort_icon", "col_name_sorted", "col_gallery_sorted", "col_size_sorted",
+                "col_modified_sorted", "col_folder_sorted",
                 "col_name_label", "col_gallery_label", "col_size_label", "col_modified_label", "col_folder_label",
                 "asset_list_name_width", "asset_list_gallery_width", "asset_list_size_width",
                 "asset_list_modified_width", "asset_list_folder_width",

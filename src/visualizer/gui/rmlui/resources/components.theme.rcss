@@ -652,22 +652,17 @@ scrollbarhorizontal sliderbar:hover {
     border-color: @{border};
 }
 
-.window-minimize-line,
-.window-close-line {
-    background-color: @{text};
+.ui-glyph {
+    image-color: @{text};
 }
 
-.window-maximize-box,
-.window-restore-box {
-    border-color: @{text};
+button.window-control .window-icon,
+#close-btn .ui-glyph {
+    image-color: @{text_dim};
 }
 
-button.window-control .window-minimize-line {
-    background-color: @{text_dim};
-}
-button.window-control .window-maximize-box,
-button.window-control .window-restore-box {
-    border-color: @{text_dim};
+#close-btn:hover .ui-glyph {
+    image-color: @{error};
 }
 
 .window-pin-icon {

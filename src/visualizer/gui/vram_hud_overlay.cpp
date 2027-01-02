@@ -220,15 +220,20 @@ namespace lfs::vis::gui {
             return "gap";
         }
 
+        constexpr const char* kGoodIcon = R"(<img class="ui-glyph ledger-icon good" src="../icon/ui/good.png"/>)";
+        constexpr const char* kFlagIcon = R"(<img class="ui-glyph ledger-icon flag" src="../icon/ui/flag.png"/>)";
+        constexpr const char* kOverIcon = R"(<img class="ui-glyph ledger-icon over" src="../icon/ui/over.png"/>)";
+        constexpr const char* kInheritIcon = R"(<img class="ui-glyph ledger-icon inherit" src="../icon/ui/inherit.png"/>)";
+
         [[nodiscard]] const char* closureGlyph(
             const lfs::diagnostics::LedgerClosureState state) noexcept {
             using lfs::diagnostics::LedgerClosureState;
             switch (state) {
-            case LedgerClosureState::Closed: return "\xE2\x9C\x93";
-            case LedgerClosureState::Gap: return "\xE2\x9A\x91";
-            case LedgerClosureState::Over: return "\xE2\x80\xBC";
+            case LedgerClosureState::Closed: return kGoodIcon;
+            case LedgerClosureState::Gap: return kFlagIcon;
+            case LedgerClosureState::Over: return kOverIcon;
             }
-            return "\xE2\x9A\x91";
+            return kFlagIcon;
         }
 
         [[nodiscard]] Rml::Vector2f contextSize(Rml::ElementDocument* document) {
@@ -379,6 +384,7 @@ namespace lfs::vis::gui {
         perf_vram_free_ = nullptr;
         perf_vram_value_ = nullptr;
         perf_vram_badge_ = nullptr;
+        cached_vram_badge_.clear();
         perf_ram_process_ = nullptr;
         perf_ram_other_ = nullptr;
         perf_ram_free_ = nullptr;
@@ -1067,15 +1073,10 @@ namespace lfs::vis::gui {
                                                             ? "ui.vram_process_nvml_tooltip"
                                                             : "ui.vram_process_unavailable_tooltip"));
         if (perf_vram_badge_) {
-            // Unknown when profiler off, no standing amber GAP.
-            if (!s.ledger_valid)
-                perf_vram_badge_->SetInnerRML("\xE2\x80\x93");
-            else if (s.ledger_over)
-                perf_vram_badge_->SetInnerRML("\xE2\x80\xBC"); // ‼
-            else if (s.ledger_closed)
-                perf_vram_badge_->SetInnerRML("\xE2\x9C\x93"); // ✓
-            else
-                perf_vram_badge_->SetInnerRML("!");
+            const char* icon = "\xE2\x80\x93";
+            if (s.ledger_valid)
+                icon = s.ledger_over ? kOverIcon : (s.ledger_closed ? kGoodIcon : kFlagIcon);
+            setRawRml(perf_vram_badge_, cached_vram_badge_, std::string(icon));
         }
 
         const auto ram_process = ratio(s.ram_process_bytes, s.ram_total_bytes);
@@ -1554,8 +1555,10 @@ namespace lfs::vis::gui {
             closure_key = "ui.perf_ledger_gap";
         else if (ledger.closure == LedgerClosureState::Over)
             closure_key = "ui.perf_ledger_over";
-        setText(ledger_closure_, cached_ledger_closure_,
-                std::format("{} {}", closureGlyph(ledger.closure), LOC(closure_key)));
+        std::string closure = closureGlyph(ledger.closure);
+        closure += ' ';
+        escapeRmlInto(closure, LOC(closure_key));
+        setRawRml(ledger_closure_, cached_ledger_closure_, std::move(closure));
         if (ledger_closure_) {
             ledger_closure_->SetAttribute(
                 "class", Rml::String(std::format("perf-hud-ledger-closure {}",
@@ -1740,13 +1743,13 @@ namespace lfs::vis::gui {
             } else if (node.has_required && node.measured_bytes < node.required_bytes) {
                 badge_title = "ui.perf_over_budget";
             } else if (node.state == AttributionState::Nested) {
-                badge = "\xE2\x86\xB3";
+                badge = kInheritIcon;
                 badge_title = "ui.perf_nested_disclosure";
             } else if (node.state == AttributionState::Unjustified) {
-                badge = "\xE2\x9A\x91";
+                badge = kFlagIcon;
                 badge_title = "ui.perf_no_owner";
             }
-            setText(row.badge, row.cached_badge, std::string(badge));
+            setRawRml(row.badge, row.cached_badge, std::string(badge));
             row.badge->SetAttribute("title", Rml::String(LOC(badge_title)));
         }
     }

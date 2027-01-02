@@ -79,7 +79,7 @@ body { width: 100%; height: 100%; }
 .cs-k { font-size: 9.5dp; white-space: nowrap; }
 .cs-v { font-size: 12dp; white-space: nowrap; }
 .cs-suggest { display: flex; flex-direction: row; align-items: center; gap: 6dp; padding: 5dp 6dp 5dp 8dp; border-width: 1dp; }
-.cs-suggest-icon { font-size: 11dp; }
+.cs-suggest-icon { width: 11dp; height: 11dp; }
 .cs-suggest-text { font-size: 11dp; white-space: nowrap; }
 .cs-chip-btn { padding: 1dp 9dp; font-size: 11dp; }
 .cs-seg { display: flex; flex-direction: row; border-width: 1dp; }

@@ -1,26 +1,4 @@
-<!--
-tags: [fullscreen, exit, close, arrows, minimize, navigation, flow, movement, route, path]
-category: Arrows
-version: "1.0"
-unicode: "ea29"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M5 9l4 0l0 -4" />
-  <path d="M3 3l6 6" />
-  <path d="M5 15l4 0l0 4" />
-  <path d="M3 21l6 -6" />
-  <path d="M19 9l-4 0l0 -4" />
-  <path d="M15 9l6 -6" />
-  <path d="M19 15l-4 0l0 4" />
-  <path d="M15 15l6 6" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 9H9V4 M15 4V9H20 M15 20V15H20 M4 15H9V20" stroke="currentColor" stroke-width="1.85" />
+  <path d="M3 3L8 8 M21 3L16 8 M3 21L8 16 M21 21L16 16" stroke="currentColor" stroke-width="1.85" />
 </svg>

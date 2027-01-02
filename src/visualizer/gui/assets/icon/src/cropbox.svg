@@ -1,20 +1,4 @@
-<!--
-tags: [photo, crop, creative, artistic, visual, aesthetic, style]
-category: Design
-version: "1.0"
-unicode: "ea85"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M8 5v10a1 1 0 0 0 1 1h10" />
-  <path d="M5 8h10a1 1 0 0 1 1 1v10" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 2V18.7H22 M2 5.3H19V22" stroke="currentColor" stroke-width="1.8" />
+  <path d="M8.4 10.1L12 8 15.6 10.1V14.2L12 16.3 8.4 14.2Z M8.6 10.1L12 12 15.4 10.1 M12 12V15.9" stroke="currentColor" stroke-width="1.42" />
 </svg>

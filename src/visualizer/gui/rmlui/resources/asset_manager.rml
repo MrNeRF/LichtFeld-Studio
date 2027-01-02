@@ -39,14 +39,14 @@
                     data-event-click="set_view_mode('gallery')"
                     data-tooltip="projects.gallery.action.grid"
                     aria-label="{{view_menu_label}}">
-              <span class="asset-icon-grid"><span></span><span></span><span></span><span></span></span>
+              <img class="ui-glyph" src="../icon/layout-grid.png"/>
             </button>
             <button class="asset-button asset-button--icon asset-view-button"
                     data-class-is-active="is_list_view"
                     data-event-click="set_view_mode('list')"
                     data-tooltip="projects.gallery.action.list"
                     aria-label="{{view_menu_label}}">
-              <span class="asset-icon-list"><span></span><span></span><span></span></span>
+              <img class="ui-glyph" src="../icon/layout-list.png"/>
             </button>
           </div>
           <input id="asset-thumbnail-slider" class="asset-thumbnail-slider" type="range" min="112" max="320" step="8" data-if="is_gallery_view" data-thumbnail-size="true"
@@ -56,7 +56,7 @@
                   data-event-click="gallery_refresh"
                   data-attr-title="check_gallery_tooltip"
                   aria-label="{{check_gallery_label}}">
-            <span class="asset-check-gallery-icon" aria-hidden="true">&#x21BB;</span>
+            <img class="ui-glyph asset-check-gallery-icon" src="../icon/ui/refresh.png" aria-hidden="true"/>
             <span class="asset-button-text">{{check_gallery_label}}</span>
             <span class="gallery-checked text-muted">{{gallery_checked}}</span>
           </button>
@@ -82,11 +82,11 @@
                   data-event-click="on_import_project" data-attr-title="import_project_tooltip"
                   data-tooltip="projects.tooltip.add_existing"
                   aria-label="{{import_project_label}}">
-            <span class="asset-button-glyph">+</span>
+            <img class="ui-glyph" src="../icon/ui/add-project.png"/>
           </button>
           <button class="asset-button asset-button--icon asset-panel-close" type="button"
                   data-event-click="close_panel" data-tooltip="common.close" aria-label="{{close_label}}">
-            <span class="asset-button-glyph">&#215;</span>
+            <img class="ui-glyph" src="../icon/ui/close.png"/>
           </button>
         </div>
       </div>
@@ -127,7 +127,7 @@
                         data-class-is-stop="scan_active" data-event-click="refresh_catalog"
                         data-keymap-action="asset_refresh"
                         data-attr-data-tooltip="refresh_action_tooltip" aria-label="{{refresh_action_tooltip}}">
-                  <span class="asset-refresh-glyph" data-if="!scan_active">&#x21BB;</span>
+                  <img class="ui-glyph asset-refresh-glyph" src="../icon/ui/refresh.png" data-if="!scan_active"/>
                   <span class="asset-button-text" data-if="scan_active">{{stop_scan_label}}</span>
                 </button>
               </div>
@@ -156,11 +156,11 @@
                data-class-show-folder="asset_list_show_folder"
                data-class-gallery-compact="asset_list_gallery_compact">
             <span class="asset-list-thumb asset-list-header-spacer" aria-hidden="true"></span>
-            <span class="asset-col asset-col-name"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('name')" data-attr-title="col_name_label"><span class="asset-list-header-label">{{col_name_label}}</span></button><span class="asset-list-column-handle" data-resize="list-column:name"></span></span>
-            <span class="asset-col asset-col-size" data-class-hidden="!asset_list_show_size" data-style-width="asset_list_size_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('size')" data-attr-title="col_size_label"><span class="asset-list-header-label">{{col_size_label}}</span></button><span class="asset-list-column-handle" data-resize="list-column:size"></span></span>
-            <span class="asset-col asset-col-modified" data-class-hidden="!asset_list_wide" data-style-width="asset_list_modified_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('modified')" data-attr-title="col_modified_label"><span class="asset-list-header-label">{{col_modified_label}}</span></button><span class="asset-list-column-handle" data-resize="list-column:modified"></span></span>
-            <span class="asset-col asset-col-folder" data-class-hidden="!asset_list_show_folder" data-style-width="asset_list_folder_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('folder')" data-attr-title="col_folder_label"><span class="asset-list-header-label">{{col_folder_label}}</span></button><span class="asset-list-column-handle" data-resize="list-column:folder"></span></span>
-            <span class="asset-col asset-col-gallery" data-style-width="asset_list_gallery_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('gallery')" data-attr-title="col_gallery_label"><span class="asset-list-header-label">{{col_gallery_label}}</span><img class="asset-list-header-gallery-icon" src="../icon/gallery-cloud.png"/></button><span class="asset-list-column-handle" data-resize="list-column:gallery"></span></span>
+            <span class="asset-col asset-col-name"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('name')" data-attr-title="col_name_label"><span class="asset-list-header-label">{{col_name_label}}</span><img class="ui-glyph" data-if="col_name_sorted" data-attr-src="sort_icon"/></button><span class="asset-list-column-handle" data-resize="list-column:name"></span></span>
+            <span class="asset-col asset-col-size" data-class-hidden="!asset_list_show_size" data-style-width="asset_list_size_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('size')" data-attr-title="col_size_label"><img class="ui-glyph" data-if="col_size_sorted" data-attr-src="sort_icon"/><span class="asset-list-header-label">{{col_size_label}}</span></button><span class="asset-list-column-handle" data-resize="list-column:size"></span></span>
+            <span class="asset-col asset-col-modified" data-class-hidden="!asset_list_wide" data-style-width="asset_list_modified_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('modified')" data-attr-title="col_modified_label"><span class="asset-list-header-label">{{col_modified_label}}</span><img class="ui-glyph" data-if="col_modified_sorted" data-attr-src="sort_icon"/></button><span class="asset-list-column-handle" data-resize="list-column:modified"></span></span>
+            <span class="asset-col asset-col-folder" data-class-hidden="!asset_list_show_folder" data-style-width="asset_list_folder_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('folder')" data-attr-title="col_folder_label"><span class="asset-list-header-label">{{col_folder_label}}</span><img class="ui-glyph" data-if="col_folder_sorted" data-attr-src="sort_icon"/></button><span class="asset-list-column-handle" data-resize="list-column:folder"></span></span>
+            <span class="asset-col asset-col-gallery" data-style-width="asset_list_gallery_width"><button class="asset-button asset-button--text asset-button--toolbar24 asset-list-sort" data-event-click="sort_list_column('gallery')" data-attr-title="col_gallery_label"><span class="asset-list-header-label">{{col_gallery_label}}</span><img class="ui-glyph" data-if="col_gallery_sorted" data-attr-src="sort_icon"/><img class="asset-list-header-gallery-icon" src="../icon/gallery-cloud.png"/></button><span class="asset-list-column-handle" data-resize="list-column:gallery"></span></span>
             <span class="asset-list-menu-spacer" aria-hidden="true"></span>
           </div>
 
@@ -259,7 +259,7 @@
               <div class="asset-info-asset-layout">
                 <div class="asset-info-details">
                   <div class="inspector-header asset-info-header">
-                    <div class="inspector-title-row"><span class="inspector-title" data-attr-title="selected_asset_name">{{selected_asset_name}}</span><button class="asset-button asset-button--small-icon inspector-close" type="button" data-event-click="toggle_inspector" data-tooltip="common.close" aria-label="{{close_label}}"><span class="asset-button-glyph">&#215;</span></button></div>
+                    <div class="inspector-title-row"><span class="inspector-title" data-attr-title="selected_asset_name">{{selected_asset_name}}</span><button class="asset-button asset-button--small-icon inspector-close" type="button" data-event-click="toggle_inspector" data-tooltip="common.close" aria-label="{{close_label}}"><img class="ui-glyph" src="../icon/ui/close.png"/></button></div>
                     <span class="inspector-path" data-attr-title="selected_asset_path">{{selected_asset_path}}</span>
                     <div class="inspector-actions">
                       <button class="btn btn--primary asset-button--toolbar24" data-attr-data-asset-id="selected_asset_id" data-event-click="on_load_asset"><span>{{open_button_label}}</span></button>
@@ -351,7 +351,7 @@
                         <span class="contents-size" data-attr-title="part.size">{{part.size}}</span>
                         <button class="btn btn--secondary contents-action" data-if="part.has_action" data-attrif-disabled="part.disabled || part.action_disabled" data-event-click="contents_action(part.id, part.action)" data-attr-title="part.action_tooltip"><span>{{part.action_label}}</span></button>
                         <button class="btn btn--secondary contents-action" data-if="part.has_secondary" data-attrif-disabled="part.disabled" data-event-click="contents_action(part.id, part.secondary)" data-attr-title="part.secondary_label"><span>{{part.secondary_label}}</span></button>
-                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.removable" data-attrif-disabled="part.disabled || part.remove_disabled" data-event-click="contents_action(part.id, 'remove')" data-attr-title="part.remove_label"><span class="asset-button-glyph">&#215;</span></button>
+                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.removable" data-attrif-disabled="part.disabled || part.remove_disabled" data-event-click="contents_action(part.id, 'remove')" data-attr-title="part.remove_label"><img class="ui-glyph" src="../icon/ui/close.png"/></button>
                         <button class="asset-button asset-button--small-icon contents-remove" data-if="part.undo" data-attrif-disabled="part.disabled" data-event-click="contents_action(part.id, 'undo_remove')" data-attr-title="contents_undo_label"><img src="../icon/undo.png"/></button>
                        </div>
                        <span class="contents-detail text-muted" data-if="part.has_detail" data-attr-title="part.detail">{{part.detail}}</span>
@@ -378,7 +378,7 @@
         <div class="asset-size-menu">
           <div class="asset-size-heading">
             <span class="asset-size-title">{{thumbnail_size_label}}</span><span>{{thumbnail_size}}</span>
-            <button class="asset-button asset-button--icon asset-button--toolbar24" data-event-click="close_thumbnail_menu" data-tooltip="common.close" aria-label="{{close_label}}"><span class="asset-button-glyph">&#215;</span></button>
+            <button class="asset-button asset-button--icon asset-button--toolbar24" data-event-click="close_thumbnail_menu" data-tooltip="common.close" aria-label="{{close_label}}"><img class="ui-glyph" src="../icon/ui/close.png"/></button>
           </div>
           <div class="asset-size-controls">
             <input id="asset-thumbnail-menu-slider" class="asset-thumbnail-slider" type="range" min="112" max="320" step="8" data-thumbnail-size="true" data-value="thumbnail_size" aria-label="{{thumbnail_size_label}}"/>
@@ -392,7 +392,7 @@
           <div class="asset-quick-look-heading">
             <span class="inspector-title" data-attr-title="selected_asset_name">{{selected_asset_name}}</span>
             <button class="asset-button asset-button--small-icon" data-event-click="close_quick_look"
-                    data-tooltip="common.close" aria-label="{{close_label}}"><span class="asset-button-glyph">&#215;</span></button>
+                    data-tooltip="common.close" aria-label="{{close_label}}"><img class="ui-glyph" src="../icon/ui/close.png"/></button>
           </div>
           <div class="asset-quick-look-thumb asset-thumb-project"
                data-style-decorator="quick_look_thumbnail">

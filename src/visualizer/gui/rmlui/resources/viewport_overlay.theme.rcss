@@ -737,7 +737,11 @@
 .perf-hud-meter-fill.process { background-color: @{primary}; }
 .perf-hud-meter-fill.other { background-color: @{alpha(text_dim,0.45)}; }
 .perf-hud-meter-fill.free { background-color: @{alpha(text_dim,0.20)}; }
-.perf-hud-strip-badge { color: @{success}; }
+.ledger-icon.good { image-color: @{success}; }
+.ledger-icon.flag { image-color: @{warning}; }
+.ledger-icon.over { image-color: @{error}; }
+.ledger-icon.inherit { image-color: @{text_dim}; }
+.perf-hud-strip-badge { color: @{text_dim}; }
 .perf-hud-strip-meter.warn .perf-hud-meter-fill,
 .perf-hud-meter-fill.warn { background-color: @{warning}; }
 

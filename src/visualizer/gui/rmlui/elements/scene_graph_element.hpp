@@ -195,7 +195,6 @@ namespace lfs::vis::gui {
             Rml::Element* training_toggle_icon = nullptr;
             Rml::Element* training_mixed_mark = nullptr;
             Rml::Element* type_icon = nullptr;
-            Rml::Element* unicode_icon = nullptr;
             Rml::Element* mask_icon = nullptr;
             Rml::Element* expand_toggle = nullptr;
             Rml::Element* leaf_spacer = nullptr;

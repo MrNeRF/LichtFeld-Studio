@@ -117,37 +117,6 @@
     text-align: center;
 }
 
-.mp-icon-grid {
-    display: inline-flex;
-    flex-wrap: wrap;
-    width: 12dp;
-    height: 12dp;
-    gap: 1dp;
-    vertical-align: middle;
-}
-
-.mp-icon-grid > span {
-    display: block;
-    width: 5dp;
-    height: 5dp;
-}
-
-.mp-icon-list {
-    display: inline-flex;
-    flex-direction: column;
-    justify-content: center;
-    width: 12dp;
-    height: 12dp;
-    gap: 2dp;
-    vertical-align: middle;
-}
-
-.mp-icon-list > span {
-    display: block;
-    width: 12dp;
-    height: 1.5dp;
-}
-
 /* ── Manual URL install ───────────────────────────────────── */
 
 .mp-manual-section {
@@ -354,7 +323,8 @@ input.mp-url-input[type="text"] {
     white-space: nowrap;
 }
 
-.mp-star-icon,
+.mp-star-icon { display: none; }
+
 .mp-star-count {
     display: block;
     flex-shrink: 0;

@@ -78,19 +78,19 @@
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
                     <div id="btn-equirect" class="transport-btn text menu-button" data-tooltip="tooltip.seq_projection">
-                        <img class="transport-icon" src="../icon/world.png" /><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
+                        <img class="transport-icon" src="../icon/action/projection.png" /><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
                     <div id="btn-camera-aspect" class="transport-btn text menu-button" data-tooltip="tooltip.seq_camera_aspect">
-                        <img class="transport-icon" src="../icon/bounds.png" /><span id="camera-aspect-label">16:9</span><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
+                        <img class="transport-icon" src="../icon/action/aspect.png" /><span id="camera-aspect-label">16:9</span><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
                 </div>
                 <div id="file-controls" class="toolbar-group">
                     <div id="btn-path-menu" class="transport-btn text menu-button" data-tooltip="tooltip.seq_path_menu">
-                        <img class="transport-icon" src="../icon/scene/camera.png" />
+                        <img class="transport-icon" src="../icon/action/path-files.png" />
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
                     <div id="btn-load-sequence" class="transport-btn text menu-button" data-tooltip="tooltip.seq_ply_menu">
-                        <img class="transport-icon" src="../icon/sequencer/film-strip.png" />
+                        <img class="transport-icon" src="../icon/action/ply-files.png" />
                         <span class="transport-label">PLY</span>
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
@@ -106,7 +106,7 @@
                         <span class="transport-label export-label">@tr:scene.export</span>
                     </div>
                     <div id="btn-dock-toggle" class="transport-btn text wide" data-tooltip="tooltip.seq_undock">
-                        <img class="transport-icon" src="../icon/arrows-maximize.png" />
+                        <img class="transport-icon" src="../icon/action/undock.png" />
                     </div>
                 </div>
             </div>

@@ -1129,6 +1129,12 @@ namespace lfs::vis::gui::rml_theme {
                 "    icon-visible:          96px 48px 24px 24px;\n"
                 "    icon-dataset-temporal: 120px 48px 24px 24px;\n"
                 "    icon-splat-temporal:   0px  72px 24px 24px;\n"
+                "    icon-polygon-crop:      24px 72px 24px 24px;\n"
+                "    icon-collision:         48px 72px 24px 24px;\n"
+                "    icon-image:             72px 72px 24px 24px;\n"
+                "    icon-keyframe:          96px 72px 24px 24px;\n"
+                "    icon-train-on:         120px 72px 24px 24px;\n"
+                "    icon-train-off:          0px 96px 24px 24px;\n"
                 "}}\n\n",
                 atlas);
             result += std::format(

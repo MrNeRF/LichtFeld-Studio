@@ -189,7 +189,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         ),
         pivot_modes=(
             PivotModeDef("origin", "Origin", "circle-dot"),
-            PivotModeDef("bounds", "Bounds", "box"),
+            PivotModeDef("bounds", "Bounds", "action/bounds-pivot"),
         ),
         poll=_poll_can_transform,
     ),
@@ -209,7 +209,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         ),
         pivot_modes=(
             PivotModeDef("origin", "Origin", "circle-dot"),
-            PivotModeDef("bounds", "Bounds", "box"),
+            PivotModeDef("bounds", "Bounds", "action/bounds-pivot"),
         ),
         poll=_poll_can_transform,
     ),
@@ -229,7 +229,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         ),
         pivot_modes=(
             PivotModeDef("origin", "Origin", "circle-dot"),
-            PivotModeDef("bounds", "Bounds", "box"),
+            PivotModeDef("bounds", "Bounds", "action/bounds-pivot"),
         ),
         poll=_poll_can_transform,
     ),

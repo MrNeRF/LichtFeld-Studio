@@ -367,27 +367,17 @@ namespace lfs::vis::gui {
             case core::NodeType::DATASET: return temporal ? "icon-dataset-temporal" : "icon-dataset";
             case core::NodeType::CAMERA:
             case core::NodeType::CAMERA_GROUP: return "icon-camera";
-            case core::NodeType::CROPBOX:
-            case core::NodeType::CROP_POLYGON: return "icon-cropbox";
+            case core::NodeType::CROPBOX: return "icon-cropbox";
+            case core::NodeType::CROP_POLYGON: return "icon-polygon-crop";
             case core::NodeType::ELLIPSOID: return "icon-ellipsoid";
             case core::NodeType::MESH: return "icon-mesh";
-            case core::NodeType::COLLISION: return "icon-cropbox";
+            case core::NodeType::COLLISION: return "icon-collision";
             case core::NodeType::KEYFRAME_GROUP:
-            case core::NodeType::KEYFRAME:
+            case core::NodeType::KEYFRAME: return "icon-keyframe";
             case core::NodeType::IMAGE_GROUP:
-            case core::NodeType::IMAGE: return "";
+            case core::NodeType::IMAGE: return "icon-image";
             }
             return "";
-        }
-
-        [[nodiscard]] const char* unicodeIcon(const core::NodeType type) {
-            switch (type) {
-            case core::NodeType::KEYFRAME_GROUP:
-            case core::NodeType::KEYFRAME: return "\u25c6";
-            case core::NodeType::IMAGE_GROUP:
-            case core::NodeType::IMAGE: return "\u25a3";
-            default: return "";
-            }
         }
 
         [[nodiscard]] bool isDeletable(const core::NodeType type, const bool parent_is_dataset) {
@@ -1089,10 +1079,6 @@ namespace lfs::vis::gui {
             type_icon->SetClass("row-icon", true);
             type_icon->SetClass("type-icon", true);
             slot.type_icon = slot.content->AppendChild(std::move(type_icon));
-
-            auto unicode = doc->CreateElement("span");
-            unicode->SetClass("node-icon", true);
-            slot.unicode_icon = slot.content->AppendChild(std::move(unicode));
 
             auto mask_icon = doc->CreateElement("img");
             mask_icon->SetClass("row-icon", true);
@@ -1958,11 +1944,9 @@ namespace lfs::vis::gui {
             setCachedProperty(slot.training_toggle_icon, "display", "none");
             setCachedProperty(slot.training_mixed_mark, "display", "none");
             setCachedTypeClass(slot.type_icon, typeClass(core::NodeType::CAMERA));
-            setCachedTypeClass(slot.unicode_icon, typeClass(core::NodeType::CAMERA));
             setCachedAttribute(slot.type_icon, "sprite", "icon-camera");
             setCachedOptionalProperty(slot.type_icon, "image-color", std::nullopt);
             setCachedProperty(slot.type_icon, "display", "inline");
-            setCachedProperty(slot.unicode_icon, "display", "none");
             setCachedProperty(slot.mask_icon, "display", "none");
             setCachedProperty(slot.expand_toggle, "display", "none");
             setCachedProperty(slot.leaf_spacer, "display", "inline");
@@ -2037,7 +2021,7 @@ namespace lfs::vis::gui {
         setCachedAttribute(slot.training_toggle_icon, "data-node-id", row.node_id_text);
         setCachedProperty(slot.training_toggle_icon, "display", row.can_toggle_training ? "inline" : "none");
         setCachedAttribute(slot.training_toggle_icon, "sprite",
-                           row.training_enabled ? "icon-unlocked" : "icon-locked");
+                           row.training_enabled ? "icon-train-on" : "icon-train-off");
         const std::string training_title = row.training_mixed
                                                ? std::format("{} / {}",
                                                              lfs::core::format_count(row.training_enabled_count),
@@ -2050,28 +2034,11 @@ namespace lfs::vis::gui {
         setCachedClass(slot.training_toggle_icon, "training-mixed", row.training_mixed);
         setCachedProperty(slot.training_mixed_mark, "display", row.training_mixed ? "block" : "none");
 
-        const std::string_view icon_sprite = typeIconSprite(row.type, row.temporal_dataset || row.temporal_splat);
-        const std::string_view unicode = unicodeIcon(row.type);
         setCachedTypeClass(slot.type_icon, typeClass(row.type));
-        setCachedTypeClass(slot.unicode_icon, typeClass(row.type));
-
-        if (!icon_sprite.empty()) {
-            setCachedAttribute(slot.type_icon, "sprite", std::string(icon_sprite));
-            setCachedOptionalProperty(slot.type_icon, "image-color",
-                                      row.roi_volume ? std::optional<std::string>{"rgba(179, 77, 255, 255)"}
-                                                     : row.camera_loss_icon_color);
-            setCachedProperty(slot.type_icon, "display", "inline");
-            setCachedProperty(slot.unicode_icon, "display", "none");
-        } else if (!unicode.empty()) {
-            setCachedOptionalProperty(slot.type_icon, "image-color", std::nullopt);
-            setCachedInnerRml(slot.unicode_icon, std::string(unicode));
-            setCachedProperty(slot.unicode_icon, "display", "inline");
-            setCachedProperty(slot.type_icon, "display", "none");
-        } else {
-            setCachedOptionalProperty(slot.type_icon, "image-color", std::nullopt);
-            setCachedProperty(slot.type_icon, "display", "none");
-            setCachedProperty(slot.unicode_icon, "display", "none");
-        }
+        setCachedAttribute(slot.type_icon, "sprite", typeIconSprite(row.type, row.temporal_dataset || row.temporal_splat));
+        setCachedOptionalProperty(slot.type_icon, "image-color",
+                                  row.roi_volume ? std::optional<std::string>{"rgba(179, 77, 255, 255)"}
+                                                 : row.camera_loss_icon_color);
 
         setCachedProperty(slot.mask_icon, "display", row.has_mask ? "inline" : "none");
         setCachedClass(slot.mask_icon, "mask-inverted", row.has_mask && invert_masks_);

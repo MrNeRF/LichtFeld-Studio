@@ -12,13 +12,13 @@
       <img class="window-pin-icon" src="../icon/pin.png" />
     </button>
     <button id="minimize-btn" class="window-control" type="button" data-tooltip="ui.minimize">
-      <div class="window-icon"><div class="window-minimize-line"/></div>
+      <img class="ui-glyph window-icon window-icon-minimize" src="../icon/ui/minimize.png"/>
     </button>
     <button id="maximize-btn" class="window-control" type="button" data-tooltip="ui.maximize_window">
-      <div class="window-icon window-icon-maximize"><div class="window-maximize-box"/></div>
-      <div class="window-icon window-icon-restore"><div class="window-restore-box window-restore-back"/><div class="window-restore-box window-restore-front"/></div>
+      <img class="ui-glyph window-icon window-icon-maximize" src="../icon/ui/maximize.png"/>
+      <img class="ui-glyph window-icon window-icon-restore" src="../icon/ui/restore.png"/>
     </button>
-    <span id="close-btn">&#xD7;</span>
+    <span id="close-btn"><img class="ui-glyph" src="../icon/ui/close.png"/></span>
   </div>
   <div id="content-wrap">
     <div id="content"></div>

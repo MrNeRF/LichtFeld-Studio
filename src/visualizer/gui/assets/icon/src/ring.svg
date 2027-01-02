@@ -1,26 +1,6 @@
-<!--
-tags: [shape, line, check, circle, dashed, round, circular, geometry, form, figure]
-category: Shapes
-version: "1.26"
-unicode: "ed27"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M8.56 3.69a9 9 0 0 0 -2.92 1.95" />
-  <path d="M3.69 8.56a9 9 0 0 0 -.69 3.44" />
-  <path d="M3.69 15.44a9 9 0 0 0 1.95 2.92" />
-  <path d="M8.56 20.31a9 9 0 0 0 3.44 .69" />
-  <path d="M15.44 20.31a9 9 0 0 0 2.92 -1.95" />
-  <path d="M20.31 15.44a9 9 0 0 0 .69 -3.44" />
-  <path d="M20.31 8.56a9 9 0 0 0 -1.95 -2.92" />
-  <path d="M15.44 3.69a9 9 0 0 0 -3.44 -.69" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <ellipse cx="7.6" cy="8.1" rx="5.529999999999999" ry="2.1799999999999997" transform="rotate(-38 7.6 8.1)" stroke="currentColor" stroke-width="1.48"/>
+  <ellipse cx="17.85" cy="7.3" rx="3.6300000000000003" ry="1.73" transform="rotate(54 17.85 7.3)" stroke="currentColor" stroke-width="1.48"/>
+  <ellipse cx="14.8" cy="16.1" rx="6.33" ry="2.3899999999999997" transform="rotate(17 14.8 16.1)" stroke="currentColor" stroke-width="1.48"/>
+  <ellipse cx="5.1" cy="17.7" rx="2.93" ry="1.4500000000000002" transform="rotate(-54 5.1 17.7)" stroke="currentColor" stroke-width="1.48"/>
 </svg>

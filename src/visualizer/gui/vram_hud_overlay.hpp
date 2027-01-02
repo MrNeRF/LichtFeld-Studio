@@ -161,6 +161,7 @@ namespace lfs::vis::gui {
         Rml::Element* perf_vram_free_ = nullptr;
         Rml::Element* perf_vram_value_ = nullptr;
         Rml::Element* perf_vram_badge_ = nullptr;
+        std::string cached_vram_badge_;
         Rml::Element* perf_ram_process_ = nullptr;
         Rml::Element* perf_ram_other_ = nullptr;
         Rml::Element* perf_ram_free_ = nullptr;

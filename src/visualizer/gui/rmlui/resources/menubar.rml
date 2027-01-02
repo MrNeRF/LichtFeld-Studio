@@ -89,30 +89,20 @@
                      class="icon-btn menu-window-btn"
                      data-action="window_minimize"
                      title="@tr:ui.minimize">
-                    <div class="window-icon window-icon-minimize">
-                        <div class="window-minimize-line"></div>
-                    </div>
+                    <img class="ui-glyph window-icon window-icon-minimize" src="../icon/ui/minimize.png"/>
                 </div>
                 <div id="menu-window-maximize"
                      class="icon-btn menu-window-btn"
                      data-action="window_toggle_maximize"
                      title="@tr:ui.maximize_window">
-                    <div class="window-icon window-icon-maximize">
-                        <div class="window-maximize-box"></div>
-                    </div>
-                    <div class="window-icon window-icon-restore">
-                        <div class="window-restore-box window-restore-back"></div>
-                        <div class="window-restore-box window-restore-front"></div>
-                    </div>
+                    <img class="ui-glyph window-icon window-icon-maximize" src="../icon/ui/maximize.png"/>
+                    <img class="ui-glyph window-icon window-icon-restore" src="../icon/ui/restore.png"/>
                 </div>
                 <div id="menu-window-close"
                      class="icon-btn menu-window-btn menu-window-close"
                      data-action="window_close"
                      title="@tr:common.close">
-                    <div class="window-icon window-icon-close">
-                        <div class="window-close-line window-close-line-a"></div>
-                        <div class="window-close-line window-close-line-b"></div>
-                    </div>
+                    <img class="ui-glyph window-icon window-icon-close" src="../icon/ui/close.png"/>
                 </div>
             </div>
         </div>

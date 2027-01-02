@@ -939,7 +939,7 @@ class PluginMarketplacePanel(Panel):
         tooltip = escape(f"{lf.ui.tr('plugin_marketplace.stars')}: {count}", quote=True)
         return (
             f'<span class="mp-stars" title="{tooltip}">'
-            '<span class="mp-star-icon">★</span>'
+            '<span class="mp-star-icon">★</span><img class="ui-glyph mp-star" src="../icon/ui/star.png"/>'
             f'<span class="mp-star-count">{escape(count)}</span></span>'
         )
 

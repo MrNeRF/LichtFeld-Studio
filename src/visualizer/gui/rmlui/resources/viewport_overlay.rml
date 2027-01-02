@@ -6,19 +6,19 @@
     <div id="left-frame-border" class="viewport-frame-border"></div>
     <div id="viewport-content">
     <button id="left-side-dock-toggle" data-tooltip="input_settings.action.toggle_left_dock" class="btn side-dock-toggle left hidden">
-        <span class="side-dock-grip"></span><span class="dock-collapse-arrow">‹</span><span class="dock-expand-arrow">›</span>
+        <span class="side-dock-grip"></span><span class="dock-collapse-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/left.png"/></span><span class="dock-expand-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/right.png"/></span>
     </button>
     <button id="right-side-dock-toggle" data-tooltip="input_settings.action.toggle_right_dock" class="btn side-dock-toggle right hidden">
-        <span class="side-dock-grip"></span><span class="dock-collapse-arrow">›</span><span class="dock-expand-arrow">‹</span>
+        <span class="side-dock-grip"></span><span class="dock-collapse-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/right.png"/></span><span class="dock-expand-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/left.png"/></span>
     </button>
     <button id="bottom-dock-toggle" data-tooltip="input_settings.action.toggle_bottom_dock" class="btn side-dock-toggle bottom hidden">
-        <span class="side-dock-grip"></span><span class="dock-collapse-arrow">⌄</span><span class="dock-expand-arrow">⌃</span>
+        <span class="side-dock-grip"></span><span class="dock-collapse-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/down.png"/></span><span class="dock-expand-arrow"><img class="ui-glyph dock-glyph" src="../icon/ui/up.png"/></span>
     </button>
     <button id="bottom-dock-corner-left" class="btn side-dock-toggle dock-corner left hidden">
-        <span class="side-dock-grip"></span><span class="corner-outward">‹</span><span class="corner-down">⌄</span>
+        <span class="side-dock-grip"></span><span class="corner-outward"><img class="ui-glyph dock-glyph" src="../icon/ui/left.png"/></span><span class="corner-down"><img class="ui-glyph dock-glyph" src="../icon/ui/down.png"/></span>
     </button>
     <button id="bottom-dock-corner-right" class="btn side-dock-toggle dock-corner right hidden">
-        <span class="side-dock-grip"></span><span class="corner-outward">›</span><span class="corner-down">⌄</span>
+        <span class="side-dock-grip"></span><span class="corner-outward"><img class="ui-glyph dock-glyph" src="../icon/ui/right.png"/></span><span class="corner-down"><img class="ui-glyph dock-glyph" src="../icon/ui/down.png"/></span>
     </button>
     <div id="gamepad-navigation-indicator" class="comparison-name gamepad-navigation-indicator hidden">
         <div class="gamepad-indicator-heading">
@@ -55,18 +55,18 @@
 
     <div id="ply-source-transport" class="hidden">
         <button id="ply-source-first" class="transport-btn" data-tooltip="sequencer.source_first"><img class="transport-icon" src="../icon/sequencer/skip-back.png" /></button>
-        <button id="ply-source-previous" class="transport-btn" data-tooltip="sequencer.source_previous"><img class="transport-icon" src="../icon/sequencer/step-back.png" /></button>
+        <button id="ply-source-previous" class="transport-btn" data-tooltip="sequencer.source_previous"><img class="transport-icon" src="../icon/action/previous-frame.png" /></button>
         <button id="ply-source-play" class="transport-btn" data-tooltip="tooltip.seq_play">
             <img id="ply-source-play-icon" class="transport-icon" src="../icon/sequencer/play.png" />
         </button>
-        <button id="ply-source-next" class="transport-btn" data-tooltip="sequencer.source_next"><img class="transport-icon" src="../icon/sequencer/step-forward.png" /></button>
+        <button id="ply-source-next" class="transport-btn" data-tooltip="sequencer.source_next"><img class="transport-icon" src="../icon/action/next-frame.png" /></button>
         <button id="ply-source-last" class="transport-btn" data-tooltip="sequencer.source_last"><img class="transport-icon" src="../icon/sequencer/skip-forward.png" /></button>
         <input id="ply-source-frame" type="range" min="0" max="1" step="1" value="0" />
         <div class="ply-transport-field">
             <input id="ply-source-frame-number" step="1" min="1" type="text" data-tooltip="sequencer.source_frame_number" />
             <span id="ply-source-frame-total" />
         </div>
-        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/sequencer/rotate-ccw.png" /></button>
+        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/action/reverse.png" /></button>
         <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
         <div class="ply-transport-field">
             <input id="ply-source-fps" step="1" min="1" type="text" data-tooltip="sequencer.source_sampling_fps" />
@@ -1358,7 +1358,7 @@
                 <span class="perf-hud-strip-title">@tr:ui.perf_hud_title</span>
                 <span id="perf-hud-strip-rate" class="perf-hud-strip-rate"></span>
                 <span id="vram-hud-strip-health" class="vram-hud-health"></span>
-                <span class="perf-hud-strip-chevron" title="@tr:ui.perf_expand">⌄</span>
+                <span class="perf-hud-strip-chevron" title="@tr:ui.perf_expand"><img class="ui-glyph dock-glyph" src="../icon/ui/down.png"/></span>
             </div>
             <div class="perf-hud-strip-meter" data-perf-tab="ledger" title="@tr:ui.perf_this_process">
                 <span class="perf-hud-strip-label">VRAM</span>
@@ -1399,7 +1399,7 @@
                     <span id="vram-hud-health" class="vram-hud-health"></span>
                     <span id="vram-hud-throughput" class="vram-hud-throughput hidden"></span>
                     <span id="vram-hud-iteration" class="vram-hud-iteration"></span>
-                    <span class="perf-hud-card-chevron" data-perf-toggle-expanded="true" title="@tr:ui.perf_collapse">⌃</span>
+                    <span class="perf-hud-card-chevron" data-perf-toggle-expanded="true" title="@tr:ui.perf_collapse"><img class="ui-glyph dock-glyph" src="../icon/ui/up.png"/></span>
                 </span>
             </div>
             <div id="vram-hud-tabs" class="vram-hud-tabs">
@@ -1537,7 +1537,7 @@
         <div class="viewport-transfer-header">
             <span class="viewport-transfer-heading">@tr:gallery.transfer.title</span>
             <button class="btn btn--secondary viewport-transfer-toggle" data-event-click="gallery_transfer_action('toggle')" data-attr-title="gallery_transfer_toggle_label">{{gallery_transfer_toggle_icon}}</button>
-            <button class="btn btn--secondary viewport-transfer-toggle" data-event-click="gallery_transfer_action('close')" data-attr-title="gallery_transfer_close_label">×</button>
+            <button class="btn btn--secondary viewport-transfer-toggle" data-event-click="gallery_transfer_action('close')" data-attr-title="gallery_transfer_close_label"><img class="ui-glyph" src="../icon/ui/close.png"/></button>
         </div>
         <span class="text-muted viewport-transfer-summary">{{gallery_transfer_header}}</span>
         <div class="viewport-transfer-list" data-class-hidden="!gallery_transfer_expanded">

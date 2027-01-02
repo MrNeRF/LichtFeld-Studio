@@ -1,18 +1,6 @@
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="m3 7 5 5-5 5V7" />
-  <path d="m21 7-5 5 5 5V7" />
-  <path d="M12 20v2" />
-  <path d="M12 14v2" />
-  <path d="M12 8v2" />
-  <path d="M12 2v2" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <g transform="rotate(-45 12 12)">
+  <path d="M12 1V23" stroke="currentColor" stroke-width="1.7" stroke-dasharray="2.7 2.1"/>
+  <path d="M8 4L3.5 9V18L8 13Z M16 4L20.5 9V18L16 13Z" stroke="currentColor" stroke-width="1.8" />
+  </g>
 </svg>

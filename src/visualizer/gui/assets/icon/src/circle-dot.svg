@@ -1,20 +1,5 @@
-<!--
-tags: [crosshair, shape, geometry, circle, dot, round, circular, form, figure, pattern]
-category: Shapes
-version: "1.49"
-unicode: "efb1"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
-  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="7.35" stroke="currentColor" stroke-width="1.85"/>
+  <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>
+  <path d="M12 2V5M12 19V22M2 12H5M19 12H22" stroke="currentColor" stroke-width="1.85" />
 </svg>

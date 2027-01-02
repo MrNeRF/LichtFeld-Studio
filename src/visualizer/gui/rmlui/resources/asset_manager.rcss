@@ -92,12 +92,6 @@
     white-space: nowrap;
 }
 
-.asset-button-glyph {
-    display: block;
-    font-size: 18dp;
-    line-height: 20dp;
-}
-
 .asset-panel-close {
     position: absolute;
     top: 8dp;
@@ -241,35 +235,6 @@
 
 .asset-view-toggle-icons {
     flex-shrink: 0;
-}
-
-.asset-icon-grid {
-    display: inline-flex;
-    flex-wrap: wrap;
-    width: 11dp;
-    height: 11dp;
-    gap: 1dp;
-}
-
-.asset-icon-grid > span {
-    display: block;
-    width: 5dp;
-    height: 5dp;
-}
-
-.asset-icon-list {
-    display: inline-flex;
-    flex-direction: column;
-    justify-content: center;
-    width: 11dp;
-    height: 11dp;
-    gap: 2dp;
-}
-
-.asset-icon-list > span {
-    display: block;
-    width: 11dp;
-    height: 1.5dp;
 }
 
 .asset-refresh-button img {
@@ -1061,11 +1026,12 @@
 .asset-shell.is-medium .asset-add-existing-icon { display: inline-flex; }
 
 /* The header and rows share one browser column grid at every UI scale. */
-.asset-list-sort { box-sizing: border-box; display: block; width: 100%; min-width: 0; max-width: none; height: 24dp; min-height: 24dp; max-height: 24dp; padding: 0; margin: 0; border-width: 0; background-color: transparent; text-align: left; font-size: 12dp; cursor: pointer; }
+.asset-list-sort { box-sizing: border-box; display: flex; flex-direction: row; align-items: center; width: 100%; min-width: 0; max-width: none; height: 24dp; min-height: 24dp; max-height: 24dp; padding: 0; margin: 0; border-width: 0; background-color: transparent; text-align: left; font-size: 12dp; cursor: pointer; }
 .asset-col-size .asset-list-sort { text-align: right; }
 .asset-list-header .asset-col.hidden, .asset-list-row .asset-col.hidden { display: none; }
 .asset-list-header-gallery-icon { display: none; }
-.asset-list-header.gallery-compact .asset-col-gallery .asset-list-header-label { display: none; }
+.asset-list-header.gallery-compact .asset-col-gallery .asset-list-header-label,
+.asset-list-header.gallery-compact .asset-col-gallery .ui-glyph { display: none; }
 .asset-list-header.gallery-compact .asset-list-header-gallery-icon { display: block; width: 16dp; height: 16dp; margin: 4dp; }
 .asset-scroll-shell-list.gallery-compact .asset-col-gallery { justify-content: center; gap: 0; }
 .asset-list-header.gallery-compact .asset-col-gallery .asset-list-column-handle { display: none; }

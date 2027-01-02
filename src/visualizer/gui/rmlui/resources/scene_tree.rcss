@@ -288,15 +288,6 @@ scene-graph,
     transition: image-color 0.12s quadratic-out;
 }
 
-/* Fallback Unicode node icons (keyframe etc. without PNG) */
-.node-icon {
-    display: inline;
-    width: 16dp;
-    font-size: 12dp;
-    text-align: center;
-    margin-right: 4dp;
-}
-
 .row-icon.trash-icon {
     width: 14dp;
     height: 14dp;

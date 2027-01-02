@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-  <ellipse cx="8.5" cy="9" rx="5" ry="2.4" transform="rotate(-35 8.5 9)" />
-  <ellipse cx="16.5" cy="8" rx="3.6" ry="1.8" transform="rotate(55 16.5 8)" />
-  <ellipse cx="14" cy="15.5" rx="5.6" ry="2.4" transform="rotate(15 14 15.5)" />
-  <ellipse cx="6" cy="17" rx="2.6" ry="1.5" transform="rotate(-60 6 17)" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <ellipse cx="7.6" cy="8.1" rx="6.1" ry="2.55" transform="rotate(-38 7.6 8.1)" fill="currentColor" stroke="none"/>
+  <ellipse cx="17.85" cy="7.3" rx="4.2" ry="2.1" transform="rotate(54 17.85 7.3)" fill="currentColor" stroke="none"/>
+  <ellipse cx="14.8" cy="16.1" rx="6.9" ry="2.76" transform="rotate(17 14.8 16.1)" fill="currentColor" stroke="none"/>
+  <ellipse cx="5.1" cy="17.7" rx="3.5" ry="1.82" transform="rotate(-54 5.1 17.7)" fill="currentColor" stroke="none"/>
 </svg>

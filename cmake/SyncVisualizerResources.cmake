@@ -151,23 +151,7 @@ _lfs_sync_resource_directory(
     "${LFS_VISUALIZER_SOURCE_DIR}/gui/assets/icon"
     "assets/icon"
     "*.png"
-    OFF
     ON
-    OFF
-)
-_lfs_sync_resource_directory(
-    "${LFS_VISUALIZER_SOURCE_DIR}/gui/assets/icon/scene"
-    "assets/icon/scene"
-    "*.png"
-    OFF
-    ON
-    OFF
-)
-_lfs_sync_resource_directory(
-    "${LFS_VISUALIZER_SOURCE_DIR}/gui/assets/icon/sequencer"
-    "assets/icon/sequencer"
-    "*.png"
-    OFF
     ON
     OFF
 )

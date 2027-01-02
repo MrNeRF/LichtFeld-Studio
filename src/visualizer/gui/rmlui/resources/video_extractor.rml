@@ -10,13 +10,13 @@
         <img class="window-pin-icon" src="../icon/pin.png" />
       </button>
       <button id="minimize-btn" class="window-control" type="button" data-tooltip="ui.minimize">
-        <div class="window-icon"><div class="window-minimize-line"/></div>
+        <img class="ui-glyph window-icon window-icon-minimize" src="../icon/ui/minimize.png"/>
       </button>
       <button id="maximize-btn" class="window-control" type="button" data-tooltip="ui.maximize_window">
-        <div class="window-icon window-icon-maximize"><div class="window-maximize-box"/></div>
-        <div class="window-icon window-icon-restore"><div class="window-restore-box window-restore-back"/><div class="window-restore-box window-restore-front"/></div>
+        <img class="ui-glyph window-icon window-icon-maximize" src="../icon/ui/maximize.png"/>
+        <img class="ui-glyph window-icon window-icon-restore" src="../icon/ui/restore.png"/>
       </button>
-      <span id="close-btn">&#xD7;</span>
+      <span id="close-btn"><img class="ui-glyph" src="../icon/ui/close.png"/></span>
     </div>
 
     <div id="content-wrap">
@@ -28,13 +28,13 @@
 
         <div id="transport-row">
           <button id="btn-step-back" class="transport-btn" type="button" title="@tr:video_extractor.step_backward">
-            <img src="../icon/sequencer/step-back.png" />
+            <img src="../icon/action/previous-frame.png" />
           </button>
           <button id="btn-play" class="transport-btn transport-btn--primary" type="button" title="@tr:video_extractor.play">
             <img id="play-icon" src="../icon/sequencer/play.png" />
           </button>
           <button id="btn-step-forward" class="transport-btn" type="button" title="@tr:video_extractor.step_forward">
-            <img src="../icon/sequencer/step-forward.png" />
+            <img src="../icon/action/next-frame.png" />
           </button>
           <span id="time-label" class="text-body">--:--.-- / --:--.--</span>
           <button id="btn-rotation-ccw" class="transport-btn" type="button" title="@tr:video_extractor.rotate_ccw">

@@ -1,35 +1,7 @@
-<!--
-category: System
-tags: [highlight, choose, pick, elect, mark, set, check, complete, fill, total]
-version: "2.11"
-unicode: "f9f7"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M8 9a1 1 0 0 1 1 -1h6a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-6a1 1 0 0 1 -1 -1l0 -6" />
-  <path d="M12 20v.01" />
-  <path d="M16 20v.01" />
-  <path d="M8 20v.01" />
-  <path d="M4 20v.01" />
-  <path d="M4 16v.01" />
-  <path d="M4 12v.01" />
-  <path d="M4 8v.01" />
-  <path d="M4 4v.01" />
-  <path d="M8 4v.01" />
-  <path d="M12 4v.01" />
-  <path d="M16 4v.01" />
-  <path d="M20 4v.01" />
-  <path d="M20 8v.01" />
-  <path d="M20 12v.01" />
-  <path d="M20 16v.01" />
-  <path d="M20 20v.01" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 6V4Q3 3 4 3H6 M10.8 3H13.2 M18 3H20Q21 3 21 4V6 M21 10.8V13.2 M21 18V20Q21 21 20 21H18 M13.2 21H10.8 M6 21H4Q3 21 3 20V18 M3 13.2V10.8" stroke="currentColor" stroke-width="1.85" />
+  <rect x="7.6" y="7.6" width="3.5" height="3.5" rx="0.85" fill="currentColor" stroke="none"/>
+  <rect x="7.6" y="12.9" width="3.5" height="3.5" rx="0.85" fill="currentColor" stroke="none"/>
+  <rect x="12.9" y="7.6" width="3.5" height="3.5" rx="0.85" fill="currentColor" stroke="none"/>
+  <rect x="12.9" y="12.9" width="3.5" height="3.5" rx="0.85" fill="currentColor" stroke="none"/>
 </svg>

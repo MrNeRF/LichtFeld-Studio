@@ -1657,6 +1657,8 @@ body {
     font-size: 10dp;
 }
 
+.ledger-icon { width: 11dp; height: 11dp; }
+
 .perf-hud-ledger-closure {
     padding: 1dp 5dp;
     border-width: 1dp;
@@ -2496,6 +2498,7 @@ body {
     font-size: 12dp;
     z-index: 15;
 }
+.dock-glyph { width: 12dp; height: 12dp; }
 .side-dock-toggle.hidden { display: none; }
 /* Keep targets beyond the 4 dp dock resize bands. */
 .side-dock-toggle.left { left: 6dp; }

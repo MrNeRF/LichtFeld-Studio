@@ -1,21 +1,6 @@
-<!--
-tags: [mirror, rotate, flip, vertical, creative, artistic, visual, aesthetic, style]
-category: Design
-version: "1.0"
-unicode: "eaa8"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M3 12l18 0" />
-  <path d="M7 16l10 0l-10 5l0 -5" />
-  <path d="M7 8l10 0l-10 -5l0 5" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <g transform="rotate(90 12 12)">
+  <path d="M12 2V22" stroke="currentColor" stroke-width="1.65" stroke-dasharray="2.8 2.9"/>
+  <path d="M8 6L2 10V19L8 15Z M16 6L22 10V19L16 15Z" stroke="currentColor" stroke-width="1.78" />
+  </g>
 </svg>

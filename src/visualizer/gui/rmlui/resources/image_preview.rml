@@ -9,12 +9,12 @@
     <div class="preview-tool-group">
       <button type="button" class="btn" id="btn-fit"></button>
       <button type="button" class="btn" id="btn-actual-size">100%</button>
-      <button type="button" class="view-btn" id="btn-zoom-out" title="@tr:image_preview.zoom">−</button>
-      <button type="button" class="view-btn" id="btn-zoom-in" title="@tr:image_preview.zoom">+</button>
+      <button type="button" class="view-btn" id="btn-zoom-out" title="@tr:image_preview.zoom"><img class="ui-glyph" src="../icon/ui/zoom-out.png"/></button>
+      <button type="button" class="view-btn" id="btn-zoom-in" title="@tr:image_preview.zoom"><img class="ui-glyph" src="../icon/ui/zoom-in.png"/></button>
     </div>
     <div id="view-controls">
-      <button type="button" class="view-btn" id="btn-rotate-left">&#x21BA;</button>
-      <button type="button" class="view-btn" id="btn-rotate-right">&#x21BB;</button>
+      <button type="button" class="view-btn" id="btn-rotate-left"><img class="ui-glyph" src="../icon/sequencer/rotate-ccw.png"/></button>
+      <button type="button" class="view-btn" id="btn-rotate-right"><img class="ui-glyph" src="../icon/sequencer/rotate-cw.png"/></button>
       <button type="button" class="view-btn view-btn--icon" id="btn-go-to-camera">
         <img src="../icon/scene/camera.png" />
       </button>
@@ -22,7 +22,7 @@
         <img src="../icon/layout-columns.png" />
       </button>
       <button type="button" class="view-btn view-btn--icon" id="btn-toggle-training">
-        <img id="btn-toggle-training-icon" src="../icon/scene/unlocked.png" />
+        <img id="btn-toggle-training-icon" src="../icon/scene/train-on.png" />
       </button>
       <button type="button" class="view-btn view-btn--icon" id="btn-show-in-folder">
         <img src="../icon/scene/dataset.png" />
@@ -44,7 +44,7 @@
   </div>
   <div id="shortcut-help" class="hidden">
     <div class="status-keys">
-      <span class="hk"><span class="hk-key">&#x2190;&#x2192;</span><span class="hk-label" id="hk-navigate"></span></span>
+      <span class="hk"><span class="hk-key"><img class="ui-glyph" src="../icon/ui/back.png"/><img class="ui-glyph" src="../icon/ui/forward.png"/></span><span class="hk-label" id="hk-navigate"></span></span>
       <span class="hk"><span class="hk-key">F</span><span class="hk-label" id="hk-fit"></span></span>
       <span class="hk"><span class="hk-key">1</span><span class="hk-label">100%</span></span>
       <span class="hk"><span class="hk-key">@tr:image_preview.zoom_shortcut</span><span class="hk-label" id="hk-zoom"></span></span>
@@ -91,8 +91,8 @@
         <div id="sam-markers"></div>
         <div id="no-image-text"><span id="preview-state-text"></span></div>
       </div>
-      <button type="button" class="nav-arrow" id="nav-prev" title="@tr:image_preview.previous">&#x25C0;</button>
-      <button type="button" class="nav-arrow" id="nav-next" title="@tr:image_preview.next">&#x25B6;</button>
+      <button type="button" class="nav-arrow" id="nav-prev" title="@tr:image_preview.previous"><img class="ui-glyph" src="../icon/ui/previous.png"/></button>
+      <button type="button" class="nav-arrow" id="nav-next" title="@tr:image_preview.next"><img class="ui-glyph" src="../icon/ui/next.png"/></button>
     </div>
     <div id="sidebar">
       <div id="sam-pages" class="hidden">

@@ -1,8 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M8 6.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0" />
-  <path d="M13 6.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0" />
-  <path d="M7 12a1 1 0 0 1 1 -1h9a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-9a1 1 0 0 1 -1 -1z" />
-  <path d="M18 14l4 -2v8l-4 -2" />
-  <path d="M1.5 13h3" />
-  <path d="M1.5 17h3" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <ellipse cx="10.4" cy="3.45" rx="1.45" ry="1.91" transform="rotate(30 10.4 3.45)" fill="currentColor" stroke="none"/>
+  <g transform="translate(24 0) scale(-1 1)">
+  <ellipse cx="10.4" cy="3.45" rx="1.45" ry="1.91" transform="rotate(30 10.4 3.45)" fill="currentColor" stroke="none"/>
+  </g>
+  <path d="M11.6 7.5C7 5.25 1.65 6.25 1.65 9.9C1.65 13.2 7.4 12.35 11.6 7.5Z" stroke="currentColor" stroke-width="1.72" />
+  <g transform="translate(24 0) scale(-1 1)">
+  <path d="M11.6 7.5C7 5.25 1.65 6.25 1.65 9.9C1.65 13.2 7.4 12.35 11.6 7.5Z" stroke="currentColor" stroke-width="1.72" />
+  </g>
+  <path d="M10.15 7.3L6 2.65" stroke="currentColor" stroke-width="1.52" />
+  <g transform="translate(24 0) scale(-1 1)">
+  <path d="M10.15 7.3L6 2.65" stroke="currentColor" stroke-width="1.52" />
+  </g>
+  <ellipse cx="12" cy="8.35" rx="2.36" ry="2.66" transform="rotate(0 12 8.35)" fill="currentColor" stroke="none"/>
+  <path d="M10.85 9L8.3 14.25 M12.85 9L13.2 14.25" stroke="currentColor" stroke-width="1.58" />
+  <rect x="4.8" y="14.25" width="10.05" height="7.35" rx="1.55" stroke="currentColor" stroke-width="1.8"/>
+  <path d="M14.55 16.45L20.6 13.6V22.25L14.55 19.4Z" stroke="none" fill="currentColor" fill-rule="evenodd"/>
 </svg>

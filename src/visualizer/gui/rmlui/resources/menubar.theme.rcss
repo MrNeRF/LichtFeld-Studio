@@ -172,8 +172,8 @@ body {
     background-color: #c42b1c;
 }
 
-.menu-window-close:hover .window-close-line {
-    background-color: #ffffff;
+.menu-window-close:hover .window-icon-close {
+    image-color: #ffffff;
 }
 
 .menu-window-separator,

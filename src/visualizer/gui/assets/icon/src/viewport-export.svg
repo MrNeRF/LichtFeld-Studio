@@ -1,20 +1,5 @@
-<!--
-tags: [arrow, data, paper, document, format, file, export, content, record, text]
-category: Document
-version: "1.37"
-unicode: "ede9"
--->
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M14 3v4a1 1 0 0 0 1 1h4" />
-  <path d="M11.5 21h-4.5a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v5m-5 6h7m-3 -3l3 3l-3 3" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M21.5 10V6.5Q21.5 4.5 19.5 4.5H4.5Q2.5 4.5 2.5 6.5V17.5Q2.5 19.5 4.5 19.5H10 M3 16L8.5 10.5 11.8 13.8" stroke="currentColor" stroke-width="1.85" />
+  <circle cx="14.5" cy="9" r="1.35" fill="currentColor" stroke="none"/>
+  <path d="M13 18H22M18.5 14.5L22 18 18.5 21.5" stroke="currentColor" stroke-width="1.85" />
 </svg>

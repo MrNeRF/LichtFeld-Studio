@@ -265,22 +265,6 @@ body {
     display: block;
 }
 
-.window-close-line {
-    position: absolute;
-    left: 3dp;
-    top: 8dp;
-    width: 12dp;
-    height: 1dp;
-}
-
-.window-close-line-a {
-    transform: rotate(45deg);
-}
-
-.window-close-line-b {
-    transform: rotate(-45deg);
-}
-
 .menu-toolbar-separator {
     width: 1dp;
     height: 18dp;

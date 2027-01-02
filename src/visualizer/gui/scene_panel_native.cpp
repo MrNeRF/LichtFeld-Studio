@@ -395,8 +395,8 @@ namespace lfs::vis::gui {
 
         visible_icon_source_ = resolveRmlImageSource("icon/scene/visible.png");
         hidden_icon_source_ = resolveRmlImageSource("icon/scene/hidden.png");
-        unlocked_icon_source_ = resolveRmlImageSource("icon/scene/unlocked.png");
-        locked_icon_source_ = resolveRmlImageSource("icon/scene/locked.png");
+        unlocked_icon_source_ = resolveRmlImageSource("icon/scene/train-on.png");
+        locked_icon_source_ = resolveRmlImageSource("icon/scene/train-off.png");
         if (selection_visibility_icon_el_ && !visible_icon_source_.empty())
             selection_visibility_icon_el_->SetAttribute("src", visible_icon_source_);
         if (selection_training_icon_el_ && !unlocked_icon_source_.empty())
