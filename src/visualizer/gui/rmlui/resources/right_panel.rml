@@ -7,6 +7,7 @@
     <div id="left-border"></div>
     <div id="splitter"><div id="splitter-grip"></div></div>
     <div id="tab-bar" data-class-with-scroll="tabs_overflow">
+        <button id="panel-picker" class="tab-nav" data-tooltip="workspace.switch" data-event-click="pick_panel()"><img src="../icon/layout-grid.png"/></button>
         <button id="tab-scroll-up" class="tab-nav"
                 data-tooltip="ui.scroll_panel_tabs_up"
                 data-class-hidden="!tabs_overflow"
@@ -17,12 +18,12 @@
         <div id="tab-strip-viewport">
             <div data-for="tab : tabs"
                  class="tab"
-                 data-attr-id="tab.dom_id"
+                 data-attr-id="tab.dom_id" data-attr-title="tab.label"
                  data-class-active="tab.id == active_tab"
                  data-class-closeable="tab.closeable"
                  data-event-click="tab_click(tab.id)"
                  data-event-keydown="tab_keydown(tab.id)">
-                <span class="tab-label">{{ tab.label }}</span>
+                <img class="tab-icon"/>
                 <button class="tab-close" data-if="tab.closeable"
                         data-tooltip="common.close"
                         data-event-click="tab_close(tab.id)">&#215;</button>

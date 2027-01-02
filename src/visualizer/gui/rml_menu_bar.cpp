@@ -897,6 +897,7 @@ namespace lfs::vis::gui {
     void RmlMenuBar::suspend() {
         cancelStartupWindowControlPress();
         portal_transfer_animation_active_ = false;
+        rml_animation_active_ = false;
         wants_input_ = false;
         mouse_pos_valid_ = false;
         last_mouse_x_ = 0;
@@ -2747,7 +2748,8 @@ namespace lfs::vis::gui {
 
         const bool size_changed = (ctx_w != last_ctx_w_ || ctx_h != last_ctx_h_);
         const bool refresh_cache = render_needed_ || theme_changed || size_changed ||
-                                   tooltip_changed || direct_cache_.texture == 0 || portal_transfer_animation_active_;
+                                   tooltip_changed || direct_cache_.texture == 0 ||
+                                   portal_transfer_animation_active_ || rml_animation_active_;
 
         if (refresh_cache) {
             rml_context_->SetDimensions(Rml::Vector2i(ctx_w, ctx_h));
@@ -2756,6 +2758,7 @@ namespace lfs::vis::gui {
                 last_document_h_ = ctx_h;
             }
             rml_context_->Update();
+            rml_animation_active_ = rml_context_->GetNextUpdateDelay() == 0;
             if (open_menu_index_ >= 0)
                 sizeOpenDropdowns();
         }

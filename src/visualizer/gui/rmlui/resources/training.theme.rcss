@@ -57,6 +57,47 @@
     image-color: @{text};
 }
 
+.training-action > img {
+    image-color: @{text};
+}
+
+.training-action.btn--error {
+    background-color: @{blend(surface,error,0.14)};
+}
+
+.training-action.btn--error:hover {
+    background-color: @{blend(surface,error,0.28)};
+}
+
+.training-action.btn--error:active {
+    background-color: @{blend(surface,error,button.tint_active)};
+}
+
+.training-view {
+    background-color: @{controls.field};
+    border-radius: @{radius.control}dp;
+}
+
+.training-view .btn {
+    border-color: transparent;
+    color: @{controls.muted};
+}
+
+.training-view .btn.selected {
+    background-color: @{controls.selected};
+    color: @{controls.accent};
+    font-weight: 600;
+}
+
+.loss-trend {
+    color: @{controls.accent};
+}
+
+#loss-label,
+#psnr-label {
+    font-weight: 600;
+}
+
 .loss-graph-wrap {
     background-color: @{background};
 }
@@ -117,3 +158,30 @@
 .densify-vram--level-2 progress fill { background-color: @{blend(surface,warning,0.7)}; }
 .densify-vram--level-3 progress fill { background-color: @{blend(surface,blend(warning,error,0.5),0.7)}; }
 .densify-vram--level-4 progress fill { background-color: @{blend(surface,error,0.7)}; }
+
+.state-dot { background-color: @{success}; }
+.state-dot.paused { background-color: @{warning}; }
+.state-dot.error { background-color: @{error}; }
+.state-label, .psnr-reading { color: @{success}; }
+.state-dot.paused + .state-label { color: @{warning}; }
+.state-dot.error + .state-label { color: @{error}; }
+.training-action.btn--primary { background-color: @{controls.accent}; color: @{background}; border-color: transparent; font-weight: 600; }
+.training-action.btn--primary img { image-color: @{background}; }
+.training-action.btn--primary:hover { background-color: @{blend(primary,text,0.3)}; }
+.training-action.btn--primary:active { background-color: @{blend(primary,surface,0.18)}; }
+.training-view img { image-color: @{text_dim}; }
+.training-view .selected img { image-color: @{controls.accent}; }
+.window-picks, .chart-caption { background-color: @{background}; }
+.window-picks button, .mean-control { color: @{text_dim}; background-color: transparent; }
+.window-picks button:hover, .window-picks button.selected, .mean-control:hover { color: @{text}; background-color: @{controls.selected}; }
+.chart-caption, .graph-key { color: @{text_dim}; }
+.chart-cursor { background-color: @{text_dim}; }
+.graph-key > span, .mean-control { border-left-color: @{border}; }
+.mean-control.selected { border-left-color: @{primary}; color: @{text}; }
+.densify-vram { border-color: @{border}; }
+.loss-reading { color: @{controls.accent}; }
+.chart-plot loss-graph:focus-visible { box-shadow: 0 0 0 1dp @{primary}; }
+
+.state-dot, .window-picks { border-radius: 4dp; }
+.window-picks button, .mean-control { border-radius: 3dp; }
+.refine-label { color: @{text_dim}; }

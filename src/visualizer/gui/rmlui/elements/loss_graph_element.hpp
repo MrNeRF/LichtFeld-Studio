@@ -8,6 +8,7 @@
 #include <RmlUi/Core/Geometry.h>
 #include <core/export.hpp>
 
+#include <cstddef>
 #include <deque>
 
 namespace lfs::vis::gui {
@@ -42,6 +43,7 @@ namespace lfs::vis::gui {
         Rml::Geometry bg_geom_;
         Rml::Geometry grid_geom_;
         Rml::Geometry line_geom_;
+        std::size_t theme_signature_ = 0;
         bool dirty_ = true;
     };
 

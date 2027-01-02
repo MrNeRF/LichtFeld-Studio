@@ -14,6 +14,7 @@ from .scrub_fields import ScrubFieldController, ScrubFieldSpec
 from .collision_panel import CollisionPanel
 from .selection_groups import GROUPS_LIST_ID, SelectionGroupsSection
 from .types import Panel
+from .workspace_settings import WorkspaceSettings
 from .selected_splat import active_splat_node
 from .ui import RuntimeState, PanelStateBinding
 
@@ -68,6 +69,7 @@ BOOL_PROPS = [
     "chromatic_aberration_enabled", "chromatic_reverse",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
+    "normal_view", "isolate_selected_gaussians",
     "point_cloud_mode", "selection_outline", "desaturate_unselected", "desaturate_cropping", "hide_outside_depth_box",
     "equirectangular", "mip_filter",
     "mesh_wireframe", "mesh_backface_culling", "mesh_shadow_enabled",
@@ -76,6 +78,7 @@ BOOL_PROPS = [
 ]
 
 SLIDER_PROPS = [
+    "depth_view_min", "depth_view_max",
     "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
     "stochastic_max_frames",
     "chromatic_shift", "chromatic_edge_bias",
@@ -116,6 +119,8 @@ SCRUB_FIELD_DEFS = {
     "grid_opacity": ScrubFieldSpec(0.0, 1.0, 0.01, "%.3f"),
     "camera_frustum_scale": ScrubFieldSpec(0.01, 10.0, 0.01, "%.3f"),
     "voxel_size": ScrubFieldSpec(0.0002, 0.1, 0.0002, "%.4f"),
+    "depth_view_min": ScrubFieldSpec(-10000, 10000, .01, "%.3f"),
+    "depth_view_max": ScrubFieldSpec(-10000, 10000, .01, "%.3f"),
     "focal_length_mm": ScrubFieldSpec(10.0, 200.0, 0.1, "%.1f"),
     "render_scale": ScrubFieldSpec(0.25, 1.0, 0.01, "%.2f"),
     "color_exposure": ScrubFieldSpec(0.1, 8.0, 0.01, "%.2f"),
@@ -183,6 +188,7 @@ COLOR_PROPS = [
 SECTION_NAMES = (
     "depth_of_field",
     "viewport",
+    "viewport_advanced",
     "quality",
     "quality_advanced",
     "environment",
@@ -326,7 +332,7 @@ def _color_channel_field(prop_id, suffix):
 
 
 RENDERING_INITIALLY_COLLAPSED = {
-    "viewport", "environment", "quality_advanced", "lod_advanced",
+    "viewport_advanced", "environment", "quality_advanced", "lod_advanced",
     "lod",
     "selection",
     "mesh",
@@ -360,6 +366,7 @@ class RenderingPanel(Panel):
     update_policy = "dirty"
 
     def __init__(self):
+        self._workspace = WorkspaceSettings(self)
         self._handle = None
         self._color_edit_prop = None
         self._color_edit_group = None
@@ -381,8 +388,12 @@ class RenderingPanel(Panel):
         self._render_slider_pending = False
         self._escape_revert = w.EscapeRevertController()
         self._default_reset = LabelDefaultReset(self._reset_default, self._apply_reset)
+        self._reconstruction_key = None
+        self._quick_fields = ("focal_length_mm", "render_scale", "color_exposure")
+        specs = dict(SCRUB_FIELD_DEFS)
+        specs.update({"quick_" + key: specs[key] for key in self._quick_fields})
         self._scrub_fields = ScrubFieldController(
-            SCRUB_FIELD_DEFS,
+            specs,
             self._get_scrub_value,
             self._set_scrub_value,
             commit_value=self._commit_render_setting,
@@ -391,7 +402,7 @@ class RenderingPanel(Panel):
         self._collision = CollisionPanel()
 
     def capture_chrome(self):
-        return {"version": 2, "collapsed": sorted(self._collapsed)}
+        return {"version": 3, "collapsed": sorted(self._collapsed)}
 
     def apply_chrome(self, payload):
         self._collapsed = set(RENDERING_INITIALLY_COLLAPSED)
@@ -399,6 +410,10 @@ class RenderingPanel(Panel):
             collapsed = payload.get("collapsed")
             if isinstance(collapsed, (list, tuple)):
                 self._collapsed = {str(name) for name in collapsed}
+                # The old disclosure now applies to details only.
+                if payload.get("version", 1) < 3 and "viewport" in self._collapsed:
+                    self._collapsed.remove("viewport")
+                    self._collapsed.add("viewport_advanced")
                 if payload.get("version", 1) < 2:
                     self._collapsed.update({"environment", "quality_advanced", "lod_advanced"})
         if self._handle:
@@ -507,6 +522,10 @@ class RenderingPanel(Panel):
                            lambda p=prop_id: getattr(s(), p, False),
                            lambda v, p=prop_id: self._set_render_property(p, v))
 
+        for prop_id in self._quick_fields:
+            model.bind("quick_" + prop_id,
+                       lambda p=prop_id: getattr(s(), p),
+                       lambda v, p=prop_id: self._set_render_slider(p, v))
         for prop_id in SLIDER_PROPS:
             model.bind(prop_id,
                        lambda p=prop_id: float(getattr(s(), p, 0.0)),
@@ -666,6 +685,13 @@ class RenderingPanel(Panel):
         model.bind_event("browse_environment_map", self._on_browse_environment_map)
         self._selection_groups.bind(model)
 
+        model.bind_record_list("view_backends")
+        model.bind_record_list("view_presets")
+        for prop in ("scene_upscaler", "scene_upscaler_preset"):
+            model.bind(prop, lambda key=prop: getattr(s(), key, "native"),
+                       lambda value, key=prop: self._set_reconstruction(key, str(value)))
+        self._reconstruction_key = None
+        self._workspace.bind(model)
         self._handle = model.get_handle()
         self._selection_groups.attach(self._handle)
 
@@ -685,6 +711,7 @@ class RenderingPanel(Panel):
             self._handle.dirty("grid_plane")
 
     def _commit_render_setting(self, prop, value):
+        prop = prop.removeprefix("quick_")
         if prop in SLIDER_PROPS + ["lod_max_splats"] and prop in SCRUB_FIELD_DEFS:
             self._mark_view_setting_commit()
 
@@ -715,6 +742,11 @@ class RenderingPanel(Panel):
             return False
 
         dirty = self._collision.update()
+        dirty |= self._workspace.refresh((RuntimeState.render_settings_generation.value,
+                                          RuntimeState.language_generation.value))
+        dirty |= self._workspace.reveal(doc)
+        if self._doc:
+            dirty |= self._sync_reconstruction(s)
         focus_display = (False, "", False, False)
         eligible = lf.viewport_depth_of_field_eligible()
         if eligible != self._dof_eligible:
@@ -979,10 +1011,56 @@ class RenderingPanel(Panel):
         self._popup_el = None
         self._doc = None
         self._escape_revert.clear()
+        self._workspace.pending = None
         self._scrub_fields.unmount()
         self._collision.scrubs.unmount()
         self._collision.handle = None
         self._default_reset.unmount()
+
+    def _sync_reconstruction(self, settings):
+        key = settings.scene_upscaler, RuntimeState.language_generation.value
+        if key == self._reconstruction_key:
+            return False
+        self._reconstruction_key = key
+        options = lf.ui.get_scene_reconstruction_options()
+        available = [entry for entry in options if entry.get("presets")]
+        presets = next((entry["presets"] for entry in available if entry["id"] == key[0]), [])
+        for field, entries in (("view_backends", available), ("view_presets", presets)):
+            self._handle.update_record_list(field, [
+                dict(id=entry["id"], label=tr(entry["label_key"])) for entry in entries
+            ])
+        self._handle.dirty("scene_upscaler")
+        self._handle.dirty("scene_upscaler_preset")
+        return True
+
+    def _set_reconstruction(self, key, value):
+        backend = value if key == "scene_upscaler" else lf.get_render_settings().scene_upscaler
+        options = lf.ui.get_scene_reconstruction_options()
+        presets = [p["id"] for entry in options if entry["id"] == backend for p in entry["presets"]]
+        if not presets:
+            return
+        preset = value if key == "scene_upscaler_preset" else lf.ui.get_scene_reconstruction_preset_preference(backend)
+        lf.ui.set_scene_reconstruction(backend, preset if preset in presets else presets[0])
+        self._reconstruction_key = None
+        self._handle.dirty_all()
+
+    def _workspace_properties(self):
+        settings = lf.get_render_settings()
+        for prop in dict.fromkeys(BOOL_PROPS + SLIDER_PROPS + SELECT_PROPS + COLOR_PROPS
+                                  + CHROM_FLOAT_PROPS + ["lod_max_splats", "environment_mode",
+                                  "environment_map_path", "ppisp_mode", "scene_upscaler", "scene_upscaler_preset"]):
+            actual = "lod_debug_colors" if prop == "lod_debug_mode" else prop
+            if not hasattr(settings, actual):
+                continue
+            info = settings.prop_info(actual)
+            value, default = getattr(settings, actual), info.get("builtin_default")
+            if prop == "grid_plane":
+                planes = {"0": "YZ", "1": "XZ", "2": "XY"}
+                value, default = planes.get(str(value), value), planes.get(str(default), default)
+            yield prop, _prop_label(prop).rstrip(":"), value, default, info
+        for key in ("align_grid", "pick_focus", "save_defaults", "apply_defaults", "selection_groups"):
+            yield key, tr("workspace." + key), "›", None, {}
+        yield "up_axis", tr("preferences.navigation_up_axis"), lf.get_navigation_up_axis(), None, {}
 
     def _reset_default(self, prop):
         settings = lf.get_render_settings()
@@ -998,6 +1076,7 @@ class RenderingPanel(Panel):
             return False
         actual = "lod_debug_colors" if prop == "lod_debug_mode" else prop
         self._scrub_fields.prepare_reset(prop)
+        self._scrub_fields.prepare_reset("quick_" + prop)
         if prop == "equirectangular":
             self._set_equirectangular(value)
         elif prop == "raster_backend":
@@ -1022,6 +1101,7 @@ class RenderingPanel(Panel):
         return values_match(getattr(lf.get_render_settings(), actual), value)
 
     def _get_scrub_value(self, prop):
+        prop = prop.removeprefix("quick_")
         if prop == "lod_max_splats":
             return float(self._current_lod_budget())
         settings = lf.get_render_settings()
@@ -1031,6 +1111,7 @@ class RenderingPanel(Panel):
         return float(getattr(settings, prop, 0.0))
 
     def _set_scrub_value(self, prop, value):
+        prop = prop.removeprefix("quick_")
         if prop == "lod_max_splats":
             self._set_lod_budget(value)
             return
@@ -1217,6 +1298,7 @@ class RenderingPanel(Panel):
 
     def reveal_selection_groups(self):
         """Expand Selection & Overlays and scroll the group list into view."""
+        self._workspace.navigate("advanced", "selection")
         if not self._selection_section_expanded():
             self._collapsed.discard("selection")
             self._sync_section_states()

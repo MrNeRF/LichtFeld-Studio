@@ -1,5 +1,4 @@
 /* Capture stage rail: palette-dependent roles using LichtFeld theme tokens. */
-.cs-rail-title { color: @{text}; }
 .cs-rail-flow, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
 .cs-pill-k, .cs-note, .cs-k, .cs-step-v, .cs-slam-msg, .cs-engine, .cs-result-dim { color: @{text_dim}; }
 

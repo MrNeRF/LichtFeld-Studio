@@ -9,7 +9,7 @@
 }
 
 .tab {
-    border-radius: 6dp 0 0 6dp;
+    border-radius: 4dp;
 }
 
 .tab-close {
@@ -58,7 +58,7 @@
 }
 
 .tab {
-    background-color: @{dock.tab_idle_background};
+    background-color: transparent;
     color: @{text_dim};
     border-color: @{border};
 }
@@ -95,6 +95,10 @@
 }
 
 .tab-edge { border-right-color: @{primary}; }
+#panel-picker { border-bottom-color: @{border}; }
+.tab-icon, #panel-picker img { image-color: @{text_dim}; }
+.tab:hover .tab-icon, #panel-picker:hover img { image-color: @{text}; }
+.tab.active .tab-icon { image-color: @{primary}; }
 #splitter-grip { background-color: @{border}; }
 #splitter:hover #splitter-grip,
 #splitter.dragging #splitter-grip { background-color: @{text}; }

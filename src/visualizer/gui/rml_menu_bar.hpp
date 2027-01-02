@@ -184,10 +184,9 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool handleStartupWindowControlPointer(float x, float y, bool pressed);
         void cancelStartupWindowControlPress() { startup_window_control_.clear(); }
 
-        // Keeps the render-on-demand loop ticking while a tooltip is counting
-        // down so it reveals on time without needing a mouse jiggle.
+        // A cached bar still needs frames until a press or hover transition settles.
         [[nodiscard]] bool needsAnimationFrame() const {
-            return tooltip_.revealDue() || portal_transfer_animation_active_;
+            return tooltip_.revealDue() || portal_transfer_animation_active_ || rml_animation_active_;
         }
 
     private:
@@ -254,6 +253,7 @@ namespace lfs::vis::gui {
         std::string portal_connection_icon_;
         std::string portal_connection_tone_;
         bool portal_transfer_animation_active_ = false;
+        bool rml_animation_active_ = false;
         std::string gallery_progress_label_;
         std::string gallery_progress_detail_;
         std::string gallery_progress_tooltip_;

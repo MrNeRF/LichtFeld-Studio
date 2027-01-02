@@ -178,6 +178,17 @@ body {
     image-color: @{text};
 }
 
+.tree-checkbox:active,
+.expand-toggle:active,
+.row-icon.training-toggle-icon:active,
+.row-icon.icon-vis-on:active,
+.row-icon.icon-vis-off:active,
+.selection-action-button:active:not(.disabled) {
+    background-color: @{controls.selected};
+    border-radius: 4dp;
+    box-shadow: inset 0 1dp 2dp @{alpha(black,0.30)};
+}
+
 .row-icon.trash-icon:hover {
     image-color: @{error};
 }

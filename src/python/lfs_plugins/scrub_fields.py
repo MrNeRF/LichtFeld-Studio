@@ -52,6 +52,7 @@ class _ScrubFieldState:
     commit_on_blur: bool = False
     cancel_on_blur: bool = False
     focus_on_blur: bool = False
+    origin: object | None = None
 
 
 class ScrubFieldController:
@@ -147,7 +148,9 @@ class ScrubFieldController:
 
         changed = False
         for range_input in self._doc.query_selector_all('input.setting-slider[type="range"]'):
-            prop = range_input.get_attribute("data-value", "")
+            # Large negative range minima lose precision when RmlUi quantizes
+            # the initial value. These fields bind directly through the scrub.
+            prop = range_input.get_attribute("data-scrub-prop", "") or range_input.get_attribute("data-value", "")
             if not prop or prop in self._fields or prop not in self._specs:
                 continue
 
@@ -178,6 +181,9 @@ class ScrubFieldController:
         fill = field.append_child("div")
         fill.set_class_names("scrub-field-fill")
 
+        origin = field.append_child("div")
+        origin.set_class_names("scrub-field-origin")
+
         display = field.append_child("span")
         display.set_class_names("scrub-field-display")
 
@@ -197,6 +203,7 @@ class ScrubFieldController:
             spec=spec,
             field=field,
             fill=fill,
+            origin=origin,
             display=display,
             input_el=input_el,
         )
@@ -285,6 +292,9 @@ class ScrubFieldController:
 
         if not state.dragging:
             state.dragging = True
+            if state.origin is not None:
+                start = self._fill_percent(state.spec, state.edit_value_before)
+                state.origin.set_property("left", f"{start:.3f}%")
             state.field.set_class("is-dragging", True)
 
         self._apply_drag_position(state, mx, event)

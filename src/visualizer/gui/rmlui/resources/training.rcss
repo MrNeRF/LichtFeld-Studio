@@ -35,6 +35,43 @@ body {
 
 #controls {
     flex-shrink: 0;
+    margin-bottom: 4dp;
+}
+
+.training-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5dp;
+}
+
+.training-actions > .status-text {
+    width: 100%;
+}
+
+.training-action {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5dp;
+    flex: 1 1 44%;
+    min-width: 108dp;
+    min-height: 27dp;
+    padding: 3dp 5dp;
+    box-sizing: border-box;
+}
+
+.training-action > img {
+    width: 14dp;
+    height: 14dp;
+    pointer-events: none;
+    flex-shrink: 0;
+}
+
+.training-action > span {
+    min-width: 0;
+    white-space: normal;
+    word-break: break-word;
+    pointer-events: none;
 }
 
 .training-preparation-status {
@@ -91,7 +128,36 @@ body {
 
 .training-telemetry {
     min-width: 0;
+    /* Keep trainer actions reachable on short docks. */
+    max-height: 70%;
+    overflow-y: auto;
     flex-shrink: 0;
+}
+
+.training-view {
+    display: flex;
+    align-items: stretch;
+    gap: 3dp;
+    margin: 7dp 0;
+    padding: 2dp;
+}
+
+.training-view .btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4dp;
+    white-space: normal;
+}
+
+.loss-readout {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.loss-trend {
+    font-size: 11dp;
+    margin-left: 4dp;
 }
 
 #training-search-input {
@@ -243,7 +309,20 @@ loss-graph {
     display: block;
     flex: 1;
     min-width: 0;
-    height: 78dp;
+    height: 100%;
+}
+
+#loss-graph-container .loss-graph-wrap {
+    height: 146dp;
+}
+
+#loss-graph-container.compact .loss-graph-wrap {
+    height: 30dp;
+}
+
+.compact .loss-graph-ticks,
+#psnr-graph-container.compact .loss-graph-wrap {
+    display: none;
 }
 
 #loss-graph-container {
@@ -261,7 +340,7 @@ loss-graph {
 }
 
 .densify-vram {
-    margin-top: 4dp;
+    margin: 7dp 0;
 }
 
 .training-status-line {
@@ -396,4 +475,55 @@ loss-graph {
     margin-left: 8dp;
     font-size: 10.5dp;
     white-space: normal;
+}
+
+.state-dot { margin-left: auto; width: 7dp; height: 7dp; flex-shrink: 0; }
+.state-label { font-size: 12dp; min-width: 0; }
+.metric-line, .window-picks, .training-view .btn {
+    display: flex;
+    align-items: center;
+    gap: 4dp;
+    flex-wrap: wrap;
+}
+.metric-line, .loss-readout { justify-content: space-between; min-height: 20dp; flex-wrap: wrap; }
+.run-count { font-size: 14dp; font-weight: 600; }
+.training-view .btn { justify-content: center; flex: 1 1 40%; }
+.training-view img { width: 13dp; height: 13dp; }
+.training-telemetry { box-sizing: border-box; width: 100%; padding-right: 5dp; max-height: none; flex: 0 1 auto; min-height: 45dp; }
+.training-telemetry progress { display: block; width: 100%; margin: 3dp 0; height: 6dp; }
+.training-scroll-region { flex: 1 0 70dp; }
+.training-panel-layout { overflow-y: auto; }
+.window-picks { gap: 1dp; padding: 2dp; margin-left: 6dp; }
+.window-picks button, .mean-control {
+    padding: 3dp 5dp;
+    border-width: 0;
+    font-size: 11dp;
+    cursor: pointer;
+}
+.chart-plot { flex: 1; position: relative; min-width: 0; }
+.chart-plot loss-graph { width: 100%; height: 100%; tab-index: auto; cursor: cross; }
+.chart-cursor { position: absolute; display: none; top: 0; bottom: 0; width: 1dp; pointer-events: none; }
+.loss-reading, .psnr-reading { margin-left: auto; font-size: 16dp; font-weight: 600; }
+.loss-graph-wrap { margin-top: 5dp; }
+.loss-tick { font-size: 11dp; }
+.chart-caption { padding: 0 7dp 2dp 46dp; font-size: 10dp; }
+.graph-key { font-size: 11dp; padding-top: 4dp; }
+.graph-key > span, .mean-control { border-left-width: 2dp; padding-left: 5dp; }
+.densify-vram { border-top-width: 1dp; border-bottom-width: 1dp; margin: 10dp 0; padding: 8dp 0; }
+.densify-vram.compact { margin: 3dp 0; padding: 3dp 0; font-size: 11dp; border-top-width: 0; }
+.compact .loss-reading, .compact .psnr-reading { font-size: 12dp; }
+#loss-graph-container.compact { display: flex; align-items: center; gap: 6dp; }
+#loss-graph-container.compact .loss-readout { gap: 4dp; }
+#loss-graph-container.compact .loss-graph-wrap { flex: 1; height: 25dp; margin: 0; }
+#training-search-container { padding: 0 6dp; margin: 4dp 0 2dp; }
+.refine-label { font-size: 11dp; }
+.training-telemetry .metric-line { min-width: 0; padding-right: 2dp; }
+.training-telemetry .densify-vram { padding-right: 2dp; }
+
+/* A short dock needs a single scroll path, including the view selector. */
+@media (max-height: 470dp) {
+    .training-panel-layout { display: block; overflow-y: auto; }
+    .training-telemetry, .training-scroll-region { overflow-y: visible; overflow-x: visible; }
+    #loss-graph-container .loss-graph-wrap { height: 110dp; }
+    .training-telemetry { padding-right: 4dp; }
 }

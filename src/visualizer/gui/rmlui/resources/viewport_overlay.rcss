@@ -209,7 +209,7 @@ body {
 
     box-sizing: border-box;
     flex-shrink: 0;
-    transition: background-color border-color 0.12s quadratic-out;
+    transition: background-color 0.09s quadratic-out, border-color 0.09s quadratic-out;
 }
 
 .toolbar-vertical .icon-btn.selected {
@@ -329,7 +329,7 @@ body {
     box-sizing: border-box;
     flex-shrink: 0;
     opacity: 0.88;
-    transition: background-color border-color opacity 0.12s quadratic-out;
+    transition: background-color 0.09s quadratic-out, border-color 0.09s quadratic-out, opacity 0.12s quadratic-out;
 }
 
 .viewport-gizmo-controls .icon-btn:hover,
@@ -375,7 +375,7 @@ body {
 
     box-sizing: border-box;
     flex-shrink: 0;
-    transition: background-color border-color 0.12s quadratic-out;
+    transition: background-color 0.09s quadratic-out, border-color 0.09s quadratic-out;
 }
 
 .toolbar-hcenter .icon-btn img {

@@ -61,7 +61,7 @@
           <div class="impdlg-control-row">
             <span class="impdlg-value text-default">{{sparse_path}}</span>
             <label class="impdlg-checkbox-label">
-              <input type="checkbox" data-checked="apply_auto_crop" />
+              <input type="checkbox" data-checked="apply_auto_crop" class="setting-switch"><span/></input>
               <span class="text-muted">@tr:load_dataset_popup.apply_auto_crop</span>
             </label>
           </div>
@@ -87,7 +87,7 @@
         <span class="impdlg-field-label text-muted">@tr:new_project.embed_dataset</span>
         <div class="impdlg-control-main">
           <label class="impdlg-checkbox-label">
-            <input type="checkbox" data-checked="embed_dataset" />
+            <input type="checkbox" data-checked="embed_dataset" class="setting-switch"><span/></input>
             <span class="text-muted">@tr:new_project.embed_dataset_description</span>
           </label>
         </div>
@@ -117,7 +117,7 @@
           <div class="impdlg-control-row">
             <input type="text" class="impdlg-input" data-value="max_width_str" step="16" min="0" />
             <label class="impdlg-checkbox-label">
-              <input type="checkbox" data-checked="max_width_disabled" />
+              <input type="checkbox" data-checked="max_width_disabled" class="setting-switch"><span/></input>
               <span class="text-muted">@tr:load_dataset_popup.max_width_disable</span>
             </label>
           </div>

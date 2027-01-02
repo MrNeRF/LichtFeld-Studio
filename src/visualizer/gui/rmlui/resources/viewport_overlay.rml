@@ -399,7 +399,7 @@
                         <input id="primary-crop-to-cropbox"
                                type="checkbox"
                                data-checked="crop_to_cropbox"
-                               data-attrif-disabled="!crop_roi_params_available" />
+                               data-attrif-disabled="!crop_roi_params_available" class="setting-switch"><span/></input>
                     </div>
                 </div>
             </div>
@@ -732,7 +732,7 @@
                         <input id="secondary-crop-to-cropbox"
                                type="checkbox"
                                data-checked="crop_to_cropbox"
-                               data-attrif-disabled="!crop_roi_params_available" />
+                               data-attrif-disabled="!crop_roi_params_available" class="setting-switch"><span/></input>
                     </div>
                 </div>
             </div>
@@ -1129,7 +1129,7 @@
                            data-tooltip="tooltip.viewport_export_transparency">
                         <input type="checkbox"
                                data-checked="viewport_export_transparency"
-                               data-attrif-disabled="!viewport_export_has_scene" />
+                               data-attrif-disabled="!viewport_export_has_scene" class="setting-switch"><span/></input>
                         <span>{{ui_alpha_label}}</span>
                     </label>
                 </div>

@@ -129,7 +129,7 @@
           <div id="batch-failure-options" class="settings-row">
             <span class="field-label"></span>
             <label class="toggle-label">
-              <input id="continue-batch-on-failure" type="checkbox" checked="checked" />
+              <input id="continue-batch-on-failure" type="checkbox" checked="checked" class="setting-switch"><span/></input>
               <span>@tr:video_extractor.continue_batch_on_failure</span>
             </label>
           </div>
@@ -144,7 +144,7 @@
           <div class="settings-row">
             <span class="field-label"></span>
             <label class="toggle-label">
-              <input id="sharpness-toggle" type="checkbox" />
+              <input id="sharpness-toggle" type="checkbox" class="setting-switch"><span/></input>
               <span>@tr:video_extractor.sharpness_filter</span>
             </label>
           </div>
@@ -204,7 +204,7 @@
             </div>
             <span style="flex:1; min-width:20dp;"></span>
             <label class="toggle-label metadata-check">
-              <input id="generate-metadata" type="checkbox" />
+              <input id="generate-metadata" type="checkbox" class="setting-switch"><span/></input>
               <span>@tr:video_extractor.generate_metadata</span>
             </label>
           </div>
@@ -248,7 +248,7 @@
           </div>
           <div class="settings-row">
             <label class="toggle-label">
-              <input id="masking-toggle" type="checkbox" />
+              <input id="masking-toggle" type="checkbox" class="setting-switch"><span/></input>
               <span>@tr:video_extractor.masking_enable</span>
             </label>
           </div>

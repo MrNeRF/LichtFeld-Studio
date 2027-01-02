@@ -21,6 +21,22 @@ body {
     flex-shrink: 0;
 }
 
+.guide-pair {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 12dp;
+}
+
+.guide-pair > .setting-row {
+    flex: 1 1 124dp;
+    width: auto;
+}
+
+.guide-pair .setting-row__label-col {
+    flex: 1;
+    min-width: 0;
+}
+
 .color-picker-popup {
     display: none;
     position: absolute;
@@ -188,3 +204,15 @@ body {
     margin: 4dp 0 8dp;
 }
 .rendering-default-actions .btn { flex: 0 1 auto; white-space: normal; }
+
+#content-wrap { overflow-y: hidden; }
+#content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.rendering-scroll-region {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding-right: 4dp;
+    padding-bottom: 6dp;
+}

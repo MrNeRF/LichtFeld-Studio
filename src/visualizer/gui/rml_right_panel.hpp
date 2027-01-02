@@ -97,7 +97,6 @@ namespace lfs::vis::gui {
         void scrollTabs(float delta);
         void cycleTab(int direction);
         void selectTab(std::string id);
-        bool layoutTabs();
 
         RmlUIManager* rml_manager_ = nullptr;
         Rml::Context* rml_context_ = nullptr;
@@ -111,12 +110,6 @@ namespace lfs::vis::gui {
 
         Rml::DataModelHandle tab_model_;
         std::vector<TabSnapshot> tabs_;
-        struct TabTextMetrics {
-            Rml::FontFaceHandle font{};
-            float dp = 0.0f;
-            float width = 0.0f;
-        };
-        std::vector<TabTextMetrics> tab_text_metrics_;
         bool tab_scroll_pending_ = false;
         bool tab_layout_dirty_ = true;
         bool tab_navigation_dirty_ = true;

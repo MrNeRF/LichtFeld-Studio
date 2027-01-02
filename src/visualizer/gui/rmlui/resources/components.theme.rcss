@@ -177,6 +177,40 @@ input[type="checkbox"]:checked {
     decorator: image(@{asset.icon.check});
 }
 
+input[type="checkbox"]:not(:disabled):hover,
+input[type="radio"]:not(:disabled):hover {
+    border-color: @{primary};
+    box-shadow: 0 0 0 2dp @{alpha(primary,0.15)};
+}
+
+input[type="checkbox"].setting-switch {
+    border-radius: 8dp;
+    border-color: transparent;
+    background-color: @{blend(surface,text,0.32)};
+    box-shadow: inset 0 1dp 2dp @{alpha(black,0.24)};
+}
+
+input[type="checkbox"].setting-switch:checked {
+    decorator: none;
+    background-color: @{primary};
+}
+
+input.setting-switch > span {
+    border-radius: 5dp;
+    background-color: @{white};
+    box-shadow: 0 1dp 2dp @{alpha(black,0.36)};
+}
+
+input[type="checkbox"].setting-switch:hover:not(:disabled) {
+    box-shadow: inset 0 1dp 2dp @{alpha(black,0.24)}, 0 0 0 2dp @{alpha(primary,0.22)};
+}
+
+input[type="checkbox"].setting-switch:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+    box-shadow: 0 0 0 1dp @{surface}, 0 0 0 2dp @{controls.accent};
+}
+
 input[type="radio"] {
     border-color: @{border};
     background-color: @{surface};
@@ -247,7 +281,7 @@ select selectvalue {
 
 select:hover,
 input[type="text"]:hover {
-    box-shadow: 0 0 0 1dp @{alpha(text,0.08)};
+    box-shadow: 0 0 0 1dp @{alpha(primary,0.35)};
 }
 
 selectarrow {
@@ -274,13 +308,36 @@ selectbox option:hover {
 }
 
 .scrub-field:hover {
-    box-shadow: 0 0 0 1dp @{alpha(text,0.08)};
+    box-shadow: 0 0 0 1dp @{alpha(primary,0.35)};
 }
 
 .scrub-field:focus-visible,
 .scrub-field.is-dragging,
 .scrub-field.is-editing {
     border-color: @{primary};
+}
+
+.scrub-field.is-dragging,
+.scrub-field.is-editing,
+.scrub-field:focus-visible {
+    box-shadow: 0 0 0 2dp @{alpha(primary,0.17)};
+}
+
+.scrub-field.is-dragging .scrub-field-fill {
+    box-shadow: inset -2dp 0 0 @{controls.accent};
+}
+
+.scrub-field-origin {
+    background-color: @{alpha(text,0.70)};
+}
+
+input[type="range"] sliderbar:active {
+    box-shadow: 0 0 0 2dp @{alpha(primary,0.28)};
+}
+
+.setting-row:hover .setting-row__label-col,
+.setting-row:hover .prop-label {
+    color: @{text};
 }
 
 .scrub-field-fill {
@@ -415,6 +472,30 @@ progress fill {
     background-color: @{surface_bright};
     border-color: @{border};
     border-radius: @{num(size.frame_rounding)}dp;
+}
+
+.btn--primary,
+.btn--success,
+.btn--warning,
+.btn--error,
+.training-action {
+    box-shadow: inset 0 1dp 0 @{alpha(white,0.10)}, 0 1dp 1dp @{alpha(black,0.22)};
+}
+
+/* An inset is immediate, even for a press shorter than the colour transition. */
+button:active:not([disabled]):not(:disabled):not(.disabled):not(.is-disabled),
+.btn:active:not([disabled]):not(:disabled):not(.disabled):not(.is-disabled),
+.icon-btn:active:not([disabled]):not(:disabled):not(.disabled):not(.is-disabled),
+.transport-btn:active:not(.disabled),
+.tab:active,
+.menu-item:active:not(.disabled),
+.menu-label:active,
+.asset-button:active:not(.disabled):not([disabled]),
+.context-menu-item:active:not(.disabled),
+.section-header:active,
+.select-chip:active:not(.disabled),
+.interactive-row:active:not(.disabled) {
+    box-shadow: inset 0 2dp 3dp @{alpha(black,0.32)};
 }
 
 .btn:hover {
@@ -724,3 +805,23 @@ button.window-control {
     background-color: @{controls.accent};
     border-radius: 1dp;
 }
+
+.workspace-search { background-color: @{controls.field}; border-color: @{border}; border-radius: 4dp; }
+.workspace-tabs, .quick-heading, .workspace-result { border-color: @{border}; }
+.workspace-tabs button { border-bottom-color: transparent; color: @{text_dim}; }
+.workspace-tabs button.selected { color: @{controls.accent}; border-bottom-color: @{primary}; font-weight: 600; }
+.workspace-tabs button:hover, .detail-link:hover { color: @{text}; }
+.quick-heading, .panel-name, .result-name { color: @{text}; }
+.workspace-title img, .quick-heading > img, .workspace-search img { image-color: @{text_dim}; }
+.detail-link img { image-color: @{controls.accent}; }
+.quick-note { color: @{text_dim}; }
+.detail-link, .panel-name:hover { color: @{controls.accent}; }
+.result-name:hover, .workspace-tabs button:active, .panel-name:active, .detail-link:active { background-color: @{controls.selected}; }
+.workspace-tabs button:focus-visible, .panel-name:focus-visible, .result-name:focus-visible, .detail-link:focus-visible {
+    box-shadow: 0 0 0 1dp @{primary};
+}
+.directory-entry { background-color: transparent; color: @{text}; border-bottom-color: @{border}; }
+.directory-entry img { image-color: @{text_dim}; }
+.directory-entry:hover, .directory-entry:focus-visible { background-color: @{controls.selected}; }
+.directory-entry:hover img { image-color: @{controls.accent}; }
+.directory-entry:active { background-color: @{alpha(primary,0.24)}; }

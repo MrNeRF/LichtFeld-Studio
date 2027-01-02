@@ -4,6 +4,7 @@
 
 #include "gui/rmlui/elements/loss_graph_element.hpp"
 
+#include "gui/rmlui/rml_theme.hpp"
 #include "theme/theme.hpp"
 
 #include <RmlUi/Core/RenderManager.h>
@@ -103,49 +104,69 @@ namespace lfs::vis::gui {
         {
             Rml::Mesh mesh;
             const int count = static_cast<int>(data_.size());
-            if (count < 2) {
+            if (count == 0) {
                 line_geom_ = rm->MakeGeometry(std::move(mesh));
                 dirty_ = false;
                 return;
             }
 
-            const Rml::ColourbPremultiplied line_col(to_byte(pal.primary.x), to_byte(pal.primary.y),
-                                                     to_byte(pal.primary.z), 255);
-            const float half_lw = LINE_WIDTH * 0.5f;
+            const bool evaluation = GetId() == "psnr-graph-el";
+            const auto& color = evaluation ? pal.success : pal.primary;
+            const Rml::ColourbPremultiplied line_col(to_byte(color.x), to_byte(color.y), to_byte(color.z), 255);
+            const int mean_window = std::clamp(GetAttribute<int>("mean-window", 1), 1, count);
+            const auto raw_col = mean_window > 1
+                                     ? Rml::ColourbPremultiplied(to_byte(pal.text.x * .55f), to_byte(pal.text.y * .55f),
+                                                                 to_byte(pal.text.z * .55f), 140)
+                                     : line_col;
             const float range = data_max_ - data_min_;
             assert(range > 0.0f);
 
-            const int n = std::min(count, MAX_POINTS);
-            std::vector<float> px(n), py(n);
-            for (int i = 0; i < n; ++i) {
-                const float t = static_cast<float>(i) / static_cast<float>(n - 1);
-                const float val = (data_[i] - data_min_) / range;
-                px[i] = t * w;
-                py[i] = graph_top + (1.0f - val) * graph_h;
-            }
-
-            mesh.vertices.reserve((n - 1) * 4);
-            mesh.indices.reserve((n - 1) * 6);
-
-            for (int i = 0; i < n - 1; ++i) {
-                const float dx = px[i + 1] - px[i];
-                const float dy = py[i + 1] - py[i];
-                const float len = std::sqrt(dx * dx + dy * dy);
-                const float nx = (len > 0.f) ? -dy / len * half_lw : 0.f;
-                const float ny = (len > 0.f) ? dx / len * half_lw : half_lw;
-
+            // Raw samples determine the scale, so a brief spike stays visible
+            // even when the optional trailing mean changes very little.
+            const auto point = [&](int i, float value) {
+                const float x = count == 1 ? w * 0.5f : w * i / (count - 1);
+                return Rml::Vector2f{x, graph_bottom - (value - data_min_) * graph_h / range};
+            };
+            const auto segment = [&](Rml::Vector2f a, Rml::Vector2f b, float width, Rml::ColourbPremultiplied color) {
+                const auto d = b - a;
+                const auto normal = Rml::Vector2f{-d.y, d.x} * (0.5f * width / std::max(0.001f, d.Magnitude()));
                 const int base = static_cast<int>(mesh.vertices.size());
-                mesh.vertices.push_back({{px[i] + nx, py[i] + ny}, line_col, {0, 0}});
-                mesh.vertices.push_back({{px[i] - nx, py[i] - ny}, line_col, {0, 0}});
-                mesh.vertices.push_back({{px[i + 1] + nx, py[i + 1] + ny}, line_col, {0, 0}});
-                mesh.vertices.push_back({{px[i + 1] - nx, py[i + 1] - ny}, line_col, {0, 0}});
-                mesh.indices.push_back(base);
-                mesh.indices.push_back(base + 1);
-                mesh.indices.push_back(base + 3);
-                mesh.indices.push_back(base);
-                mesh.indices.push_back(base + 3);
-                mesh.indices.push_back(base + 2);
+                mesh.vertices.push_back({a + normal, color, {}});
+                mesh.vertices.push_back({a - normal, color, {}});
+                mesh.vertices.push_back({b + normal, color, {}});
+                mesh.vertices.push_back({b - normal, color, {}});
+                mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 3, base, base + 3, base + 2});
+            };
+
+            const int segments = (count - 1) * (mean_window > 1 ? 2 : 1) + 1;
+            mesh.vertices.reserve(segments * 4);
+            mesh.indices.reserve(segments * 6);
+            for (int i = 1; i < count; ++i)
+                segment(point(i - 1, data_[i - 1]), point(i, data_[i]), mean_window > 1 ? 1.f : LINE_WIDTH, raw_col);
+
+            if (mean_window > 1) {
+                double sum = data_.front();
+                auto previous = point(0, data_.front());
+                for (int i = 1; i < count; ++i) {
+                    sum += data_[i];
+                    if (i >= mean_window)
+                        sum -= data_[i - mean_window];
+                    const auto next = point(i, static_cast<float>(sum / std::min(i + 1, mean_window)));
+                    segment(previous, next, LINE_WIDTH, line_col);
+                    previous = next;
+                }
             }
+            if (evaluation && count <= 48) {
+                for (int i = 0; i < count - 1; ++i) {
+                    const auto pt = point(i, data_[i]);
+                    segment({std::max(0.f, pt.x - 2.f), pt.y}, {pt.x + 2.f, pt.y}, 4.f, line_col);
+                }
+            }
+            // A single evaluation is already useful, before there is a line.
+            auto latest = point(count - 1, data_.back());
+            const float marker = std::min(4.f, w);
+            latest.x = std::min(latest.x - marker * 0.5f, w - marker);
+            segment(latest, latest + Rml::Vector2f{marker, 0.f}, marker, line_col);
 
             line_geom_ = rm->MakeGeometry(std::move(mesh));
         }
@@ -154,8 +175,12 @@ namespace lfs::vis::gui {
     }
 
     void LossGraphElement::OnRender() {
-        if (dirty_)
+        // The cached meshes contain palette colours, even after data stops arriving.
+        const auto signature = rml_theme::currentThemeSignature();
+        if (dirty_ || signature != theme_signature_) {
+            theme_signature_ = signature;
             rebuild();
+        }
 
         auto offset = GetAbsoluteOffset(Rml::BoxArea::Content);
         bg_geom_.Render(offset);

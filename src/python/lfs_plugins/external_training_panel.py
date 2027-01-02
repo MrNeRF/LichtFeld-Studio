@@ -12,6 +12,7 @@ from lichtfeld_sessions import ensure_numpy, geometry
 from lichtfeld_sessions.transport import TERMINAL, discover, resolve_result, validate_result
 from .external_training import ExternalTraining, presentation_transform
 from .types import Panel
+from .workspace_settings import bind_panel_picker
 
 _current = None
 _log = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class ExternalTrainingPanel(Panel):
         model = ctx.create_data_model("external_training")
         if model is None:
             return
+        bind_panel_picker(model, self)
         model.bind_record_list("sessions")
         model.bind("selected", lambda: self._selected, lambda value: setattr(self, "_selected", str(value)))
         model.bind_func("has_sessions", lambda: bool(self._sessions))

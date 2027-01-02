@@ -4,18 +4,19 @@
   <link type="text/rcss" href="capture_rail.rcss"/>
 </head>
 <body template="docked-panel" data-model="capture_rail">
-  <div class="cs-rail">
+  <div class="workspace-title cs-rail-head">
+    <button class="panel-name" data-event-click="workspace_picker()" data-tooltip="workspace.switch">
+      <span>@tr:capture.panel_title</span><img src="../icon/ui/down.png"/>
+    </button>
+    <span class="cs-spacer"></span>
+    <span class="cs-rail-flow">{{flow_text}}</span>
+    <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
+            data-event-click="show_timeline"
+            data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
+            data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
+  </div>
 
-    <div class="cs-rail-head">
-      <span class="cs-rail-title">@tr:capture.panel_title</span>
-      <span class="cs-spacer"></span>
-      <span class="cs-rail-flow">{{flow_text}}</span>
-      <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
-              data-event-click="show_timeline"
-              data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
-              data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
-    </div>
-
+  <div class="cs-rail workspace-body">
     <!-- 1 · Source -->
     <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1" data-class-is-locked="locked1">
       <div class="cs-card-head" data-event-click="stage1" data-attr-aria-disabled="locked1 ? 'true' : 'false'">
@@ -378,8 +379,8 @@
             <option value="bin">@tr:capture.dataset_export_binary</option>
             <option value="txt">@tr:capture.dataset_export_text</option>
           </select>
-          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"/> <span>@tr:capture.dataset_export_undistort</span></label>
-          <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train"/> <span>@tr:capture.exact_operator_masks</span></label>
+          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train" class="setting-switch"><span/></input> <span>@tr:capture.dataset_export_undistort</span></label>
+          <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train" class="setting-switch"><span/></input> <span>@tr:capture.exact_operator_masks</span></label>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
         <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>
