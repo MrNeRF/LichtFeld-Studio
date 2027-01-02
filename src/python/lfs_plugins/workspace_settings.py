@@ -72,7 +72,7 @@ class WorkspaceSettings:
     def bind(self, model):
         self.generation = None
         model.bind_func("workspace_group", lambda: self.group)
-        model.bind_func("workspace_heading", lambda: lf.ui.tr("workspace." + self.group) if self.group else "")
+        model.bind_func("workspace_heading", self.heading)
         model.bind_event("workspace_open", lambda _, ev, args: self.open_group(str(args[0])))
         model.bind_event("workspace_back", lambda *_: self.back())
         model.bind_func("workspace_mode", lambda: self.mode)
@@ -154,6 +154,9 @@ class WorkspaceSettings:
         self.publish()
         self.pending = (None, scroll)
         self.owner._handle.request_update()
+
+    def heading(self):
+        return lf.ui.tr(f"workspace.{self.group}") if self.group else ""
 
     def open_group(self, group):
         self._remember()
