@@ -192,6 +192,7 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
 
     // Build a 10-frame translating sequence so the 7-slot temporal memory bank saturates.
     constexpr int kFrames = 10;
+    std::vector<float> first_mask;
     std::vector<Tensor> frames;
     frames.reserve(kFrames);
     for (int f = 0; f < kFrames; ++f) {
@@ -257,6 +258,8 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
 
         const auto ref_m = ref_res->masks.to(Device::CPU).contiguous().to_vector();
         const auto fp16_m = fp16_res->masks.to(Device::CPU).contiguous().to_vector();
+        if (f == 1)
+            first_mask = fp16_m;
         ASSERT_EQ(ref_m.size(), fp16_m.size());
         size_t inter = 0, uni = 0;
         for (size_t i = 0; i < ref_m.size(); ++i) {
@@ -269,13 +272,13 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
         EXPECT_GE(mask_iou, 0.995);
     }
 
-    // A tiny area cap forces pointer-only history. Exercise reverse tracking past
+    // Reject nonempty candidates with a tiny area cap. Exercise reverse tracking past
     // both history windows, then verify that re-seeding starts a fresh sequence.
     constexpr int kReverseFrames = 19;
     ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
     ASSERT_TRUE(fp16_model->seed_video(seed_mask, kReverseFrames - 1, kReverseFrames, true, 1e-8f));
     for (int f = kReverseFrames - 2; f >= 0; --f) {
-        ASSERT_TRUE(fp16_model->set_video_image(frames[size_t(f) % frames.size()]));
+        ASSERT_TRUE(fp16_model->set_video_image(frames[size_t(kReverseFrames - 1 - f) % frames.size()]));
         const auto tracked = fp16_model->track_video(f);
         ASSERT_TRUE(tracked);
         EXPECT_TRUE(tracked->object_pointer.is_valid());
@@ -284,7 +287,9 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
     ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
     ASSERT_TRUE(fp16_model->seed_video(seed_mask, 0, kFrames, false));
     ASSERT_TRUE(fp16_model->set_video_image(frames[1]));
-    ASSERT_TRUE(fp16_model->track_video(1));
+    const auto restarted = fp16_model->track_video(1);
+    ASSERT_TRUE(restarted);
+    EXPECT_EQ(restarted->masks.to(Device::CPU).contiguous().to_vector(), first_mask);
 
     constexpr size_t kMaxCompactArenaBytes = size_t(300) << 20;
     EXPECT_LE(fp16_model->arena_bytes(), kMaxCompactArenaBytes);
