@@ -15836,7 +15836,7 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
 
     // With valid compatible single-track containers, oversized primary trailer is rejected
     // while valid primary trailer resolves the companion to the primary.
-    const auto write_tiny_mp4 = [](const std::filesystem::path& path) -> bool {
+    const auto write_tiny_mp4 = [](const std::filesystem::path& path, int first = 2, int second = 0) -> bool {
         const AVCodec* enc_codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
         if (!enc_codec)
             enc_codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
@@ -15867,12 +15867,16 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
             enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         if (avcodec_open2(enc, enc_codec, nullptr) < 0)
             return false;
-        AVStream* st = avformat_new_stream(fmt, nullptr);
-        if (!st)
-            return false;
-        st->time_base = enc->time_base;
-        if (avcodec_parameters_from_context(st->codecpar, enc) < 0)
-            return false;
+        for (int count : {first, second}) {
+            if (!count)
+                continue;
+            AVStream* st = avformat_new_stream(fmt, nullptr);
+            if (!st)
+                return false;
+            st->time_base = enc->time_base;
+            if (avcodec_parameters_from_context(st->codecpar, enc) < 0)
+                return false;
+        }
         if (avio_open(&fmt->pb, path.string().c_str(), AVIO_FLAG_WRITE) < 0)
             return false;
         if (avformat_write_header(fmt, nullptr) < 0)
@@ -15890,7 +15894,21 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
             cleanup_fp();
             return false;
         }
-        for (int i = 0; i < 2; ++i) {
+        const auto write_packet = [&]() {
+            const auto pts = pkt->pts;
+            pkt->duration = 1;
+            av_packet_rescale_ts(pkt, enc->time_base, fmt->streams[0]->time_base);
+            for (int lens = 0; lens < 2; ++lens) {
+                if (pts >= (lens == 0 ? first : second))
+                    continue;
+                pkt->stream_index = lens;
+                if (av_write_frame(fmt, pkt) < 0)
+                    return false;
+            }
+            av_packet_unref(pkt);
+            return true;
+        };
+        for (int i = 0; i < std::max(first, second); ++i) {
             av_frame_make_writable(frame);
             std::memset(frame->data[0], 128, static_cast<size_t>(frame->linesize[0]) * frame->height);
             std::memset(frame->data[1], 128, static_cast<size_t>(frame->linesize[1]) * (frame->height / 2));
@@ -15901,18 +15919,18 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
                 return false;
             }
             while (avcodec_receive_packet(enc, pkt) == 0) {
-                av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
-                pkt->stream_index = st->index;
-                av_interleaved_write_frame(fmt, pkt);
-                av_packet_unref(pkt);
+                if (!write_packet()) {
+                    cleanup_fp();
+                    return false;
+                }
             }
         }
         avcodec_send_frame(enc, nullptr);
         while (avcodec_receive_packet(enc, pkt) == 0) {
-            av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
-            pkt->stream_index = st->index;
-            av_interleaved_write_frame(fmt, pkt);
-            av_packet_unref(pkt);
+            if (!write_packet()) {
+                cleanup_fp();
+                return false;
+            }
         }
         cleanup_fp();
         return av_write_trailer(fmt) >= 0;
@@ -15921,8 +15939,8 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     const auto secondary = dir / "VID_20200101_010101_10_002.insv";
     const auto trailer_tmp = dir / "trailer.bin";
     ASSERT_TRUE(write_tiny_mp4(secondary));
-    auto append_trailer_to = [&](const std::filesystem::path& dst, uint32_t extra_trailer_len) {
-        ASSERT_TRUE(write_tiny_mp4(dst));
+    auto append_trailer_to = [&](const std::filesystem::path& dst, uint32_t extra_trailer_len, int first = 2, int second = 0) {
+        ASSERT_TRUE(write_tiny_mp4(dst, first, second));
         writeMinimalInsvTrailer(trailer_tmp, maker, true, 0, extra_trailer_len);
         std::ifstream tin(lfs::core::native_fs::native_path(trailer_tmp), std::ios::binary);
         std::vector<char> tbytes((std::istreambuf_iterator<char>(tin)), {});
@@ -15934,6 +15952,30 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{secondary}));
     append_trailer_to(primary, 0);
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
+
+    // A single INSV can carry both lens streams. Bound only a verified one- or two-frame tail.
+    for (const auto& [first, second] : {std::pair{6, 6}, {6, 5}, {4, 6}, {6, 3}}) {
+        const auto video = dir / ("dual_" + std::to_string(first) + "_" + std::to_string(second) + ".insv");
+        ASSERT_NO_FATAL_FAILURE(append_trailer_to(video, 0, first, second));
+        const auto metadata = readRecordingMetadata(video, CameraVendor::Auto);
+        RigVideoOptions options;
+        configureRecordingRigInputs(options, metadata, video);
+        if (first == second || std::abs(first - second) > 2) {
+            EXPECT_FALSE(options.common_end_time);
+        } else {
+            ASSERT_TRUE(options.common_end_time);
+            EXPECT_NEAR(*options.common_end_time, std::min(first, second) / 30.0, 1e-8);
+            const auto source = CaptureSource::open(video);
+            EXPECT_EQ(source->frameCount(0), static_cast<size_t>(std::min(first, second)));
+            EXPECT_EQ(source->frameTimes(0), source->frameTimes(1));
+            RigVideo reader(options);
+            RigVideoFrame pair;
+            for (int i = 0; i < std::min(first, second); ++i)
+                ASSERT_TRUE(reader.next(pair));
+            EXPECT_FALSE(reader.next(pair));
+            EXPECT_FALSE(reader.diagnostics().unequal_end_of_stream);
+        }
+    }
 }
 
 TEST(SlamCapturePath, IgnoresInsta360PreviewFilesInVideoFolders) {
