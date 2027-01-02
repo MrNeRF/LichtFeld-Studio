@@ -163,6 +163,7 @@ namespace lfs::slam {
             double timestamp = 0.0;
             double timeline_timestamp = 0.0;
             uint32_t source_video_index = 0;
+            bool virtual_view = false;
             bool starts_segment = false;
             int video_stream_index = -1;
             unsigned lens_index = 0;
@@ -453,11 +454,6 @@ namespace lfs::slam {
                 out.entries.push_back(entry);
                 out.by_camera_id.emplace(cam_id, std::move(entry));
             }
-            if (out.entries.empty())
-                return out;
-
-            if (!strict_write)
-                writeExportMaskManifest(dir_path, out.entries, false);
             return out;
         }
 
@@ -5091,7 +5087,9 @@ namespace lfs::slam {
         for (auto& img : images) {
             placement.apply(img);
             image_records.push_back(sparseImageRecord(img, img.camera_id));
-            if (has_rolling_shutter) {
+            // A reprojected row no longer corresponds to one sensor readout time.
+            // Match Camera::make_pinhole_view and retain the mid-exposure pose only.
+            if (has_rolling_shutter && !img.virtual_view) {
                 rs_views.push_back(RollingShutterViewRecord{
                     .image_id = img.id,
                     .camera_id = img.camera_id,
@@ -5509,10 +5507,7 @@ namespace lfs::slam {
                         continue;
                     }
                     auto& out = expanded.emplace_back();
-                    out.has_omega_camera = image.has_omega_camera;
-                    out.has_velocity_camera = image.has_velocity_camera;
-                    out.omega_from_gyro = image.omega_from_gyro;
-                    out.rotate_cw_turns = image.rotate_cw_turns;
+                    out.virtual_view = true;
                     out.name = core::path_to_utf8(dest);
                     out.camera_id = viewId(image.camera_id, j);
                     // The planner stores view-to-source row-major. GLM reads its transpose.
@@ -5522,8 +5517,6 @@ namespace lfs::slam {
                     out.qvec = {r.w, r.x, r.y, r.z};
                     const auto t = rotation * glm::make_vec3(image.tvec.data());
                     out.tvec = {t.x, t.y, t.z};
-                    out.omega_camera = rotation * image.omega_camera;
-                    out.velocity_camera = rotation * image.velocity_camera;
                 }
                 undistortExportedImage(images_dir / name, views, outputs, false, stop);
                 if (core::native_fs::is_regular_file(mask_path))
@@ -6135,6 +6128,8 @@ namespace lfs::slam {
             },
             [&] { return ensure_cache_dir() / "camera_masks"; },
             /*strict_write=*/persist_dataset, stop);
+        if (!exported_static_masks.entries.empty())
+            writeExportMaskManifest(exported_static_masks.entries.front().file.parent_path(), exported_static_masks.entries, persist_dataset);
         result.camera_masks.reserve(exported_static_masks.entries.size());
         for (const auto& entry : exported_static_masks.entries) {
             result.camera_masks.push_back(core::param::CameraMaskSpec{

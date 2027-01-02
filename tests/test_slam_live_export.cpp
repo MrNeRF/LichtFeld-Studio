@@ -986,6 +986,7 @@ TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
     const auto rgb = core::Tensor::full({size, size, 3}, 160, core::Device::CPU, core::DataType::UInt8);
     slam::Snapshot state;
     state.fisheye = true;
+    state.rolling_shutter_readout_s = 0.012;
     state.image_width = state.image_height = size;
     for (int i = 0; i < 3; ++i) {
         slam::CameraSample c;
@@ -997,7 +998,7 @@ TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
         const double focal = i == 2 ? 110 : 36;
         c.colmap_params = {focal, focal, 64, 64, 0.001, 0, 0, 0};
         if (i == 1)
-            c.colmap_params.resize(12);
+            c.colmap_params = {focal, focal, 64, 64, 0.001, 0, 0.0003, -0.0001, 0, 0, 0.0002, -0.0001};
         c.center = glm::dvec3(i + 1, 0.3, 0.2);
         c.native_valid_mask = slam::buildFisheyeCircleMask(size, size, 64, 64, 0.4);
         state.cameras.push_back(c);
@@ -1022,6 +1023,9 @@ TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
             const auto plan = core::plan_camera_views_default(*source);
             if (source->focal_x() > 100) {
                 EXPECT_TRUE(plan.empty());
+                const auto narrow = std::find_if(cameras.begin(), cameras.end(), [&](const auto& c) { return c->image_name() == source->image_name(); });
+                ASSERT_NE(narrow, cameras.end());
+                EXPECT_TRUE((*narrow)->has_rolling_shutter());
                 EXPECT_TRUE(fs::exists(out / "images" / source->image_name()));
                 ++expected;
                 continue;
@@ -1034,6 +1038,7 @@ TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
                 const auto it = std::find_if(cameras.begin(), cameras.end(), [&](const auto& c) { return c->image_name() == view->image_name(); });
                 ASSERT_NE(it, cameras.end()) << view->image_name();
                 const auto& actual = **it;
+                EXPECT_FALSE(actual.has_rolling_shutter());
                 EXPECT_EQ(actual.camera_model_type(), core::CameraModelType::PINHOLE);
                 EXPECT_NEAR(actual.focal_x(), view->focal_x(), 1e-4);
                 EXPECT_NEAR(actual.center_x(), view->center_x(), 1e-4);
@@ -1057,6 +1062,20 @@ TEST(SlamColmapExport, WideFisheyeViewsMatchTrainingPosesAndMasks) {
         }
         EXPECT_EQ(cameras.size(), expected);
     }
+
+    // Replacing a mixed rig with only virtual views must not leave the old sensor timing behind.
+    const auto out = root / "binary";
+    const auto sidecar = out / "sparse" / "0" / "rolling-shutter.json";
+    ASSERT_TRUE(fs::is_regular_file(sidecar));
+    state.cameras.pop_back();
+    slam::exportColmapDataset(state, out, 100, {}, nullptr, {.undistort = true});
+    EXPECT_FALSE(fs::exists(sidecar));
+    const auto wide = io::read_colmap_cameras_and_images(out);
+    ASSERT_TRUE(wide) << wide.error().message;
+    const auto& views = std::get<0>(wide->value);
+    ASSERT_GT(views.size(), state.cameras.size());
+    for (const auto& view : views)
+        EXPECT_FALSE(view->has_rolling_shutter());
 }
 
 TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginals) {
@@ -6668,6 +6687,8 @@ TEST(SlamColmapExport, StaticPerCameraMasksExportedUndistortedAndWiredForHandoff
     const auto built = buildLoadedSceneFromSnapshot(state, persistent_staging, {}, {}, nullptr, {}, true);
     ASSERT_EQ(built.camera_count, 4u);
     EXPECT_EQ(built.mask_count, 4u);
+    ASSERT_TRUE(fs::is_regular_file(persistent_staging / "camera_masks" / "camera_masks.json"));
+    EXPECT_EQ(lfs::io::discover_colmap_camera_masks(persistent_staging), built.camera_masks);
     ASSERT_EQ(built.camera_masks.size(), 2u);
     EXPECT_EQ(built.camera_masks[0].camera, "1");
     EXPECT_EQ(built.camera_masks[0].file.filename(), "lens1.png");
