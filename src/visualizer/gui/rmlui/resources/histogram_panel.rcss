@@ -211,7 +211,7 @@
 }
 
 /* Override shared .number-input flex: 1 so bounds never span the panel. */
-.range-input[type="text"] {
+input.range-input[type="text"] {
     flex: 0 0 88dp;
     width: 88dp;
     min-width: 72dp;
