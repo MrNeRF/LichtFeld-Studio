@@ -41,7 +41,7 @@ namespace lfs::io {
     HostMemorySnapshot get_host_memory_snapshot() {
         HostMemorySnapshot snap;
 #ifdef __linux__
-        std::ifstream meminfo(lfs::core::native_fs::native_path("/proc/meminfo"));
+        std::ifstream meminfo(lfs::core::native_fs::native_path("/proc/meminfo"), std::ios::binary);
         if (meminfo.is_open()) {
             bool got_total = false;
             bool got_avail = false;
