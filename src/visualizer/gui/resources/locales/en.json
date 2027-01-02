@@ -4,7 +4,6 @@
   "workspace.noise_infill_mesh": "Noise infill mesh",
   "workspace.ppisp_sidecar_path": "PPISP sidecar",
   "workspace.eval_mask": "Evaluation mask",
-  "workspace.save_steps": "Save steps",
   "workspace.eval_mask_report": "Headline score",
   "workspace.also_mask": "Also score masked",
   "workspace.also_unmasked": "Also score unmasked",
