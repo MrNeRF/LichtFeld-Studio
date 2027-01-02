@@ -35,7 +35,8 @@
                         </div>
                         <div id="btn-loop" class="transport-btn" data-tooltip="tooltip.seq_loop_off">
                             <img class="transport-icon" src="../icon/sequencer/loop.png" />
-                        </div>
+                            <span class="mode-mark"/>
+</div>
                     </div>
                     <div id="time-display">
                         <span id="current-time">0:00.00</span>
@@ -56,7 +57,8 @@
                     <div id="btn-add-reveal" class="transport-btn text"><span id="reveal-button-label" class="transport-label">@tr:sequencer.add_reveal</span></div>
                     <div id="btn-snap" class="transport-btn toggle" data-tooltip="tooltip.seq_snap">
                         <img class="transport-icon" src="../icon/magnet.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-snap-options" class="transport-btn text menu-button" data-tooltip="tooltip.seq_snap_options">
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
@@ -64,22 +66,27 @@
                 <div id="view-controls" class="toolbar-group">
                     <div id="btn-camera-path" class="transport-btn toggle" data-tooltip="tooltip.seq_camera_path">
                         <img class="transport-icon" src="../icon/sequencer/camera-path.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-follow" class="transport-btn toggle" data-tooltip="tooltip.seq_follow">
                         <img class="transport-icon" src="../icon/sequencer/follow.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-film-strip" class="transport-btn toggle" data-tooltip="tooltip.seq_film_strip">
                         <img class="transport-icon" src="../icon/sequencer/film-strip.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-preview" class="transport-btn toggle" data-tooltip="tooltip.seq_pip_preview">
                         <img class="transport-icon" src="../icon/sequencer/preview.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-preview-options" class="transport-btn text menu-button" data-tooltip="tooltip.seq_preview_options">
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
                     <div id="btn-equirect" class="transport-btn text menu-button" data-tooltip="tooltip.seq_projection">
                         <img class="transport-icon" src="../icon/action/projection.png" /><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="btn-camera-aspect" class="transport-btn text menu-button" data-tooltip="tooltip.seq_camera_aspect">
                         <img class="transport-icon" src="../icon/action/aspect.png" /><span id="camera-aspect-label">16:9</span><img class="menu-chevron" src="../icon/dropdown-arrow.png" />
                     </div>
@@ -93,7 +100,8 @@
                         <img class="transport-icon" src="../icon/action/ply-files.png" />
                         <span class="transport-label">PLY</span>
                         <img class="menu-chevron" src="../icon/dropdown-arrow.png" />
-                    </div>
+                        <span class="mode-mark"/>
+</div>
                     <div id="sequence-fps-field" data-wheel-step="true" class="sequence-fps-field hidden" data-tooltip="tooltip.seq_sequence_fps">
                         <span class="transport-label">@tr:sequencer.ply_fps</span>
                         <span id="sequence-fps-display">24</span>
@@ -121,7 +129,10 @@
                         <div id="sequence-strip" />
                         <div id="keyframes" />
                         <div id="playhead">
-                            <div id="playhead-handle" />
+                            <div id="playhead-handle">
+                                <span class="playhead-cap"/>
+                                <span class="playhead-tip"/>
+                            </div>
                         </div>
                         <div id="timeline-scrollbar" data-tooltip="tooltip.seq_timeline_scroll">
                             <div id="timeline-scrollbar-thumb" />

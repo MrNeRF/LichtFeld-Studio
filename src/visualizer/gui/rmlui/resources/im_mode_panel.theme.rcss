@@ -43,7 +43,10 @@
 }
 
 .im-radio-label,
-.im-label,
+.im-label {
+    color: @{controls.label};
+}
+
 .im-text-wrapped,
 .im-bullet {
     color: @{text};

@@ -89,6 +89,7 @@ namespace lfs::vis {
         [[nodiscard]] bool hasDeferredMouseMotion() const {
             return pending_mouse_motion_.has_value();
         }
+        [[nodiscard]] bool usesDirectPointer() const { return direct_pointer_; }
         bool shouldClose() const;
         void requestClose() { should_close_ = true; }
         void cancelClose();
@@ -139,6 +140,7 @@ namespace lfs::vis {
         std::vector<SDL_Event> gamepad_events_;
         bool drainQueuedEvents(bool flush_motion = true, bool* dispatched_event = nullptr);
         static bool watchEvent(void* userdata, ::SDL_Event* event);
+        bool direct_pointer_ = false;
         bool pumping_events_ = false;
         bool watching_event_ = false;
         std::optional<SDL_Event> pending_mouse_motion_;

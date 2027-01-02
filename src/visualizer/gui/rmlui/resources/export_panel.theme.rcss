@@ -17,11 +17,11 @@
 }
 
 .ep-format-option:hover {
-    background-color: @{alpha(primary,0.16)};
+    background-color: @{controls.hover};
 }
 
 .ep-format-option.selected {
-    background-color: @{alpha(primary,0.25)};
+    background-color: @{controls.selected};
 }
 
 .ep-format-dot {
@@ -42,7 +42,7 @@
 .ep-format-description,
 .ep-empty-hint,
 .ep-stage-text {
-    color: @{text_dim};
+    color: @{controls.muted};
 }
 
 .ep-model-list input[type="checkbox"].is-partial {

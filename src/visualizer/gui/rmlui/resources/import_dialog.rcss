@@ -90,11 +90,15 @@
     min-width: 220dp;
 }
 
+.impdlg-track-length {
+    flex: 0 0 84dp;
+    width: 84dp;
+}
+
 .impdlg-track-length-input {
     flex: 0 0 42dp;
     width: 42dp;
     min-width: 42dp;
-    text-align: center;
 }
 
 .impdlg-browse-btn {

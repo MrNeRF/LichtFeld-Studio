@@ -71,8 +71,7 @@ namespace lfs::vis {
         inline constexpr float TIMELINE_HEIGHT = 24.0f;
         inline constexpr float KEYFRAME_RADIUS = 6.0f;
         inline constexpr float PLAYHEAD_WIDTH = 2.0f;
-        // Drawn #playhead-handle is a 14dp circle; X-clamp span must match so the
-        // dot stays fully inside the timeline at the clip edges.
+        // Match the handle width so its cap stays inside the timeline at clip edges.
         inline constexpr float PLAYHEAD_HANDLE_WIDTH = 14.0f;
         inline constexpr float PLAYHEAD_HIT_RADIUS = 8.0f;
         inline constexpr float SCROLLBAR_HEIGHT = 6.0f;

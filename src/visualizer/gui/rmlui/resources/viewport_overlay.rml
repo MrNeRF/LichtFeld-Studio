@@ -66,8 +66,8 @@
             <input id="ply-source-frame-number" step="1" min="1" type="text" data-tooltip="sequencer.source_frame_number" />
             <span id="ply-source-frame-total" />
         </div>
-        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/action/reverse.png" /></button>
-        <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
+        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/action/reverse.png" /><span class="mode-mark"/></button>
+        <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /><span class="mode-mark"/></button>
         <div class="ply-transport-field">
             <input id="ply-source-fps" step="1" min="1" type="text" data-tooltip="sequencer.source_sampling_fps" />
             <span>@tr:status.fps</span>
@@ -93,6 +93,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : transform_group_buttons"
@@ -104,6 +105,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : mirror_group_buttons"
@@ -115,6 +117,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : crop_group_buttons"
@@ -126,6 +129,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : gizmo_buttons"
@@ -137,6 +141,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                 </div>
                 <div class="toolbar-separator"></div>
@@ -151,6 +156,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : utility_bottom_buttons"
@@ -162,6 +168,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                 </div>
             </div>
@@ -179,6 +186,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div class="viewport-speed" data-class-hidden="speed_secondary" data-attr-title="speed_hint" data-action="CAMERA_SPEED_UP">
@@ -201,6 +209,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div id="primary-mirror-toolbar" class="toolbar-container hidden"
@@ -215,6 +224,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div id="primary-align-toolbar" class="toolbar-container align-toolbar hidden"
@@ -232,6 +242,7 @@
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-if="button.icon_src != ''" data-attr-src="button.icon_src" />
                         <span class="align-button-label" data-if="button.label != ''">{{button.label}}</span>
+                        <span class="mode-mark"/>
                     </div>
                 </div>
             </div>
@@ -273,6 +284,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="icon-btn"
                      data-for="button : crop_settings_buttons"
@@ -284,6 +296,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator hidden"
                      data-class-hidden="!show_crop_enable_separator"></div>
@@ -298,6 +311,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator"
                      data-class-hidden="!show_crop_edit_controls"></div>
@@ -312,6 +326,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator"
                      data-class-hidden="!show_crop_edit_controls"></div>
@@ -411,6 +426,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : transform_group_buttons"
@@ -422,6 +438,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : mirror_group_buttons"
@@ -433,6 +450,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : crop_group_buttons"
@@ -444,6 +462,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : gizmo_buttons"
@@ -455,6 +474,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                 </div>
                 <div class="toolbar-separator"></div>
@@ -469,6 +489,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                     <div class="icon-btn"
                          data-for="button : utility_bottom_buttons"
@@ -480,6 +501,7 @@
                          data-class-disabled="!button.enabled"
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </div>
                 </div>
             </div>
@@ -497,6 +519,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div class="viewport-speed" data-class-hidden="!speed_secondary" data-attr-title="speed_hint" data-action="CAMERA_SPEED_UP">
@@ -519,6 +542,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div id="secondary-mirror-toolbar" class="toolbar-container hidden"
@@ -533,6 +557,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
             </div>
             <div id="secondary-align-toolbar" class="toolbar-container align-toolbar ground-align-toolbar hidden"
@@ -550,6 +575,7 @@
                          data-event-click="toolbar_action(button.action, button.value)">
                         <img data-if="button.icon_src != ''" data-attr-src="button.icon_src" />
                         <span class="align-button-label" data-if="button.label != ''">{{button.label}}</span>
+                        <span class="mode-mark"/>
                     </div>
                 </div>
             </div>
@@ -591,6 +617,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="icon-btn"
                      data-for="button : crop_settings_buttons"
@@ -602,6 +629,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator hidden"
                      data-class-hidden="!show_crop_enable_separator"></div>
@@ -616,6 +644,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator"
                      data-class-hidden="!show_crop_edit_controls"></div>
@@ -630,6 +659,7 @@
                      data-class-disabled="!button.enabled"
                      data-event-click="toolbar_action(button.action, button.value)">
                     <img data-attr-src="button.icon_src" />
+                    <span class="mode-mark"/>
                 </div>
                 <div class="toolbar-separator"
                      data-class-hidden="!show_crop_edit_controls"></div>
@@ -786,6 +816,7 @@
                             data-class-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 
@@ -803,6 +834,7 @@
                             data-class-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 
@@ -816,6 +848,7 @@
                             data-attrif-disabled="!selection_has_scene"
                             data-event-click="selection_action('toggle_depth')">
                         <img src="../icon/depth-map.png" />
+                        <span class="mode-mark"/>
                     </button>
                     <button class="icon-btn viewport-transform-action"
                             data-tooltip="tooltip.selection_delete"
@@ -1129,6 +1162,7 @@
                             data-attrif-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                     <button class="icon-btn viewport-transform-option"
                             data-for="button : crop_settings_buttons"
@@ -1137,6 +1171,7 @@
                             data-attrif-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 
@@ -1151,6 +1186,7 @@
                             data-class-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 
@@ -1167,6 +1203,7 @@
                                 data-class-disabled="!button.enabled"
                                 data-event-click="toolbar_action(button.action, button.value)">
                             <img data-attr-src="button.icon_src" />
+                            <span class="mode-mark"/>
                         </button>
                     </div>
                     <div class="viewport-transform-option-group hidden"
@@ -1181,6 +1218,7 @@
                                 data-class-disabled="!button.enabled"
                                 data-event-click="toolbar_action(button.action, button.value)">
                             <img data-attr-src="button.icon_src" />
+                            <span class="mode-mark"/>
                         </button>
                     </div>
                 </div>
@@ -1193,6 +1231,7 @@
                             data-attrif-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
                 <div class="viewport-transform-option-group" data-if="transform_is_crop">
@@ -1203,6 +1242,7 @@
                             data-attrif-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 
@@ -1210,99 +1250,119 @@
                     <div class="viewport-transform-group" data-if="transform_show_translate" data-tooltip="tooltip.transform_position">
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">X</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-x" data-value="transform_pos_x_str" />
-                                <div class="transform-drag-handle" id="transform-pos-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_x', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-x" data-value="transform_pos_x_str" />
+                                    <div class="transform-drag-handle" id="transform-pos-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_x', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_x', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_x', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_x', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_x', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">Y</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-y" data-value="transform_pos_y_str" />
-                                <div class="transform-drag-handle" id="transform-pos-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_y', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-y" data-value="transform_pos_y_str" />
+                                    <div class="transform-drag-handle" id="transform-pos-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_y', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_y', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_y', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_y', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_y', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_position_axis">
                             <span class="viewport-transform-axis-label">Z</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-z" data-value="transform_pos_z_str" />
-                                <div class="transform-drag-handle" id="transform-pos-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_z', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-pos-z" data-value="transform_pos_z_str" />
+                                    <div class="transform-drag-handle" id="transform-pos-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('pos_z', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_z', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_z', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_z', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('pos_z', 1)">+</button>
                         </div>
                     </div>
 
                     <div class="viewport-transform-group" data-if="transform_show_rotate" data-tooltip="tooltip.transform_rotation">
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">X</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-x" data-value="transform_rot_x_str" />
-                                <div class="transform-drag-handle" id="transform-rot-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_x', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-x" data-value="transform_rot_x_str" />
+                                    <div class="transform-drag-handle" id="transform-rot-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_x', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_x', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_x', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_x', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_x', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">Y</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-y" data-value="transform_rot_y_str" />
-                                <div class="transform-drag-handle" id="transform-rot-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_y', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-y" data-value="transform_rot_y_str" />
+                                    <div class="transform-drag-handle" id="transform-rot-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_y', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_y', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_y', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_y', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_y', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_rotation_axis">
                             <span class="viewport-transform-axis-label">Z</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-z" data-value="transform_rot_z_str" />
-                                <div class="transform-drag-handle" id="transform-rot-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_z', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-rot-z" data-value="transform_rot_z_str" />
+                                    <div class="transform-drag-handle" id="transform-rot-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('rot_z', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_z', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_z', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_z', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('rot_z', 1)">+</button>
                         </div>
                     </div>
 
                     <div class="viewport-transform-group" data-if="transform_show_scale" data-tooltip="tooltip.transform_scale">
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_uniform">
                             <span class="viewport-transform-axis-label">U</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-u" data-value="transform_scale_u_str" />
-                                <div class="transform-drag-handle" id="transform-scale-u-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_u', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-u" data-value="transform_scale_u_str" />
+                                    <div class="transform-drag-handle" id="transform-scale-u-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_u', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_u', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_u', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_u', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_u', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis viewport-transform-axis--split" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">X</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-x" data-value="transform_scale_x_str" />
-                                <div class="transform-drag-handle" id="transform-scale-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_x', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-x" data-value="transform_scale_x_str" />
+                                    <div class="transform-drag-handle" id="transform-scale-x-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_x', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_x', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_x', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_x', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_x', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">Y</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-y" data-value="transform_scale_y_str" />
-                                <div class="transform-drag-handle" id="transform-scale-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_y', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-y" data-value="transform_scale_y_str" />
+                                    <div class="transform-drag-handle" id="transform-scale-y-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_y', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_y', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_y', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_y', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_y', 1)">+</button>
                         </div>
                         <div class="viewport-transform-axis" data-tooltip="tooltip.transform_scale_axis">
                             <span class="viewport-transform-axis-label">Z</span>
-                            <div class="transform-drag-field">
-                                <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-z" data-value="transform_scale_z_str" />
-                                <div class="transform-drag-handle" id="transform-scale-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_z', ev.direction)"></div>
+                            <div class="num-field">
+                                <div class="transform-drag-field">
+                                    <input data-attrif-disabled="!transform_editable" type="text" class="number-input" id="transform-scale-z" data-value="transform_scale_z_str" />
+                                    <div class="transform-drag-handle" id="transform-scale-z-drag" data-class-hidden="!transform_editable" data-event-numericstep="transform_wheel_step('scale_z', ev.direction)"></div>
+                                </div>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_z', -1)">-</button>
+                                <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_z', 1)">+</button>
                             </div>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_z', -1)">-</button>
-                            <button data-attrif-disabled="!transform_editable" class="num-step-btn" data-event-mousedown="transform_num_step('scale_z', 1)">+</button>
                         </div>
                     </div>
                 </div>
@@ -1315,6 +1375,7 @@
                             data-attrif-disabled="!button.enabled"
                             data-event-click="toolbar_action(button.action, button.value)">
                         <img data-attr-src="button.icon_src" />
+                        <span class="mode-mark"/>
                     </button>
                 </div>
 

@@ -2271,12 +2271,19 @@ namespace lfs::vis::gui {
     }
 
     Rml::Element* RmlMenuBar::toolbarButtonAtPoint(const float x, const float y) const {
-        const auto find_button = [x, y](Rml::Element* root) -> Rml::Element* {
+        const auto find_button = [x, y](const auto& self, Rml::Element* root) -> Rml::Element* {
             if (!root)
                 return nullptr;
             for (int i = 0; i < root->GetNumChildren(); ++i) {
                 auto* child = root->GetChild(i);
-                if (!child || child->GetDisplay() == Rml::Style::Display::None || !child->HasAttribute("data-action"))
+                if (!child || child->GetDisplay() == Rml::Style::Display::None)
+                    continue;
+                if (child->IsClassSet("menu-toolbar-group")) {
+                    if (auto* button = self(self, child))
+                        return button;
+                    continue;
+                }
+                if (!child->HasAttribute("data-action"))
                     continue;
                 const auto box = child->GetAbsoluteOffset(Rml::BoxArea::Border);
                 const auto size = child->GetBox().GetSize(Rml::BoxArea::Border);
@@ -2286,9 +2293,9 @@ namespace lfs::vis::gui {
             return nullptr;
         };
 
-        if (auto* button = find_button(menu_toolbar_))
+        if (auto* button = find_button(find_button, menu_toolbar_))
             return button;
-        return find_button(menu_window_controls_);
+        return find_button(find_button, menu_window_controls_);
     }
 
     bool RmlMenuBar::handleStartupWindowControlPointer(const float x, const float y, const bool pressed) {

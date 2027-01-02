@@ -315,8 +315,8 @@
 
 .toolbar-vertical .icon-btn:hover,
 .toolbar-hcenter .icon-btn:hover {
-    background-color: @{alpha(primary,0.16)};
-    border-color: @{primary};
+    background-color: @{controls.hover};
+    border-color: transparent;
 }
 
 .viewport-gizmo-controls .icon-btn:hover {
@@ -334,7 +334,7 @@
 
 .toolbar-hcenter .icon-btn.selected {
     @{viewport.toolbar_selected_decor};
-    border-color: @{border};
+    border-color: transparent;
 }
 
 .toolbar-hcenter .icon-btn.selected img {
@@ -343,7 +343,7 @@
 
 .toolbar-vertical .icon-btn.selected {
     @{viewport.toolbar_selected_decor};
-    border-color: @{border};
+    border-color: transparent;
 }
 
 .toolbar-vertical .icon-btn.selected img {
@@ -352,7 +352,7 @@
 
 .viewport-gizmo-controls .icon-btn.selected {
     @{viewport.gizmo_selected_decor};
-    border-color: @{primary};
+    border-color: transparent;
 }
 
 .viewport-gizmo-controls .icon-btn.selected img {
@@ -365,12 +365,12 @@
 
 .toolbar-hcenter .icon-btn.selected:hover {
     @{viewport.toolbar_selected_decor};
-    border-color: @{border};
+    border-color: transparent;
 }
 
 .viewport-transform-panel .icon-btn.selected {
     @{viewport.toolbar_selected_decor};
-    border-color: @{border};
+    border-color: transparent;
 }
 
 .viewport-transform-panel .icon-btn.selected img {
@@ -379,12 +379,12 @@
 
 .toolbar-vertical .icon-btn.selected:hover {
     @{viewport.toolbar_selected_decor};
-    border-color: @{border};
+    border-color: transparent;
 }
 
 .viewport-gizmo-controls .icon-btn.selected:hover {
     @{viewport.gizmo_selected_hover_decor};
-    border-color: @{primary};
+    border-color: transparent;
 }
 
 .viewport-gizmo-controls .icon-btn.selected:hover img {
@@ -424,12 +424,12 @@
 
 .viewport-metrics-card {
     background-color: @{viewport.metrics_bg};
-    border-color: @{primary};
+    border-color: @{border};
 }
 
 .viewport-lod-stats-card {
     background-color: @{viewport.metrics_bg};
-    border-color: @{primary};
+    border-color: @{border};
 }
 
 .viewport-lod-stats-title,
@@ -818,10 +818,12 @@
     box-shadow: @{viewport.toolbar_shadow};
 }
 #ply-source-transport button { border-radius: 5dp; }
-#ply-source-transport button:hover { background-color: @{toolbar.background}; }
+#ply-source-transport button:hover { background-color: @{controls.hover}; }
 #ply-source-reverse.active,
-#ply-source-repeat.active { background-color: @{primary}; }
-#ply-source-repeat.ping-pong { background-color: @{secondary}; }
+#ply-source-repeat.active { @{controls.selected_decor}; }
+#ply-source-transport button.active img { image-color: @{controls.selected_icon}; }
+#ply-source-repeat.ping-pong { decorator: none; background-color: @{alpha(secondary,0.20)}; }
+#ply-source-repeat.ping-pong .mode-mark { background-color: @{secondary}; }
 #ply-source-frame slidertrack { background-color: @{border}; border-radius: 2dp; }
 #ply-source-frame sliderprogress { background-color: @{primary}; }
 #ply-source-frame sliderbar { background-color: @{text}; border-radius: 5dp; }

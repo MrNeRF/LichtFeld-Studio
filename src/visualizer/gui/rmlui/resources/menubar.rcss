@@ -196,7 +196,16 @@ body {
     gap: 1dp;
 }
 
+.menu-toolbar-group {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 26dp;
+    gap: 1dp;
+}
+
 .menu-toolbar-btn {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -246,6 +255,7 @@ body {
 }
 
 .menu-window-utility-btn {
+    position: relative;
     /* State changes must reach their final color before the menu is cached. */
     transition: none;
 }

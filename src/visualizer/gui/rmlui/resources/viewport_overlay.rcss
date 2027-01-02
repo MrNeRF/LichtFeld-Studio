@@ -1284,6 +1284,11 @@ body {
     box-sizing: border-box;
 }
 
+.viewport-transform-axis > .num-field {
+    flex: 0 0 auto;
+    height: 22dp;
+}
+
 .viewport-transform-axis > .num-step-btn {
     width: 22dp;
     height: 22dp;
@@ -1308,13 +1313,16 @@ body {
     min-height: 22dp;
 }
 
-#transform-block .viewport-transform-axis > .num-step-btn {
-    width: 20dp;
-    min-width: 20dp;
+#transform-block .num-field .number-input,
+#transform-block .num-field .num-step-btn {
+    height: 20dp;
+    min-height: 20dp;
 }
 
 .transform-drag-field {
     position: relative;
+    display: flex;
+    align-items: center;
     flex-shrink: 0;
 }
 
@@ -2596,3 +2604,16 @@ body {
 #ply-source-frame-total { white-space: nowrap; }
 #viewport-content.viewport-cramped #ply-source-first,
 #viewport-content.viewport-cramped #ply-source-last { display: none; }
+
+.toolbar-vertical .mode-mark {
+    left: 0;
+    top: 20%;
+    width: 2dp;
+    height: 60%;
+}
+
+.toolbar-hcenter .icon-btn,
+.viewport-transform-panel .icon-btn,
+#ply-source-transport .transport-btn {
+    position: relative;
+}

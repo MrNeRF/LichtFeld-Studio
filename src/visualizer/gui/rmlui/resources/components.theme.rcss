@@ -20,6 +20,7 @@ input[type="range"] sliderbar {
     border-radius: 6dp;
 }
 
+.icon-btn:focus-visible,
 select:focus-visible,
 button:focus-visible,
 .btn:focus-visible,
@@ -202,7 +203,7 @@ input[type="range"] sliderbar:hover {
 
 input[type="text"] {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{border};
     padding: 1dp 4dp;
 }
@@ -213,14 +214,14 @@ input[type="text"]:focus {
 
 input[type="text"]:focus-visible {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{primary};
     box-shadow: none;
 }
 
 textarea {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{border};
     padding: @{num(size.frame_padding_y)}dp @{num(size.frame_padding_x)}dp;
 }
@@ -228,14 +229,14 @@ textarea {
 textarea:focus,
 textarea:focus-visible {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{primary};
     box-shadow: none;
 }
 
 select {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{border};
     padding: 0;
 }
@@ -244,13 +245,14 @@ select selectvalue {
     padding-left: 4dp;
 }
 
-select:hover {
-    border-color: @{primary};
+select:hover,
+input[type="text"]:hover {
+    box-shadow: 0 0 0 1dp @{alpha(text,0.08)};
 }
 
 selectarrow {
     decorator: image(@{asset.icon.dropdown_arrow});
-    image-color: @{text_dim};
+    image-color: @{controls.muted};
 }
 
 selectbox {
@@ -263,7 +265,7 @@ selectbox option:checked {
 }
 
 selectbox option:hover {
-    background-color: @{primary};
+    background-color: @{controls.hover};
 }
 
 .scrub-field {
@@ -271,8 +273,11 @@ selectbox option:hover {
     border-color: @{border};
 }
 
+.scrub-field:hover {
+    box-shadow: 0 0 0 1dp @{alpha(text,0.08)};
+}
+
 .scrub-field:focus-visible,
-.scrub-field:hover,
 .scrub-field.is-dragging,
 .scrub-field.is-editing {
     border-color: @{primary};
@@ -285,11 +290,14 @@ selectbox option:hover {
 .scrub-field-display,
 .scrub-field-input,
 .progress__text,
-.setting-label,
-.prop-label,
-.setting-row__label-col,
 .text-default {
     color: @{text};
+}
+
+.setting-label,
+.prop-label,
+.setting-row__label-col {
+    color: @{controls.label};
 }
 
 progress {
@@ -301,16 +309,19 @@ progress fill {
     @{components.progress_fill_decor};
 }
 
+.text-disabled {
+    color: @{text_dim};
+}
+
 .slider-value,
 .section-arrow,
-.text-disabled,
 .text-muted,
 .section-label,
 .empty-message,
 .color-comp,
 .context-menu-label,
 .status-muted {
-    color: @{text_dim};
+    color: @{controls.muted};
 }
 
 .section-header {
@@ -493,7 +504,7 @@ progress fill {
 }
 
 .icon-btn:hover {
-    background-color: @{components.border_soft};
+    background-color: @{controls.hover};
 }
 
 .icon-btn:active {
@@ -517,19 +528,19 @@ progress fill {
 }
 
 .icon-btn.selected {
-    background-color: @{primary};
+    @{controls.selected_decor};
 }
 
 .icon-btn.selected:hover {
-    background-color: @{lighten(primary,0.2)};
+    background-color: @{alpha(primary,0.23)};
 }
 
 .icon-btn img {
-    image-color: @{components.text_hi};
+    image-color: @{controls.label};
 }
 
 .icon-btn.selected img {
-    image-color: @{background};
+    image-color: @{controls.selected_icon};
 }
 
 .icon-btn.disabled img,
@@ -597,15 +608,42 @@ progress fill {
     margin-right: @{num(size.item_inner_spacing_x)}dp;
 }
 
-.num-step-btn {
-    color: @{text_dim};
-    background-color: @{surface};
+.num-field {
+    background-color: @{controls.field};
     border-color: @{border};
+    border-radius: @{radius.control}dp;
 }
 
-.num-step-btn:hover {
-    background-color: @{surface_bright};
+.num-field:focus {
     border-color: @{primary};
+    box-shadow: 0 0 0 1dp @{alpha(primary,0.30)};
+}
+
+.num-field input[type="text"],
+.num-field input[type="text"]:hover,
+.num-field input[type="text"]:focus-visible {
+    background-color: transparent;
+    box-shadow: none;
+}
+
+.num-step-btn {
+    color: @{controls.label};
+    background-color: transparent;
+    border-color: @{border};
+    border-radius: 0;
+}
+
+.num-field .num-step-btn:hover {
+    background-color: @{controls.hover};
+}
+
+.num-field .num-step-btn:focus-visible {
+    background-color: @{controls.selected};
+    box-shadow: none;
+}
+
+.num-field .num-step-btn:active {
+    background-color: @{alpha(primary,0.25)};
 }
 
 scrollbarvertical {
@@ -680,4 +718,9 @@ button.window-control .window-icon,
 
 button.window-control {
     border-radius: 5dp;
+}
+
+.mode-mark {
+    background-color: @{controls.accent};
+    border-radius: 1dp;
 }

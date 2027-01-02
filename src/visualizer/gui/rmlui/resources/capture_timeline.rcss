@@ -26,7 +26,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-clip-arrow-back { transform: rotate(90deg); }
 .cs-clip-arrow-forward { transform: rotate(-90deg); }
 .cs-phase { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: center; font-weight: 600; }
-.cs-time { font-size: 12dp; font-weight: 600; margin-left: 3dp; }
+.cs-time { font-family: "JetBrains Mono"; font-size: 12dp; font-weight: 400; margin-left: 3dp; }
 .cs-tsep { display: block; width: 1dp; height: 13dp; margin: 0 3dp; }
 .cs-tk { font-size: 10dp; }
 .cs-tv { font-size: 11dp; }

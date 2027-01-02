@@ -253,8 +253,8 @@ input[type="text"] {
     font-size: 12dp;
     border-width: 1dp;
 
-    height: 18dp;
-    min-height: 18dp;
+    height: 20dp;
+    min-height: 20dp;
     padding: 1dp 4dp;
     box-sizing: border-box;
     transition: border-color 0.12s quadratic-out;
@@ -285,8 +285,8 @@ select {
     font-size: 12dp;
     border-width: 1dp;
 
-    height: 18dp;
-    min-height: 18dp;
+    height: 20dp;
+    min-height: 20dp;
     padding: 0;
     min-width: 80dp;
     box-sizing: border-box;
@@ -550,7 +550,7 @@ progress {
     overflow: hidden;
     width: 90dp;
     min-width: 90dp;
-    min-height: 18dp;
+    min-height: 20dp;
     padding: 0 6dp;
     display: flex;
     align-items: center;
@@ -953,25 +953,44 @@ crf-curve {
     box-sizing: border-box;
 }
 
-/* Square and exactly as tall as the 18dp fields beside it. */
-.num-step-btn {
-    width: 18dp;
+/* A single outer border follows focus on either the editor or a step button.
+   RmlUi propagates :focus to the ancestors of the focused element. */
+.num-field {
+    display: flex;
+    align-items: center;
+    flex: 1 1 0dp;
+    min-width: 0;
+    height: 20dp;
+    box-sizing: border-box;
+    border-width: 1dp;
+}
+
+input.number-input,
+input[type="text"][step],
+.num-field input[type="text"] {
+    text-align: right;
+    font-family: "JetBrains Mono";
+}
+
+.num-field input[type="text"] {
     height: 18dp;
+    min-height: 18dp;
+    border-width: 0;
+    padding: 0 5dp;
+}
+
+.num-step-btn {
+    width: 20dp;
+    height: 18dp;
+    min-width: 20dp;
     padding: 0;
     box-sizing: border-box;
     text-align: center;
-    line-height: 16dp;
+    line-height: 18dp;
     font-size: 12dp;
-    border-width: 1dp;
-    margin-left: 2dp;
+    border-width: 0 0 0 1dp;
     flex-shrink: 0;
     cursor: pointer;
-    transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out;
-}
-
-/* Steppers sit against their field: the row gap stays between columns. */
-.setting-row > .num-step-btn {
-    margin-left: -4dp;
 }
 
 /* ── Full-width button ─────────────────────────────────── */
@@ -1030,4 +1049,26 @@ crf-curve {
 
 .frame-tooltip.visible {
     display: block;
+}
+
+/* An absolute marker distinguishes a persistent choice from hover without
+   resizing any hit target, including the compact viewport tools. */
+.mode-mark {
+    position: absolute;
+    display: none;
+    pointer-events: none;
+    left: 22%;
+    bottom: 0;
+    width: 56%;
+    height: 2dp;
+}
+
+.selected > .mode-mark,
+.active > .mode-mark {
+    display: block;
+}
+
+.disabled > .mode-mark,
+:disabled > .mode-mark {
+    display: none;
 }

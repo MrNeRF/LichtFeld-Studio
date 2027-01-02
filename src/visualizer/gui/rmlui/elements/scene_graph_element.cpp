@@ -656,6 +656,7 @@ namespace lfs::vis::gui {
         }
         external_context_ = nullptr;
         if (auto* window = services().windowOrNull()) {
+            setCachedClass(this, "direct-pointer", window->usesDirectPointer());
             external_context_ = &window->nativeFileDragContext();
             external_context_->pump();
         }
@@ -1574,8 +1575,18 @@ namespace lfs::vis::gui {
     void SceneGraphElement::rebuildIndex() {
         flat_index_by_id_.clear();
         flat_index_by_id_.reserve(flat_rows_.size());
-        for (size_t i = 0; i < flat_rows_.size(); ++i)
-            flat_index_by_id_[flat_rows_[i].id] = i;
+        // Use the visible hierarchy so filtering and collapsing also terminate guides.
+        std::vector<size_t> path;
+        for (size_t i = 0; i < flat_rows_.size(); ++i) {
+            auto& row = flat_rows_[i];
+            flat_index_by_id_[row.id] = i;
+            const size_t depth = static_cast<size_t>(row.depth);
+            if (depth < path.size() && path[depth] != kUnsetVisibleRange)
+                flat_rows_[path[depth]].has_next_sibling = true;
+            path.resize(depth, kUnsetVisibleRange);
+            row.parent_row = path.empty() ? kUnsetVisibleRange : path.back();
+            path.push_back(i);
+        }
     }
 
     void SceneGraphElement::rebuildFlatRows(const core::Scene& scene) {
@@ -1918,7 +1929,34 @@ namespace lfs::vis::gui {
         slot.visible = false;
     }
 
+    void SceneGraphElement::bindGuides(RowSlot& slot, const FlatRow& row) {
+        // Pool one line per visible indentation level, independent of scene size.
+        size_t used = 0;
+        for (auto* branch = &row; branch->parent_row != kUnsetVisibleRange;
+             branch = &flat_rows_[branch->parent_row]) {
+            const bool immediate = branch == &row;
+            if (!immediate && !branch->has_next_sibling)
+                continue;
+            if (used == slot.guides.size()) {
+                auto guide = GetOwnerDocument()->CreateElement("span");
+                guide->SetClass("tree-guide", true);
+                auto arm = GetOwnerDocument()->CreateElement("span");
+                arm->SetClass("tree-guide-arm", true);
+                guide->AppendChild(std::move(arm));
+                slot.guides.push_back(slot.root->AppendChild(std::move(guide)));
+            }
+            auto* guide = slot.guides[used++];
+            setCachedProperty(guide, "display", "block");
+            setCachedProperty(guide, "left", formatDp((selection_markers_visible_ ? 23 : 10) + (branch->depth - 1) * 16));
+            setCachedClass(guide, "branch", immediate);
+            setCachedClass(guide, "last", !branch->has_next_sibling);
+        }
+        for (; used < slot.guides.size(); ++used)
+            setCachedProperty(slot.guides[used], "display", "none");
+    }
+
     void SceneGraphElement::bindRow(RowSlot& slot, const FlatRow& row, const size_t absolute_index) {
+        bindGuides(slot, row);
         if (row.is_virtual_camera_view) {
             setCachedProperty(slot.root, "display", "block");
             setCachedAttribute(slot.root, "data-node-id", row.node_id_text);
@@ -1929,8 +1967,6 @@ namespace lfs::vis::gui {
                                   formatDp(static_cast<int>(absolute_index) * kRowHeightDpInt));
             setCachedProperty(slot.root, "padding-left", row.padding_left_dp);
             setCachedProperty(slot.root, "drag", "none");
-            setCachedClass(slot.root, "even", absolute_index % 2 == 0);
-            setCachedClass(slot.root, "odd", absolute_index % 2 == 1);
             setCachedClass(slot.root, "selected", selected_ids_.contains(row.id));
             setCachedClass(slot.root, "selection-partial", false);
             setCachedClass(slot.root, "keyboard-cursor", keyboard_cursor_id_ == row.id);
@@ -1975,8 +2011,6 @@ namespace lfs::vis::gui {
                               formatDp(static_cast<int>(absolute_index) * kRowHeightDpInt));
         setCachedProperty(slot.root, "padding-left", row.padding_left_dp);
         setCachedProperty(slot.root, "drag", row.draggable ? "drag-drop" : "none");
-        setCachedClass(slot.root, "even", absolute_index % 2 == 0);
-        setCachedClass(slot.root, "odd", absolute_index % 2 == 1);
         const auto [checkbox_checked, checkbox_mixed] = checkboxState(row.id);
         setCachedClass(slot.root, "selected", selected_ids_.contains(row.id) || checkbox_checked);
         setCachedClass(slot.root, "selection-partial", checkbox_mixed);
@@ -4268,6 +4302,7 @@ namespace lfs::vis::gui {
             if (node_id != core::NULL_NODE && activateNode(node_id))
                 event.StopPropagation();
         } else if (type == "mousedown") {
+            SetPseudoClass("focus-visible", false);
             const int button = event.GetParameter("button", 0);
             if (button == 1) {
                 const core::NodeId node_id = nodeIdFromTarget(target);
@@ -4297,6 +4332,8 @@ namespace lfs::vis::gui {
             if (isTextInputTarget(target))
                 return;
 
+            // A pointer click may already have focused the tree before keyboard navigation.
+            SetPseudoClass("focus-visible", true);
             switch (key) {
             case Rml::Input::KI_UP:
                 if (moveSelectionCursor(-1, event_shift, event_ctrl && !event_shift))

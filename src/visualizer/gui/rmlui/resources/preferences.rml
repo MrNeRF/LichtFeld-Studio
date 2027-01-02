@@ -739,7 +739,7 @@
           </div>
           <div class="setting-row setting-row--aligned" data-if="camera_browse_repeat">
             <span class="setting-row__label-col">@tr:preferences.camera_browse_repeat_rate</span>
-            <div class="setting-row__control-col preferences-repeat-rate">
+            <div class="setting-row__control-col preferences-repeat-rate num-field">
               <input type="text" class="number-input" data-value="camera_browse_repeat_rate" maxlength="2"
                      data-event-change="camera_repeat_rate_change(ev.value)"
                      data-event-blur="commit_camera_repeat_rate" data-event-escapecancel="cancel_camera_repeat_rate" data-event-numericstep="step_camera_repeat_rate(ev.direction)" />

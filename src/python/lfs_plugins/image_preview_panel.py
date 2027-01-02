@@ -1527,6 +1527,7 @@ class ImagePreviewPanel(Panel):
                 else "../icon/scene/train-off.png"
             )
             train_icon.set_attribute("src", icon_src)
+            train_icon.set_class("training-disabled", bool(node and not node.training_enabled))
 
     def _update_sidebar(self, doc, has_images: bool):
         sidebar = doc.get_element_by_id("sidebar")

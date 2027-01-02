@@ -57,11 +57,11 @@
 /* Forms share field surfaces and borders in every theme. */
 .form-modal input[type="text"], .form-modal textarea {
     color: @{text};
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{border};
 }
 .form-modal input[type="text"]:focus, .form-modal select:focus,
-.form-modal select:hover, .form-modal textarea:focus {
+.form-modal textarea:focus {
     border-color: @{primary};
     box-shadow: none;
 }

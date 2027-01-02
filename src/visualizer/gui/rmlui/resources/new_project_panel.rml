@@ -127,7 +127,7 @@
       <div class="impdlg-control-group" data-if="source_is_dataset && show_min_track_length">
         <span class="impdlg-field-label text-muted">@tr:load_dataset_popup.min_track_length</span>
         <div class="impdlg-control-main">
-          <div class="impdlg-control-row">
+          <div class="num-field impdlg-track-length">
             <input type="text" class="impdlg-input impdlg-track-length-input" data-value="min_track_length_str" data-event-numericstep="min_track_length_step(ev.direction)" />
             <button class="num-step-btn" data-event-click="min_track_length_step(-1)">-</button>
             <button class="num-step-btn" data-event-click="min_track_length_step(1)">+</button>

@@ -29,12 +29,12 @@
 
 .m2s-chip:hover,
 .m2s-list-row:hover {
-    background-color: @{alpha(primary,0.12)};
+    background-color: @{controls.hover};
 }
 
 .m2s-chip.selected {
     color: @{text};
-    background-color: @{alpha(primary,0.22)};
+    background-color: @{controls.selected};
     border-color: @{primary};
 }
 

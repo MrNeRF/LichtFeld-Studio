@@ -813,6 +813,9 @@ namespace lfs::vis {
             auto new_elem = document_->CreateElement("div");
             assert(new_elem);
             Rml::Element* raw = new_elem.get();
+            auto center = document_->CreateElement("span");
+            center->SetClass("keyframe-center", true);
+            new_elem->AppendChild(std::move(center));
             el_keyframes_->AppendChild(std::move(new_elem));
             keyframe_elements_.push_back(raw);
         }

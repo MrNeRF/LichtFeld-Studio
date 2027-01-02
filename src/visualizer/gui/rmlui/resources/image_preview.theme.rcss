@@ -53,7 +53,7 @@
 }
 
 .thumb-mask-icon {
-    image-color: @{alpha(success,0.78)};
+    image-color: @{controls.label};
     background-color: @{alpha(background,0.85)};
     border-radius: 2dp;
 }
@@ -160,8 +160,8 @@
 .nav-arrow:hover,
 .view-btn:hover {
     color: @{text};
-    background-color: @{alpha(white,0.10)};
-    border-color: @{primary};
+    background-color: @{controls.hover};
+    border-color: @{border};
 }
 
 .view-btn:active {
@@ -179,7 +179,7 @@
     background-color: @{surface_bright};
 }
 
-#sam-controls button[aria-pressed="true"] { background-color: @{alpha(primary,0.3)}; }
+#sam-controls button[aria-pressed="true"] { background-color: @{controls.selected}; }
 .sam-note { color: @{text_dim}; }
 .sam-point { border-color: @{white}; color: @{white}; }
 .sam-point-1 { background-color: @{success}; }
@@ -194,4 +194,12 @@
 
 .sam-point {
     border-radius: 9dp;
+}
+
+#btn-toggle-training-icon {
+    image-color: @{controls.muted};
+}
+
+#btn-toggle-training-icon.training-disabled {
+    image-color: @{controls.excluded};
 }

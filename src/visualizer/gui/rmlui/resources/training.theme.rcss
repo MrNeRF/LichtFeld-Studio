@@ -24,16 +24,20 @@
 
 .training-panel-title {
     color: @{text};
-    border-top-color: @{primary};
+    border-top-color: @{border};
 }
 
 .training-panel-title-icon {
-    image-color: @{primary};
+    image-color: @{controls.muted};
 }
 
 #training-search-container {
-    background-color: @{surface};
+    background-color: @{controls.field};
     border-color: @{border};
+}
+
+#training-search-container:focus {
+    border-color: @{primary};
 }
 
 #training-search-input {
@@ -58,7 +62,7 @@
 }
 
 .loss-tick {
-    color: @{text_dim};
+    color: @{controls.muted};
 }
 
 .mask-settings-group,
