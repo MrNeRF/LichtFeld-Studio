@@ -71,6 +71,9 @@ namespace lfs::core::nn::models {
         lfs::Result<Sam2Prediction> seed_video(const Tensor& mask, int frame_index, int frame_count,
                                                bool reverse, float max_area = kSam2MaxArea);
         lfs::Result<Sam2Prediction> track_video(int frame_index);
+        // Pass the same frame as set_video_image to run a still prompt without replacing video features.
+        lfs::Result<Sam2Prediction> predict_video_recovery(const Tensor& image, const std::array<float, 4>& box,
+                                                           const Tensor& mask_logits);
         void reset_video();
         [[nodiscard]] bool supports_video() const;
 

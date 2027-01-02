@@ -231,6 +231,30 @@ TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArena
     ASSERT_TRUE(seed_pred.has_value());
     const auto seed_mask = seed_pred->masks.gt(0).to(DataType::Float32).unsqueeze(0).contiguous();
 
+    // Recovery must match a standalone image prompt and leave the video features
+    // intact for a new seed, including after a rejected input.
+    const std::array<float, 4> box{0.f, 0.f, float(width - 1), float(height - 1)};
+    const auto prompt = seed_pred->low_res_logits.unsqueeze(0);
+    ASSERT_TRUE(fp16_model->set_image(frames[0]));
+    const auto standalone = fp16_model->predict({}, box, false, &prompt);
+    ASSERT_TRUE(standalone);
+    ASSERT_TRUE(fp16_model->set_video_image(frames[0]));
+    const auto original = fp16_model->seed_video(seed_mask, 0, kFrames, false);
+    ASSERT_TRUE(original);
+    const auto wrong_channels = frames[0].slice(1, 0, 1);
+    EXPECT_FALSE(fp16_model->predict_video_recovery(wrong_channels, box, prompt));
+    const auto after_failure = fp16_model->seed_video(seed_mask, 0, kFrames, false);
+    ASSERT_TRUE(after_failure);
+    EXPECT_EQ(after_failure->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector(),
+              original->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector());
+    const auto recovered = fp16_model->predict_video_recovery(frames[0], box, prompt);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->masks.to(Device::CPU).to_vector(), standalone->masks.to(Device::CPU).to_vector());
+    const auto reseeded = fp16_model->seed_video(seed_mask, 0, kFrames, false);
+    ASSERT_TRUE(reseeded);
+    EXPECT_EQ(reseeded->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector(),
+              original->object_pointer.to(DataType::Float32).to(Device::CPU).to_vector());
+
     ASSERT_TRUE(ref_model->set_video_image(frames[0]).has_value());
     ASSERT_TRUE(ref_model->seed_video(seed_mask, 0, kFrames, false).has_value());
     ASSERT_TRUE(fp16_model->set_video_image(frames[0]).has_value());
