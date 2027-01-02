@@ -383,6 +383,20 @@
           <label data-if="can_refine_operator_masks" title="@tr:capture.exact_operator_masks_hint"><input type="checkbox" data-checked="exact_operator_masks" data-attrif-disabled="!can_train" class="setting-switch"><span/></input> <span>@tr:capture.exact_operator_masks</span></label>
         </div>
         <button class="btn btn--primary btn--prominent cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
+        <span class="cs-note" data-if="handed_off &amp;&amp; has_visual_depth_seed &amp;&amp; training_seed_count != ''">
+          <span>@tr:capture.training_seed_budget</span> · {{training_seed_count}}
+        </span>
+        <div class="cs-visuals" data-if="has_visual_depth_seed &amp;&amp; can_train">
+          <label for="cs-training-seed" class="cs-section-label">@tr:capture.training_seed_budget</label>
+          <select id="cs-training-seed" class="control cs-full" data-value="training_seed_budget">
+            <option value="0">@tr:common.auto</option>
+            <option value="360000">360 000</option>
+            <option value="750000">750 000</option>
+            <option value="1500000">1 500 000</option>
+            <option value="4000000">4 000 000</option>
+          </select>
+          <span class="cs-note">@tr:capture.training_seed_hint</span>
+        </div>
         <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>
         <button class="btn btn--secondary cs-primary" data-if="handed_off" data-event-click="open_training_tab">@tr:capture.open_training_tab</button>
         <span class="cs-note" data-if="export_note != ''">{{export_note}}</span>

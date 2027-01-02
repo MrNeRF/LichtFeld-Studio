@@ -4724,6 +4724,8 @@
     "dataset_export_format": "Formato COLMAP",
     "dataset_export_binary": "Binario (.bin)",
     "dataset_export_text": "Testo (.txt)",
+    "training_seed_budget": "Punti iniziali per il training",
+    "training_seed_hint": "Auto consente fino a 360.000 punti densi più 60.000 sparsi in memoria, oppure 4 milioni su disco. I limiti manuali includono i punti sparsi. Il filtro può ridurre il totale.",
     "dataset_export_undistort": "Correggi la distorsione delle immagini",
     "pick_folder": "Apri cartella…",
     "pick_file": "Open file…",

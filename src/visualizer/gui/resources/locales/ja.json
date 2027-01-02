@@ -4724,6 +4724,8 @@
     "dataset_export_format": "COLMAP 形式",
     "dataset_export_binary": "バイナリ (.bin)",
     "dataset_export_text": "テキスト (.txt)",
+    "training_seed_budget": "学習用の初期点数",
+    "training_seed_hint": "自動ではメモリ上で密な点を最大36万点、疎な点を最大6万点、ディスク上では合計最大400万点使用します。手動の上限は疎な点を含みます。フィルタリングで総点数が減る場合があります。",
     "dataset_export_undistort": "画像の歪みを補正する",
     "pick_folder": "フォルダーを開く…",
     "pick_file": "Open file…",

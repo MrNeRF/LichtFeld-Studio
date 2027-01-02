@@ -2833,6 +2833,14 @@ namespace lfs::slam {
         }
     } // namespace
 
+    ExportPointSource exportPointSource(const Snapshot& state) {
+        if (!canExportDepthPointCloud(state))
+            return ExportPointSource::Sparse;
+        return state.visual_points.is_valid() || state.lidar_rmse_m > 0.0
+                   ? ExportPointSource::Lidar
+                   : ExportPointSource::VisualDepth;
+    }
+
     float computeOpticalSharpness(const uint8_t* rgb, const int w, const int h) {
         if (!rgb || w < 3 || h < 3)
             return 0.0f;
@@ -4091,11 +4099,29 @@ namespace lfs::slam {
             return std::make_shared<const io::video::VideoStreamColorTable>(
                 io::video::VideoStreamColorTable::fromResolved(entries));
         }
+
+        bool useHybridSeed(const Snapshot& state, size_t max_points) {
+            return max_points >= 100'000 && state.points.is_valid() && state.points.ndim() == 2 &&
+                   state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
+        }
+
+        size_t sparseSeedBudget(size_t max_points, bool hybrid) {
+            if (hybrid)
+                return 60'000;
+            if (!max_points)
+                return std::numeric_limits<size_t>::max();
+            return std::min(max_points / 2, std::max<size_t>(25'000, max_points / 4));
+        }
+
+        void setHybridVoxels(PointCloudPruneOptions& options) {
+            options.flat_redundancy_voxel_ratio = 0.0022;
+            options.detail_voxel_ratio = 0.0018;
+        }
     } // namespace
 
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
-                             const size_t max_points,
+                             const size_t requested_points,
                              const DatasetFrameSelectionOptions& frame_selection,
                              std::unordered_map<uint32_t, float>* sharpness_cache,
                              const DatasetExportOptions& options,
@@ -4820,7 +4846,8 @@ namespace lfs::slam {
         }
 
         std::vector<ColmapPoint3D> exported_points;
-        const bool use_depth = canExportDepthPointCloud(state);
+        const auto point_source = exportPointSource(state);
+        const bool use_depth = point_source != ExportPointSource::Sparse;
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
@@ -4877,17 +4904,15 @@ namespace lfs::slam {
         report(DatasetExportPhase::Writing);
         const bool valid_points = raw_points.is_valid() && raw_points.ndim() == 2 && raw_points.shape()[1] == 3 &&
                                   raw_points.shape()[0] > 0 && raw_points.dtype() == core::DataType::Float32;
-        const bool is_lidar_cloud = use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
-        const bool visual_hybrid_export = use_depth && !is_lidar_cloud && max_points >= 100'000 &&
-                                          state.points.is_valid() && state.points.ndim() == 2 &&
-                                          state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
-        // Disk export honors the caller's budget, independently of the training seed budget.
+        const bool is_lidar_cloud = point_source == ExportPointSource::Lidar;
+        const size_t max_points = options.visual_seed_only && point_source != ExportPointSource::VisualDepth
+                                      ? kDefaultColmapExportMaxPoints
+                                      : requested_points;
+        const bool visual_hybrid_export = point_source == ExportPointSource::VisualDepth && useHybridSeed(state, max_points);
         PointCloudPruneOptions prune_opts;
         prune_opts.target_max_points = max_points;
-        if (visual_hybrid_export) {
-            prune_opts.flat_redundancy_voxel_ratio = 0.0022;
-            prune_opts.detail_voxel_ratio = 0.0018;
-        }
+        if (visual_hybrid_export)
+            setHybridVoxels(prune_opts);
         if (is_lidar_cloud)
             prune_opts.enable_geometry_pruning = false;
         double max_dist_sq = std::numeric_limits<double>::infinity();
@@ -5066,11 +5091,7 @@ namespace lfs::slam {
         // (COLMAP-style exact foreground + far-background geometry in hybrid mode, or uncovered
         // background anchors otherwise). Skipped completely for LiDAR clouds.
         if (valid_points && use_depth && !is_lidar_cloud) {
-            const size_t sparse_budget =
-                (max_points == 0 || visual_hybrid_export)
-                    ? 60'000
-                    : std::min(max_points / 2,
-                               std::max<size_t>(25'000, max_points / 4));
+            const size_t sparse_budget = sparseSeedBudget(max_points, max_points == 0 || visual_hybrid_export);
             const size_t supplemented = appendSparseSupplement(
                 state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
                 visual_hybrid_export, max_points, sparse_budget,
@@ -6498,7 +6519,8 @@ namespace lfs::slam {
 
         // Build geometry/confidence-pruned PointCloud directly in memory (zero PLY/BIN round-trip!),
         // matching exportColmapDataset()'s far-floater cutoff and sparse background landmark supplementation.
-        const bool use_depth = canExportDepthPointCloud(state);
+        const auto point_source = exportPointSource(state);
+        const bool use_depth = point_source != ExportPointSource::Sparse;
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;
@@ -6516,21 +6538,23 @@ namespace lfs::slam {
             // relative-span flat pruning so large outdoor scans never decimate flat ground/walls to
             // meter-scale gaps, and default to kDefaultColmapExportMaxPoints matching disk export.
             PointCloudPruneOptions effective_prune_options = prune_options;
+            if (prune_options.visual_seed_only && point_source != ExportPointSource::VisualDepth)
+                effective_prune_options.target_max_points = 0;
+            const size_t max_budget = effective_prune_options.target_max_points;
             const bool is_lidar_cloud =
-                use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
+                point_source == ExportPointSource::Lidar;
             if (is_lidar_cloud) {
                 effective_prune_options.enable_geometry_pruning = false;
                 if (effective_prune_options.target_max_points == 0)
                     effective_prune_options.target_max_points = kDefaultColmapExportMaxPoints;
             }
-            const bool visual_dense_auto_seed =
-                use_depth && !is_lidar_cloud &&
-                prune_options.enable_geometry_pruning && prune_options.target_max_points == 0;
-            if (visual_dense_auto_seed) {
-                constexpr size_t kTrainingSeedBudget = 360'000;
-                effective_prune_options.target_max_points = kTrainingSeedBudget;
-                effective_prune_options.flat_redundancy_voxel_ratio = 0.0022;
-                effective_prune_options.detail_voxel_ratio = 0.0018;
+            const bool visual_hybrid_seed = point_source == ExportPointSource::VisualDepth &&
+                                            prune_options.enable_geometry_pruning &&
+                                            (!max_budget || (prune_options.visual_seed_only && useHybridSeed(state, max_budget)));
+            if (visual_hybrid_seed) {
+                if (!max_budget)
+                    effective_prune_options.target_max_points = 360'000;
+                setHybridVoxels(effective_prune_options);
             }
 
             std::optional<seed::DenseResult> device;
@@ -6712,14 +6736,10 @@ namespace lfs::slam {
             // Supplement dense depth clouds with uncovered, well-triangulated, cluster-supported sparse
             // background landmarks (walls, fences, trees, distant buildings beyond dense depth range).
             if (use_depth && !is_lidar_cloud) {
-                const size_t max_budget = prune_options.target_max_points;
-                const size_t sparse_budget =
-                    max_budget == 0
-                        ? (visual_dense_auto_seed ? 60'000 : std::numeric_limits<size_t>::max())
-                        : std::min(max_budget / 2, std::max<size_t>(25'000, max_budget / 4));
+                const size_t sparse_budget = sparseSeedBudget(max_budget, visual_hybrid_seed);
                 const size_t supplemented = appendSparseSupplement(
                     state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
-                    visual_dense_auto_seed, max_budget, sparse_budget, any_normals, selected, stop,
+                    visual_hybrid_seed, max_budget, sparse_budget, any_normals, selected, stop,
                     device ? &device->cloud.means : nullptr);
                 if (supplemented > 0) {
                     LOG_INFO("In-memory SLAM handoff: supplemented {} uncovered sparse background landmarks",
@@ -6765,9 +6785,8 @@ namespace lfs::slam {
             result.point_count = m;
             if (device && device->cloud.output_points) {
                 auto& dense = device->cloud;
-                const size_t budget = prune_options.target_max_points;
-                if (budget && dense.output_points + m > budget) {
-                    const auto rows = seed::uniformRows(dense.output_points, budget - m);
+                if (max_budget && dense.output_points + m > max_budget) {
+                    const auto rows = seed::uniformRows(dense.output_points, max_budget - m);
                     dense.means = dense.means.index_select(0, rows);
                     dense.colors = dense.colors.index_select(0, rows);
                     if (any_normals)

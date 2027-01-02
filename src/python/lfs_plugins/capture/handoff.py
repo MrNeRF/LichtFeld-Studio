@@ -370,6 +370,7 @@ class SlamHandoffMixin:
             pass
 
         self.slam_phase = "starting"
+        self.training_seed_budget = "0"
         self.snap = {}
         self.frame_proposal = None
         self._keyframes_by_clip = None
@@ -1516,7 +1517,7 @@ class SlamHandoffMixin:
     def _start_colmap_export(
         self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False,
-        output_transform,
+        output_transform, max_points: int = 0,
     ) -> None:
         cancel = _HandoffCancel()
         progress_state = [None]
@@ -1532,6 +1533,8 @@ class SlamHandoffMixin:
                 progress=report, extra_sources=extra_sources, output_transform=output_transform,
             )
         else:
+            max_points = max_points or 4_000_000
+
             def prepare_training_export():
                 def write(staging):
                     kwargs = {"progress": report} if report is not None else {}
@@ -1542,7 +1545,7 @@ class SlamHandoffMixin:
                         if callable(export_with_masks):
                             _out_path, raw_masks = _call_with_optional_cancel(
                                 export_with_masks,
-                                str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort,
+                                str(staging), max_points, frame_sel, binary=binary, undistort=undistort,
                                 cancel=cancel, **kwargs,
                             )
                             rel_masks: list[tuple[str, str]] = []
@@ -1558,7 +1561,7 @@ class SlamHandoffMixin:
                                 rel_masks.append((cam_sel, rel_file))
                             return rel_masks
                         _call_with_optional_cancel(
-                            session.export_colmap, str(staging), 4_000_000, frame_sel,
+                            session.export_colmap, str(staging), max_points, frame_sel,
                             binary=binary, undistort=undistort, cancel=cancel, **kwargs,
                         )
                         return []
@@ -1589,19 +1592,18 @@ class SlamHandoffMixin:
         self.touch()
 
     @staticmethod
-    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None, cancel=None):
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None,
+                             cancel=None, *, staging_dir="", max_points=0):
+        kwargs = {}
+        if staging_dir:
+            kwargs["staging_dir"] = staging_dir
+        if max_points:
+            kwargs["max_points"] = max_points
         if output_transform is not None:
-            return _call_with_optional_cancel(
-                prepare, frame_sel, scene_generation, progress=progress,
-                output_transform=output_transform, cancel=cancel,
-            )
-        if progress is not None and _supports_kwarg(prepare, "progress"):
-            return _call_with_optional_cancel(
-                prepare, frame_sel, scene_generation, progress=progress, cancel=cancel,
-            )
-        return _call_with_optional_cancel(prepare, frame_sel, scene_generation, cancel=cancel)
+            kwargs["output_transform"] = output_transform
+        if staging_dir or output_transform is not None or (progress is not None and _supports_kwarg(prepare, "progress")):
+            kwargs["progress"] = progress
+        return _call_with_optional_cancel(prepare, frame_sel, scene_generation, cancel=cancel, **kwargs)
 
     @staticmethod
     def _next_available_path(requested: Path) -> Path:
@@ -1638,6 +1640,11 @@ class SlamHandoffMixin:
         )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
+        budget = str(self.training_seed_budget)
+        max_points = 0
+        if self.snap.get("has_visual_depth_seed") and budget in ("360000", "750000", "1500000", "4000000"):
+            max_points = int(budget)
+
         def launch(destination=requested, *, do_overwrite=overwrite) -> None:
             self.sam.close()
             self.error = ""
@@ -1651,11 +1658,12 @@ class SlamHandoffMixin:
             if use_memory:
                 self._start_memory_handoff(
                     session, prepare, frame_sel, scene_generation, target=destination, overwrite=do_overwrite,
+                    max_points=max_points,
                 )
             else:
                 self._export_for_training(destination, frame_sel, overwrite=do_overwrite,
                                           output_transform=self._dataset_output_transform(),
-                                          binary=binary, undistort=undistort)
+                                          binary=binary, undistort=undistort, max_points=max_points)
 
         if requested is not None and not overwrite and (picked_destination or not output_dir):
             if self._prompt_existing_export_destination(
@@ -1668,12 +1676,11 @@ class SlamHandoffMixin:
         launch()
 
     def _start_memory_handoff(
-        self, session, prepare, frame_sel, scene_generation, *, target: Path | None, overwrite: bool,
+        self, session, prepare, frame_sel, scene_generation, *, target: Path | None, overwrite: bool, max_points: int = 0,
     ) -> None:
         progress_state = [None]
         cancel = _HandoffCancel()
         output_transform = self._dataset_output_transform()
-        transform_kwargs = {"output_transform": output_transform} if output_transform is not None else {}
         report = _handoff_progress_reporter(cancel, progress_state)
 
         def run():
@@ -1682,7 +1689,7 @@ class SlamHandoffMixin:
             if target is None:
                 try:
                     apply_dataset = self._run_prepare_handoff(
-                        prepare, frame_sel, scene_generation, report, output_transform, cancel=cancel,
+                        prepare, frame_sel, scene_generation, report, output_transform, cancel=cancel, max_points=max_points,
                     )
                 except Exception as exc:
                     if _is_cancelled_error(exc) or cancel.is_set():
@@ -1695,9 +1702,9 @@ class SlamHandoffMixin:
 
             def write_persistent(staging):
                 try:
-                    return _call_with_optional_cancel(
-                        prepare, frame_sel, scene_generation, progress=report,
-                        staging_dir=str(staging), cancel=cancel, **transform_kwargs,
+                    return self._run_prepare_handoff(
+                        prepare, frame_sel, scene_generation, report, output_transform, cancel=cancel,
+                        staging_dir=str(staging), max_points=max_points,
                     )
                 except Exception as exc:
                     if _is_cancelled_error(exc) or cancel.is_set():
@@ -1713,6 +1720,7 @@ class SlamHandoffMixin:
             return apply_dataset, (destination, temp, overwrite, extra_sources)
 
         self._handoff_frame_selection = frame_sel
+        self._handoff_max_points = max_points
         self._handoff_output_transform = output_transform
         self._handoff_destination = target
         self.dataset_export_progress = progress_state
@@ -1729,7 +1737,7 @@ class SlamHandoffMixin:
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
-        output_transform, binary: bool, undistort: bool,
+        output_transform, binary: bool, undistort: bool, max_points: int,
     ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
@@ -1740,7 +1748,7 @@ class SlamHandoffMixin:
             target = (Path(override) if override else parent) / name
         self._start_colmap_export(
             target, frame_sel, binary=binary, undistort=undistort,
-            allow_work_root=not explicit_export and not override,
+            max_points=max_points, allow_work_root=not explicit_export and not override,
             exact_path=explicit_export if exact_path is None else exact_path,
             overwrite=overwrite,
             output_transform=output_transform,
@@ -1816,6 +1824,7 @@ class SlamHandoffMixin:
         self._export_phase_timing = None
         self._export_has_undistort = False
         self._handoff_frame_selection = None
+        self._handoff_max_points = 0
         self._handoff_output_transform = None
         self._handoff_destination = None
         self._handoff_scene_generation = None
@@ -1924,6 +1933,7 @@ class SlamHandoffMixin:
                 return
             future, self.handoff_future = self.handoff_future, None
             frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
+            max_points, self._handoff_max_points = self._handoff_max_points, 0
             output_transform, self._handoff_output_transform = self._handoff_output_transform, None
             persistent = self._handoff_destination is not None
             self._handoff_destination = None
@@ -1997,7 +2007,7 @@ class SlamHandoffMixin:
                 # A failed scene apply may have cleared the old scene itself.
                 self._handoff_scene_generation = lf.slam._scene_epoch()
                 self._export_for_training(None, frame_sel, output_transform=output_transform,
-                                          binary=True, undistort=False)
+                                          binary=True, undistort=False, max_points=max_points)
                 return
             if result is None:
                 self._discard_stale_handoff()
@@ -2012,6 +2022,7 @@ class SlamHandoffMixin:
             self.dataset_dir = str(result["staging_root"])
             self.handoff_counts["masks"] = int(result["masks"])
             self.handoff_counts["in_memory"] = True
+            self.handoff_counts["points"] = int(result.get("points", 0))
             has_masks = int(result["masks"]) > 0 or bool(result.get("camera_masks"))
             opt_fn = getattr(lf, "optimization_params", None)
             params = opt_fn() if callable(opt_fn) else None
@@ -2078,6 +2089,7 @@ class SlamHandoffMixin:
                 self._configure_training_params_for_handoff(has_masks=has_masks)
                 self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
                 self.handoff_counts["in_memory"] = False
+                self.handoff_counts.pop("points", None)
                 self.timeline_visible = False
                 self._sync_timeline_dock(force=True)
                 self._handoff_load_target = os.path.normcase(os.path.abspath(self.dataset_dir))
@@ -2229,10 +2241,10 @@ class SlamHandoffMixin:
             self._handoff_release_future = self._schedule_handoff_cleanup(release_session)
 
     @staticmethod
-    def loaded_bounds():
+    def _loaded_geometry():
         scene = lf.get_scene()
         if scene is None:
-            return None
+            return None, 0
         means = None
         try:
             for node in scene.get_nodes():
@@ -2249,7 +2261,9 @@ class SlamHandoffMixin:
                 means = model.get_means() if model is not None else None
             except Exception:
                 means = None
-        return lf.capture.point_cloud_bounds(means, 2.0, 98.0) if means is not None else None
+        if means is None:
+            return None, 0
+        return lf.capture.point_cloud_bounds(means, 2.0, 98.0), int(means.shape[0])
 
     def _settle_view(self) -> None:
         st = self.settle
@@ -2276,7 +2290,9 @@ class SlamHandoffMixin:
             cam = getattr(self, "camera", None)
             if cam is not None and hasattr(cam, "check_user_override"):
                 cam.check_user_override()
-            lb = self.loaded_bounds()
+            lb, points = self._loaded_geometry()
+            if points and self.snap.get("has_visual_depth_seed") and not self.handoff_counts.get("in_memory"):
+                self.handoff_counts["points"] = points
             b = lb if lb is not None else self.final_bounds
             st["framed_bounds"] = b
             if b is not None and not getattr(cam, "user_override", False):
@@ -2292,7 +2308,7 @@ class SlamHandoffMixin:
             if cam is not None and hasattr(cam, "check_user_override"):
                 cam.check_user_override()
             if cam is not None and getattr(cam, "mode", None) == "idle" and not getattr(cam, "user_override", False):
-                lb = self.loaded_bounds()
+                lb, _ = self._loaded_geometry()
                 b = lb if lb is not None else self.final_bounds
                 if b is not None and b != st.get("framed_bounds"):
                     self._frame_overview(b)

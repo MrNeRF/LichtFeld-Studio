@@ -651,7 +651,8 @@ namespace lfs::python {
             .def("_export_colmap_with_masks", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress, const std::optional<std::array<double, 16>>& output_transform, std::stop_source* const cancel) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
-                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
+                    // Capture training presets apply only to visual depth, including when masks require disk staging.
+                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort, .visual_seed_only = true};
                     options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     options.output_transform = datasetOutputTransform(output_transform);
                     options.stop = cancel ? cancel->get_token() : std::stop_token{};
@@ -747,7 +748,7 @@ namespace lfs::python {
                     }
                     nb::gil_scoped_release release;
                     slam::validateDatasetExportDestination(*state, core::utf8_to_path(destination), protected_sources); }, nb::arg("destination"), nb::arg("extra_sources") = std::vector<std::string>{})
-            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir, const std::optional<std::array<double, 16>>& output_transform, std::stop_source* const cancel) {
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir, const size_t max_points, const std::optional<std::array<double, 16>>& output_transform, std::stop_source* const cancel) {
                     const auto selection = parseFrameSelection(frame_selection);
                     const auto stop = cancel ? cancel->get_token() : std::stop_token{};
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
@@ -785,10 +786,10 @@ namespace lfs::python {
                                 if (!core::native_fs::create_directory(cache))
                                     throw std::runtime_error("Could not reserve the SLAM handoff cache");
                                 prepared->owned_cache = std::move(cache);
-                                prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb, false, datasetOutputTransform(output_transform), stop));
+                                prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, max_points, selection, progress_cb, false, datasetOutputTransform(output_transform), stop, true));
                             } else {
                                 prepared->dataset.emplace(session.buildInMemoryDataset(
-                                    validateSlamWorkDirectory(staging_dir), 0, selection, progress_cb, true, datasetOutputTransform(output_transform), stop));
+                                    validateSlamWorkDirectory(staging_dir), max_points, selection, progress_cb, true, datasetOutputTransform(output_transform), stop, true));
                             }
                             if (stop.stop_requested()) {
                                 prepared->dispose();
@@ -839,7 +840,7 @@ namespace lfs::python {
                                                     ? &prepared->handed_to_scene
                                                     : nullptr;
                         return applySlamHandoff(std::move(built), storage_adopted);
-                    }, nb::arg("destination") = "", nb::kw_only(), nb::arg("discard") = false); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none(), nb::kw_only(), nb::arg("staging_dir") = "", nb::arg("output_transform") = nb::none(), nb::arg("cancel") = nb::none())
+                    }, nb::arg("destination") = "", nb::kw_only(), nb::arg("discard") = false); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none(), nb::kw_only(), nb::arg("staging_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("output_transform") = nb::none(), nb::arg("cancel") = nb::none())
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {
@@ -1096,6 +1097,7 @@ namespace lfs::python {
                     result["relocalization_ms"] = s->relocalization_ms;
                     result["relocalization_candidates"] = s->relocalization_candidates;
                     result["depth_points"] = s->depth_point_count;
+                    result["has_visual_depth_seed"] = slam::exportPointSource(*s) == slam::ExportPointSource::VisualDepth;
                     result["depth_views"] = s->depth_views;
                     result["depth_total"] = s->depth_total;
                     result["depth_accepted"] = s->depth_accepted;

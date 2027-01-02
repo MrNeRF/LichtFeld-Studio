@@ -4724,6 +4724,8 @@
     "dataset_export_format": "COLMAP-Format",
     "dataset_export_binary": "Binär (.bin)",
     "dataset_export_text": "Text (.txt)",
+    "training_seed_budget": "Startpunkte für das Training",
+    "training_seed_hint": "Automatisch sind im Speicher bis zu 360.000 dichte und 60.000 dünn verteilte Punkte möglich, auf der Festplatte 4 Millionen. Manuelle Limits zählen beide Arten. Filter können die Anzahl verringern.",
     "dataset_export_undistort": "Bilder entzerren",
     "pick_folder": "Ordner öffnen…",
     "pick_file": "Open file…",

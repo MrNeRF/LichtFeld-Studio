@@ -17,6 +17,11 @@ namespace lfs::slam {
     inline constexpr size_t kDefaultColmapExportMaxPoints = 4'000'000;
     inline constexpr size_t kHardColmapExportMaxPoints = 4'000'000;
 
+    enum class ExportPointSource { Sparse,
+                                   VisualDepth,
+                                   Lidar };
+    [[nodiscard]] ExportPointSource exportPointSource(const Snapshot& state);
+
     // Geometry- and confidence-aware point-cloud pruning options replacing blind uniform striding.
     struct PointCloudPruneOptions {
         size_t target_max_points = 0;               // 0 = geometry-driven (no flat cap); > 0 = soft importance-ranked budget.
@@ -25,6 +30,7 @@ namespace lfs::slam {
         float flat_normal_cos_threshold = 0.96f;    // Mean normal coherence above which a voxel is treated as planar.
         float flat_color_std_threshold = 0.045f;    // RGB std below which a planar voxel is treated as uniform.
         bool enable_geometry_pruning = true;
+        bool visual_seed_only = false;
     };
 
     struct PrunedPointCloud {

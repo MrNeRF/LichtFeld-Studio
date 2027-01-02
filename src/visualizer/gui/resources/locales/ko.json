@@ -4724,6 +4724,8 @@
     "dataset_export_format": "COLMAP 형식",
     "dataset_export_binary": "바이너리 (.bin)",
     "dataset_export_text": "텍스트 (.txt)",
+    "training_seed_budget": "학습용 초기 포인트 수",
+    "training_seed_hint": "자동 모드에서는 메모리에서 조밀한 점 최대 36만 개와 희소한 점 최대 6만 개를, 디스크에서 최대 400만 개를 사용합니다. 수동 상한에는 희소한 점도 포함됩니다. 필터링으로 총수가 줄어들 수 있습니다.",
     "dataset_export_undistort": "이미지 왜곡 보정",
     "pick_folder": "폴더 열기…",
     "pick_file": "Open file…",
