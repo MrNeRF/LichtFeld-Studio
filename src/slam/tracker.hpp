@@ -102,10 +102,12 @@ namespace lfs::slam {
                                       const std::array<core::Tensor, 2>* klt_lens_rgb = nullptr);
         rig::MapSnapshot rigMap(bool bulk = true, bool include_depth_provenance = true, bool incremental = false,
                                 const std::unordered_set<uint64_t>* depth_view_pairs = nullptr,
-                                const std::unordered_set<uint64_t>* refresh_depth_pairs = nullptr) const;
+                                const std::unordered_set<uint64_t>* refresh_depth_pairs = nullptr,
+                                const std::unordered_set<uint64_t>* sparse_obs_pairs = nullptr) const;
         void publishSnapshot(Snapshot& state, bool force_bulk = false);
         engine::SlamMap& map();
         const engine::SlamMap& map() const;
+        [[nodiscard]] engine::CameraModel cameraModel() const;
         std::optional<Eigen::Vector3d> rigImageUp(double timestamp) const;
 
         struct SlamKeyframePose {

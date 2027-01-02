@@ -3312,6 +3312,140 @@ TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffSupplementsSparseBackgroundLandma
     EXPECT_EQ(handoff.point_count, kDense + 4u);
 }
 
+TEST(SlamQualityPolish, InMemoryHandoffAttachesTrackedSfmCloudForVisualDepthOnly) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_inmem_tracked_sfm_cloud";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto rgb = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto make_base_snap = [&]() {
+        Snapshot snap;
+        snap.image_width = 64;
+        snap.image_height = 48;
+        snap.fx = 50.0;
+        snap.fy = 50.0;
+        snap.cx = 31.5;
+        snap.cy = 23.5;
+
+        // 4 multi-view landmarks (observed by all 3 cameras, ids 101..104) + 1 single-view landmark (id 105).
+        std::vector<float> s_pts, s_col, s_par;
+        std::vector<int32_t> s_trk;
+        auto lm_ids = std::make_shared<std::vector<uint64_t>>();
+        const std::array<glm::dvec3, 5> world_lms = {
+            glm::dvec3{0.2, -0.1, 3.0},
+            glm::dvec3{0.4, 0.1, 3.2},
+            glm::dvec3{0.6, -0.2, 3.4},
+            glm::dvec3{0.8, 0.2, 3.6},
+            glm::dvec3{0.5, 0.0, 3.8},
+        };
+        for (size_t k = 0; k < world_lms.size(); ++k) {
+            s_pts.insert(s_pts.end(), {float(world_lms[k].x), float(world_lms[k].y), float(world_lms[k].z)});
+            s_col.insert(s_col.end(), {0.2f, 0.8f, 0.2f});
+            s_trk.push_back(k < 4 ? 3 : 1);
+            s_par.push_back(5.0f);
+            lm_ids->push_back(101u + k);
+        }
+        snap.points = lfs::core::Tensor::from_vector(s_pts, {5, 3}, lfs::core::Device::CPU);
+        snap.colors = lfs::core::Tensor::from_vector(s_col, {5, 3}, lfs::core::Device::CPU);
+        snap.point_track_lengths = lfs::core::Tensor::from_vector(s_trk, {5}, lfs::core::Device::CPU);
+        snap.point_parallax_deg = lfs::core::Tensor::from_vector(s_par, {5}, lfs::core::Device::CPU);
+        snap.point_ids = lm_ids;
+
+        for (uint32_t i = 0; i < 3; ++i) {
+            const auto p = root / std::format("c_{}.jpg", i);
+            if (!fs::exists(p))
+                lfs::core::save_image_u8(p, rgb, 90);
+            CameraSample c;
+            c.id = i + 1;
+            c.rotation = glm::dmat3(1.0);
+            c.center = glm::dvec3(double(i) * 0.4, 0.0, 0.0);
+            c.image_path = p;
+            c.image_width = 64;
+            c.image_height = 48;
+            auto obs = std::make_shared<SparseFeatureObservations>();
+            obs->width = 64;
+            obs->height = 48;
+            for (size_t k = 0; k < world_lms.size(); ++k) {
+                if (k == 4 && i > 0)
+                    continue; // single-view landmark observed only by cam 0
+                const glm::dvec3 pc = world_lms[k] - c.center;
+                const double u = snap.fx * (pc.x / pc.z) + snap.cx;
+                const double v = snap.fy * (pc.y / pc.z) + snap.cy;
+                obs->observations.push_back(SparseFeatureObservation{u, v, 101u + k});
+            }
+            c.sparse_observations = obs;
+            snap.cameras.push_back(std::move(c));
+        }
+        return snap;
+    };
+
+    PointCloudPruneOptions prune_opts;
+    prune_opts.enable_geometry_pruning = false;
+
+    // 1. Visual depth + sparse supplement: tracked_sfm_cloud contains ONLY the 4 multi-view landmarks (obs >= 2).
+    {
+        auto snap = make_base_snap();
+        constexpr size_t kDense = 1000;
+        std::vector<float> d_pts(kDense * 3), d_col(kDense * 3, 0.5f), d_nrm(kDense * 3, 0.0f);
+        for (size_t i = 0; i < kDense; ++i) {
+            d_pts[3 * i + 0] = float(i % 20) * 0.05f;
+            d_pts[3 * i + 1] = float((i / 20) % 20) * 0.05f;
+            d_pts[3 * i + 2] = 1.5f + float(i / 400) * 0.05f;
+            d_nrm[3 * i + 2] = -1.0f;
+        }
+        snap.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+        snap.depth_colors = lfs::core::Tensor::from_vector(d_col, {kDense, 3}, lfs::core::Device::CPU);
+        snap.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+
+        const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "visual_depth", prune_opts);
+        const auto& scene = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        ASSERT_NE(scene.point_cloud->tracked_sfm_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->tracked_sfm_cloud->size(), 4u);
+    }
+
+    // 2. Metric LiDAR cloud: tracked_sfm_cloud stays nullptr (LiDAR stays isolated from DA3 TSDF seeding).
+    {
+        auto snap = make_base_snap();
+        snap.lidar_rmse_m = 0.025;
+        constexpr size_t kDense = 1000;
+        std::vector<float> d_pts(kDense * 3, 2.0f), d_nrm(kDense * 3, 0.0f);
+        for (size_t i = 0; i < kDense; ++i) {
+            d_pts[3 * i + 0] = float(i % 20) * 0.05f;
+            d_pts[3 * i + 1] = float((i / 20) % 20) * 0.05f;
+            d_pts[3 * i + 2] = 1.5f + float(i / 400) * 0.05f;
+            d_nrm[3 * i + 2] = -1.0f;
+        }
+        snap.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+        snap.depth_colors = lfs::core::Tensor::full({kDense, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        snap.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+
+        const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "lidar_depth", prune_opts);
+        const auto& scene = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->tracked_sfm_cloud, nullptr);
+    }
+
+    // 3. Sparse-only visual handoff (no depth cloud): tracked_sfm_cloud stays nullptr.
+    {
+        auto snap = make_base_snap();
+        const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "sparse_only", prune_opts);
+        const auto& scene = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->tracked_sfm_cloud, nullptr);
+    }
+}
+
 namespace {
     // Frames selected from a drive of 100 s sampled at 6 fps, with an automatic target of 201 frames.
     std::vector<double> selectDriveTimes(const std::string& name, const std::function<glm::dvec3(double)>& position) {

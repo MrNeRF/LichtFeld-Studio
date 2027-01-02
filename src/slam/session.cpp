@@ -5011,6 +5011,7 @@ namespace lfs::slam {
             trimmed->point_normals = {};
             trimmed->point_track_lengths = {};
             trimmed->point_parallax_deg = {};
+            trimmed->point_ids.reset();
             trimmed->depth_points = {};
             trimmed->depth_colors = {};
             trimmed->depth_normals = {};

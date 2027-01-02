@@ -976,13 +976,18 @@ namespace lfs::slam::engine {
     }
 
     SlamMap::TrajectoryRefineStats SlamMap::refineTrajectoryAgainstMap(
-        const CameraModel& camera, std::unordered_map<uint32_t, ClipPoseCounts>* by_clip) {
+        const CameraModel& camera,
+        std::unordered_map<uint32_t, ClipPoseCounts>* by_clip,
+        const TrajectoryRsDeskew* rs_deskew) {
         if (by_clip)
             by_clip->clear();
         TrajectoryRefineStats stats;
         const size_t n = trajectory.size();
         if (n == 0)
             return stats;
+        const bool use_rs_deskew =
+            rs_deskew != nullptr && std::isfinite(rs_deskew->readout_s) &&
+            std::abs(rs_deskew->readout_s) > 1e-6 && static_cast<bool>(rs_deskew->omega_rig_at);
 
         const auto init_poses = resolveTrajectoryPoses();
         std::vector<SE3> final_poses = init_poses;
@@ -1097,6 +1102,123 @@ namespace lfs::slam::engine {
         std::vector<size_t> valid_obs_cnt(work_indices.size(), 0);
         std::vector<size_t> init_proj_cnt(work_indices.size(), 0);
 
+        // Precompute per-frame deskew angular and world linear velocities cleanly before
+        // parallel_for using the exact same immediate-neighbor central-difference rule as
+        // tracker.cpp::estimateTrajectoryKinematics (Astra P1.14) so non-KF refinement,
+        // landmark deskew, and exported rolling-shutter.json stay strictly consistent.
+        std::vector<std::optional<Eigen::Vector3d>> rs_omega_by_traj;
+        std::vector<std::optional<Eigen::Vector3d>> rs_vel_world_by_traj;
+        if (use_rs_deskew) {
+            rs_omega_by_traj.resize(n);
+            rs_vel_world_by_traj.resize(n);
+            constexpr double kMinVelDt = 1e-4;
+            constexpr double kMaxVelDt = 0.5;
+            constexpr double kMaxSpeedMps = 25.0;
+            for (const size_t idx : work_indices) {
+                const auto& rec = trajectory[idx];
+                if (auto w = rs_deskew->omega_rig_at(rec.clip_id, rec.timestamp); w && w->allFinite()) {
+                    rs_omega_by_traj[idx] = *w;
+                }
+                const uint32_t seg = segment_id[idx];
+                const double t0 = rec.timestamp;
+                size_t prev_idx = idx;
+                bool has_prev = false;
+                for (size_t j = idx; j-- > 0;) {
+                    if (segment_id[j] != seg)
+                        break;
+                    if (trajectory[j].pruned || !std::isfinite(trajectory[j].timestamp))
+                        continue;
+                    const double dt_side = t0 - trajectory[j].timestamp;
+                    if (dt_side > kMaxVelDt)
+                        break;
+                    if (dt_side >= kMinVelDt) {
+                        prev_idx = j;
+                        has_prev = true;
+                        break;
+                    }
+                }
+                size_t next_idx = idx;
+                bool has_next = false;
+                for (size_t j = idx + 1; j < n; ++j) {
+                    if (segment_id[j] != seg)
+                        break;
+                    if (trajectory[j].pruned || !std::isfinite(trajectory[j].timestamp))
+                        continue;
+                    const double dt_side = trajectory[j].timestamp - t0;
+                    if (dt_side > kMaxVelDt)
+                        break;
+                    if (dt_side >= kMinVelDt) {
+                        next_idx = j;
+                        has_next = true;
+                        break;
+                    }
+                }
+                size_t a = idx, b = idx;
+                if (has_prev && has_next &&
+                    (trajectory[next_idx].timestamp - trajectory[prev_idx].timestamp) <= kMaxVelDt) {
+                    a = prev_idx;
+                    b = next_idx;
+                } else if (has_prev) {
+                    a = prev_idx;
+                } else if (has_next) {
+                    b = next_idx;
+                }
+                if (a != b) {
+                    const double dt = trajectory[b].timestamp - trajectory[a].timestamp;
+                    if (dt >= kMinVelDt && dt <= kMaxVelDt &&
+                        init_poses[a].R.allFinite() && init_poses[a].t.allFinite() &&
+                        init_poses[b].R.allFinite() && init_poses[b].t.allFinite()) {
+                        const Eigen::Vector3d v_w = (init_poses[b].center() - init_poses[a].center()) / dt;
+                        if (v_w.allFinite() && v_w.norm() <= kMaxSpeedMps)
+                            rs_vel_world_by_traj[idx] = v_w;
+                    }
+                }
+            }
+        }
+        auto resolve_anchor_pixel = [&](const size_t traj_idx, const unsigned sensor,
+                                        const TrackedPoseAnchor& a,
+                                        const Eigen::Vector3d& lm_pos,
+                                        Eigen::Vector2d& out_px) -> bool {
+            const Eigen::Vector2d raw_px(double(a.u), double(a.v));
+            if (!raw_px.allFinite())
+                return false;
+            if (!use_rs_deskew) {
+                out_px = raw_px;
+                return true;
+            }
+            const auto& w_opt = rs_omega_by_traj[traj_idx];
+            if (!w_opt)
+                return false;
+            const double h = double(std::max(1, camera.height(sensor)));
+            const double dt_row = rs_deskew->readout_s * (raw_px.y() / h - 0.5);
+            const auto b_raw_opt = camera.unprojectSensor(sensor, raw_px);
+            if (!b_raw_opt)
+                return false;
+            const Eigen::Matrix3d& R_sr = camera.R_sr(sensor);
+            const Eigen::Vector3d w_s = R_sr * (*w_opt);
+            const Eigen::Vector3d b_rot = (expSO3(w_s * dt_row) * (*b_raw_opt)).normalized();
+            Eigen::Vector3d b_gs = b_rot;
+            if (const auto& v_w_opt = rs_vel_world_by_traj[traj_idx];
+                v_w_opt && lm_pos.allFinite()) {
+                const SE3& pose0 = init_poses[traj_idx];
+                const Eigen::Vector3d o_s_rig = camera.sensorOriginInRig(sensor);
+                const Eigen::Vector3d v_rig_in_rig = pose0.R * (*v_w_opt);
+                const Eigen::Vector3d v_s = R_sr * (v_rig_in_rig + w_opt->cross(o_s_rig));
+                const Eigen::Vector3d C_s_0 = pose0.center() + pose0.R.transpose() * o_s_rig;
+                const Eigen::Vector3d v_s_w = pose0.R.transpose() * (R_sr.transpose() * v_s);
+                const Eigen::Vector3d C_s_dt = C_s_0 + v_s_w * dt_row;
+                const double d = (lm_pos - C_s_dt).norm();
+                const Eigen::Vector3d shift_s = v_s * dt_row;
+                if (std::isfinite(d) && d >= 0.25 && d <= 200.0 &&
+                    shift_s.allFinite() && shift_s.norm() < 0.25 * d) {
+                    const Eigen::Vector3d p_s_gs = d * b_rot + shift_s;
+                    if (p_s_gs.allFinite() && p_s_gs.norm() > 1e-6)
+                        b_gs = p_s_gs.normalized();
+                }
+            }
+            return camera.projectSensor(sensor, b_gs, out_px, true) && out_px.allFinite();
+        };
+
         constexpr double kRadToDegLocal = 180.0 / std::numbers::pi;
         constexpr double kMedianErrorTolerancePx = 0.05;
         if (!work_indices.empty()) {
@@ -1109,6 +1231,8 @@ namespace lfs::slam::engine {
                         const SE3& init_pose = init_poses[idx];
                         if (!init_pose.R.allFinite() || !init_pose.t.allFinite())
                             continue;
+                        if (use_rs_deskew && !rs_omega_by_traj[idx])
+                            continue;
 
                         std::vector<PoseOnlyObs> obs;
                         obs.reserve(rec.anchors.size());
@@ -1119,7 +1243,9 @@ namespace lfs::slam::engine {
                             if (!lm)
                                 continue;
                             const unsigned sensor = camera.isRig() ? unsigned(a.sensor) : unsigned(rec.mono_camera_index);
-                            const Eigen::Vector2d px(double(a.u), double(a.v));
+                            Eigen::Vector2d px;
+                            if (!resolve_anchor_pixel(idx, sensor, a, lm->position, px))
+                                continue;
                             Eigen::Vector2d uv_pre;
                             if (camera.projectRig(sensor, init_pose * lm->position, uv_pre, false)) {
                                 const double e = (uv_pre - px).norm();
@@ -1195,10 +1321,30 @@ namespace lfs::slam::engine {
                                    std::isfinite(shift) && shift <= max_shift;
                         };
 
+                        // When rolling-shutter deskew is active, pair rotation-free pose optimization
+                        // with a scale-normalized translation prior around the smoothed trajectory
+                        // (Astra SLAM P0.2: eliminates intermittent 0.45 deg angular spikes while
+                        // preserving the 1.3 cm positional accuracy of the smoothed trajectory).
+                        std::optional<PositionPrior> rs_pos_prior;
+                        if (use_rs_deskew) {
+                            // Keep arbitrary-unit monocular maps scale-invariant (Astra SLAM P1):
+                            // apply the 5 mm metric floor only on calibrated rigs.
+                            const double metric_floor = camera.isRig() ? 0.005 : 0.0;
+                            const double sigma_t =
+                                std::max(metric_floor, 0.03 * std::max(local_baseline_for(idx), med_kf_baseline));
+                            if (sigma_t > 1e-9) {
+                                rs_pos_prior = PositionPrior{
+                                    .center_prior = init_pose.center(),
+                                    .inv_var = 1.0 / (sigma_t * sigma_t),
+                                    .huber_delta = 3.0,
+                                };
+                            }
+                        }
+
                         for (const SE3& seed : seeds) {
                             for (auto& o : obs)
                                 o.outlier = false;
-                            const auto opt = optimizePoseOnly(camera, seed, obs, std::nullopt, 10);
+                            const auto opt = optimizePoseOnly(camera, seed, obs, std::nullopt, 10, rs_pos_prior);
                             if (opt.inliers < min_inliers || !std::isfinite(opt.rmse_px) || opt.rmse_px > max_rmse_px ||
                                 !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
                                 continue;
@@ -1238,9 +1384,17 @@ namespace lfs::slam::engine {
                                                  pre_inlier_errs.begin() + pre_inlier_errs.size() / 2,
                                                  pre_inlier_errs.end());
                                 const double med_pre_inl = pre_inlier_errs[pre_inlier_errs.size() / 2];
-                                if (med_post > med_pre_inl + kMedianErrorTolerancePx)
+                                // Under RS deskew, require strict visual improvement over the already-smoothed
+                                // trajectory; otherwise retain the original tolerance gate.
+                                const bool regressed = use_rs_deskew
+                                                           ? (med_post + kMedianErrorTolerancePx >= med_pre_inl)
+                                                           : (med_post > med_pre_inl + kMedianErrorTolerancePx);
+                                if (regressed)
                                     continue;
                                 err_before_med[wi] = med_pre_inl;
+                            } else if (use_rs_deskew) {
+                                // Require matched before/after visual evidence before modifying a finite RS pose (Astra P1).
+                                continue;
                             }
                             err_after_med[wi] = med_post;
                             final_poses[idx] = opt.pose_cw;
@@ -1385,6 +1539,9 @@ namespace lfs::slam::engine {
             for (size_t i = a + 1; i < right; ++i) {
                 if (trajectory[i].pruned)
                     continue;
+                // Never overwrite a finite RS smoothed pose without valid gyro data (Astra SLAM P0.2).
+                if (use_rs_deskew && !rs_omega_by_traj[i])
+                    continue;
                 const size_t wi = idx_to_wi[i];
                 if (wi >= work_indices.size())
                     continue;
@@ -1427,7 +1584,7 @@ namespace lfs::slam::engine {
                     // interpolation to actually improve median reprojection error before replacing it
                     // (preserves genuine sharp turns with <12 anchors while keeping kinematic fallback
                     // when visual evidence is insufficient).
-                    bool allow_bridge = !require_visual_gain;
+                    bool allow_bridge = !require_visual_gain && !use_rs_deskew;
                     if (!invalid_cur && valid_obs_cnt[wi] >= 6) {
                         size_t cur_inliers = 0, interp_inliers = 0;
                         std::vector<double> cur_errs;
@@ -1440,7 +1597,9 @@ namespace lfs::slam::engine {
                                 continue;
                             const unsigned sensor =
                                 camera.isRig() ? unsigned(a.sensor) : unsigned(trajectory[i].mono_camera_index);
-                            const Eigen::Vector2d px(double(a.u), double(a.v));
+                            Eigen::Vector2d px;
+                            if (!resolve_anchor_pixel(i, sensor, a, lm->position, px))
+                                continue;
                             const auto measure = [&](const SE3& pose, std::vector<double>& errors, size_t& inliers) {
                                 Eigen::Vector2d uv;
                                 if (!camera.projectRig(sensor, pose * lm->position, uv, require_visual_gain))
@@ -1618,6 +1777,8 @@ namespace lfs::slam::engine {
                         if (rec.pruned || is_kf_rec[i] || init_sensor_poses[i].size() != n_sensors ||
                             rec.anchors.empty())
                             continue;
+                        if (use_rs_deskew && !rs_omega_by_traj[i])
+                            continue;
                         for (unsigned s = 0; s < n_sensors; ++s) {
                             if (!camera.usesSensor(s))
                                 continue;
@@ -1629,8 +1790,11 @@ namespace lfs::slam::engine {
                                 const auto lm = resolve_landmark(a.lm_id);
                                 if (!lm)
                                     continue;
+                                Eigen::Vector2d px;
+                                if (!resolve_anchor_pixel(i, s, a, lm->position, px))
+                                    continue;
                                 const double iv = 1.0 / std::max(0.25, double(a.sigma_px) * double(a.sigma_px));
-                                s_obs.push_back({lm->position, {double(a.u), double(a.v)}, s, iv, false});
+                                s_obs.push_back({lm->position, px, s, iv, false});
                             }
                             if (s_obs.size() < 14)
                                 continue;
@@ -1677,7 +1841,10 @@ namespace lfs::slam::engine {
                             std::nth_element(post_e.begin(), post_e.begin() + post_e.size() / 2, post_e.end());
                             const double med_pre = pre_e[pre_e.size() / 2];
                             const double med_post = post_e[post_e.size() / 2];
-                            if (med_post <= 2.2 && med_post <= med_pre + 0.05)
+                            const bool improved = use_rs_deskew
+                                                      ? (med_post + kMedianErrorTolerancePx < med_pre)
+                                                      : (med_post <= med_pre + 0.05);
+                            if (med_post <= 2.2 && improved)
                                 refined_sensor_poses[i][s] = opt.pose_cw;
                         }
                     }

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <numbers>
 
 namespace lfs::slam {
     namespace {
@@ -75,13 +76,57 @@ namespace lfs::slam {
             }
         }
 
-        using AutomaticBracket = std::array<const uint64_t*, 2>;
+        struct AutomaticWindow {
+            std::array<const uint64_t*, 2> base{nullptr, nullptr};
+            std::array<const uint64_t*, 5> nadir_neighbors{nullptr, nullptr, nullptr, nullptr, nullptr};
+            size_t nadir_neighbor_count = 0;
+            const uint64_t* nadir_inner = nullptr;
+            const uint64_t* nadir_temporal_zone = nullptr;
+
+            [[nodiscard]] bool active() const noexcept {
+                return base[0] != nullptr || nadir_inner != nullptr ||
+                       (nadir_temporal_zone != nullptr && nadir_neighbor_count > 0);
+            }
+
+            [[nodiscard]] uint64_t effectiveWord(const size_t word) const noexcept {
+                uint64_t bits = 0;
+                if (base[0])
+                    bits |= base[0][word];
+                if (base[1])
+                    bits |= base[1][word];
+                if (nadir_inner)
+                    bits |= nadir_inner[word];
+                if (nadir_temporal_zone && nadir_neighbor_count > 0) {
+                    uint64_t nbr = 0;
+                    for (size_t k = 0; k < nadir_neighbor_count; ++k)
+                        nbr |= nadir_neighbors[k][word];
+                    bits |= (nbr & nadir_temporal_zone[word]);
+                }
+                return bits;
+            }
+
+            bool operator==(const AutomaticWindow&) const = default;
+        };
 
         [[nodiscard]] bool inClipSpan(const CaptureMaskSpec::AutomaticMask& entry, const uint64_t frame) noexcept {
             return entry.clip_first <= frame && frame < entry.clip_stop;
         }
 
-        // The clip-scoped, gap-bounded entries around `frame`.
+        [[nodiscard]] bool sameClipSpan(const CaptureMaskSpec::AutomaticMask& a,
+                                        const CaptureMaskSpec::AutomaticMask& b) noexcept {
+            return a.clip_first == b.clip_first && a.clip_stop == b.clip_stop;
+        }
+
+        [[nodiscard]] bool withinGap(const uint64_t frame_a, const uint64_t frame_b,
+                                     const uint64_t gap_a, const uint64_t gap_b) noexcept {
+            const uint64_t limit = std::max(gap_a, gap_b);
+            if (limit == 0)
+                return true;
+            const uint64_t dist = frame_a >= frame_b ? (frame_a - frame_b) : (frame_b - frame_a);
+            return dist <= limit;
+        }
+
+        // The clip-scoped, gap-bounded entries around `frame` (for operator mask prompt lookup).
         [[nodiscard]] std::array<const CaptureMaskSpec::AutomaticMask*, 2> automaticSamples(const CaptureMaskSpec& spec, const size_t lens,
                                                                                             const uint64_t frame) noexcept {
             if (lens >= spec.automatic_masks.size() || spec.automatic_masks[lens].empty())
@@ -95,12 +140,24 @@ namespace lfs::slam {
             if (!lower && !upper)
                 return {};
             if (upper && upper->frame == frame) {
-                assert(upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
-                return {upper, upper};
+                if (upper->state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent)
+                    return {};
+                if (upper->state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                    upper->masked.size() == CaptureMaskSpec::kAutomaticWords) {
+                    return {upper, upper};
+                }
             }
+            const auto usable = [](const CaptureMaskSpec::AutomaticMask* m) {
+                return m && m->state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                       m->masked.size() == CaptureMaskSpec::kAutomaticWords;
+            };
+            if (!usable(lower))
+                lower = nullptr;
+            if (!usable(upper))
+                upper = nullptr;
+            if (!lower && !upper)
+                return {};
             if (lower && upper) {
-                assert(lower->masked.size() == CaptureMaskSpec::kAutomaticWords &&
-                       upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
                 const uint64_t limit = std::max(lower->max_gap, upper->max_gap);
                 if (limit == 0 || upper->frame - lower->frame <= limit)
                     return {lower, upper};
@@ -112,25 +169,197 @@ namespace lfs::slam {
                 return {};
             }
             const auto* nearest = lower ? lower : upper;
-            assert(nearest->masked.size() == CaptureMaskSpec::kAutomaticWords);
             const uint64_t dist = lower ? (frame - lower->frame) : (upper->frame - frame);
             if (nearest->max_gap > 0 && dist > nearest->max_gap)
                 return {};
             return {nearest, nearest};
         }
 
-        [[nodiscard]] AutomaticBracket automaticBracket(const CaptureMaskSpec& spec, const size_t lens,
-                                                        const uint64_t frame) noexcept {
-            const auto [a, b] = automaticSamples(spec, lens, frame);
-            return a ? AutomaticBracket{a->masked.data(), b->masked.data()} : AutomaticBracket{};
+        // Clip-scoped, gap-bounded automatic mask window around `frame`, plus optional gravity-gated
+        // + persistent-operator-gated nadir exclusion (inner 10 deg) and +/-2 temporal union (within 20 deg).
+        [[nodiscard]] AutomaticWindow automaticWindow(const CaptureMaskSpec& spec, const size_t lens,
+                                                      const uint64_t frame) noexcept {
+            AutomaticWindow out;
+            if (lens >= spec.automatic_masks.size() || spec.automatic_masks[lens].empty())
+                return out;
+            const auto& masks = spec.automatic_masks[lens];
+            const auto after = std::ranges::lower_bound(masks, frame, {}, &CaptureMaskSpec::AutomaticMask::frame);
+            const ptrdiff_t n = static_cast<ptrdiff_t>(masks.size());
+            const ptrdiff_t upper_idx =
+                (after != masks.end() && inClipSpan(*after, frame)) ? std::distance(masks.begin(), after) : -1;
+            const ptrdiff_t lower_idx =
+                (after != masks.begin() && inClipSpan(*std::prev(after), frame))
+                    ? std::distance(masks.begin(), std::prev(after))
+                    : -1;
+            if (lower_idx < 0 && upper_idx < 0)
+                return out;
+
+            const bool exact_match = (upper_idx >= 0 && masks[size_t(upper_idx)].frame == frame);
+            if (exact_match && masks[size_t(upper_idx)].state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent) {
+                // Explicitly confirmed operator absence on this frame: never synthesize a mask.
+                return out;
+            }
+
+            const auto& clip_ref = (upper_idx >= 0) ? masks[size_t(upper_idx)] : masks[size_t(lower_idx)];
+
+            auto find_valid_left = [&](ptrdiff_t start_idx) -> ptrdiff_t {
+                for (ptrdiff_t idx = start_idx; idx >= 0; --idx) {
+                    const auto& m = masks[size_t(idx)];
+                    if (!sameClipSpan(m, clip_ref) || !inClipSpan(m, frame))
+                        break;
+                    if (m.state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent)
+                        return -1;
+                    if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                        m.masked.size() == CaptureMaskSpec::kAutomaticWords) {
+                        return idx;
+                    }
+                }
+                return -1;
+            };
+            auto find_valid_right = [&](ptrdiff_t start_idx) -> ptrdiff_t {
+                for (ptrdiff_t idx = start_idx; idx < n; ++idx) {
+                    const auto& m = masks[size_t(idx)];
+                    if (!sameClipSpan(m, clip_ref) || !inClipSpan(m, frame))
+                        break;
+                    if (m.state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent)
+                        return -1;
+                    if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                        m.masked.size() == CaptureMaskSpec::kAutomaticWords) {
+                        return idx;
+                    }
+                }
+                return -1;
+            };
+
+            const bool exact_empty_seg =
+                exact_match && masks[size_t(upper_idx)].state == CaptureMaskSpec::AutomaticMaskState::EmptySegmentation;
+
+            if (exact_match && !exact_empty_seg) {
+                assert(masks[size_t(upper_idx)].masked.size() == CaptureMaskSpec::kAutomaticWords);
+                out.base = {masks[size_t(upper_idx)].masked.data(), masks[size_t(upper_idx)].masked.data()};
+            } else {
+                const ptrdiff_t left_i = find_valid_left(lower_idx);
+                const ptrdiff_t right_i = find_valid_right(exact_empty_seg ? (upper_idx + 1) : upper_idx);
+                if (left_i >= 0 && right_i >= 0) {
+                    const auto& lower = masks[size_t(left_i)];
+                    const auto& upper = masks[size_t(right_i)];
+                    const uint64_t limit = std::max(lower.max_gap, upper.max_gap);
+                    // Bridging an exact empty-segmentation dropout spans two adjacent hops.
+                    const uint64_t span_limit = exact_empty_seg ? (limit > 0 ? limit * 2 : 0) : limit;
+                    if (span_limit == 0 || upper.frame - lower.frame <= span_limit) {
+                        out.base = {lower.masked.data(), upper.masked.data()};
+                    } else {
+                        const uint64_t half = span_limit / 2;
+                        if (frame - lower.frame <= half)
+                            out.base = {lower.masked.data(), lower.masked.data()};
+                        else if (upper.frame - frame <= half)
+                            out.base = {upper.masked.data(), upper.masked.data()};
+                    }
+                } else if (left_i >= 0 || right_i >= 0) {
+                    const auto& nearest = masks[size_t(left_i >= 0 ? left_i : right_i)];
+                    const uint64_t dist =
+                        (left_i >= 0) ? (frame - nearest.frame) : (nearest.frame - frame);
+                    if (nearest.max_gap == 0 || dist <= nearest.max_gap)
+                        out.base = {nearest.masked.data(), nearest.masked.data()};
+                }
+            }
+
+            if (!out.base[0] && !exact_empty_seg)
+                return out;
+
+            // Attach gravity-gated + persistent-operator-gated nadir fallback when enabled for this lens
+            // AND (when clip spans are declared) this frame falls inside a clip where THIS lens confirmed
+            // persistent operator detections.
+            if (lens < spec.automatic_nadir_fallback.size()) {
+                const auto& nadir = spec.automatic_nadir_fallback[lens];
+                const bool clip_confirmed =
+                    nadir.confirmed_clip_spans.empty() ||
+                    std::ranges::any_of(nadir.confirmed_clip_spans, [&](const auto& sp) {
+                        return sp.first <= frame && frame < sp.stop;
+                    });
+                if (nadir.enabled && clip_confirmed &&
+                    nadir.inner_mask.size() == CaptureMaskSpec::kAutomaticWords &&
+                    nadir.temporal_zone_mask.size() == CaptureMaskSpec::kAutomaticWords) {
+                    bool clip_has_coverage = (out.base[0] != nullptr);
+                    if (!clip_has_coverage && exact_empty_seg) {
+                        const auto& cur = masks[size_t(upper_idx)];
+                        clip_has_coverage =
+                            (lower_idx >= 0 && sameClipSpan(masks[size_t(lower_idx)], cur) &&
+                             withinGap(frame, masks[size_t(lower_idx)].frame, cur.max_gap, masks[size_t(lower_idx)].max_gap)) ||
+                            (upper_idx + 1 < n && sameClipSpan(masks[size_t(upper_idx + 1)], cur) &&
+                             withinGap(frame, masks[size_t(upper_idx + 1)].frame, cur.max_gap, masks[size_t(upper_idx + 1)].max_gap));
+                    }
+                    if (clip_has_coverage) {
+                        out.nadir_inner = nadir.inner_mask.data();
+                        out.nadir_temporal_zone = nadir.temporal_zone_mask.data();
+
+                        auto add_neighbor = [&](const uint64_t* words) {
+                            if (!words || out.nadir_neighbor_count >= out.nadir_neighbors.size())
+                                return;
+                            for (size_t k = 0; k < out.nadir_neighbor_count; ++k) {
+                                if (out.nadir_neighbors[k] == words)
+                                    return;
+                            }
+                            out.nadir_neighbors[out.nadir_neighbor_count++] = words;
+                        };
+
+                        if (exact_match && !exact_empty_seg)
+                            add_neighbor(masks[size_t(upper_idx)].masked.data());
+
+                        // Collect up to 2 preceding neighbors within the same clip and step-gap bound.
+                        uint64_t prev_frame = frame;
+                        uint64_t prev_gap = exact_match ? masks[size_t(upper_idx)].max_gap : clip_ref.max_gap;
+                        size_t left_added = 0;
+                        for (ptrdiff_t idx = lower_idx; idx >= 0 && left_added < 2; --idx) {
+                            const auto& m = masks[size_t(idx)];
+                            if (!sameClipSpan(m, clip_ref) || !inClipSpan(m, frame))
+                                break;
+                            if (m.state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent)
+                                break;
+                            if (!withinGap(prev_frame, m.frame, prev_gap, m.max_gap))
+                                break;
+                            prev_frame = m.frame;
+                            prev_gap = m.max_gap;
+                            if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                                m.masked.size() == CaptureMaskSpec::kAutomaticWords) {
+                                add_neighbor(m.masked.data());
+                                ++left_added;
+                            }
+                        }
+
+                        // Collect up to 2 succeeding neighbors within the same clip and step-gap bound.
+                        uint64_t next_frame = frame;
+                        uint64_t next_gap = exact_match ? masks[size_t(upper_idx)].max_gap : clip_ref.max_gap;
+                        size_t right_added = 0;
+                        const ptrdiff_t start_right = exact_match ? (upper_idx + 1) : upper_idx;
+                        for (ptrdiff_t idx = start_right; idx >= 0 && idx < n && right_added < 2; ++idx) {
+                            const auto& m = masks[size_t(idx)];
+                            if (!sameClipSpan(m, clip_ref) || !inClipSpan(m, frame))
+                                break;
+                            if (m.state == CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent)
+                                break;
+                            if (!withinGap(m.frame, next_frame, m.max_gap, next_gap))
+                                break;
+                            next_frame = m.frame;
+                            next_gap = m.max_gap;
+                            if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                                m.masked.size() == CaptureMaskSpec::kAutomaticWords) {
+                                add_neighbor(m.masked.data());
+                                ++right_added;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
         }
 
-        [[nodiscard]] bool automaticMasked(const AutomaticBracket& bracket, const int x, const int y) noexcept {
+        [[nodiscard]] bool automaticMasked(const AutomaticWindow& win, const int x, const int y) noexcept {
             const size_t bit = size_t(y) * CaptureMaskSpec::kAutomaticSide + size_t(x);
-            return ((bracket[0][bit / 64] | bracket[1][bit / 64]) >> (bit % 64)) & 1u;
+            return (win.effectiveWord(bit / 64) >> (bit % 64)) & 1u;
         }
 
-        [[nodiscard]] bool automaticClear(const AutomaticBracket& bracket, const double u_norm, const double v_norm,
+        [[nodiscard]] bool automaticClear(const AutomaticWindow& win, const double u_norm, const double v_norm,
                                           const int ref_w, const int ref_h, const int clearance_px) noexcept {
             constexpr int side = CaptureMaskSpec::kAutomaticSide;
             const int cx = std::clamp(static_cast<int>(u_norm * side), 0, side - 1);
@@ -143,12 +372,12 @@ namespace lfs::slam {
                                : 0;
             for (int y = std::max(0, cy - ry); y <= std::min(side - 1, cy + ry); ++y)
                 for (int x = std::max(0, cx - rx); x <= std::min(side - 1, cx + rx); ++x)
-                    if (automaticMasked(bracket, x, y))
+                    if (automaticMasked(win, x, y))
                         return false;
             return true;
         }
 
-        void applyAutomaticMask(uint8_t* dst, const int width, const int height, const AutomaticBracket& bracket) {
+        void applyAutomaticMask(uint8_t* dst, const int width, const int height, const AutomaticWindow& win) {
             constexpr int side = CaptureMaskSpec::kAutomaticSide;
             static_assert(side % 64 == 0);
             // Invert the footprint test. A run of set cells [a,b) overlaps
@@ -163,7 +392,7 @@ namespace lfs::slam {
                 const int bottom = int((int64_t(y + 1) * height + side - 1) / side);
                 for (int x = 0; x < side; x += 64) {
                     const size_t word = size_t(y * side + x) / 64;
-                    uint64_t bits = bracket[0][word] | bracket[1][word];
+                    uint64_t bits = win.effectiveWord(word);
                     while (bits) {
                         const int start = std::countr_zero(bits);
                         const int stop = start + std::countr_one(bits >> start);
@@ -280,6 +509,7 @@ namespace lfs::slam {
         copy.frame_mask_paths = frame_mask_paths;
         copy.automatic_masks = automatic_masks;
         copy.automatic_masks_partial = automatic_masks_partial;
+        copy.automatic_nadir_fallback = automatic_nadir_fallback;
         copy.swapped_dual_lens_spans = swapped_dual_lens_spans;
         copy.automatic_masks_in_calibrated_order = automatic_masks_in_calibrated_order;
         copy.frozen_ = false;
@@ -308,6 +538,124 @@ namespace lfs::slam {
             frame_mask_paths.resize(target);
         if (automatic_masks.size() < target)
             automatic_masks.resize(target);
+        if (automatic_nadir_fallback.size() < target)
+            automatic_nadir_fallback.resize(target);
+    }
+
+    void CaptureMaskSpec::configureAutomaticNadirFallbackWithUnproject(
+        const size_t lens,
+        const bool valid_gravity,
+        const bool persistent_operator_confirmed,
+        const std::array<double, 3>& nadir_camera,
+        const std::function<bool(double, double, std::array<double, 3>&)>& unproject_ray,
+        const double cx_norm,
+        const double cy_norm,
+        const double radius_norm,
+        const double inner_exclude_deg,
+        const double temporal_union_deg,
+        const std::vector<AutomaticNadirFallback::ClipSpan>& confirmed_clip_spans) {
+        if (lens >= kMaxMaskLenses)
+            return;
+        ensureLensCount(lens + 1);
+        native_cache_.entries = {};
+        auto& cfg = automatic_nadir_fallback[lens];
+        cfg = AutomaticNadirFallback{};
+        if (!valid_gravity || !persistent_operator_confirmed || !unproject_ray)
+            return;
+        const double n_norm = std::hypot(nadir_camera[0], std::hypot(nadir_camera[1], nadir_camera[2]));
+        if (!std::isfinite(n_norm) || n_norm < 1e-6 || !(radius_norm > 0.0))
+            return;
+        const std::array<double, 3> down{
+            nadir_camera[0] / n_norm,
+            nadir_camera[1] / n_norm,
+            nadir_camera[2] / n_norm,
+        };
+        const double inner_deg = std::clamp(inner_exclude_deg, 0.0, 45.0);
+        const double temp_deg = std::clamp(temporal_union_deg, inner_deg, 60.0);
+        const double cos_inner = std::cos(inner_deg * std::numbers::pi / 180.0);
+        const double cos_temp = std::cos(temp_deg * std::numbers::pi / 180.0);
+        const double r2_max = radius_norm * radius_norm;
+
+        cfg.nadir_camera = down;
+        cfg.inner_exclude_deg = inner_deg;
+        cfg.temporal_union_deg = temp_deg;
+        cfg.confirmed_clip_spans = confirmed_clip_spans;
+        cfg.inner_mask.assign(kAutomaticWords, 0);
+        cfg.temporal_zone_mask.assign(kAutomaticWords, 0);
+
+        bool any_bit = false;
+        for (int y = 0; y < kAutomaticSide; ++y) {
+            const double v = (double(y) + 0.5) / double(kAutomaticSide);
+            const double dy = v - cy_norm;
+            for (int x = 0; x < kAutomaticSide; ++x) {
+                const double u = (double(x) + 0.5) / double(kAutomaticSide);
+                const double dx = u - cx_norm;
+                // Strictly preserve lens aperture boundary.
+                if (dx * dx + dy * dy > r2_max)
+                    continue;
+                std::array<double, 3> ray{};
+                if (!unproject_ray(u, v, ray))
+                    continue;
+                const double r_len = std::hypot(ray[0], std::hypot(ray[1], ray[2]));
+                if (!std::isfinite(r_len) || r_len < 1e-8)
+                    continue;
+                const double dot = (ray[0] * down[0] + ray[1] * down[1] + ray[2] * down[2]) / r_len;
+                const size_t bit = size_t(y) * size_t(kAutomaticSide) + size_t(x);
+                if (dot >= cos_temp) {
+                    cfg.temporal_zone_mask[bit / 64] |= (uint64_t{1} << (bit % 64));
+                    any_bit = true;
+                }
+                if (inner_deg > 0.0 && dot >= cos_inner) {
+                    cfg.inner_mask[bit / 64] |= (uint64_t{1} << (bit % 64));
+                    any_bit = true;
+                }
+            }
+        }
+        cfg.enabled = any_bit;
+        if (!any_bit) {
+            cfg.inner_mask.clear();
+            cfg.temporal_zone_mask.clear();
+        }
+    }
+
+    void CaptureMaskSpec::configureAutomaticNadirFallback(
+        const size_t lens,
+        const bool valid_gravity,
+        const bool persistent_operator_confirmed,
+        const std::array<double, 3>& nadir_camera,
+        const double fov_degrees,
+        const double cx_norm,
+        const double cy_norm,
+        const double radius_norm,
+        const double inner_exclude_deg,
+        const double temporal_union_deg,
+        const std::vector<AutomaticNadirFallback::ClipSpan>& confirmed_clip_spans) {
+        if (!valid_gravity || !persistent_operator_confirmed || !(fov_degrees > 10.0) || !(radius_norm > 0.0)) {
+            if (lens < automatic_nadir_fallback.size())
+                automatic_nadir_fallback[lens] = AutomaticNadirFallback{};
+            native_cache_.entries = {};
+            return;
+        }
+        const double half_fov_rad = 0.5 * std::clamp(fov_degrees, 10.0, 240.0) * std::numbers::pi / 180.0;
+        configureAutomaticNadirFallbackWithUnproject(
+            lens, valid_gravity, persistent_operator_confirmed, nadir_camera,
+            [cx_norm, cy_norm, radius_norm, half_fov_rad](const double u, const double v,
+                                                          std::array<double, 3>& ray) -> bool {
+                const double dx = u - cx_norm;
+                const double dy = v - cy_norm;
+                const double r = std::hypot(dx, dy);
+                if (r > radius_norm)
+                    return false;
+                const double theta = (r / radius_norm) * half_fov_rad;
+                if (r > 1e-9) {
+                    const double s = std::sin(theta) / r;
+                    ray = {dx * s, dy * s, std::cos(theta)};
+                } else {
+                    ray = {0.0, 0.0, 1.0};
+                }
+                return true;
+            },
+            cx_norm, cy_norm, radius_norm, inner_exclude_deg, temporal_union_deg, confirmed_clip_spans);
     }
 
     bool CaptureMaskSpec::setStaticLensMaskFromFile(const size_t lens, const std::filesystem::path& image_path) {
@@ -428,7 +776,8 @@ namespace lfs::slam {
         }
         auto prompt = core::Tensor::empty_unpinned({kAutomaticSide, kAutomaticSide}, core::DataType::UInt8);
         std::memset(prompt.ptr<uint8_t>(), 255, prompt.numel());
-        applyAutomaticMask(prompt.ptr<uint8_t>(), kAutomaticSide, kAutomaticSide, {a->masked.data(), a->masked.data()});
+        applyAutomaticMask(prompt.ptr<uint8_t>(), kAutomaticSide, kAutomaticSide,
+                           AutomaticWindow{.base = {a->masked.data(), a->masked.data()}});
         return prompt;
     }
 
@@ -439,25 +788,25 @@ namespace lfs::slam {
         if (width <= 0 || height <= 0)
             return {};
         const size_t auto_lens = automaticLensFor(lens, source_frame_index);
-        const auto bracket = automaticBracket(*this, auto_lens, source_frame_index);
-        if (!bracket[0])
+        const auto win = automaticWindow(*this, auto_lens, source_frame_index);
+        if (!win.active())
             return {};
         auto out = core::Tensor::empty_unpinned({size_t(height), size_t(width)}, core::DataType::UInt8);
         std::memset(out.ptr<uint8_t>(), 255, out.numel());
-        // Small previews can gather directly from the packed words. Native
-        // compositions scatter runs instead to avoid scanning full-size rows.
+        // Small previews without nadir fusion can gather directly from the packed words.
         if constexpr (std::endian::native == std::endian::little) {
-            if (width <= kAutomaticSide && height <= kAutomaticSide) {
+            if (width <= kAutomaticSide && height <= kAutomaticSide &&
+                win.base[0] && !win.nadir_inner && !win.nadir_temporal_zone) {
                 const auto bits = [](const uint64_t* words) {
                     return core::Tensor::from_blob(const_cast<uint64_t*>(words), {kAutomaticWords * sizeof(uint64_t)},
                                                    core::Device::CPU, core::DataType::UInt8);
                 };
                 core::apply_packed_bitmask_footprint_u8_(
-                    out, bits(bracket[0]), bracket[0] == bracket[1] ? core::Tensor{} : bits(bracket[1]), kAutomaticSide);
+                    out, bits(win.base[0]), win.base[0] == win.base[1] ? core::Tensor{} : bits(win.base[1]), kAutomaticSide);
                 return out;
             }
         }
-        applyAutomaticMask(out.ptr<uint8_t>(), width, height, bracket);
+        applyAutomaticMask(out.ptr<uint8_t>(), width, height, win);
         return out;
     }
 
@@ -474,7 +823,7 @@ namespace lfs::slam {
         if (clipMask(lens, source_frame_index) != nullptr || clipUnmaskMask(lens, source_frame_index) != nullptr)
             return true;
         const size_t auto_lens = automaticLensFor(lens, source_frame_index);
-        return automaticBracket(*this, auto_lens, source_frame_index)[0] != nullptr;
+        return automaticWindow(*this, auto_lens, source_frame_index).active();
     }
 
     bool CaptureMaskSpec::hasStaticOverrideForLens(const size_t src_lens) const noexcept {
@@ -641,8 +990,8 @@ namespace lfs::slam {
             isValidCpuMaskU8(static_lens_valid_mask[src_lens]) &&
             !sampleTensorMaskClear(static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
             return false;
-        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
-            automatic[0] && !unmasked_here && !automaticClear(automatic, u_norm, v_norm, ref_w, ref_h, clearance_px))
+        if (const auto automatic = automaticWindow(*this, auto_lens, source_frame_index);
+            automatic.active() && !unmasked_here && !automaticClear(automatic, u_norm, v_norm, ref_w, ref_h, clearance_px))
             return false;
         if (!unmasked_here && (!frame || !frame->includes_edited_paint)) {
             if (const auto* clip = clipMask(lens, source_frame_index);
@@ -700,7 +1049,7 @@ namespace lfs::slam {
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
-        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index); automatic[0])
+        if (const auto automatic = automaticWindow(*this, auto_lens, source_frame_index); automatic.active())
             applyAutomaticMask(out.data(), lw, lh, automatic);
         if (!frame || !frame->includes_edited_paint) {
             if (const auto* clip = clipMask(lens, source_frame_index))
@@ -729,7 +1078,7 @@ namespace lfs::slam {
         struct Key {
             size_t source_lens;
             int width, height;
-            AutomaticBracket automatic;
+            AutomaticWindow automatic;
             const FrameMask* frame;
             const core::Tensor* clip;
             const core::Tensor* clip_unmask;
@@ -773,9 +1122,10 @@ namespace lfs::slam {
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
         if (refined && (refined->frame != source_frame_index || refined->masked.size() != kAutomaticWords))
             throw std::invalid_argument("Invalid per-frame operator mask");
-        const auto automatic = refined ? AutomaticBracket{refined->masked.data(), refined->masked.data()}
-                                       : automaticBracket(*this, auto_lens, source_frame_index);
-        if (!has_ext_static && !has_static && !has_frame_tensor && !frame_path && !clip && !automatic[0])
+        const auto automatic = refined
+                                   ? AutomaticWindow{.base = {refined->masked.data(), refined->masked.data()}}
+                                   : automaticWindow(*this, auto_lens, source_frame_index);
+        if (!has_ext_static && !has_static && !has_frame_tensor && !frame_path && !clip && !automatic.active())
             return base_native_mask;
 
         const auto* clip_unmask = clipUnmaskMask(lens, source_frame_index);
@@ -787,14 +1137,14 @@ namespace lfs::slam {
         const core::Tensor* frame_unmask =
             (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
 
-        // Within a frozen revision, bracket and override addresses identify
+        // Within a frozen revision, window and override addresses identify
         // their exact entries. Editable automatic-only specs need a content
         // check because their packed words can change in place.
-        const bool automatic_only = automatic[0] && !has_ext_static && !has_static && !frame &&
+        const bool automatic_only = automatic.active() && !has_ext_static && !has_static && !frame &&
                                     !clip && !active_unmask;
         // Export overrides are ephemeral and must not enter the frozen tracking cache.
         const bool cacheable = !refined && lens < kMaxMaskLenses && !frame_path && (frozen_ || automatic_only);
-        const NativeEntry::Key key{src_lens, native_w, native_h, frozen_ ? automatic : AutomaticBracket{},
+        const NativeEntry::Key key{src_lens, native_w, native_h, frozen_ ? automatic : AutomaticWindow{},
                                    frame, clip, clip_unmask};
         const bool has_base = isValidCpuMaskU8(base_native_mask);
         std::shared_ptr<const NativeEntry> previous;
@@ -814,7 +1164,7 @@ namespace lfs::slam {
                     return previous->composed;
                 size_t word = 0;
                 while (word < kAutomaticWords &&
-                       previous->editable_bits[word] == (automatic[0][word] | automatic[1][word]))
+                       previous->editable_bits[word] == automatic.effectiveWord(word))
                     ++word;
                 if (word == kAutomaticWords)
                     return previous->composed;
@@ -864,7 +1214,7 @@ namespace lfs::slam {
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
 
-        if (automatic[0])
+        if (automatic.active())
             applyAutomaticMask(dst, native_w, native_h, automatic);
 
         if (clip)
@@ -915,7 +1265,7 @@ namespace lfs::slam {
             if (!frozen_) {
                 entry->editable_bits.resize(kAutomaticWords);
                 for (size_t i = 0; i < kAutomaticWords; ++i)
-                    entry->editable_bits[i] = automatic[0][i] | automatic[1][i];
+                    entry->editable_bits[i] = automatic.effectiveWord(i);
             }
             if (previous && previous->composed.shape() == out.shape() &&
                 std::memcmp(previous->composed.data_ptr(), dst, total) == 0)

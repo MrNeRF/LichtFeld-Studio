@@ -27,6 +27,11 @@ namespace lfs::slam::engine {
 
     struct Observation {
         Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+        // Immutable original measured pixel coordinate preserved across rolling-shutter
+        // estimation, VI recalibration, and camera model updates (Astra-3 P1).
+        Eigen::Vector2d raw_pixel = Eigen::Vector2d::Zero();
+        bool has_raw_pixel = false;
+        double observation_row_norm = 0.0; // Centered normalized row (raw_pixel.y / H - 0.5).
         Eigen::Vector3d bearing_sensor = Eigen::Vector3d::UnitZ();
         Eigen::Vector3d rig_origin = Eigen::Vector3d::Zero();
         Eigen::Vector3d rig_dir = Eigen::Vector3d::UnitZ();
@@ -38,6 +43,16 @@ namespace lfs::slam::engine {
         uint32_t raw_index = 0; // index into original extracted keypoints of sensor
         std::array<float, 3> color{0.65f, 0.65f, 0.65f};
         int32_t stereo_partner = -1; // optional cross-lens matched obs index in same frame
+
+        void captureRawPixel() noexcept {
+            if (!has_raw_pixel && pixel.allFinite()) {
+                raw_pixel = pixel;
+                has_raw_pixel = true;
+            }
+        }
+        [[nodiscard]] const Eigen::Vector2d& immutableRawPixel() const noexcept {
+            return has_raw_pixel ? raw_pixel : pixel;
+        }
     };
 
     // Flat CSR 2D spatial acceleration grid (2 allocations per sensor, cache-friendly).
@@ -414,6 +429,10 @@ namespace lfs::slam::engine {
         struct ClipPoseCounts {
             size_t total = 0, fallback = 0;
         };
+        struct TrajectoryRsDeskew {
+            double readout_s = 0.0;
+            std::function<std::optional<Eigen::Vector3d>(uint32_t clip_id, double timestamp)> omega_rig_at;
+        };
         struct TrajectoryRefineStats {
             size_t total_non_kf = 0;
             size_t refined = 0;
@@ -423,7 +442,13 @@ namespace lfs::slam::engine {
             double median_err_after_px = 0.0;
         };
         TrajectoryRefineStats refineTrajectoryAgainstMap(
-            const CameraModel& camera, std::unordered_map<uint32_t, ClipPoseCounts>* by_clip = nullptr);
+            const CameraModel& camera,
+            std::unordered_map<uint32_t, ClipPoseCounts>* by_clip = nullptr,
+            const TrajectoryRsDeskew* rs_deskew = nullptr);
+        TrajectoryRefineStats refineTrajectoryAgainstMap(
+            const CameraModel& camera, const TrajectoryRsDeskew* rs_deskew) {
+            return refineTrajectoryAgainstMap(camera, nullptr, rs_deskew);
+        }
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
         [[nodiscard]] std::vector<SE3> resolveTrajectoryPoses() const;
         // Resolves trajectory poses for all indices >= start_idx (bit-identical to

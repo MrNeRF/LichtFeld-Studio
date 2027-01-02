@@ -1863,4 +1863,259 @@ namespace {
         }
     }
 
+    TEST(CaptureMaskSlamTest, PartialOperatorFootRecoveredOnExactFrame) {
+        auto make_packed = [](const uint64_t frame,
+                              const std::vector<std::pair<double, double>>& masked_uvs,
+                              const uint64_t clip_first,
+                              const uint64_t clip_stop,
+                              const uint64_t max_gap,
+                              const CaptureMaskSpec::AutomaticMaskState state =
+                                  CaptureMaskSpec::AutomaticMaskState::Detected) {
+            CaptureMaskSpec::AutomaticMask entry;
+            entry.frame = frame;
+            entry.clip_first = clip_first;
+            entry.clip_stop = clip_stop;
+            entry.max_gap = max_gap;
+            entry.state = state;
+            entry.masked.assign(CaptureMaskSpec::kAutomaticWords, 0);
+            constexpr int side = CaptureMaskSpec::kAutomaticSide;
+            for (const auto& [u, v] : masked_uvs) {
+                const int cx = std::clamp(int(std::lround(u * side)), 0, side - 1);
+                const int cy = std::clamp(int(std::lround(v * side)), 0, side - 1);
+                for (int dy = -3; dy <= 3; ++dy) {
+                    for (int dx = -3; dx <= 3; ++dx) {
+                        const int x = std::clamp(cx + dx, 0, side - 1);
+                        const int y = std::clamp(cy + dy, 0, side - 1);
+                        const size_t bit = size_t(y) * size_t(side) + size_t(x);
+                        entry.masked[bit / 64] |= (uint64_t{1} << (bit % 64));
+                    }
+                }
+            }
+            return entry;
+        };
+
+        // Equidistant 190-deg circular fisheye with nadir along +Y:
+        //  - 0 deg from nadir (theta = 90 deg): v = 0.5 + 0.455 * (90 / 95) = 0.93105
+        //  - 15 deg from nadir (theta = 75 deg): v = 0.5 + 0.455 * (75 / 95) = 0.85921 (shoe inside 20 deg zone)
+        //  - 45 deg from nadir (theta = 45 deg): v = 0.5 + 0.455 * (45 / 95) = 0.71553 (road/scene outside 20 deg zone)
+        constexpr double kNadirU = 0.50;
+        constexpr double kNadirInnerV = 0.931;
+        constexpr double kShoe15DegV = 0.859;
+        constexpr double kOuter45DegV = 0.716;
+        constexpr double kTorsoU = 0.50;
+        constexpr double kTorsoV = 0.885;
+
+        CaptureMaskSpec spec;
+        spec.automatic_masks[0] = {
+            make_packed(100, {{kTorsoU, kTorsoV}, {kNadirU, kShoe15DegV}}, 0, 300, 20),
+            make_packed(115, {{kTorsoU, kTorsoV}, {kNadirU, kShoe15DegV}, {kNadirU, kOuter45DegV}}, 0, 300, 20),
+            // Exact frame 130 has a partial silhouette that dropped the shoe at 15 deg from nadir.
+            make_packed(130, {{kTorsoU, kTorsoV}}, 0, 300, 20),
+            // Frame 145 simulates an empty-segmentation dropout while persistent operator exists.
+            make_packed(145, {}, 0, 300, 20, CaptureMaskSpec::AutomaticMaskState::EmptySegmentation),
+            make_packed(160, {{kTorsoU, kTorsoV}, {kNadirU, kShoe15DegV}}, 0, 300, 20),
+            // Frame 175 explicitly marks confirmed operator absence.
+            make_packed(175, {}, 0, 300, 20, CaptureMaskSpec::AutomaticMaskState::ConfirmedAbsent),
+        };
+
+        // 1. Without valid gravity OR without persistent operator confirmation, fallback MUST stay disabled
+        //    (protecting mounted rigs, vehicles, drones, room scans, and Tersus LiDAR captures).
+        spec.configureAutomaticNadirFallback(0, /*valid_gravity=*/false, /*persistent_operator_confirmed=*/true,
+                                             {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455);
+        EXPECT_FALSE(spec.automatic_nadir_fallback[0].enabled);
+        EXPECT_TRUE(spec.isPixelValid(0, 130, kNadirU, kShoe15DegV));
+        EXPECT_TRUE(spec.isPixelValid(0, 130, kNadirU, kNadirInnerV));
+
+        spec.configureAutomaticNadirFallback(0, /*valid_gravity=*/true, /*persistent_operator_confirmed=*/false,
+                                             {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455);
+        EXPECT_FALSE(spec.automatic_nadir_fallback[0].enabled);
+        EXPECT_TRUE(spec.isPixelValid(0, 130, kNadirU, kShoe15DegV));
+
+        // 2. With BOTH valid gravity AND persistent operator confirmed:
+        spec.configureAutomaticNadirFallback(0, /*valid_gravity=*/true, /*persistent_operator_confirmed=*/true,
+                                             {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455, 10.0, 20.0);
+        ASSERT_TRUE(spec.automatic_nadir_fallback[0].enabled);
+
+        // Exact frame 130: inner 10 deg nadir excluded, missed shoe at 15 deg RECOVERED from +/-2 neighbors,
+        // and outer scene pixel at 45 deg (masked only on frame 115) stays valid!
+        EXPECT_FALSE(spec.isPixelValid(0, 130, kNadirU, kNadirInnerV));
+        EXPECT_FALSE(spec.isPixelValid(0, 130, kNadirU, kShoe15DegV));
+        EXPECT_TRUE(spec.isPixelValid(0, 130, kNadirU, kOuter45DegV));
+
+        // Verify composeNativeValidMask and composeLowresValidMask agree with isPixelValid on frame 130.
+        const auto native = spec.composeNativeValidMask(0, 130, 512, 512, {});
+        ASSERT_TRUE(native.is_valid());
+        const auto* np = native.ptr<uint8_t>();
+        EXPECT_EQ(np[size_t(int(kNadirInnerV * 512)) * 512 + size_t(int(kNadirU * 512))], 0);
+        EXPECT_EQ(np[size_t(int(kShoe15DegV * 512)) * 512 + size_t(int(kNadirU * 512))], 0);
+        EXPECT_EQ(np[size_t(int(kOuter45DegV * 512)) * 512 + size_t(int(kNadirU * 512))], 255);
+
+        const auto lowres = spec.composeLowresValidMask(0, 130, 256, 256, {});
+        ASSERT_EQ(lowres.size(), size_t(256 * 256));
+        EXPECT_EQ(lowres[size_t(int(kShoe15DegV * 256)) * 256 + size_t(int(kNadirU * 256))], 0);
+        EXPECT_EQ(lowres[size_t(int(kOuter45DegV * 256)) * 256 + size_t(int(kNadirU * 256))], 255);
+
+        // EmptySegmentation on frame 145 bridges across neighbors (130, 160), recovering torso & shoe.
+        EXPECT_FALSE(spec.isPixelValid(0, 145, kTorsoU, kTorsoV));
+        EXPECT_FALSE(spec.isPixelValid(0, 145, kNadirU, kShoe15DegV));
+
+        // ConfirmedAbsent on frame 175 is respected and does NOT synthesize a mask.
+        EXPECT_TRUE(spec.isPixelValid(0, 175, kTorsoU, kTorsoV));
+        EXPECT_TRUE(spec.isPixelValid(0, 175, kNadirU, kNadirInnerV));
+        EXPECT_TRUE(spec.isPixelValid(0, 175, kNadirU, kShoe15DegV));
+    }
+
+    TEST(CaptureMaskSlamTest, NadirFallbackPreservesManualRestoreAndClipBounds) {
+        auto make_packed = [](const uint64_t frame,
+                              const std::vector<std::pair<double, double>>& masked_uvs,
+                              const uint64_t clip_first,
+                              const uint64_t clip_stop,
+                              const uint64_t max_gap) {
+            CaptureMaskSpec::AutomaticMask entry;
+            entry.frame = frame;
+            entry.clip_first = clip_first;
+            entry.clip_stop = clip_stop;
+            entry.max_gap = max_gap;
+            entry.masked.assign(CaptureMaskSpec::kAutomaticWords, 0);
+            constexpr int side = CaptureMaskSpec::kAutomaticSide;
+            for (const auto& [u, v] : masked_uvs) {
+                const int cx = std::clamp(int(std::lround(u * side)), 0, side - 1);
+                const int cy = std::clamp(int(std::lround(v * side)), 0, side - 1);
+                for (int dy = -3; dy <= 3; ++dy) {
+                    for (int dx = -3; dx <= 3; ++dx) {
+                        const int x = std::clamp(cx + dx, 0, side - 1);
+                        const int y = std::clamp(cy + dy, 0, side - 1);
+                        const size_t bit = size_t(y) * size_t(side) + size_t(x);
+                        entry.masked[bit / 64] |= (uint64_t{1} << (bit % 64));
+                    }
+                }
+            }
+            return entry;
+        };
+
+        constexpr double kNadirU = 0.50;
+        constexpr double kNadirInnerV = 0.931;
+        constexpr double kShoe15DegV = 0.859;
+        constexpr double kOutsideApertureV = 0.985; // r = 0.485 > 0.455 aperture boundary.
+
+        CaptureMaskSpec spec;
+        // Clip A [0, 200): frames 170 and 185 mask the shoe at 15 deg from nadir.
+        // Clip B [200, 400): frame 210 does NOT mask the shoe; frame 260 masks the shoe but exceeds max_gap=20.
+        spec.automatic_masks[0] = {
+            make_packed(170, {{kNadirU, kShoe15DegV}}, 0, 200, 20),
+            make_packed(185, {{kNadirU, kShoe15DegV}}, 0, 200, 20),
+            make_packed(210, {{0.50, 0.70}}, 200, 400, 20),
+            make_packed(260, {{kNadirU, kShoe15DegV}}, 200, 400, 20),
+        };
+        spec.configureAutomaticNadirFallback(0, /*valid_gravity=*/true, /*persistent_operator_confirmed=*/true,
+                                             {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455, 10.0, 20.0);
+        ASSERT_TRUE(spec.automatic_nadir_fallback[0].enabled);
+
+        // 1. Clip boundary isolation: Clip A (frame 185) MUST NOT bleed across clip boundary [200, 400)
+        //    into Clip B frame 210, and gap-bounded neighbor frame 260 (gap 50 > max_gap 20) MUST NOT bleed either.
+        EXPECT_TRUE(spec.isPixelValid(0, 210, kNadirU, kShoe15DegV));
+        // Inner 10 deg nadir cone still applies inside Clip B on covered frame 210.
+        EXPECT_FALSE(spec.isPixelValid(0, 210, kNadirU, kNadirInnerV));
+
+        // 2. Lens aperture boundary: pixels outside radius_norm=0.455 MUST NOT be set in nadir masks.
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        const size_t outside_bit =
+            size_t(int(kOutsideApertureV * side)) * size_t(side) + size_t(int(kNadirU * side));
+        EXPECT_EQ((spec.automatic_nadir_fallback[0].inner_mask[outside_bit / 64] >> (outside_bit % 64)) & 1u, 0u);
+        EXPECT_EQ((spec.automatic_nadir_fallback[0].temporal_zone_mask[outside_bit / 64] >> (outside_bit % 64)) & 1u, 0u);
+
+        // 3. Manual user restoration (unmask) MUST override both inner-10-deg nadir exclusion and 20-deg
+        //    temporal union while preserving the optical base lens circle floor.
+        auto unmask = lfs::core::Tensor::zeros({64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(unmask.ptr<uint8_t>(), 255, unmask.numel());
+        spec.frame_valid_masks[0][185].unmask = unmask;
+
+        const auto base_circle = buildFisheyeCircleMask(64, 64, 32.0, 32.0, 0.455);
+        const auto native_restored = spec.composeNativeValidMask(0, 185, 64, 64, base_circle);
+        ASSERT_TRUE(native_restored.is_valid());
+        const uint8_t* rp = native_restored.ptr<uint8_t>();
+        // Restored inside aperture (both inner nadir and shoe pixels are valid again):
+        EXPECT_EQ(rp[size_t(int(kNadirInnerV * 64)) * 64 + size_t(int(kNadirU * 64))], 255);
+        EXPECT_EQ(rp[size_t(int(kShoe15DegV * 64)) * 64 + size_t(int(kNadirU * 64))], 255);
+        // Base aperture floor outside the circle stays masked (0) despite manual unmask!
+        EXPECT_EQ(rp[size_t(int(kOutsideApertureV * 64)) * 64 + size_t(int(kNadirU * 64))], 0);
+        EXPECT_TRUE(spec.isPixelValid(0, 185, kNadirU, kNadirInnerV));
+        EXPECT_TRUE(spec.isPixelValid(0, 185, kNadirU, kShoe15DegV));
+
+        // Frame 170 (no manual unmask) remains masked at both nadir and shoe.
+        EXPECT_FALSE(spec.isPixelValid(0, 170, kNadirU, kNadirInnerV));
+        EXPECT_FALSE(spec.isPixelValid(0, 170, kNadirU, kShoe15DegV));
+    }
+
+    TEST(CaptureMaskSlamTest, NadirFallbackIsScopedToConfirmedClipAndLens) {
+        auto make_packed = [](const uint64_t frame,
+                              const std::vector<std::pair<double, double>>& masked_uvs,
+                              const uint64_t clip_first,
+                              const uint64_t clip_stop,
+                              const uint64_t max_gap) {
+            CaptureMaskSpec::AutomaticMask entry;
+            entry.frame = frame;
+            entry.clip_first = clip_first;
+            entry.clip_stop = clip_stop;
+            entry.max_gap = max_gap;
+            entry.masked.assign(CaptureMaskSpec::kAutomaticWords, 0);
+            constexpr int side = CaptureMaskSpec::kAutomaticSide;
+            for (const auto& [u, v] : masked_uvs) {
+                const int cx = std::clamp(int(std::lround(u * side)), 0, side - 1);
+                const int cy = std::clamp(int(std::lround(v * side)), 0, side - 1);
+                for (int dy = -3; dy <= 3; ++dy) {
+                    for (int dx = -3; dx <= 3; ++dx) {
+                        const int x = std::clamp(cx + dx, 0, side - 1);
+                        const int y = std::clamp(cy + dy, 0, side - 1);
+                        const size_t bit = size_t(y) * size_t(side) + size_t(x);
+                        entry.masked[bit / 64] |= (uint64_t{1} << (bit % 64));
+                    }
+                }
+            }
+            return entry;
+        };
+
+        constexpr double kNadirU = 0.50;
+        constexpr double kNadirInnerV = 0.931;
+        constexpr double kShoe15DegV = 0.859;
+
+        CaptureMaskSpec spec;
+        // Clip 1 [0, 100) has persistent detections on lens 0 only.
+        // Clip 2 [100, 200) has only an isolated torso mask (not persistently confirmed) on lens 0,
+        // and lens 1 is unconfirmed everywhere.
+        spec.automatic_masks[0] = {
+            make_packed(10, {{kNadirU, kShoe15DegV}}, 0, 100, 20),
+            make_packed(20, {{0.50, 0.70}}, 0, 100, 20),
+            make_packed(30, {{kNadirU, kShoe15DegV}}, 0, 100, 20),
+            make_packed(110, {{kNadirU, kShoe15DegV}}, 100, 200, 20),
+            make_packed(120, {{0.50, 0.70}}, 100, 200, 20),
+        };
+        spec.automatic_masks[1] = {
+            make_packed(10, {{kNadirU, kShoe15DegV}}, 0, 100, 20),
+            make_packed(20, {{0.50, 0.70}}, 0, 100, 20),
+        };
+
+        // Configure nadir fallback ONLY for lens 0 AND ONLY for Clip 1 [0, 100).
+        spec.configureAutomaticNadirFallback(
+            0, /*valid_gravity=*/true, /*persistent_operator_confirmed=*/true,
+            {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455, 10.0, 20.0,
+            {{0, 100}});
+        spec.configureAutomaticNadirFallback(
+            1, /*valid_gravity=*/true, /*persistent_operator_confirmed=*/false,
+            {0.0, 1.0, 0.0}, 190.0, 0.5, 0.5, 0.455, 10.0, 20.0,
+            {});
+
+        // Lens 0, Clip 1 (confirmed): inner nadir and +/-2 shoe union BOTH activate on frame 20.
+        EXPECT_FALSE(spec.isPixelValid(0, 20, kNadirU, kNadirInnerV));
+        EXPECT_FALSE(spec.isPixelValid(0, 20, kNadirU, kShoe15DegV));
+
+        // Lens 0, Clip 2 (unconfirmed): neither inner nadir nor +/-2 shoe union activates on frame 120!
+        EXPECT_TRUE(spec.isPixelValid(0, 120, kNadirU, kNadirInnerV));
+        EXPECT_TRUE(spec.isPixelValid(0, 120, kNadirU, kShoe15DegV));
+
+        // Lens 1 (unconfirmed): neither inner nadir nor +/-2 shoe union activates on frame 20!
+        EXPECT_TRUE(spec.isPixelValid(1, 20, kNadirU, kNadirInnerV));
+        EXPECT_TRUE(spec.isPixelValid(1, 20, kNadirU, kShoe15DegV));
+    }
+
 } // namespace

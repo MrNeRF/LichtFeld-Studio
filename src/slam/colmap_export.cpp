@@ -181,6 +181,7 @@ namespace lfs::slam {
             uint64_t source_frame_index = 0;
             int source_width = 0;
             int source_height = 0;
+            std::vector<io::ColmapBinaryPoint2D> source_points2D;
 
             [[nodiscard]] bool hasValidMask() const {
                 return valid_mask.is_valid() || secondary_valid_mask.is_valid() || capture_masks;
@@ -529,12 +530,15 @@ namespace lfs::slam {
 
         struct ColmapPoint3D {
             uint64_t id = 0;
+            uint64_t source_landmark_id = 0;
             std::array<double, 3> xyz{};
             std::array<float, 3> normal{};
             bool has_normal = false;
             float reflectivity = 0.0f;
             bool has_reflectivity = false;
             std::array<uint8_t, 3> rgb{166, 166, 166};
+            double error = 0.0;
+            std::vector<io::ColmapBinaryTrackElement> track;
         };
 
         uint64_t packVoxelKey(const int64_t ix, const int64_t iy, const int64_t iz) noexcept {
@@ -1271,10 +1275,11 @@ namespace lfs::slam {
                                       const bool hybrid,
                                       const size_t total_budget,
                                       const size_t sparse_budget,
-                                      const bool output_has_normals,
+                                      bool& output_has_normals,
                                       std::vector<ColmapPoint3D>& points,
                                       const std::stop_token& stop = {},
-                                      const core::Tensor* dense_cuda = nullptr) {
+                                      const core::Tensor* dense_cuda = nullptr,
+                                      const std::unordered_map<uint64_t, uint32_t>* exported_obs_counts = nullptr) {
             throwIfExportCancelled(stop);
             if (sparse_budget == 0 || !state.points.is_valid() || state.points.ndim() != 2 ||
                 state.points.shape()[1] != 3 || state.points.shape()[0] == 0 ||
@@ -1364,13 +1369,18 @@ namespace lfs::slam {
             const float* parallax_f32 = have_parallax ? parallax_cpu.ptr<float>() : nullptr;
 
             struct SparseCandidate {
+                uint64_t landmark_id = 0;
+                uint32_t exported_obs = 0;
                 glm::dvec3 position;
                 std::array<float, 3> normal;
+                bool normal_valid = false;
                 std::array<uint8_t, 3> rgb;
                 int64_t cluster_x;
                 int64_t cluster_y;
                 int64_t cluster_z;
             };
+            const auto* sparse_point_ids =
+                (state.point_ids && state.point_ids->size() == sparse_count) ? state.point_ids.get() : nullptr;
             std::vector<SparseCandidate> candidates;
             candidates.reserve(sparse_count);
             std::unordered_map<uint64_t, uint32_t> cluster_counts;
@@ -1406,8 +1416,16 @@ namespace lfs::slam {
                     sin_elevation = (-from_camera_centroid.y) / distance;
                 }
 
-                // Hybrid export keeps every clean landmark; otherwise only uncovered exterior background.
-                if (!hybrid) {
+                // Hybrid export and multi-view tracked sparse landmarks (>=3 exported views, Astra SLAM P0.1)
+                // keep every clean measured landmark; untracked points remain uncovered exterior background only.
+                const uint64_t cand_lm_id = sparse_point_ids ? (*sparse_point_ids)[index] : 0;
+                uint32_t exp_obs = 0;
+                if (exported_obs_counts != nullptr && cand_lm_id != 0) {
+                    if (const auto oit = exported_obs_counts->find(cand_lm_id); oit != exported_obs_counts->end())
+                        exp_obs = oit->second;
+                }
+                const bool multi_view_tracked = (exp_obs >= 3u);
+                if (!hybrid && !multi_view_tracked) {
                     if (min_interior_distance_sq > 0.0 && distance_sq < min_interior_distance_sq)
                         continue;
                     const int64_t occupancy_x =
@@ -1499,7 +1517,8 @@ namespace lfs::slam {
                 const int64_t cluster_z =
                     static_cast<int64_t>(std::floor(from_camera_centroid.z * inv_cluster_cell));
                 ++cluster_counts[packVoxelKey(cluster_x, cluster_y, cluster_z)];
-                candidates.push_back({position, output_normal, rgb, cluster_x, cluster_y, cluster_z});
+                candidates.push_back({cand_lm_id, exp_obs, position, output_normal, normal_valid, rgb,
+                                      cluster_x, cluster_y, cluster_z});
             }
 
             std::vector<SparseCandidate> accepted;
@@ -1508,6 +1527,10 @@ namespace lfs::slam {
                 if ((ci & 2047u) == 0u)
                     throwIfExportCancelled(stop);
                 const auto& candidate = candidates[ci];
+                if (candidate.exported_obs >= 4u) {
+                    accepted.push_back(candidate);
+                    continue;
+                }
                 uint32_t neighbors = 0;
                 for (int64_t dz = -1; dz <= 1 && neighbors < 2; ++dz)
                     for (int64_t dy = -1; dy <= 1 && neighbors < 2; ++dy)
@@ -1527,6 +1550,27 @@ namespace lfs::slam {
             if (append_count == 0)
                 return 0;
 
+            // Prioritize landmarks with the strongest multi-view exported observation support (>=3 views)
+            // before strided background anchors so SfmFreeSpaceCarver and Depth AbsRel receive the full
+            // measured multiview graph (Astra SLAM P0.1).
+            size_t tracked_priority_count = 0;
+            if (exported_obs_counts != nullptr) {
+                std::stable_sort(accepted.begin(), accepted.end(),
+                                 [](const SparseCandidate& a, const SparseCandidate& b) {
+                                     const bool ta = a.exported_obs >= 3u;
+                                     const bool tb = b.exported_obs >= 3u;
+                                     if (ta != tb)
+                                         return ta;
+                                     if (ta && a.exported_obs != b.exported_obs)
+                                         return a.exported_obs > b.exported_obs;
+                                     return false;
+                                 });
+                while (tracked_priority_count < accepted.size() &&
+                       accepted[tracked_priority_count].exported_obs >= 3u) {
+                    ++tracked_priority_count;
+                }
+            }
+
             if (total_budget > 0 && points.size() > total_budget - append_count) {
                 const size_t dense_keep = total_budget - append_count;
                 const size_t dense_count = points.size();
@@ -1540,19 +1584,32 @@ namespace lfs::slam {
                 points.resize(dense_keep);
             }
 
+            const size_t take_tracked = std::min(tracked_priority_count, append_count);
+            const size_t take_bg = append_count - take_tracked;
+            const size_t avail_bg = accepted.size() - tracked_priority_count;
             for (size_t index = 0; index < append_count; ++index) {
-                const size_t source = append_count == accepted.size()
-                                          ? index
-                                          : std::min(accepted.size() - 1,
-                                                     static_cast<size_t>((static_cast<double>(index) *
-                                                                          static_cast<double>(accepted.size())) /
-                                                                         static_cast<double>(append_count)));
+                size_t source = 0;
+                if (index < take_tracked) {
+                    source = index;
+                } else {
+                    const size_t bg_idx = index - take_tracked;
+                    source = tracked_priority_count +
+                             (take_bg >= avail_bg
+                                  ? bg_idx
+                                  : std::min(avail_bg - 1,
+                                             static_cast<size_t>((static_cast<double>(bg_idx) *
+                                                                  static_cast<double>(avail_bg)) /
+                                                                 static_cast<double>(take_bg))));
+                }
                 const auto& candidate = accepted[source];
                 ColmapPoint3D point;
+                point.source_landmark_id = candidate.landmark_id;
                 point.xyz = {candidate.position.x, candidate.position.y, candidate.position.z};
                 point.rgb = candidate.rgb;
                 point.normal = candidate.normal;
-                point.has_normal = output_has_normals;
+                if (candidate.normal_valid)
+                    output_has_normals = true;
+                point.has_normal = candidate.normal_valid || output_has_normals;
                 points.push_back(point);
             }
             return append_count;
@@ -2204,6 +2261,7 @@ namespace lfs::slam {
             const nlohmann::json doc{
                 {"version", 1},
                 {"pose_convention", "world_to_camera_colmap"},
+                {"sparse_observation_convention", "raw_sensor"},
                 {"cameras", std::move(cameras_json)},
                 {"views", std::move(views_json)},
             };
@@ -3858,6 +3916,459 @@ namespace lfs::slam {
         return proposal;
     }
 
+    void attachSparseObservations(ColmapImage& img,
+                                  const CameraSample& sample,
+                                  const Snapshot& state,
+                                  const int sensor_width,
+                                  const int sensor_height) {
+        if (!sample.sparse_observations || sample.sparse_observations->observations.empty() ||
+            sensor_width <= 0 || sensor_height <= 0)
+            return;
+        const auto& src = *sample.sparse_observations;
+        const int obs_w =
+            src.width > 0 ? src.width : (sample.image_width > 0 ? sample.image_width : state.image_width);
+        const int obs_h =
+            src.height > 0 ? src.height : (sample.image_height > 0 ? sample.image_height : state.image_height);
+        if (obs_w <= 0 || obs_h <= 0)
+            return;
+        const double sx = double(sensor_width) / double(obs_w);
+        const double sy = double(sensor_height) / double(obs_h);
+        img.source_points2D.reserve(src.observations.size());
+        for (const auto& obs : src.observations) {
+            if (obs.landmark_id == 0 || !std::isfinite(obs.x) || !std::isfinite(obs.y))
+                continue;
+            // Convert 0-indexed pixel-center coordinate to COLMAP corner-based pixel coordinate.
+            double x = (obs.x + 0.5) * sx;
+            double y = (obs.y + 0.5) * sy;
+            int rw = sensor_width;
+            int rh = sensor_height;
+            for (int turn = 0; turn < img.rotate_cw_turns; ++turn) {
+                const double old_x = x;
+                x = double(rh) - y;
+                y = old_x;
+                std::swap(rw, rh);
+            }
+            if (!std::isfinite(x) || !std::isfinite(y) ||
+                x < 0.0 || y < 0.0 || x > double(rw) || y > double(rh))
+                continue;
+            img.source_points2D.push_back(io::ColmapBinaryPoint2D{
+                .x = x,
+                .y = y,
+                .point3D_id = obs.landmark_id,
+            });
+        }
+    }
+
+    bool projectColmapCameraPoint(const io::ColmapBinaryCameraRecord& cam,
+                                  const glm::dvec3& pc,
+                                  double& out_x,
+                                  double& out_y) {
+        if (!vectorFinite(pc))
+            return false;
+        const auto& p = cam.params;
+        const int m = cam.model_id;
+        if (m == 5 || m == 8 || m == 9 || m == 10) {
+            const double r2 = pc.x * pc.x + pc.y * pc.y;
+            const double n2 = r2 + pc.z * pc.z;
+            if (!(n2 > 1e-12))
+                return false;
+            const double r = std::sqrt(r2);
+            const double theta = std::atan2(r, pc.z);
+            const double t2 = theta * theta;
+            const double t4 = t2 * t2;
+            const double t6 = t4 * t2;
+            const double t8 = t4 * t4;
+            if (m == 5 && p.size() >= 8) {
+                const double td = theta * (1.0 + p[4] * t2 + p[5] * t4 + p[6] * t6 + p[7] * t8);
+                const double s = r > 1e-10 ? (td / r) : 1.0 / std::max(1e-10, pc.z);
+                out_x = p[0] * (s * pc.x) + p[2];
+                out_y = p[1] * (s * pc.y) + p[3];
+                return std::isfinite(out_x) && std::isfinite(out_y);
+            }
+            if (m == 8 && p.size() >= 4) {
+                const double td = theta * (1.0 + p[3] * t2);
+                const double s = r > 1e-10 ? (td / r) : 1.0 / std::max(1e-10, pc.z);
+                out_x = p[0] * (s * pc.x) + p[1];
+                out_y = p[0] * (s * pc.y) + p[2];
+                return std::isfinite(out_x) && std::isfinite(out_y);
+            }
+            if (m == 9 && p.size() >= 5) {
+                const double td = theta * (1.0 + p[3] * t2 + p[4] * t4);
+                const double s = r > 1e-10 ? (td / r) : 1.0 / std::max(1e-10, pc.z);
+                out_x = p[0] * (s * pc.x) + p[1];
+                out_y = p[0] * (s * pc.y) + p[2];
+                return std::isfinite(out_x) && std::isfinite(out_y);
+            }
+            if (m == 10 && p.size() >= 12) {
+                const double s = r > 1e-10 ? (theta / r) : 1.0 / std::max(1e-10, pc.z);
+                const double ux = s * pc.x;
+                const double uy = s * pc.y;
+                const double u2 = ux * ux + uy * uy;
+                const double u4 = u2 * u2;
+                const double u6 = u4 * u2;
+                const double u8 = u4 * u4;
+                const double rad = 1.0 + p[4] * u2 + p[5] * u4 + p[8] * u6 + p[9] * u8;
+                const double dx = ux * rad + 2.0 * p[6] * ux * uy + p[7] * (u2 + 2.0 * ux * ux) + p[10] * u2;
+                const double dy = uy * rad + p[6] * (u2 + 2.0 * uy * uy) + 2.0 * p[7] * ux * uy + p[11] * u2;
+                out_x = p[0] * dx + p[2];
+                out_y = p[1] * dy + p[3];
+                return std::isfinite(out_x) && std::isfinite(out_y);
+            }
+            return false;
+        }
+        if (!(pc.z > 1e-8))
+            return false;
+        const double ux = pc.x / pc.z;
+        const double uy = pc.y / pc.z;
+        const double r2 = ux * ux + uy * uy;
+        if (m == 0 && p.size() >= 3) {
+            out_x = p[0] * ux + p[1];
+            out_y = p[0] * uy + p[2];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        if (m == 1 && p.size() >= 4) {
+            out_x = p[0] * ux + p[2];
+            out_y = p[1] * uy + p[3];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        if (m == 2 && p.size() >= 4) {
+            const double rad = 1.0 + p[3] * r2;
+            out_x = p[0] * ux * rad + p[1];
+            out_y = p[0] * uy * rad + p[2];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        if (m == 3 && p.size() >= 5) {
+            const double rad = 1.0 + p[3] * r2 + p[4] * r2 * r2;
+            out_x = p[0] * ux * rad + p[1];
+            out_y = p[0] * uy * rad + p[2];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        if (m == 4 && p.size() >= 8) {
+            const double rad = 1.0 + p[4] * r2 + p[5] * r2 * r2;
+            const double dx = ux * rad + 2.0 * p[6] * ux * uy + p[7] * (r2 + 2.0 * ux * ux);
+            const double dy = uy * rad + p[6] * (r2 + 2.0 * uy * uy) + 2.0 * p[7] * ux * uy;
+            out_x = p[0] * dx + p[2];
+            out_y = p[1] * dy + p[3];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        if (m == 6 && p.size() >= 12) {
+            const double r4 = r2 * r2;
+            const double r6 = r4 * r2;
+            const double num = 1.0 + p[4] * r2 + p[5] * r4 + p[8] * r6;
+            const double den = 1.0 + p[9] * r2 + p[10] * r4 + p[11] * r6;
+            if (std::abs(den) < 1e-8)
+                return false;
+            const double rad = num / den;
+            const double dx = ux * rad + 2.0 * p[6] * ux * uy + p[7] * (r2 + 2.0 * ux * ux);
+            const double dy = uy * rad + p[6] * (r2 + 2.0 * uy * uy) + 2.0 * p[7] * ux * uy;
+            out_x = p[0] * dx + p[2];
+            out_y = p[1] * dy + p[3];
+            return std::isfinite(out_x) && std::isfinite(out_y);
+        }
+        return false;
+    }
+
+    // Inverts a COLMAP camera projection to recover the measured viewing ray from an actual
+    // measured 2D pixel coordinate (p2d.x, p2d.y). Used to transform real measured observations
+    // into undistorted export domains WITHOUT ever reprojecting the 3D landmark itself.
+    bool unprojectColmapCameraPixel(const io::ColmapBinaryCameraRecord& cam,
+                                    const double target_x,
+                                    const double target_y,
+                                    glm::dvec3& out_ray) {
+        if (!std::isfinite(target_x) || !std::isfinite(target_y))
+            return false;
+        const auto& p = cam.params;
+        const int m = cam.model_id;
+        const bool is_fisheye = (m == 5 || m == 8 || m == 9 || m == 10);
+        double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
+        if (m == 0 || m == 2 || m == 3 || m == 8 || m == 9) {
+            if (p.size() < 3)
+                return false;
+            fx = fy = p[0];
+            cx = p[1];
+            cy = p[2];
+        } else {
+            if (p.size() < 4)
+                return false;
+            fx = p[0];
+            fy = p[1];
+            cx = p[2];
+            cy = p[3];
+        }
+        if (!(fx > 1e-6) || !(fy > 1e-6))
+            return false;
+
+        double u = (target_x - cx) / fx;
+        double v = (target_y - cy) / fy;
+        if (m == 0 || m == 1) {
+            out_ray = glm::normalize(glm::dvec3(u, v, 1.0));
+            return true;
+        }
+
+        auto eval_ray = [&](const double a, const double b) -> glm::dvec3 {
+            if (is_fisheye) {
+                const double th = std::hypot(a, b);
+                if (th < 1e-10)
+                    return glm::dvec3(a, b, 1.0);
+                const double s = std::sin(th) / th;
+                return glm::dvec3(a * s, b * s, std::cos(th));
+            }
+            return glm::dvec3(a, b, 1.0);
+        };
+
+        if (is_fisheye) {
+            const double r = std::hypot(u, v);
+            if (r > 1.55) {
+                const double scale = 1.55 / r;
+                u *= scale;
+                v *= scale;
+            }
+        }
+
+        constexpr double kEps = 1e-6;
+        for (int iter = 0; iter < 16; ++iter) {
+            double px = 0.0, py = 0.0;
+            if (!projectColmapCameraPoint(cam, eval_ray(u, v), px, py))
+                return false;
+            const double rx = px - target_x;
+            const double ry = py - target_y;
+            if (rx * rx + ry * ry < 1e-12)
+                break;
+            double px_du = 0.0, py_du = 0.0, px_dv = 0.0, py_dv = 0.0;
+            if (!projectColmapCameraPoint(cam, eval_ray(u + kEps, v), px_du, py_du) ||
+                !projectColmapCameraPoint(cam, eval_ray(u, v + kEps), px_dv, py_dv))
+                return false;
+            const double j00 = (px_du - px) / kEps;
+            const double j10 = (py_du - py) / kEps;
+            const double j01 = (px_dv - px) / kEps;
+            const double j11 = (py_dv - py) / kEps;
+            const double det = j00 * j11 - j01 * j10;
+            if (!std::isfinite(det) || std::abs(det) < 1e-12)
+                return false;
+            const double du = -(j11 * rx - j01 * ry) / det;
+            const double dv = -(-j10 * rx + j00 * ry) / det;
+            if (!std::isfinite(du) || !std::isfinite(dv))
+                return false;
+            const double step_norm = std::hypot(du, dv);
+            const double clamp_scale = step_norm > 0.25 ? (0.25 / step_norm) : 1.0;
+            u += du * clamp_scale;
+            v += dv * clamp_scale;
+            if (is_fisheye) {
+                const double th = std::hypot(u, v);
+                if (th > 2.2)
+                    return false;
+            }
+        }
+
+        const glm::dvec3 ray = eval_ray(u, v);
+        double chk_x = 0.0, chk_y = 0.0;
+        if (!projectColmapCameraPoint(cam, ray, chk_x, chk_y))
+            return false;
+        if (std::hypot(chk_x - target_x, chk_y - target_y) > 1e-2)
+            return false;
+        out_ray = glm::normalize(ray);
+        return vectorFinite(out_ray);
+    }
+
+    void populateBidirectionalColmapTracks(
+        const std::vector<io::ColmapBinaryCameraRecord>& cameras,
+        const std::vector<ColmapImage>& source_images,
+        std::vector<io::ColmapBinaryImageRecord>& image_records,
+        std::vector<ColmapPoint3D>& exported_points,
+        const std::vector<uint8_t>& undistorted_flags = {},
+        const std::vector<io::ColmapBinaryCameraRecord>* pre_undistort_cameras = nullptr,
+        const double rolling_shutter_readout_s = 0.0) {
+        if (source_images.size() != image_records.size() || exported_points.empty())
+            return;
+        std::unordered_map<uint64_t, size_t> landmark_to_idx;
+        landmark_to_idx.reserve(exported_points.size());
+        for (size_t i = 0; i < exported_points.size(); ++i) {
+            exported_points[i].track.clear();
+            exported_points[i].error = 0.0;
+            if (exported_points[i].source_landmark_id != 0)
+                landmark_to_idx.try_emplace(exported_points[i].source_landmark_id, i);
+        }
+        if (landmark_to_idx.empty())
+            return;
+
+        std::unordered_map<uint32_t, const io::ColmapBinaryCameraRecord*> cam_by_id;
+        cam_by_id.reserve(cameras.size());
+        for (const auto& c : cameras)
+            cam_by_id.emplace(c.camera_id, &c);
+        std::unordered_map<uint32_t, const io::ColmapBinaryCameraRecord*> src_cam_by_id;
+        if (pre_undistort_cameras) {
+            src_cam_by_id.reserve(pre_undistort_cameras->size());
+            for (const auto& c : *pre_undistort_cameras)
+                src_cam_by_id.emplace(c.camera_id, &c);
+        }
+
+        constexpr double kMaxExportObsReprojPx = 12.0;
+        std::vector<double> err_sum(exported_points.size(), 0.0);
+        std::vector<size_t> err_cnt(exported_points.size(), 0);
+        size_t total_obs = 0;
+        size_t rejected_obs = 0;
+        size_t images_with_obs = 0;
+        struct BestObs {
+            size_t order = 0;
+            double u = 0.0;
+            double v = 0.0;
+            double reproj = std::numeric_limits<double>::infinity();
+        };
+        std::unordered_map<size_t, BestObs> best_in_image;
+        std::vector<std::pair<size_t, BestObs>> accepted_in_image;
+
+        for (size_t i = 0; i < source_images.size(); ++i) {
+            auto& img_rec = image_records[i];
+            img_rec.points2D.clear();
+            const auto& src_obs = source_images[i].source_points2D;
+            if (src_obs.empty())
+                continue;
+            const auto cit = cam_by_id.find(img_rec.camera_id);
+            const io::ColmapBinaryCameraRecord* cam = cit != cam_by_id.end() ? cit->second : nullptr;
+            if (!cam || cam->width == 0 || cam->height == 0)
+                continue;
+            const auto scit = src_cam_by_id.find(img_rec.camera_id);
+            const io::ColmapBinaryCameraRecord* src_cam = scit != src_cam_by_id.end() ? scit->second : nullptr;
+            const bool is_undistorted = i < undistorted_flags.size() && undistorted_flags[i] != 0;
+            const glm::dquat q(img_rec.qvec[0], img_rec.qvec[1], img_rec.qvec[2], img_rec.qvec[3]);
+            const glm::dmat3 R_w2c = glm::mat3_cast(q);
+            const glm::dvec3 t_w2c(img_rec.tvec[0], img_rec.tvec[1], img_rec.tvec[2]);
+            const glm::dvec3 c0 = -(glm::transpose(R_w2c) * t_w2c);
+            const io::ColmapBinaryCameraRecord* timing_cam = is_undistorted ? src_cam : cam;
+            const bool eval_rs =
+                timing_cam != nullptr && timing_cam->width > 0 && timing_cam->height > 0 &&
+                std::isfinite(rolling_shutter_readout_s) && std::abs(rolling_shutter_readout_s) > 1e-6 &&
+                (source_images[i].has_omega_camera || source_images[i].has_velocity_camera);
+            const auto rs_fraction =
+                eval_rs ? rollingShutterFraction(rolling_shutter_readout_s, source_images[i].rotate_cw_turns)
+                        : std::array<double, 2>{0.0, 0.0};
+            const glm::dvec3 rs_omega_c =
+                (eval_rs && source_images[i].has_omega_camera && vectorFinite(source_images[i].omega_camera))
+                    ? source_images[i].omega_camera
+                    : glm::dvec3(0.0);
+            const glm::dvec3 rs_vel_w =
+                (eval_rs && source_images[i].has_velocity_camera && vectorFinite(source_images[i].velocity_camera))
+                    ? (glm::transpose(R_w2c) * source_images[i].velocity_camera)
+                    : glm::dvec3(0.0);
+
+            best_in_image.clear();
+            best_in_image.reserve(src_obs.size());
+            for (size_t oi = 0; oi < src_obs.size(); ++oi) {
+                const auto& p2d = src_obs[oi];
+                const auto pit = landmark_to_idx.find(p2d.point3D_id);
+                if (pit == landmark_to_idx.end())
+                    continue;
+                const size_t pt_idx = pit->second;
+
+                double u = p2d.x;
+                double v = p2d.y;
+                if (is_undistorted) {
+                    // Transform the ACTUAL MEASURED distorted 2D pixel through the source lens inverse
+                    // into the exported undistorted camera domain — NEVER reproject the 3D landmark!
+                    if (!src_cam) {
+                        ++rejected_obs;
+                        continue;
+                    }
+                    glm::dvec3 measured_ray(0.0);
+                    if (!unprojectColmapCameraPixel(*src_cam, p2d.x, p2d.y, measured_ray) ||
+                        !(measured_ray.z > 1e-6)) {
+                        ++rejected_obs;
+                        continue;
+                    }
+                    double undist_x = 0.0, undist_y = 0.0;
+                    if (!projectColmapCameraPoint(*cam, measured_ray, undist_x, undist_y)) {
+                        ++rejected_obs;
+                        continue;
+                    }
+                    u = undist_x;
+                    v = undist_y;
+                }
+                if (!std::isfinite(u) || !std::isfinite(v) ||
+                    u < 0.0 || v < 0.0 || u >= double(cam->width) || v >= double(cam->height)) {
+                    ++rejected_obs;
+                    continue;
+                }
+                const auto& pt = exported_points[pt_idx];
+                const glm::dvec3 pw(pt.xyz[0], pt.xyz[1], pt.xyz[2]);
+                glm::dvec3 pc;
+                if (eval_rs) {
+                    // Always evaluate row capture time from the original distorted sensor pixel
+                    // (p2d.x, p2d.y) in source sensor dimensions, even when exporting undistorted views (Astra P1.20).
+                    const double dt = rs_fraction[0] * (p2d.x / double(timing_cam->width) - 0.5) +
+                                      rs_fraction[1] * (p2d.y / double(timing_cam->height) - 0.5);
+                    const glm::dmat3 R_rs = expSO3Glm(-rs_omega_c * dt) * R_w2c;
+                    const glm::dvec3 C_rs = c0 + rs_vel_w * dt;
+                    pc = R_rs * (pw - C_rs);
+                } else {
+                    pc = R_w2c * pw + t_w2c;
+                }
+                double proj_x = 0.0, proj_y = 0.0;
+                const bool projected = projectColmapCameraPoint(*cam, pc, proj_x, proj_y);
+                if (!projected) {
+                    ++rejected_obs;
+                    continue;
+                }
+                const double reproj = std::hypot(u - proj_x, v - proj_y);
+                if (!std::isfinite(reproj) || reproj > kMaxExportObsReprojPx) {
+                    ++rejected_obs;
+                    continue;
+                }
+                auto [it, inserted] = best_in_image.emplace(pt_idx, BestObs{oi, u, v, reproj});
+                if (!inserted && reproj < it->second.reproj) {
+                    it->second = BestObs{oi, u, v, reproj};
+                }
+            }
+            if (best_in_image.empty())
+                continue;
+            accepted_in_image.clear();
+            accepted_in_image.reserve(best_in_image.size());
+            for (const auto& entry : best_in_image)
+                accepted_in_image.push_back(entry);
+            std::sort(accepted_in_image.begin(), accepted_in_image.end(),
+                      [](const auto& a, const auto& b) { return a.second.order < b.second.order; });
+            img_rec.points2D.reserve(accepted_in_image.size());
+            for (const auto& [pt_idx, obs] : accepted_in_image) {
+                const auto& pt = exported_points[pt_idx];
+                const uint32_t point2D_idx = static_cast<uint32_t>(img_rec.points2D.size());
+                img_rec.points2D.push_back(io::ColmapBinaryPoint2D{
+                    .x = obs.u,
+                    .y = obs.v,
+                    .point3D_id = pt.id,
+                });
+                exported_points[pt_idx].track.push_back(io::ColmapBinaryTrackElement{
+                    .image_id = img_rec.image_id,
+                    .point2D_idx = point2D_idx,
+                });
+                err_sum[pt_idx] += obs.reproj;
+                ++err_cnt[pt_idx];
+                ++total_obs;
+            }
+            if (!img_rec.points2D.empty())
+                ++images_with_obs;
+        }
+
+        size_t tracked_sparse = 0;
+        size_t untracked_sparse = 0;
+        size_t dense_points = 0;
+        for (size_t i = 0; i < exported_points.size(); ++i) {
+            if (exported_points[i].source_landmark_id != 0) {
+                if (!exported_points[i].track.empty())
+                    ++tracked_sparse;
+                else
+                    ++untracked_sparse;
+            } else {
+                ++dense_points;
+            }
+            if (err_cnt[i] > 0)
+                exported_points[i].error = err_sum[i] / double(err_cnt[i]);
+        }
+        if (total_obs > 0 || rejected_obs > 0) {
+            LOG_INFO("COLMAP export: populated {} valid bidirectional 2D observations across {} images "
+                     "({} tracked sparse, {} untracked sparse, {} dense, {} rejected invalid/outlier obs)",
+                     total_obs, images_with_obs, tracked_sparse, untracked_sparse, dense_points, rejected_obs);
+        }
+    }
+
     static io::ColmapBinaryImageRecord sparseImageRecord(const ColmapImage& image, const uint32_t camera_id) {
         return {.image_id = image.id, .camera_id = camera_id, .qvec = image.qvec, .tvec = image.tvec, .name = image.name};
     }
@@ -3874,7 +4385,13 @@ namespace lfs::slam {
             if ((index & 2047u) == 0u)
                 throwIfExportCancelled(stop);
             const auto& pt = points[index];
-            return io::ColmapBinaryPoint3DRecord{.point3D_id = pt.id, .xyz = pt.xyz, .rgb = pt.rgb};
+            return io::ColmapBinaryPoint3DRecord{
+                .point3D_id = pt.id,
+                .xyz = pt.xyz,
+                .rgb = pt.rgb,
+                .error = pt.error,
+                .track = pt.track,
+            };
         };
         if (binary) {
             throwIfExportCancelled(stop);
@@ -4397,6 +4914,7 @@ namespace lfs::slam {
             img.rotate_cw_turns = sample_cw_turns;
             attachRollingShutterMotion(img, *sample, R_disp_from_sens);
             attachValidMasks(img, *sample);
+            attachSparseObservations(img, *sample, state, sensor_width, sensor_height);
             images.push_back(std::move(img));
         }
 
@@ -4823,7 +5341,7 @@ namespace lfs::slam {
         const bool use_depth = canExportDepthPointCloud(state);
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
-        const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
+        const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;
         const core::Tensor& raw_reflectivity = use_depth ? state.depth_reflectivity : core::Tensor{};
         bool exported_any_normals = false;
         bool exported_any_reflectivity = false;
@@ -4857,6 +5375,7 @@ namespace lfs::slam {
         if (has_rolling_shutter)
             fillMissingRollingShutterKinematics(images, state, candidate_storage);
         // Use physical photographs for motion and scene bounds before expanding virtual views.
+        const auto pre_undistort_cameras = cameras;
         if (!undistortion.empty())
             undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress,
                                      exported_static_masks.entries, stop);
@@ -4972,6 +5491,8 @@ namespace lfs::slam {
 
             // Collect valid candidates and apply geometry/confidence-aware pruning instead of blind striding.
             throwIfExportCancelled(stop);
+            const auto* raw_point_ids =
+                (!use_depth && state.point_ids && state.point_ids->size() == total) ? state.point_ids.get() : nullptr;
             std::vector<ColmapPoint3D> candidates;
             std::vector<float> confidence_boost;
             candidates.reserve(total);
@@ -4992,6 +5513,7 @@ namespace lfs::slam {
                     continue;
 
                 ColmapPoint3D pt;
+                pt.source_landmark_id = raw_point_ids ? (*raw_point_ids)[idx] : 0;
                 pt.xyz = {p_out.x, p_out.y, p_out.z};
                 if (n_f32) {
                     const float nx = n_f32[3 * idx + 0];
@@ -5063,21 +5585,41 @@ namespace lfs::slam {
         }
 
         // Supplement visual-SLAM dense clouds with multi-view triangulated sparse landmarks
-        // (COLMAP-style exact foreground + far-background geometry in hybrid mode, or uncovered
-        // background anchors otherwise). Skipped completely for LiDAR clouds.
+        // (preserving all well-observed tracked sparse landmarks for SfmFreeSpaceCarver and
+        // held-out depth evaluation, Astra SLAM P0.1). Skipped completely for LiDAR clouds.
         if (valid_points && use_depth && !is_lidar_cloud) {
+            std::unordered_map<uint64_t, uint32_t> exported_obs_counts;
+            std::unordered_set<uint64_t> seen_in_img;
+            for (const auto& img : images) {
+                if (img.source_points2D.empty())
+                    continue;
+                seen_in_img.clear();
+                for (const auto& p2d : img.source_points2D) {
+                    if (p2d.point3D_id != 0 && seen_in_img.insert(p2d.point3D_id).second) {
+                        ++exported_obs_counts[p2d.point3D_id];
+                    }
+                }
+            }
+            size_t tracked_ge3 = 0;
+            for (const auto& [_, cnt] : exported_obs_counts) {
+                if (cnt >= 3u)
+                    ++tracked_ge3;
+            }
+            const size_t tracked_cap = std::min<size_t>(250'000, std::max<size_t>(60'000, tracked_ge3 + 30'000));
             const size_t sparse_budget =
-                (max_points == 0 || visual_hybrid_export)
-                    ? 60'000
-                    : std::min(max_points / 2,
-                               std::max<size_t>(25'000, max_points / 4));
+                (max_points == 0)
+                    ? tracked_cap
+                    : (visual_hybrid_export
+                           ? std::min(max_points / 2, tracked_cap)
+                           : std::min(max_points / 2, std::max<size_t>(25'000, max_points / 4)));
             const size_t supplemented = appendSparseSupplement(
                 state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
                 visual_hybrid_export, max_points, sparse_budget,
-                exported_any_normals, exported_points, stop);
+                exported_any_normals, exported_points, stop, nullptr,
+                exported_obs_counts.empty() ? nullptr : &exported_obs_counts);
             if (supplemented > 0) {
-                LOG_INFO("COLMAP export: supplemented {} uncovered sparse background landmarks",
-                         supplemented);
+                LOG_INFO("COLMAP export: supplemented {} sparse landmarks ({} with >=3 exported view obs)",
+                         supplemented, tracked_ge3);
             }
         }
         for (size_t index = 0; index < exported_points.size(); ++index)
@@ -5120,6 +5662,20 @@ namespace lfs::slam {
             }
         }
         placement.apply(exported_points);
+        std::vector<uint8_t> undistorted_flags;
+        if (!undistortion.empty()) {
+            undistorted_flags.resize(images.size(), 0);
+            for (size_t i = 0; i < images.size(); ++i) {
+                if (!images[i].virtual_view &&
+                    images[i].camera_id >= 1 && images[i].camera_id <= undistortion.size() &&
+                    !undistortion[images[i].camera_id - 1].empty()) {
+                    undistorted_flags[i] = 1;
+                }
+            }
+        }
+        populateBidirectionalColmapTracks(cameras, images, image_records, exported_points,
+                                          undistorted_flags, &pre_undistort_cameras,
+                                          state.rolling_shutter_readout_s);
         writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
                          exported_any_normals, exported_any_reflectivity, stop);
         writeRollingShutterSidecar(sparse_dir, state.rolling_shutter_readout_s,
@@ -5876,6 +6432,7 @@ namespace lfs::slam {
             img.rotate_cw_turns = sample_cw_turns;
             attachRollingShutterMotion(img, *sample, R_disp_from_sens);
             attachValidMasks(img, *sample);
+            attachSparseObservations(img, *sample, state, sensor_width, sensor_height);
             images.push_back(std::move(img));
         }
 
@@ -6061,8 +6618,11 @@ namespace lfs::slam {
 
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
         out_cameras.reserve(images.size());
+        std::vector<size_t> out_image_indices;
+        out_image_indices.reserve(images.size());
         std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
         std::vector<io::ColmapBinaryImageRecord> persistent_images;
+        std::vector<ColmapImage> persistent_src_images;
         std::vector<RollingShutterViewRecord> persistent_rs_views;
         std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
         const bool has_rolling_shutter =
@@ -6415,6 +6975,7 @@ namespace lfs::slam {
                     const std::array<float, 3> vel_dt{
                         vel_cam[0] * span_s, vel_cam[1] * span_s, vel_cam[2] * span_s};
                     cam_obj->set_rolling_shutter(shutter_type, omega_dt, vel_dt, span_s, omega_cam, vel_cam);
+                    cam_obj->set_sfm_observation_convention(core::Camera::SfmObservationConvention::RawSensor);
                 }
             }
             if (has_exported_static_camera_mask)
@@ -6431,6 +6992,16 @@ namespace lfs::slam {
                     persistent_cameras.push_back(io::make_colmap_binary_camera_record(*cam_obj, output_camera_id));
                 auto& record = persistent_images.emplace_back(sparseImageRecord(img, output_camera_id));
                 record.name = published_name;
+                persistent_src_images.push_back(img);
+                if (actual_w > 0 && actual_h > 0 && cam_rec.width > 0 && cam_rec.height > 0 &&
+                    (uint64_t(actual_w) != cam_rec.width || uint64_t(actual_h) != cam_rec.height)) {
+                    const double sx = double(actual_w) / double(cam_rec.width);
+                    const double sy = double(actual_h) / double(cam_rec.height);
+                    for (auto& pt2d : persistent_src_images.back().source_points2D) {
+                        pt2d.x *= sx;
+                        pt2d.y *= sy;
+                    }
+                }
                 if (has_rolling_shutter) {
                     persistent_rs_views.push_back(RollingShutterViewRecord{
                         .image_id = record.image_id,
@@ -6448,6 +7019,7 @@ namespace lfs::slam {
                 }
             }
             out_cameras.push_back(std::move(cam_obj));
+            out_image_indices.push_back(i);
             if (mask_written_now)
                 advance_handoff_mask_progress();
         }
@@ -6613,6 +7185,8 @@ namespace lfs::slam {
                     }
                 }
 
+                const auto* handoff_point_ids =
+                    (!use_depth && state.point_ids && state.point_ids->size() == n_pts) ? state.point_ids.get() : nullptr;
                 std::vector<ColmapPoint3D> candidates;
                 std::vector<float> confidence_boost;
                 candidates.reserve(n_pts);
@@ -6633,6 +7207,7 @@ namespace lfs::slam {
                         continue;
 
                     ColmapPoint3D pt;
+                    pt.source_landmark_id = handoff_point_ids ? (*handoff_point_ids)[idx] : 0;
                     pt.xyz = {p_out.x, p_out.y, p_out.z};
                     if (n_f32) {
                         const float nx = n_f32[3 * idx + 0];
@@ -6709,27 +7284,183 @@ namespace lfs::slam {
                 }
             }
 
-            // Supplement dense depth clouds with uncovered, well-triangulated, cluster-supported sparse
-            // background landmarks (walls, fences, trees, distant buildings beyond dense depth range).
+            // Supplement dense depth clouds with tracked multi-view sparse landmarks and uncovered
+            // background anchors (Astra SLAM P0.1). Skipped completely for LiDAR clouds.
             if (use_depth && !is_lidar_cloud) {
+                std::unordered_map<uint64_t, uint32_t> inmem_obs_counts;
+                std::unordered_set<uint64_t> seen_in_img;
+                for (const size_t img_idx : out_image_indices) {
+                    const auto& img = images[img_idx];
+                    if (img.source_points2D.empty())
+                        continue;
+                    seen_in_img.clear();
+                    for (const auto& p2d : img.source_points2D) {
+                        if (p2d.point3D_id != 0 && seen_in_img.insert(p2d.point3D_id).second) {
+                            ++inmem_obs_counts[p2d.point3D_id];
+                        }
+                    }
+                }
+                size_t tracked_ge3 = 0;
+                for (const auto& [_, cnt] : inmem_obs_counts) {
+                    if (cnt >= 3u)
+                        ++tracked_ge3;
+                }
+                const size_t tracked_cap = std::min<size_t>(250'000, std::max<size_t>(60'000, tracked_ge3 + 30'000));
                 const size_t max_budget = prune_options.target_max_points;
                 const size_t sparse_budget =
                     max_budget == 0
-                        ? (visual_dense_auto_seed ? 60'000 : std::numeric_limits<size_t>::max())
+                        ? (visual_dense_auto_seed ? tracked_cap : std::numeric_limits<size_t>::max())
                         : std::min(max_budget / 2, std::max<size_t>(25'000, max_budget / 4));
                 const size_t supplemented = appendSparseSupplement(
                     state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
                     visual_dense_auto_seed, max_budget, sparse_budget, any_normals, selected, stop,
-                    device ? &device->cloud.means : nullptr);
+                    device ? &device->cloud.means : nullptr,
+                    inmem_obs_counts.empty() ? nullptr : &inmem_obs_counts);
                 if (supplemented > 0) {
-                    LOG_INFO("In-memory SLAM handoff: supplemented {} uncovered sparse background landmarks",
-                             supplemented);
+                    LOG_INFO("In-memory SLAM handoff: supplemented {} sparse landmarks ({} with >=3 exported view obs)",
+                             supplemented, tracked_ge3);
                 }
             }
 
             throwIfExportCancelled(stop);
             placement.apply(selected);
             throwIfExportCancelled(stop);
+            // Attach explicit-ID measured SfM observations directly to in-memory training cameras
+            // using the exact out_image_indices mapping so skipped images stay aligned.
+            std::vector<uint32_t> tracked_obs_counts;
+            if (!is_lidar_cloud && !selected.empty() && out_cameras.size() == out_image_indices.size()) {
+                std::unordered_map<uint64_t, size_t> lm_to_sel;
+                lm_to_sel.reserve(selected.size());
+                for (size_t k = 0; k < selected.size(); ++k) {
+                    if (selected[k].source_landmark_id != 0)
+                        lm_to_sel.try_emplace(selected[k].source_landmark_id, k);
+                }
+                if (!lm_to_sel.empty()) {
+                    tracked_obs_counts.assign(selected.size(), 0u);
+                    constexpr double kMaxInMemObsReprojPx = 12.0;
+                    size_t inmem_obs_total = 0;
+                    size_t inmem_obs_rejected = 0;
+                    size_t inmem_cams_obs = 0;
+                    struct BestInMemObs {
+                        size_t order = 0;
+                        double u = 0.0;
+                        double v = 0.0;
+                        double reproj = std::numeric_limits<double>::infinity();
+                    };
+                    std::unordered_map<size_t, BestInMemObs> best_sel;
+                    std::vector<std::pair<size_t, BestInMemObs>> accepted_sel;
+                    for (size_t ci = 0; ci < out_cameras.size(); ++ci) {
+                        const size_t img_idx = out_image_indices[ci];
+                        const auto& img = images[img_idx];
+                        const auto& src_obs = img.source_points2D;
+                        if (src_obs.empty() || !out_cameras[ci])
+                            continue;
+                        const auto& cam_ptr = out_cameras[ci];
+                        const auto& src_cam = cam_records[img.camera_id - 1];
+                        if (src_cam.width == 0 || src_cam.height == 0)
+                            continue;
+                        const double sx = (cam_ptr->image_width() > 0)
+                                              ? double(cam_ptr->image_width()) / double(src_cam.width)
+                                              : 1.0;
+                        const double sy = (cam_ptr->image_height() > 0)
+                                              ? double(cam_ptr->image_height()) / double(src_cam.height)
+                                              : 1.0;
+                        const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
+                        const glm::dmat3 R_w2c = glm::mat3_cast(q);
+                        const glm::dvec3 t_w2c(img.tvec[0], img.tvec[1], img.tvec[2]);
+                        const glm::dvec3 c0 = -(glm::transpose(R_w2c) * t_w2c);
+                        const bool eval_rs =
+                            has_rolling_shutter && (img.has_omega_camera || img.has_velocity_camera);
+                        const auto rs_fraction =
+                            eval_rs ? rollingShutterFraction(state.rolling_shutter_readout_s, img.rotate_cw_turns)
+                                    : std::array<double, 2>{0.0, 0.0};
+                        const glm::dvec3 rs_omega_c =
+                            (eval_rs && img.has_omega_camera && vectorFinite(img.omega_camera))
+                                ? img.omega_camera
+                                : glm::dvec3(0.0);
+                        const glm::dvec3 rs_vel_w =
+                            (eval_rs && img.has_velocity_camera && vectorFinite(img.velocity_camera))
+                                ? (glm::transpose(R_w2c) * img.velocity_camera)
+                                : glm::dvec3(0.0);
+                        best_sel.clear();
+                        best_sel.reserve(src_obs.size());
+                        for (size_t oi = 0; oi < src_obs.size(); ++oi) {
+                            const auto& p2d = src_obs[oi];
+                            const auto it = lm_to_sel.find(p2d.point3D_id);
+                            if (it == lm_to_sel.end())
+                                continue;
+                            if (!std::isfinite(p2d.x) || !std::isfinite(p2d.y) ||
+                                p2d.x < 0.0 || p2d.y < 0.0 ||
+                                p2d.x >= double(src_cam.width) || p2d.y >= double(src_cam.height)) {
+                                ++inmem_obs_rejected;
+                                continue;
+                            }
+                            const auto& pt = selected[it->second];
+                            const glm::dvec3 pw(pt.xyz[0], pt.xyz[1], pt.xyz[2]);
+                            glm::dvec3 pc;
+                            if (eval_rs) {
+                                const double dt = rs_fraction[0] * (p2d.x / double(src_cam.width) - 0.5) +
+                                                  rs_fraction[1] * (p2d.y / double(src_cam.height) - 0.5);
+                                const glm::dmat3 R_rs = expSO3Glm(-rs_omega_c * dt) * R_w2c;
+                                const glm::dvec3 C_rs = c0 + rs_vel_w * dt;
+                                pc = R_rs * (pw - C_rs);
+                            } else {
+                                pc = R_w2c * pw + t_w2c;
+                            }
+                            double proj_x = 0.0, proj_y = 0.0;
+                            if (!projectColmapCameraPoint(src_cam, pc, proj_x, proj_y)) {
+                                ++inmem_obs_rejected;
+                                continue;
+                            }
+                            const double reproj = std::hypot((p2d.x - proj_x) * sx, (p2d.y - proj_y) * sy);
+                            if (!std::isfinite(reproj) || reproj > kMaxInMemObsReprojPx) {
+                                ++inmem_obs_rejected;
+                                continue;
+                            }
+                            auto [bit, inserted] = best_sel.emplace(
+                                it->second, BestInMemObs{oi, p2d.x * sx, p2d.y * sy, reproj});
+                            if (!inserted && reproj < bit->second.reproj) {
+                                bit->second = BestInMemObs{oi, p2d.x * sx, p2d.y * sy, reproj};
+                            }
+                        }
+                        if (best_sel.empty())
+                            continue;
+                        accepted_sel.clear();
+                        accepted_sel.reserve(best_sel.size());
+                        for (const auto& entry : best_sel)
+                            accepted_sel.push_back(entry);
+                        std::sort(accepted_sel.begin(), accepted_sel.end(),
+                                  [](const auto& a, const auto& b) { return a.second.order < b.second.order; });
+                        std::vector<core::Camera::SfmObservation> cam_obs;
+                        std::vector<std::int64_t> cam_pids;
+                        cam_obs.reserve(accepted_sel.size());
+                        cam_pids.reserve(accepted_sel.size());
+                        for (const auto& [sel_idx, obs] : accepted_sel) {
+                            const auto& pt = selected[sel_idx];
+                            ++tracked_obs_counts[sel_idx];
+                            cam_obs.push_back(core::Camera::SfmObservation{
+                                static_cast<float>(obs.u),
+                                static_cast<float>(obs.v),
+                                static_cast<float>(pt.xyz[0]),
+                                static_cast<float>(pt.xyz[1]),
+                                static_cast<float>(pt.xyz[2]),
+                            });
+                            cam_pids.push_back(static_cast<std::int64_t>(pt.source_landmark_id));
+                        }
+                        if (!cam_obs.empty()) {
+                            inmem_obs_total += cam_obs.size();
+                            ++inmem_cams_obs;
+                            cam_ptr->set_sfm_observations(std::move(cam_obs), std::move(cam_pids));
+                            cam_ptr->set_sfm_observation_convention(core::Camera::SfmObservationConvention::RawSensor);
+                        }
+                    }
+                    if (inmem_obs_total > 0 || inmem_obs_rejected > 0) {
+                        LOG_INFO("In-memory SLAM handoff: attached {} valid measured SfM observations across {} cameras "
+                                 "({} rejected invalid/outlier obs)",
+                                 inmem_obs_total, inmem_cams_obs, inmem_obs_rejected);
+                    }
+                }
+            }
             const size_t m = selected.size();
             if (m > 0) {
                 pc->means = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
@@ -6763,6 +7494,36 @@ namespace lfs::slam {
                 }
             }
             result.point_count = m;
+            if (use_depth && !is_lidar_cloud && !tracked_obs_counts.empty()) {
+                const size_t total_points = m + (device ? device->cloud.output_points : 0u);
+                std::vector<size_t> tracked_indices;
+                tracked_indices.reserve(m);
+                for (size_t k = 0; k < m; ++k) {
+                    if (tracked_obs_counts[k] >= 2u)
+                        tracked_indices.push_back(k);
+                }
+                if (tracked_indices.size() >= 3u && tracked_indices.size() < total_points) {
+                    auto tracked_pc = std::make_shared<core::PointCloud>();
+                    const size_t nt = tracked_indices.size();
+                    tracked_pc->means = core::Tensor::empty({nt, 3}, core::Device::CPU, core::DataType::Float32);
+                    tracked_pc->colors = core::Tensor::empty({nt, 3}, core::Device::CPU, core::DataType::UInt8);
+                    float* tm = tracked_pc->means.ptr<float>();
+                    uint8_t* tc = tracked_pc->colors.ptr<uint8_t>();
+                    for (size_t ti = 0; ti < nt; ++ti) {
+                        const auto& pt = selected[tracked_indices[ti]];
+                        tm[3 * ti + 0] = static_cast<float>(pt.xyz[0]);
+                        tm[3 * ti + 1] = static_cast<float>(pt.xyz[1]);
+                        tm[3 * ti + 2] = static_cast<float>(pt.xyz[2]);
+                        tc[3 * ti + 0] = pt.rgb[0];
+                        tc[3 * ti + 1] = pt.rgb[1];
+                        tc[3 * ti + 2] = pt.rgb[2];
+                    }
+                    LOG_INFO("In-memory SLAM handoff ({} tracked + {} untracked): retained {} tracked landmarks "
+                             "for transactional volumetric TSDF seeding",
+                             nt, total_points - nt, nt);
+                    pc->tracked_sfm_cloud = std::move(tracked_pc);
+                }
+            }
             if (device && device->cloud.output_points) {
                 auto& dense = device->cloud;
                 const size_t budget = prune_options.target_max_points;
@@ -6770,13 +7531,13 @@ namespace lfs::slam {
                     const auto rows = seed::uniformRows(dense.output_points, budget - m);
                     dense.means = dense.means.index_select(0, rows);
                     dense.colors = dense.colors.index_select(0, rows);
-                    if (any_normals)
+                    if (any_normals && dense.normals.is_valid())
                         dense.normals = dense.normals.index_select(0, rows);
                     dense.output_points = rows.numel();
                 }
                 if (placement.active) {
                     dense.means = seed::rotateRows(dense.means, placement.rotation).mul(float(placement.scale)).add(seed::row(placement.translation));
-                    if (any_normals)
+                    if (any_normals && dense.normals.is_valid())
                         dense.normals = seed::rotateRows(dense.normals, placement.rotation);
                 }
                 const auto combine = [m](const core::Tensor& resident, const core::Tensor& extra) {
@@ -6786,8 +7547,11 @@ namespace lfs::slam {
                 };
                 pc->means = combine(dense.means, pc->means);
                 pc->colors = combine(dense.colors, pc->colors);
-                if (any_normals)
+                if (any_normals) {
+                    if (!dense.normals.is_valid())
+                        dense.normals = core::Tensor::zeros({dense.output_points, 3}, core::Device::CUDA, core::DataType::Float32);
                     pc->normals = combine(dense.normals, pc->normals);
+                }
                 result.point_count += dense.output_points;
                 if (persist_dataset)
                     seed::prependHostRows(dense, selected, stop);
@@ -6795,6 +7559,9 @@ namespace lfs::slam {
             if (persist_dataset && !selected.empty()) {
                 for (size_t i = 0; i < selected.size(); ++i)
                     selected[i].id = static_cast<uint64_t>(i + 1);
+                populateBidirectionalColmapTracks(persistent_cameras, persistent_src_images,
+                                                  persistent_images, selected, {}, nullptr,
+                                                  state.rolling_shutter_readout_s);
                 const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
                 writeSparseModel(sparse_dir, persistent_cameras, persistent_images,
                                  selected, true, any_normals, any_reflectivity, stop);

@@ -48,6 +48,7 @@ namespace lfs::slam::rig {
         Eigen::Vector3d position = Eigen::Vector3d::Zero(); // world
         uint32_t physical_keypoint_index = UINT32_MAX;      // Complete-frame alias representative, before landmark filtering.
         uint64_t pair_index = 0;                            // Exact source pair for keyframe-measured rows; not a nearest timestamp.
+        Eigen::Vector2d pixel = Eigen::Vector2d::Zero();    // Measured 2D pixel coordinate in the rig tracking image frame.
     };
     // SLAM provenance remapped onto cube-face depth-view IDs. depth_view_a/b are
     // pair*12+lens*6+face, never SLAM keyframe IDs. keypoint_a/b are the depth
@@ -97,6 +98,13 @@ namespace lfs::slam::rig {
         std::vector<uint64_t> live_keyframe_pair_indices;
     };
     // One SLAM map transaction supplies every pose, point and depth anchor.
+    struct TrajectorySparseObservation {
+        uint64_t pair_index = 0;
+        uint32_t landmark_id = 0;
+        unsigned lens = 0;
+        Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+    };
+
     struct MapSnapshot {
         bool covisibility_changed = true;
         bool poses_complete = true;
@@ -119,6 +127,10 @@ namespace lfs::slam::rig {
         // Original-keyframe measured associations, bulk only. Each row is tagged
         // with its exact pair_index; capture still uses depth_observations.
         std::vector<DepthObservation> keyframe_depth_observations;
+        // Measured raw KLT anchor associations on non-keyframe exported display pairs
+        // (Astra SLAM P0.1: preserves the complete sparse measurement graph for COLMAP
+        // export and SfmFreeSpaceCarver without touching depth-view anchoring).
+        std::vector<TrajectorySparseObservation> trajectory_sparse_observations;
         std::unordered_map<uint64_t, std::vector<uint64_t>> depth_covisibility_neighbour_pairs;
         std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, unsigned>>> depth_covisibility_neighbour_weights;
         std::vector<CovisibilityEdgeChanges> graph_changes;

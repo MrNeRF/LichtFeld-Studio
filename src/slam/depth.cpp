@@ -6183,12 +6183,21 @@ namespace lfs::slam {
         double correction_seconds = 0, evidence_seconds = 0, neighbor_seconds = 0;
         double consolidation_seconds = 0, vote_seconds = 0;
         size_t vote_candidates = 0;
+        // Explicitly exclude authoritative LiDAR-supported depths from dense/learned contradiction rejection.
+        const bool lidar_authoritative_session =
+            state.lidar_rmse_m > 0.0 ||
+            state.depth_reflectivity.is_valid() ||
+            state.visual_points.is_valid() ||
+            state.rig_telemetry.lidar_time_sync_seen ||
+            !state.rig_telemetry.lidar_model.empty();
         std::optional<SparseDepthCheck> sparse_check;
         std::shared_ptr<ContradictionGrid> contradiction_grid;
         // Drops the depth that the landmarks contradict before it can form a second surface.
         const auto mask_contradicted_depth = [&](std::vector<DepthFusionInput>& fusion,
                                                  const std::vector<const CachedView*>& sources,
                                                  const std::vector<uint8_t>& depth_corrected) {
+            if (lidar_authoritative_session)
+                return;
             std::unordered_map<uint32_t, glm::dvec3> landmarks;
             std::vector<SparseCheckView> views;
             views.reserve(fusion.size());
@@ -6209,6 +6218,25 @@ namespace lfs::slam {
                         return t;
                     };
                 }
+                std::function<Tensor()> view_rgb;
+                if (input.materialize_rgb) {
+                    view_rgb = [fn = input.materialize_rgb]() {
+                        auto t = fn();
+                        return (t.is_valid() && t.device() != Device::CPU) ? t.as_device(Device::CPU).contiguous() : t;
+                    };
+                } else if (input.rgb.is_valid()) {
+                    view_rgb = [rgb = input.rgb]() {
+                        return rgb.device() != Device::CPU ? rgb.as_device(Device::CPU).contiguous() : rgb;
+                    };
+                }
+                Tensor valid_mask;
+                if (camera.depth_valid_mask.is_valid() && camera.depth_valid_mask.ndim() == 2 &&
+                    camera.depth_valid_mask.shape()[0] == size_t(input.height) &&
+                    camera.depth_valid_mask.shape()[1] == size_t(input.width)) {
+                    valid_mask = camera.depth_valid_mask.device() != Device::CPU
+                                     ? camera.depth_valid_mask.as_device(Device::CPU).contiguous()
+                                     : camera.depth_valid_mask;
+                }
                 views.push_back({.width = input.width,
                                  .height = input.height,
                                  .fx = input.fx,
@@ -6220,7 +6248,12 @@ namespace lfs::slam {
                                  .depth = input.materialize_depth ? input.materialize_depth
                                                                   : [depth = input.depth] { return depth; },
                                  .learned_depth = std::move(learned_depth),
-                                 .confidence = input.confidence});
+                                 .confidence = input.confidence,
+                                 .rgb = std::move(view_rgb),
+                                 .valid_mask = std::move(valid_mask),
+                                 .timestamp = camera.timestamp,
+                                 .observer_group = camera.lens_index,
+                                 .authoritative_lidar = lidar_authoritative_session});
                 if (camera.projected_depth_anchors)
                     for (const auto& anchor : *camera.projected_depth_anchors)
                         landmarks.try_emplace(anchor.landmark_id, anchor.world);
@@ -6250,6 +6283,8 @@ namespace lfs::slam {
                 view.depth = {};
                 view.learned_depth = {};
                 view.confidence = {};
+                view.rgb = {};
+                view.valid_mask = {};
                 const auto mask = [check = &*sparse_check, i, view, grid = contradiction_grid,
                                    once = std::make_shared<std::once_flag>()](const Tensor& depth) {
                     auto masked = check->maskDepth(i, depth);
@@ -6272,7 +6307,8 @@ namespace lfs::slam {
                      sparse_check->contradictedViews(), fusion.size());
         };
         const auto remove_contradicted_points = [&](DepthFusionResult& result) {
-            if (!sparse_check || !sparse_check->contradictedViews() || stop.stop_requested() || !result.points.is_valid())
+            if (lidar_authoritative_session || !sparse_check || !sparse_check->contradictedViews() ||
+                stop.stop_requested() || !result.points.is_valid())
                 return;
             const size_t count = result.points.shape()[0];
             const auto candidates = contradiction_grid->candidates(result.points, sparse_check->contradictedViews());
@@ -6319,7 +6355,8 @@ namespace lfs::slam {
 
         const auto calibrate_learned_fusion_inputs = [&](std::vector<DepthFusionInput>& fusion,
                                                          const std::vector<const CachedView*>& sources) {
-            if (p.surface_consolidation != SurfaceConsolidationMode::On ||
+            if (lidar_authoritative_session ||
+                p.surface_consolidation != SurfaceConsolidationMode::On ||
                 p.fusion_consistency.surface_policy != SurfacePolicy::Balanced || fusion.size() < 3)
                 return;
             const auto began = std::chrono::steady_clock::now();

@@ -2923,6 +2923,7 @@ namespace lfs::slam {
         snap.point_normals = {};
         snap.point_track_lengths = {};
         snap.point_parallax_deg = {};
+        snap.point_ids.reset();
         snap.depth_points = {};
         snap.depth_colors = {};
         snap.depth_normals = {};
@@ -6129,17 +6130,20 @@ namespace lfs::slam {
         // Export sparse landmarks + normals + track length + parallax.
         std::vector<float> pts, cols, nrms, pars;
         std::vector<int32_t> tracks;
+        auto lm_ids_vec = std::make_shared<std::vector<uint64_t>>();
         std::unordered_map<uint32_t, Eigen::Vector3d> lm_positions;
         pts.reserve(map.landmarks.size() * 3);
         cols.reserve(map.landmarks.size() * 3);
         nrms.reserve(map.landmarks.size() * 3);
         pars.reserve(map.landmarks.size());
         tracks.reserve(map.landmarks.size());
+        lm_ids_vec->reserve(map.landmarks.size());
         lm_positions.reserve(map.landmarks.size());
         for (const auto& [id, lm] : map.landmarks) {
             if (!lm || lm->erased || !lm->position.allFinite())
                 continue;
             lm_positions[id] = lm->position;
+            lm_ids_vec->push_back(id);
             pts.push_back(float(lm->position.x()));
             pts.push_back(float(lm->position.y()));
             pts.push_back(float(lm->position.z()));
@@ -6165,6 +6169,7 @@ namespace lfs::slam {
         state.point_normals = core::Tensor::empty({state.map_points, 3}, core::Device::CPU);
         state.point_track_lengths = core::Tensor::empty({state.map_points}, core::Device::CPU, core::DataType::Int32);
         state.point_parallax_deg = core::Tensor::empty({state.map_points}, core::Device::CPU);
+        state.point_ids = lm_ids_vec->empty() ? nullptr : std::move(lm_ids_vec);
         if (!pts.empty()) {
             std::copy(pts.begin(), pts.end(), state.points.ptr<float>());
             std::copy(cols.begin(), cols.end(), state.colors.ptr<float>());
@@ -6251,6 +6256,11 @@ namespace lfs::slam {
 
             std::vector<float> anchors;
             auto measured = std::make_shared<DepthAnchorObservations>();
+            auto sparse_obs = std::make_shared<SparseFeatureObservations>();
+            const Calibration& obs_cal = camera.monoCalibration(kf->mono_camera_index);
+            sparse_obs->width = obs_cal.width > 0 ? obs_cal.width : state.image_width;
+            sparse_obs->height = obs_cal.height > 0 ? obs_cal.height : state.image_height;
+            sparse_obs->observations.reserve(kf->landmark_ids.size());
             anchors.reserve(kf->observations.size() * 3);
             for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
                 const uint32_t lm_id = kf->landmark_ids[i];
@@ -6272,7 +6282,16 @@ namespace lfs::slam {
                     ((uint64_t(kf->id) << 32) | kf->observations[i].physical_group) + 1);
                 const auto& b = kf->observations[i].bearing_sensor;
                 measured->observed_bearings.push_back({b.x(), b.y(), b.z()});
+                if (kf->observations[i].pixel.allFinite()) {
+                    sparse_obs->observations.push_back(SparseFeatureObservation{
+                        .x = kf->observations[i].pixel.x(),
+                        .y = kf->observations[i].pixel.y(),
+                        .landmark_id = lm_id,
+                    });
+                }
             }
+            if (!sparse_obs->observations.empty())
+                c.sparse_observations = std::move(sparse_obs);
             const size_t count = anchors.size() / 3;
             c.depth_anchors = core::Tensor::from_vector(anchors, {count, 3}, core::Device::CPU);
             c.depth_observations = std::move(measured);

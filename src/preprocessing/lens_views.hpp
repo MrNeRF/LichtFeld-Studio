@@ -15,9 +15,11 @@ namespace lfs::preprocessing {
     void sample_lens_face(const float* lens_rgb, const LensCamera& camera, const LensFace& face,
                           float* face_rgb, cudaStream_t stream);
 
-    // Same resampling directly into planar NCHW [3, size, size] for neural inference.
+    // Same resampling directly into planar NCHW [3, size, size] for neural inference,
+    // optionally respecting a source binary validity mask (`>= 128` valid) and emitting `face_mask`.
     void sample_lens_face_nchw(const float* lens_rgb, const LensCamera& camera, const LensFace& face,
-                               float* face_nchw, cudaStream_t stream);
+                               float* face_nchw, cudaStream_t stream,
+                               const uint8_t* valid_mask = nullptr, uint8_t* face_mask = nullptr);
 
     // Sample a decoded RGB image and, optionally, its binary validity mask with the same projection.
     void sample_lens_face_u8(const uint8_t* lens_rgb, const uint8_t* valid_mask,
@@ -32,10 +34,13 @@ namespace lfs::preprocessing {
                               float* distance, float* normal, float* weight, cudaStream_t stream);
 
     // Same projection reading face Z-depth [size, size] directly (no 3-channel points buffer) and
-    // allowing `face_normals == nullptr` / `normal == nullptr` in depth-only mode.
+    // allowing `face_normals == nullptr` / `normal == nullptr` in depth-only mode, plus optional
+    // binary source-face and output-grid validity masks (`>= 128` valid).
     void project_face_depth_to_lens(const LensCamera& camera, const LensFace& face,
                                     const float* face_depth, const float* face_normals, const float* face_mask,
-                                    float* distance, float* normal, float* weight, cudaStream_t stream);
+                                    float* distance, float* normal, float* weight, cudaStream_t stream,
+                                    const uint8_t* face_valid_mask = nullptr,
+                                    const uint8_t* grid_valid_mask = nullptr);
 
     // Weighted blend of `faces` planes ([faces, pixels] distance/weight, [faces, pixels, 3] normal) with one
     // scale per face (scales == nullptr treats every scale as 1.0f); out_distance/out_normal may be nullptr.

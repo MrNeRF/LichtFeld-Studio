@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <slam/session.hpp>
 #include <stop_token>
 #include <string>
@@ -37,6 +38,19 @@ namespace lfs::slam {
     [[nodiscard]] double computeMonotonicThetaMax4(const std::array<double, 4>& k, double rho_limit,
                                                    double hard_max = 1.95);
 
+    // Compute strict monotonic theta_max for ThetaPolynomial5Tangential bounded by max normalized radius rho_limit.
+    // Returns 0.0 on monotonicity failure (never an arbitrary fallback).
+    [[nodiscard]] double computeMonotonicThetaMax5(const std::array<double, 5>& k, double rho_limit,
+                                                   double hard_max = 1.95);
+
+    // Exact projection and analytic Jacobians for ThetaPolynomial5Tangential:
+    // J_p: 2x3 d(uv)/d(p_s), J_intr: 2x10 d(uv)/d(fx, fy, cx, cy, k1, k2, k3, k4, p1, p2) holding k5 fixed.
+    [[nodiscard]] bool projectTheta5WithJacobians(const rig::RigFrontendCamera& cam,
+                                                  const Eigen::Vector3d& p_s,
+                                                  Eigen::Vector2d& uv,
+                                                  Eigen::Matrix<double, 2, 3>& J_p,
+                                                  Eigen::Matrix<double, 2, 10>* J_intr = nullptr);
+
     struct SelfCalibObservation {
         int pose_index = -1;
         int point_index = -1;
@@ -56,6 +70,7 @@ namespace lfs::slam {
     struct SelfCalibBaOptions {
         bool optimize_intrinsics = true;        // refine (fx, fy, cx, cy, k1, k2) per ThetaPolynomial4 lens
         bool optimize_k3_k4 = false;            // optionally include k3, k4 for ultra-wide circular fisheye
+        bool optimize_tangential = false;       // optionally include p1, p2 for ThetaPolynomial5Tangential lenses
         bool optimize_extrinsics = true;        // refine (R_10, t_10) on lens 1 (lens 0 stays rig origin I, 0)
         bool fix_extrinsic_translation = false; // optimize rotation R_10 only while keeping t_10 fixed
         bool optimize_poses = true;
@@ -68,7 +83,12 @@ namespace lfs::slam {
         // Observation-scaled intrinsic regularization prevents f <-> k2..k4 polynomial ringing
         // and unobservable aspect/twin-lens divergence on short or straight-walk calibration windows.
         bool use_intrinsic_regularization = false;
+        // When true, k_prior_sigma anchors radial coefficients k1..k4 toward k_prior_ref[lens]
+        // (e.g. factory lens calibration) rather than shrinking toward zero.
+        bool use_factory_k_prior = false;
+        std::array<std::array<double, 4>, 2> k_prior_ref = {{{0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}}};
         std::array<double, 4> k_prior_sigma = {0.35, 0.08, 0.025, 0.008};
+        double tangential_prior_sigma = 0.015;
         double aspect_ratio_sigma_px = 0.5;
         bool use_twin_lens_prior = false;
         double twin_focal_sigma_px = 3.0;
@@ -104,6 +124,7 @@ namespace lfs::slam {
         std::array<double, 2> median_reproj_px{0.0, 0.0};
         std::array<double, 2> p90_reproj_px{0.0, 0.0};
         std::array<size_t, 2> inlier_observations{0, 0};
+        std::array<size_t, 2> dropped_observations{0, 0};
     };
 
     // Joint Levenberg-Marquardt Schur-complement Bundle Adjustment over intrinsics, extrinsics (R_10, t_10),
@@ -162,15 +183,36 @@ namespace lfs::slam {
                                     const rig::RigFrontendOptions& cameras,
                                     const RigSelfCalibrationReport& report);
 
+    // Explicit calibration provenance and permitted degrees of freedom for post-SLAM polish (Astra-3 P2).
+    enum class RigCalibrationProvenance : uint8_t {
+        Unknown,
+        SelfCalibratedVisual,
+        FactoryVisualInertial,
+        OsmoDualFisheye,
+        LidarCalibrated, // Hardware/LiDAR-calibrated rig (e.g. Tersus MVP-S1): extrinsics strictly locked!
+        FixedExternalRig,
+    };
+
+    struct RigCalibrationPolicy {
+        RigCalibrationProvenance provenance = RigCalibrationProvenance::Unknown;
+        bool allow_intrinsics = false;
+        bool allow_extrinsic_rotation = false;
+        bool allow_extrinsic_translation = false;
+        bool use_factory_priors = false;
+        // Original calibrated reference cameras preserved across repeated polish passes.
+        std::optional<rig::RigFrontendOptions> reference_prior;
+    };
+
     // Post-SLAM global calibration refinement over a spatially distributed sample of keyframes
-    // from the complete SLAM map: polishes rig extrinsics (R_10) and self-calibrated ThetaPolynomial4
-    // intrinsics across all rooms/loops before final Global BA and COLMAP export.
+    // from the complete SLAM map: polishes permitted rig DOFs across all rooms/loops before final
+    // Global BA and COLMAP export, scored on a fixed stratified held-out validation population.
     bool refineRigCalibrationFromSlamMap(const engine::SlamMap& map,
                                          rig::RigFrontendOptions& cameras,
                                          bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report = nullptr,
                                          std::stop_token stop = {},
                                          bool factory_calibrated_priors = false,
-                                         uint8_t body_index = 0);
+                                         uint8_t body_index = 0,
+                                         const RigCalibrationPolicy* policy = nullptr);
 
 } // namespace lfs::slam

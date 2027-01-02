@@ -20,6 +20,7 @@
 #include "depth_anchor_cache.hpp"
 
 #include "io/atomic_output.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
 #include <cuda_runtime.h>
@@ -500,6 +501,77 @@ namespace {
         return out;
     }
 
+    std::vector<uint8_t> load_composed_valid_mask(const std::vector<fs::path>& mask_paths,
+                                                  const int target_w,
+                                                  const int target_h) {
+        if (mask_paths.empty() || target_w <= 0 || target_h <= 0)
+            return {};
+        const std::size_t pixels = static_cast<std::size_t>(target_w) * target_h;
+        std::vector<uint8_t> valid(pixels, 255);
+        bool any_loaded = false;
+        for (const auto& mp : mask_paths) {
+            if (mp.empty())
+                continue;
+            std::error_code ec;
+            if (!fs::is_regular_file(mp, ec) || ec) {
+                LOG_WARN("Depth/normal estimation: declared mask {} is missing; failing closed", path_to_string(mp));
+                return std::vector<uint8_t>(pixels, 0);
+            }
+            try {
+                auto [data, mw, mh, ch] = lfs::core::load_image_float(mp);
+                if (!data || mw <= 0 || mh <= 0 || ch <= 0) {
+                    LOG_WARN("Depth/normal estimation: declared mask {} decoded empty; failing closed", path_to_string(mp));
+                    return std::vector<uint8_t>(pixels, 0);
+                }
+                const std::size_t mcount = static_cast<std::size_t>(mw) * mh;
+                float max_v = 0.0f;
+                for (std::size_t i = 0; i < mcount; ++i)
+                    max_v = std::max(max_v, data[i * ch]);
+                const float thresh = max_v > 255.5f ? 32767.5f : (max_v > 1.5f ? 127.5f : 0.5f);
+                if (mw == target_w && mh == target_h) {
+                    for (std::size_t i = 0; i < pixels; ++i) {
+                        if (!(data[i * ch] >= thresh))
+                            valid[i] = 0;
+                    }
+                } else {
+                    for (int y = 0; y < target_h; ++y) {
+                        const int sy = std::min(mh - 1, static_cast<int>((static_cast<int64_t>(y) * mh) / target_h));
+                        for (int x = 0; x < target_w; ++x) {
+                            const int sx = std::min(mw - 1, static_cast<int>((static_cast<int64_t>(x) * mw) / target_w));
+                            const std::size_t si = static_cast<std::size_t>(sy) * mw + sx;
+                            if (!(data[si * ch] >= thresh))
+                                valid[static_cast<std::size_t>(y) * target_w + x] = 0;
+                        }
+                    }
+                }
+                lfs::core::free_image_float(data);
+                any_loaded = true;
+            } catch (const std::exception& e) {
+                LOG_WARN("Depth/normal estimation: failed to load mask {}; failing closed: {}", path_to_string(mp), e.what());
+                return std::vector<uint8_t>(pixels, 0);
+            }
+        }
+        return any_loaded ? valid : std::vector<uint8_t>{};
+    }
+
+    std::vector<uint8_t> downsample_valid_mask_nn(const std::vector<uint8_t>& src,
+                                                  const int src_w, const int src_h,
+                                                  const int dst_w, const int dst_h) {
+        if (src.empty() || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+            return {};
+        if (src_w == dst_w && src_h == dst_h)
+            return src;
+        std::vector<uint8_t> dst(static_cast<std::size_t>(dst_w) * dst_h, 255);
+        for (int y = 0; y < dst_h; ++y) {
+            const int sy = std::min(src_h - 1, static_cast<int>((static_cast<int64_t>(y) * src_h) / dst_h));
+            for (int x = 0; x < dst_w; ++x) {
+                const int sx = std::min(src_w - 1, static_cast<int>((static_cast<int64_t>(x) * src_w) / dst_w));
+                dst[static_cast<std::size_t>(y) * dst_w + x] = src[static_cast<std::size_t>(sy) * src_w + sx];
+            }
+        }
+        return dst;
+    }
+
     int resolve_thread_count(int requested_threads) {
         if (requested_threads > 0)
             return requested_threads;
@@ -769,6 +841,8 @@ namespace {
         const std::size_t pixels = static_cast<std::size_t>(depth.width) * depth.height;
         float min_z = std::numeric_limits<float>::infinity();
         float max_z = -std::numeric_limits<float>::infinity();
+        std::vector<float> valid_depths;
+        valid_depths.reserve(pixels);
 
         for (std::size_t i = 0; i < pixels; ++i) {
             const float valid = mask.values[i];
@@ -776,17 +850,32 @@ namespace {
             if (std::isfinite(valid) && valid >= 0.5f && std::isfinite(z) && z > 0.0f) {
                 min_z = std::min(min_z, z);
                 max_z = std::max(max_z, z);
+                valid_depths.push_back(z);
             }
         }
 
         std::vector<PixelT> low(pixels, 0);
-        if (std::isfinite(min_z) && std::isfinite(max_z)) {
-            const float denom = std::max(max_z - min_z, 1e-6f);
+        if (!valid_depths.empty() && std::isfinite(min_z) && std::isfinite(max_z)) {
+            // Clip extreme finite sky/background outliers at p99.5 * 1.15 so a single false-positive
+            // sky pixel cannot compress the entire foreground dynamic range (P2.3).
+            float hi_z = max_z;
+            if (valid_depths.size() >= 64) {
+                const std::size_t p995_idx = (valid_depths.size() * 995) / 1000;
+                std::nth_element(valid_depths.begin(),
+                                 valid_depths.begin() + static_cast<std::ptrdiff_t>(p995_idx),
+                                 valid_depths.end());
+                const float p995 = valid_depths[p995_idx];
+                if (std::isfinite(p995) && p995 > min_z) {
+                    hi_z = std::min(max_z, std::max(min_z + 1e-3f, p995 * 1.15f));
+                }
+            }
+            const float denom = std::max(hi_z - min_z, 1e-6f);
             for (std::size_t i = 0; i < pixels; ++i) {
                 const float valid = mask.values[i];
                 const float z = depth.values[i];
                 if (std::isfinite(valid) && valid >= 0.5f && std::isfinite(z) && z > 0.0f) {
-                    const float normalized = 0.02f + 0.98f * ((z - min_z) / denom);
+                    const float t = std::clamp((z - min_z) / denom, 0.0f, 1.0f);
+                    const float normalized = 0.02f + 0.98f * t;
                     low[i] = static_cast<PixelT>(std::clamp(std::lround(normalized * kMaxValue), 1l, kMaxValue));
                 }
             }
@@ -860,6 +949,39 @@ namespace {
                mode == lfs::core::param::PreprocessOutputMode::Both;
     }
 
+    bool attach_dataset_camera_masks(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                     const lfs::core::param::PreprocessParameters& params,
+                                     const char* context_label) {
+        const auto root = fs::absolute(params.dataset_path).lexically_normal();
+        const auto folder = (root / params.images_folder).lexically_normal();
+        std::vector<lfs::io::CameraMaskLayoutEntry> entries;
+        entries.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (!cam || cam->image_path().empty())
+                continue;
+            entries.push_back({
+                .lookup_name = lfs::io::dataset_mask_lookup_name(
+                    cam->image_path(), cam->image_name(), root, folder),
+                .camera_id = cam->camera_id(),
+                .image_path = cam->image_path(),
+            });
+        }
+        const auto discovered = lfs::io::discover_dataset_camera_masks(root, entries);
+        if (!discovered.empty()) {
+            auto applied = lfs::io::apply_camera_masks_to_cameras(
+                cameras, discovered, root, folder, /*check_dimensions=*/false);
+            if (applied) {
+                LOG_INFO("{}: attached {} static camera mask(s) across {} cameras",
+                         context_label, discovered.size(), *applied);
+            } else {
+                LOG_WARN("{}: failed to apply camera masks ({})",
+                         context_label, applied.error().message);
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Fits each camera's depth prior against the COLMAP point cloud once and
     // writes a sidecar next to the depth maps, so depth-loss training skips the
     // per-camera anchor fit at startup. Requires a COLMAP scene; a bare image
@@ -872,15 +994,20 @@ namespace {
             auto loader = lfs::io::Loader::create();
             lfs::io::LoadOptions options;
             options.images_folder = params.images_folder;
+            options.load_masks = true;
             auto result = loader->load(params.dataset_path, options);
             if (!result) {
                 LOG_INFO("Depth anchors: scene load failed ({}); trainer will fit at startup",
                          result.error().format());
                 return;
             }
-            const auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
+            auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
             if (!scene || !scene->point_cloud || scene->cameras.empty()) {
                 LOG_INFO("Depth anchors: no COLMAP point cloud; trainer will fit at startup");
+                return;
+            }
+            if (!attach_dataset_camera_masks(scene->cameras, params, "Depth anchors")) {
+                LOG_WARN("Depth anchors: skipping precompute because static camera masks failed to attach");
                 return;
             }
 
@@ -943,6 +1070,7 @@ namespace {
     struct LoadedImage {
         Image original;
         Image inference;
+        std::vector<uint8_t> valid_mask; // optional [original.height * original.width] binary validity (>=128 valid)
     };
 
     using LensSource = lfs::preprocessing::LensCamera;
@@ -959,6 +1087,8 @@ namespace {
     struct CameraCalibrationSources {
         std::unordered_map<std::string, LensSource> lenses;
         std::unordered_map<std::string, LensSource> pinholes;
+        std::unordered_map<std::string, std::vector<fs::path>> all_masks;
+        std::unordered_map<std::string, std::vector<fs::path>> aperture_masks;
     };
 
     // Images with calibrated dataset cameras: non-pinhole lenses are estimated on pinhole faces,
@@ -971,14 +1101,21 @@ namespace {
             auto loader = lfs::io::Loader::create();
             lfs::io::LoadOptions options;
             options.images_folder = params.images_folder;
+            options.load_masks = true;
             auto result = loader->load(params.dataset_path, options);
             if (!result)
                 return sources;
-            const auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
+            auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
             if (!scene)
                 return sources;
             const auto root = fs::absolute(params.dataset_path).lexically_normal();
             const auto folder = (root / params.images_folder).lexically_normal();
+            // Discover and attach static per-camera aperture masks (camera_masks/) so fisheye
+            // planning and inference respect physical aperture boundaries (P1.1/P1.2).
+            if (!attach_dataset_camera_masks(scene->cameras, params, "Depth/normal estimation")) {
+                LOG_WARN("Depth/normal estimation: aborting lens source attachment due to camera mask failure");
+                return sources;
+            }
             std::unordered_map<std::string, const lfs::core::Camera*> owners;
             const auto claim = [&](const fs::path& path, const lfs::core::Camera* camera) {
                 auto [it, inserted] = owners.try_emplace(lens_key(path), camera);
@@ -1005,6 +1142,12 @@ namespace {
             for (const auto& [key, cam] : owners) {
                 if (!cam)
                     continue;
+                auto mask_paths = cam->all_mask_paths();
+                if (!mask_paths.empty())
+                    sources.all_masks.emplace(key, std::move(mask_paths));
+                auto ap_paths = cam->extra_mask_paths();
+                if (!ap_paths.empty())
+                    sources.aperture_masks.emplace(key, std::move(ap_paths));
                 const auto model = cam->camera_model_type();
                 if (model == lfs::core::CameraModelType::ORTHO)
                     continue;
@@ -1172,17 +1315,37 @@ namespace {
             LOG_INFO("Depth/normal estimation: using calibrated pinhole intrinsics for {} images",
                      pinholes.size());
 
-        const int face_size = round_to_patch_multiple(params.max_side);
+        const int face_size = round_to_patch_multiple(params.max_side > 0 ? params.max_side : 518);
         std::unordered_map<std::string, std::vector<lfs::preprocessing::LensFace>> face_plan_cache;
-        const auto cached_faces_for = [&](const lfs::preprocessing::LensCamera& src) -> const std::vector<lfs::preprocessing::LensFace>& {
+        const auto cached_faces_for = [&](const lfs::preprocessing::LensCamera& src,
+                                          const std::string& key) -> const std::vector<lfs::preprocessing::LensFace>& {
+            std::string ap_sig;
+            const auto ap_it = cal_sources.aperture_masks.find(key);
+            if (ap_it != cal_sources.aperture_masks.end()) {
+                for (const auto& p : ap_it->second) {
+                    ap_sig += '|';
+                    ap_sig += path_to_string(p);
+                }
+            }
             const std::string cache_key = std::format(
-                "{}:{:.4f}:{:.4f}:{:.4f}:{:.4f}:{}x{}:{}:{:.6f}:{:.6f}:{:.6f}:{:.6f}",
+                "{}:{:.4f}:{:.4f}:{:.4f}:{:.4f}:{}x{}:{}:{:.6f}:{:.6f}:{:.6f}:{:.6f}{}",
                 src.projection.model, src.fx, src.fy, src.cx, src.cy, src.width, src.height,
                 face_size, src.projection.radial[0], src.projection.radial[1],
-                src.projection.radial[2], src.projection.radial[3]);
+                src.projection.radial[2], src.projection.radial[3], ap_sig);
             auto [it, inserted] = face_plan_cache.try_emplace(cache_key);
             if (inserted) {
-                it->second = lfs::preprocessing::plan_lens_faces(src, face_size);
+                std::vector<uint8_t> ap_mask;
+                if (ap_it != cal_sources.aperture_masks.end() && !ap_it->second.empty()) {
+                    ap_mask = load_composed_valid_mask(ap_it->second, src.width, src.height);
+                }
+                it->second = lfs::preprocessing::plan_lens_faces(
+                    src, face_size,
+                    ap_mask.empty() ? nullptr : ap_mask.data(),
+                    ap_mask.empty() ? 0 : src.width,
+                    ap_mask.empty() ? 0 : src.height);
+                LOG_INFO("Depth/normal estimation: planned {} pinhole face(s) for lens model={} ({}x{}, aperture_mask={})",
+                         it->second.size(), src.projection.model, src.width, src.height,
+                         ap_mask.empty() ? "none" : "yes");
             }
             return it->second;
         };
@@ -1205,7 +1368,7 @@ namespace {
         };
 
         const auto estimate_lens = [&](const PreprocessJob& job, const LoadedImage& loaded,
-                                       const LensSource& lens_src) -> HeadMaps {
+                                       const LensSource& lens_src, const std::string& key) -> HeadMaps {
             const Image& original = loaded.original;
             const auto src_cam = lens_at(lens_src, original.width, original.height);
             const double grid_scale =
@@ -1214,7 +1377,14 @@ namespace {
                 lens_src,
                 std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
                 std::max(1, static_cast<int>(std::lround(original.height * grid_scale))));
-            const auto& faces = cached_faces_for(src_cam);
+            const auto& faces = cached_faces_for(src_cam, key);
+            const std::vector<uint8_t>* src_mask_ptr =
+                loaded.valid_mask.empty() ? nullptr : &loaded.valid_mask;
+            std::vector<uint8_t> grid_mask;
+            if (src_mask_ptr != nullptr) {
+                grid_mask = downsample_valid_mask_nn(
+                    *src_mask_ptr, original.width, original.height, grid_cam.width, grid_cam.height);
+            }
             const auto priors = lfs::preprocessing::estimate_lens_priors_gpu(
                 original.rgb_hwc, src_cam, grid_cam, faces,
                 job.write_depth, job.write_normals,
@@ -1228,7 +1398,8 @@ namespace {
                     }
                     return native_session.run_batch_gpu(
                         faces_nchw, params.num_tokens, face_ks, job.write_normals);
-                });
+                },
+                6, src_mask_ptr, grid_mask.empty() ? nullptr : &grid_mask);
             return lens_head_maps(priors);
         };
 
@@ -1236,15 +1407,36 @@ namespace {
         job_keys.reserve(plan.jobs.size());
         std::vector<bool> job_is_lens;
         job_is_lens.reserve(plan.jobs.size());
+        std::size_t n_lens_jobs = 0, n_pinhole_jobs = 0, n_raw_jobs = 0;
         for (const auto& job : plan.jobs) {
             auto key = lens_key(job.image_path);
-            job_is_lens.push_back(lenses.contains(key));
+            const bool is_l = lenses.contains(key);
+            job_is_lens.push_back(is_l);
+            if (is_l)
+                ++n_lens_jobs;
+            else if (pinholes.contains(key))
+                ++n_pinhole_jobs;
+            else
+                ++n_raw_jobs;
             job_keys.push_back(std::move(key));
         }
+        LOG_INFO("Depth/normal job routing: total={} calibrated_lens={} calibrated_pinhole={} raw_fallback={} masked={}",
+                 plan.jobs.size(), n_lens_jobs, n_pinhole_jobs, n_raw_jobs, cal_sources.all_masks.size());
+        if (n_raw_jobs > 0 && n_lens_jobs > 0) {
+            LOG_WARN("Depth/normal job routing: {} image(s) fell back to raw uncalibrated inference alongside {} lens job(s)",
+                     n_raw_jobs, n_lens_jobs);
+        }
 
-        const auto load_job = [&params](const PreprocessJob& job, const bool is_lens) {
+        const auto load_job = [&params, &cal_sources](const PreprocessJob& job, const bool is_lens,
+                                                      const std::string& key) {
             LoadedImage loaded{.original = load_image_rgb(job.image_path)};
-            if (!is_lens) {
+            if (is_lens) {
+                if (const auto mit = cal_sources.all_masks.find(key);
+                    mit != cal_sources.all_masks.end() && !mit->second.empty()) {
+                    loaded.valid_mask = load_composed_valid_mask(
+                        mit->second, loaded.original.width, loaded.original.height);
+                }
+            } else {
                 loaded.inference = resize_for_inference(loaded.original, params.max_side);
             }
             return loaded;
@@ -1263,7 +1455,8 @@ namespace {
             while (next_load < plan.jobs.size() && pending_loads.size() < kPrefetchDepth) {
                 pending_loads.push_back(std::async(std::launch::async, load_job,
                                                    std::cref(plan.jobs[next_load]),
-                                                   job_is_lens[next_load]));
+                                                   job_is_lens[next_load],
+                                                   std::cref(job_keys[next_load])));
                 ++next_load;
             }
         };
@@ -1348,7 +1541,7 @@ namespace {
                 const LoadedImage loaded = pop_loaded(i);
                 const auto inference_start = std::chrono::steady_clock::now();
                 auto outputs = std::make_shared<const HeadMaps>(
-                    estimate_lens(job, loaded, lenses.at(job_keys[i])));
+                    estimate_lens(job, loaded, lenses.at(job_keys[i]), job_keys[i]));
                 const double inference_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inference_start).count();
                 enqueue_write(i, loaded, std::move(outputs), inference_ms);

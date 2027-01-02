@@ -47,7 +47,8 @@ namespace lfs::slam::rig {
         void publish(core::Tensor& positions, core::Tensor& colors,
                      core::Tensor* normals = nullptr,
                      core::Tensor* track_lengths = nullptr,
-                     core::Tensor* parallax_deg = nullptr) const {
+                     core::Tensor* parallax_deg = nullptr,
+                     std::shared_ptr<const std::vector<uint64_t>>* point_ids = nullptr) const {
             if (points_.empty()) {
                 positions = {};
                 colors = {};
@@ -57,6 +58,8 @@ namespace lfs::slam::rig {
                     *track_lengths = {};
                 if (parallax_deg)
                     *parallax_deg = {};
+                if (point_ids)
+                    point_ids->reset();
                 return;
             }
             const size_t n = points_.size();
@@ -69,6 +72,7 @@ namespace lfs::slam::rig {
             float* nrm = nullptr;
             int32_t* tracks = nullptr;
             float* par = nullptr;
+            std::shared_ptr<std::vector<uint64_t>> ids;
             if (normals) {
                 *normals = core::Tensor::empty_unpinned({n, 3});
                 nrm = normals->ptr<float>();
@@ -81,6 +85,9 @@ namespace lfs::slam::rig {
                 *parallax_deg = core::Tensor::empty_unpinned({n});
                 par = parallax_deg->ptr<float>();
             }
+            if (point_ids) {
+                ids = std::make_shared<std::vector<uint64_t>>(n);
+            }
             for (size_t i = 0; i < n; ++i) {
                 for (int axis = 0; axis < 3; ++axis) {
                     xyz[3 * i + axis] = float(points_[i].position[axis]);
@@ -92,7 +99,11 @@ namespace lfs::slam::rig {
                     tracks[i] = int32_t(points_[i].track_length);
                 if (par)
                     par[i] = points_[i].parallax_deg;
+                if (ids)
+                    (*ids)[i] = points_[i].id;
             }
+            if (point_ids)
+                *point_ids = std::move(ids);
         }
 
     private:

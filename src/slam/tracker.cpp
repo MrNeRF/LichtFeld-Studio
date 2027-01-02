@@ -1128,7 +1128,7 @@ namespace lfs::slam {
                 mono_lm_positions[uint32_t(pt.id)] = pt.position;
             if (mono_sparse_points.apply(changed_points, removed_points, complete)) {
                 mono_sparse_points.publish(state.points, state.colors, &state.point_normals,
-                                           &state.point_track_lengths, &state.point_parallax_deg);
+                                           &state.point_track_lengths, &state.point_parallax_deg, &state.point_ids);
             }
             state.map_points = mono_sparse_points.points().size();
             state.active_tracked_landmarks = std::move(tracked_landmarks);
@@ -1224,6 +1224,11 @@ namespace lfs::slam {
 
                 std::vector<float> anchors;
                 auto measured = std::make_shared<DepthAnchorObservations>();
+                auto sparse_obs = std::make_shared<SparseFeatureObservations>();
+                const Calibration& obs_cal = camera.monoCalibration(k.mono_camera_index);
+                sparse_obs->width = obs_cal.width > 0 ? obs_cal.width : state.image_width;
+                sparse_obs->height = obs_cal.height > 0 ? obs_cal.height : state.image_height;
+                sparse_obs->observations.reserve(k.lm_ids.size());
                 anchors.reserve(k.obs.size() * 3);
                 for (size_t i = 0; i < k.lm_ids.size(); ++i) {
                     const uint32_t lm_id = k.lm_ids[i];
@@ -1245,10 +1250,20 @@ namespace lfs::slam {
                         ((uint64_t(k.id) << 32) | k.obs[i].physical_group) + 1);
                     const auto& b = k.obs[i].bearing_sensor;
                     measured->observed_bearings.push_back({b.x(), b.y(), b.z()});
+                    const Eigen::Vector2d& raw_px = k.obs[i].immutableRawPixel();
+                    if (raw_px.allFinite()) {
+                        sparse_obs->observations.push_back(SparseFeatureObservation{
+                            .x = raw_px.x(),
+                            .y = raw_px.y(),
+                            .landmark_id = lm_id,
+                        });
+                    }
                 }
                 const size_t count = anchors.size() / 3;
                 c.depth_anchors = core::Tensor::from_vector(anchors, {count, 3}, core::Device::CPU);
                 c.depth_observations = std::move(measured);
+                if (!sparse_obs->observations.empty())
+                    c.sparse_observations = std::move(sparse_obs);
 
                 if (auto it = thumbnails.find(k.timestamp); it != thumbnails.end())
                     c.image_rgb = it->second;
@@ -3131,6 +3146,8 @@ namespace lfs::slam {
 
     const engine::SlamMap& Tracker::map() const { return impl_->engine->map(); }
 
+    engine::CameraModel Tracker::cameraModel() const { return impl_->engine->camera(); }
+
     std::vector<Tracker::SlamKeyframePose> Tracker::slamKeyframePoses() const {
         std::vector<SlamKeyframePose> out;
         if (!impl_ || !impl_->engine)
@@ -3173,7 +3190,8 @@ namespace lfs::slam {
 
     rig::MapSnapshot Tracker::rigMap(bool bulk, bool include_depth_provenance, bool incremental,
                                      const std::unordered_set<uint64_t>* depth_view_pairs,
-                                     const std::unordered_set<uint64_t>* refresh_depth_pairs) const {
+                                     const std::unordered_set<uint64_t>* refresh_depth_pairs,
+                                     const std::unordered_set<uint64_t>* sparse_obs_pairs) const {
         auto& p = *impl_;
         if (!p.rig_options)
             throw std::logic_error("Rig snapshot requested from a monocular tracker");
@@ -3530,6 +3548,7 @@ namespace lfs::slam {
                             lm->position,
                             obs.physical_group,
                             kf->frame_id,
+                            obs.immutableRawPixel(),
                         });
                     }
                 }
@@ -3574,6 +3593,90 @@ namespace lfs::slam {
                     });
                 }
                 p.rig_published_prov_count = map.provenance.size();
+            } else if (!incremental) {
+                // On forced full-map snapshots (including --no-dense rig runs), still export
+                // per-keyframe 2D feature observations so COLMAP export preserves real tracks.
+                size_t mapped_rows = 0;
+                for (const auto& [_, kf] : map.keyframes) {
+                    if (!kf || kf->erased)
+                        continue;
+                    mapped_rows += std::count_if(kf->landmark_ids.begin(), kf->landmark_ids.end(),
+                                                 [](uint32_t id) { return id != 0; });
+                }
+                result.keyframe_depth_observations.reserve(mapped_rows);
+                for (const auto& [_, kf] : map.keyframes) {
+                    if (!kf || kf->erased)
+                        continue;
+                    for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
+                        const uint32_t lm_id = kf->landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        const auto lm = map.getLandmark(lm_id);
+                        if (!lm || !lm->position.allFinite())
+                            continue;
+                        const auto& obs = kf->observations[i];
+                        result.keyframe_depth_observations.push_back({
+                            lm_id,
+                            static_cast<unsigned>(obs.sensor % 2u),
+                            uint32_t(i),
+                            obs.bearing_sensor,
+                            lm->position,
+                            obs.physical_group,
+                            kf->frame_id,
+                            obs.immutableRawPixel(),
+                        });
+                    }
+                }
+            }
+
+            // Preserve measured raw KLT anchor associations on non-keyframe exported display pairs
+            // (Astra SLAM P0.1: eliminates the 91% keyframe-vs-display-sample intersection drop so
+            // COLMAP export and SfmFreeSpaceCarver receive the full multi-view measurement graph).
+            if (sparse_obs_pairs != nullptr && !sparse_obs_pairs->empty() && !map.trajectory.empty()) {
+                std::unordered_set<uint64_t> kf_emitted_pairs;
+                kf_emitted_pairs.reserve(map.keyframes.size());
+                for (const auto& obs : result.keyframe_depth_observations)
+                    kf_emitted_pairs.insert(obs.pair_index);
+                auto resolve_lm_id = [&](uint32_t lm_id) -> uint32_t {
+                    for (int hop = 0; hop < 32; ++hop) {
+                        const auto it = map.landmark_replacements.find(lm_id);
+                        if (it == map.landmark_replacements.end() || it->second == lm_id)
+                            break;
+                        lm_id = it->second;
+                    }
+                    return lm_id;
+                };
+                size_t traj_obs_est = 0;
+                for (const auto& rec : map.trajectory) {
+                    if (!rec.pruned && !rec.anchors.empty() &&
+                        sparse_obs_pairs->contains(rec.frame_id) && !kf_emitted_pairs.contains(rec.frame_id)) {
+                        traj_obs_est += rec.anchors.size();
+                    }
+                }
+                result.trajectory_sparse_observations.reserve(traj_obs_est);
+                for (const auto& rec : map.trajectory) {
+                    if (rec.pruned || rec.anchors.empty() ||
+                        !sparse_obs_pairs->contains(rec.frame_id) || kf_emitted_pairs.contains(rec.frame_id)) {
+                        continue;
+                    }
+                    for (const auto& a : rec.anchors) {
+                        if (a.lm_id == 0)
+                            continue;
+                        const uint32_t canon_id = resolve_lm_id(a.lm_id);
+                        const auto lm = map.getLandmark(canon_id);
+                        if (!lm || lm->erased || !lm->position.allFinite())
+                            continue;
+                        const Eigen::Vector2d raw_px(double(a.u), double(a.v));
+                        if (!raw_px.allFinite())
+                            continue;
+                        result.trajectory_sparse_observations.push_back(rig::TrajectorySparseObservation{
+                            .pair_index = rec.frame_id,
+                            .landmark_id = canon_id,
+                            .lens = static_cast<unsigned>(a.sensor % 2u),
+                            .pixel = raw_px,
+                        });
+                    }
+                }
             }
 
             any_kf_removed_for_prov = !map.removed_keyframes.empty();
@@ -3612,6 +3715,7 @@ namespace lfs::slam {
                     lm->position,
                     obs.physical_group,
                     curr.frame_id,
+                    obs.pixel,
                 });
             }
         }
@@ -4250,6 +4354,7 @@ namespace lfs::slam {
                      p.klt_skip_prepared, p.klt_fail_seed, p.klt_fail_low_track,
                      p.klt_fail_pose, p.klt_fail_kf_due, p.klt_fail_warp);
         }
+        const auto pre_finish_camera = p.camera;
         const auto ba = p.engine->finish(
             [&] {
                 if (!p.rig_options)
@@ -4257,22 +4362,9 @@ namespace lfs::slam {
                 publish();
             },
             [&](engine::SlamMap& map, engine::CameraModel& cam) -> bool {
-                if (!on_refine_camera)
-                    return false;
-                const bool changed = on_refine_camera(map, cam);
-                if (changed) {
-                    p.camera = cam;
-                    if (cam.rigBodyCount() > 0) {
-                        p.rig_bodies.resize(cam.rigBodyCount());
-                        for (size_t b = 0; b < cam.rigBodyCount(); ++b)
-                            p.rig_bodies[b] = cam.rigBodyOptions(b);
-                        p.rig_options = p.rig_bodies[std::min<size_t>(p.active_rig_body_index, p.rig_bodies.size() - 1)];
-                        p.rig_endpoint_cache.clear();
-                        p.rig_published_prov_count = 0;
-                        p.rig_cached_observation_links.clear();
-                    }
-                }
-                return changed;
+                // Stage candidate calibration without mutating tracker state; commit atomically
+                // after engine->finish() completes and transactional settling BA succeeds.
+                return on_refine_camera ? on_refine_camera(map, cam) : false;
             },
             on_extract_highres,
             [&](const std::string_view stage_msg) {
@@ -4289,7 +4381,36 @@ namespace lfs::slam {
                                     ? "skipped"
                                     : (ba.budget_exhausted ? "budget_exhausted" : "converged");
 
+        // Publish committed camera, rig bodies, and active rig options atomically from engine->camera().
         p.camera = p.engine->camera();
+        if (p.camera.rigBodyCount() > 0) {
+            bool rig_changed = (p.camera.rigBodyCount() != pre_finish_camera.rigBodyCount());
+            for (size_t b = 0; !rig_changed && b < p.camera.rigBodyCount(); ++b) {
+                const auto& prev_b = pre_finish_camera.rigBodyOptions(b);
+                const auto& next_b = p.camera.rigBodyOptions(b);
+                for (unsigned s = 0; s < 2; ++s) {
+                    if (prev_b.cameras[s].calibration.camera_matrix != next_b.cameras[s].calibration.camera_matrix ||
+                        prev_b.cameras[s].calibration.theta_polynomial != next_b.cameras[s].calibration.theta_polynomial ||
+                        prev_b.cameras[s].calibration.theta_polynomial5 != next_b.cameras[s].calibration.theta_polynomial5 ||
+                        prev_b.cameras[s].calibration.theta_tangential != next_b.cameras[s].calibration.theta_tangential ||
+                        prev_b.cameras[s].calibration.theta_max != next_b.cameras[s].calibration.theta_max ||
+                        prev_b.cameras[s].R_sr != next_b.cameras[s].R_sr ||
+                        prev_b.cameras[s].t_sr != next_b.cameras[s].t_sr) {
+                        rig_changed = true;
+                        break;
+                    }
+                }
+            }
+            p.rig_bodies.resize(p.camera.rigBodyCount());
+            for (size_t b = 0; b < p.camera.rigBodyCount(); ++b)
+                p.rig_bodies[b] = p.camera.rigBodyOptions(b);
+            p.rig_options = p.rig_bodies[std::min<size_t>(p.active_rig_body_index, p.rig_bodies.size() - 1)];
+            if (rig_changed) {
+                p.rig_endpoint_cache.clear();
+                p.rig_published_prov_count = 0;
+                p.rig_cached_observation_links.clear();
+            }
+        }
         // Refresh reprojection telemetry from actual post-BA map residuals instead of leaving
         // stale online tracking RMSE from the final frame.
         {

@@ -817,6 +817,12 @@ namespace lfs::slam {
                         src_frame, pixels, width, height,
                         span_.clip_first, span_.clip_stop, max_gap_);
                     const bool absent = !hasMaskedBit(mask);
+                    // Because OperatorZone already confirmed a persistent operator in this clip,
+                    // an empty propagation mask is an empty-segmentation dropout rather than
+                    // confirmed operator absence; mark it explicitly so CaptureMaskSpec can bridge
+                    // across adjacent tracked masks instead of silently dropping operator coverage.
+                    if (absent)
+                        mask.state = CaptureMaskSpec::AutomaticMaskState::EmptySegmentation;
                     const bool keep_mask = absent || (reliable && zone_.touches(lens, pixels, width, height));
                     size_t done_now = 0;
                     {
@@ -1503,16 +1509,36 @@ namespace lfs::slam {
                 LOG_WARN("Operator masks: locate failed due to incomplete decode");
                 return result;
             }
+            for (size_t lens = 0; lens < 2; ++lens) {
+                const auto& lens_masks = result.lenses[lens];
+                size_t detected_nonempty = 0;
+                for (const auto& m : lens_masks) {
+                    if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected && hasMaskedBit(m))
+                        ++detected_nonempty;
+                }
+                // Require genuine persistence on THIS lens within THIS clip (>= 2 detected frames
+                // and at least 25% of evaluated frames on this lens) so a single stray false positive
+                // cannot activate gravity nadir fallback.
+                result.persistent_operator_confirmed_per_lens[lens] =
+                    detected_nonempty >= 2 && detected_nonempty * 4 >= lens_masks.size();
+            }
             const bool any_nonempty =
                 std::ranges::any_of(result.lenses[0], hasMaskedBit) ||
                 std::ranges::any_of(result.lenses[1], hasMaskedBit);
+            result.persistent_operator_confirmed =
+                result.persistent_operator_confirmed_per_lens[0] ||
+                result.persistent_operator_confirmed_per_lens[1];
             if (any_nonempty) {
                 result.status = track_decode_failed ? OperatorMaskStatus::Partial : OperatorMaskStatus::Masked;
             } else if (track_decode_failed) {
                 result.lenses = {};
+                result.persistent_operator_confirmed = false;
+                result.persistent_operator_confirmed_per_lens = {false, false};
                 result.status = OperatorMaskStatus::Failed;
             } else {
                 result.lenses = {};
+                result.persistent_operator_confirmed = false;
+                result.persistent_operator_confirmed_per_lens = {false, false};
                 result.status = OperatorMaskStatus::NotFound;
             }
             LOG_INFO("Operator masks: {} on lens 1, {} on lens 2 ({})",

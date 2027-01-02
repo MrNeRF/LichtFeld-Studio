@@ -6,6 +6,7 @@
 #include "lens_views.hpp"
 
 #include "core/camera.hpp"
+#include "core/cuda_error.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "depth_anchor_cache.hpp"
@@ -77,8 +78,14 @@ namespace lfs::preprocessing {
             return face;
         }
 
+        struct CoarseRaysResult {
+            std::vector<float> rays;
+            int width = 0;
+            int height = 0;
+        };
+
         // Unit rays of the lens on a coarse grid; NaN where it holds none.
-        [[nodiscard]] std::vector<float> coarse_rays(const LensCamera& camera) {
+        [[nodiscard]] CoarseRaysResult coarse_rays(const LensCamera& camera) {
             const double scale = std::min(1.0, static_cast<double>(kPlanningSide) /
                                                    std::max(camera.width, camera.height));
             LensCamera coarse = camera;
@@ -92,7 +99,7 @@ namespace lfs::preprocessing {
             auto rays = Tensor::empty({static_cast<size_t>(coarse.height), static_cast<size_t>(coarse.width), 3},
                                       Device::CUDA);
             lens_rays(coarse, rays.ptr<float>(), lfs::core::getCurrentCUDAStream());
-            return rays.to_vector();
+            return {rays.to_vector(), coarse.width, coarse.height};
         }
 
         // Faces in gather order; every face after the first overlaps one before it.
@@ -132,24 +139,49 @@ namespace lfs::preprocessing {
 
     } // namespace
 
-    std::vector<LensFace> plan_lens_faces(const LensCamera& camera, const int face_size) {
+    std::vector<LensFace> plan_lens_faces(const LensCamera& camera, const int face_size,
+                                          const uint8_t* valid_mask, const int mask_width, const int mask_height) {
         const bool panorama = camera.projection.model == static_cast<int>(lfs::core::CameraModelType::EQUIRECTANGULAR);
         // How far off axis the image reaches in each direction around the axis.
         std::array<double, kRingFaces> reach{};
         double max_angle = panorama ? std::numbers::pi : 0.0;
         if (!panorama) {
-            const auto rays = coarse_rays(camera);
-            for (std::size_t i = 0; i + 2 < rays.size(); i += 3) {
-                if (!std::isfinite(rays[i + 2]))
-                    continue;
-                const double angle = std::acos(std::clamp(static_cast<double>(rays[i + 2]), -1.0, 1.0));
-                const double azimuth = std::atan2(static_cast<double>(rays[i + 1]), static_cast<double>(rays[i]));
-                const auto sector = static_cast<std::size_t>(
-                                        std::lround(azimuth / (2.0 * std::numbers::pi / kRingFaces)) + kRingFaces) %
-                                    kRingFaces;
-                reach[sector] = std::max(reach[sector], angle);
-                max_angle = std::max(max_angle, angle);
-            }
+            const auto coarse = coarse_rays(camera);
+            const auto& rays = coarse.rays;
+            const bool use_mask = valid_mask != nullptr && mask_width > 0 && mask_height > 0 &&
+                                  coarse.width > 0 && coarse.height > 0;
+            auto accumulate_rays = [&](const bool apply_mask) {
+                reach.fill(0.0);
+                max_angle = 0.0;
+                for (int cy = 0; cy < coarse.height; ++cy) {
+                    const int my = apply_mask
+                                       ? std::min(mask_height - 1,
+                                                  static_cast<int>((static_cast<int64_t>(cy) * mask_height) / coarse.height))
+                                       : 0;
+                    for (int cx = 0; cx < coarse.width; ++cx) {
+                        if (apply_mask) {
+                            const int mx = std::min(
+                                mask_width - 1,
+                                static_cast<int>((static_cast<int64_t>(cx) * mask_width) / coarse.width));
+                            if (valid_mask[static_cast<std::size_t>(my) * mask_width + mx] < 128)
+                                continue;
+                        }
+                        const std::size_t i = (static_cast<std::size_t>(cy) * coarse.width + cx) * 3;
+                        if (!std::isfinite(rays[i + 2]))
+                            continue;
+                        const double angle = std::acos(std::clamp(static_cast<double>(rays[i + 2]), -1.0, 1.0));
+                        const double azimuth = std::atan2(static_cast<double>(rays[i + 1]), static_cast<double>(rays[i]));
+                        const auto sector = static_cast<std::size_t>(
+                                                std::lround(azimuth / (2.0 * std::numbers::pi / kRingFaces)) + kRingFaces) %
+                                            kRingFaces;
+                        reach[sector] = std::max(reach[sector], angle);
+                        max_angle = std::max(max_angle, angle);
+                    }
+                }
+            };
+            accumulate_rays(use_mask);
+            if (use_mask && !(max_angle > 0.0))
+                accumulate_rays(false);
         }
         if (!(max_angle > 0.0))
             throw std::runtime_error("The lens has no valid ray to plan faces for");
@@ -242,12 +274,15 @@ namespace lfs::preprocessing {
                                         const bool need_depth,
                                         const bool need_normals,
                                         const LensFaceBatchGpuInference& infer_batch,
-                                        const int max_batch) {
+                                        const int max_batch,
+                                        const std::vector<uint8_t>* source_valid_mask,
+                                        const std::vector<uint8_t>* grid_valid_mask) {
         assert(source_rgb.size() == static_cast<std::size_t>(source.width) * source.height * 3);
         assert(!faces.empty());
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         const std::size_t face_count = faces.size();
         const std::size_t pixels = static_cast<std::size_t>(grid.width) * grid.height;
+        const std::size_t source_pixels = static_cast<std::size_t>(source.width) * source.height;
         const std::size_t face_size = static_cast<std::size_t>(faces.front().size);
         const std::size_t face_pixels = face_size * face_size;
         const std::size_t chunk_cap = static_cast<std::size_t>(std::max(1, max_batch));
@@ -255,6 +290,29 @@ namespace lfs::preprocessing {
         const auto lens = Tensor::from_vector(
             source_rgb, TensorShape({static_cast<size_t>(source.height), static_cast<size_t>(source.width), 3}),
             Device::CUDA);
+        Tensor source_mask_gpu;
+        if (source_valid_mask != nullptr && source_valid_mask->size() == source_pixels) {
+            source_mask_gpu = Tensor::empty(
+                TensorShape({static_cast<size_t>(source.height), static_cast<size_t>(source.width)}),
+                Device::CUDA, core::DataType::UInt8);
+            source_mask_gpu.set_stream(stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                source_mask_gpu.ptr<uint8_t>(), source_valid_mask->data(),
+                source_pixels * sizeof(uint8_t), cudaMemcpyHostToDevice, stream));
+        }
+        Tensor grid_mask_gpu;
+        if (grid_valid_mask != nullptr && grid_valid_mask->size() == pixels) {
+            grid_mask_gpu = Tensor::empty(
+                TensorShape({static_cast<size_t>(grid.height), static_cast<size_t>(grid.width)}),
+                Device::CUDA, core::DataType::UInt8);
+            grid_mask_gpu.set_stream(stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                grid_mask_gpu.ptr<uint8_t>(), grid_valid_mask->data(),
+                pixels * sizeof(uint8_t), cudaMemcpyHostToDevice, stream));
+        }
+        if (source_mask_gpu.is_valid() || grid_mask_gpu.is_valid()) {
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         auto distance = Tensor::empty({face_count, pixels}, Device::CUDA);
         auto weight = Tensor::empty({face_count, pixels}, Device::CUDA);
         Tensor normal;
@@ -268,10 +326,17 @@ namespace lfs::preprocessing {
                                               faces.begin() + static_cast<std::ptrdiff_t>(start + count));
             auto faces_nchw = Tensor::empty({count, 3, face_size, face_size}, Device::CUDA);
             faces_nchw.set_stream(stream);
+            Tensor face_masks_gpu;
+            if (source_mask_gpu.is_valid()) {
+                face_masks_gpu = Tensor::empty({count, face_size, face_size}, Device::CUDA, core::DataType::UInt8);
+                face_masks_gpu.set_stream(stream);
+            }
             for (std::size_t i = 0; i < count; ++i) {
                 sample_lens_face_nchw(
                     lens.ptr<float>(), source, chunk_faces[i],
-                    faces_nchw.ptr<float>() + i * 3 * face_pixels, stream);
+                    faces_nchw.ptr<float>() + i * 3 * face_pixels, stream,
+                    source_mask_gpu.is_valid() ? source_mask_gpu.ptr<uint8_t>() : nullptr,
+                    face_masks_gpu.is_valid() ? (face_masks_gpu.ptr<uint8_t>() + i * face_pixels) : nullptr);
             }
             const auto batch_out = infer_batch(faces_nchw, chunk_faces);
             const auto d_c = batch_out.depth.contiguous();
@@ -289,7 +354,9 @@ namespace lfs::preprocessing {
                     m_c.ptr<float>() + i * face_pixels,
                     distance.ptr<float>() + k * pixels,
                     normal.is_valid() ? (normal.ptr<float>() + k * pixels * 3) : nullptr,
-                    weight.ptr<float>() + k * pixels, stream);
+                    weight.ptr<float>() + k * pixels, stream,
+                    face_masks_gpu.is_valid() ? (face_masks_gpu.ptr<uint8_t>() + i * face_pixels) : nullptr,
+                    grid_mask_gpu.is_valid() ? grid_mask_gpu.ptr<uint8_t>() : nullptr);
             }
         }
 

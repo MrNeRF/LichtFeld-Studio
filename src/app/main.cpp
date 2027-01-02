@@ -14,6 +14,7 @@
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/executable_path.hpp"
+#include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
@@ -21,6 +22,7 @@
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "git_version.h"
+#include "io/cache_image_loader.hpp"
 #include "io/video/ffmpeg_logging.hpp"
 #include "io/video/video_color.hpp"
 #include "lfs_core_abi_stamp.h"
@@ -118,6 +120,21 @@ namespace {
                 return lfs::app::run_mesh2splat(mode.params);
             } else if constexpr (std::is_same_v<T, lfs::core::args::PreprocessMode>) {
                 preflightGpuOrExit(false);
+                if (!lfs::core::has_image_loader()) {
+                    lfs::io::CacheLoader::getInstance(true);
+                    lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+                        return lfs::io::CacheLoader::getInstance().load_cached_image(
+                            p.path,
+                            {.resize_factor = p.resize_factor,
+                             .max_width = p.max_width,
+                             .cuda_stream = p.stream,
+                             .undistort = p.undistort,
+                             .output_uint8 = p.output_uint8,
+                             .skip_blob_cache = p.skip_blob_cache,
+                             .mask_grayscale = p.mask_grayscale,
+                             .input_lut = p.input_lut});
+                    });
+                }
                 return lfs::preprocessing::run_preprocess(mode.params);
             } else if constexpr (std::is_same_v<T, lfs::core::args::VideoMaskMode>) {
                 if (!mode.params.download_only)

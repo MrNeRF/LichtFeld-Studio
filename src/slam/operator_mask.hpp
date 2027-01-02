@@ -50,6 +50,8 @@ namespace lfs::slam {
 
     struct OperatorMasks {
         OperatorMaskStatus status = OperatorMaskStatus::NotFound;
+        bool persistent_operator_confirmed = false;
+        std::array<bool, 2> persistent_operator_confirmed_per_lens{false, false};
         std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> lenses;
     };
 

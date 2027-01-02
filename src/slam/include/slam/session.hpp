@@ -258,6 +258,19 @@ namespace lfs::slam {
         glm::dvec3 world{0};
     };
 
+    // Real 2D feature measurement linked to a triangulated SLAM landmark ID for COLMAP track export.
+    struct SparseFeatureObservation {
+        double x = 0.0; // 0-indexed pixel center x in the reference pixel frame (width x height).
+        double y = 0.0; // 0-indexed pixel center y in the reference pixel frame (width x height).
+        uint64_t landmark_id = 0;
+    };
+
+    struct SparseFeatureObservations {
+        int width = 0;  // Reference pixel width for (x, y); 0 falls back to sample/snapshot image_width.
+        int height = 0; // Reference pixel height for (x, y); 0 falls back to sample/snapshot image_height.
+        std::vector<SparseFeatureObservation> observations;
+    };
+
     struct CameraSample {
         double timestamp = 0;
         glm::dmat3 rotation{1}; // Camera-to-world; +X right, +Y down, +Z forward.
@@ -310,6 +323,8 @@ namespace lfs::slam {
         core::Tensor physical_rgb;
         uint64_t map_version = 0;
         std::shared_ptr<const DepthAnchorObservations> depth_observations;
+        // Real 2D feature tracks (in this view's image pixel space) for bidirectional COLMAP track export.
+        std::shared_ptr<const SparseFeatureObservations> sparse_observations;
         // Separate immutable map-projection evidence for depth admission.
         std::shared_ptr<const std::vector<ProjectedDepthAnchor>> projected_depth_anchors;
         // Extra SLAM keyframe exposures support measured links without consuming the
@@ -731,6 +746,7 @@ namespace lfs::slam {
         core::Tensor point_normals;                             // Optional CPU float32 [N,3] outward unit normals for sparse landmarks.
         core::Tensor point_track_lengths;                       // Optional CPU int32 [N] observation counts for sparse landmarks.
         core::Tensor point_parallax_deg;                        // Optional CPU float32 [N] max triangulation parallax (deg) for sparse landmarks.
+        std::shared_ptr<const std::vector<uint64_t>> point_ids; // Optional landmark IDs [N] parallel to points for COLMAP track export.
         core::Tensor depth_points, depth_colors, depth_normals; // Inferred surface samples, separate from tracking landmarks.
         core::Tensor depth_reflectivity;                        // Optional CPU float32 [N] normalized LiDAR reflectivity in [0, 1].
         core::Tensor visual_points, visual_colors;              // BA-refined far-field visual landmarks (Zone-B sidecar).

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -144,6 +145,14 @@ namespace lfs::slam {
         // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
         std::vector<std::unordered_map<uint64_t, std::filesystem::path>> frame_mask_paths{2};
 
+        // Distinguishes a real operator detection from a propagation dropout (empty segmentation)
+        // and an explicitly confirmed absence of any operator in this frame.
+        enum class AutomaticMaskState : uint8_t {
+            Detected = 0,
+            EmptySegmentation = 1,
+            ConfirmedAbsent = 2,
+        };
+
         // Bit-packed kAutomaticSide^2 occluder mask of one source frame, bit set = masked.
         struct AutomaticMask {
             uint64_t frame = 0;
@@ -153,6 +162,7 @@ namespace lfs::slam {
             // Maximum frame gap across which two adjacent samples may interpolate or extrapolate
             // (0 disables gap bounding for legacy direct test fixtures).
             uint64_t max_gap = 0;
+            AutomaticMaskState state = AutomaticMaskState::Detected;
         };
         static constexpr int kAutomaticSide = 512;
         static constexpr size_t kAutomaticWords = size_t(kAutomaticSide) * kAutomaticSide / 64;
@@ -160,6 +170,60 @@ namespace lfs::slam {
         // User unmask layers restore pixels masked here.
         std::vector<std::vector<AutomaticMask>> automatic_masks{2};
         bool automatic_masks_partial = false;
+
+        // Gravity-gated + persistent-operator-gated nadir fallback for one lens.
+        // Active ONLY when both valid gravity and persistent operator detection are confirmed
+        // (never on mounted rigs, vehicles, drones, room scans, or Tersus LiDAR captures).
+        // Excludes the inner 10 deg around nadir (clipped to the lens aperture) and unions the
+        // neighboring +/-2 automatic masks (same lens, same clip, bounded source-frame gap)
+        // within 20 deg of nadir to recover clipped shoes/legs on exact frames.
+        struct AutomaticNadirFallback {
+            bool enabled = false;
+            std::array<double, 3> nadir_camera{0.0, 1.0, 0.0};
+            double inner_exclude_deg = 10.0;
+            double temporal_union_deg = 20.0;
+            // Optional per-clip source-frame spans [first, stop) where THIS lens confirmed persistent
+            // operator detections. When non-empty, nadir fallback activates ONLY inside these spans.
+            struct ClipSpan {
+                uint64_t first = 0;
+                uint64_t stop = std::numeric_limits<uint64_t>::max();
+            };
+            std::vector<ClipSpan> confirmed_clip_spans;
+            // Precomputed kAutomaticSide^2 bitmasks (bit set = inside cone and inside lens aperture).
+            std::vector<uint64_t> inner_mask;
+            std::vector<uint64_t> temporal_zone_mask;
+        };
+        std::vector<AutomaticNadirFallback> automatic_nadir_fallback{2};
+
+        // Configures gravity-gated + persistent-operator-gated nadir fallback using an equidistant
+        // circular fisheye ray model clipped to the lens aperture. Does nothing unless BOTH
+        // valid_gravity and persistent_operator_confirmed are true.
+        void configureAutomaticNadirFallback(
+            size_t lens,
+            bool valid_gravity,
+            bool persistent_operator_confirmed,
+            const std::array<double, 3>& nadir_camera,
+            double fov_degrees = 190.0,
+            double cx_norm = 0.5,
+            double cy_norm = 0.5,
+            double radius_norm = 0.455,
+            double inner_exclude_deg = 10.0,
+            double temporal_union_deg = 20.0,
+            const std::vector<AutomaticNadirFallback::ClipSpan>& confirmed_clip_spans = {});
+
+        // Same as above, using an explicit calibrated lens unprojection callback (u_norm, v_norm) -> unit ray.
+        void configureAutomaticNadirFallbackWithUnproject(
+            size_t lens,
+            bool valid_gravity,
+            bool persistent_operator_confirmed,
+            const std::array<double, 3>& nadir_camera,
+            const std::function<bool(double, double, std::array<double, 3>&)>& unproject_ray,
+            double cx_norm = 0.5,
+            double cy_norm = 0.5,
+            double radius_norm = 0.5,
+            double inner_exclude_deg = 10.0,
+            double temporal_union_deg = 20.0,
+            const std::vector<AutomaticNadirFallback::ClipSpan>& confirmed_clip_spans = {});
 
         // Per-clip source-frame spans [first, stop) where fixed rig calibration swaps
         // calibrated lens 0 <-> lens 1 relative to source-stream order.

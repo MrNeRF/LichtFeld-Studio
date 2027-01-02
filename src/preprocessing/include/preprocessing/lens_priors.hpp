@@ -64,9 +64,11 @@ namespace lfs::preprocessing {
     };
 
     // Square pinhole faces covering every ray of the lens: one for a moderate field of view, a front face and
-    // a ring for a wide fisheye, a cube for a panorama.
+    // a ring for a wide fisheye, a cube for a panorama. When `valid_mask` (`>= 128` valid) is supplied,
+    // masked-out aperture regions are excluded from angular coverage planning.
     [[nodiscard]] std::vector<LensFace> plan_lens_faces(
-        const LensCamera& camera, int face_size);
+        const LensCamera& camera, int face_size,
+        const uint8_t* valid_mask = nullptr, int mask_width = 0, int mask_height = 0);
 
     // Runs `infer` on faces resampled from the [source.height, source.width, 3] image and gathers the answers
     // onto `grid` (the same lens at the output resolution). Each face is rescaled to agree with the faces
@@ -96,6 +98,8 @@ namespace lfs::preprocessing {
                                                       bool need_depth,
                                                       bool need_normals,
                                                       const LensFaceBatchGpuInference& infer_batch,
-                                                      int max_batch = 6);
+                                                      int max_batch = 6,
+                                                      const std::vector<uint8_t>* source_valid_mask = nullptr,
+                                                      const std::vector<uint8_t>* grid_valid_mask = nullptr);
 
 } // namespace lfs::preprocessing

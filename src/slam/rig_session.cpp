@@ -736,6 +736,7 @@ namespace lfs::slam {
             uint64_t body_key = 0;
             rig::RigFrontendOptions cameras;
             RigSelfCalibrationReport self_calib_report;
+            RigCalibrationPolicy calibration_policy;
             std::string calibration_source;
             std::unique_ptr<rig::RigFrontend> frontend;
             std::unique_ptr<RigDepthProjector> depth_projector;
@@ -859,6 +860,7 @@ namespace lfs::slam {
             std::array<int, 2> track_height{0, 0};
             uint8_t body_index = 0;
             std::shared_ptr<const RecordingMetadata> metadata;
+            std::array<bool, 2> persistent_operator_confirmed{false, false};
         };
         std::vector<ClipEntry> clip_entries;
         size_t decode_clip_index = 0;
@@ -1004,6 +1006,8 @@ namespace lfs::slam {
                     ++masked_clips;
                     if (found.status == OperatorMaskStatus::Partial)
                         ++partial_clips;
+                    clip_entries[i].persistent_operator_confirmed =
+                        found.persistent_operator_confirmed_per_lens;
                     for (size_t lens = 0; lens < 2; ++lens)
                         std::ranges::move(found.lenses[lens], std::back_inserter(collected[lens]));
                 } else if (found.status == OperatorMaskStatus::Cancelled) {
@@ -1588,12 +1592,238 @@ namespace lfs::slam {
             if (!self_calibrate_mode && !options.realtime && options.operator_mask)
                 maskOperator(initial_seek_time, total_duration, startup_progress, 0.25, 0.90);
 
+            // Configure Astra-3 P4 gravity-gated + per-clip/per-lens persistent-operator-gated nadir fallback.
+            // Strictly requires:
+            //   1. Supported handheld dual-fisheye 360 capture (Insta360 INSV or DJI Osmo 360) — NEVER LiDAR,
+            //      VI-MCAP, mounted rigs, vehicles, drones, or unsupported capture types.
+            //   2. Per-clip AND per-lens persistent operator detection (>= 2 detected non-empty masks and >= 25%
+            //      of evaluated frames on THAT lens within THAT clip).
+            //   3. Coherent calibrated gravity (>= 10 samples, coherence >= 0.85).
+            auto has_lidar_marker = [](const std::string& s) {
+                std::string lo = s;
+                for (char& ch : lo) {
+                    if (ch >= 'A' && ch <= 'Z')
+                        ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                return lo.find("lidar") != std::string::npos ||
+                       lo.find("tersus") != std::string::npos ||
+                       lo.find("mvp_s1") != std::string::npos ||
+                       lo.find("mvp-s1") != std::string::npos ||
+                       lo.find("share_c1") != std::string::npos ||
+                       lo.find("share c1") != std::string::npos;
+            };
+            const bool session_has_lidar =
+                primary_vi_mcap != nullptr ||
+                std::ranges::any_of(clip_entries, [&](const ClipEntry& entry) {
+                    return entry.metadata &&
+                           (entry.metadata->vi_mcap || entry.metadata->report.value("has_lidar", false));
+                }) ||
+                std::ranges::any_of(bodies, [&](const RigBodyState& b) {
+                    return has_lidar_marker(b.cameras.cameras[0].provenance) ||
+                           has_lidar_marker(b.cameras.cameras[1].provenance);
+                });
+            const bool operator_masks_available =
+                !session_has_lidar &&
+                options.capture_masks &&
+                options.capture_masks->hasAutomaticMasks() &&
+                (operator_status == OperatorMaskStatus::Masked ||
+                 operator_status == OperatorMaskStatus::Partial);
+            if (operator_masks_available && !bodies.empty() && gravity.down_camera.size() >= 10) {
+                glm::dvec3 down_sum(0.0);
+                size_t valid_g = 0;
+                for (const auto& [_, g] : gravity.down_camera) {
+                    const double n = glm::length(g);
+                    if (std::isfinite(n) && n > 1e-4) {
+                        down_sum += g / n;
+                        ++valid_g;
+                    }
+                }
+                const double coherence = valid_g >= 10 ? (glm::length(down_sum) / double(valid_g)) : 0.0;
+                if (valid_g >= 10 && coherence >= 0.85) {
+                    const Eigen::Vector3d down_c0 =
+                        Eigen::Vector3d(down_sum.x, down_sum.y, down_sum.z).normalized();
+                    auto updated = std::make_shared<CaptureMaskSpec>(*options.capture_masks);
+                    updated->ensureLensCount(2);
+                    bool any_nadir_configured = false;
+
+                    // When automatic masks were pre-supplied externally, compute per-clip/per-lens
+                    // persistence directly from the masks instead of trusting a single global flag.
+                    auto clip_lens_has_persistent_masks = [&](const ClipEntry& entry, const size_t target_lens) -> bool {
+                        if (operator_mask_computed_internally) {
+                            const size_t cal_lens = updated->automatic_masks_in_calibrated_order
+                                                        ? target_lens
+                                                        : updated->automaticLensFor(target_lens, entry.start_frame);
+                            return cal_lens < 2 && entry.persistent_operator_confirmed[cal_lens];
+                        }
+                        if (target_lens >= updated->automatic_masks.size())
+                            return false;
+                        const uint64_t clip_first = entry.start_frame;
+                        const uint64_t clip_stop =
+                            entry.frame_count > 0 ? (entry.start_frame + entry.frame_count)
+                                                  : std::numeric_limits<uint64_t>::max();
+                        size_t evaluated = 0;
+                        size_t detected_nonempty = 0;
+                        for (const auto& m : updated->automatic_masks[target_lens]) {
+                            if (m.frame < clip_first || m.frame >= clip_stop)
+                                continue;
+                            ++evaluated;
+                            if (m.state == CaptureMaskSpec::AutomaticMaskState::Detected &&
+                                std::ranges::any_of(m.masked, [](uint64_t w) { return w != 0; })) {
+                                ++detected_nonempty;
+                            }
+                        }
+                        return detected_nonempty >= 2 && detected_nonempty * 4 >= evaluated;
+                    };
+
+                    for (size_t b = 0; b < bodies.size(); ++b) {
+                        const auto& body = bodies[b];
+                        const Eigen::Matrix3d R0_T = body.cameras.cameras[0].R_sr.transpose();
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            if (!body.cameras.uses_camera(lens))
+                                continue;
+                            const auto& cam_s = body.cameras.cameras[lens];
+                            const auto& cal = cam_s.calibration;
+                            if (!cal.valid() || cal.width <= 0 || cal.height <= 0)
+                                continue;
+                            std::vector<CaptureMaskSpec::AutomaticNadirFallback::ClipSpan> confirmed_spans;
+                            size_t target_lens = size_t(lens);
+                            for (const size_t ci : body.clip_indices) {
+                                if (ci >= clip_entries.size())
+                                    continue;
+                                const auto& entry = clip_entries[ci];
+                                const bool supported_handheld_360 =
+                                    entry.metadata &&
+                                    !entry.metadata->vi_mcap &&
+                                    !entry.metadata->report.value("has_lidar", false) &&
+                                    entry.metadata->flight_tracks.empty() &&
+                                    (entry.metadata->insta360 != nullptr || !entry.metadata->dji_osmo.empty());
+                                if (!supported_handheld_360)
+                                    continue;
+                                target_lens = updated->automatic_masks_in_calibrated_order
+                                                  ? size_t(lens)
+                                                  : updated->sourceLensFor(lens, entry.start_frame);
+                                if (!clip_lens_has_persistent_masks(entry, target_lens))
+                                    continue;
+                                const uint64_t clip_stop =
+                                    entry.frame_count > 0 ? (entry.start_frame + entry.frame_count)
+                                                          : std::numeric_limits<uint64_t>::max();
+                                confirmed_spans.push_back({entry.start_frame, clip_stop});
+                            }
+                            if (confirmed_spans.empty())
+                                continue;
+                            if (target_lens < updated->automatic_nadir_fallback.size() &&
+                                updated->automatic_nadir_fallback[target_lens].enabled) {
+                                continue;
+                            }
+                            const Eigen::Vector3d down_s = (cam_s.R_sr * R0_T * down_c0).normalized();
+                            const double cx_norm = cal.camera_matrix(0, 2) / double(cal.width);
+                            const double cy_norm = cal.camera_matrix(1, 2) / double(cal.height);
+                            const double rad_norm = updated->effectiveCircleRadiusFraction(lens, 0.455);
+                            updated->configureAutomaticNadirFallbackWithUnproject(
+                                target_lens,
+                                /*valid_gravity=*/true,
+                                /*persistent_operator_confirmed=*/true,
+                                {down_s.x(), down_s.y(), down_s.z()},
+                                [&cal, branch = cam_s.inverse_branch](const double u_norm, const double v_norm,
+                                                                      std::array<double, 3>& ray_out) -> bool {
+                                    const Eigen::Vector2d px(u_norm * double(cal.width),
+                                                             v_norm * double(cal.height));
+                                    const auto ray = rig::unproject(cal, px, {}, branch);
+                                    if (!ray || !ray->allFinite())
+                                        return false;
+                                    ray_out = {ray->x(), ray->y(), ray->z()};
+                                    return true;
+                                },
+                                cx_norm, cy_norm, rad_norm > 0.0 ? rad_norm : 0.455,
+                                /*inner_exclude_deg=*/10.0, /*temporal_union_deg=*/20.0,
+                                confirmed_spans);
+                            any_nadir_configured = true;
+                        }
+                    }
+                    if (any_nadir_configured) {
+                        updated->markFrozen();
+                        options.capture_masks = std::move(updated);
+                    }
+                }
+            }
+
             live_depth_enabled = liveDepthInventoryEnabled(options);
             std::vector<rig::RigFrontendOptions> all_body_cams;
             all_body_cams.reserve(bodies.size());
             for (size_t b = 0; b < bodies.size(); ++b) {
                 auto& body = bodies[b];
                 body.cameras.canonical_features = true;
+                // Populate explicit calibration provenance & permitted DOFs once before tracking
+                // (replaces mode-string branching and preserves original calibrated priors across
+                // repeated post-SLAM polish passes — Astra-3 P2).
+                RigCalibrationPolicy pol;
+                pol.reference_prior = body.cameras;
+                auto has_lidar_tag = [](const std::string& s) {
+                    std::string lo = s;
+                    for (char& ch : lo) {
+                        if (ch >= 'A' && ch <= 'Z')
+                            ch = static_cast<char>(ch - 'A' + 'a');
+                    }
+                    return lo.find("lidar") != std::string::npos ||
+                           lo.find("tersus") != std::string::npos ||
+                           lo.find("mvp_s1") != std::string::npos ||
+                           lo.find("mvp-s1") != std::string::npos ||
+                           lo.find("share_c1") != std::string::npos ||
+                           lo.find("share c1") != std::string::npos;
+                };
+                const bool has_lidar_sensor =
+                    has_lidar_tag(body.cameras.cameras[0].provenance) ||
+                    has_lidar_tag(body.cameras.cameras[1].provenance) ||
+                    std::ranges::any_of(body.clip_indices, [&](size_t ci) {
+                        return ci < clip_entries.size() && clip_entries[ci].metadata &&
+                               clip_entries[ci].metadata->report.value("has_lidar", false);
+                    });
+                const bool both_theta4 =
+                    body.cameras.single_lens < 0 &&
+                    body.cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
+                    body.cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
+                const bool both_theta5 =
+                    body.cameras.single_lens < 0 &&
+                    body.cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial5Tangential &&
+                    body.cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial5Tangential;
+                const bool is_osmo_body =
+                    both_theta5 &&
+                    std::ranges::any_of(body.clip_indices, [&](size_t ci) {
+                        return ci < clip_entries.size() && clip_entries[ci].metadata &&
+                               !clip_entries[ci].metadata->dji_osmo.empty();
+                    });
+                if (has_lidar_sensor) {
+                    pol.provenance = RigCalibrationProvenance::LidarCalibrated;
+                    pol.allow_intrinsics = false;
+                    pol.allow_extrinsic_rotation = false;
+                    pol.allow_extrinsic_translation = false;
+                    pol.use_factory_priors = true;
+                } else if (primary_vi_mcap != nullptr && both_theta4) {
+                    pol.provenance = RigCalibrationProvenance::FactoryVisualInertial;
+                    pol.allow_intrinsics = true;
+                    pol.allow_extrinsic_rotation = true;
+                    pol.allow_extrinsic_translation = false;
+                    pol.use_factory_priors = !body.self_calib_report.performed;
+                } else if (is_osmo_body && body.self_calib_report.performed) {
+                    pol.provenance = RigCalibrationProvenance::OsmoDualFisheye;
+                    pol.allow_intrinsics = true;
+                    pol.allow_extrinsic_rotation = true;
+                    pol.allow_extrinsic_translation = true;
+                    pol.use_factory_priors = false;
+                } else if (body.self_calib_report.performed) {
+                    pol.provenance = RigCalibrationProvenance::SelfCalibratedVisual;
+                    pol.allow_intrinsics = both_theta4 || both_theta5;
+                    pol.allow_extrinsic_rotation = true;
+                    pol.allow_extrinsic_translation = true;
+                    pol.use_factory_priors = false;
+                } else {
+                    pol.provenance = RigCalibrationProvenance::FixedExternalRig;
+                    pol.allow_intrinsics = false;
+                    pol.allow_extrinsic_rotation = false;
+                    pol.allow_extrinsic_translation = false;
+                    pol.use_factory_priors = true;
+                }
+                body.calibration_policy = std::move(pol);
                 for (unsigned lens = 0; lens < 2; ++lens) {
                     if (body.cameras.uses_camera(lens)) {
                         body.native_colmap[lens] = rigLensToNativeColmapCamera(
@@ -2024,10 +2254,17 @@ namespace lfs::slam {
                 if (capture_plan.capture_depth_exposure)
                     depth_view_pairs.insert(frame.pair_index);
             }
+            std::unordered_set<uint64_t> display_obs_pairs;
+            if (force && !keyframes.empty()) {
+                display_obs_pairs.reserve(keyframes.size());
+                for (const auto& [pair_idx, _] : keyframes)
+                    display_obs_pairs.insert(pair_idx);
+            }
             const auto map = tracker->rigMap(
                 bulk, depth_sync_due, !force,
                 selective_depth_sync ? &depth_view_pairs : nullptr,
-                selective_depth_sync ? &refresh_depth_pairs : nullptr);
+                selective_depth_sync ? &refresh_depth_pairs : nullptr,
+                !display_obs_pairs.empty() ? &display_obs_pairs : nullptr);
             state.rolling_shutter_readout_s = map.rolling_shutter_readout_s;
             state.rolling_shutter_residual_reduction = map.rolling_shutter_residual_reduction;
             if (timing) {
@@ -2195,9 +2432,71 @@ namespace lfs::slam {
                 phase_begin = Clock::now();
                 if (sparse_points.apply(map.points, map.removed_point_ids, map.points_complete))
                     sparse_points.publish(state.points, state.colors, &state.point_normals,
-                                          &state.point_track_lengths, &state.point_parallax_deg);
+                                          &state.point_track_lengths, &state.point_parallax_deg, &state.point_ids);
                 const auto& points = sparse_points.points();
                 state.map_points = points.size();
+                // On authoritative forced publication, clear stale sparse_observations across ALL
+                // display samples before rebuilding (Astra SLAM P0.5: prevents culled keyframes or
+                // emptied lenses from retaining stale landmark associations).
+                if (force) {
+                    for (auto& [pair_idx, pair] : keyframes) {
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            if (pair[lens].sparse_observations) {
+                                pair[lens].sparse_observations.reset();
+                                changed_display_pairs.insert(pair_idx);
+                            }
+                        }
+                    }
+                }
+                if (!map.keyframe_depth_observations.empty() || !map.trajectory_sparse_observations.empty()) {
+                    std::unordered_map<uint64_t, std::array<std::vector<SparseFeatureObservation>, 2>> by_pair;
+                    std::unordered_map<uint64_t, std::array<std::unordered_set<uint32_t>, 2>> seen_lms;
+                    by_pair.reserve(keyframes.size() + 8);
+                    seen_lms.reserve(keyframes.size() + 8);
+                    auto add_sparse_obs = [&](const uint64_t pair_idx, const uint32_t landmark_id,
+                                              const unsigned lens, const Eigen::Vector2d& px) {
+                        if (landmark_id == 0 || lens >= 2 || !px.allFinite())
+                            return;
+                        if (keyframes.find(pair_idx) == keyframes.end())
+                            return;
+                        if (!seen_lms[pair_idx][lens].insert(landmark_id).second)
+                            return;
+                        const auto& obs_body = bodyForPair(pair_idx);
+                        const auto& cam_cfg = obs_body.cameras.cameras[lens];
+                        const Eigen::Vector2d nat_px =
+                            cam_cfg.image.valid() ? cam_cfg.image.inverse(px) : px;
+                        if (!nat_px.allFinite())
+                            return;
+                        by_pair[pair_idx][lens].push_back(SparseFeatureObservation{
+                            .x = nat_px.x(),
+                            .y = nat_px.y(),
+                            .landmark_id = landmark_id,
+                        });
+                    };
+                    for (const auto& obs : map.keyframe_depth_observations) {
+                        add_sparse_obs(obs.pair_index, obs.landmark_id, obs.lens, obs.pixel);
+                    }
+                    for (const auto& obs : map.trajectory_sparse_observations) {
+                        add_sparse_obs(obs.pair_index, obs.landmark_id, obs.lens, obs.pixel);
+                    }
+                    for (auto& [pair_idx, lens_obs] : by_pair) {
+                        const auto kit = keyframes.find(pair_idx);
+                        if (kit == keyframes.end())
+                            continue;
+                        const auto& obs_body = bodyForPair(pair_idx);
+                        for (unsigned lens = 0; lens < 2; ++lens) {
+                            if (lens_obs[lens].empty())
+                                continue;
+                            auto sfo = std::make_shared<SparseFeatureObservations>();
+                            const auto& cal = obs_body.cameras.cameras[lens].calibration;
+                            sfo->width = cal.width > 0 ? cal.width : kit->second[lens].image_width;
+                            sfo->height = cal.height > 0 ? cal.height : kit->second[lens].image_height;
+                            sfo->observations = std::move(lens_obs[lens]);
+                            kit->second[lens].sparse_observations = std::move(sfo);
+                            changed_display_pairs.insert(pair_idx);
+                        }
+                    }
+                }
                 if (timing)
                     timing->rig_point_publication_ms = elapsed(phase_begin) * 1000;
                 phase_begin = Clock::now();
@@ -3584,48 +3883,66 @@ namespace lfs::slam {
     }
     void RigTrackingPipeline::finish(Snapshot& state, const std::function<void()>& publish) {
         impl_->stopPersist();
+        std::vector<rig::RigFrontendOptions> committed_cameras_backup;
+        committed_cameras_backup.reserve(impl_->bodies.size());
+        for (const auto& body : impl_->bodies)
+            committed_cameras_backup.push_back(body.cameras);
+        auto rig_options_equal = [](const rig::RigFrontendOptions& a, const rig::RigFrontendOptions& b) -> bool {
+            for (unsigned s = 0; s < 2; ++s) {
+                const auto& ca = a.cameras[s];
+                const auto& cb = b.cameras[s];
+                if (ca.calibration.camera_matrix != cb.calibration.camera_matrix ||
+                    ca.calibration.theta_polynomial != cb.calibration.theta_polynomial ||
+                    ca.calibration.theta_polynomial5 != cb.calibration.theta_polynomial5 ||
+                    ca.calibration.theta_tangential != cb.calibration.theta_tangential ||
+                    ca.calibration.theta_max != cb.calibration.theta_max ||
+                    ca.R_sr != cb.R_sr ||
+                    ca.t_sr != cb.t_sr) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Stage candidate calibrations and reports without mutating live body.cameras or
+        // body.self_calib_report until tracker->finish() commits atomically (Astra P1.7c).
+        std::vector<std::vector<std::pair<rig::RigFrontendOptions, RigSelfCalibrationReport>>> staged_history(
+            impl_->bodies.size());
+
         const auto refine_cb = [&](engine::SlamMap& map, engine::CameraModel& cam) -> bool {
             bool any_changed = false;
+            std::vector<rig::RigFrontendOptions> candidate_cams;
+            candidate_cams.reserve(impl_->bodies.size());
+            std::vector<RigSelfCalibrationReport> candidate_reports;
+            candidate_reports.reserve(impl_->bodies.size());
             for (size_t b = 0; b < impl_->bodies.size(); ++b) {
-                auto& body = impl_->bodies[b];
-                const bool is_vi_rig =
-                    impl_->primary_vi_mcap != nullptr && body.cameras.single_lens < 0 &&
-                    body.cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
-                    body.cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
-                if (!body.self_calib_report.performed && !is_vi_rig)
+                const auto& body = impl_->bodies[b];
+                const auto& pol = body.calibration_policy;
+                rig::RigFrontendOptions working_cams =
+                    (b < cam.rigBodyCount()) ? cam.rigBodyOptions(b) : body.cameras;
+                RigSelfCalibrationReport working_report = body.self_calib_report;
+                if (pol.provenance == RigCalibrationProvenance::LidarCalibrated ||
+                    (!pol.allow_intrinsics && !pol.allow_extrinsic_rotation && !pol.allow_extrinsic_translation)) {
+                    candidate_cams.push_back(std::move(working_cams));
+                    candidate_reports.push_back(std::move(working_report));
                     continue;
-                const bool optimize_intrinsics =
-                    is_vi_rig ||
-                    body.self_calib_report.mode == "image_sequence_fisheye" ||
-                    body.self_calib_report.mode == "dual_fisheye_video";
-                const bool factory_priors = !body.self_calib_report.performed && is_vi_rig;
-                if (!refineRigCalibrationFromSlamMap(map, body.cameras, optimize_intrinsics,
-                                                     &body.self_calib_report, impl_->stop,
-                                                     factory_priors, static_cast<uint8_t>(b))) {
+                }
+                if (!refineRigCalibrationFromSlamMap(map, working_cams, pol.allow_intrinsics,
+                                                     &working_report, impl_->stop,
+                                                     pol.use_factory_priors, static_cast<uint8_t>(b), &pol)) {
+                    candidate_cams.push_back(std::move(working_cams));
+                    candidate_reports.push_back(std::move(working_report));
                     continue;
                 }
                 any_changed = true;
-                if (body.depth_projector) {
-                    body.depth_projector =
-                        std::make_unique<RigDepthProjector>(body.cameras, impl_->options.rig_face_size);
-                }
-                if (!body.self_calib_report.written_rig_json.empty()) {
-                    try {
-                        writeSelfCalibratedRigJson(body.self_calib_report.written_rig_json,
-                                                   body.cameras, body.self_calib_report);
-                    } catch (const std::exception& e) {
-                        LOG_WARN("Failed to update refined self-calibrated rig JSON: {}", e.what());
-                    }
-                }
+                candidate_cams.push_back(std::move(working_cams));
+                candidate_reports.push_back(std::move(working_report));
             }
             if (!any_changed)
                 return false;
-            std::vector<rig::RigFrontendOptions> all_cams;
-            all_cams.reserve(impl_->bodies.size());
-            for (const auto& body : impl_->bodies)
-                all_cams.push_back(body.cameras);
-            cam = engine::CameraModel::fromRigBodies(all_cams);
-            impl_->refreshNativeCalibration();
+            for (size_t b = 0; b < impl_->bodies.size(); ++b)
+                staged_history[b].emplace_back(candidate_cams[b], candidate_reports[b]);
+            cam = engine::CameraModel::fromRigBodies(candidate_cams);
             return true;
         };
         impl_->tracker->finish(
@@ -3635,6 +3952,45 @@ namespace lfs::slam {
                     publish();
             },
             refine_cb);
+        // Atomically publish ONLY the camera model committed by engine->finish() (matching full
+        // intrinsics + extrinsics), eliminating any partial intrinsic-only leakage or stale rig state
+        // when transactional settling BA rolls back a candidate calibration.
+        const auto committed_engine_cam = impl_->tracker->cameraModel();
+        for (size_t b = 0; b < impl_->bodies.size(); ++b) {
+            auto& body = impl_->bodies[b];
+            if (committed_engine_cam.isRig() && b < committed_engine_cam.rigBodyCount()) {
+                const auto& committed_body = committed_engine_cam.rigBodyOptions(b);
+                body.cameras = committed_body;
+                for (auto it = staged_history[b].rbegin(); it != staged_history[b].rend(); ++it) {
+                    if (rig_options_equal(committed_body, it->first)) {
+                        body.self_calib_report = it->second;
+                        break;
+                    }
+                }
+            }
+        }
+        // Commit depth projector, native COLMAP calibration, and refined rig JSON only after
+        // tracker->finish() transactional settling BA completes cleanly.
+        for (size_t b = 0; b < impl_->bodies.size(); ++b) {
+            auto& body = impl_->bodies[b];
+            const bool changed =
+                b < committed_cameras_backup.size() && !rig_options_equal(body.cameras, committed_cameras_backup[b]);
+            if (!changed)
+                continue;
+            if (body.depth_projector) {
+                body.depth_projector =
+                    std::make_unique<RigDepthProjector>(body.cameras, impl_->options.rig_face_size);
+            }
+            if (!body.self_calib_report.written_rig_json.empty()) {
+                try {
+                    writeSelfCalibratedRigJson(body.self_calib_report.written_rig_json,
+                                               body.cameras, body.self_calib_report);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Failed to update refined self-calibrated rig JSON: {}", e.what());
+                }
+            }
+        }
+        impl_->refreshNativeCalibration();
         if (state.frames)
             impl_->publishMap(state, true);
         if (impl_->primary_vi_mcap && !impl_->options.trajectory_output_dir.empty()) {

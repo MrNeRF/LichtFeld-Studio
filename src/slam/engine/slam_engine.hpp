@@ -308,6 +308,33 @@ namespace lfs::slam::engine {
         // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
         void updateCameraModel(const CameraModel& camera);
 
+        // Transactionally apply a refined camera model and run settling BA; if settling BA fails
+        // (returns applied == false or cannot run), atomically restore camera_ and all map poses,
+        // landmarks, and observation bearings/pixels.
+        bool applyFinalCalibrationTransactional(
+            const CameraModel& refined,
+            double settle_budget_s,
+            bool lock_metric_scale,
+            BaStats* stats_out = nullptr,
+            const std::function<BaStats(double)>& custom_settle_ba = {});
+
+        // Apply rolling-shutter deskew derived strictly from each observation's immutable
+        // raw_pixel (capturing raw_pixel once on first use, never overwriting raw_pixel).
+        // When `kf_vel_world` is provided, observations linked to finite landmarks also receive
+        // exact translational rolling-shutter deskew (d * exp(w_s * dt) * b_raw + v_s * dt) so
+        // triangulated near-field landmarks stay consistent with full-RS rolling-shutter.json.
+        size_t applyRollingShutterDeskewFromRaw(
+            double readout_s,
+            const std::unordered_map<uint32_t, Eigen::Vector3d>& kf_omega_rig,
+            const std::unordered_map<uint32_t, Eigen::Vector3d>* kf_vel_world = nullptr);
+
+        // Estimate per-keyframe rig center velocities in world coordinates from trajectory/keyframe
+        // neighbors for translational rolling-shutter deskew.
+        [[nodiscard]] std::unordered_map<uint32_t, Eigen::Vector3d> computeKeyframeWorldVelocities() const;
+
+        // Gauss-Newton structure-only refinement of all active landmarks at fixed keyframe poses.
+        void refineStructureFixedPoses();
+
         // Optional neural global place descriptor + metric depth prior callback (DA3METRIC-LARGE).
         // Must be registered during initialization before processing frames and MUST be thread-safe:
         // it may be invoked concurrently from the tracking thread (during initialization / bootstrap /
@@ -536,6 +563,12 @@ namespace lfs::slam::engine {
             uint32_t opt_inliers = 0;
         };
 
+        struct PromisingLoopCandidate {
+            uint32_t curr_kf_id = 0;
+            uint32_t cand_kf_id = 0;
+            uint32_t fwd_inliers = 0;
+        };
+
         // Friend hook for CPU unit tests of the private recovery steps.
         friend struct SlamEngineTestAccess;
 
@@ -558,7 +591,11 @@ namespace lfs::slam::engine {
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
                                          double reproj_gate_px = 3.5,
                                          bool wide_baseline = false,
-                                         std::vector<detail::LoopPoseVote>* pose_votes = nullptr);
+                                         std::vector<detail::LoopPoseVote>* pose_votes = nullptr,
+                                         std::vector<PromisingLoopCandidate>* promising_loops = nullptr);
+        // Component-aware multi-keyframe PnP + camera-center Sim(3) verification and transactional
+        // merge for disconnected Atlas submaps and monocular loops with inconsistent query-side depths.
+        size_t mergeAtlasAndVerifyMultiKfLoops(const std::vector<PromisingLoopCandidate>& promising_seeds);
         struct LensObservation {
             uint32_t kf_id = 0;
             uint32_t lm_id = 0;

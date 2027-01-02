@@ -144,12 +144,35 @@ namespace lfs::preprocessing {
                 const int near_x = fx < 0.5f ? x0 : x1;
                 const int near_y = fy < 0.5f ? y0 : y1;
                 valid = valid_mask ? valid_mask[static_cast<size_t>(near_y) * width + near_x] : 255;
-                for (int c = 0; c < 3; ++c) {
-                    const float top = lens_rgb[(static_cast<size_t>(y0) * width + x0) * 3 + c] * (1.0f - fx) +
-                                      lens_rgb[(static_cast<size_t>(y0) * width + x1) * 3 + c] * fx;
-                    const float bottom = lens_rgb[(static_cast<size_t>(y1) * width + x0) * 3 + c] * (1.0f - fx) +
-                                         lens_rgb[(static_cast<size_t>(y1) * width + x1) * 3 + c] * fx;
-                    rgb[c] = top * (1.0f - fy) + bottom * fy;
+                if (!kPlanarNchw || valid_mask == nullptr) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float top = lens_rgb[(static_cast<size_t>(y0) * width + x0) * 3 + c] * (1.0f - fx) +
+                                          lens_rgb[(static_cast<size_t>(y0) * width + x1) * 3 + c] * fx;
+                        const float bottom = lens_rgb[(static_cast<size_t>(y1) * width + x0) * 3 + c] * (1.0f - fx) +
+                                             lens_rgb[(static_cast<size_t>(y1) * width + x1) * 3 + c] * fx;
+                        rgb[c] = top * (1.0f - fy) + bottom * fy;
+                    }
+                } else if (valid >= 128) {
+                    // Valid-tap-only bilinear sampling so masked black corners/operator masks never bleed into valid borders.
+                    const size_t idx00 = static_cast<size_t>(y0) * width + x0;
+                    const size_t idx10 = static_cast<size_t>(y0) * width + x1;
+                    const size_t idx01 = static_cast<size_t>(y1) * width + x0;
+                    const size_t idx11 = static_cast<size_t>(y1) * width + x1;
+                    const float w00 = (valid_mask[idx00] >= 128) ? ((1.0f - fx) * (1.0f - fy)) : 0.0f;
+                    const float w10 = (valid_mask[idx10] >= 128) ? (fx * (1.0f - fy)) : 0.0f;
+                    const float w01 = (valid_mask[idx01] >= 128) ? ((1.0f - fx) * fy) : 0.0f;
+                    const float w11 = (valid_mask[idx11] >= 128) ? (fx * fy) : 0.0f;
+                    const float wsum = w00 + w10 + w01 + w11;
+                    if (wsum > 0.0f) {
+                        const float inv_w = 1.0f / wsum;
+                        for (int c = 0; c < 3; ++c) {
+                            rgb[c] = (w00 * lens_rgb[idx00 * 3 + c] + w10 * lens_rgb[idx10 * 3 + c] +
+                                      w01 * lens_rgb[idx01 * 3 + c] + w11 * lens_rgb[idx11 * 3 + c]) *
+                                     inv_w;
+                        }
+                    }
+                } else {
+                    valid = 0;
                 }
             }
             for (int c = 0; c < 3; ++c) {
@@ -168,7 +191,10 @@ namespace lfs::preprocessing {
         __global__ void project_face_kernel(const Model model, const int width, const int height,
                                             const LensFace face, const float* __restrict__ face_depth_or_points,
                                             const float* __restrict__ face_normals,
-                                            const float* __restrict__ face_mask, float* __restrict__ distance,
+                                            const float* __restrict__ face_mask,
+                                            const uint8_t* __restrict__ face_valid_mask,
+                                            const uint8_t* __restrict__ grid_valid_mask,
+                                            float* __restrict__ distance,
                                             float* __restrict__ normal, float* __restrict__ weight) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= static_cast<size_t>(width) * height)
@@ -180,6 +206,8 @@ namespace lfs::preprocessing {
                 for (int c = 0; c < 3; ++c)
                     normal[3 * i + c] = 0.0f;
             }
+            if (grid_valid_mask != nullptr && grid_valid_mask[i] < 128)
+                return;
 
             glm::fvec3 ray;
             if (!pixel_ray(model, static_cast<float>(i % width) + 0.5f, static_cast<float>(i / width) + 0.5f, ray))
@@ -211,10 +239,14 @@ namespace lfs::preprocessing {
                     if (x < 0 || y < 0 || x >= size || y >= size)
                         continue;
                     const size_t t = static_cast<size_t>(y) * size + x;
+                    if (face_valid_mask != nullptr && face_valid_mask[t] < 128)
+                        continue;
                     const float z = kDirectDepth ? face_depth_or_points[t] : face_depth_or_points[3 * t + 2];
                     if (!(face_mask[t] >= 0.5f) || !(z > 0.0f) || !isfinite(z))
                         continue;
-                    const float w = (dx ? fx : 1.0f - fx) * (dy ? fy : 1.0f - fy) + 1.0e-6f;
+                    const float w = (dx ? fx : 1.0f - fx) * (dy ? fy : 1.0f - fy);
+                    if (!(w > 0.0f))
+                        continue;
                     z_sum += w * z;
                     tap_sum += w;
                     if (write_normal) {
@@ -222,11 +254,11 @@ namespace lfs::preprocessing {
                     }
                 }
             }
-            if (tap_sum <= 0.0f)
+            if (tap_sum < 0.25f)
                 return;
             const float t = fminf(edge / kBorderBand, 1.0f);
             distance[i] = z_sum / tap_sum / face_ray.z;
-            weight[i] = fmaxf(t * t * (3.0f - 2.0f * t), 1.0e-4f);
+            weight[i] = fmaxf(t * t * (3.0f - 2.0f * t) * tap_sum, 1.0e-4f);
             if (write_normal) {
                 const float n_len = glm::length(n_sum);
                 if (n_len > 0.0f) {
@@ -310,14 +342,15 @@ namespace lfs::preprocessing {
     }
 
     void sample_lens_face_nchw(const float* lens_rgb, const LensCamera& camera, const LensFace& face,
-                               float* face_nchw, cudaStream_t stream) {
+                               float* face_nchw, cudaStream_t stream,
+                               const uint8_t* valid_mask, uint8_t* face_mask) {
         const size_t pixels = static_cast<size_t>(face.size) * face.size;
         if (!pixels)
             return;
         with_lens_model(camera, [&](const auto& model) {
             using Model = std::decay_t<decltype(model)>;
             sample_face_kernel<Model, float, true><<<blocks_for(pixels), kThreads, 0, stream>>>(
-                model, lens_rgb, nullptr, camera.width, camera.height, face, face_nchw, nullptr);
+                model, lens_rgb, valid_mask, camera.width, camera.height, face, face_nchw, face_mask);
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "lens.sample_face_nchw");
     }
@@ -346,14 +379,15 @@ namespace lfs::preprocessing {
             using Model = std::decay_t<decltype(model)>;
             project_face_kernel<Model, false><<<blocks_for(pixels), kThreads, 0, stream>>>(
                 model, camera.width, camera.height, face, face_points, face_normals, face_mask,
-                distance, normal, weight);
+                nullptr, nullptr, distance, normal, weight);
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "lens.project_face");
     }
 
     void project_face_depth_to_lens(const LensCamera& camera, const LensFace& face,
                                     const float* face_depth, const float* face_normals, const float* face_mask,
-                                    float* distance, float* normal, float* weight, cudaStream_t stream) {
+                                    float* distance, float* normal, float* weight, cudaStream_t stream,
+                                    const uint8_t* face_valid_mask, const uint8_t* grid_valid_mask) {
         const size_t pixels = static_cast<size_t>(camera.width) * camera.height;
         if (!pixels)
             return;
@@ -361,7 +395,7 @@ namespace lfs::preprocessing {
             using Model = std::decay_t<decltype(model)>;
             project_face_kernel<Model, true><<<blocks_for(pixels), kThreads, 0, stream>>>(
                 model, camera.width, camera.height, face, face_depth, face_normals, face_mask,
-                distance, normal, weight);
+                face_valid_mask, grid_valid_mask, distance, normal, weight);
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "lens.project_face_depth");
     }

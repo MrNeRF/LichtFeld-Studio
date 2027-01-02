@@ -751,6 +751,563 @@ TEST(SlamSparseDepthCheck, UnrefinedLearnedCraterBetweenMvsLandmarksIsMaskedWhil
     EXPECT_EQ(mvs_kept, mvs_total);
 }
 
+namespace {
+    // Deterministic high-contrast cobblestone-like procedural texture on world (x, z).
+    uint8_t cobblestoneLuma(const double x, const double z) {
+        const double v = 128.0 +
+                         48.0 * std::sin(7.3 * x + 1.9 * z) * std::cos(6.1 * z - 2.3 * x) +
+                         32.0 * std::sin(17.1 * x - 11.7 * z) +
+                         24.0 * std::cos(23.5 * z + 13.9 * x);
+        return static_cast<uint8_t>(std::clamp(std::lround(v), 10L, 245L));
+    }
+
+    // Distinct high-contrast texture for a real foreground occluder object.
+    uint8_t occluderLuma(const double x, const double z) {
+        const double v = 128.0 +
+                         55.0 * std::cos(19.0 * x + 15.0 * z) +
+                         40.0 * std::sin(29.0 * x - 21.0 * z);
+        return static_cast<uint8_t>(std::clamp(std::lround(v), 10L, 245L));
+    }
+
+    // Renders a calibrated RGB image of the textured ground (and optional real 3D foreground slab).
+    lfs::core::Tensor renderGroundSceneRgb(const SparseCheckView& view,
+                                           const bool with_real_slab = false,
+                                           const double slab_y = kGround - 0.55) {
+        std::vector<uint8_t> rgb(size_t(kDepthWidth) * size_t(kDepthHeight) * 3, 128);
+        for (int v = 0; v < kDepthHeight; ++v) {
+            for (int u = 0; u < kDepthWidth; ++u) {
+                const glm::dvec3 ray =
+                    view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                uint8_t luma = 128;
+                bool hit_slab = false;
+                if (with_real_slab && ray.y > 0.02) {
+                    const double d_slab = (slab_y - view.center.y) / ray.y;
+                    if (d_slab > 0.5 && d_slab < 40.0) {
+                        const glm::dvec3 p = view.center + d_slab * ray;
+                        if (p.x >= -1.2 && p.x <= 1.2 && p.z >= 5.2 && p.z <= 8.2) {
+                            luma = occluderLuma(p.x, p.z);
+                            hit_slab = true;
+                        }
+                    }
+                }
+                if (!hit_slab && ray.y > 0.02) {
+                    const double d = (kGround - view.center.y) / ray.y;
+                    if (d > 0.5 && d < 60.0) {
+                        const glm::dvec3 p = view.center + d * ray;
+                        luma = cobblestoneLuma(p.x, p.z);
+                    }
+                }
+                const size_t off = (size_t(v) * size_t(kDepthWidth) + size_t(u)) * 3;
+                rgb[off + 0] = luma;
+                rgb[off + 1] = luma;
+                rgb[off + 2] = luma;
+            }
+        }
+        auto tensor = lfs::core::Tensor::empty(
+            {size_t(kDepthHeight), size_t(kDepthWidth), size_t{3}},
+            lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memcpy(tensor.ptr<uint8_t>(), rgb.data(), rgb.size());
+        return tensor;
+    }
+
+    std::vector<glm::dvec3> denseRoadLandmarks() {
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<double> uni(-1.0, 1.0);
+        std::vector<glm::dvec3> out;
+        out.reserve(16000);
+        for (int i = 0; i < 16000; ++i)
+            out.emplace_back(10.0 * uni(rng), kGround + 0.003 * uni(rng), 10.0 + 10.0 * uni(rng));
+        return out;
+    }
+} // namespace
+
+TEST(SlamSparseDepthCheck, TwoSidedCheckRejectsElevatedFalseRoadConfirmedByPhotometricZncc) {
+    // Models Astra-4's Volvo road failure: learned depth raises the road by +18 cm in a patch
+    // while triangulated landmarks sit within 3 mm of the real cobblestone road, and multi-view
+    // photographs confirm the lower road plane across independent baselines.
+    auto make_view = [](const double cx, const double cz, const double ts, const bool elevated_false_mound) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated_false_mound) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02) {
+                        const glm::dvec3 p_road = view.center + double(d) * ray;
+                        if (p_road.x >= -1.8 && p_road.x <= 1.8 && p_road.z >= 4.5 && p_road.z <= 9.5) {
+                            d = float((kGround - 0.18 - view.center.y) / ray.y);
+                        }
+                    }
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    const std::vector<SparseCheckView> views = {
+        make_view(-1.4, 0.0, 0.0, false),
+        make_view(-0.5, 0.3, 2.0, false),
+        make_view(0.0, 0.0, 4.0, true), // Bad view 1 with +18 cm elevated false road mound.
+        make_view(0.6, 0.2, 6.0, true), // Bad view 2 (independent baseline) with same false road mound.
+        make_view(1.3, 0.5, 8.0, false),
+        make_view(1.9, -0.2, 10.0, false),
+    };
+
+    const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+    EXPECT_EQ(check.contradictedViews(), 2u);
+    EXPECT_TRUE(check.contradicted(2));
+    EXPECT_TRUE(check.contradicted(3));
+    EXPECT_FALSE(check.contradicted(0));
+
+    // Verify 4-state votes directly: false mound pixel is InFrontOfSurface, clean road is SupportedSurface.
+    const auto bad_depth = views[2].depth();
+    const float mound_z = bad_depth.ptr<float>()[size_t(150) * size_t(kDepthWidth) + size_t(252)];
+    EXPECT_EQ(check.pixelVote(2, 252, 150, mound_z), lfs::slam::SparseDepthVote::InFrontOfSurface);
+    const auto good_depth = views[0].depth();
+    const float road_z = good_depth.ptr<float>()[size_t(150) * size_t(kDepthWidth) + size_t(252)];
+    EXPECT_EQ(check.pixelVote(0, 252, 150, road_z), lfs::slam::SparseDepthVote::SupportedSurface);
+
+    // Points inside the false mound (z in [4.9, 8.0], x in [-1.1, 1.1]) are rejected when >= 2
+    // independent bad views contradict them; points on the true road survive.
+    std::vector<float> false_mound_pts;
+    addSurface(false_mound_pts, views[2], 215, 290, 124, 170);
+    std::vector<float> true_road_pts;
+    addSurface(true_road_pts, views[0], 120, 380, 120, 230);
+    ASSERT_GT(false_mound_pts.size(), 150u);
+    EXPECT_GT(flagged(check, false_mound_pts), false_mound_pts.size() / 3 * 85 / 100);
+    EXPECT_EQ(flagged(check, true_road_pts), 0u);
+
+    const auto masked = check.maskDepth(2, bad_depth);
+    size_t mound_remaining = 0, mound_total = 0;
+    for (int v = 124; v < 170; ++v) {
+        for (int u = 215; u < 290; ++u) {
+            ++mound_total;
+            if (masked.ptr<float>()[size_t(v) * size_t(kDepthWidth) + size_t(u)] > 0.f)
+                ++mound_remaining;
+        }
+    }
+    EXPECT_LT(mound_remaining, mound_total / 10);
+    // Clean road below the mound (v in [195..225]) remains unmasked.
+    size_t clean_remaining = 0, clean_total = 0;
+    for (int v = 195; v < 225; ++v) {
+        for (int u = 215; u < 290; ++u) {
+            ++clean_total;
+            if (masked.ptr<float>()[size_t(v) * size_t(kDepthWidth) + size_t(u)] > 0.f)
+                ++clean_remaining;
+        }
+    }
+    EXPECT_EQ(clean_remaining, clean_total);
+}
+
+TEST(SlamSparseDepthCheck, InvalidOrOccludedDensePatchAbstainsInsteadOfScoringMinusOne) {
+    // Regression test for Astra P0.7: when the dense-hypothesis patch is masked/occluded in
+    // source views while the landmark-plane patch remains valid, comparison MUST abstain rather
+    // than substituting -1.0 for the missing dense patch.
+    auto make_view = [](const double cx, const double cz, const double ts, const bool elevated) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02) {
+                        const glm::dvec3 p_road = view.center + double(d) * ray;
+                        if (p_road.x >= -2.2 && p_road.x <= 2.2 && p_road.z >= 4.0 && p_road.z <= 10.0)
+                            d = float((kGround - 0.55 - view.center.y) / ray.y);
+                    }
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    const std::vector<SparseCheckView> base_views = {
+        make_view(-1.4, 0.0, 0.0, false),
+        make_view(-0.9, 0.2, 2.0, false),
+        make_view(0.0, 0.0, 4.0, true), // Reference view with +55 cm false elevation.
+        make_view(0.9, 0.2, 6.0, false),
+        make_view(1.4, 0.0, 8.0, false),
+    };
+    const auto landmarks = denseRoadLandmarks();
+    const auto bad_depth = base_views[2].depth();
+    const float mound_z = bad_depth.ptr<float>()[size_t(150) * size_t(kDepthWidth) + size_t(252)];
+
+    // Baseline without occlusion: cell (252, 150) IS verified as InFrontOfSurface.
+    const SparseDepthCheck unmasked_check(base_views, landmarks, {});
+    ASSERT_EQ(unmasked_check.pixelVote(2, 252, 150, mound_z), lfs::slam::SparseDepthVote::InFrontOfSurface);
+
+    // Mask out ONLY the dense-hypothesis projection in every source view while keeping the
+    // lower landmark-plane projection 100% valid and unmasked.
+    std::vector<SparseCheckView> occluded_views = base_views;
+    const auto& ref = base_views[2];
+    const glm::dvec3 ray_center =
+        ref.rotation * glm::dvec3((252.0 - ref.cx) / ref.fx, (150.0 - ref.cy) / ref.fy, 1.0);
+    const glm::dvec3 x_dense = ref.center + double(mound_z) * ray_center;
+    for (size_t s : {size_t{0}, size_t{1}, size_t{3}, size_t{4}}) {
+        auto mask = lfs::core::Tensor::empty(
+            {size_t(kDepthHeight), size_t(kDepthWidth)}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(mask.ptr<uint8_t>(), 255, mask.numel());
+        const glm::dmat3 w2c = glm::transpose(occluded_views[s].rotation);
+        const glm::dvec3 psd = w2c * (x_dense - occluded_views[s].center);
+        const int sdx = int(std::lround(occluded_views[s].fx * psd.x / psd.z + occluded_views[s].cx));
+        const int sdy = int(std::lround(occluded_views[s].fy * psd.y / psd.z + occluded_views[s].cy));
+        uint8_t* mp = mask.ptr<uint8_t>();
+        for (int yy = std::max(0, sdy - 8); yy <= std::min(kDepthHeight - 1, sdy + 8); ++yy) {
+            for (int xx = std::max(0, sdx - 8); xx <= std::min(kDepthWidth - 1, sdx + 8); ++xx)
+                mp[size_t(yy) * size_t(kDepthWidth) + size_t(xx)] = 0;
+        }
+        occluded_views[s].valid_mask = mask;
+    }
+
+    const SparseDepthCheck occluded_check(occluded_views, landmarks, {});
+    EXPECT_EQ(occluded_check.pixelVote(2, 252, 150, mound_z), lfs::slam::SparseDepthVote::Unknown);
+}
+
+TEST(SlamSparseDepthCheck, CloserForegroundObjectInSameCellAndHighConfidenceArePreserved) {
+    // Regression test for Astra P0.7:
+    // 1. Inside an 8x8 cell verified as InFrontOfSurface for an erroneous road band (~5.5 m),
+    //    a genuinely closer foreground object pixel (2.0 m) crossing the SAME 8x8 cell MUST survive.
+    // 2. High MVS confidence (>= 0.5) vetoes learned-depth InFrontOfSurface rejection.
+    auto make_view = [](const double cx, const double cz, const double ts, const bool elevated) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02) {
+                        const glm::dvec3 p_road = view.center + double(d) * ray;
+                        if (p_road.x >= -1.8 && p_road.x <= 1.8 && p_road.z >= 4.5 && p_road.z <= 9.5)
+                            d = float((kGround - 0.18 - view.center.y) / ray.y);
+                    }
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    std::vector<SparseCheckView> views = {
+        make_view(-1.2, 0.0, 0.0, false),
+        make_view(-0.4, 0.3, 2.0, false),
+        make_view(0.0, 0.0, 4.0, true),
+        make_view(0.6, 0.2, 6.0, false),
+        make_view(1.3, 0.5, 8.0, false),
+    };
+    const auto bad_depth = views[2].depth();
+    const size_t idx_fg = size_t(150) * size_t(kDepthWidth) + size_t(252);
+    const size_t idx_mound = size_t(150) * size_t(kDepthWidth) + size_t(253); // Same 8x8 cell [248..255, 144..151].
+    const float mound_z = bad_depth.ptr<float>()[idx_mound];
+
+    const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+    ASSERT_EQ(check.pixelVote(2, 253, 150, mound_z), lfs::slam::SparseDepthVote::InFrontOfSurface);
+    // Closer foreground depth (2.0 m) in the EXACT SAME 8x8 cell is outside the erroneous band -> Unknown!
+    EXPECT_EQ(check.pixelVote(2, 252, 150, 2.0f), lfs::slam::SparseDepthVote::Unknown);
+
+    auto mixed = bad_depth.clone();
+    mixed.ptr<float>()[idx_fg] = 2.0f;
+    const auto masked = check.maskDepth(2, mixed);
+    EXPECT_FLOAT_EQ(masked.ptr<float>()[idx_fg], 2.0f);
+    EXPECT_FLOAT_EQ(masked.ptr<float>()[idx_mound], 0.0f);
+
+    // Learned-depth confidence protection: strong MVS confidence (0.9) vetoes learned-grid rejection,
+    // while unrefined learned depth (confidence 0.0) in the same cell is still masked.
+    auto learned_views = views;
+    learned_views[2].learned_depth = views[2].depth;
+    learned_views[2].depth = views[0].depth; // Clean final MVS depth except at our tested pixels.
+    auto conf = lfs::core::Tensor::zeros({size_t(kDepthHeight), size_t(kDepthWidth)}, lfs::core::Device::CPU);
+    conf.ptr<float>()[idx_fg] = 0.9f;    // High measured MVS foreground confidence.
+    conf.ptr<float>()[idx_mound] = 0.0f; // Unrefined raw learned depth.
+    learned_views[2].confidence = conf;
+
+    const SparseDepthCheck learned_check(learned_views, denseRoadLandmarks(), {});
+    const auto learned_masked = learned_check.maskDepth(2, bad_depth);
+    EXPECT_FLOAT_EQ(learned_masked.ptr<float>()[idx_fg], bad_depth.ptr<float>()[idx_fg]);
+    EXPECT_FLOAT_EQ(learned_masked.ptr<float>()[idx_mound], 0.0f);
+}
+
+TEST(SlamSparseDepthCheck, SingleUnopposedContradictionCannotDeletePoint) {
+    // Regression test for Astra P0.7: a single contradicted view can mask its own depth map,
+    // but point-level deletion MUST require >= 2 independent contradicting views.
+    auto make_view = [](const double cx, const double cz, const double ts, const bool elevated) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02) {
+                        const glm::dvec3 p_road = view.center + double(d) * ray;
+                        if (p_road.x >= -1.8 && p_road.x <= 1.8 && p_road.z >= 4.5 && p_road.z <= 9.5)
+                            d = float((kGround - 0.18 - view.center.y) / ray.y);
+                    }
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    const std::vector<SparseCheckView> views = {
+        make_view(-1.2, 0.0, 0.0, false),
+        make_view(-0.4, 0.3, 2.0, false),
+        make_view(0.0, 0.0, 4.0, true), // ONLY ONE bad view.
+        make_view(0.6, 0.2, 6.0, false),
+        make_view(1.3, 0.5, 8.0, false),
+    };
+    const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+    ASSERT_EQ(check.contradictedViews(), 1u);
+    ASSERT_TRUE(check.contradicted(2));
+
+    std::vector<float> single_view_pts;
+    addSurface(single_view_pts, views[2], 215, 290, 124, 170);
+    ASSERT_GT(single_view_pts.size(), 150u);
+    EXPECT_EQ(flagged(check, single_view_pts), 0u);
+}
+
+TEST(SlamSparseDepthCheck, AuthoritativeLidarDepthIsExcludedAndVetoesDeletion) {
+    // Regression test for Astra P0.7: authoritative LiDAR views are completely excluded from
+    // contradiction rejection and veto point-level deletion even when multiple visual views disagree.
+    auto make_view = [](const double cx, const double cz, const double ts, const bool elevated,
+                        const bool lidar = false) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        view.authoritative_lidar = lidar;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02) {
+                        const glm::dvec3 p_road = view.center + double(d) * ray;
+                        if (p_road.x >= -1.8 && p_road.x <= 1.8 && p_road.z >= 4.5 && p_road.z <= 9.5)
+                            d = float((kGround - 0.18 - view.center.y) / ray.y);
+                    }
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    // 1. Authoritative LiDAR view itself is NEVER marked contradicted and maskDepth returns it untouched.
+    {
+        const std::vector<SparseCheckView> views = {
+            make_view(-1.2, 0.0, 0.0, false),
+            make_view(-0.4, 0.3, 2.0, false),
+            make_view(0.0, 0.0, 4.0, true, /*lidar=*/true),
+            make_view(0.6, 0.2, 6.0, false),
+            make_view(1.3, 0.5, 8.0, false),
+        };
+        const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+        EXPECT_FALSE(check.contradicted(2));
+        EXPECT_EQ(check.contradictedViews(), 0u);
+        const auto d = views[2].depth();
+        EXPECT_EQ(check.maskDepth(2, d).ptr<float>(), d.ptr<float>());
+    }
+
+    // 2. Authoritative LiDAR support vetoes point-level deletion even when 2 visual views contradict.
+    {
+        const std::vector<SparseCheckView> views = {
+            make_view(-1.4, 0.0, 0.0, false),
+            make_view(-0.5, 0.3, 2.0, false),
+            make_view(0.0, 0.0, 4.0, true, /*lidar=*/false),
+            make_view(0.6, 0.2, 6.0, true, /*lidar=*/false),
+            make_view(0.25, 0.1, 5.0, true, /*lidar=*/true), // Authoritative LiDAR confirms surface.
+            make_view(1.3, 0.5, 8.0, false),
+            make_view(1.9, -0.2, 10.0, false),
+        };
+        const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+        ASSERT_EQ(check.contradictedViews(), 2u);
+        ASSERT_FALSE(check.contradicted(4));
+        std::vector<float> lidar_supported_pts;
+        addSurface(lidar_supported_pts, views[2], 215, 290, 124, 170);
+        ASSERT_GT(lidar_supported_pts.size(), 150u);
+        EXPECT_EQ(flagged(check, lidar_supported_pts), 0u);
+    }
+}
+
+TEST(SlamSparseDepthCheck, GenuineTexturedForegroundOccluderIsPreserved) {
+    // A REAL textured slab sitting 55 cm above the road is photographed by all views.
+    // Even though triangulated road landmarks lie behind the slab, photometric ZNCC favors the
+    // real slab surface over the hidden road, so the slab MUST NOT be discarded.
+    constexpr double kSlabY = kGround - 0.55;
+    auto make_view = [&](const double cx, const double cz, const double ts) {
+        auto view = groundView(cx, cz);
+        view.timestamp = ts;
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/true, kSlabY);
+        view.rgb = [rgb] { return rgb; };
+        const auto base_d = view.depth();
+        auto scene_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+        const float* src = base_d.ptr<float>();
+        float* dst = scene_d.ptr<float>();
+        for (int v = 0; v < kDepthHeight; ++v) {
+            for (int u = 0; u < kDepthWidth; ++u) {
+                const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                const glm::dvec3 ray =
+                    view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                float d = src[i];
+                if (ray.y > 0.02) {
+                    const double d_slab = (kSlabY - view.center.y) / ray.y;
+                    if (d_slab > 0.5 && d_slab < 40.0) {
+                        const glm::dvec3 p = view.center + d_slab * ray;
+                        if (p.x >= -1.2 && p.x <= 1.2 && p.z >= 5.2 && p.z <= 8.2)
+                            d = float(d_slab);
+                    }
+                }
+                dst[i] = d;
+            }
+        }
+        view.depth = [scene_d] { return scene_d; };
+        return view;
+    };
+
+    const std::vector<SparseCheckView> views = {
+        make_view(-1.1, 0.0, 0.0),
+        make_view(-0.4, 0.2, 2.0),
+        make_view(0.0, 0.0, 4.0),
+        make_view(0.5, 0.2, 6.0),
+        make_view(1.1, 0.4, 8.0),
+    };
+
+    const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+    EXPECT_EQ(check.contradictedViews(), 0u);
+    const auto slab_depth = views[2].depth();
+    const float slab_z = slab_depth.ptr<float>()[size_t(120) * size_t(kDepthWidth) + size_t(252)];
+    EXPECT_NE(check.pixelVote(2, 252, 120, slab_z), lfs::slam::SparseDepthVote::InFrontOfSurface);
+    std::vector<float> slab_pts;
+    addSurface(slab_pts, views[2], 220, 284, 108, 134);
+    ASSERT_GT(slab_pts.size(), 90u);
+    EXPECT_EQ(flagged(check, slab_pts), 0u);
+}
+
+TEST(SlamSparseDepthCheck, MultiLayerLandmarksAndDuplicateBaselineAbstainFromFrontRejection) {
+    auto make_elevated = [](const double cx, const double cz, const bool elevated) {
+        auto view = groundView(cx, cz);
+        const auto rgb = renderGroundSceneRgb(view, /*with_real_slab=*/false);
+        view.rgb = [rgb] { return rgb; };
+        if (elevated) {
+            const auto base_d = view.depth();
+            auto mound_d = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+            const float* src = base_d.ptr<float>();
+            float* dst = mound_d.ptr<float>();
+            for (int v = 0; v < kDepthHeight; ++v) {
+                for (int u = 0; u < kDepthWidth; ++u) {
+                    const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+                    const glm::dvec3 ray =
+                        view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                    float d = src[i];
+                    if (d > 0.f && ray.y > 0.02)
+                        d = float((kGround - 0.18 - view.center.y) / ray.y);
+                    dst[i] = d;
+                }
+            }
+            view.depth = [mound_d] { return mound_d; };
+        }
+        return view;
+    };
+
+    // 1. Two nearly co-located source views provide only ONE independent baseline -> must abstain.
+    {
+        const std::vector<SparseCheckView> views = {
+            make_elevated(0.0, 0.0, true),
+            make_elevated(0.8, 0.0, false),
+            make_elevated(0.81, 0.0, false), // Same viewing angle (< 3 deg separation) as view 1.
+        };
+        const SparseDepthCheck check(views, denseRoadLandmarks(), {});
+        EXPECT_EQ(check.contradictedViews(), 0u);
+    }
+
+    // 2. Ambiguous multi-layer landmark neighborhood (50% at kGround, 50% at kGround + 0.6) -> must abstain.
+    {
+        auto multi_layer = denseRoadLandmarks();
+        for (size_t i = 0; i < multi_layer.size(); i += 2)
+            multi_layer[i].y += 0.60;
+        const std::vector<SparseCheckView> views = {
+            make_elevated(-1.0, 0.0, false),
+            make_elevated(0.0, 0.0, true),
+            make_elevated(1.0, 0.0, false),
+            make_elevated(1.5, 0.4, false),
+        };
+        const SparseDepthCheck check(views, multi_layer, {});
+        EXPECT_EQ(check.contradictedViews(), 0u);
+    }
+
+    // 3. Deterministic pairwise independence even when >16 early contradicting views are co-located
+    //    and only the 19th view provides the required >= 3 deg independent baseline!
+    {
+        std::vector<SparseCheckView> views_fwd;
+        views_fwd.push_back(make_elevated(-1.0, 0.0, false));
+        views_fwd.push_back(make_elevated(1.0, 0.0, false));
+        for (int k = 0; k < 18; ++k)
+            views_fwd.push_back(make_elevated(0.0 + 1e-4 * k, 0.0, true));
+        views_fwd.push_back(make_elevated(0.85, 0.35, true)); // Independent baseline contradicting view!
+        std::vector<SparseCheckView> views_rev(views_fwd.rbegin(), views_fwd.rend());
+
+        std::vector<float> mound_pts;
+        addSurface(mound_pts, views_fwd[2], 220, 284, 140, 165);
+        ASSERT_GT(mound_pts.size(), 90u);
+        const SparseDepthCheck check_fwd(views_fwd, denseRoadLandmarks(), {});
+        const SparseDepthCheck check_rev(views_rev, denseRoadLandmarks(), {});
+        const auto flags_fwd = check_fwd.contradictedPoints(mound_pts, {});
+        const auto flags_rev = check_rev.contradictedPoints(mound_pts, {});
+        EXPECT_EQ(flags_fwd, flags_rev);
+        const size_t n_flagged = std::count(flags_fwd.begin(), flags_fwd.end(), uint8_t{1});
+        EXPECT_GT(n_flagged, mound_pts.size() / 6);
+    }
+}
+
 TEST(SlamSrtMetadata, LegacyFlightReadoutsKeepHeightAndSignedSpeedSeparateFromGps) {
     const auto sample = parseDjiFlightSample(
         "F/2.8, SS 30.15, ISO 330, EV 0, DZOOM 1.000, GPS (-81.70, 43.73, 22), "

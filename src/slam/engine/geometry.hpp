@@ -113,6 +113,23 @@ namespace lfs::slam::engine {
         const Eigen::Vector3d& origin1, const Eigen::Vector3d& dir1_unit,
         const Eigen::Vector3d& origin2, const Eigen::Vector3d& dir2_unit);
 
+    // Exact physical rolling-shutter row-pose transformation preserving sensor lever arm T_sr during body rotation:
+    //   p_s(t0 + dt) = R_sr * (exp(-dt * [omega_rig]_x) * ((R_rw * X_w + t_rw) - dt * v_rig)) + t_sr
+    // Notice the lever arm c_s = -R_sr^T * t_sr rotates rigidly with the rig body rather than rotating
+    // around the sensor's optical center.
+    [[nodiscard]] inline Eigen::Vector3d transformPointRigRowPose(
+        const SE3& T_rw_mid,
+        const Eigen::Matrix3d& R_sr,
+        const Eigen::Vector3d& t_sr,
+        const Eigen::Vector3d& omega_rig,
+        const Eigen::Vector3d& v_rig,
+        const double dt,
+        const Eigen::Vector3d& X_w) {
+        const Eigen::Vector3d p_rig_mid = T_rw_mid * X_w;
+        const Eigen::Vector3d p_rig_t = expSO3(-omega_rig * dt) * (p_rig_mid - dt * v_rig);
+        return R_sr * p_rig_t + t_sr;
+    }
+
     // Convenience: triangulate from two rig poses T1_cw, T2_cw and rig-frame ray origins/directions.
     [[nodiscard]] TriangulatedPoint triangulateRigObservations(
         const SE3& T1_cw, const Eigen::Vector3d& rig_origin1, const Eigen::Vector3d& rig_dir1,

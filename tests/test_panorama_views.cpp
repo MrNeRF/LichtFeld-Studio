@@ -1778,9 +1778,27 @@ namespace {
         const auto fp_a = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 1600);
         const auto fp_b = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 4, 1600);
         const auto fp_c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 3200);
-        EXPECT_EQ(fp_a.version, 4);
+        EXPECT_EQ(fp_a.version, 6);
         EXPECT_EQ(fp_full.hash, fp_noop.hash);
         EXPECT_NE(fp_a.hash, fp_b.hash);
         EXPECT_NE(fp_a.hash, fp_c.hash);
+
+        // Schema v5 hashes mask policy so changing mode, inversion, or threshold invalidates cache.
+        const lfs::training::DepthAnchorMaskPolicy pol_none{
+            .mode = lfs::core::param::MaskMode::None, .invert_masks = false, .mask_threshold = 0.5f};
+        const lfs::training::DepthAnchorMaskPolicy pol_inv{
+            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = true, .mask_threshold = 0.5f};
+        const lfs::training::DepthAnchorMaskPolicy pol_thr{
+            .mode = lfs::core::param::MaskMode::Ignore, .invert_masks = false, .mask_threshold = 0.25f};
+        const lfs::training::DepthAnchorMaskPolicy pol_3c{
+            .mode = lfs::core::param::MaskMode::SegmentAndIgnore, .invert_masks = false, .mask_threshold = 0.5f};
+        const auto fp_none = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_none);
+        const auto fp_inv = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_inv);
+        const auto fp_thr = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_thr);
+        const auto fp_3c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0, pol_3c);
+        EXPECT_NE(fp_full.hash, fp_none.hash);
+        EXPECT_NE(fp_full.hash, fp_inv.hash);
+        EXPECT_NE(fp_full.hash, fp_thr.hash);
+        EXPECT_NE(fp_full.hash, fp_3c.hash);
     }
 } // namespace

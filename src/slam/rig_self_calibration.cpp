@@ -57,13 +57,140 @@ namespace lfs::slam {
             return 1.0 + 3.0 * k[0] * t2 + 5.0 * k[1] * t4 + 7.0 * k[2] * t6 + 9.0 * k[3] * t8;
         }
 
+        double thetaPoly5(const std::array<double, 5>& k, double theta) {
+            const double t2 = theta * theta;
+            return theta * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * (k[3] + t2 * k[4])))));
+        }
+
+        double thetaPoly5Deriv(const std::array<double, 5>& k, double theta) {
+            const double t2 = theta * theta;
+            const double t4 = t2 * t2;
+            const double t6 = t4 * t2;
+            const double t8 = t4 * t4;
+            const double t10 = t8 * t2;
+            return 1.0 + 3.0 * k[0] * t2 + 5.0 * k[1] * t4 + 7.0 * k[2] * t6 + 9.0 * k[3] * t8 + 11.0 * k[4] * t10;
+        }
+    } // namespace
+
+    // Exact projection and analytic Jacobians for ThetaPolynomial5Tangential.
+    // J_p: 2x3 d(uv)/d(p_s), J_intr: 2x10 d(uv)/d(fx, fy, cx, cy, k1, k2, k3, k4, p1, p2) holding k5 fixed.
+    bool projectTheta5WithJacobians(const rig::RigFrontendCamera& cam,
+                                    const Eigen::Vector3d& p_s,
+                                    Eigen::Vector2d& uv,
+                                    Eigen::Matrix<double, 2, 3>& J_p,
+                                    Eigen::Matrix<double, 2, 10>* J_intr) {
+        if (!p_s.allFinite())
+            return false;
+        const double x = p_s.x(), y = p_s.y(), z = p_s.z();
+        const double r2 = x * x + y * y;
+        const double n2 = r2 + z * z;
+        if (!(n2 > 1e-12))
+            return false;
+        const double r = std::sqrt(r2);
+        const double theta = std::atan2(r, z);
+        if (!std::isfinite(theta) || theta > cam.calibration.theta_max)
+            return false;
+
+        const auto& k = cam.calibration.theta_polynomial5;
+        const double p1 = cam.calibration.theta_tangential[0];
+        const double p2 = cam.calibration.theta_tangential[1];
+        const double fx = cam.calibration.camera_matrix(0, 0);
+        const double fy = cam.calibration.camera_matrix(1, 1);
+        const double cx = cam.calibration.camera_matrix(0, 2);
+        const double cy = cam.calibration.camera_matrix(1, 2);
+        const double sx = cam.image.scale_x;
+        const double sy = cam.image.scale_y;
+        const double ox = cam.image.offset_x;
+        const double oy = cam.image.offset_y;
+
+        const double t2 = theta * theta;
+        const double rho = thetaPoly5(k, theta);
+        const double drho = thetaPoly5Deriv(k, theta);
+        if (!std::isfinite(rho) || !std::isfinite(drho) || !(drho > 1e-4))
+            return false;
+
+        double qx = 0.0, qy = 0.0;
+        Eigen::Matrix<double, 2, 3> J_q;
+        if (r > 1e-8) {
+            const double inv_r = 1.0 / r;
+            const double q = rho * inv_r;
+            qx = q * x;
+            qy = q * y;
+            const double A = (drho * z / n2 - q) / r2;
+            J_q(0, 0) = q + A * x * x;
+            J_q(0, 1) = A * x * y;
+            J_q(0, 2) = -x * drho / n2;
+            J_q(1, 0) = A * x * y;
+            J_q(1, 1) = q + A * y * y;
+            J_q(1, 2) = -y * drho / n2;
+        } else {
+            if (!(z > 1e-8))
+                return false;
+            const double inv_z = 1.0 / z;
+            qx = x * inv_z;
+            qy = y * inv_z;
+            J_q << inv_z, 0.0, -x * inv_z * inv_z,
+                0.0, inv_z, -y * inv_z * inv_z;
+        }
+
+        // Brown-Conrady tangential distortion applied after radial KB polynomial (matches rig_camera.cpp).
+        const double rq2 = qx * qx + qy * qy;
+        const double un = qx + 2.0 * p1 * qx * qy + p2 * (rq2 + 2.0 * qx * qx);
+        const double vn = qy + p1 * (rq2 + 2.0 * qy * qy) + 2.0 * p2 * qx * qy;
+
+        Eigen::Matrix2d J_dist;
+        J_dist(0, 0) = 1.0 + 2.0 * p1 * qy + 6.0 * p2 * qx;
+        J_dist(0, 1) = 2.0 * p1 * qx + 2.0 * p2 * qy;
+        J_dist(1, 0) = J_dist(0, 1);
+        J_dist(1, 1) = 1.0 + 6.0 * p1 * qy + 2.0 * p2 * qx;
+
+        uv.x() = sx * (fx * un + cx) + ox;
+        uv.y() = sy * (fy * vn + cy) + oy;
+        if (!uv.allFinite())
+            return false;
+
+        Eigen::Matrix2d J_uv_q;
+        J_uv_q.row(0) = (sx * fx) * J_dist.row(0);
+        J_uv_q.row(1) = (sy * fy) * J_dist.row(1);
+        J_p = J_uv_q * J_q;
+        if (!J_p.allFinite())
+            return false;
+
+        if (J_intr) {
+            J_intr->setZero();
+            (*J_intr)(0, 0) = sx * un;
+            (*J_intr)(1, 1) = sy * vn;
+            (*J_intr)(0, 2) = sx;
+            (*J_intr)(1, 3) = sy;
+            if (r > 1e-8) {
+                const Eigen::Vector2d dir_xy(x / r, y / r);
+                const Eigen::Vector2d d_uv_drho = J_uv_q * dir_xy;
+                double tp = theta * t2; // theta^3
+                for (int m = 0; m < 4; ++m) {
+                    (*J_intr)(0, 4 + m) = d_uv_drho.x() * tp;
+                    (*J_intr)(1, 4 + m) = d_uv_drho.y() * tp;
+                    tp *= t2;
+                }
+            }
+            (*J_intr)(0, 8) = sx * fx * (2.0 * qx * qy);
+            (*J_intr)(1, 8) = sy * fy * (rq2 + 2.0 * qy * qy);
+            (*J_intr)(0, 9) = sx * fx * (rq2 + 2.0 * qx * qx);
+            (*J_intr)(1, 9) = sy * fy * (2.0 * qx * qy);
+            if (!J_intr->allFinite())
+                return false;
+        }
+        return true;
+    }
+
+    namespace {
+
         // Exact projection and analytic Jacobians for ThetaPolynomial4.
-        // J_p: 2x3 d(uv)/d(p_s), J_intr: 2x8 d(uv)/d(fx, fy, cx, cy, k1, k2, k3, k4).
+        // J_p: 2x3 d(uv)/d(p_s), J_intr: 2x10 d(uv)/d(fx, fy, cx, cy, k1, k2, k3, k4, 0, 0).
         bool projectTheta4WithJacobians(const rig::RigFrontendCamera& cam,
                                         const Eigen::Vector3d& p_s,
                                         Eigen::Vector2d& uv,
                                         Eigen::Matrix<double, 2, 3>& J_p,
-                                        Eigen::Matrix<double, 2, 8>* J_intr) {
+                                        Eigen::Matrix<double, 2, 10>* J_intr) {
             if (!p_s.allFinite())
                 return false;
             const double x = p_s.x(), y = p_s.y(), z = p_s.z();
@@ -149,14 +276,17 @@ namespace lfs::slam {
         }
 
         // General projection & 2x3 point Jacobian for any rig LensModel (analytic for ThetaPolynomial4,
-        // central finite difference for ThetaPolynomial5Tangential / Insta360Unified).
+        // ThetaPolynomial5Tangential, and Insta360Unified).
         bool projectAnyWithPointJacobian(const rig::RigFrontendCamera& cam,
                                          const Eigen::Vector3d& p_s,
                                          Eigen::Vector2d& uv,
                                          Eigen::Matrix<double, 2, 3>& J_p,
-                                         Eigen::Matrix<double, 2, 8>* J_intr) {
+                                         Eigen::Matrix<double, 2, 10>* J_intr) {
             if (cam.calibration.model == rig::LensModel::ThetaPolynomial4) {
                 return projectTheta4WithJacobians(cam, p_s, uv, J_p, J_intr);
+            }
+            if (cam.calibration.model == rig::LensModel::ThetaPolynomial5Tangential) {
+                return projectTheta5WithJacobians(cam, p_s, uv, J_p, J_intr);
             }
             const double norm = p_s.norm();
             if (!(norm > 1e-6) || !p_s.allFinite())
@@ -211,8 +341,10 @@ namespace lfs::slam {
             return delta / std::sqrt(r2);
         }
 
-        bool theta4IntrinsicsPhysicallyValid(const rig::RigFrontendCamera& cam) {
-            if (cam.calibration.model != rig::LensModel::ThetaPolynomial4)
+        bool thetaIntrinsicsPhysicallyValid(const rig::RigFrontendCamera& cam) {
+            const bool is_t4 = cam.calibration.model == rig::LensModel::ThetaPolynomial4;
+            const bool is_t5 = cam.calibration.model == rig::LensModel::ThetaPolynomial5Tangential;
+            if (!is_t4 && !is_t5)
                 return true;
             const double fx = cam.calibration.camera_matrix(0, 0);
             const double fy = cam.calibration.camera_matrix(1, 1);
@@ -228,16 +360,49 @@ namespace lfs::slam {
                 return false;
             if (cx < 0.2 * w || cx > 0.8 * w || cy < 0.2 * h || cy > 0.8 * h)
                 return false;
-            const auto& k = cam.calibration.theta_polynomial;
-            for (double v : k)
-                if (!std::isfinite(v) || std::abs(v) > 2.5)
-                    return false;
-            // Verify strict monotonicity up to theta_max.
             const double tmax = std::clamp(cam.calibration.theta_max, 0.5, 2.05);
-            for (int step = 1; step <= 64; ++step) {
-                const double th = tmax * double(step) / 64.0;
-                if (thetaPoly4Deriv(k, th) <= 0.05)
-                    return false;
+            if (is_t4) {
+                const auto& k = cam.calibration.theta_polynomial;
+                for (double v : k)
+                    if (!std::isfinite(v) || std::abs(v) > 2.5)
+                        return false;
+                for (int step = 1; step <= 64; ++step) {
+                    const double th = tmax * double(step) / 64.0;
+                    if (thetaPoly4Deriv(k, th) <= 0.05)
+                        return false;
+                }
+            } else {
+                const auto& k = cam.calibration.theta_polynomial5;
+                for (double v : k)
+                    if (!std::isfinite(v) || std::abs(v) > 2.5)
+                        return false;
+                for (double p : cam.calibration.theta_tangential)
+                    if (!std::isfinite(p) || std::abs(p) > 0.05)
+                        return false;
+                const double p1 = cam.calibration.theta_tangential[0];
+                const double p2 = cam.calibration.theta_tangential[1];
+                for (int step = 1; step <= 64; ++step) {
+                    const double th = tmax * double(step) / 64.0;
+                    const double drho = thetaPoly5Deriv(k, th);
+                    const double rho = thetaPoly5(k, th);
+                    if (!std::isfinite(drho) || !std::isfinite(rho) || drho <= 0.05 || rho <= 0.0)
+                        return false;
+                    // Validate full 2D distortion Jacobian across azimuths so tangential terms cannot fold
+                    // the image map anywhere inside the lens aperture.
+                    if ((step & 3) == 0 || step == 64) {
+                        for (int az = 0; az < 8; ++az) {
+                            const double phi = double(az) * (0.25 * std::numbers::pi);
+                            const double qx = rho * std::cos(phi);
+                            const double qy = rho * std::sin(phi);
+                            const double j00 = 1.0 + 2.0 * p1 * qy + 6.0 * p2 * qx;
+                            const double j01 = 2.0 * p1 * qx + 2.0 * p2 * qy;
+                            const double j11 = 1.0 + 6.0 * p1 * qy + 2.0 * p2 * qx;
+                            const double det = j00 * j11 - j01 * j01;
+                            if (!std::isfinite(det) || det <= 0.15 || j00 <= 0.15 || j11 <= 0.15)
+                                return false;
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -1857,13 +2022,40 @@ namespace lfs::slam {
             theta_mono = th;
         }
         if (!(theta_mono > 0.5))
-            return 1.5;
+            return 0.0;
         if (!(rho_limit > 0.0) || !std::isfinite(rho_limit) || thetaPoly4(k, theta_mono) <= rho_limit)
             return theta_mono;
         double lo = 0.0, hi = theta_mono;
         for (int iter = 0; iter < 48; ++iter) {
             const double mid = 0.5 * (lo + hi);
             if (thetaPoly4(k, mid) < rho_limit)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return std::clamp(0.5 * (lo + hi), 0.5, theta_mono);
+    }
+
+    double computeMonotonicThetaMax5(const std::array<double, 5>& k, double rho_limit, double hard_max) {
+        const double cap = std::clamp(hard_max, 0.6, 2.2);
+        double theta_mono = 0.0;
+        constexpr int kSteps = 256;
+        for (int i = 1; i <= kSteps; ++i) {
+            const double th = cap * double(i) / double(kSteps);
+            const double d = thetaPoly5Deriv(k, th);
+            const double r = thetaPoly5(k, th);
+            if (!std::isfinite(d) || !std::isfinite(r) || d <= 0.08 || r <= 0.0)
+                break;
+            theta_mono = th;
+        }
+        if (!(theta_mono > 0.5))
+            return 0.0;
+        if (!(rho_limit > 0.0) || !std::isfinite(rho_limit) || thetaPoly5(k, theta_mono) <= rho_limit)
+            return theta_mono;
+        double lo = 0.0, hi = theta_mono;
+        for (int iter = 0; iter < 48; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            if (thetaPoly5(k, mid) < rho_limit)
                 lo = mid;
             else
                 hi = mid;
@@ -1892,13 +2084,36 @@ namespace lfs::slam {
         const int ext_offset = (ext_dim > 0) ? dim_c : -1;
         dim_c += ext_dim;
 
+        auto lens_k = [](const rig::LensCalibration& c, int m) -> double {
+            return (c.model == rig::LensModel::ThetaPolynomial5Tangential)
+                       ? c.theta_polynomial5[size_t(m)]
+                       : c.theta_polynomial[size_t(m)];
+        };
+        auto lens_k_mut = [](rig::LensCalibration& c, int m) -> double& {
+            return (c.model == rig::LensModel::ThetaPolynomial5Tangential)
+                       ? c.theta_polynomial5[size_t(m)]
+                       : c.theta_polynomial[size_t(m)];
+        };
+        auto lens_rho = [](const rig::LensCalibration& c, double th) -> double {
+            return (c.model == rig::LensModel::ThetaPolynomial5Tangential)
+                       ? thetaPoly5(c.theta_polynomial5, th)
+                       : thetaPoly4(c.theta_polynomial, th);
+        };
+
         std::array<int, 2> intr_offset{-1, -1};
-        const int intr_dim_per_lens = opts.optimize_k3_k4 ? 8 : 6;
+        std::array<int, 2> intr_dim{0, 0};
         if (opts.optimize_intrinsics) {
             for (unsigned s = 0; s < 2; ++s) {
-                if (problem.cameras[s].calibration.model == rig::LensModel::ThetaPolynomial4 && lens_obs[s] >= 30) {
+                const auto m = problem.cameras[s].calibration.model;
+                const bool is_t5 = (m == rig::LensModel::ThetaPolynomial5Tangential);
+                const bool supported_theta = (m == rig::LensModel::ThetaPolynomial4 || is_t5);
+                if (supported_theta && lens_obs[s] >= 30) {
                     intr_offset[s] = dim_c;
-                    dim_c += intr_dim_per_lens;
+                    const int dim = (is_t5 && opts.optimize_k3_k4 && opts.optimize_tangential)
+                                        ? 10
+                                        : (opts.optimize_k3_k4 ? 8 : 6);
+                    intr_dim[s] = dim;
+                    dim_c += dim;
                 }
             }
         }
@@ -1936,6 +2151,11 @@ namespace lfs::slam {
         const double w_twin_scale = std::max(1.0, double(std::min(lens_obs[0], lens_obs[1])) / 200.0);
         const double w_rot_obs_scale = std::max(1.0, double(lens_obs[1]) / 10.0);
 
+        // Fixed-population cost evaluation: invalid/dropped rim projections incur a heavy penalty
+        // rather than vanishing from the objective, so calibration can never win by dropping rim observations.
+        const double invalid_proj_err_px = std::max(100.0, 50.0 * opts.huber_delta_px);
+        const double invalid_proj_cost = huberCost(invalid_proj_err_px * invalid_proj_err_px, opts.huber_delta_px);
+
         auto eval_state = [&](const std::array<rig::RigFrontendCamera, 2>& cams,
                               const std::vector<engine::SE3>& poses,
                               const std::vector<Eigen::Vector3d>& pts,
@@ -1943,12 +2163,14 @@ namespace lfs::slam {
                               double& rmse_px,
                               std::array<double, 2>& med_px,
                               std::array<double, 2>& p90_px,
-                              std::array<size_t, 2>& counts) {
+                              std::array<size_t, 2>& counts,
+                              std::array<size_t, 2>& dropped_counts) {
             total_cost = 0.0;
             double sq_sum = 0.0;
-            size_t total_valid = 0;
+            size_t total_scored = 0;
             std::array<std::vector<double>, 2> errs;
             counts = {0, 0};
+            dropped_counts = {0, 0};
             for (const auto& obs : problem.observations) {
                 if (obs.lens >= 2 || obs.pose_index < 0 || size_t(obs.pose_index) >= poses.size() ||
                     obs.point_index < 0 || size_t(obs.point_index) >= pts.size())
@@ -1957,14 +2179,26 @@ namespace lfs::slam {
                 const Eigen::Vector3d p_rig = poses[obs.pose_index] * pts[obs.point_index];
                 const Eigen::Vector3d p_s = cam.R_sr * p_rig + cam.t_sr;
                 Eigen::Vector2d uv;
-                if (!projectPixelOnly(cam, p_s, uv))
+                if (!projectPixelOnly(cam, p_s, uv)) {
+                    total_cost += obs.weight * invalid_proj_cost;
+                    sq_sum += invalid_proj_err_px * invalid_proj_err_px;
+                    ++total_scored;
+                    ++dropped_counts[obs.lens];
+                    errs[obs.lens].push_back(invalid_proj_err_px);
                     continue;
+                }
                 const double e2 = (uv - obs.pixel).squaredNorm();
-                if (!std::isfinite(e2))
+                if (!std::isfinite(e2)) {
+                    total_cost += obs.weight * invalid_proj_cost;
+                    sq_sum += invalid_proj_err_px * invalid_proj_err_px;
+                    ++total_scored;
+                    ++dropped_counts[obs.lens];
+                    errs[obs.lens].push_back(invalid_proj_err_px);
                     continue;
+                }
                 total_cost += obs.weight * huberCost(e2, opts.huber_delta_px);
                 sq_sum += e2;
-                ++total_valid;
+                ++total_scored;
                 ++counts[obs.lens];
                 errs[obs.lens].push_back(std::sqrt(e2));
             }
@@ -1975,8 +2209,10 @@ namespace lfs::slam {
             if (opts.optimize_intrinsics && opts.optimize_k3_k4 && opts.high_order_k_reg > 0.0) {
                 for (unsigned s = 0; s < 2; ++s) {
                     if (intr_offset[s] >= 0) {
-                        const auto& k = cams[s].calibration.theta_polynomial;
-                        total_cost += 0.5 * opts.high_order_k_reg * (k[2] * k[2] + k[3] * k[3]);
+                        const auto& c = cams[s].calibration;
+                        const double dk2 = lens_k(c, 2) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][2] : 0.0);
+                        const double dk3 = lens_k(c, 3) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][3] : 0.0);
+                        total_cost += 0.5 * opts.high_order_k_reg * (dk2 * dk2 + dk3 * dk3);
                     }
                 }
             }
@@ -1990,13 +2226,20 @@ namespace lfs::slam {
                         const double sig = opts.k_prior_sigma[m];
                         if (sig > 1e-6) {
                             const double wm = w_obs_scale[s] / (sig * sig);
-                            total_cost += 0.5 * wm * c.theta_polynomial[m] * c.theta_polynomial[m];
+                            const double dk = lens_k(c, m) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][m] : 0.0);
+                            total_cost += 0.5 * wm * dk * dk;
                         }
                     }
                     if (opts.aspect_ratio_sigma_px > 1e-6) {
                         const double wa = w_obs_scale[s] / (opts.aspect_ratio_sigma_px * opts.aspect_ratio_sigma_px);
                         const double d = c.camera_matrix(0, 0) - c.camera_matrix(1, 1);
                         total_cost += 0.5 * wa * d * d;
+                    }
+                    if (intr_dim[s] >= 10 && opts.tangential_prior_sigma > 1e-6) {
+                        const double wp = w_obs_scale[s] / (opts.tangential_prior_sigma * opts.tangential_prior_sigma);
+                        const double p1 = c.theta_tangential[0];
+                        const double p2 = c.theta_tangential[1];
+                        total_cost += 0.5 * wp * (p1 * p1 + p2 * p2);
                     }
                 }
                 if (opts.use_twin_lens_prior && intr_offset[0] >= 0 && intr_offset[1] >= 0) {
@@ -2012,7 +2255,7 @@ namespace lfs::slam {
                         const double sig = opts.twin_k_sigma[m];
                         if (sig > 1e-6) {
                             const double wk = w_twin_scale / (sig * sig);
-                            const double dk = c0.theta_polynomial[m] - c1.theta_polynomial[m];
+                            const double dk = lens_k(c0, m) - lens_k(c1, m);
                             total_cost += 0.5 * wk * dk * dk;
                         }
                     }
@@ -2023,7 +2266,7 @@ namespace lfs::slam {
                     if (intr_offset[s] < 0 || !(opts.coverage_disk_radius_px[s] > 0.0))
                         continue;
                     const auto& c = cams[s].calibration;
-                    const double rho = thetaPoly4(c.theta_polynomial, std::numbers::pi / 2.0);
+                    const double rho = lens_rho(c, std::numbers::pi / 2.0);
                     const double w = w_obs_scale[s] / (opts.coverage_sigma_px * opts.coverage_sigma_px);
                     for (int axis = 0; axis < 2; ++axis) {
                         const double excess =
@@ -2060,7 +2303,7 @@ namespace lfs::slam {
                     }
                 }
             }
-            rmse_px = total_valid ? std::sqrt(sq_sum / double(total_valid)) : 0.0;
+            rmse_px = total_scored ? std::sqrt(sq_sum / double(total_scored)) : 0.0;
             for (unsigned s = 0; s < 2; ++s) {
                 med_px[s] = quantileValue(errs[s], 0.5);
                 p90_px[s] = quantileValue(std::move(errs[s]), 0.9);
@@ -2068,8 +2311,11 @@ namespace lfs::slam {
         };
 
         double curr_cost = 0.0;
+        std::array<size_t, 2> curr_dropped{0, 0};
         eval_state(problem.cameras, problem.poses_rw, problem.points_w,
-                   curr_cost, res.initial_rmse_px, res.median_reproj_px, res.p90_reproj_px, res.inlier_observations);
+                   curr_cost, res.initial_rmse_px, res.median_reproj_px, res.p90_reproj_px,
+                   res.inlier_observations, curr_dropped);
+        res.dropped_observations = curr_dropped;
         res.final_rmse_px = res.initial_rmse_px;
 
         if (dim_c == 0 && !opts.optimize_points)
@@ -2092,13 +2338,13 @@ namespace lfs::slam {
 
         struct SparseCpBlock {
             int col_offset = 0;
-            int rows = 0; // 3, 6, or 8
-            Eigen::Matrix<double, 8, 3> block = Eigen::Matrix<double, 8, 3>::Zero();
+            int rows = 0; // 3, 6, 8, or 10
+            Eigen::Matrix<double, 10, 3> block = Eigen::Matrix<double, 10, 3>::Zero();
         };
         std::vector<std::vector<SparseCpBlock>> H_cp(n_points);
 
         auto add_cp_block = [](std::vector<SparseCpBlock>& blocks, int offset, int rows,
-                               const Eigen::Matrix<double, 8, 3>& val) {
+                               const Eigen::Matrix<double, 10, 3>& val) {
             for (auto& b : blocks) {
                 if (b.col_offset == offset) {
                     b.block.topRows(rows) += val.topRows(rows);
@@ -2135,7 +2381,7 @@ namespace lfs::slam {
 
                     Eigen::Vector2d uv;
                     Eigen::Matrix<double, 2, 3> J_ps;
-                    Eigen::Matrix<double, 2, 8> J_intr_full;
+                    Eigen::Matrix<double, 2, 10> J_intr_full;
                     const bool want_intr = (intr_offset[obs.lens] >= 0);
                     if (!projectAnyWithPointJacobian(cam, p_s, uv, J_ps, want_intr ? &J_intr_full : nullptr))
                         continue;
@@ -2150,7 +2396,7 @@ namespace lfs::slam {
                     struct ActiveBlock {
                         int offset = 0;
                         int dim = 0;
-                        Eigen::Matrix<double, 2, 8> J = Eigen::Matrix<double, 2, 8>::Zero();
+                        Eigen::Matrix<double, 2, 10> J = Eigen::Matrix<double, 2, 10>::Zero();
                     };
                     std::array<ActiveBlock, 3> blocks;
                     int n_blocks = 0;
@@ -2169,8 +2415,8 @@ namespace lfs::slam {
                     if (want_intr) {
                         auto& b = blocks[n_blocks++];
                         b.offset = intr_offset[obs.lens];
-                        b.dim = intr_dim_per_lens;
-                        b.J.leftCols(intr_dim_per_lens) = J_intr_full.leftCols(intr_dim_per_lens);
+                        b.dim = intr_dim[obs.lens];
+                        b.J.leftCols(b.dim) = J_intr_full.leftCols(b.dim);
                     }
                     if (pose_offset[obs.pose_index] >= 0) {
                         auto& b = blocks[n_blocks++];
@@ -2201,7 +2447,7 @@ namespace lfs::slam {
                         H_pp[pt_idx].noalias() += w * (J_x.transpose() * J_x);
                         g_p[pt_idx].noalias() -= w * (J_x.transpose() * r);
                         for (int a = 0; a < n_blocks; ++a) {
-                            Eigen::Matrix<double, 8, 3> cp = Eigen::Matrix<double, 8, 3>::Zero();
+                            Eigen::Matrix<double, 10, 3> cp = Eigen::Matrix<double, 10, 3>::Zero();
                             cp.topRows(blocks[a].dim).noalias() = w * (blocks[a].J.leftCols(blocks[a].dim).transpose() * J_x);
                             add_cp_block(H_cp[pt_idx], blocks[a].offset, blocks[a].dim, cp);
                         }
@@ -2224,11 +2470,13 @@ namespace lfs::slam {
             if (opts.optimize_intrinsics && opts.optimize_k3_k4 && opts.high_order_k_reg > 0.0) {
                 for (unsigned s = 0; s < 2; ++s) {
                     if (intr_offset[s] >= 0) {
-                        const auto& k = problem.cameras[s].calibration.theta_polynomial;
+                        const auto& c = problem.cameras[s].calibration;
+                        const double dk2 = lens_k(c, 2) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][2] : 0.0);
+                        const double dk3 = lens_k(c, 3) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][3] : 0.0);
                         H_cc(intr_offset[s] + 6, intr_offset[s] + 6) += opts.high_order_k_reg;
                         H_cc(intr_offset[s] + 7, intr_offset[s] + 7) += opts.high_order_k_reg;
-                        g_c(intr_offset[s] + 6) -= opts.high_order_k_reg * k[2];
-                        g_c(intr_offset[s] + 7) -= opts.high_order_k_reg * k[3];
+                        g_c(intr_offset[s] + 6) -= opts.high_order_k_reg * dk2;
+                        g_c(intr_offset[s] + 7) -= opts.high_order_k_reg * dk3;
                     }
                 }
             }
@@ -2243,8 +2491,9 @@ namespace lfs::slam {
                         const double sig = opts.k_prior_sigma[m];
                         if (sig > 1e-6) {
                             const double wm = w_obs_scale[s] / (sig * sig);
+                            const double dk = lens_k(c, m) - (opts.use_factory_k_prior ? opts.k_prior_ref[s][m] : 0.0);
                             H_cc(off + 4 + m, off + 4 + m) += wm;
-                            g_c(off + 4 + m) -= wm * c.theta_polynomial[m];
+                            g_c(off + 4 + m) -= wm * dk;
                         }
                     }
                     if (opts.aspect_ratio_sigma_px > 1e-6) {
@@ -2256,6 +2505,13 @@ namespace lfs::slam {
                         H_cc(off + 1, off + 0) -= wa;
                         g_c(off + 0) -= wa * d;
                         g_c(off + 1) += wa * d;
+                    }
+                    if (intr_dim[s] >= 10 && opts.tangential_prior_sigma > 1e-6) {
+                        const double wp = w_obs_scale[s] / (opts.tangential_prior_sigma * opts.tangential_prior_sigma);
+                        H_cc(off + 8, off + 8) += wp;
+                        H_cc(off + 9, off + 9) += wp;
+                        g_c(off + 8) -= wp * c.theta_tangential[0];
+                        g_c(off + 9) -= wp * c.theta_tangential[1];
                     }
                 }
                 if (opts.use_twin_lens_prior && intr_offset[0] >= 0 && intr_offset[1] >= 0) {
@@ -2281,7 +2537,7 @@ namespace lfs::slam {
                         if (sig > 1e-6) {
                             const double wk = w_twin_scale / (sig * sig);
                             add_diff_prior(o0 + 4 + m, o1 + 4 + m,
-                                           c0.theta_polynomial[m] - c1.theta_polynomial[m], wk);
+                                           lens_k(c0, m) - lens_k(c1, m), wk);
                         }
                     }
                 }
@@ -2294,7 +2550,7 @@ namespace lfs::slam {
                     if (off < 0 || !(opts.coverage_disk_radius_px[s] > 0.0))
                         continue;
                     const auto& c = problem.cameras[s].calibration;
-                    const double rho = thetaPoly4(c.theta_polynomial, th);
+                    const double rho = lens_rho(c, th);
                     const double w = w_obs_scale[s] / (opts.coverage_sigma_px * opts.coverage_sigma_px);
                     for (int axis = 0; axis < 2; ++axis) {
                         const double f = c.camera_matrix(axis, axis);
@@ -2379,7 +2635,7 @@ namespace lfs::slam {
                         for (size_t a = 0; a < blocks.size(); ++a) {
                             const auto Ba = blocks[a].block.topRows(blocks[a].rows);
                             rhs.segment(blocks[a].col_offset, blocks[a].rows).noalias() -= Ba * Hinv_gp;
-                            Eigen::Matrix<double, 8, 3> Ba_Hinv = Eigen::Matrix<double, 8, 3>::Zero();
+                            Eigen::Matrix<double, 10, 3> Ba_Hinv = Eigen::Matrix<double, 10, 3>::Zero();
                             Ba_Hinv.topRows(blocks[a].rows).noalias() = Ba * H_pp_inv[j];
                             S.block(blocks[a].col_offset, blocks[a].col_offset, blocks[a].rows, blocks[a].rows).noalias() -=
                                 Ba_Hinv.topRows(blocks[a].rows) * Ba.transpose();
@@ -2453,13 +2709,17 @@ namespace lfs::slam {
                     c.camera_matrix(1, 1) += dx_c(off + 1);
                     c.camera_matrix(0, 2) += dx_c(off + 2);
                     c.camera_matrix(1, 2) += dx_c(off + 3);
-                    c.theta_polynomial[0] += dx_c(off + 4);
-                    c.theta_polynomial[1] += dx_c(off + 5);
+                    lens_k_mut(c, 0) += dx_c(off + 4);
+                    lens_k_mut(c, 1) += dx_c(off + 5);
                     if (opts.optimize_k3_k4) {
-                        c.theta_polynomial[2] += dx_c(off + 6);
-                        c.theta_polynomial[3] += dx_c(off + 7);
+                        lens_k_mut(c, 2) += dx_c(off + 6);
+                        lens_k_mut(c, 3) += dx_c(off + 7);
                     }
-                    if (!theta4IntrinsicsPhysicallyValid(cand_cams[s])) {
+                    if (intr_dim[s] >= 10) {
+                        c.theta_tangential[0] += dx_c(off + 8);
+                        c.theta_tangential[1] += dx_c(off + 9);
+                    }
+                    if (!thetaIntrinsicsPhysicallyValid(cand_cams[s])) {
                         intr_ok = false;
                         break;
                     }
@@ -2489,19 +2749,24 @@ namespace lfs::slam {
 
                 double cand_cost = 0.0, cand_rmse = 0.0;
                 std::array<double, 2> cand_med{0.0, 0.0}, cand_p90{0.0, 0.0};
-                std::array<size_t, 2> cand_cnt{0, 0};
-                eval_state(cand_cams, cand_poses, cand_pts, cand_cost, cand_rmse, cand_med, cand_p90, cand_cnt);
+                std::array<size_t, 2> cand_cnt{0, 0}, cand_dropped{0, 0};
+                eval_state(cand_cams, cand_poses, cand_pts, cand_cost, cand_rmse, cand_med, cand_p90,
+                           cand_cnt, cand_dropped);
 
-                if (std::isfinite(cand_cost) && cand_cost < curr_cost) {
+                const size_t prev_drop_total = curr_dropped[0] + curr_dropped[1];
+                const size_t cand_drop_total = cand_dropped[0] + cand_dropped[1];
+                if (std::isfinite(cand_cost) && cand_cost < curr_cost && cand_drop_total <= prev_drop_total) {
                     const double rel = (curr_cost - cand_cost) / std::max(1e-9, curr_cost);
                     problem.cameras = std::move(cand_cams);
                     problem.poses_rw = std::move(cand_poses);
                     problem.points_w = std::move(cand_pts);
                     curr_cost = cand_cost;
+                    curr_dropped = cand_dropped;
                     res.final_rmse_px = cand_rmse;
                     res.median_reproj_px = cand_med;
                     res.p90_reproj_px = cand_p90;
                     res.inlier_observations = cand_cnt;
+                    res.dropped_observations = cand_dropped;
                     res.iterations = iter + 1;
                     lambda = std::max(1e-7, lambda * 0.35);
                     step_accepted = true;
@@ -2802,25 +3067,76 @@ namespace lfs::slam {
         return {std::move(winner.cameras), std::move(winner.report)};
     }
 
+    namespace {
+        bool hasLidarCalibrationProvenance(const rig::RigFrontendOptions& cameras) {
+            auto contains_icase = [](const std::string& haystack, const std::string_view needle) {
+                if (haystack.size() < needle.size())
+                    return false;
+                auto it = std::search(
+                    haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                    [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) ==
+                               std::tolower(static_cast<unsigned char>(b));
+                    });
+                return it != haystack.end();
+            };
+            for (const auto& cam : cameras.cameras) {
+                for (const std::string* src : {&cam.provenance, &cam.calibration.provenance}) {
+                    if (contains_icase(*src, "lidar") || contains_icase(*src, "tersus") ||
+                        contains_icase(*src, "mvp_s1") || contains_icase(*src, "mvp-s1") ||
+                        contains_icase(*src, "share_c1") || contains_icase(*src, "share c1")) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    } // namespace
+
     bool refineRigCalibrationFromSlamMap(const engine::SlamMap& map,
                                          rig::RigFrontendOptions& cameras,
                                          const bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report,
                                          std::stop_token stop,
                                          const bool factory_calibrated_priors,
-                                         const uint8_t body_index) {
+                                         const uint8_t body_index,
+                                         const RigCalibrationPolicy* policy) {
         if (stop.stop_requested())
             return false;
 
+        // Ironclad protection: NEVER allow visual calibration polish to modify hardware/LiDAR-calibrated
+        // rig extrinsics (e.g., Tersus MVP-S1 / SHARE C1).
+        const bool is_lidar_rig =
+            (policy && policy->provenance == RigCalibrationProvenance::LidarCalibrated) ||
+            hasLidarCalibrationProvenance(cameras);
+        const bool effective_opt_intr =
+            policy ? policy->allow_intrinsics : (optimize_intrinsics && !is_lidar_rig);
+        const bool effective_opt_rot =
+            !is_lidar_rig && (policy ? policy->allow_extrinsic_rotation : true);
+        const bool effective_factory_priors =
+            policy ? policy->use_factory_priors : factory_calibrated_priors;
+        if (is_lidar_rig && !effective_opt_intr) {
+            LOG_INFO("Post-SLAM rig calibration polish skipped (LiDAR-calibrated rig extrinsics are locked)");
+            return false;
+        }
+        if (!effective_opt_intr && !effective_opt_rot &&
+            !(policy && policy->allow_extrinsic_translation && !is_lidar_rig)) {
+            return false;
+        }
+
         const unsigned sensor_base = unsigned(body_index) * 2u;
         SelfCalibProblem problem;
+        SelfCalibProblem val_problem;
         problem.cameras = cameras.cameras;
+        val_problem.cameras = cameras.cameras;
 
         std::unordered_map<uint32_t, int> kf_to_pose;
         std::vector<uint32_t> sampled_kf_ids;
         std::vector<double> units_per_m_samples;
         size_t vi_imu_kfs = 0;
         size_t gps_kfs = 0;
+        size_t near_cross_lens_count = 0;
+        std::vector<engine::SE3> initial_poses;
         {
             std::lock_guard lock(map.mutex);
             std::vector<uint32_t> alive_kfs;
@@ -2842,15 +3158,26 @@ namespace lfs::slam {
             if (alive_kfs.size() < 6)
                 return false;
 
-            // Sample up to 55 well-spaced keyframes evenly across the full reconstructed trajectory.
-            constexpr size_t kMaxSampledKfs = 55;
+            // Sample contiguous short clusters of consecutive keyframes evenly across the trajectory
+            // (preserving near-field sequential L1->L2 crossover tracks that directly observe physical
+            // lens separation t_sr, R_sr, and focal/radial distortion while covering the full map).
+            constexpr size_t kMaxSampledKfs = 180;
+            constexpr size_t kClusterLen = 4;
             sampled_kf_ids.reserve(std::min(alive_kfs.size(), kMaxSampledKfs));
             if (alive_kfs.size() <= kMaxSampledKfs) {
                 sampled_kf_ids = alive_kfs;
             } else {
-                for (size_t i = 0; i < kMaxSampledKfs; ++i) {
-                    const size_t idx = (i * (alive_kfs.size() - 1)) / (kMaxSampledKfs - 1);
-                    sampled_kf_ids.push_back(alive_kfs[idx]);
+                const size_t num_clusters = kMaxSampledKfs / kClusterLen;
+                const size_t max_start = alive_kfs.size() - kClusterLen;
+                std::unordered_set<uint32_t> seen_kf;
+                seen_kf.reserve(kMaxSampledKfs);
+                for (size_t c = 0; c < num_clusters; ++c) {
+                    const size_t start = (num_clusters > 1) ? ((c * max_start) / (num_clusters - 1)) : 0;
+                    for (size_t k = 0; k < kClusterLen && start + k < alive_kfs.size(); ++k) {
+                        const uint32_t id = alive_kfs[start + k];
+                        if (seen_kf.insert(id).second)
+                            sampled_kf_ids.push_back(id);
+                    }
                 }
             }
             problem.poses_rw.reserve(sampled_kf_ids.size());
@@ -2861,22 +3188,43 @@ namespace lfs::slam {
                 kf_to_pose[id] = int(problem.poses_rw.size());
                 problem.poses_rw.push_back(kf->pose_cw);
             }
+            initial_poses = problem.poses_rw;
+            val_problem.poses_rw = initial_poses;
 
-            // Prioritize ALL cross-lens landmarks (seen by both lens 0 and lens 1 in sampled KFs),
-            // plus up to 3,200 highest-observation single-lens landmarks balanced across both lenses.
+            const size_t n_sampled_poses = problem.poses_rw.size();
+            const int revisit_span_thresh = std::max<int>(8, int(n_sampled_poses / 4));
+            const double scale_hint =
+                units_per_m_samples.size() >= 4 ? quantileValue(std::vector<double>(units_per_m_samples), 0.5) : 1.0;
+
             struct LmCand {
                 uint32_t id = 0;
                 bool cross_lens = false;
+                bool revisit = false;
+                bool near_field = false;
+                uint8_t primary_lens = 0;
+                uint8_t radial_bin = 0; // 0=inner, 1=mid-inner, 2=mid-outer, 3=rim
+                uint8_t sector_bin = 0; // 0..7 azimuth
+                uint8_t pass_bin = 0;   // 0..3 trajectory quarter
+                uint8_t dist_bin = 0;   // 0=near, 1=mid, 2=far
+                double min_depth = 0.0;
                 size_t obs_count = 0;
                 Eigen::Vector3d pos = Eigen::Vector3d::Zero();
                 std::vector<SelfCalibObservation> obs;
             };
             std::vector<LmCand> cands;
             cands.reserve(4096);
+            std::vector<double> all_depths;
+            all_depths.reserve(4096);
             for (const auto& [lm_id, lm] : map.landmarks) {
                 if (!lm || lm->erased || lm->observations.size() < 2)
                     continue;
                 bool seen0 = false, seen1 = false;
+                int min_pose = std::numeric_limits<int>::max();
+                int max_pose = -1;
+                double min_depth = std::numeric_limits<double>::infinity();
+                double max_norm_r = 0.0;
+                double rep_az = 0.0;
+                uint8_t rep_lens = 0;
                 std::vector<SelfCalibObservation> obs;
                 for (const auto& [kf_id, oidx] : lm->observations) {
                     const auto pit = kf_to_pose.find(kf_id);
@@ -2893,35 +3241,175 @@ namespace lfs::slam {
                         seen0 = true;
                     else
                         seen1 = true;
+                    min_pose = std::min(min_pose, pit->second);
+                    max_pose = std::max(max_pose, pit->second);
+                    const double d = (problem.poses_rw[size_t(pit->second)] * lm->position).norm();
+                    if (std::isfinite(d) && d > 1e-4)
+                        min_depth = std::min(min_depth, d);
+                    const auto& cam_cfg = cameras.cameras[local_lens];
+                    if (cam_cfg.image.valid() && cam_cfg.calibration.width > 0 && cam_cfg.calibration.height > 0) {
+                        const Eigen::Vector2d nat = cam_cfg.image.inverse(o.pixel);
+                        const double dx = nat.x() - cam_cfg.calibration.camera_matrix(0, 2);
+                        const double dy = nat.y() - cam_cfg.calibration.camera_matrix(1, 2);
+                        const double half_dim = 0.5 * double(std::min(cam_cfg.calibration.width, cam_cfg.calibration.height));
+                        const double rn = std::hypot(dx, dy) / std::max(1.0, half_dim);
+                        if (std::isfinite(rn) && rn >= max_norm_r) {
+                            max_norm_r = rn;
+                            rep_az = std::atan2(dy, dx);
+                            rep_lens = local_lens;
+                        }
+                    }
                     obs.push_back({pit->second, -1, local_lens, o.pixel, 1.0});
                 }
-                if (obs.size() < 2)
+                if (obs.size() < 2 || !std::isfinite(min_depth))
                     continue;
-                cands.push_back({lm_id, seen0 && seen1, obs.size(), lm->position, std::move(obs)});
+                const bool cross = seen0 && seen1;
+                const bool revisit = (max_pose - min_pose) >= revisit_span_thresh;
+                const uint8_t r_bin = static_cast<uint8_t>(std::clamp(int(max_norm_r * 4.0), 0, 3));
+                const double az_norm = (rep_az + std::numbers::pi) / (2.0 * std::numbers::pi);
+                const uint8_t s_bin = static_cast<uint8_t>(std::clamp(int(az_norm * 8.0), 0, 7));
+                const uint8_t p_bin =
+                    n_sampled_poses > 0
+                        ? static_cast<uint8_t>(std::clamp(int((size_t(min_pose) * 4) / n_sampled_poses), 0, 3))
+                        : uint8_t{0};
+                all_depths.push_back(min_depth);
+                cands.push_back(LmCand{
+                    .id = lm_id,
+                    .cross_lens = cross,
+                    .revisit = revisit,
+                    .near_field = min_depth <= 6.0 * scale_hint,
+                    .primary_lens = rep_lens,
+                    .radial_bin = r_bin,
+                    .sector_bin = s_bin,
+                    .pass_bin = p_bin,
+                    .dist_bin = 1,
+                    .min_depth = min_depth,
+                    .obs_count = obs.size(),
+                    .pos = lm->position,
+                    .obs = std::move(obs),
+                });
             }
 
-            std::sort(cands.begin(), cands.end(), [](const LmCand& a, const LmCand& b) {
-                if (a.cross_lens != b.cross_lens)
-                    return a.cross_lens > b.cross_lens;
-                return a.obs_count > b.obs_count;
-            });
-            constexpr size_t kMaxPoints = 3600;
-            if (cands.size() > kMaxPoints)
-                cands.resize(kMaxPoints);
+            if (cands.size() < 80)
+                return false;
 
-            size_t cross_count = 0;
-            problem.points_w.reserve(cands.size());
+            const double d_p33 = quantileValue(std::vector<double>(all_depths), 0.33);
+            const double d_p66 = quantileValue(std::vector<double>(all_depths), 0.66);
             for (auto& c : cands) {
-                if (c.cross_lens)
-                    ++cross_count;
-                const int pt_idx = int(problem.points_w.size());
-                problem.points_w.push_back(c.pos);
-                for (auto& o : c.obs) {
-                    o.point_index = pt_idx;
-                    problem.observations.push_back(o);
+                c.dist_bin = (c.min_depth <= d_p33) ? 0 : ((c.min_depth <= d_p66) ? 1 : 2);
+                if (c.cross_lens && c.near_field)
+                    ++near_cross_lens_count;
+            }
+
+            // Balanced selection up to kMaxPoints across near-field crossover, revisit tracks,
+            // spatial/pass cells, radial bins (preserving rim), and angular sectors (Astra-3 P2).
+            constexpr size_t kMaxPoints = 12000;
+            std::vector<LmCand> selected_cands;
+            if (cands.size() <= kMaxPoints) {
+                selected_cands = std::move(cands);
+            } else {
+                std::vector<uint8_t> taken(cands.size(), 0);
+                selected_cands.reserve(kMaxPoints);
+
+                auto select_balanced_group = [&](auto predicate, const size_t quota) {
+                    if (quota == 0 || selected_cands.size() >= kMaxPoints)
+                        return;
+                    // Group by (lens, radial_bin, sector_bin, pass_bin) = 2 * 4 * 8 * 4 = 256 strata.
+                    std::array<std::vector<size_t>, 256> strata;
+                    for (size_t i = 0; i < cands.size(); ++i) {
+                        if (taken[i] || !predicate(cands[i]))
+                            continue;
+                        const size_t key = (((size_t(cands[i].primary_lens) * 4u + cands[i].radial_bin) * 8u +
+                                             cands[i].sector_bin) *
+                                                4u +
+                                            cands[i].pass_bin) &
+                                           255u;
+                        strata[key].push_back(i);
+                    }
+                    for (auto& bucket : strata) {
+                        std::sort(bucket.begin(), bucket.end(), [&](size_t a, size_t b) {
+                            if (cands[a].obs_count != cands[b].obs_count)
+                                return cands[a].obs_count > cands[b].obs_count;
+                            return cands[a].id < cands[b].id;
+                        });
+                    }
+                    size_t added = 0;
+                    const size_t limit = std::min(quota, kMaxPoints - selected_cands.size());
+                    for (size_t round = 0; added < limit; ++round) {
+                        bool any_in_round = false;
+                        for (auto& bucket : strata) {
+                            if (round < bucket.size() && added < limit) {
+                                const size_t idx = bucket[round];
+                                if (!taken[idx]) {
+                                    taken[idx] = 1;
+                                    selected_cands.push_back(std::move(cands[idx]));
+                                    ++added;
+                                    any_in_round = true;
+                                }
+                            }
+                        }
+                        if (!any_in_round)
+                            break;
+                    }
+                };
+
+                // Allocate balanced quotas: near-field crossover, revisit tracks, remaining cross-lens,
+                // then single-lens across all radial/angular/pass strata.
+                select_balanced_group([](const LmCand& c) { return c.cross_lens && c.near_field; }, kMaxPoints / 4);
+                select_balanced_group([](const LmCand& c) { return c.revisit; }, kMaxPoints / 4);
+                select_balanced_group([](const LmCand& c) { return c.cross_lens; }, kMaxPoints / 4);
+                select_balanced_group([](const LmCand&) { return true; }, kMaxPoints);
+            }
+
+            // Deterministic stratified held-out validation split (~20% of landmarks across
+            // lens x radial_bin x pass_bin x dist_bin) so before/after calibration acceptance
+            // compares the EXACT SAME fixed unpruned validation population (Astra-3 P2).
+            std::map<uint32_t, std::vector<size_t>> val_strata;
+            for (size_t i = 0; i < selected_cands.size(); ++i) {
+                const auto& c = selected_cands[i];
+                const uint32_t key = (uint32_t(c.cross_lens ? 1 : 0) << 12) |
+                                     (uint32_t(c.primary_lens) << 10) |
+                                     (uint32_t(c.radial_bin) << 7) |
+                                     (uint32_t(c.pass_bin) << 4) |
+                                     uint32_t(c.dist_bin);
+                val_strata[key].push_back(i);
+            }
+            std::vector<uint8_t> is_val(selected_cands.size(), 0);
+            for (auto& [_, indices] : val_strata) {
+                std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+                    return selected_cands[a].id < selected_cands[b].id;
+                });
+                // Reserve every 5th landmark in each stratum (starting at index 2 when >= 3) for validation.
+                for (size_t k = 2; k < indices.size(); k += 5)
+                    is_val[indices[k]] = 1;
+            }
+            // Guarantee non-empty validation set on smaller maps.
+            size_t val_count = size_t(std::ranges::count(is_val, uint8_t{1}));
+            if (val_count < 16 && selected_cands.size() >= 80) {
+                for (size_t i = 0; i < selected_cands.size() && val_count < selected_cands.size() / 5; i += 5) {
+                    if (!is_val[i]) {
+                        is_val[i] = 1;
+                        ++val_count;
+                    }
                 }
             }
-            if (problem.points_w.size() < 80 || problem.observations.size() < 240)
+
+            size_t cross_count = 0;
+            problem.points_w.reserve(selected_cands.size() - val_count);
+            val_problem.points_w.reserve(val_count);
+            for (size_t i = 0; i < selected_cands.size(); ++i) {
+                auto& c = selected_cands[i];
+                if (c.cross_lens)
+                    ++cross_count;
+                auto& dst = is_val[i] ? val_problem : problem;
+                const int pt_idx = int(dst.points_w.size());
+                dst.points_w.push_back(c.pos);
+                for (auto& o : c.obs) {
+                    o.point_index = pt_idx;
+                    dst.observations.push_back(o);
+                }
+            }
+            if (problem.points_w.size() < 60 || problem.observations.size() < 180)
                 return false;
             if (report && cross_count > report->cross_lens_landmarks)
                 report->cross_lens_landmarks = cross_count;
@@ -2939,37 +3427,55 @@ namespace lfs::slam {
             cameras.cameras[1].provenance.find("fixed rig:") != std::string::npos &&
             cameras.cameras[1].provenance.find("self_calibrated_dual_fisheye") == std::string::npos;
         const bool user_locked_trans =
-            factory_calibrated_priors || (fixed_rig_provenance && !concentric);
+            is_lidar_rig || effective_factory_priors || (fixed_rig_provenance && !concentric) ||
+            (policy && !policy->allow_extrinsic_translation);
         constexpr double kMaxMetricBaselineMeters = 0.08;
         const double max_metric_baseline = kMaxMetricBaselineMeters * metric_units_per_meter;
+        // Require BOTH explicit sensor capability AND geometric near-field cross-lens baseline observability
+        // before unlocking metric translation t_sr (Astra-3 P2).
+        constexpr size_t kMinNearCrossLensForBaseline = 15;
+        const bool baseline_observable = near_cross_lens_count >= kMinNearCrossLensForBaseline;
+        const bool opposing_geometry = cameras.cameras[1].R_sr(2, 2) < -0.5;
+        const bool capability_allows_metric_trans =
+            policy ? policy->allow_extrinsic_translation
+                   : (!effective_opt_intr || opposing_geometry);
         const bool bounded_metric_trans_polish =
-            !optimize_intrinsics && map_is_metric && !user_locked_trans &&
+            map_is_metric && !user_locked_trans && capability_allows_metric_trans && baseline_observable &&
             cameras.cameras[1].t_sr.norm() <= max_metric_baseline;
-        const bool fix_trans = user_locked_trans || (concentric && !bounded_metric_trans_polish);
-        const bool can_opt_intr =
-            optimize_intrinsics &&
+        const bool fix_trans = user_locked_trans || (concentric && !bounded_metric_trans_polish) ||
+                               (!bounded_metric_trans_polish && !baseline_observable);
+        const bool is_theta4 =
             cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
             cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
+        const bool is_theta5 =
+            cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial5Tangential &&
+            cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial5Tangential;
+        const bool can_opt_intr = effective_opt_intr && (is_theta4 || is_theta5);
+        const bool can_opt_ext = !is_lidar_rig && (effective_opt_rot || !fix_trans);
+        if (!can_opt_intr && !can_opt_ext)
+            return false;
+
+        // Preserve original calibrated reference priors across repeated polish passes when supplied.
+        const rig::RigFrontendOptions& prior_ref =
+            (policy && policy->reference_prior.has_value()) ? *policy->reference_prior : cameras;
 
         SelfCalibBaOptions opts;
         opts.optimize_intrinsics = can_opt_intr;
         opts.optimize_k3_k4 = can_opt_intr;
-        opts.optimize_extrinsics = true;
+        opts.optimize_tangential = can_opt_intr && is_theta5;
+        opts.optimize_extrinsics = can_opt_ext;
         opts.fix_extrinsic_translation = fix_trans;
         opts.optimize_poses = true;
         opts.optimize_points = true;
         opts.max_iterations = 40;
         opts.huber_delta_px = 2.0;
-        const bool opposing_dual_fisheye = !fix_trans && cameras.cameras[1].R_sr(2, 2) < -0.5;
+        const bool opposing_dual_fisheye = can_opt_ext && !fix_trans && opposing_geometry;
         if (opposing_dual_fisheye) {
-            // Enforce physical back-to-back lens half-space independently of metric magnitude bounds
-            // so unlocked opposing dual-fisheye baselines never invert when intrinsics optimize or
-            // when metric scale is unavailable.
             opts.enforce_opposing_lens_halfspace = true;
         }
-        if (bounded_metric_trans_polish) {
+        if (bounded_metric_trans_polish && can_opt_ext) {
             opts.use_extrinsic_trans_prior = true;
-            opts.extrinsic_trans_prior = opposing_dual_fisheye ? Eigen::Vector3d::Zero() : cameras.cameras[1].t_sr;
+            opts.extrinsic_trans_prior = opposing_dual_fisheye ? Eigen::Vector3d::Zero() : prior_ref.cameras[1].t_sr;
             opts.extrinsic_trans_prior_sigma =
                 Eigen::Vector3d(0.005, 0.005, opposing_dual_fisheye ? 0.025 : 0.020) * metric_units_per_meter;
             opts.max_extrinsic_trans_norm = max_metric_baseline;
@@ -2978,58 +3484,99 @@ namespace lfs::slam {
                 opts.max_opposing_lateral_baseline = 0.015 * metric_units_per_meter;
             }
         }
-        if (factory_calibrated_priors) {
-            // Preserve calibrated physical baseline t_sr and anchor R_sr + principal points tightly
-            // around factory calibration while absorbing small residual lens/mount mismatches.
+        if (effective_factory_priors) {
             opts.use_intrinsic_regularization = can_opt_intr;
             opts.use_twin_lens_prior =
                 can_opt_intr &&
                 (cameras.cameras[0].calibration.width == cameras.cameras[1].calibration.width &&
                  cameras.cameras[0].calibration.height == cameras.cameras[1].calibration.height);
-            opts.use_extrinsic_rot_prior = true;
+            opts.use_extrinsic_rot_prior = can_opt_ext;
             opts.extrinsic_rot_prior_tilt_only = false;
-            opts.extrinsic_rot_prior = cameras.cameras[1].R_sr;
-            opts.extrinsic_rot_prior_sigma_rad = 0.015; // ~0.85 deg prior around factory R_10
+            opts.extrinsic_rot_prior = prior_ref.cameras[1].R_sr;
+            opts.extrinsic_rot_prior_sigma_rad = 0.015;
             opts.use_principal_point_prior = can_opt_intr;
             opts.principal_point_prior_sigma_px = 4.0;
             for (unsigned s = 0; s < 2; ++s) {
                 opts.principal_point_prior[s] = Eigen::Vector2d(
-                    cameras.cameras[s].calibration.camera_matrix(0, 2),
-                    cameras.cameras[s].calibration.camera_matrix(1, 2));
+                    prior_ref.cameras[s].calibration.camera_matrix(0, 2),
+                    prior_ref.cameras[s].calibration.camera_matrix(1, 2));
+            }
+        } else if (is_theta5 && can_opt_intr) {
+            opts.use_intrinsic_regularization = true;
+            opts.use_factory_k_prior = false;
+            opts.k_prior_sigma = {0.80, 0.60, 0.35, 0.15};
+            opts.high_order_k_reg = 1e-4;
+            opts.aspect_ratio_sigma_px = 1.5;
+            opts.use_twin_lens_prior =
+                (cameras.cameras[0].calibration.width == cameras.cameras[1].calibration.width &&
+                 cameras.cameras[0].calibration.height == cameras.cameras[1].calibration.height);
+            opts.twin_focal_sigma_px = 6.0;
+            opts.twin_k_sigma = {0.015, 0.012, 0.008, 0.004};
+            opts.use_principal_point_prior = true;
+            opts.principal_point_prior_sigma_px = 25.0;
+            for (unsigned s = 0; s < 2; ++s) {
+                opts.principal_point_prior[s] = Eigen::Vector2d(
+                    prior_ref.cameras[s].calibration.camera_matrix(0, 2),
+                    prior_ref.cameras[s].calibration.camera_matrix(1, 2));
             }
         } else if (concentric && can_opt_intr) {
             const Eigen::Matrix3d R_flip_y = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
             const Eigen::Matrix3d R_flip_x = Eigen::DiagonalMatrix<double, 3>(1.0, -1.0, -1.0).toDenseMatrix();
-            const double err_y = engine::logSO3(cameras.cameras[1].R_sr * R_flip_y.transpose()).norm();
-            const double err_x = engine::logSO3(cameras.cameras[1].R_sr * R_flip_x.transpose()).norm();
+            const double err_y = engine::logSO3(prior_ref.cameras[1].R_sr * R_flip_y.transpose()).norm();
+            const double err_x = engine::logSO3(prior_ref.cameras[1].R_sr * R_flip_x.transpose()).norm();
             opts.use_intrinsic_regularization = true;
             opts.use_twin_lens_prior =
                 (cameras.cameras[0].calibration.width == cameras.cameras[1].calibration.width &&
                  cameras.cameras[0].calibration.height == cameras.cameras[1].calibration.height);
-            opts.use_extrinsic_rot_prior = true;
+            opts.use_extrinsic_rot_prior = can_opt_ext;
             opts.extrinsic_rot_prior_tilt_only = true;
             opts.extrinsic_rot_prior = (err_x < err_y) ? R_flip_x : R_flip_y;
-            opts.extrinsic_rot_prior_sigma_rad = 0.008; // ~0.45 deg optical-axis tilt prior (roll free)
+            opts.extrinsic_rot_prior_sigma_rad = 0.008;
             opts.use_principal_point_prior = true;
             opts.principal_point_prior_sigma_px = 8.0;
             for (unsigned s = 0; s < 2; ++s) {
                 opts.principal_point_prior[s] = Eigen::Vector2d(
-                    cameras.cameras[s].calibration.camera_matrix(0, 2),
-                    cameras.cameras[s].calibration.camera_matrix(1, 2));
+                    prior_ref.cameras[s].calibration.camera_matrix(0, 2),
+                    prior_ref.cameras[s].calibration.camera_matrix(1, 2));
             }
         }
 
-        // First measure initial error on the full-map sample.
-        SelfCalibBaOptions eval_only = opts;
-        eval_only.optimize_intrinsics = false;
-        eval_only.optimize_extrinsics = false;
-        eval_only.optimize_poses = false;
-        eval_only.optimize_points = false;
-        const auto before_res = optimizeRigSelfCalibrationBA(problem, eval_only);
+        // Helper to score a fixed, unpruned held-out validation population holding cameras & poses fixed
+        // and optimizing only validation 3D point coordinates (identical procedure before & after).
+        const auto evaluate_fixed_validation = [&](const std::array<rig::RigFrontendCamera, 2>& eval_cams,
+                                                   const std::vector<engine::SE3>& eval_poses) {
+            SelfCalibProblem vp = val_problem;
+            vp.cameras = eval_cams;
+            vp.poses_rw = eval_poses;
+            SelfCalibBaOptions vopts;
+            vopts.optimize_intrinsics = false;
+            vopts.optimize_extrinsics = false;
+            vopts.optimize_poses = false;
+            vopts.optimize_points = true;
+            vopts.max_iterations = 8;
+            vopts.huber_delta_px = 2.0;
+            return optimizeRigSelfCalibrationBA(vp, vopts);
+        };
+        // Require an independent, stratified held-out validation split before accepting any polish.
+        // Never fall back to in-sample validation scoring (Astra P1.7c).
+        std::array<size_t, 2> val_lens_obs{0, 0};
+        for (const auto& o : val_problem.observations) {
+            if (o.lens < 2)
+                ++val_lens_obs[o.lens];
+        }
+        const bool has_valid_holdout =
+            val_problem.points_w.size() >= 16 && val_problem.observations.size() >= 40 &&
+            val_lens_obs[0] >= 10 && val_lens_obs[1] >= 10;
+        if (!has_valid_holdout) {
+            LOG_INFO("Post-SLAM rig calibration polish abstained (insufficient held-out validation split: "
+                     "{} pts, {} obs, lens0={}, lens1={})",
+                     val_problem.points_w.size(), val_problem.observations.size(),
+                     val_lens_obs[0], val_lens_obs[1]);
+            return false;
+        }
+        const SelfCalibBaResult before_val = evaluate_fixed_validation(cameras.cameras, initial_poses);
 
         if (opposing_dual_fisheye) {
-            // Project any already-inverted starting baseline back onto the physical half-space
-            // after measuring before_res on the original calibration.
             Eigen::Vector3d c1_in_c0 = -(problem.cameras[1].R_sr.transpose() * problem.cameras[1].t_sr);
             if (opts.max_opposing_lateral_baseline > 0.0) {
                 c1_in_c0.x() = std::clamp(c1_in_c0.x(), -opts.max_opposing_lateral_baseline,
@@ -3044,10 +3591,8 @@ namespace lfs::slam {
             problem.cameras[1].t_sr = -(problem.cameras[1].R_sr * c1_in_c0);
         }
 
-        // Prune gross outliers before refining calibration. When unlocking t_10 from zero or
-        // clamping an inverted opposing dual-fisheye baseline on a metric map, keep near-field
-        // overlap observations up to 15 px so ~3-5 cm lens separation parallax at 1-2 m survives
-        // into Pass 1 before Pass 2 tightens to 2.5 px.
+        // Prune gross outliers on the OPTIMIZATION population only (the held-out validation population
+        // remains completely untouched and unpruned for fair before/after acceptance scoring).
         {
             const double pre_pass1_err_sq =
                 opposing_dual_fisheye ? 225.0 : ((bounded_metric_trans_polish && concentric) ? 100.0 : 16.0);
@@ -3068,14 +3613,21 @@ namespace lfs::slam {
             for (const auto& obs : clean)
                 if (cnt[obs.point_index] >= 2)
                     kept.push_back(obs);
-            if (kept.size() < 200)
+            if (kept.size() < 140)
                 return false;
             problem.observations = std::move(kept);
         }
 
+        if (can_opt_intr && can_opt_ext && !fix_trans && opposing_dual_fisheye) {
+            auto stage1_opts = opts;
+            stage1_opts.fix_extrinsic_translation = true;
+            stage1_opts.max_iterations = 25;
+            (void)optimizeRigSelfCalibrationBA(problem, stage1_opts);
+        }
+
         (void)optimizeRigSelfCalibrationBA(problem, opts);
 
-        // Second tight pass after > 2.5 px outlier prune.
+        // Second tight pass on optimization population after > 2.5 px outlier prune.
         {
             std::vector<SelfCalibObservation> clean;
             clean.reserve(problem.observations.size());
@@ -3094,32 +3646,36 @@ namespace lfs::slam {
             for (const auto& obs : clean)
                 if (cnt[obs.point_index] >= 2)
                     kept.push_back(obs);
-            if (kept.size() >= 180)
+            if (kept.size() >= 120)
                 problem.observations = std::move(kept);
         }
         opts.max_iterations = 25;
         opts.huber_delta_px = 1.5;
-        const auto after_res = optimizeRigSelfCalibrationBA(problem, opts);
+        (void)optimizeRigSelfCalibrationBA(problem, opts);
 
         if (can_opt_intr) {
             constexpr double kThetaRimMarginPx = 32.0;
             std::array<double, 2> max_obs_r_nat{0.0, 0.0};
-            for (const auto& obs : problem.observations) {
-                if (obs.lens >= 2)
-                    continue;
-                const auto& cam = problem.cameras[obs.lens];
-                if (!cam.image.valid())
-                    continue;
-                const Eigen::Vector2d nat = cam.image.inverse(obs.pixel);
-                const Eigen::Vector2d c_nat(cam.calibration.camera_matrix(0, 2),
-                                            cam.calibration.camera_matrix(1, 2));
-                const double r = (nat - c_nat).norm();
-                if (std::isfinite(r))
-                    max_obs_r_nat[obs.lens] = std::max(max_obs_r_nat[obs.lens], r);
-            }
+            auto scan_rim = [&](const std::vector<SelfCalibObservation>& obs_vec) {
+                for (const auto& obs : obs_vec) {
+                    if (obs.lens >= 2)
+                        continue;
+                    const auto& cam = problem.cameras[obs.lens];
+                    if (!cam.image.valid())
+                        continue;
+                    const Eigen::Vector2d nat = cam.image.inverse(obs.pixel);
+                    const Eigen::Vector2d c_nat(cam.calibration.camera_matrix(0, 2),
+                                                cam.calibration.camera_matrix(1, 2));
+                    const double r = (nat - c_nat).norm();
+                    if (std::isfinite(r))
+                        max_obs_r_nat[obs.lens] = std::max(max_obs_r_nat[obs.lens], r);
+                }
+            };
+            scan_rim(problem.observations);
+            scan_rim(val_problem.observations);
             for (unsigned s = 0; s < 2; ++s) {
                 auto& cal = problem.cameras[s].calibration;
-                const auto& prev_cal = cameras.cameras[s].calibration;
+                const auto& prev_cal = prior_ref.cameras[s].calibration;
                 const double f_min = std::min(cal.camera_matrix(0, 0), cal.camera_matrix(1, 1));
                 const double prev_f = std::min(prev_cal.camera_matrix(0, 0), prev_cal.camera_matrix(1, 1));
                 if (!(f_min > 1.0)) {
@@ -3127,15 +3683,19 @@ namespace lfs::slam {
                     return false;
                 }
                 const double default_r_nat =
-                    factory_calibrated_priors
+                    effective_factory_priors
                         ? 0.56 * double(std::max(cal.width, cal.height))
                         : 0.50 * double(std::min(cal.width, cal.height));
                 const double r_nat_limit = std::max(default_r_nat + 16.0, max_obs_r_nat[s] + kThetaRimMarginPx);
-                const double max_th = std::max(factory_calibrated_priors ? 1.90 : 2.02, prev_cal.theta_max);
-                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, r_nat_limit / f_min, max_th);
-                const double min_th = factory_calibrated_priors ? std::min(1.50, prev_cal.theta_max * 0.90) : 1.65;
-                if (!cal.valid() || cal.theta_max < min_th ||
-                    (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > (factory_calibrated_priors ? 0.04 : 0.12))) {
+                const double max_th = std::max((effective_factory_priors || is_theta5) ? 1.90 : 2.02, prev_cal.theta_max);
+                cal.theta_max = (cal.model == rig::LensModel::ThetaPolynomial5Tangential)
+                                    ? computeMonotonicThetaMax5(cal.theta_polynomial5, r_nat_limit / f_min, max_th)
+                                    : computeMonotonicThetaMax4(cal.theta_polynomial, r_nat_limit / f_min, max_th);
+                const double min_th = (effective_factory_priors || is_theta5) ? std::min(1.50, prev_cal.theta_max * 0.90) : 1.65;
+                const double max_rel_f = effective_factory_priors ? 0.04 : (is_theta5 ? 0.06 : 0.12);
+                if (!cal.valid() || !thetaIntrinsicsPhysicallyValid(problem.cameras[s]) ||
+                    cal.theta_max < min_th ||
+                    (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > max_rel_f)) {
                     LOG_INFO("Post-SLAM rig calibration polish rejected (cam{} valid={}, theta_max={:.3f} vs {:.3f}, f={:.1f} vs {:.1f})",
                              s, cal.valid() ? 1 : 0, cal.theta_max, min_th, f_min, prev_f);
                     return false;
@@ -3155,33 +3715,48 @@ namespace lfs::slam {
             }
         }
 
-        const double before_med = 0.5 * (before_res.median_reproj_px[0] + before_res.median_reproj_px[1]);
-        const double after_med = 0.5 * (after_res.median_reproj_px[0] + after_res.median_reproj_px[1]);
-        if (!(after_med > 0.0) || !(after_med < 2.0) || after_med > before_med + 0.05) {
-            LOG_INFO("Post-SLAM rig calibration polish rejected (reproj {:.3f} -> {:.3f} px)", before_med, after_med);
+        // Score final candidate strictly on the EXACT SAME fixed, unpruned held-out validation population!
+        const SelfCalibBaResult after_val = evaluate_fixed_validation(problem.cameras, problem.poses_rw);
+
+        const size_t before_val_drops = before_val.dropped_observations[0] + before_val.dropped_observations[1];
+        const size_t after_val_drops = after_val.dropped_observations[0] + after_val.dropped_observations[1];
+        if (after_val_drops > before_val_drops) {
+            LOG_INFO("Post-SLAM rig calibration polish rejected (validation dropped obs {} -> {})",
+                     before_val_drops, after_val_drops);
             return false;
         }
 
-        cameras.cameras[0].calibration = problem.cameras[0].calibration;
-        cameras.cameras[1].calibration = problem.cameras[1].calibration;
-        cameras.cameras[1].R_sr = engine::orthonormalizeSO3(problem.cameras[1].R_sr);
-        if (!fix_trans)
+        const double before_med = 0.5 * (before_val.median_reproj_px[0] + before_val.median_reproj_px[1]);
+        const double after_med = 0.5 * (after_val.median_reproj_px[0] + after_val.median_reproj_px[1]);
+        if (!(after_med > 0.0) || !(after_med < 2.0) || after_med > before_med + 0.05) {
+            LOG_INFO("Post-SLAM rig calibration polish rejected (held-out val reproj {:.3f} -> {:.3f} px)",
+                     before_med, after_med);
+            return false;
+        }
+
+        if (can_opt_intr) {
+            cameras.cameras[0].calibration = problem.cameras[0].calibration;
+            cameras.cameras[1].calibration = problem.cameras[1].calibration;
+        }
+        if (can_opt_ext && effective_opt_rot)
+            cameras.cameras[1].R_sr = engine::orthonormalizeSO3(problem.cameras[1].R_sr);
+        if (can_opt_ext && !fix_trans)
             cameras.cameras[1].t_sr = problem.cameras[1].t_sr;
 
         if (report) {
-            report->median_reproj_px = after_res.median_reproj_px;
-            report->p90_reproj_px = after_res.p90_reproj_px;
+            report->median_reproj_px = after_val.median_reproj_px;
+            report->p90_reproj_px = after_val.p90_reproj_px;
             const Eigen::AngleAxisd aa(cameras.cameras[1].R_sr);
             report->extrinsic_rotation_deg = aa.angle() * 180.0 / std::numbers::pi;
-            if (!fix_trans) {
+            if (can_opt_ext && !fix_trans) {
                 const double b_norm = cameras.cameras[1].t_sr.norm();
                 report->extrinsic_baseline_norm = b_norm;
                 report->baseline_zeroed = (b_norm < 1e-4);
             }
         }
-        LOG_INFO("Post-SLAM rig calibration polish (body {}): median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
+        LOG_INFO("Post-SLAM rig calibration polish (body {}): val reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
                  "axis_angle={:.2f}deg, t10=({:.4f},{:.4f},{:.4f}), cam0 f=({:.1f},{:.1f}), cam1 f=({:.1f},{:.1f})",
-                 unsigned(body_index), before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
+                 unsigned(body_index), before_med, after_med, after_val.median_reproj_px[0], after_val.median_reproj_px[1],
                  Eigen::AngleAxisd(cameras.cameras[1].R_sr).angle() * 180.0 / std::numbers::pi,
                  cameras.cameras[1].t_sr.x(), cameras.cameras[1].t_sr.y(), cameras.cameras[1].t_sr.z(),
                  cameras.cameras[0].calibration.camera_matrix(0, 0),
